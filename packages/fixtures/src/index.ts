@@ -11,13 +11,23 @@ import {
  * NOT commercial magazine exports validated inside native Adobe InDesign.
  */
 
+export type SyntheticIdmlVariant =
+  | 'minimal-valid'
+  | 'two-stories-with-orphan'
+  | 'threaded-story'
+  | 'broken-ref'
+  | 'xxe-attack'
+  | 'xxe-late-entity'
+  | 'nested-groups-and-master'
+  | 'thread-anomalies';
+
+export type SyntheticDocxVariant =
+  | 'simple-article'
+  | 'complex-article'
+  | 'revisions-and-formatting';
+
 export async function buildSyntheticIdmlBuffer(
-  variant:
-    | 'minimal-valid'
-    | 'two-stories-with-orphan'
-    | 'threaded-story'
-    | 'broken-ref'
-    | 'xxe-attack'
+  variant: SyntheticIdmlVariant
 ): Promise<Buffer> {
   const zip = new JSZip();
 
@@ -107,6 +117,18 @@ export async function buildSyntheticIdmlBuffer(
     return zip.generateAsync({ type: 'nodebuffer' });
   }
 
+  if (variant === 'xxe-late-entity') {
+    const paddingComment = `<!-- ${'A'.repeat(12000)} -->`;
+    zip.file(
+      'designmap.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+${paddingComment}
+<!DOCTYPE late [ <!ENTITY late_xxe SYSTEM "file:///etc/hostname"> ]>
+<Document DOMVersion="19.0" Self="d"/>`
+    );
+    return zip.generateAsync({ type: 'nodebuffer' });
+  }
+
   if (variant === 'minimal-valid') {
     zip.file(
       'designmap.xml',
@@ -161,8 +183,6 @@ export async function buildSyntheticIdmlBuffer(
 </idPkg:Story>`
     );
   } else if (variant === 'two-stories-with-orphan') {
-    // Demonstrates active Story (u310) + active Story (u320) + orphan Story (uc29)
-    // directly guarding against the historical Self="uc29" unused story bug in Section 5.2!
     zip.file(
       'designmap.xml',
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -237,7 +257,6 @@ export async function buildSyntheticIdmlBuffer(
 </idPkg:Story>`
     );
 
-    // Orphan Story uc29: present in Stories/ and designmap.xml, but NO TextFrame references it!
     zip.file(
       'Stories/Story_uc29.xml',
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -308,6 +327,144 @@ export async function buildSyntheticIdmlBuffer(
   </Story>
 </idPkg:Story>`
     );
+  } else if (variant === 'nested-groups-and-master') {
+    zip.file(
+      'designmap.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0" Self="d">
+  <idPkg:Graphic src="Resources/Graphic.xml"/>
+  <idPkg:Fonts src="Resources/Fonts.xml"/>
+  <idPkg:Styles src="Resources/Styles.xml"/>
+  <idPkg:MasterSpread src="MasterSpreads/MasterSpread_u_master_A.xml"/>
+  <idPkg:Spread src="Spreads/Spread_u600.xml"/>
+  <idPkg:Story src="Stories/Story_u_master_folio.xml"/>
+  <idPkg:Story src="Stories/Story_u_grouped.xml"/>
+  <idPkg:Story src="Stories/Story_u_table_unsupported.xml"/>
+</Document>`
+    );
+
+    zip.file(
+      'MasterSpreads/MasterSpread_u_master_A.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:MasterSpread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <MasterSpread Self="u_master_A">
+    <Page Self="mp1" Name="A-Master" GeometricBounds="0 0 841.89 595.28"/>
+    <TextFrame Self="tf_master_folio" ParentStory="u_master_folio" PreviousTextFrame="n" NextTextFrame="n" GeometricBounds="800 48 825 200"/>
+  </MasterSpread>
+</idPkg:MasterSpread>`
+    );
+
+    zip.file(
+      'Spreads/Spread_u600.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Spread Self="u600">
+    <Page Self="p40" Name="40" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28"/>
+    <Group Self="grp_outer">
+      <Group Self="grp_inner">
+        <TextFrame Self="tf_nested_caption" ParentStory="u_grouped" PreviousTextFrame="n" NextTextFrame="n" GeometricBounds="520 60 580 500"/>
+        <Oval Self="oval_nested_photo" ContentType="GraphicType" GeometricBounds="120 60 500 500">
+          <Image Self="img_nested">
+            <Link Self="lnk_nested" LinkResourceURI="file:Links/nested_oval.tif"/>
+          </Image>
+        </Oval>
+      </Group>
+    </Group>
+    <TextFrame Self="tf_table_holder" ParentStory="u_table_unsupported" PreviousTextFrame="n" NextTextFrame="n" GeometricBounds="600 60 780 500"/>
+  </Spread>
+</idPkg:Spread>`
+    );
+
+    zip.file(
+      'Stories/Story_u_master_folio.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u_master_folio" StoryTitle="Kalıp Sayfa Numarası">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange><Content>MİZAN &amp; BELLEK · SAYFA #</Content></CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+    );
+
+    zip.file(
+      'Stories/Story_u_grouped.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u_grouped" StoryTitle="Grup İçi Kutu Metni">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange><Content>İç içe geçmiş iki Group öğesi içindeki TextFrame metni.</Content></CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+    );
+
+    zip.file(
+      'Stories/Story_u_table_unsupported.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u_table_unsupported" StoryTitle="Gömülü Tablo Öyküsü">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange>
+        <Table Self="tbl_1" HeaderRowCount="1" BodyRowCount="2" ColumnCount="2"/>
+        <Content>Tablo içeren karmaşık öykü.</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+    );
+  } else if (variant === 'thread-anomalies') {
+    zip.file(
+      'designmap.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0" Self="d">
+  <idPkg:Styles src="Resources/Styles.xml"/>
+  <idPkg:Spread src="Spreads/Spread_u700.xml"/>
+  <idPkg:Story src="Stories/Story_u710.xml"/>
+  <idPkg:Story src="Stories/Story_u720.xml"/>
+</Document>`
+    );
+
+    zip.file(
+      'Spreads/Spread_u700.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Spread Self="u700">
+    <Page Self="p50" Name="50" AppliedMaster="n" GeometricBounds="0 0 841.89 595.28"/>
+    <!-- Non-reciprocal & duplicate target: both tf_a1 and tf_a2 point NextTextFrame to tf_b, while tf_b has PreviousTextFrame="n" -->
+    <TextFrame Self="tf_a1" ParentStory="u710" PreviousTextFrame="n" NextTextFrame="tf_b" GeometricBounds="50 50 200 250"/>
+    <TextFrame Self="tf_a2" ParentStory="u710" PreviousTextFrame="n" NextTextFrame="tf_b" GeometricBounds="50 260 200 450"/>
+    <TextFrame Self="tf_b" ParentStory="u710" PreviousTextFrame="n" NextTextFrame="n" GeometricBounds="220 50 400 450"/>
+    <!-- Cyclic thread: tf_c1 <-> tf_c2 -->
+    <TextFrame Self="tf_c1" ParentStory="u720" PreviousTextFrame="tf_c2" NextTextFrame="tf_c2" GeometricBounds="420 50 550 250"/>
+    <TextFrame Self="tf_c2" ParentStory="u720" PreviousTextFrame="tf_c1" NextTextFrame="tf_c1" GeometricBounds="420 260 550 450"/>
+  </Spread>
+</idPkg:Spread>`
+    );
+
+    zip.file(
+      'Stories/Story_u710.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u710" StoryTitle="Tutarsız Zincir Öyküsü">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange><Content>Karşılıksız ve çoklu hedef içeren zincir.</Content></CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+    );
+
+    zip.file(
+      'Stories/Story_u720.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u720" StoryTitle="Döngüsel Zincir Öyküsü">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange><Content>Sonsuz döngü içeren zincir.</Content></CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+    );
   } else if (variant === 'broken-ref') {
     zip.file(
       'designmap.xml',
@@ -341,7 +498,7 @@ export async function buildNonIdmlZipBuffer(): Promise<Buffer> {
 }
 
 export async function buildSyntheticDocxBuffer(
-  variant: 'simple-article' | 'complex-article'
+  variant: SyntheticDocxVariant
 ): Promise<Buffer> {
   const zip = new JSZip();
 
@@ -396,8 +553,63 @@ export async function buildSyntheticDocxBuffer(
   </w:body>
 </w:document>`
     );
+  } else if (variant === 'revisions-and-formatting') {
+    zip.file(
+      'word/footnotes.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:id="0" w:type="separator"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>
+  <w:footnote w:id="2">
+    <w:p><w:r><w:t>İkinci dipnot: Arşiv kutusu 7, belge 19.</w:t></w:r></w:p>
+  </w:footnote>
+  <w:footnote w:id="99">
+    <w:p><w:r><w:t>Bağsız (unlinked) dipnot metni — silinmemeli ve raporlanmalıdır.</w:t></w:r></w:p>
+  </w:footnote>
+</w:footnotes>`
+    );
+
+    zip.file(
+      'word/document.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Title"/></w:pPr>
+      <w:r><w:t>Dizgi ve Revizyon Sadakati Denemesi</w:t></w:r>
+    </w:p>
+    <!-- Paragraph with deliberate leading/trailing whitespace that must NOT be trimmed -->
+    <w:p>
+      <w:pPr><w:pStyle w:val="Normal"/></w:pPr>
+      <w:r><w:t xml:space="preserve">   Girintili şiir dizesi ve sonunda iki boşluk  </w:t></w:r>
+    </w:p>
+    <!-- Paragraph with paragraph-level default bold (<w:pPr><w:rPr><w:b/></w:rPr>) and partial run italic -->
+    <w:p>
+      <w:pPr>
+        <w:pStyle w:val="Normal"/>
+        <w:jc w:val="both"/>
+        <w:rPr><w:b/></w:rPr>
+      </w:pPr>
+      <w:r><w:t>Birinci cümle düz run içinde. </w:t></w:r>
+      <w:r><w:rPr><w:i/></w:rPr><w:t>İkinci cümle italik run içinde.</w:t></w:r>
+      <w:r><w:footnoteReference w:id="2"/></w:r>
+    </w:p>
+    <!-- Paragraph with tracked deletion and insertion -->
+    <w:p>
+      <w:pPr><w:pStyle w:val="Normal"/></w:pPr>
+      <w:r><w:t>Bu cümlede </w:t></w:r>
+      <w:del w:id="10" w:author="Baş Editör" w:date="2026-10-20T09:00:00Z">
+        <w:r><w:delText>hatalı eski terim </w:delText></w:r>
+      </w:del>
+      <w:ins w:id="11" w:author="Baş Editör" w:date="2026-10-20T09:01:00Z">
+        <w:r><w:t>doğrulanmış yeni terim </w:t></w:r>
+      </w:ins>
+      <w:r><w:t>kullanılmıştır.</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>`
+    );
   } else {
-    // complex-article: interview + table + footnote + embedded drawing reference + tracked change
+    // complex-article: interview + table + footnote + embedded drawing reference
     zip.file(
       'word/_rels/document.xml.rels',
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -479,7 +691,6 @@ export async function buildSyntheticDocxBuffer(
 }
 
 export function buildSampleSourceProofPdfBuffer(): Buffer {
-  // Minimal valid single-page PDF 1.4 document with visible editorial proof header
   const pdfContent = `%PDF-1.4
 1 0 obj
 << /Type /Catalog /Pages 2 0 R >>
@@ -653,6 +864,7 @@ export function getSampleDesignProfile(): DesignProfile {
         supportCount: 3,
         confidence: null,
         sourceReferences: ['demo-issue-48:p25', 'demo-issue-47:p30'],
+        status: 'sample-only',
       },
       {
         ruleId: 'rule-sample-02',
@@ -664,6 +876,7 @@ export function getSampleDesignProfile(): DesignProfile {
         supportCount: 3,
         confidence: null,
         sourceReferences: ['demo-issue-48:p12', 'demo-issue-48:p24'],
+        status: 'sample-only',
       },
       {
         ruleId: 'rule-sample-03',
@@ -675,6 +888,7 @@ export function getSampleDesignProfile(): DesignProfile {
         supportCount: 2,
         confidence: null,
         sourceReferences: ['demo-issue-48:p12'],
+        status: 'sample-only',
       },
     ],
     archetypes: getSampleArchetypes(),

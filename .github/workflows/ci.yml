@@ -1,0 +1,33 @@
+name: FolioWeave Studio CI
+
+on:
+  push:
+    branches: ['*']
+  pull_request:
+    branches: ['*']
+
+jobs:
+  verify:
+    name: Typecheck, Unit/Contract Tests & Production Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies deterministically
+        run: npm ci
+
+      - name: Run TypeScript typecheck (lint)
+        run: npm run lint
+
+      - name: Run deterministic unit, security & contract tests
+        run: npm test
+
+      - name: Build production frontend bundle
+        run: npm run build

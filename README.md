@@ -1,44 +1,48 @@
-# FolioWeave Studio (Faz A — Yapısal Denetçi, DOCX Ayrıştırıcı ve Sayı Planlayıcı)
+# FolioWeave Studio (Faz A & A.5 — Yapısal Denetçi, DOCX Ayrıştırıcı, Sayı Planlayıcı ve Gerçek Belge Güvenilirliği)
 
 **FolioWeave Studio**, dergi tasarım ekiplerinin geçmiş InDesign (`.idml`) sayılarından yapısal mizanpaj kalıplarını incelemesini, yeni sayı için gelen Word (`.docx`) yazmalarını kayıp muhasebesiyle ayrıştırmasını ve şema doğrulamalı bir sayı planı (`VersionedIssuePlan`) hazırlamasını sağlayan editoryal üretim çalışma alanıdır.
 
 ---
 
-## 1. Faz A Kapsamında Gerçekten Uygulanan Özellikler
+## 1. Faz A & A.5 Kapsamında Gerçekten Uygulanan Özellikler
 
+- **Güçlendirilmiş ZIP ve XML Güvenlik Katmanı (`packages/idml-core`, `packages/docx-core`)**:
+  - **Ön-Açılım (Pre-Decompression) Ham ZIP Merkezi Dizin Denetimi**: `JSZip.loadAsync` çağrılmadan önce ham ZIP Merkezi Dizin (Central Directory `0x06054b50` ve `0x02014b50`) başlıklarını tarayarak Zip-Slip yol aşımı (`..`, `.`, `/`, `\`), girdi sayısı sınırı, tekil/toplam açılmış boyut sınırı ve aşırı sıkıştırma oranı (Zip-Bomb) kontrollerini bellek tahsisi öncesinde uygular.
+  - **`checkCRC32: false` + Sınırlandırılmış Akış (Bounded Stream) Açılımı**: `JSZip.loadAsync(buffer, { checkCRC32: false })` ile erken tam açılımı engeller; her girdiyi `internalStream('nodebuffer')` üzerinden parça parça açarken anlık boyut ve sıkıştırma oranını denetler.
+  - **Tam Belge XML DTD / XXE Taraması**: 8192 bayt ötesinde yer alsa bile tüm `.xml` ve `.rels` içeriklerinde `<!DOCTYPE`, `<!ENTITY`, `<!ELEMENT` ve `<!ATTLIST` bildirimlerini reddeder.
 - **Gerçek `.idml` ZIP/XML Yapısal Denetçisi (`packages/idml-core`)**:
   - `designmap.xml`, `Spreads/*.xml`, `MasterSpreads/*.xml`, `Stories/*.xml`, `Resources/Styles.xml`, `Resources/Graphic.xml` ve `Resources/Fonts.xml` bileşenlerini ayrıştırır.
-  - Görünür `TextFrame` nesnelerinin `ParentStory` bağlantılarını çözer; hiçbir çerçeve tarafından referans alınmayan öyküleri (`Self="uc29"` vb.) **Yetim Öykü (`ORPHAN_STORY`)** olarak işaretler.
-  - Kırık `ParentStory` referanslarını (`DANGLING_PARENT_STORY`), kırık metin zincirlerini (`BROKEN_THREAD_LINK`) ve metin zinciri döngülerini (`THREAD_CYCLE_DETECTED`) yakalar.
-  - Zip-Slip dizin aşımı, aşırı sıkıştırma oranı (Zip-Bomb) ve XML `<!DOCTYPE` / `<!ENTITY` (XXE) saldırılarını reddeder.
+  - **İç İçe Grup (`<Group>`) Çerçeve Taraması**: `<Spread>`, `<Page>` ve iç içe geçmiş `<Group>` öğeleri altındaki `<TextFrame>`, `<Rectangle>`, `<Oval>` ve `<Polygon>` çerçevelerini özyinelemeli olarak bulur; `parentGroupId`, `nestingDepth` ve `resolutionConfidence` alanlarını kaydeder.
+  - **Belge Forması (`document-spread`) vs. Kalıp Sayfa (`master-spread`) Ayrımı**: Yalnızca `MasterSpreads/*` üzerinde referans alınan öyküleri `storyContext: 'master-spread-only'` (`isActive: false`, `MASTER_SPREAD_ONLY_STORY`) olarak işaretler; hiçbir çerçevede kullanılmayan öyküleri (`Self="uc29"` vb.) **Yetim Öykü (`ORPHAN_STORY`)** olarak ayırır.
+  - **Tam Metin Zinciri (Thread) Doğrulaması**: Kırık (`BROKEN_THREAD_LINK`), karşılıksız (`NON_RECIPROCAL_THREAD`), çoklu hedefli (`DUPLICATE_THREAD_TARGET`) ve döngüsel (`THREAD_CYCLE_DETECTED`) metin zincirlerini tespit eder; güvenli düzenlenebilir olmayan öyküleri `editSafety: 'unsupported-read-only'` olarak işaretleyip `validateStoryTarget` içinde koruma altına alır.
 - **Gerçek `.docx` İçerik ve Kayıp Muhasebesi Ayrıştırıcısı (`packages/docx-core`)**:
-  - `word/document.xml`, `word/footnotes.xml` ve `word/_rels/document.xml.rels` dosyalarını belge sırasını (`block-1`, `block-2`, ...) bozmadan ayrıştırır.
-  - Başlık, altbaşlık, yazar künyesi (byline), spot (lead), ara başlıklar, alıntılar, tablolar, dipnotlar ve gömülü görsel referanslarını çıkarır; sessiz metin silme veya yeniden yazma yapmaz.
-- **Sürüm Kontrollü Sayı Planlayıcı (`packages/issue-planner`)**:
-  - Makale seçimi, sıralama, kilitleme, mizanpaj arketipi ataması, aktif IDML öykü eşleştirmesi (yetim öyküleri reddeder) ve sezgisel sayfa aralığı tahmini (`heuristic-unmeasured`).
-  - `expectedVersion` ile optimistik eşzamanlılık kontrolü ve JSON dışa aktarım.
-- **Üç Sütunlu Mizanpaj Çalışma Alanı**:
-  - Sol: Forma, sayfa ve öykü ağacı.
-  - Orta: Kullanıcı tarafından sağlanan gerçek **Kaynak PDF Provası** veya açıkça etiketlenmiş **Yaklaşık Yapısal IDML Önizlemesi (SVG)**.
-  - Sağ: Seçili çerçeve/öykü denetçisi, deterministik `EditOperation` semantik doğrulayıcısı ve isteğe bağlı (opt-in) sunucu taraflı Gemini arketip önerici.
+  - Kaynak metin boşluklarını (`xml:space="preserve"` dahil) sessizce kırpmadan (`.trim()` uygulamadan) ve paragraf sırasını (`block-1`, `block-2`, ...) bozmadan korur.
+  - **İzlenen Değişiklikler (Track Changes `w:ins` / `w:del`)**: Silinen metinleri (`w:delText`) asla ana paragraf metnine karıştırmaz; ekleme ve silmeleri yazar/tarih bilgisiyle `segment.revisions` altında ayrı ayrı raporlar.
+  - **Çift Yönlü Dipnot Bağlantısı ve Bağsız Dipnot Muhasebesi**: Gövde paragraflarında `referencedFootnoteIds`, dipnot bloklarında `footnoteId` ve `parentBlockId` bağlantılarını kurar; `word/footnotes.xml` içindeki referanssız dipnotları kaybetmeden `unlinkedFootnotesCount` ile raporlar.
+  - **Paragraf vs. Run Biçimlendirme Ayrımı**: Paragraf düzeyi varsayılan biçimlendirmeyi (`<w:pPr><w:rPr>`) `paragraphFormatting` altında tutar; satır içi kısmi biçimlendirmeyle (`inlineFormatting.isPartialRunFormatting`) karıştırmaz.
+- **Örnek Veri Kirliliğinden Arındırılmış Proje Başlatma (`src/server/repository.ts`)**:
+  - Yeni oluşturulan gerçek kullanıcı projeleri (`isSampleData: false`) tamamen boş bir `DesignProfile` (`rules: []`, `archetypes: []`, `pageDimensionsMm: null`) ile başlar; sentetik örnek derginin kuralları veya arketipleri gerçek projelere asla kopyalanmaz.
 
-## 2. Henüz Desteklenmeyen (Gelecek Fazlara Bırakılan) Özellikler
+---
 
-- **Faz B**: 3–5 sayıdan başlayarak 50 sayılık arşiv üzerinde otomatik Tasarım DNA'sı kümelemesi ve arketip çıkarımı.
-- **Faz C**: Kısıt çözücü (CP-SAT / sezgisel optimizasyon) ile tam otomatik 20 makaleli sayı yerleşimi.
-- **Faz D**: Yerel Adobe InDesign UXP / ExtendScript köprüsü, gerçek `.indd` üretimi, gerçek satır taşması (overset) ölçümü ve yerel PDF provası.
-- **Faz E**: `@modelcontextprotocol/server` (MCP v2) üzerinden Codex / Claude Code / Antigravity doğrudan araç entegrasyonu.
+## 2. Güvenlik ve Dağıtım Sınırları (Önemli)
 
-## 3. Çalıştırma ve Test Komutları
+- **Tek Kullanıcılı Özel Geliştirme Kapsamı**: Bu uygulama şu anda **kimlik doğrulama (authentication) içermez** ve dosyaları sunucu belleğinde **geçici (`ephemeral-in-memory`)** olarak tutar.
+- **Genel İnternete Açılmamalıdır**: Kimlik doğrulama, yetkilendirme ve kalıcı şifreli depolama eklenmeden çok kullanıcılı veya herkese açık (public) bir ortamda dağıtılmamalıdır.
+- **Gizlilik ve Git Hijyeni**: Yayımlanmamış gerçek `.docx` yazmaları, ticari dergi `.indd`/`.idml` arşivleri, lisanslı fontlar ve API anahtarları asla Git geçmişine eklenmemelidir.
+
+---
+
+## 3. Çalıştırma, Doğrulama ve Yerel Gerçek Arşiv Testi
 
 ```bash
 # Bağımlılıkları yükle
-npm install
+npm ci
 
 # Geliştirme sunucusunu başlat (http://localhost:3000)
 npm run dev
 
-# Otomatik birim ve sözleşme testlerini çalıştır
+# Otomatik birim, güvenlik ve sözleşme testlerini çalıştır
 npm test
 
 # TypeScript tip kontrolü
@@ -48,15 +52,7 @@ npm run lint
 npm run build
 ```
 
-## 4. Özel GitHub Deposu (Private Repo) İki Yönlü Senkronizasyon Adımları
-
-1. **AI Studio -> GitHub İlk Gönderim**:
-   - Google AI Studio üst barındaki **Settings -> GitHub** menüsünü açın.
-   - Yeni bir **Private (Özel)** GitHub deposu oluşturun veya mevcut özel deponuzu bağlayın ve Faz A kodunu `main` dalına gönderin.
-2. **Codex / Yerel Geliştirme**:
-   - Depoyu yerel ortamınıza klonlayın, `feat/phase-b-design-dna` gibi özellik dallarında çalışın.
-   - Gerçek dergi `.indd`/`.idml` arşivlerini veya yayınlanmamış `.docx` yazmalarını Git geçmişine **eklemeyin** (`.gitignore` bunları dışlar).
-   - Her PR öncesinde `npm test` ve `npm run lint` komutlarının geçtiğini doğrulayın ve `main` dalına birleştirin (merge).
-3. **GitHub -> AI Studio Geri Çekme (Pull/Sync)**:
-   - GitHub `main` dalında birleştirilen değişiklikleri AI Studio'ya almak için **AI Studio Settings -> GitHub -> Pull / Sync** düğmesini kullanın.
-   - Çakışma (diff) ekranını inceleyerek yerel değişikliklerin üzerine yanlışlıkla yazılmadığından emin olun.
+### Yerel Özel Dergi Arşivi ile Test (`tests/fixtures/local-private/`)
+Gerçek dergi `.idml` ve `.docx` dosyalarınızı Git'e eklemeden yerel olarak test etmek için:
+1. Dosyalarınızı `tests/fixtures/local-private/` dizinine kopyalayın (bu dizin `.gitignore` tarafından dışlanmıştır).
+2. `npm test` komutunu çalıştırın (`tests/local-corpus.test.ts` bu dizindeki tüm `.idml` ve `.docx` dosyalarını özel metinleri terminale yazdırmadan yapısal olarak denetler).

@@ -403,20 +403,42 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                             </td>
                             <td className="py-2.5 px-2.5 align-top whitespace-nowrap">
                               {story.isActive ? (
-                                <span className="inline-flex items-center gap-1 text-[#16A34A] font-medium">
-                                  <CheckCircle2 className="w-3.5 h-3.5" />
-                                  Aktif
-                                </span>
+                                <div className="space-y-0.5">
+                                  <span className="inline-flex items-center gap-1 text-[#16A34A] font-medium">
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    Aktif
+                                  </span>
+                                  <div className="text-[11px] font-mono text-[#57534E]">
+                                    {story.editSafety}
+                                  </div>
+                                </div>
+                              ) : story.storyContext === 'master-spread-only' ? (
+                                <div className="space-y-0.5">
+                                  <span className="inline-flex items-center gap-1 text-[#1E3A8A] font-medium">
+                                    <AlertTriangle className="w-3.5 h-3.5" />
+                                    MasterSpread (Kalıp)
+                                  </span>
+                                  <div className="text-[11px] font-mono text-[#78716C]">
+                                    {story.editSafety}
+                                  </div>
+                                </div>
                               ) : (
-                                <span className="inline-flex items-center gap-1 text-[#B45309] font-medium">
-                                  <AlertTriangle className="w-3.5 h-3.5" />
-                                  Yetim (Orphan)
-                                </span>
+                                <div className="space-y-0.5">
+                                  <span className="inline-flex items-center gap-1 text-[#B45309] font-medium">
+                                    <AlertTriangle className="w-3.5 h-3.5" />
+                                    Yetim (Orphan)
+                                  </span>
+                                  <div className="text-[11px] font-mono text-[#78716C]">
+                                    {story.editSafety}
+                                  </div>
+                                </div>
                               )}
                             </td>
                             <td className="py-2.5 px-2.5 font-mono tabular-nums text-[#44403C] align-top whitespace-nowrap">
                               {story.referencedByFrameIds.length > 0
                                 ? story.referencedByFrameIds.join(' -> ')
+                                : story.referencedByMasterFrameIds?.length > 0
+                                ? `Master: ${story.referencedByMasterFrameIds.join(' -> ')}`
                                 : 'Bağlı değil'}
                             </td>
                             <td className="py-2.5 px-2.5 font-mono tabular-nums text-right text-[#44403C] align-top whitespace-nowrap">
@@ -456,9 +478,14 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                         <tr key={tf.frameId} className="hover:bg-[#FBF9F5]">
                           <td className="py-2.5 px-3 font-mono tabular-nums font-semibold text-[#1C1917]">
                             {tf.frameId}
+                            {tf.nestingDepth > 0 && (
+                              <div className="text-[11px] font-normal text-[#9A3412]">
+                                Grup: {tf.parentGroupId} (Derinlik: {tf.nestingDepth})
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 font-mono tabular-nums text-[#44403C]">
-                            {tf.spreadId} · Sayfa {tf.pageName ?? '-'}
+                            {tf.spreadId} ({tf.spreadType === 'master-spread' ? 'Master' : 'Belge'}) · Sayfa {tf.pageName ?? '-'}
                           </td>
                           <td className="py-2.5 px-3 font-mono tabular-nums">
                             {tf.parentStoryId ? (

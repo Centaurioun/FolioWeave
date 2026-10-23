@@ -13,6 +13,7 @@ import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import {
   applyIssuePlanUpdate,
   estimateHeuristicPageRange,
+  UNASSIGNED_ARCHETYPE_ID,
   validateIssuePlanProposal,
 } from '../packages/issue-planner/src/index.ts';
 import {
@@ -26,6 +27,7 @@ import {
   buildSyntheticIdmlBuffer,
   getSampleArchetypes,
 } from '../packages/fixtures/src/index.ts';
+import { projectRepository } from '../src/server/repository.ts';
 
 test('1. Importing a well-formed non-IDML ZIP is rejected with an actionable reason', async () => {
   const nonIdmlBuffer = await buildNonIdmlZipBuffer();
@@ -69,8 +71,13 @@ test('2 & 4. Parsing IDML with active stories and orphan Story (Self="uc29") dis
   const storyUc29 = report.stories.find((s) => s.storyId === 'uc29');
 
   assert.ok(storyU310?.isActive, 'Story u310 must be active');
+  assert.equal(storyU310?.storyContext, 'document-active');
+  assert.equal(storyU310?.editSafety, 'safe-editable');
+
   assert.ok(storyU320?.isActive, 'Story u320 must be active');
   assert.equal(storyUc29?.isActive, false, 'Story uc29 must be marked as orphan (inactive)');
+  assert.equal(storyUc29?.storyContext, 'orphan');
+  assert.equal(storyUc29?.editSafety, 'unsupported-read-only');
 
   const orphanFinding = report.findings.find(
     (f) => f.code === 'ORPHAN_STORY' && f.targetId === 'uc29'
@@ -183,6 +190,8 @@ test('5 & 6. Importing DOCX preserves paragraph/source-block order, source hash,
 
   const footnoteSeg = complexArticle.segments.find((s) => s.role === 'footnote');
   assert.ok(footnoteSeg, 'Footnote segment must be extracted');
+  assert.equal(footnoteSeg.footnoteId, '1');
+  assert.equal(footnoteSeg.parentBlockId, 'block-3');
   assert.match(footnoteSeg.text, /İstanbul Matbaacılık Tarihi Arşivi/);
 });
 
@@ -272,7 +281,6 @@ test('7 & 11. Issue plan validation rejects unknown objects, orphan stories, and
   assert.equal(updatedOnce.plan.version, 2);
 
   assert.throws(() => {
-    // Attempt update with stale expectedVersion = 1
     applyIssuePlanUpdate(
       updatedOnce.plan,
       1,
@@ -312,32 +320,95 @@ test('8 & 9. Missing API key does not block deterministic inspection; unsupporte
   assert.equal(dryRes.artifacts[0].kind, 'report');
 });
 
-test('10. ZIP path traversal (Zip-Slip) and external XML entity payloads (XXE) are rejected', async () => {
-  // 1. Zip-Slip path traversal test
+test('10. Phase A.5 Task 1: ZIP path traversal, high-ratio ZIP bomb, per-entry size limits, and late XML DTD/ENTITY (>8KB) are rejected', async () => {
+  // 1. Zip-Slip path traversal rejected at Central Directory / unsafeOriginalName level
   const zipSlip = new JSZip();
-  const rawSlipBuffer = await zipSlip.generateAsync({ type: 'nodebuffer' });
-  // Create a zip with '../evil.xml' by manipulating JSZip files map
-  const slipZip = await JSZip.loadAsync(rawSlipBuffer);
-  slipZip.file('../evil.xml', '<Document/>');
-  const maliciousZipBuf = await slipZip.generateAsync({ type: 'nodebuffer' });
+  zipSlip.file('designmap.xml', '<Document DOMVersion="19.0" Self="d"/>');
+  const validBuf = await zipSlip.generateAsync({ type: 'nodebuffer' });
+  // Mutate the raw filename in Central Directory and Local File Header from "designmap.xml" (13 chars) to "../evil_x.xml" (13 chars)
+  const mutatedSlipBuf = Buffer.from(validBuf);
+  const targetStr = 'designmap.xml';
+  const replacementStr = '../evil_x.xml';
+  let idx = mutatedSlipBuf.indexOf(targetStr);
+  while (idx !== -1) {
+    mutatedSlipBuf.write(replacementStr, idx, 'utf8');
+    idx = mutatedSlipBuf.indexOf(targetStr, idx + replacementStr.length);
+  }
 
   await assert.rejects(
     async () => {
-      await inspectIdmlBuffer(maliciousZipBuf, {
-        fileId: 'slip-1',
+      await inspectIdmlBuffer(mutatedSlipBuf, {
+        fileId: 'slip-raw',
         fileName: 'zip-slip.idml',
       });
     },
     /GUVENSIZ_ARSIV_YOLU/
   );
 
-  // 2. XXE / DOCTYPE entity expansion test
+  // 2. High compression ratio (Zip-Bomb) rejected pre-allocation / during streaming
+  const bombZip = new JSZip();
+  bombZip.file('designmap.xml', '<Document DOMVersion="19.0" Self="d"/>');
+  // 400 KB of repeated 'A' compresses to < 1 KB (ratio > 300:1)
+  bombZip.file('Stories/Story_bomb.xml', `<Story Self="b">${'A'.repeat(400_000)}</Story>`, {
+    compression: 'DEFLATE',
+  });
+  const bombBuf = await bombZip.generateAsync({ type: 'nodebuffer' });
+
+  await assert.rejects(
+    async () => {
+      await inspectIdmlBuffer(bombBuf, {
+        fileId: 'bomb-1',
+        fileName: 'bomb.idml',
+        maxCompressionRatio: 50,
+      });
+    },
+    /ZIP_BOMBASI_TESPITI/
+  );
+
+  // 3. Per-entry uncompressed size limit enforced
+  await assert.rejects(
+    async () => {
+      await inspectIdmlBuffer(bombBuf, {
+        fileId: 'oversize-entry-1',
+        fileName: 'oversize.idml',
+        maxCompressionRatio: 5000,
+        maxSingleEntryUncompressedBytes: 100_000,
+      });
+    },
+    /GIRIS_ACILMIS_BOYUT_ASILDI/
+  );
+
+  // 4. Max entry count enforced
+  await assert.rejects(
+    async () => {
+      await inspectIdmlBuffer(validBuf, {
+        fileId: 'max-entries-1',
+        fileName: 'entries.idml',
+        maxEntries: 0,
+      });
+    },
+    /GIRIS_SINIRI_ASILDI/
+  );
+
+  // 5. Early XXE / DOCTYPE entity expansion test
   const xxeBuf = await buildSyntheticIdmlBuffer('xxe-attack');
   await assert.rejects(
     async () => {
       await inspectIdmlBuffer(xxeBuf, {
         fileId: 'xxe-1',
         fileName: 'xxe.idml',
+      });
+    },
+    /GUVENLIK_IHLALI_XXE/
+  );
+
+  // 6. Late XXE / DOCTYPE declaration beyond 8192 bytes ( after 12,000 bytes of padding)
+  const lateXxeBuf = await buildSyntheticIdmlBuffer('xxe-late-entity');
+  await assert.rejects(
+    async () => {
+      await inspectIdmlBuffer(lateXxeBuf, {
+        fileId: 'xxe-late',
+        fileName: 'xxe-late.idml',
       });
     },
     /GUVENLIK_IHLALI_XXE/
@@ -358,6 +429,291 @@ test('12. Threaded Story across multiple TextFrames and spreads resolves all lin
 
   const story = report.stories[0];
   assert.equal(story.storyId, 'u500');
+  assert.equal(story.editSafety, 'safe-editable');
   assert.deepEqual(story.referencedByFrameIds, ['tf_chain_1', 'tf_chain_2', 'tf_chain_3']);
   assert.deepEqual(story.referencedOnSpreadIds, ['u401', 'u402']);
+});
+
+test('13. Phase A.5 Task 2: DOCX parser preserves untrimmed whitespace, separates tracked insertions/deletions, links footnotes bidirectionally, and distinguishes paragraph vs inline formatting', async () => {
+  const buf = await buildSyntheticDocxBuffer('revisions-and-formatting');
+  const article = await parseDocxBuffer(buf, {
+    articleId: 'art-rev',
+    sourceFileId: 'file-rev',
+    fileName: 'revisions-and-formatting.docx',
+  });
+
+  // Block 2: Preserves exact leading and trailing whitespace without .trim()
+  const whitespaceBlock = article.segments.find((s) => s.sourceBlockId === 'block-2');
+  assert.ok(whitespaceBlock);
+  assert.equal(
+    whitespaceBlock.text,
+    '   Girintili şiir dizesi ve sonunda iki boşluk  ',
+    'Leading and trailing spaces in <w:t xml:space="preserve"> must be preserved verbatim'
+  );
+
+  // Block 3: Paragraph-level default bold (<w:pPr><w:rPr><w:b/></w:rPr>) vs partial run italic
+  const paraFmtBlock = article.segments.find((s) => s.sourceBlockId === 'block-3');
+  assert.ok(paraFmtBlock);
+  assert.equal(paraFmtBlock.paragraphFormatting?.alignment, 'both');
+  assert.equal(
+    paraFmtBlock.paragraphFormatting?.hasParagraphDefaultBold,
+    true,
+    'Paragraph-level default bold must be recorded in paragraphFormatting'
+  );
+  assert.equal(
+    paraFmtBlock.inlineFormatting.hasBold,
+    false,
+    'Paragraph-level default bold must NOT be misrepresented as inline run bold'
+  );
+  assert.equal(paraFmtBlock.inlineFormatting.hasItalic, true);
+  assert.equal(
+    paraFmtBlock.inlineFormatting.isPartialRunFormatting,
+    true,
+    'Only 1 of 2 text runs is italic, so isPartialRunFormatting must be true'
+  );
+  assert.deepEqual(paraFmtBlock.referencedFootnoteIds, ['2']);
+
+  // Block 4: Linked footnote #2 must point back to parentBlockId = 'block-3'
+  const linkedFootnote = article.segments.find(
+    (s) => s.role === 'footnote' && s.footnoteId === '2'
+  );
+  assert.ok(linkedFootnote);
+  assert.equal(linkedFootnote.parentBlockId, 'block-3');
+  assert.match(linkedFootnote.text, /Arşiv kutusu 7/);
+
+  // Block 5: Tracked deletion (<w:delText>) and insertion (<w:ins>) must NOT fuse deleted text into clean text
+  const revBlock = article.segments.find((s) => s.sourceBlockId === 'block-5');
+  assert.ok(revBlock);
+  assert.equal(
+    revBlock.text,
+    'Bu cümlede doğrulanmış yeni terim kullanılmıştır.',
+    'Deleted text ("hatalı eski terim ") must never be concatenated into the paragraph text'
+  );
+  assert.equal(revBlock.preservationStatus, 'review-required');
+  assert.equal(revBlock.revisions.length, 2);
+  const delRev = revBlock.revisions.find((r) => r.type === 'deletion');
+  const insRev = revBlock.revisions.find((r) => r.type === 'insertion');
+  assert.equal(delRev?.text, 'hatalı eski terim ');
+  assert.equal(delRev?.author, 'Baş Editör');
+  assert.equal(insRev?.text, 'doğrulanmış yeni terim ');
+
+  // Unreferenced footnote #99 must be accounted for, not silently dropped
+  assert.equal(article.lossAccounting.unlinkedFootnotesCount, 1);
+  assert.equal(article.lossAccounting.trackedInsertionsCount, 1);
+  assert.equal(article.lossAccounting.trackedDeletionsCount, 1);
+  const unlinkedFn = article.segments.find(
+    (s) => s.role === 'footnote' && s.footnoteId === '99'
+  );
+  assert.ok(unlinkedFn, 'Unlinked footnote #99 must be preserved in segments for review');
+  assert.equal(unlinkedFn.parentBlockId, null);
+});
+
+test('14. Phase A.5 Task 3: IDML parser traverses nested Groups, separates MasterSpread stories from document active stories, and detects thread anomalies', async () => {
+  const nestedBuf = await buildSyntheticIdmlBuffer('nested-groups-and-master');
+  const nestedReport = await inspectIdmlBuffer(nestedBuf, {
+    fileId: 'file-nested',
+    fileName: 'nested-groups-and-master.idml',
+  });
+
+  // 1. Nested Group frames discovered
+  assert.equal(nestedReport.counts.nestedGroupFrames, 2);
+  const nestedTf = nestedReport.textFrames.find((tf) => tf.frameId === 'tf_nested_caption');
+  assert.ok(nestedTf, 'Must discover TextFrame inside nested <Group>');
+  assert.equal(nestedTf.nestingDepth, 2);
+  assert.equal(nestedTf.parentGroupId, 'grp_inner');
+  assert.equal(nestedTf.resolutionConfidence, 'nested-group-approximate');
+
+  const nestedOval = nestedReport.imageFrames.find((im) => im.frameId === 'oval_nested_photo');
+  assert.ok(nestedOval, 'Must discover Oval graphic frame inside nested <Group>');
+  assert.equal(nestedOval.nestingDepth, 2);
+
+  // 2. MasterSpread story vs Document-Spread story distinction
+  const masterStory = nestedReport.stories.find((s) => s.storyId === 'u_master_folio');
+  assert.ok(masterStory);
+  assert.equal(
+    masterStory.isActive,
+    false,
+    'Master-spread story must NOT be marked as an active document story'
+  );
+  assert.equal(masterStory.storyContext, 'master-spread-only');
+  assert.equal(masterStory.editSafety, 'unsupported-read-only');
+  assert.deepEqual(masterStory.referencedByMasterFrameIds, ['tf_master_folio']);
+  assert.ok(
+    nestedReport.findings.some(
+      (f) => f.code === 'MASTER_SPREAD_ONLY_STORY' && f.targetId === 'u_master_folio'
+    )
+  );
+
+  // 3. Story with unsupported construct (Table) is marked unsupported-read-only, NOT safe-editable
+  const tableStory = nestedReport.stories.find((s) => s.storyId === 'u_table_unsupported');
+  assert.ok(tableStory);
+  assert.equal(tableStory.isActive, true);
+  assert.equal(
+    tableStory.editSafety,
+    'unsupported-read-only',
+    'Story containing unsupported constructs must not be classified as safe-editable'
+  );
+
+  // Verify validateStoryTarget blocks both master-spread-only and unsupported-read-only stories
+  const docContext = {
+    fingerprint: nestedReport.documentFingerprint,
+    activeStoryIds: new Set(nestedReport.stories.filter((s) => s.isActive).map((s) => s.storyId)),
+    orphanStoryIds: new Set(
+      nestedReport.stories.filter((s) => s.storyContext === 'orphan').map((s) => s.storyId)
+    ),
+    masterOnlyStoryIds: new Set(
+      nestedReport.stories
+        .filter((s) => s.storyContext === 'master-spread-only')
+        .map((s) => s.storyId)
+    ),
+    unsupportedStoryIds: new Set(
+      nestedReport.stories
+        .filter((s) => s.editSafety === 'unsupported-read-only')
+        .map((s) => s.storyId)
+    ),
+    knownFrameIds: new Set(nestedReport.textFrames.map((f) => f.frameId)),
+    knownArchetypeIds: new Set<string>(),
+    approvedOperationIds: new Set(['op-master', 'op-table']),
+  };
+
+  assert.throws(
+    () =>
+      validateStoryTarget(
+        {
+          schemaVersion: SCHEMA_VERSION,
+          operationId: 'op-master',
+          documentFingerprint: nestedReport.documentFingerprint,
+          operation: 'replace_story_content',
+          target: { storyId: 'u_master_folio' },
+          bindingState: 'confirmed',
+          preconditions: [],
+          preserve: [],
+          requiresApproval: true,
+        },
+        docContext
+      ),
+    /MASTER_SPREAD_OYKUSU_HEDEFLENDI/
+  );
+
+  assert.throws(
+    () =>
+      validateStoryTarget(
+        {
+          schemaVersion: SCHEMA_VERSION,
+          operationId: 'op-table',
+          documentFingerprint: nestedReport.documentFingerprint,
+          operation: 'replace_story_content',
+          target: { storyId: 'u_table_unsupported' },
+          bindingState: 'confirmed',
+          preconditions: [],
+          preserve: [],
+          requiresApproval: true,
+        },
+        docContext
+      ),
+    /DESTEKLENMEYEN_YAPI_KORUMASI/
+  );
+
+  // 4. Thread anomalies (non-reciprocal, duplicate target, cycle)
+  const anomalyBuf = await buildSyntheticIdmlBuffer('thread-anomalies');
+  const anomalyReport = await inspectIdmlBuffer(anomalyBuf, {
+    fileId: 'file-anomaly',
+    fileName: 'thread-anomalies.idml',
+  });
+
+  assert.equal(anomalyReport.status, 'partially-parsed');
+  assert.ok(
+    anomalyReport.findings.some((f) => f.code === 'NON_RECIPROCAL_THREAD'),
+    'Must detect non-reciprocal thread link'
+  );
+  assert.ok(
+    anomalyReport.findings.some((f) => f.code === 'DUPLICATE_THREAD_TARGET'),
+    'Must detect duplicate NextTextFrame target'
+  );
+  assert.ok(
+    anomalyReport.findings.some((f) => f.code === 'THREAD_CYCLE_DETECTED'),
+    'Must detect cyclic thread'
+  );
+
+  for (const st of anomalyReport.stories) {
+    assert.equal(
+      st.editSafety,
+      'unsupported-read-only',
+      `Story ${st.storyId} with broken/cyclic threading must be marked unsupported-read-only`
+    );
+  }
+});
+
+test('15. Phase A.5 Task 4: Newly created user projects have a genuinely empty DesignProfile with zero sample-data contamination', async () => {
+  await projectRepository.ensureInitialized();
+
+  // Demo project retains explicit sample-only profile
+  const demoSnap = projectRepository.getWorkspaceSnapshot('project-demo-mizan');
+  assert.ok(demoSnap);
+  assert.equal(demoSnap.project.isSampleData, true);
+  assert.equal(demoSnap.designProfile.isSampleData, true);
+  assert.ok(demoSnap.designProfile.rules.length > 0);
+  assert.ok(demoSnap.designProfile.archetypes.length > 0);
+  assert.ok(demoSnap.designProfile.rules.every((r) => r.status === 'sample-only'));
+  assert.ok(demoSnap.designProfile.archetypes.every((a) => a.status === 'sample-only'));
+
+  // Create a clean real project
+  const cleanProj = projectRepository.createProject({
+    name: 'Yeni Gerçek Dergi Projesi',
+    publicationTitle: 'Kıyı Edebiyat',
+    issnOrCode: 'ISSN 1300-9999',
+  });
+  assert.equal(cleanProj.isSampleData, false);
+
+  const cleanSnap = projectRepository.getWorkspaceSnapshot(cleanProj.projectId);
+  assert.ok(cleanSnap);
+  assert.equal(cleanSnap.designProfile.isSampleData, false);
+  assert.equal(cleanSnap.designProfile.pageDimensionsMm, null);
+  assert.equal(cleanSnap.designProfile.globalTokens.primaryBodySizePt, null);
+  assert.equal(cleanSnap.designProfile.globalTokens.primaryLeadingPt, null);
+  assert.deepEqual(cleanSnap.designProfile.globalTokens.fontFamilies, []);
+  assert.deepEqual(cleanSnap.designProfile.rules, []);
+  assert.deepEqual(cleanSnap.designProfile.archetypes, []);
+  assert.deepEqual(cleanSnap.archetypes, []);
+
+  // Verify clean project can still validate an IssuePlan using UNASSIGNED_ARCHETYPE_ID
+  const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+  const ingested = await projectRepository.ingestBuffer(
+    cleanProj.projectId,
+    'gercek_yazma.docx',
+    docxBuf,
+    false
+  );
+  assert.ok(ingested.article);
+
+  const cleanContext = projectRepository.getValidationContextForProject(cleanProj.projectId);
+  assert.equal(cleanContext.knownArchetypeIds.size, 0);
+
+  const cleanPlan = cleanSnap.issuePlans[0];
+  const updatedCleanPlan = applyIssuePlanUpdate(
+    cleanPlan,
+    1,
+    {
+      articles: [
+        {
+          articleId: ingested.article.articleId,
+          position: 1,
+          sectionLabel: 'Deneme',
+          archetypeCandidates: [UNASSIGNED_ARCHETYPE_ID],
+          estimatedPages: estimateHeuristicPageRange(ingested.article),
+          targetIssueFileId: null,
+          targetStoryId: null,
+          bindingStatus: 'unassigned',
+          locked: false,
+          reviewRequired: true,
+        },
+      ],
+    },
+    cleanContext
+  );
+  assert.equal(updatedCleanPlan.plan.version, 2);
+  assert.ok(
+    updatedCleanPlan.warnings.some((w) => w.includes(UNASSIGNED_ARCHETYPE_ID)),
+    'Must emit a transparent warning when unassigned-archetype is used in a clean project'
+  );
 });

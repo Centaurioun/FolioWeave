@@ -1,7 +1,7 @@
 {
   "name": "folioweave-studio",
   "private": true,
-  "version": "0.1.0-phase-a",
+  "version": "0.1.5-phase-a5",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/core.test.ts"
+    "test": "tsx --test tests/core.test.ts tests/local-corpus.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

@@ -20,12 +20,31 @@ export interface IdmlParseOptions {
   isSampleData?: boolean;
   maxCompressedBytes?: number;
   maxUncompressedBytes?: number;
+  maxSingleEntryUncompressedBytes?: number;
   maxEntries?: number;
   maxCompressionRatio?: number;
 }
 
+export interface ZipSecurityLimits {
+  archiveLabel: 'IDML' | 'DOCX';
+  maxCompressedBytes: number;
+  maxUncompressedBytes: number;
+  maxSingleEntryUncompressedBytes: number;
+  maxEntries: number;
+  maxCompressionRatio: number;
+}
+
+export interface ValidatedZipEntry {
+  path: string;
+  compressedBytes: number;
+  uncompressedBytes: number;
+  compressionRatio: number;
+  buffer: Buffer;
+}
+
 const DEFAULT_MAX_COMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MB
 const DEFAULT_MAX_UNCOMPRESSED_BYTES = 80 * 1024 * 1024; // 80 MB
+const DEFAULT_MAX_SINGLE_ENTRY_BYTES = 25 * 1024 * 1024; // 25 MB per single entry
 const DEFAULT_MAX_ENTRIES = 1500;
 const DEFAULT_MAX_COMPRESSION_RATIO = 120;
 
@@ -38,6 +57,7 @@ export function isUnsafeArchivePath(entryPath: string): boolean {
   if (!entryPath || entryPath.includes('\0')) return true;
   if (entryPath.startsWith('/') || entryPath.startsWith('\\')) return true;
   if (entryPath.includes('\\')) return true;
+  if (/^[a-zA-Z]:/.test(entryPath)) return true;
   const segments = entryPath.split('/');
   for (const seg of segments) {
     if (seg === '..' || seg === '.') return true;
@@ -45,13 +65,329 @@ export function isUnsafeArchivePath(entryPath: string): boolean {
   return false;
 }
 
+/**
+ * Scans the entire XML text (not just the first 8KB) for DTD, DOCTYPE, or ENTITY declarations.
+ */
 export function assertXmlSafeNoEntities(xmlText: string, entryPath: string): void {
-  const upper = xmlText.slice(0, 8192).toUpperCase();
-  if (upper.includes('<!DOCTYPE') || upper.includes('<!ENTITY')) {
+  if (/<!\s*(DOCTYPE|ENTITY|ELEMENT|ATTLIST)\b/i.test(xmlText)) {
     throw new Error(
       `GUVENLIK_IHLALI_XXE: "${entryPath}" içinde yasaklanmış XML DOCTYPE veya ENTITY bildirimi tespit edildi.`
     );
   }
+}
+
+/**
+ * Inspects the raw ZIP Central Directory headers BEFORE JSZip decompresses or normalizes anything.
+ * This catches Zip-Slip paths (that JSZip might normalize) and declared oversize entries/ratios pre-allocation.
+ */
+export function inspectRawZipCentralDirectory(
+  buffer: Buffer,
+  limits: ZipSecurityLimits
+): void {
+  if (buffer.byteLength < 22) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: Dosya geçerli bir ZIP başlığı taşımıyor (çok kısa).`
+    );
+  }
+
+  // Locate End of Central Directory (EOCD) signature 0x06054b50 scanning backwards from end
+  const minEocdOffset = Math.max(0, buffer.byteLength - 65557);
+  let eocdOffset = -1;
+  for (let i = buffer.byteLength - 22; i >= minEocdOffset; i--) {
+    if (buffer.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+
+  if (eocdOffset === -1) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin Sonu (EOCD) imzası bulunamadı.`
+    );
+  }
+
+  const totalEntriesDeclared = buffer.readUInt16LE(eocdOffset + 10);
+  const cdSize = buffer.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buffer.readUInt32LE(eocdOffset + 16);
+
+  if (totalEntriesDeclared === 0) {
+    throw new Error(`BOS_${limits.archiveLabel}_ARSIVI: ZIP arşivi hiçbir girdi içermiyor.`);
+  }
+  if (totalEntriesDeclared > limits.maxEntries) {
+    throw new Error(
+      `GIRIS_SINIRI_ASILDI: Arşivdeki dosya sayısı (${totalEntriesDeclared}) güvenlik sınırını (${limits.maxEntries}) aşıyor.`
+    );
+  }
+
+  if (cdOffset + cdSize > buffer.byteLength) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin sınırları dosya boyutunu aşıyor.`
+    );
+  }
+
+  let offset = cdOffset;
+  let declaredTotalUncompressed = 0;
+  let entriesInspected = 0;
+
+  while (offset + 46 <= cdOffset + cdSize && entriesInspected < totalEntriesDeclared) {
+    const sig = buffer.readUInt32LE(offset);
+    if (sig !== 0x02014b50) {
+      break;
+    }
+
+    const compressedSize = buffer.readUInt32LE(offset + 20);
+    const uncompressedSize = buffer.readUInt32LE(offset + 24);
+    const fileNameLen = buffer.readUInt16LE(offset + 28);
+    const extraLen = buffer.readUInt16LE(offset + 30);
+    const commentLen = buffer.readUInt16LE(offset + 32);
+
+    if (offset + 46 + fileNameLen > buffer.byteLength) {
+      throw new Error(`BOZUK_${limits.archiveLabel}_ARSIVI: Bozuk ZIP dosya adı alanı.`);
+    }
+
+    const rawEntryName = buffer.toString('utf8', offset + 46, offset + 46 + fileNameLen);
+    if (isUnsafeArchivePath(rawEntryName)) {
+      throw new Error(
+        `GUVENSIZ_ARSIV_YOLU: Arşiv içinde geçersiz veya dizin aşımı (Zip-Slip) içeren yol tespit edildi: "${rawEntryName}".`
+      );
+    }
+
+    if (uncompressedSize > limits.maxSingleEntryUncompressedBytes) {
+      throw new Error(
+        `GIRIS_ACILMIS_BOYUT_ASILDI: "${rawEntryName}" girdisinin bildirilen açılmış boyutu (${uncompressedSize} bayt) tekil girdi sınırını (${limits.maxSingleEntryUncompressedBytes} bayt) aşıyor.`
+      );
+    }
+
+    const ratio = uncompressedSize / Math.max(1, compressedSize);
+    if (uncompressedSize > 65536 && ratio > limits.maxCompressionRatio) {
+      throw new Error(
+        `ZIP_BOMBASI_TESPITI: "${rawEntryName}" girdisi aşırı sıkıştırma oranına sahip (${ratio.toFixed(1)}:1).`
+      );
+    }
+
+    declaredTotalUncompressed += uncompressedSize;
+    if (declaredTotalUncompressed > limits.maxUncompressedBytes) {
+      throw new Error(
+        `TOPLAM_ACILMIS_BOYUT_ASILDI: Arşivin bildirilen toplam açılmış boyutu (${declaredTotalUncompressed} bayt) güvenlik sınırını (${limits.maxUncompressedBytes} bayt) aşıyor.`
+      );
+    }
+
+    offset += 46 + fileNameLen + extraLen + commentLen;
+    entriesInspected++;
+  }
+}
+
+/**
+ * Streams a single JSZip entry with strict per-chunk byte and compression-ratio bounds
+ * so a spoofed header / zip-bomb cannot allocate unbounded memory.
+ */
+async function readZipEntryBounded(
+  zipObj: JSZip.JSZipObject,
+  entryName: string,
+  compressedBytes: number,
+  limits: ZipSecurityLimits,
+  currentTotalUncompressed: number
+): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let entryUncompressed = 0;
+    let settled = false;
+
+    const stream = (zipObj as unknown as {
+      internalStream: (type: 'nodebuffer') => {
+        on(event: 'data', cb: (chunk: Buffer) => void): void;
+        on(event: 'error', cb: (err: Error) => void): void;
+        on(event: 'end', cb: () => void): void;
+        pause(): void;
+        resume(): void;
+      };
+    }).internalStream('nodebuffer');
+    stream.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      entryUncompressed += chunk.byteLength;
+      const runningTotal = currentTotalUncompressed + entryUncompressed;
+
+      if (entryUncompressed > limits.maxSingleEntryUncompressedBytes) {
+        settled = true;
+        stream.pause();
+        reject(
+          new Error(
+            `GIRIS_ACILMIS_BOYUT_ASILDI: "${entryName}" açılırken tekil girdi boyutu sınırını (${limits.maxSingleEntryUncompressedBytes} bayt) aştı.`
+          )
+        );
+        return;
+      }
+
+      const liveRatio = entryUncompressed / Math.max(1, compressedBytes);
+      if (entryUncompressed > 65536 && liveRatio > limits.maxCompressionRatio) {
+        settled = true;
+        stream.pause();
+        reject(
+          new Error(
+            `ZIP_BOMBASI_TESPITI: "${entryName}" açılırken aşırı sıkıştırma oranı tespit edildi (${liveRatio.toFixed(1)}:1).`
+          )
+        );
+        return;
+      }
+
+      if (runningTotal > limits.maxUncompressedBytes) {
+        settled = true;
+        stream.pause();
+        reject(
+          new Error(
+            `TOPLAM_ACILMIS_BOYUT_ASILDI: Arşivin açılmış boyutu (${runningTotal} bayt) güvenlik sınırını (${limits.maxUncompressedBytes} bayt) aşıyor.`
+          )
+        );
+        return;
+      }
+
+      chunks.push(chunk);
+    });
+
+    stream.on('error', (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(
+        new Error(
+          `BOZUK_${limits.archiveLabel}_ARSIVI: "${entryName}" girdisi açılırken hata oluştu (${err.message}).`
+        )
+      );
+    });
+
+    stream.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks, entryUncompressed));
+    });
+
+    stream.resume();
+  });
+}
+
+/**
+ * Shared hardened ZIP loader used by both IDML and DOCX parsers.
+ * Note: checkCRC32 is explicitly set to FALSE during loadAsync because JSZip's checkCRC32:true
+ * eagerly decompresses all entries before returning from loadAsync!
+ */
+export async function loadAndValidateZipArchive(
+  buffer: Buffer,
+  limits: ZipSecurityLimits
+): Promise<{
+  entries: Map<string, ValidatedZipEntry>;
+  totalUncompressedBytes: number;
+}> {
+  if (buffer.byteLength > limits.maxCompressedBytes) {
+    throw new Error(
+      `BOYUT_SINIRI_ASILDI: ${limits.archiveLabel} arşiv boyutu (${buffer.byteLength} bayt) izin verilen sınırı (${limits.maxCompressedBytes} bayt) aşıyor.`
+    );
+  }
+
+  // Step 1: Pre-decompression raw Central Directory inspection
+  inspectRawZipCentralDirectory(buffer, limits);
+
+  // Step 2: Load directory metadata with checkCRC32: false so JSZip does not decompress upfront
+  let zip: JSZip;
+  try {
+    zip = await JSZip.loadAsync(buffer, { checkCRC32: false });
+  } catch (err) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: Dosya geçerli bir ZIP/${limits.archiveLabel} paketi olarak açılamadı (${(err as Error).message}).`
+    );
+  }
+
+  const entryNames = Object.keys(zip.files);
+  if (entryNames.length === 0) {
+    throw new Error(`BOS_${limits.archiveLabel}_ARSIVI: ZIP arşivi hiçbir dosya içermiyor.`);
+  }
+  if (entryNames.length > limits.maxEntries) {
+    throw new Error(
+      `GIRIS_SINIRI_ASILDI: Arşivdeki dosya sayısı (${entryNames.length}) güvenlik sınırını (${limits.maxEntries}) aşıyor.`
+    );
+  }
+
+  // Step 3: Validate normalized and original entry names
+  for (const name of entryNames) {
+    const zipObj = zip.files[name];
+    const unsafeOrig = (zipObj as any)?.unsafeOriginalName;
+    if (
+      isUnsafeArchivePath(name) ||
+      (typeof unsafeOrig === 'string' && isUnsafeArchivePath(unsafeOrig))
+    ) {
+      throw new Error(
+        `GUVENSIZ_ARSIV_YOLU: Arşiv içinde geçersiz veya dizin aşımı (Zip-Slip) içeren yol tespit edildi: "${unsafeOrig || name}".`
+      );
+    }
+  }
+
+  // Step 4: Bounded streaming decompression per file entry
+  const entries = new Map<string, ValidatedZipEntry>();
+  let totalUncompressedBytes = 0;
+
+  for (const name of entryNames) {
+    const zipObj = zip.files[name];
+    if (zipObj.dir) continue;
+
+    const internalData = (zipObj as any)._data;
+    const declaredCompressed =
+      typeof internalData?.compressedSize === 'number' && internalData.compressedSize > 0
+        ? internalData.compressedSize
+        : 1;
+    const declaredUncompressed =
+      typeof internalData?.uncompressedSize === 'number' && internalData.uncompressedSize >= 0
+        ? internalData.uncompressedSize
+        : 0;
+
+    if (declaredUncompressed > limits.maxSingleEntryUncompressedBytes) {
+      throw new Error(
+        `GIRIS_ACILMIS_BOYUT_ASILDI: "${name}" girdisinin boyutu (${declaredUncompressed} bayt) tekil sınırı (${limits.maxSingleEntryUncompressedBytes} bayt) aşıyor.`
+      );
+    }
+
+    const preRatio = declaredUncompressed / Math.max(1, declaredCompressed);
+    if (declaredUncompressed > 65536 && preRatio > limits.maxCompressionRatio) {
+      throw new Error(
+        `ZIP_BOMBASI_TESPITI: "${name}" girdisi aşırı sıkıştırma oranına sahip (${preRatio.toFixed(1)}:1).`
+      );
+    }
+
+    const rawEntryBuffer = await readZipEntryBounded(
+      zipObj,
+      name,
+      declaredCompressed,
+      limits,
+      totalUncompressedBytes
+    );
+
+    const uncompressedBytes = rawEntryBuffer.byteLength;
+    const compressedBytes =
+      typeof internalData?.compressedSize === 'number' && internalData.compressedSize > 0
+        ? internalData.compressedSize
+        : Math.max(1, Math.min(uncompressedBytes, buffer.byteLength));
+    const ratio = uncompressedBytes / Math.max(1, compressedBytes);
+
+    if (uncompressedBytes > 65536 && ratio > limits.maxCompressionRatio) {
+      throw new Error(
+        `ZIP_BOMBASI_TESPITI: "${name}" girdisi aşırı sıkıştırma oranına sahip (${ratio.toFixed(1)}:1).`
+      );
+    }
+
+    totalUncompressedBytes += uncompressedBytes;
+    if (totalUncompressedBytes > limits.maxUncompressedBytes) {
+      throw new Error(
+        `TOPLAM_ACILMIS_BOYUT_ASILDI: Arşivin açılmış boyutu (${totalUncompressedBytes} bayt) güvenlik sınırını (${limits.maxUncompressedBytes} bayt) aşıyor.`
+      );
+    }
+
+    entries.set(name, {
+      path: name,
+      compressedBytes,
+      uncompressedBytes,
+      compressionRatio: Number(ratio.toFixed(2)),
+      buffer: rawEntryBuffer,
+    });
+  }
+
+  return { entries, totalUncompressedBytes };
 }
 
 function classifyZipEntry(path: string): ZipManifestEntry['category'] {
@@ -94,7 +430,6 @@ function extractBoundsFromGeometry(node: Record<string, any>): {
     const direct = parseBoundsAttribute(node['@_GeometricBounds']);
     if (direct) return direct;
   }
-  // Try PathGeometry -> GeometryPathType -> PathPointArray -> PathPointType
   const pathGeom = node.Properties?.PathGeometry?.GeometryPathType;
   const geomTypes = toArray(pathGeom);
   const xs: number[] = [];
@@ -142,92 +477,92 @@ function extractTextFromContentNode(contentNode: unknown): string {
   return '';
 }
 
+interface DiscoveredFrameItem {
+  kind: 'textFrame' | 'graphicFrame';
+  node: Record<string, any>;
+  parentGroupId: string | null;
+  nestingDepth: number;
+}
+
+/**
+ * Recursively collects TextFrames and Graphic/Image frames (Rectangle, Oval, Polygon)
+ * across Spread, Page, and arbitrarily nested Group containers.
+ */
+function collectFramesRecursively(
+  container: Record<string, any>,
+  parentGroupId: string | null = null,
+  nestingDepth = 0,
+  acc: DiscoveredFrameItem[] = []
+): DiscoveredFrameItem[] {
+  if (!container || typeof container !== 'object') return acc;
+
+  for (const tf of toArray(container.TextFrame)) {
+    if (tf && typeof tf === 'object') {
+      acc.push({
+        kind: 'textFrame',
+        node: tf,
+        parentGroupId,
+        nestingDepth,
+      });
+    }
+  }
+
+  for (const shapeTag of ['Rectangle', 'Oval', 'Polygon'] as const) {
+    for (const shapeNode of toArray(container[shapeTag])) {
+      if (shapeNode && typeof shapeNode === 'object') {
+        acc.push({
+          kind: 'graphicFrame',
+          node: shapeNode,
+          parentGroupId,
+          nestingDepth,
+        });
+      }
+    }
+  }
+
+  // Recurse into nested <Group> elements
+  for (const grp of toArray(container.Group)) {
+    if (grp && typeof grp === 'object') {
+      const groupId = grp['@_Self'] ? String(grp['@_Self']) : parentGroupId ?? 'group';
+      collectFramesRecursively(grp, groupId, nestingDepth + 1, acc);
+    }
+  }
+
+  return acc;
+}
+
 export async function inspectIdmlBuffer(
   buffer: Buffer,
   options: IdmlParseOptions
 ): Promise<IdmlInspectionReport> {
-  const maxCompressed = options.maxCompressedBytes ?? DEFAULT_MAX_COMPRESSED_BYTES;
-  const maxUncompressed = options.maxUncompressedBytes ?? DEFAULT_MAX_UNCOMPRESSED_BYTES;
-  const maxEntries = options.maxEntries ?? DEFAULT_MAX_ENTRIES;
-  const maxRatio = options.maxCompressionRatio ?? DEFAULT_MAX_COMPRESSION_RATIO;
-
-  if (buffer.byteLength > maxCompressed) {
-    throw new Error(
-      `BOYUT_SINIRI_ASILDI: IDML arşiv boyutu (${buffer.byteLength} bayt) izin verilen sınırı (${maxCompressed} bayt) aşıyor.`
-    );
-  }
+  const limits: ZipSecurityLimits = {
+    archiveLabel: 'IDML',
+    maxCompressedBytes: options.maxCompressedBytes ?? DEFAULT_MAX_COMPRESSED_BYTES,
+    maxUncompressedBytes: options.maxUncompressedBytes ?? DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    maxSingleEntryUncompressedBytes:
+      options.maxSingleEntryUncompressedBytes ??
+      Math.min(options.maxUncompressedBytes ?? DEFAULT_MAX_UNCOMPRESSED_BYTES, DEFAULT_MAX_SINGLE_ENTRY_BYTES),
+    maxEntries: options.maxEntries ?? DEFAULT_MAX_ENTRIES,
+    maxCompressionRatio: options.maxCompressionRatio ?? DEFAULT_MAX_COMPRESSION_RATIO,
+  };
 
   const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-
-  let zip: JSZip;
-  try {
-    zip = await JSZip.loadAsync(buffer, { checkCRC32: true });
-  } catch (err) {
-    throw new Error(
-      `BOZUK_ZIP_ARSIVI: Dosya geçerli bir ZIP/IDML paketi olarak açılamadı (${(err as Error).message}).`
-    );
-  }
-
-  const entryNames = Object.keys(zip.files);
-  if (entryNames.length === 0) {
-    throw new Error('BOS_ARSIV: ZIP arşivi hiçbir dosya içermiyor.');
-  }
-  if (entryNames.length > maxEntries) {
-    throw new Error(
-      `GIRIS_SINIRI_ASILDI: Arşivdeki dosya sayısı (${entryNames.length}) güvenlik sınırını (${maxEntries}) aşıyor.`
-    );
-  }
-
-  // Validate paths first
-  for (const name of entryNames) {
-    if (isUnsafeArchivePath(name)) {
-      throw new Error(
-        `GUVENSIZ_ARSIV_YOLU: Arşiv içinde geçersiz veya dizin aşımı (Zip-Slip) içeren yol tespit edildi: "${name}".`
-      );
-    }
-  }
+  const { entries, totalUncompressedBytes } = await loadAndValidateZipArchive(buffer, limits);
 
   const zipManifest: ZipManifestEntry[] = [];
-  let totalUncompressedBytes = 0;
   const rawFiles = new Map<string, string>();
 
-  for (const name of entryNames) {
-    const zipObj = zip.files[name];
-    if (zipObj.dir) continue;
-
-    // Extract raw bytes to measure exact uncompressed size and guard against zip bombs
-    const rawEntryBuffer = await zipObj.async('nodebuffer');
-    const uncompressedBytes = rawEntryBuffer.byteLength;
-    const internalData = (zipObj as any)._data;
-    const compressedBytes =
-      typeof internalData?.compressedSize === 'number' && internalData.compressedSize > 0
-        ? internalData.compressedSize
-        : Math.max(1, Math.min(uncompressedBytes, buffer.byteLength));
-
-    const ratio = uncompressedBytes / Math.max(1, compressedBytes);
-    if (uncompressedBytes > 65536 && ratio > maxRatio) {
-      throw new Error(
-        `ZIP_BOMBASI_TESPITI: "${name}" girdisi aşırı sıkıştırma oranına sahip (${ratio.toFixed(1)}:1).`
-      );
-    }
-
-    totalUncompressedBytes += uncompressedBytes;
-    if (totalUncompressedBytes > maxUncompressed) {
-      throw new Error(
-        `TOPLAM_ACILMIS_BOYUT_ASILDI: Arşivin açılmış boyutu (${totalUncompressedBytes} bayt) güvenlik sınırını (${maxUncompressed} bayt) aşıyor.`
-      );
-    }
-
+  for (const [name, entry] of entries.entries()) {
     zipManifest.push({
       path: name,
-      compressedBytes,
-      uncompressedBytes,
-      compressionRatio: Number(ratio.toFixed(2)),
+      compressedBytes: entry.compressedBytes,
+      uncompressedBytes: entry.uncompressedBytes,
+      compressionRatio: entry.compressionRatio,
       category: classifyZipEntry(name),
     });
 
     if (name.endsWith('.xml') || name === 'mimetype') {
-      const text = rawEntryBuffer.toString('utf8');
+      const text = entry.buffer.toString('utf8');
       if (name.endsWith('.xml')) {
         assertXmlSafeNoEntities(text, name);
       }
@@ -269,7 +604,6 @@ export async function inspectIdmlBuffer(
     });
   };
 
-  // Parse designmap.xml
   let designMapDoc: any;
   try {
     designMapDoc = xmlParser.parse(rawFiles.get('designmap.xml')!);
@@ -284,7 +618,6 @@ export async function inspectIdmlBuffer(
 
   const idmlVersion = typeof docNode['@_DOMVersion'] === 'string' ? docNode['@_DOMVersion'] : null;
 
-  // Check referenced packages in designmap.xml
   const declaredStoryRefs = toArray(docNode['idPkg:Story']).map((n: any) => n?.['@_src']).filter(Boolean);
   const declaredSpreadRefs = toArray(docNode['idPkg:Spread']).map((n: any) => n?.['@_src']).filter(Boolean);
   const declaredMasterRefs = toArray(docNode['idPkg:MasterSpread']).map((n: any) => n?.['@_src']).filter(Boolean);
@@ -301,12 +634,16 @@ export async function inspectIdmlBuffer(
     }
   }
 
-  // Parse Spreads & MasterSpreads first to know all TextFrames and active ParentStory bindings
+  // Parse Spreads & MasterSpreads, separating document-spread bindings from master-spread bindings
   const spreads: IdmlSpreadRecord[] = [];
   const textFrames: IdmlTextFrameRecord[] = [];
   const imageFrames: IdmlImageFrameRecord[] = [];
-  const storyToFramesMap = new Map<string, Set<string>>();
-  const storyToSpreadsMap = new Map<string, Set<string>>();
+
+  const docStoryToFramesMap = new Map<string, Set<string>>();
+  const docStoryToSpreadsMap = new Map<string, Set<string>>();
+  const masterStoryToFramesMap = new Map<string, Set<string>>();
+  const masterStoryToSpreadsMap = new Map<string, Set<string>>();
+  let nestedGroupFramesCount = 0;
 
   const spreadEntries = zipManifest.filter(
     (e) => e.category === 'spread' || e.category === 'master-spread'
@@ -343,94 +680,166 @@ export async function inspectIdmlBuffer(
     const defaultPageName = pages[0]?.name;
     const defaultPageId = pages[0]?.pageId;
 
-    const tfNodes = toArray(spreadNode.TextFrame);
-    const spreadTfIds: string[] = [];
-
-    for (const tf of tfNodes) {
-      const frameId = String(tf['@_Self'] || '');
-      if (!frameId) continue;
-      spreadTfIds.push(frameId);
-
-      const rawParentStory = tf['@_ParentStory'];
-      const parentStoryId =
-        rawParentStory && rawParentStory !== 'n' && String(rawParentStory).trim() !== ''
-          ? String(rawParentStory)
-          : null;
-
-      const rawPrev = tf['@_PreviousTextFrame'];
-      const previousFrameId =
-        rawPrev && rawPrev !== 'n' && String(rawPrev).trim() !== '' ? String(rawPrev) : null;
-
-      const rawNext = tf['@_NextTextFrame'];
-      const nextFrameId =
-        rawNext && rawNext !== 'n' && String(rawNext).trim() !== '' ? String(rawNext) : null;
-
-      const colCountRaw = tf.TextFramePreference?.['@_TextColumnCount'];
-      const columnCount = colCountRaw ? Number(colCountRaw) : undefined;
-
-      if (parentStoryId) {
-        if (!storyToFramesMap.has(parentStoryId)) {
-          storyToFramesMap.set(parentStoryId, new Set());
-        }
-        storyToFramesMap.get(parentStoryId)!.add(frameId);
-
-        if (!storyToSpreadsMap.has(parentStoryId)) {
-          storyToSpreadsMap.set(parentStoryId, new Set());
-        }
-        storyToSpreadsMap.get(parentStoryId)!.add(spreadId);
-      }
-
-      textFrames.push({
-        frameId,
-        spreadId,
-        spreadType,
-        pageId: defaultPageId,
-        pageName: defaultPageName,
-        parentStoryId,
-        parentStoryResolved: false, // updated after Stories are parsed
-        previousFrameId,
-        nextFrameId,
-        objectStyle: tf['@_AppliedObjectStyle'] ? String(tf['@_AppliedObjectStyle']) : undefined,
-        bounds: extractBoundsFromGeometry(tf),
-        columnCount: Number.isFinite(columnCount) && (columnCount as number) > 0 ? columnCount : undefined,
-        layerId: tf['@_ItemLayer'] ? String(tf['@_ItemLayer']) : undefined,
-      });
+    // Collect frames at spread level, inside nested groups, and inside page nodes if any
+    const discoveredFrames = collectFramesRecursively(spreadNode, null, 0, []);
+    for (const pNode of pageNodes) {
+      collectFramesRecursively(pNode, null, 0, discoveredFrames);
     }
 
-    // Extract Rectangle / Image frames
-    const rectNodes = toArray(spreadNode.Rectangle);
+    const spreadTfIds: string[] = [];
     const spreadImgIds: string[] = [];
-    for (const rect of rectNodes) {
-      const imgNode = rect.Image || rect.PDF || rect.EPS;
-      const contentType = rect['@_ContentType'] ? String(rect['@_ContentType']) : undefined;
-      if (!imgNode && contentType !== 'GraphicType') continue;
+    const seenFrameIdsInSpread = new Set<string>();
 
-      const frameId = String(rect['@_Self'] || '');
-      if (!frameId) continue;
-      spreadImgIds.push(frameId);
+    for (const item of discoveredFrames) {
+      if (item.kind === 'textFrame') {
+        const tf = item.node;
+        const frameId = String(tf['@_Self'] || '');
+        if (!frameId || seenFrameIdsInSpread.has(frameId)) continue;
+        seenFrameIdsInSpread.add(frameId);
+        spreadTfIds.push(frameId);
 
-      const linkUri = imgNode?.Link?.['@_LinkResourceURI']
-        ? String(imgNode.Link['@_LinkResourceURI'])
-        : null;
+        if (item.nestingDepth > 0) {
+          nestedGroupFramesCount++;
+          addFinding(
+            'info',
+            'NESTED_GROUP_FRAME',
+            `TextFrame (${frameId}) bir Group (${item.parentGroupId}) içinde ${item.nestingDepth}. derinlik seviyesinde yer alıyor; koordinat çözümlemesi yaklaşık grup geometrisine dayanır.`,
+            frameId,
+            entry.path
+          );
+        }
 
-      if (!linkUri) {
-        addFinding(
-          'warning',
-          'UNLINKED_IMAGE_ASSET',
-          `Görsel çerçevesi (${frameId}) içinde bağlı bir kaynak URI (LinkResourceURI) bulunamadı.`,
+        const rawParentStory = tf['@_ParentStory'];
+        const parentStoryId =
+          rawParentStory && rawParentStory !== 'n' && String(rawParentStory).trim() !== ''
+            ? String(rawParentStory)
+            : null;
+
+        const rawPrev = tf['@_PreviousTextFrame'];
+        const previousFrameId =
+          rawPrev && rawPrev !== 'n' && String(rawPrev).trim() !== '' ? String(rawPrev) : null;
+
+        const rawNext = tf['@_NextTextFrame'];
+        const nextFrameId =
+          rawNext && rawNext !== 'n' && String(rawNext).trim() !== '' ? String(rawNext) : null;
+
+        const colCountRaw = tf.TextFramePreference?.['@_TextColumnCount'];
+        const columnCount = colCountRaw ? Number(colCountRaw) : undefined;
+        const bounds = extractBoundsFromGeometry(tf);
+
+        let resolutionConfidence: IdmlTextFrameRecord['resolutionConfidence'] = 'exact';
+        if (!bounds) {
+          resolutionConfidence = 'ambiguous';
+          addFinding(
+            'warning',
+            'AMBIGUOUS_RESOLUTION',
+            `TextFrame (${frameId}) için kesin geometrik sınırlar (GeometricBounds / PathGeometry) çözümlenemedi.`,
+            frameId,
+            entry.path
+          );
+        } else if (item.nestingDepth > 0) {
+          resolutionConfidence = 'nested-group-approximate';
+        }
+
+        if (parentStoryId) {
+          if (spreadType === 'document-spread') {
+            if (!docStoryToFramesMap.has(parentStoryId)) {
+              docStoryToFramesMap.set(parentStoryId, new Set());
+            }
+            docStoryToFramesMap.get(parentStoryId)!.add(frameId);
+
+            if (!docStoryToSpreadsMap.has(parentStoryId)) {
+              docStoryToSpreadsMap.set(parentStoryId, new Set());
+            }
+            docStoryToSpreadsMap.get(parentStoryId)!.add(spreadId);
+          } else {
+            if (!masterStoryToFramesMap.has(parentStoryId)) {
+              masterStoryToFramesMap.set(parentStoryId, new Set());
+            }
+            masterStoryToFramesMap.get(parentStoryId)!.add(frameId);
+
+            if (!masterStoryToSpreadsMap.has(parentStoryId)) {
+              masterStoryToSpreadsMap.set(parentStoryId, new Set());
+            }
+            masterStoryToSpreadsMap.get(parentStoryId)!.add(spreadId);
+          }
+        }
+
+        textFrames.push({
           frameId,
-          entry.path
-        );
-      }
+          spreadId,
+          spreadType,
+          pageId: defaultPageId,
+          pageName: defaultPageName,
+          parentStoryId,
+          parentStoryResolved: false,
+          previousFrameId,
+          nextFrameId,
+          parentGroupId: item.parentGroupId,
+          nestingDepth: item.nestingDepth,
+          resolutionConfidence,
+          objectStyle: tf['@_AppliedObjectStyle'] ? String(tf['@_AppliedObjectStyle']) : undefined,
+          bounds,
+          columnCount:
+            Number.isFinite(columnCount) && (columnCount as number) > 0 ? columnCount : undefined,
+          layerId: tf['@_ItemLayer'] ? String(tf['@_ItemLayer']) : undefined,
+        });
+      } else {
+        const rect = item.node;
+        const imgNode = rect.Image || rect.PDF || rect.EPS;
+        const contentType = rect['@_ContentType'] ? String(rect['@_ContentType']) : undefined;
+        if (!imgNode && contentType !== 'GraphicType') continue;
 
-      imageFrames.push({
-        frameId,
-        spreadId,
-        pageName: defaultPageName,
-        linkedResourceUri: linkUri,
-        contentType,
-        bounds: extractBoundsFromGeometry(rect),
-      });
+        const frameId = String(rect['@_Self'] || '');
+        if (!frameId || seenFrameIdsInSpread.has(frameId)) continue;
+        seenFrameIdsInSpread.add(frameId);
+        spreadImgIds.push(frameId);
+
+        if (item.nestingDepth > 0) {
+          nestedGroupFramesCount++;
+          addFinding(
+            'info',
+            'NESTED_GROUP_FRAME',
+            `Görsel çerçevesi (${frameId}) bir Group (${item.parentGroupId}) içinde ${item.nestingDepth}. derinlik seviyesinde yer alıyor.`,
+            frameId,
+            entry.path
+          );
+        }
+
+        const linkUri = imgNode?.Link?.['@_LinkResourceURI']
+          ? String(imgNode.Link['@_LinkResourceURI'])
+          : null;
+
+        if (!linkUri) {
+          addFinding(
+            'warning',
+            'UNLINKED_IMAGE_ASSET',
+            `Görsel çerçevesi (${frameId}) içinde bağlı bir kaynak URI (LinkResourceURI) bulunamadı.`,
+            frameId,
+            entry.path
+          );
+        }
+
+        const bounds = extractBoundsFromGeometry(rect);
+        const resolutionConfidence: IdmlImageFrameRecord['resolutionConfidence'] = !bounds
+          ? 'ambiguous'
+          : item.nestingDepth > 0
+          ? 'nested-group-approximate'
+          : 'exact';
+
+        imageFrames.push({
+          frameId,
+          spreadId,
+          spreadType,
+          pageName: defaultPageName,
+          parentGroupId: item.parentGroupId,
+          nestingDepth: item.nestingDepth,
+          resolutionConfidence,
+          linkedResourceUri: linkUri,
+          contentType,
+          bounds,
+        });
+      }
     }
 
     spreads.push({
@@ -504,12 +913,31 @@ export async function inspectIdmlBuffer(
 
     const fullText = textChunks.join('').replace(/\n{3,}/g, '\n\n').trim();
     const words = fullText ? fullText.split(/\s+/).filter(Boolean) : [];
-    const referencedByFrameIds = Array.from(storyToFramesMap.get(storyId) ?? []);
-    const referencedOnSpreadIds = Array.from(storyToSpreadsMap.get(storyId) ?? []);
+    const referencedByFrameIds = Array.from(docStoryToFramesMap.get(storyId) ?? []);
+    const referencedOnSpreadIds = Array.from(docStoryToSpreadsMap.get(storyId) ?? []);
+    const referencedByMasterFrameIds = Array.from(masterStoryToFramesMap.get(storyId) ?? []);
+    const referencedOnMasterSpreadIds = Array.from(masterStoryToSpreadsMap.get(storyId) ?? []);
+
+    // A Story is active for document editorial operations ONLY if referenced on a document-spread
     const isActive = referencedByFrameIds.length > 0;
+    const isMasterOnly = !isActive && referencedByMasterFrameIds.length > 0;
+    const storyContext: IdmlStoryRecord['storyContext'] = isActive
+      ? 'document-active'
+      : isMasterOnly
+      ? 'master-spread-only'
+      : 'orphan';
+
     const unsupportedConstructs = Array.from(unsupportedSet);
 
-    if (!isActive) {
+    if (storyContext === 'master-spread-only') {
+      addFinding(
+        'warning',
+        'MASTER_SPREAD_ONLY_STORY',
+        `Öykü (Self="${storyId}") yalnızca MasterSpread (${referencedOnMasterSpreadIds.join(', ')}) kalıp çerçeveleri tarafından referans alınıyor; belge sayfası makale hedefi olarak kullanılamaz.`,
+        storyId,
+        entry.path
+      );
+    } else if (storyContext === 'orphan') {
       addFinding(
         'warning',
         'ORPHAN_STORY',
@@ -521,13 +949,18 @@ export async function inspectIdmlBuffer(
 
     for (const construct of unsupportedConstructs) {
       addFinding(
-        'info',
+        'warning',
         'UNSUPPORTED_CONSTRUCT',
-        `Öykü (${storyId}) içinde karmaşık InDesign yapısı tespit edildi: ${construct}. Manuel dizgi kontrolü önerilir.`,
+        `Öykü (${storyId}) içinde karmaşık/desteklenmeyen InDesign yapısı tespit edildi: ${construct}. Otomatik öykü değiştirme için salt-okunur (unsupported-read-only) olarak işaretlendi.`,
         storyId,
         entry.path
       );
     }
+
+    const editSafety: IdmlStoryRecord['editSafety'] =
+      !isActive || unsupportedConstructs.length > 0
+        ? 'unsupported-read-only'
+        : 'safe-editable';
 
     const record: IdmlStoryRecord = {
       storyId,
@@ -541,7 +974,11 @@ export async function inspectIdmlBuffer(
       appliedCharacterStyles: Array.from(appliedCStyles),
       referencedByFrameIds,
       referencedOnSpreadIds,
+      referencedByMasterFrameIds,
+      referencedOnMasterSpreadIds,
       isActive,
+      storyContext,
+      editSafety,
       unsupportedConstructs,
     };
 
@@ -549,11 +986,16 @@ export async function inspectIdmlBuffer(
     storyMap.set(storyId, record);
   }
 
-  // Resolve ParentStory references & threading chains on TextFrames
+  // Resolve ParentStory references & validate threading graph
   const frameById = new Map<string, IdmlTextFrameRecord>();
   for (const tf of textFrames) {
     frameById.set(tf.frameId, tf);
   }
+
+  const storiesWithThreadErrors = new Set<string>();
+  const storiesWithNestedOrAmbiguousFrames = new Set<string>();
+  const nextTargetToSources = new Map<string, string[]>();
+  const prevTargetToSources = new Map<string, string[]>();
 
   for (const tf of textFrames) {
     if (tf.parentStoryId) {
@@ -569,59 +1011,194 @@ export async function inspectIdmlBuffer(
           tf.spreadId
         );
       }
+
+      if (tf.resolutionConfidence !== 'exact') {
+        storiesWithNestedOrAmbiguousFrames.add(tf.parentStoryId);
+      }
     }
 
-    if (tf.nextFrameId && !frameById.has(tf.nextFrameId)) {
-      addFinding(
-        'error',
-        'BROKEN_THREAD_LINK',
-        `TextFrame (${tf.frameId}) mevcut olmayan bir NextTextFrame ("${tf.nextFrameId}") çerçevesine işaret ediyor.`,
-        tf.frameId,
-        tf.spreadId
-      );
+    if (tf.nextFrameId) {
+      const nextFrame = frameById.get(tf.nextFrameId);
+      if (!nextFrame) {
+        if (tf.parentStoryId) storiesWithThreadErrors.add(tf.parentStoryId);
+        addFinding(
+          'error',
+          'BROKEN_THREAD_LINK',
+          `TextFrame (${tf.frameId}) mevcut olmayan bir NextTextFrame ("${tf.nextFrameId}") çerçevesine işaret ediyor.`,
+          tf.frameId,
+          tf.spreadId
+        );
+      } else {
+        // Track duplicate next targets
+        const list = nextTargetToSources.get(tf.nextFrameId) ?? [];
+        list.push(tf.frameId);
+        nextTargetToSources.set(tf.nextFrameId, list);
+
+        // Reciprocal check: nextFrame.previousFrameId must be tf.frameId
+        if (nextFrame.previousFrameId !== tf.frameId) {
+          if (tf.parentStoryId) storiesWithThreadErrors.add(tf.parentStoryId);
+          if (nextFrame.parentStoryId) storiesWithThreadErrors.add(nextFrame.parentStoryId);
+          addFinding(
+            'error',
+            'NON_RECIPROCAL_THREAD',
+            `TextFrame (${tf.frameId}) NextTextFrame olarak "${tf.nextFrameId}" gösteriyor, ancak "${tf.nextFrameId}" PreviousTextFrame olarak "${nextFrame.previousFrameId ?? 'n'}" gösteriyor.`,
+            tf.frameId,
+            tf.spreadId
+          );
+        }
+
+        // Story consistency check across thread
+        if (tf.parentStoryId !== nextFrame.parentStoryId) {
+          if (tf.parentStoryId) storiesWithThreadErrors.add(tf.parentStoryId);
+          if (nextFrame.parentStoryId) storiesWithThreadErrors.add(nextFrame.parentStoryId);
+          addFinding(
+            'error',
+            'NON_RECIPROCAL_THREAD',
+            `Zincirli TextFrame çifti (${tf.frameId} -> ${nextFrame.frameId}) farklı ParentStory kimliklerine sahip ("${tf.parentStoryId}" vs "${nextFrame.parentStoryId}").`,
+            tf.frameId,
+            tf.spreadId
+          );
+        }
+      }
     }
-    if (tf.previousFrameId && !frameById.has(tf.previousFrameId)) {
+
+    if (tf.previousFrameId) {
+      const prevFrame = frameById.get(tf.previousFrameId);
+      if (!prevFrame) {
+        if (tf.parentStoryId) storiesWithThreadErrors.add(tf.parentStoryId);
+        addFinding(
+          'error',
+          'BROKEN_THREAD_LINK',
+          `TextFrame (${tf.frameId}) mevcut olmayan bir PreviousTextFrame ("${tf.previousFrameId}") çerçevesine işaret ediyor.`,
+          tf.frameId,
+          tf.spreadId
+        );
+      } else {
+        const list = prevTargetToSources.get(tf.previousFrameId) ?? [];
+        list.push(tf.frameId);
+        prevTargetToSources.set(tf.previousFrameId, list);
+
+        if (prevFrame.nextFrameId !== tf.frameId) {
+          if (tf.parentStoryId) storiesWithThreadErrors.add(tf.parentStoryId);
+          if (prevFrame.parentStoryId) storiesWithThreadErrors.add(prevFrame.parentStoryId);
+          addFinding(
+            'error',
+            'NON_RECIPROCAL_THREAD',
+            `TextFrame (${tf.frameId}) PreviousTextFrame olarak "${tf.previousFrameId}" gösteriyor, ancak "${tf.previousFrameId}" NextTextFrame olarak "${prevFrame.nextFrameId ?? 'n'}" gösteriyor.`,
+            tf.frameId,
+            tf.spreadId
+          );
+        }
+      }
+    }
+  }
+
+  // Check duplicate thread targets (multiple frames claiming same nextFrameId or previousFrameId)
+  for (const [targetFrameId, sources] of nextTargetToSources.entries()) {
+    if (sources.length > 1) {
+      const targetFrame = frameById.get(targetFrameId);
+      if (targetFrame?.parentStoryId) storiesWithThreadErrors.add(targetFrame.parentStoryId);
       addFinding(
         'error',
-        'BROKEN_THREAD_LINK',
-        `TextFrame (${tf.frameId}) mevcut olmayan bir PreviousTextFrame ("${tf.previousFrameId}") çerçevesine işaret ediyor.`,
-        tf.frameId,
-        tf.spreadId
+        'DUPLICATE_THREAD_TARGET',
+        `Birden fazla TextFrame (${sources.join(', ')}) aynı NextTextFrame ("${targetFrameId}") hedefine işaret ediyor.`,
+        targetFrameId,
+        targetFrame?.spreadId
       );
     }
   }
 
-  // Detect thread cycles
-  const globallyVisitedFrames = new Set<string>();
+  for (const [targetFrameId, sources] of prevTargetToSources.entries()) {
+    if (sources.length > 1) {
+      const targetFrame = frameById.get(targetFrameId);
+      if (targetFrame?.parentStoryId) storiesWithThreadErrors.add(targetFrame.parentStoryId);
+      addFinding(
+        'error',
+        'DUPLICATE_THREAD_TARGET',
+        `Birden fazla TextFrame (${sources.join(', ')}) aynı PreviousTextFrame ("${targetFrameId}") hedefine işaret ediyor.`,
+        targetFrameId,
+        targetFrame?.spreadId
+      );
+    }
+  }
+
+  // Detect thread cycles along NextTextFrame and PreviousTextFrame chains
+  const globallyVisitedNext = new Set<string>();
   for (const tf of textFrames) {
-    if (globallyVisitedFrames.has(tf.frameId)) continue;
+    if (globallyVisitedNext.has(tf.frameId)) continue;
     const pathVisited = new Set<string>();
     let curr: IdmlTextFrameRecord | undefined = tf;
     while (curr && curr.nextFrameId) {
       if (pathVisited.has(curr.frameId)) {
+        if (curr.parentStoryId) storiesWithThreadErrors.add(curr.parentStoryId);
         addFinding(
           'error',
           'THREAD_CYCLE_DETECTED',
-          `Metin zincirinde (TextFrame thread) döngü tespit edildi: ${curr.frameId}.`,
+          `Metin zincirinde (NextTextFrame thread) döngü tespit edildi: ${curr.frameId}.`,
           curr.frameId,
           curr.spreadId
         );
         break;
       }
       pathVisited.add(curr.frameId);
-      globallyVisitedFrames.add(curr.frameId);
+      globallyVisitedNext.add(curr.frameId);
       curr = frameById.get(curr.nextFrameId);
     }
   }
 
-  // Parse Resources/Styles.xml
+  const globallyVisitedPrev = new Set<string>();
+  for (const tf of textFrames) {
+    if (globallyVisitedPrev.has(tf.frameId)) continue;
+    const pathVisited = new Set<string>();
+    let curr: IdmlTextFrameRecord | undefined = tf;
+    while (curr && curr.previousFrameId) {
+      if (pathVisited.has(curr.frameId)) {
+        if (curr.parentStoryId) storiesWithThreadErrors.add(curr.parentStoryId);
+        if (!findings.some((f) => f.code === 'THREAD_CYCLE_DETECTED' && f.targetId === curr!.frameId)) {
+          addFinding(
+            'error',
+            'THREAD_CYCLE_DETECTED',
+            `Metin zincirinde (PreviousTextFrame thread) döngü tespit edildi: ${curr.frameId}.`,
+            curr.frameId,
+            curr.spreadId
+          );
+        }
+        break;
+      }
+      pathVisited.add(curr.frameId);
+      globallyVisitedPrev.add(curr.frameId);
+      curr = frameById.get(curr.previousFrameId);
+    }
+  }
+
+  // Finalize Story editSafety after thread & frame resolution checks
+  for (const story of stories) {
+    if (
+      !story.isActive ||
+      story.unsupportedConstructs.length > 0 ||
+      storiesWithThreadErrors.has(story.storyId)
+    ) {
+      story.editSafety = 'unsupported-read-only';
+    } else if (storiesWithNestedOrAmbiguousFrames.has(story.storyId)) {
+      story.editSafety = 'review-required';
+    } else {
+      story.editSafety = 'safe-editable';
+    }
+  }
+
+  // Parse Resources/Styles.xml (including nested style groups)
   const styles: IdmlStyleRecord[] = [];
   if (rawFiles.has('Resources/Styles.xml')) {
     try {
       const stylesDoc = xmlParser.parse(rawFiles.get('Resources/Styles.xml')!);
       const root = stylesDoc['idPkg:Styles'] || stylesDoc;
 
-      const collectStyles = (groupNode: any, tagName: string, kind: IdmlStyleRecord['kind']) => {
+      const collectStyles = (
+        groupNode: any,
+        tagName: string,
+        subGroupTag: string,
+        kind: IdmlStyleRecord['kind']
+      ) => {
         if (!groupNode) return;
         const direct = toArray(groupNode[tagName]);
         for (const s of direct) {
@@ -660,12 +1237,15 @@ export async function inspectIdmlBuffer(
             leading,
           });
         }
+        for (const sub of toArray(groupNode[subGroupTag])) {
+          collectStyles(sub, tagName, subGroupTag, kind);
+        }
       };
 
-      collectStyles(root.RootParagraphStyleGroup, 'ParagraphStyle', 'paragraph');
-      collectStyles(root.RootCharacterStyleGroup, 'CharacterStyle', 'character');
-      collectStyles(root.RootObjectStyleGroup, 'ObjectStyle', 'object');
-      collectStyles(root.RootTableStyleGroup, 'TableStyle', 'table');
+      collectStyles(root.RootParagraphStyleGroup, 'ParagraphStyle', 'ParagraphStyleGroup', 'paragraph');
+      collectStyles(root.RootCharacterStyleGroup, 'CharacterStyle', 'CharacterStyleGroup', 'character');
+      collectStyles(root.RootObjectStyleGroup, 'ObjectStyle', 'ObjectStyleGroup', 'object');
+      collectStyles(root.RootTableStyleGroup, 'TableStyle', 'TableStyleGroup', 'table');
     } catch {
       // Non-fatal style parse warning
     }
@@ -704,7 +1284,8 @@ export async function inspectIdmlBuffer(
   }
 
   const activeStoriesCount = stories.filter((s) => s.isActive).length;
-  const orphanStoriesCount = stories.length - activeStoriesCount;
+  const masterOnlyStoriesCount = stories.filter((s) => s.storyContext === 'master-spread-only').length;
+  const orphanStoriesCount = stories.filter((s) => s.storyContext === 'orphan').length;
   const hasErrors = findings.some((f) => f.severity === 'error');
   const docSpreadsCount = spreads.filter((s) => s.spreadType === 'document-spread').length;
   const masterSpreadsCount = spreads.filter((s) => s.spreadType === 'master-spread').length;
@@ -747,8 +1328,10 @@ export async function inspectIdmlBuffer(
       storiesTotal: stories.length,
       storiesActive: activeStoriesCount,
       storiesOrphan: orphanStoriesCount,
+      storiesMasterOnly: masterOnlyStoriesCount,
       textFrames: textFrames.length,
       imageFrames: imageFrames.length,
+      nestedGroupFrames: nestedGroupFramesCount,
       paragraphStyles: styles.filter((s) => s.kind === 'paragraph').length,
       characterStyles: styles.filter((s) => s.kind === 'character').length,
       objectStyles: styles.filter((s) => s.kind === 'object').length,

@@ -6,6 +6,16 @@ export const SCHEMA_VERSION = '1.0.0' as const;
 // 1. ARCHETYPE & DESIGN PROFILE CONTRACTS (Section 2 & 6.1)
 // ---------------------------------------------------------------------------
 
+export const ProvenanceStatusSchema = z.enum([
+  'sample-only',
+  'inferred-candidate',
+  'approved',
+  'rejected',
+  'unverified',
+]);
+
+export type ProvenanceStatus = z.infer<typeof ProvenanceStatusSchema>;
+
 export const ArchetypeSourceEvidenceSchema = z.object({
   issueId: z.string().min(1),
   pageIndex: z.number().int().nonnegative(),
@@ -42,7 +52,7 @@ export const LayoutArchetypeSchema = z.object({
   recommendedColumns: z.number().int().min(1).max(6).optional(),
   adjustableGeometry: z.boolean().default(true),
   confidence: z.number().min(0).max(1).nullable(),
-  status: z.enum(['sample-only', 'inferred-candidate', 'approved', 'rejected']),
+  status: ProvenanceStatusSchema,
 });
 
 export type LayoutArchetype = z.infer<typeof LayoutArchetypeSchema>;
@@ -56,6 +66,7 @@ export const DesignRuleSchema = z.object({
   supportCount: z.number().int().nonnegative(),
   confidence: z.number().min(0).max(1).nullable(),
   sourceReferences: z.array(z.string()),
+  status: ProvenanceStatusSchema.default('unverified'),
 });
 
 export type DesignRule = z.infer<typeof DesignRuleSchema>;
@@ -66,14 +77,16 @@ export const DesignProfileSchema = z.object({
   version: z.string().min(1),
   publicationName: z.string().min(1),
   issueLineageCount: z.number().int().nonnegative(),
-  pageDimensionsMm: z.object({
-    width: z.number().positive(),
-    height: z.number().positive(),
-  }),
+  pageDimensionsMm: z
+    .object({
+      width: z.number().positive(),
+      height: z.number().positive(),
+    })
+    .nullable(),
   globalTokens: z.object({
     fontFamilies: z.array(z.string()),
-    primaryBodySizePt: z.number().positive(),
-    primaryLeadingPt: z.number().positive(),
+    primaryBodySizePt: z.number().positive().nullable(),
+    primaryLeadingPt: z.number().positive().nullable(),
     swatches: z.array(z.string()),
     columnGrid: z.string(),
   }),
@@ -119,9 +132,17 @@ export const IdmlStoryRecordSchema = z.object({
   sampleExcerpt: z.string(),
   appliedParagraphStyles: z.array(z.string()),
   appliedCharacterStyles: z.array(z.string()),
-   referencedByFrameIds: z.array(z.string()),
+  referencedByFrameIds: z.array(z.string()),
   referencedOnSpreadIds: z.array(z.string()),
-  isActive: z.boolean(), // true if referenced by >= 1 visible TextFrame on a spread
+  referencedByMasterFrameIds: z.array(z.string()).default([]),
+  referencedOnMasterSpreadIds: z.array(z.string()).default([]),
+  isActive: z.boolean(), // true ONLY if referenced by >= 1 visible TextFrame on a document-spread
+  storyContext: z
+    .enum(['document-active', 'master-spread-only', 'orphan'])
+    .default('document-active'),
+  editSafety: z
+    .enum(['safe-editable', 'review-required', 'unsupported-read-only'])
+    .default('safe-editable'),
   unsupportedConstructs: z.array(z.string()),
 });
 
@@ -137,6 +158,11 @@ export const IdmlTextFrameRecordSchema = z.object({
   parentStoryResolved: z.boolean(),
   previousFrameId: z.string().nullable(),
   nextFrameId: z.string().nullable(),
+  parentGroupId: z.string().nullable().optional(),
+  nestingDepth: z.number().int().nonnegative().default(0),
+  resolutionConfidence: z
+    .enum(['exact', 'nested-group-approximate', 'ambiguous'])
+    .default('exact'),
   objectStyle: z.string().optional(),
   bounds: z
     .object({
@@ -155,7 +181,13 @@ export type IdmlTextFrameRecord = z.infer<typeof IdmlTextFrameRecordSchema>;
 export const IdmlImageFrameRecordSchema = z.object({
   frameId: z.string().min(1),
   spreadId: z.string().min(1),
+  spreadType: z.enum(['document-spread', 'master-spread']).default('document-spread'),
   pageName: z.string().optional(),
+  parentGroupId: z.string().nullable().optional(),
+  nestingDepth: z.number().int().nonnegative().default(0),
+  resolutionConfidence: z
+    .enum(['exact', 'nested-group-approximate', 'ambiguous'])
+    .default('exact'),
   linkedResourceUri: z.string().nullable(),
   contentType: z.string().optional(),
   bounds: z
@@ -214,8 +246,13 @@ export const IdmlValidationFindingSchema = z.object({
   code: z.enum([
     'DANGLING_PARENT_STORY',
     'ORPHAN_STORY',
+    'MASTER_SPREAD_ONLY_STORY',
     'THREAD_CYCLE_DETECTED',
     'BROKEN_THREAD_LINK',
+    'NON_RECIPROCAL_THREAD',
+    'DUPLICATE_THREAD_TARGET',
+    'NESTED_GROUP_FRAME',
+    'AMBIGUOUS_RESOLUTION',
     'UNSUPPORTED_CONSTRUCT',
     'MISSING_DESIGNMAP_TARGET',
     'UNLINKED_IMAGE_ASSET',
@@ -247,8 +284,10 @@ export const IdmlInspectionReportSchema = z.object({
     storiesTotal: z.number().int().nonnegative(),
     storiesActive: z.number().int().nonnegative(),
     storiesOrphan: z.number().int().nonnegative(),
+    storiesMasterOnly: z.number().int().nonnegative().default(0),
     textFrames: z.number().int().nonnegative(),
     imageFrames: z.number().int().nonnegative(),
+    nestedGroupFrames: z.number().int().nonnegative().default(0),
     paragraphStyles: z.number().int().nonnegative(),
     characterStyles: z.number().int().nonnegative(),
     objectStyles: z.number().int().nonnegative(),
@@ -261,7 +300,7 @@ export const IdmlInspectionReportSchema = z.object({
   imageFrames: z.array(IdmlImageFrameRecordSchema),
   styles: z.array(IdmlStyleRecordSchema),
   swatches: z.array(z.string()),
-  fonts: z.array(z.string()),
+  fonts: z.array(IdmlStyleRecordSchema.shape.name),
   findings: z.array(IdmlValidationFindingSchema),
   isSampleData: z.boolean(),
 });
@@ -288,6 +327,15 @@ export const ContentSegmentRoleSchema = z.enum([
 
 export type ContentSegmentRole = z.infer<typeof ContentSegmentRoleSchema>;
 
+export const DocxTrackedRevisionSchema = z.object({
+  type: z.enum(['insertion', 'deletion']),
+  author: z.string().nullable().optional(),
+  date: z.string().nullable().optional(),
+  text: z.string(),
+});
+
+export type DocxTrackedRevision = z.infer<typeof DocxTrackedRevisionSchema>;
+
 export const ContentSegmentSchema = z.object({
   sourceBlockId: z.string().min(1),
   orderIndex: z.number().int().nonnegative(),
@@ -303,7 +351,20 @@ export const ContentSegmentSchema = z.object({
     hasUnderline: z.boolean(),
     hasLinks: z.boolean(),
     hasFootnoteRefs: z.boolean(),
+    isPartialRunFormatting: z.boolean().default(false),
   }),
+  paragraphFormatting: z
+    .object({
+      alignment: z.string().nullable().optional(),
+      hasParagraphDefaultBold: z.boolean().default(false),
+      hasParagraphDefaultItalic: z.boolean().default(false),
+    })
+    .optional(),
+  unsupportedFormattingFlags: z.array(z.string()).default([]),
+  revisions: z.array(DocxTrackedRevisionSchema).default([]),
+  referencedFootnoteIds: z.array(z.string()).default([]),
+  footnoteId: z.string().nullable().optional(),
+  parentBlockId: z.string().nullable().optional(),
   tableMetadata: z
     .object({
       rows: z.number().int().nonnegative(),
@@ -325,6 +386,9 @@ export const DocxLossAccountingSchema = z.object({
   totalCharactersExtracted: z.number().int().nonnegative(),
   totalWordsExtracted: z.number().int().nonnegative(),
   footnotesDetected: z.number().int().nonnegative(),
+  unlinkedFootnotesCount: z.number().int().nonnegative().default(0),
+  trackedInsertionsCount: z.number().int().nonnegative().default(0),
+  trackedDeletionsCount: z.number().int().nonnegative().default(0),
   tablesDetected: z.number().int().nonnegative(),
   embeddedMediaCount: z.number().int().nonnegative(),
   warnings: z.array(z.string()),
@@ -448,6 +512,8 @@ export interface SemanticDocumentContext {
   fingerprint: string;
   activeStoryIds: ReadonlySet<string>;
   orphanStoryIds: ReadonlySet<string>;
+  masterOnlyStoryIds?: ReadonlySet<string>;
+  unsupportedStoryIds?: ReadonlySet<string>;
   knownFrameIds: ReadonlySet<string>;
   knownArchetypeIds: ReadonlySet<string>;
   approvedOperationIds: ReadonlySet<string>;
@@ -467,10 +533,15 @@ export function validateStoryTarget(
     );
   }
 
-  // 3. Active Story check (guarding against modifying orphan stories like Self="uc29")
+  // 3. Active Story check (guarding against modifying orphan stories like Self="uc29" or master-only stories)
   if (op.operation === 'replace_story_content') {
     if (!op.target.storyId) {
       throw new Error('HEDEF_OYKU_EKSIK: replace_story_content işlemi için geçerli bir storyId gereklidir.');
+    }
+    if (document.masterOnlyStoryIds?.has(op.target.storyId)) {
+      throw new Error(
+        `MASTER_SPREAD_OYKUSU_HEDEFLENDI: Hedeflenen öykü (${op.target.storyId}) yalnızca kalıp sayfada (MasterSpread) yer alıyor; belge makalesi olarak değiştirilemez.`
+      );
     }
     if (document.orphanStoryIds.has(op.target.storyId)) {
       throw new Error(
@@ -480,6 +551,11 @@ export function validateStoryTarget(
     if (!document.activeStoryIds.has(op.target.storyId)) {
       throw new Error(
         `AKTIF_OLMAYAN_OYKU: Hedeflenen öykü (${op.target.storyId}) bu belgede aktif değil.`
+      );
+    }
+    if (document.unsupportedStoryIds?.has(op.target.storyId)) {
+      throw new Error(
+        `DESTEKLENMEYEN_YAPI_KORUMASI: Hedeflenen öykü (${op.target.storyId}) desteklenmeyen veya bozuk zincir yapıları içerdiği için güvenli düzenlenebilir (safe-editable) değil.`
       );
     }
     if (op.bindingState !== 'confirmed') {

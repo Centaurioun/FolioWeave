@@ -54,8 +54,11 @@ export async function createAppServer() {
     const indesignCaps = await indesignAdapter.capabilities();
     res.json({
       status: 'ok',
-      phase: 'Phase A — Structural Inspector, DOCX Parser & Issue Planner',
+      phase: 'Phase A.5 — Reliability, Security & Real-Document Readiness',
       storageMode: 'ephemeral-in-memory',
+      deploymentScope: 'private-single-user-dev-only',
+      securityNotice:
+        'Kimlik doğrulama ve kalıcı şifreli depolama henüz aktif değildir (Faz A.5). Yalnızca yerel/özel tek kullanıcılı ortamda çalıştırılmalıdır.',
       aiProvider: aiStatus,
       renderers: [
         {
@@ -163,6 +166,14 @@ export async function createAppServer() {
           buffer = await buildSyntheticIdmlBuffer('xxe-attack');
           fileName = 'xxe-attack.idml';
           break;
+        case 'nested-groups-and-master.idml':
+          buffer = await buildSyntheticIdmlBuffer('nested-groups-and-master');
+          fileName = 'nested-groups-and-master.idml';
+          break;
+        case 'thread-anomalies.idml':
+          buffer = await buildSyntheticIdmlBuffer('thread-anomalies');
+          fileName = 'thread-anomalies.idml';
+          break;
         case 'non-idml.zip':
           buffer = await buildNonIdmlZipBuffer();
           fileName = 'non-idml.zip';
@@ -174,6 +185,10 @@ export async function createAppServer() {
         case 'complex-article.docx':
           buffer = await buildSyntheticDocxBuffer('complex-article');
           fileName = 'complex-article.docx';
+          break;
+        case 'revisions-and-formatting.docx':
+          buffer = await buildSyntheticDocxBuffer('revisions-and-formatting');
+          fileName = 'revisions-and-formatting.docx';
           break;
         case 'sample-source-proof.pdf':
           buffer = buildSampleSourceProofPdfBuffer();
@@ -356,7 +371,19 @@ export async function createAppServer() {
       const result = validateStoryTarget(parsedOp, {
         fingerprint: report.documentFingerprint,
         activeStoryIds: new Set(report.stories.filter((s) => s.isActive).map((s) => s.storyId)),
-        orphanStoryIds: new Set(report.stories.filter((s) => !s.isActive).map((s) => s.storyId)),
+        orphanStoryIds: new Set(
+          report.stories.filter((s) => s.storyContext === 'orphan').map((s) => s.storyId)
+        ),
+        masterOnlyStoryIds: new Set(
+          report.stories
+            .filter((s) => s.storyContext === 'master-spread-only')
+            .map((s) => s.storyId)
+        ),
+        unsupportedStoryIds: new Set(
+          report.stories
+            .filter((s) => s.editSafety === 'unsupported-read-only')
+            .map((s) => s.storyId)
+        ),
         knownFrameIds: new Set(report.textFrames.map((f) => f.frameId)),
         knownArchetypeIds: new Set((snap?.archetypes ?? []).map((a) => a.archetypeId)),
         approvedOperationIds,

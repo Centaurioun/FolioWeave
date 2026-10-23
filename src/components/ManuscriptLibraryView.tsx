@@ -330,10 +330,31 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                         )}
                       </div>
 
-                      <div className="flex items-center gap-2">
-                        {seg.inlineFormatting.hasBold && <span>[Kalın]</span>}
-                        {seg.inlineFormatting.hasItalic && <span>[İtalik]</span>}
-                        {seg.inlineFormatting.hasFootnoteRefs && <span>[Dipnot Ref]</span>}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {seg.paragraphFormatting?.hasParagraphDefaultBold && (
+                          <span className="text-[#1E3A8A]">[Paragraf Varsayılan Kalın]</span>
+                        )}
+                        {seg.inlineFormatting.hasBold && (
+                          <span>
+                            [Run Kalın{seg.inlineFormatting.isPartialRunFormatting ? ' (Kısmi)' : ''}]
+                          </span>
+                        )}
+                        {seg.inlineFormatting.hasItalic && (
+                          <span>
+                            [Run İtalik{seg.inlineFormatting.isPartialRunFormatting ? ' (Kısmi)' : ''}]
+                          </span>
+                        )}
+                        {seg.referencedFootnoteIds?.length > 0 && (
+                          <span className="text-[#9A3412] font-semibold">
+                            [Dipnot Ref: #{seg.referencedFootnoteIds.join(', #')}]
+                          </span>
+                        )}
+                        {seg.footnoteId && (
+                          <span className="text-[#9A3412] font-semibold">
+                            [Dipnot #{seg.footnoteId}
+                            {seg.parentBlockId ? ` ← ${seg.parentBlockId}` : ' (Bağsız)'}]
+                          </span>
+                        )}
                         <span>{seg.wordCount} kelime</span>
                         <span aria-hidden="true">·</span>
                         {seg.preservationStatus === 'preserved' ? (
@@ -349,7 +370,7 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                     </div>
 
                     <p
-                      className={`text-[#1C1917] ${
+                      className={`text-[#1C1917] whitespace-pre-wrap ${
                         seg.role === 'headline'
                           ? 'text-lg font-serif-editorial font-semibold'
                           : seg.role === 'heading'
@@ -357,12 +378,26 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                           : seg.role === 'pullQuote'
                           ? 'text-base font-serif-editorial italic text-[#44403C]'
                           : seg.role === 'table'
-                          ? 'font-mono text-xs whitespace-pre-wrap bg-[#F7F4EE] p-2.5 rounded border border-[#E7E2D8]'
+                          ? 'font-mono text-xs bg-[#F7F4EE] p-2.5 rounded border border-[#E7E2D8]'
                           : 'text-sm leading-relaxed'
                       }`}
                     >
                       {seg.text}
                     </p>
+
+                    {seg.revisions && seg.revisions.length > 0 && (
+                      <div className="p-2.5 bg-[#FEF3C7] border border-[#F59E0B] rounded text-xs font-mono space-y-1">
+                        <div className="font-semibold text-[#92400E]">
+                          İzlenen Değişiklikler (Track Changes — Ana Metne Sessizce Birleştirilmedi):
+                        </div>
+                        {seg.revisions.map((rev, rIdx) => (
+                          <div key={rIdx} className="text-[#78350F]">
+                            [{rev.type === 'insertion' ? 'EKLEME (w:ins)' : 'SİLME (w:del)'}
+                            {rev.author ? ` · ${rev.author}` : ''}]: &quot;{rev.text}&quot;
+                          </div>
+                        ))}
+                      </div>
+                    )}
 
                     {seg.notes.length > 0 && (
                       <div className="text-xs text-[#B45309] font-mono">

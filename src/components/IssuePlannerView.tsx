@@ -18,7 +18,10 @@ import {
   StructuredArticle,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
-import { estimateHeuristicPageRange } from '../../packages/issue-planner/src/index.ts';
+import {
+  estimateHeuristicPageRange,
+  UNASSIGNED_ARCHETYPE_ID,
+} from '../../packages/issue-planner/src/index.ts';
 
 interface IssuePlannerViewProps {
   plan: VersionedIssuePlan | null;
@@ -123,7 +126,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
           : article.editorialType === 'dossier'
           ? 'Dosya'
           : 'Deneme & İnceleme',
-      archetypeCandidates: [defaultArch?.archetypeId ?? 'sample-essay-two-col'],
+      archetypeCandidates: [defaultArch?.archetypeId ?? UNASSIGNED_ARCHETYPE_ID],
       estimatedPages: estimate,
       targetIssueFileId: null,
       targetStoryId: null,
@@ -410,10 +413,13 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                       <td className="py-3 px-3 align-top">
                         <select
                           aria-label={`Mizanpaj arketipi seçimi sıra ${item.position}`}
-                          value={item.archetypeCandidates[0] ?? ''}
+                          value={item.archetypeCandidates[0] ?? UNASSIGNED_ARCHETYPE_ID}
                           onChange={(e) => handleArchetypeChange(idx, e.target.value)}
                           className="w-full max-w-[230px] px-2.5 py-1.5 text-xs bg-[#FBF9F5] border border-[#D6CEBE] rounded text-[#1C1917]"
                         >
+                          <option value={UNASSIGNED_ARCHETYPE_ID}>
+                            — Henüz Arketip Atanmadı ({UNASSIGNED_ARCHETYPE_ID}) —
+                          </option>
                           {archetypes.map((arch) => (
                             <option key={arch.archetypeId} value={arch.archetypeId}>
                               {arch.label} ({arch.status === 'sample-only' ? 'Örnek' : arch.contentRole})
@@ -451,7 +457,13 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                                   value={`${rep.fileId}::${st.storyId}`}
                                 >
                                   {rep.fileName.slice(0, 16)} · Story {st.storyId}{' '}
-                                  {st.isActive ? '(Aktif)' : '(YETİM - Reddedilir!)'}
+                                  {st.storyContext === 'master-spread-only'
+                                    ? '(KALIP SAYFA / Master - Reddedilir!)'
+                                    : !st.isActive
+                                    ? '(YETİM - Reddedilir!)'
+                                    : st.editSafety === 'unsupported-read-only'
+                                    ? '(SALT-OKUNUR - Reddedilir!)'
+                                    : '(Aktif · Güvenli)'}
                                 </option>
                               ))
                             )}

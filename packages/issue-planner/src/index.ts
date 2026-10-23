@@ -9,6 +9,8 @@ import {
   VersionedIssuePlanSchema,
 } from '../../contracts/src/index.ts';
 
+export const UNASSIGNED_ARCHETYPE_ID = 'unassigned-archetype' as const;
+
 export interface IssuePlanValidationContext {
   knownArticleIds: ReadonlySet<string>;
   knownArchetypeIds: ReadonlySet<string>;
@@ -74,6 +76,12 @@ export function validateIssuePlanProposal(
     seenPositions.add(item.position);
 
     for (const archId of item.archetypeCandidates) {
+      if (archId === UNASSIGNED_ARCHETYPE_ID) {
+        warnings.push(
+          `Sıra #${item.position} (${item.articleId}): Henüz onaylanmış bir mizanpaj arketipi atanmadı (${UNASSIGNED_ARCHETYPE_ID}).`
+        );
+        continue;
+      }
       if (!context.knownArchetypeIds.has(archId)) {
         throw new Error(
           `BILINMEYEN_ARKETIP_ADAYI: "${item.articleId}" makalesi için belirtilen "${archId}" mizanpaj arketipi kayıtlı değil.`
@@ -101,9 +109,19 @@ export function validateIssuePlanProposal(
           `BILINMEYEN_HEDEF_OYKU: "${item.targetStoryId}" öyküsü "${report.fileName}" arşivinde mevcut değil.`
         );
       }
+      if (story.storyContext === 'master-spread-only') {
+        throw new Error(
+          `MASTER_SPREAD_OYKU_BAGLANTISI_REDDEDILDI: "${item.targetStoryId}" öyküsü "${report.fileName}" içinde yalnızca kalıp sayfada (MasterSpread) yer alıyor; belge makalesi bağlanamaz.`
+        );
+      }
       if (!story.isActive) {
         throw new Error(
           `YETIM_OYKU_BAGLANTISI_REDDEDILDI: "${item.targetStoryId}" öyküsü "${report.fileName}" içinde hiçbir görünür TextFrame tarafından referans alınmıyor (yetim öykü).`
+        );
+      }
+      if (story.editSafety === 'unsupported-read-only') {
+        throw new Error(
+          `DESTEKLENMEYEN_OYKU_BAGLANTISI_REDDEDILDI: "${item.targetStoryId}" öyküsü "${report.fileName}" içinde desteklenmeyen yapı (${story.unsupportedConstructs.join(', ') || 'bozuk zincir'}) içerdiği için güvenli düzenlenebilir değil.`
         );
       }
     }

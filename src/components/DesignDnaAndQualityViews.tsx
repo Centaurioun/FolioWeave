@@ -47,9 +47,15 @@ export const DesignDnaView: React.FC<{
           <div className="font-semibold">
             DURUM: 50 Sayılık Otomatik Stil Öğrenimi ve Kümeleme — Henüz Desteklenmiyor (Faz B)
           </div>
-          <p>
-            Aşağıdaki <code className="font-mono">DesignProfile</code> ve mizanpaj arketipleri Faz A şema sözleşmesini ve sayı planlayıcı doğrulamasını göstermek üzere yüklenmiş <strong>örnek şablon verisidir (`status: &quot;sample-only&quot;`)</strong>. Faz B kapsamında 3–5 gerçek sayıdan başlayarak çoklu IDML özellik çıkarımı ve kümeleme eklenecektir.
-          </p>
+          {designProfile.isSampleData ? (
+            <p>
+              Aşağıdaki <code className="font-mono">DesignProfile</code> ve mizanpaj arketipleri Faz A/A.5 şema sözleşmesini ve sayı planlayıcı doğrulamasını göstermek üzere yüklenmiş <strong>örnek şablon verisidir (<code className="font-mono">status: &quot;sample-only&quot;</code>)</strong>. Gerçek kullanıcı projelerine kopyalanmaz.
+            </p>
+          ) : (
+            <p>
+              Bu proje <strong>temiz kullanıcı projesidir (<code className="font-mono">isSampleData: false</code>)</strong>. Sentetik örnek derginin tipografi kuralları veya arketipleri bu projeye kopyalanmamıştır. Faz B kapsamında içe aktardığınız gerçek <code className="font-mono">.idml</code> sayılarından otomatik Tasarım DNA&apos;sı çıkarılacaktır.
+            </p>
+          )}
         </div>
       </div>
 
@@ -58,20 +64,26 @@ export const DesignDnaView: React.FC<{
         <div>
           <span className="text-[#78716C] block">Sayfa Boyutu (mm)</span>
           <span className="text-base font-mono tabular-nums font-semibold text-[#1C1917]">
-            {designProfile.pageDimensionsMm.width} × {designProfile.pageDimensionsMm.height} mm
+            {designProfile.pageDimensionsMm
+              ? `${designProfile.pageDimensionsMm.width} × ${designProfile.pageDimensionsMm.height} mm`
+              : 'Henüz ölçülmedi'}
           </span>
         </div>
         <div>
           <span className="text-[#78716C] block">Ana Gövde Puntosu / Satır Aralığı</span>
           <span className="text-base font-mono tabular-nums font-semibold text-[#1C1917]">
-            {designProfile.globalTokens.primaryBodySizePt} pt /{' '}
-            {designProfile.globalTokens.primaryLeadingPt} pt
+            {designProfile.globalTokens.primaryBodySizePt !== null &&
+            designProfile.globalTokens.primaryLeadingPt !== null
+              ? `${designProfile.globalTokens.primaryBodySizePt} pt / ${designProfile.globalTokens.primaryLeadingPt} pt`
+              : 'Henüz ölçülmedi'}
           </span>
         </div>
         <div>
           <span className="text-[#78716C] block">Yazı Tipi Aileleri</span>
           <span className="font-semibold text-[#1C1917]">
-            {designProfile.globalTokens.fontFamilies.join(' · ')}
+            {designProfile.globalTokens.fontFamilies.length > 0
+              ? designProfile.globalTokens.fontFamilies.join(' · ')
+              : 'Henüz çıkarılmadı'}
           </span>
         </div>
         <div>
@@ -83,34 +95,42 @@ export const DesignDnaView: React.FC<{
       {/* Hard and Soft Rules */}
       <div className="space-y-3">
         <h2 className="text-base font-semibold text-[#1C1917]">
-          Tasarım Kuralları (Katı ve Esnek Kısıtlar)
+          Tasarım Kuralları (Katı ve Esnek Kısıtlar · {designProfile.rules.length})
         </h2>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {designProfile.rules.map((rule) => (
-            <div
-              key={rule.ruleId}
-              className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-2 text-xs"
-            >
-              <div className="flex items-center justify-between font-mono tabular-nums text-[#57534E]">
-                <span>{rule.ruleId}</span>
-                <span
-                  className={
-                    rule.enforcement === 'hard'
-                      ? 'text-[#9A3412] font-semibold'
-                      : 'text-[#1E3A8A] font-medium'
-                  }
-                >
-                  {rule.enforcement === 'hard' ? 'KATI KURAL (Hard)' : 'ESNEK KURAL (Soft)'}
-                </span>
+        {designProfile.rules.length === 0 ? (
+          <div className="p-6 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs text-[#57534E]">
+            Bu temiz kullanıcı projesinde henüz çıkarılmış veya onaylanmış tasarım kuralı bulunmuyor (sentetik örnek kurallar gerçek projelere bulaştırılmaz).
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {designProfile.rules.map((rule) => (
+              <div
+                key={rule.ruleId}
+                className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-2 text-xs"
+              >
+                <div className="flex items-center justify-between font-mono tabular-nums text-[#57534E]">
+                  <span>
+                    {rule.ruleId} · [{rule.status}]
+                  </span>
+                  <span
+                    className={
+                      rule.enforcement === 'hard'
+                        ? 'text-[#9A3412] font-semibold'
+                        : 'text-[#1E3A8A] font-medium'
+                    }
+                  >
+                    {rule.enforcement === 'hard' ? 'KATI KURAL (Hard)' : 'ESNEK KURAL (Soft)'}
+                  </span>
+                </div>
+                <h3 className="text-sm font-semibold text-[#1C1917]">{rule.title}</h3>
+                <p className="text-[#44403C] leading-relaxed">{rule.rationale}</p>
+                <div className="pt-1 text-[11px] font-mono text-[#78716C]">
+                  Kaynak Kanıtı: {rule.sourceReferences.join(' · ')} (Destek: {rule.supportCount})
+                </div>
               </div>
-              <h3 className="text-sm font-semibold text-[#1C1917]">{rule.title}</h3>
-              <p className="text-[#44403C] leading-relaxed">{rule.rationale}</p>
-              <div className="pt-1 text-[11px] font-mono text-[#78716C]">
-                Kaynak Kanıtı: {rule.sourceReferences.join(' · ')} (Destek: {rule.supportCount})
-              </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Layout Archetypes Catalog */}
@@ -118,40 +138,46 @@ export const DesignDnaView: React.FC<{
         <h2 className="text-base font-semibold text-[#1C1917]">
           Kayıtlı Mizanpaj Arketipleri ({designProfile.archetypes.length})
         </h2>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {designProfile.archetypes.map((arch) => (
-            <div
-              key={arch.archetypeId}
-              className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-2.5 text-xs"
-            >
-              <div className="flex items-center justify-between font-mono tabular-nums text-[#57534E]">
-                <span>ID: {arch.archetypeId}</span>
-                <span className="text-[#9A3412] font-semibold">
-                  Durum: {arch.status} · Rol: {arch.contentRole}
-                </span>
+        {designProfile.archetypes.length === 0 ? (
+          <div className="p-6 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs text-[#57534E]">
+            Bu projede henüz tanımlanmış mizanpaj arketipi bulunmuyor. Sayı Planlayıcı&apos;da makaleleriniz için geçici olarak <code className="font-mono">unassigned-archetype</code> kullanabilir veya Faz B Tasarım DNA çıkarımını bekleyebilirsiniz.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {designProfile.archetypes.map((arch) => (
+              <div
+                key={arch.archetypeId}
+                className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-2.5 text-xs"
+              >
+                <div className="flex items-center justify-between font-mono tabular-nums text-[#57534E]">
+                  <span>ID: {arch.archetypeId}</span>
+                  <span className="text-[#9A3412] font-semibold">
+                    Durum: {arch.status} · Rol: {arch.contentRole}
+                  </span>
+                </div>
+                <h3 className="text-base font-serif-editorial font-semibold text-[#1C1917]">
+                  {arch.label}
+                </h3>
+                {arch.description && <p className="text-[#44403C]">{arch.description}</p>}
+                <div className="text-[#57534E] font-mono">
+                  Beklenen Yuvalar (Slots): <strong>{arch.expectedSlots.join(' · ')}</strong>
+                </div>
+                <div className="text-[#57534E] font-mono">
+                  Katı Kısıtlar: {arch.hardConstraints.join(' · ')}
+                </div>
+                <div className="pt-1 border-t border-[#E7E2D8] text-[11px] font-mono text-[#78716C]">
+                  Kaynak Kanıtı:{' '}
+                  {arch.sourceEvidence
+                    .map(
+                      (ev) =>
+                        `${ev.issueId} / Sayfa ${ev.pageIndex} (Hash: ${ev.sourceFileHash})`
+                    )
+                    .join(' · ')}
+                </div>
               </div>
-              <h3 className="text-base font-serif-editorial font-semibold text-[#1C1917]">
-                {arch.label}
-              </h3>
-              {arch.description && <p className="text-[#44403C]">{arch.description}</p>}
-              <div className="text-[#57534E] font-mono">
-                Beklenen Yuvalar (Slots): <strong>{arch.expectedSlots.join(' · ')}</strong>
-              </div>
-              <div className="text-[#57534E] font-mono">
-                Katı Kısıtlar: {arch.hardConstraints.join(' · ')}
-              </div>
-              <div className="pt-1 border-t border-[#E7E2D8] text-[11px] font-mono text-[#78716C]">
-                Kaynak Kanıtı:{' '}
-                {arch.sourceEvidence
-                  .map(
-                    (ev) =>
-                      `${ev.issueId} / Sayfa ${ev.pageIndex} (Hash: ${ev.sourceFileHash})`
-                  )
-                  .join(' · ')}
-              </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -546,13 +572,18 @@ export const SettingsView: React.FC<{
         <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3">
           <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
             <HardDrive className="w-4 h-4 text-[#9A3412]" />
-            <span>Geçici (Ephemeral) Veri Saklama Politikası</span>
+            <span>Geçici (Ephemeral) Veri Saklama & Dağıtım Sınırı</span>
           </div>
-          <div className="font-mono text-[#44403C]">
-            Depolama Modu: <strong>{health?.storageMode ?? 'ephemeral-in-memory'}</strong>
+          <div className="font-mono text-[#44403C] space-y-1">
+            <div>
+              Depolama Modu: <strong>{health?.storageMode ?? 'ephemeral-in-memory'}</strong>
+            </div>
+            <div>
+              Dağıtım Kapsamı: <strong>Özel Tek Kullanıcılı Geliştirme (Kimlik Doğrulama Yok)</strong>
+            </div>
           </div>
           <p className="text-[#57534E] leading-relaxed">
-            Faz A kanıt kavramı (PoC) kapsamında yüklenen dosyalar sunucu belleğinde değişmez (immutable) SHA-256 parmak izleriyle tutulur. Konteyner yeniden başlatıldığında sıfırlanır; gizli dergi arşivleri Git geçmişine veya genel buluta yazılmaz.
+            Faz A.5 kapsamında yüklenen dosyalar sunucu belleğinde değişmez (immutable) SHA-256 parmak izleriyle tutulur ve süreç yeniden başlatıldığında sıfırlanır. Kimlik doğrulama ve kalıcı şifreli depolama eklenmeden genel (public) internete açılmamalıdır.
           </p>
         </div>
 

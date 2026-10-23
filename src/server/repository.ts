@@ -169,15 +169,26 @@ class EphemeralProjectRepository {
     };
     this.projects.set(projectId, record);
 
-    // Initialize clean user project design profile & empty issue plan
-    const baseProfile = getSampleDesignProfile();
-    this.designProfiles.set(projectId, {
-      ...baseProfile,
+    // Initialize genuinely empty design profile for clean user projects (zero sample-data contamination)
+    const emptyCleanProfile: DesignProfile = {
+      schemaVersion: SCHEMA_VERSION,
       profileId: `profile-${projectId}`,
+      version: '0.0.0-empty',
       publicationName: record.publicationTitle,
       issueLineageCount: 0,
+      pageDimensionsMm: null,
+      globalTokens: {
+        fontFamilies: [],
+        primaryBodySizePt: null,
+        primaryLeadingPt: null,
+        swatches: [],
+        columnGrid: 'Henüz ölçülmedi — gerçek .idml arşivi içe aktarıldığında ve Faz B Tasarım DNA analizi çalıştırıldığında oluşturulur.',
+      },
+      rules: [],
+      archetypes: [],
       isSampleData: false,
-    });
+    };
+    this.designProfiles.set(projectId, emptyCleanProfile);
 
     const initialPlan: VersionedIssuePlan = {
       schemaVersion: SCHEMA_VERSION,
@@ -218,8 +229,10 @@ class EphemeralProjectRepository {
     const issuePlans = Array.from(this.issuePlans.values()).filter(
       (p) => p.projectId === projectId
     );
-    const designProfile =
-      this.designProfiles.get(projectId) ?? getSampleDesignProfile();
+    const designProfile = this.designProfiles.get(projectId);
+    if (!designProfile) {
+      throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
+    }
 
     return {
       project,
