@@ -207,7 +207,25 @@ A designer reviews uncertain frame-page mappings and archetype grouping decision
 
 For native-dependent gates, **cannot run is not pass**. If a host, a private corpus or licensed fonts are unavailable, record `BLOCKED-NOT-TESTED` with requirements; continue only with independent synthetic/contract tasks.
 
-## 12. Explicit non-goals for this engineering phase
+## 12. Parallel multi-subagent execution architecture
+
+**Decision:** Use a **lead orchestrator + independent research/implementation agents + separate reviewers** to accelerate the approved engineering gates. The orchestrator plans a task **dependency DAG**, allocates exclusive file ownership, and integrates verified outputs. This is a *future execution policy*, not a claim that agents have run.
+
+**Companion protocol:** [Parallel Subagent Execution Protocol](../plans/2026-10-23-parallel-subagent-execution-protocol.md) defines per-gate scheduling, lock semantics, agent task templates, scratch paths, integration/review checkpoints and six refinements specific to concurrency.
+
+- **Parallel by actual independence:** G1 inspection schema/mock, G2 pure affine geometry and G4 DOCX content-ledger implementation are eligible for distinct worktrees **after their required G0 gates are accepted and separately authorized**. After G2 native goldens, G6A read-only Design DNA may run beside the G3 three-backend shootout.
+- **Three-way native trial:** Nutria/Zach/custom source exploration and synthetic transport tests run concurrently in isolated workspaces; **actual calls to the same InDesign application are serialized under one exclusive native-host lock**, including read-only calls.
+- **One writer per path:** Worker owns explicit source AND corresponding test files. Shared §packages/contracts/src/index.ts§, §server.ts§, §src/server/repository.ts§ and CI/lockfile migrations have **one designated integration writer** at a time. Separate worktrees alone do not prevent semantic conflicts.
+- **Agent autonomy is bounded:** Workers cannot bypass a gate, merge PRs, access other workers' private files, run unapproved scripts, install packages or touch source masters. Explorers/reviewers are read-only except for uniquely owned reports.
+- **Orchestrator-controlled assembly:** collect independent agent results, verify code/test evidence and security review, integrate compatible changes sequentially, rerun full suite, and open **one owner-reviewed PR per approved gate**. Actual parallel capacity follows available platform slots and CPU/memory; no assumption of 12 simultaneous tasks.
+- **Explicit work locations:** optional private scratch/report under §.local/integration-lab/agent-runs/<gate>/<id>/§ and §.local/artifacts/agent-runs/<gate>/<id>/§; normal tracked code changes remain in isolated gate worktree branches and are reviewed before PR. Original licensed documents never enter worker report uploads.
+- **Optimization objective:** reduce measured gate wall-clock time while retaining zero overlapping file writes, zero unsafe native calls, source SHA integrity, test coverage and human go/no-go milestones.
+
+**Non-goal:** launching parallel writing agents onto one InDesign session or asking a team to implement all G0–G6 stages without separate user approval.
+
+---
+
+## 13. Explicit non-goals for this engineering phase
 
 No large-scale automatic publisher, no embedding 12 source repos, no production internet-facing InDesign RPC, no simultaneous independent native writers, no end-to-end quality claims from only unit tests, no headless InDesign guarantee, no font redistribution, no direct AGPL model bundling, no automatic full archive ingestion until verified geometry and provenance.
 
