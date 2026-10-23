@@ -24,8 +24,13 @@ interface LayoutWorkspaceViewProps {
   onValidateOperation: (payload: {
     fileId: string;
     operation: EditOperation;
-    userApproved: boolean;
-  }) => Promise<{ valid: boolean; message?: string; error?: string }>;
+  }) => Promise<{
+    valid: boolean;
+    authorizationStatus?: string;
+    nativeMutationEnabled?: boolean;
+    message?: string;
+    error?: string;
+  }>;
   onRequestAISuggestion: (articleId: string) => Promise<void>;
   aiAvailable: boolean;
   isBusy: boolean;
@@ -53,7 +58,6 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   const [selectedStoryId, setSelectedStoryId] = useState<string | null>(null);
 
   // Semantic EditOperation tester state
-  const [userApprovedCheckbox, setUserApprovedCheckbox] = useState(true);
   const [bindingConfirmedCheckbox, setBindingConfirmedCheckbox] = useState(true);
   const [validationResult, setValidationResult] = useState<{
     valid: boolean;
@@ -96,6 +100,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
 
   const handleTestOperation = async (targetStoryId: string) => {
     if (!activeReport) return;
+    const preservedFrame = activeReport.textFrames.find((frame) => frame.parentStoryId === targetStoryId);
     const op: EditOperation = {
       schemaVersion: SCHEMA_VERSION,
       operationId: `op-test-${targetStoryId}`,
@@ -109,24 +114,25 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
       bindingState: bindingConfirmedCheckbox ? 'confirmed' : 'inferred',
       preconditions: [
         {
-          field: 'sha256',
+          field: 'document.sha256',
           operator: 'unchanged-hash',
           value: activeReport.sha256,
         },
       ],
-      preserve: ['ParagraphStyle', 'CharacterStyle', 'TextFrameGeometry'],
+      preserve: preservedFrame ? [`frame:${preservedFrame.frameId}.parentStoryId`] : [],
       requiresApproval: true,
     };
 
     const res = await onValidateOperation({
       fileId: activeReport.fileId,
       operation: op,
-      userApproved: userApprovedCheckbox,
     });
 
     setValidationResult({
       valid: res.valid,
-      text: res.valid ? res.message || 'Doğrulandı' : res.error || 'Doğrulama reddedildi',
+      text: res.valid
+        ? res.message || 'Salt okunur ön kontrol tamamlandı.'
+        : res.error || 'Ön kontrol reddedildi.',
     });
   };
 
@@ -253,7 +259,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                         <div className="flex items-center justify-between font-mono tabular-nums">
                           <strong className="text-[#1C1917]">Story Self=&quot;{st.storyId}&quot;</strong>
                           <span className={st.isActive ? 'text-[#16A34A]' : 'text-[#B45309] font-semibold'}>
-                            {st.isActive ? 'Aktif' : 'Yetim (Orphan)'}
+                            {st.isActive ? 'Aktif' : st.storyContext === 'hidden-only' ? 'Gizli çerçeve' : st.storyContext === 'master-spread-only' ? 'MasterSpread' : 'Yetim (Orphan)'}
                           </span>
                         </div>
                         <div className="text-[11px] text-[#57534E] truncate mt-0.5">
@@ -611,7 +617,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                   <span>Deterministik EditOperation Semantik Doğrulayıcı</span>
                 </div>
                 <p className="text-[#57534E]">
-                  Bir öykünün içeriğini değiştirmeden (<code className="font-mono">replace_story_content</code>) önce belge parmak izini, öykünün aktif bir çerçeveye bağlı olup olmadığını (<code className="font-mono">Self=&quot;uc29&quot;</code> koruması) ve kullanıcı onayını test edin:
+                  Bu düğme yalnızca salt okunur anlamsal doğrulama ve ön kontrol yapar: belge parmak izini ve öykünün etkin bir çerçeveye bağlı olup olmadığını (<code className="font-mono">Self=&quot;uc29&quot;</code> koruması) denetler. Sunucu kaydındaki kullanıcı onayları ayrı bir süreçtir; yerel uygulamada yerel belgeyi değiştirme şu anda devre dışıdır.
                 </p>
 
                 <div className="space-y-1.5">
@@ -622,14 +628,6 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                       onChange={(e) => setBindingConfirmedCheckbox(e.target.checked)}
                     />
                     <span>Bağlantı durumu onaylandı (bindingState: &quot;confirmed&quot;)</span>
-                  </label>
-                  <label className="flex items-center gap-2 text-[#1C1917] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={userApprovedCheckbox}
-                      onChange={(e) => setUserApprovedCheckbox(e.target.checked)}
-                    />
-                    <span>Sunucu tarafı kullanıcı onayı mevcut (requiresApproval)</span>
                   </label>
                 </div>
 

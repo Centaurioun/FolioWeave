@@ -252,7 +252,6 @@ export default function App() {
   const handleValidateOperation = async (payload: {
     fileId: string;
     operation: EditOperation;
-    userApproved: boolean;
   }) => {
     return api.validateEditOperation(payload);
   };

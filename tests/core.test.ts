@@ -102,7 +102,7 @@ test('2 & 4. Parsing IDML with active stories and orphan Story (Self="uc29") dis
     target: { storyId: 'uc29' },
     bindingState: 'confirmed',
     preconditions: [],
-    preserve: ['styles'],
+    preserve: [],
     requiresApproval: true,
   };
 
@@ -120,12 +120,90 @@ test('2 & 4. Parsing IDML with active stories and orphan Story (Self="uc29") dis
     target: { storyId: 'u310' },
     bindingState: 'confirmed',
     preconditions: [],
-    preserve: ['styles'],
+    preserve: [],
     requiresApproval: true,
   };
 
   const validationRes = validateStoryTarget(validActiveOp, docContext);
   assert.equal(validationRes.valid, true);
+});
+
+test('hidden TextFrames and frames on hidden Layers do not make a Story an editable active target', async () => {
+  const original = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  for (const hiddenBy of ['frame', 'group', 'layer'] as const) {
+    const zip = await JSZip.loadAsync(original);
+    const spreadFile = zip.file('Spreads/Spread_u300.xml');
+    assert.ok(spreadFile);
+    let spread = await spreadFile.async('string');
+    if (hiddenBy === 'frame') {
+      spread = spread.replace('TextFrame Self="tf_opener_24"', 'TextFrame Self="tf_opener_24" Visible="false"');
+    } else if (hiddenBy === 'group') {
+      spread = spread.replace('TextFrame Self="tf_opener_24"', 'Group Self="group_hidden" Visible="false"><TextFrame Self="tf_opener_24"');
+      spread = spread.replace('</TextFrame>', '</TextFrame></Group>');
+    } else {
+      spread = spread.replace('TextFrame Self="tf_opener_24"', 'TextFrame Self="tf_opener_24" ItemLayer="layer_hidden"');
+      const designmapFile = zip.file('designmap.xml');
+      assert.ok(designmapFile);
+      const designmap = (await designmapFile.async('string')).replace('</Document>', '<idPkg:Layer src="Resources/Layers.xml"/></Document>');
+      zip.file('designmap.xml', designmap);
+      zip.file('Resources/Layers.xml', '<idPkg:Layer xmlns:idPkg="urn:test"><Layer Self="layer_hidden" Visible="false"/></idPkg:Layer>');
+    }
+    zip.file('Spreads/Spread_u300.xml', spread);
+    const hiddenBuffer = await zip.generateAsync({ type: 'nodebuffer' });
+    const report = await inspectIdmlBuffer(hiddenBuffer, { fileId: `hidden-${hiddenBy}`, fileName: 'hidden.idml' });
+    const story = report.stories.find((candidate) => candidate.storyId === 'u310');
+    assert.equal(story?.isActive, false);
+    assert.equal(story?.storyContext, 'hidden-only');
+    assert.equal(report.textFrames.find((frame) => frame.frameId === 'tf_opener_24')?.isVisible, false);
+    const op: EditOperation = {
+      schemaVersion: SCHEMA_VERSION,
+      operationId: `hidden-${hiddenBy}-operation`,
+      documentFingerprint: report.documentFingerprint,
+      operation: 'replace_story_content',
+      target: { storyId: 'u310' },
+      bindingState: 'confirmed',
+      preconditions: [],
+      preserve: [],
+      requiresApproval: false,
+    };
+    assert.throws(
+      () => validateStoryTarget(op, {
+        fingerprint: report.documentFingerprint,
+        activeStoryIds: new Set(report.stories.filter((candidate) => candidate.isActive).map((candidate) => candidate.storyId)),
+        orphanStoryIds: new Set(report.stories.filter((candidate) => candidate.storyContext === 'orphan').map((candidate) => candidate.storyId)),
+        hiddenStoryIds: new Set(report.stories.filter((candidate) => candidate.storyContext === 'hidden-only').map((candidate) => candidate.storyId)),
+        knownFrameIds: new Set(report.textFrames.filter((frame) => frame.isVisible).map((frame) => frame.frameId)),
+        knownArchetypeIds: new Set(),
+        approvedOperationIds: new Set(),
+      }),
+      /GIZLI_OYKU_HEDEFLENDI/
+    );
+  }
+});
+
+test('resource-backed visible Layer references keep document Stories active', async () => {
+  const zip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('two-stories-with-orphan'));
+  const spreadFile = zip.file('Spreads/Spread_u300.xml');
+  const designmapFile = zip.file('designmap.xml');
+  assert.ok(spreadFile && designmapFile);
+  const spread = (await spreadFile.async('string')).replace(
+    'TextFrame Self="tf_opener_24"',
+    'TextFrame Self="tf_opener_24" ItemLayer="layer_visible"'
+  );
+  const designmap = (await designmapFile.async('string')).replace(
+    '</Document>',
+    '<idPkg:Layer src="Resources/Layers.xml"/></Document>'
+  );
+  zip.file('Spreads/Spread_u300.xml', spread);
+  zip.file('designmap.xml', designmap);
+  zip.file('Resources/Layers.xml', '<idPkg:Layer xmlns:idPkg="urn:test"><Layer Self="layer_visible" Visible="true"/></idPkg:Layer>');
+  const report = await inspectIdmlBuffer(await zip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'visible-resource-layer',
+    fileName: 'visible-layer.idml',
+  });
+  const story = report.stories.find((candidate) => candidate.storyId === 'u310');
+  assert.equal(story?.isActive, true);
+  assert.equal(report.textFrames.find((frame) => frame.frameId === 'tf_opener_24')?.isVisible, true);
 });
 
 test('3. Active ParentStory must resolve; dangling references become errors', async () => {

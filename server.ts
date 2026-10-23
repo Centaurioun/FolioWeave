@@ -1,10 +1,12 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
+import os from 'node:os';
 import express from 'express';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import {
+  EditOperation,
   EditOperationSchema,
   SCHEMA_VERSION,
   validateStoryTarget,
@@ -29,6 +31,8 @@ import {
   buildSyntheticIdmlBuffer,
 } from './packages/fixtures/src/index.ts';
 import { projectRepository } from './src/server/repository.ts';
+import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
+import { LocalPairing } from './src/server/local-pairing.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -41,8 +45,118 @@ const upload = multer({
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
 const indesignAdapter = new AdobeInDesignUxpRendererAdapter();
 
-export async function createAppServer() {
+export interface AppServerOptions {
+  approvalStore?: LocalApprovalStore;
+  pairingSecret?: string;
+  now?: () => number;
+}
+
+const mutatingOperationCapabilities: Partial<Record<EditOperation['operation'], string>> = {
+  replace_story_content: 'replace-story-content',
+  assign_article_to_layout: 'assign-article-to-layout',
+  replace_linked_asset: 'replace-linked-asset',
+};
+
+function isMutatingOperation(operation: EditOperation['operation']): boolean {
+  return operation !== 'inspect_story_frames';
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function digestOperation(operation: unknown): string {
+  return crypto.createHash('sha256').update(canonicalJson(operation)).digest('hex');
+}
+
+function getOperationContext(
+  report: NonNullable<ReturnType<typeof projectRepository.getIdmlReport>>,
+  sourceSha256: string,
+  knownArchetypeIds: ReadonlySet<string>,
+  approvedOperationIds: ReadonlySet<string>
+) {
+  const resolvedFieldSnapshot = new Map<string, string | number | boolean | null>([
+    ['document.fingerprint', report.documentFingerprint],
+    ['document.sha256', sourceSha256],
+  ]);
+  for (const story of report.stories) {
+    resolvedFieldSnapshot.set(`story:${story.storyId}.active`, story.isActive);
+    resolvedFieldSnapshot.set(`story:${story.storyId}.storyContext`, story.storyContext);
+    resolvedFieldSnapshot.set(`story:${story.storyId}.editSafety`, story.editSafety);
+  }
+  for (const frame of report.textFrames) {
+    resolvedFieldSnapshot.set(`frame:${frame.frameId}.parentStoryId`, frame.parentStoryId);
+    if (frame.bounds) {
+      const boundsHash = crypto.createHash('sha256').update(canonicalJson(frame.bounds)).digest('hex');
+      resolvedFieldSnapshot.set(`frame:${frame.frameId}.boundsHash`, boundsHash);
+    }
+  }
+  return {
+    fingerprint: report.documentFingerprint,
+    sourceSha256,
+    activeStoryIds: new Set(report.stories.filter((story) => story.isActive).map((story) => story.storyId)),
+    orphanStoryIds: new Set(report.stories.filter((story) => story.storyContext === 'orphan').map((story) => story.storyId)),
+    masterOnlyStoryIds: new Set(report.stories.filter((story) => story.storyContext === 'master-spread-only').map((story) => story.storyId)),
+    hiddenStoryIds: new Set(report.stories.filter((story) => story.storyContext === 'hidden-only').map((story) => story.storyId)),
+    unsupportedStoryIds: new Set(report.stories.filter((story) => story.editSafety === 'unsupported-read-only').map((story) => story.storyId)),
+    knownFrameIds: new Set([
+      ...report.textFrames.filter((frame) => frame.spreadType === 'document-spread' && frame.isVisible).map((frame) => frame.frameId),
+      ...report.imageFrames.filter((frame) => frame.spreadType === 'document-spread' && frame.isVisible).map((frame) => frame.frameId),
+    ]),
+    knownArchetypeIds,
+    approvedOperationIds,
+    resolvedFieldSnapshot,
+  };
+}
+
+function getCookie(req: express.Request, name: string): string | undefined {
+  const cookieHeader = req.headers.cookie;
+  if (!cookieHeader) return undefined;
+  for (const part of cookieHeader.split(';')) {
+    const [key, ...value] = part.trim().split('=');
+    if (key === name) {
+      try {
+        return decodeURIComponent(value.join('='));
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+function hasSameOriginLoopbackRequest(req: express.Request): boolean {
+  const origin = req.get('origin');
+  const host = req.get('host');
+  if (!origin || !host) return false;
+  try {
+    const url = new URL(origin);
+    const isLoopback = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]';
+    return url.protocol === 'http:' && isLoopback && url.host.toLowerCase() === host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function getDefaultApprovalStorePath(): string {
+  const configured = process.env.FOLIOWEAVE_APPROVAL_STORE_PATH;
+  return path.resolve(configured || path.join(os.homedir(), '.local', 'share', 'folioweave', 'approval-records-v1.json'));
+}
+
+export async function createAppServer(options: AppServerOptions = {}) {
   await projectRepository.ensureInitialized();
+  const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(), {
+    now: options.now,
+  });
+  await approvalStore.load();
+  const localPairing = new LocalPairing(options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET, {
+    now: options.now,
+  });
 
   const app = express();
   app.use(express.json({ limit: '5mb' }));
@@ -56,9 +170,11 @@ export async function createAppServer() {
       status: 'ok',
       phase: 'Phase A.5 — Reliability, Security & Real-Document Readiness',
       storageMode: 'ephemeral-in-memory',
-      deploymentScope: 'private-single-user-dev-only',
+      deploymentScope: 'loopback-single-user-dev-only',
+      localPairingEnabled: localPairing.enabled,
+      nativeMutationEnabled: false,
       securityNotice:
-        'Kimlik doğrulama ve kalıcı şifreli depolama henüz aktif değildir (Faz A.5). Yalnızca yerel/özel tek kullanıcılı ortamda çalıştırılmalıdır.',
+        'Yerel eşleştirme sırrı yalnızca bu iş istasyonunda açıkça yapılandırıldığında onay kaydı oluşturabilir. Yerel belge değişikliği bu sürümde devre dışıdır.',
       aiProvider: aiStatus,
       renderers: [
         {
@@ -350,52 +466,193 @@ export async function createAppServer() {
     return res.send(jsonBytes);
   });
 
-  // 14. POST /api/operations/validate (Test semantic EditOperation invariant checking)
-  app.post('/api/operations/validate', (req, res) => {
+  // Local pairing authenticates possession of a configured workstation secret, not an OS account.
+  app.post('/api/local-identity/pair', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!hasSameOriginLoopbackRequest(req)) {
+      return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
+    }
+    if (!localPairing.enabled) {
+      return res.status(503).json({ error: 'LOCAL_PAIRING_NOT_CONFIGURED', nativeMutationEnabled: false });
+    }
+    const candidateSecret = req.body?.pairingSecret;
+    if (typeof candidateSecret !== 'string') {
+      return res.status(401).json({ error: 'LOCAL_PAIRING_REJECTED' });
+    }
+    const paired = localPairing.pair(candidateSecret);
+    if (!paired) return res.status(401).json({ error: 'LOCAL_PAIRING_REJECTED' });
+    const maxAge = Math.max(1, Math.floor((Date.parse(paired.identity.expiresAt) - (options.now ?? Date.now)()) / 1000));
+    res.setHeader(
+      'Set-Cookie',
+      `folio_local_session=${encodeURIComponent(paired.sessionToken)}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${maxAge}`
+    );
+    return res.json({ paired: true, actorId: paired.identity.actorId, expiresAt: paired.identity.expiresAt });
+  });
+
+  app.post('/api/local-identity/unpair', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!hasSameOriginLoopbackRequest(req)) {
+      return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
+    }
+    const sessionToken = getCookie(req, 'folio_local_session');
+    if (sessionToken) localPairing.revokeSession(sessionToken);
+    res.setHeader('Set-Cookie', 'folio_local_session=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0');
+    return res.json({ paired: false });
+  });
+
+  const buildApprovalScope = (
+    fileId: string,
+    planId: string,
+    expectedVersion: number,
+    effectiveOperation: ReturnType<typeof EditOperationSchema.parse>
+  ): { scope: ApprovalScope; report: NonNullable<ReturnType<typeof projectRepository.getIdmlReport>> } => {
+    const file = projectRepository.getFile(fileId);
+    const report = projectRepository.getIdmlReport(fileId);
+    if (!file || file.kind !== 'idml' || !report) throw new Error('IDML_DOCUMENT_NOT_FOUND');
+    if (file.sha256 !== report.sha256) throw new Error('SOURCE_FINGERPRINT_MISMATCH');
+    const plan = projectRepository.getIssuePlan(planId);
+    if (!plan || plan.projectId !== file.projectId) throw new Error('ISSUE_PLAN_PROJECT_MISMATCH');
+    if (plan.version !== expectedVersion) throw new Error('STALE_ISSUE_PLAN_VERSION');
+    const capability = mutatingOperationCapabilities[effectiveOperation.operation];
+    if (!capability) throw new Error('OPERATION_CAPABILITY_UNSUPPORTED');
+    return {
+      report,
+      scope: {
+        projectId: file.projectId,
+        documentId: file.fileId,
+        sourceSha256: file.sha256,
+        documentFingerprint: report.documentFingerprint,
+        operationDigest: digestOperation(effectiveOperation),
+        planId: plan.planId,
+        planVersion: plan.version,
+        capabilities: [capability],
+      },
+    };
+  };
+
+  app.post('/api/operations/approvals', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!hasSameOriginLoopbackRequest(req)) {
+      return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED', nativeMutationEnabled: false });
+    }
+    const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
+    if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', nativeMutationEnabled: false });
     try {
-      const { fileId, operation, userApproved } = req.body ?? {};
+      const { fileId, operation, planId, expectedVersion, expiresInSeconds } = req.body ?? {};
+      const parsedOperation = EditOperationSchema.parse(operation);
+      if (!isMutatingOperation(parsedOperation.operation)) {
+        return res.status(400).json({ error: 'READ_ONLY_OPERATION_DOES_NOT_NEED_APPROVAL' });
+      }
+      if (typeof planId !== 'string' || !Number.isSafeInteger(expectedVersion)) {
+        return res.status(400).json({ error: 'ISSUE_PLAN_VERSION_REQUIRED' });
+      }
+      const effectiveOperation = { ...parsedOperation, requiresApproval: true };
+      const { scope, report } = buildApprovalScope(String(fileId || ''), planId, expectedVersion, effectiveOperation);
+      const file = projectRepository.getFile(String(fileId));
+      const snapshot = projectRepository.getWorkspaceSnapshot(file!.projectId);
+      const semanticContext = getOperationContext(
+        report,
+        scope.sourceSha256,
+        new Set(snapshot?.archetypes.map((archetype) => archetype.archetypeId) ?? []),
+        new Set()
+      );
+      // Approval recording follows a full preflight, but never executes a native mutation.
+      validateStoryTarget({ ...effectiveOperation, requiresApproval: false }, semanticContext);
+      const requestedTtl = Number(expiresInSeconds ?? 300);
+      if (!Number.isInteger(requestedTtl) || requestedTtl < 1 || requestedTtl > 900) {
+        return res.status(400).json({ error: 'APPROVAL_TTL_OUT_OF_RANGE' });
+      }
+      const approval = await approvalStore.create(
+        scope,
+        identity.actorId,
+        new Date((options.now ?? Date.now)() + requestedTtl * 1000).toISOString()
+      );
+      return res.status(201).json({ approval, nativeMutationEnabled: false });
+    } catch (error) {
+      return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled: false });
+    }
+  });
+
+  app.post('/api/operations/approvals/:approvalId/revoke', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!hasSameOriginLoopbackRequest(req)) {
+      return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED' });
+    }
+    const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
+    if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED' });
+    try {
+      const revoked = await approvalStore.revoke(req.params.approvalId, identity.actorId);
+      return res.json({ approval: revoked, nativeMutationEnabled: false });
+    } catch (error) {
+      return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled: false });
+    }
+  });
+
+  // Semantic preflight and approval verification are read-only; no route in G0-POLICY performs native writes.
+  app.post('/api/operations/validate', async (req, res) => {
+    try {
+      const { fileId, operation, planId, expectedVersion, approvalId } = req.body ?? {};
+      const file = projectRepository.getFile(String(fileId || ''));
       const report = projectRepository.getIdmlReport(String(fileId || ''));
-      if (!report) {
+      if (!file || file.kind !== 'idml' || !report) {
         return res.status(404).json({ error: 'Hedef IDML denetim raporu bulunamadı.' });
       }
       const parsedOp = EditOperationSchema.parse(operation);
-      const snap = projectRepository.getWorkspaceSnapshot(
-        projectRepository.getFile(report.fileId)?.projectId || 'project-demo-mizan'
+      const requiresApproval = isMutatingOperation(parsedOp.operation) || parsedOp.requiresApproval;
+      const semanticOperation = { ...parsedOp, requiresApproval: false };
+      const snap = projectRepository.getWorkspaceSnapshot(file.projectId);
+      let authorizationStatus: 'not-required' | 'approval-required' | 'recorded-approval-verified' = 'not-required';
+
+      // Complete the read-only semantic preflight before reporting any authorization success.
+      const result = validateStoryTarget(
+        semanticOperation,
+        getOperationContext(
+          report,
+          file.sha256,
+          new Set((snap?.archetypes ?? []).map((archetype) => archetype.archetypeId)),
+          new Set()
+        )
       );
 
-      const approvedOperationIds = new Set<string>();
-      if (userApproved) {
-        approvedOperationIds.add(parsedOp.operationId);
+      if (requiresApproval) {
+        authorizationStatus = 'approval-required';
+        if (typeof planId !== 'string' || !Number.isSafeInteger(expectedVersion) || typeof approvalId !== 'string') {
+          return res.status(422).json({
+            valid: false,
+            authorizationStatus,
+            nativeMutationEnabled: false,
+            error: 'ONAY_GEREKLI: Güncel sayı planına bağlı sunucu onayı gereklidir.',
+          });
+        }
+        const approvalOperation = { ...parsedOp, requiresApproval: true };
+        const { scope } = buildApprovalScope(file.fileId, planId, expectedVersion, approvalOperation);
+        const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
+        const approvalVerified = identity
+          ? await approvalStore.verify(approvalId, scope, identity.actorId)
+          : false;
+        if (!approvalVerified) {
+          return res.status(422).json({
+            valid: false,
+            authorizationStatus,
+            nativeMutationEnabled: false,
+            error: 'ONAY_GEREKLI: Sunucu tarafından kaydedilen, güncel ve kullanılmamış bir onay bulunamadı.',
+          });
+        }
+        authorizationStatus = 'recorded-approval-verified';
       }
-
-      const result = validateStoryTarget(parsedOp, {
-        fingerprint: report.documentFingerprint,
-        activeStoryIds: new Set(report.stories.filter((s) => s.isActive).map((s) => s.storyId)),
-        orphanStoryIds: new Set(
-          report.stories.filter((s) => s.storyContext === 'orphan').map((s) => s.storyId)
-        ),
-        masterOnlyStoryIds: new Set(
-          report.stories
-            .filter((s) => s.storyContext === 'master-spread-only')
-            .map((s) => s.storyId)
-        ),
-        unsupportedStoryIds: new Set(
-          report.stories
-            .filter((s) => s.editSafety === 'unsupported-read-only')
-            .map((s) => s.storyId)
-        ),
-        knownFrameIds: new Set(report.textFrames.map((f) => f.frameId)),
-        knownArchetypeIds: new Set((snap?.archetypes ?? []).map((a) => a.archetypeId)),
-        approvedOperationIds,
-      });
 
       return res.json({
         valid: result.valid,
-        message: `İşlem (${parsedOp.operationId}) tüm yapısal ve semantik ön koşulları sağladı.`,
+        authorizationStatus,
+        nativeMutationEnabled: false,
+        preservationStatus: result.preservationStatus,
+        message: `İşlem (${parsedOp.operationId}) salt okunur anlamsal ön kontrolden geçti; yerel belge değişikliği devre dışıdır.`,
       });
     } catch (err) {
       return res.status(422).json({
         valid: false,
+        authorizationStatus: 'denied',
+        nativeMutationEnabled: false,
         error: (err as Error).message,
       });
     }
@@ -461,8 +718,8 @@ async function startServer() {
     });
   }
 
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`FolioWeave Studio server running on http://0.0.0.0:${port}`);
+  app.listen(port, '127.0.0.1', () => {
+    console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
   });
 }
 

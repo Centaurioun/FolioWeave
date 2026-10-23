@@ -482,6 +482,14 @@ interface DiscoveredFrameItem {
   node: Record<string, any>;
   parentGroupId: string | null;
   nestingDepth: number;
+  visible: boolean;
+}
+
+function isVisibleAttribute(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (value === true || value === 'true' || value === '1') return true;
+  if (value === false || value === 'false' || value === '0') return false;
+  return false;
 }
 
 /**
@@ -492,7 +500,8 @@ function collectFramesRecursively(
   container: Record<string, any>,
   parentGroupId: string | null = null,
   nestingDepth = 0,
-  acc: DiscoveredFrameItem[] = []
+  acc: DiscoveredFrameItem[] = [],
+  ancestorsVisible = true
 ): DiscoveredFrameItem[] {
   if (!container || typeof container !== 'object') return acc;
 
@@ -503,6 +512,7 @@ function collectFramesRecursively(
         node: tf,
         parentGroupId,
         nestingDepth,
+        visible: ancestorsVisible && isVisibleAttribute(tf['@_Visible']),
       });
     }
   }
@@ -515,6 +525,7 @@ function collectFramesRecursively(
           node: shapeNode,
           parentGroupId,
           nestingDepth,
+          visible: ancestorsVisible && isVisibleAttribute(shapeNode['@_Visible']),
         });
       }
     }
@@ -524,7 +535,13 @@ function collectFramesRecursively(
   for (const grp of toArray(container.Group)) {
     if (grp && typeof grp === 'object') {
       const groupId = grp['@_Self'] ? String(grp['@_Self']) : parentGroupId ?? 'group';
-      collectFramesRecursively(grp, groupId, nestingDepth + 1, acc);
+      collectFramesRecursively(
+        grp,
+        groupId,
+        nestingDepth + 1,
+        acc,
+        ancestorsVisible && isVisibleAttribute(grp['@_Visible'])
+      );
     }
   }
 
@@ -621,8 +638,14 @@ export async function inspectIdmlBuffer(
   const declaredStoryRefs = toArray(docNode['idPkg:Story']).map((n: any) => n?.['@_src']).filter(Boolean);
   const declaredSpreadRefs = toArray(docNode['idPkg:Spread']).map((n: any) => n?.['@_src']).filter(Boolean);
   const declaredMasterRefs = toArray(docNode['idPkg:MasterSpread']).map((n: any) => n?.['@_src']).filter(Boolean);
+  const declaredLayerRefs = toArray(docNode['idPkg:Layer']).map((n: any) => n?.['@_src']).filter(Boolean);
+  const layerVisibility = new Map<string, boolean>();
+  for (const layer of toArray(docNode.Layer)) {
+    const layerId = typeof layer?.['@_Self'] === 'string' ? layer['@_Self'] : undefined;
+    if (layerId) layerVisibility.set(layerId, isVisibleAttribute(layer['@_Visible']));
+  }
 
-  for (const ref of [...declaredStoryRefs, ...declaredSpreadRefs, ...declaredMasterRefs]) {
+  for (const ref of [...declaredStoryRefs, ...declaredSpreadRefs, ...declaredMasterRefs, ...declaredLayerRefs]) {
     if (!rawFiles.has(ref)) {
       addFinding(
         'error',
@@ -634,6 +657,22 @@ export async function inspectIdmlBuffer(
     }
   }
 
+  for (const ref of declaredLayerRefs) {
+    const xmlText = rawFiles.get(ref);
+    if (!xmlText) continue;
+    let parsedLayer: any;
+    try {
+      parsedLayer = xmlParser.parse(xmlText);
+    } catch (err) {
+      throw new Error(`XML_AYRISTIRMA_HATASI: "${ref}" ayrıştırılamadı (${(err as Error).message}).`);
+    }
+    const layerRoot = parsedLayer?.['idPkg:Layer'] ?? parsedLayer;
+    for (const layer of toArray(layerRoot?.Layer)) {
+      const layerId = typeof layer?.['@_Self'] === 'string' ? layer['@_Self'] : undefined;
+      if (layerId) layerVisibility.set(layerId, isVisibleAttribute(layer['@_Visible']));
+    }
+  }
+
   // Parse Spreads & MasterSpreads, separating document-spread bindings from master-spread bindings
   const spreads: IdmlSpreadRecord[] = [];
   const textFrames: IdmlTextFrameRecord[] = [];
@@ -641,6 +680,7 @@ export async function inspectIdmlBuffer(
 
   const docStoryToFramesMap = new Map<string, Set<string>>();
   const docStoryToSpreadsMap = new Map<string, Set<string>>();
+  const visibleDocStoryToFramesMap = new Map<string, Set<string>>();
   const masterStoryToFramesMap = new Map<string, Set<string>>();
   const masterStoryToSpreadsMap = new Map<string, Set<string>>();
   let nestedGroupFramesCount = 0;
@@ -726,6 +766,9 @@ export async function inspectIdmlBuffer(
         const colCountRaw = tf.TextFramePreference?.['@_TextColumnCount'];
         const columnCount = colCountRaw ? Number(colCountRaw) : undefined;
         const bounds = extractBoundsFromGeometry(tf);
+        const layerId = tf['@_ItemLayer'] ? String(tf['@_ItemLayer']) : undefined;
+        const layerVisible = layerId ? layerVisibility.get(layerId) === true : true;
+        const isVisible = item.visible && layerVisible;
 
         let resolutionConfidence: IdmlTextFrameRecord['resolutionConfidence'] = 'exact';
         if (!bounds) {
@@ -752,6 +795,10 @@ export async function inspectIdmlBuffer(
               docStoryToSpreadsMap.set(parentStoryId, new Set());
             }
             docStoryToSpreadsMap.get(parentStoryId)!.add(spreadId);
+            if (isVisible) {
+              if (!visibleDocStoryToFramesMap.has(parentStoryId)) visibleDocStoryToFramesMap.set(parentStoryId, new Set());
+              visibleDocStoryToFramesMap.get(parentStoryId)!.add(frameId);
+            }
           } else {
             if (!masterStoryToFramesMap.has(parentStoryId)) {
               masterStoryToFramesMap.set(parentStoryId, new Set());
@@ -769,6 +816,7 @@ export async function inspectIdmlBuffer(
           frameId,
           spreadId,
           spreadType,
+          isVisible,
           pageId: defaultPageId,
           pageName: defaultPageName,
           parentStoryId,
@@ -782,7 +830,7 @@ export async function inspectIdmlBuffer(
           bounds,
           columnCount:
             Number.isFinite(columnCount) && (columnCount as number) > 0 ? columnCount : undefined,
-          layerId: tf['@_ItemLayer'] ? String(tf['@_ItemLayer']) : undefined,
+          layerId,
         });
       } else {
         const rect = item.node;
@@ -826,11 +874,14 @@ export async function inspectIdmlBuffer(
           : item.nestingDepth > 0
           ? 'nested-group-approximate'
           : 'exact';
+        const imageLayerId = rect['@_ItemLayer'] ? String(rect['@_ItemLayer']) : undefined;
+        const imageLayerVisible = imageLayerId ? layerVisibility.get(imageLayerId) === true : true;
 
         imageFrames.push({
           frameId,
           spreadId,
           spreadType,
+          isVisible: item.visible && imageLayerVisible,
           pageName: defaultPageName,
           parentGroupId: item.parentGroupId,
           nestingDepth: item.nestingDepth,
@@ -919,12 +970,15 @@ export async function inspectIdmlBuffer(
     const referencedOnMasterSpreadIds = Array.from(masterStoryToSpreadsMap.get(storyId) ?? []);
 
     // A Story is active for document editorial operations ONLY if referenced on a document-spread
-    const isActive = referencedByFrameIds.length > 0;
-    const isMasterOnly = !isActive && referencedByMasterFrameIds.length > 0;
+    const isActive = (visibleDocStoryToFramesMap.get(storyId)?.size ?? 0) > 0;
+    const isHiddenOnly = !isActive && referencedByFrameIds.length > 0;
+    const isMasterOnly = !isActive && !isHiddenOnly && referencedByMasterFrameIds.length > 0;
     const storyContext: IdmlStoryRecord['storyContext'] = isActive
       ? 'document-active'
       : isMasterOnly
       ? 'master-spread-only'
+      : isHiddenOnly
+      ? 'hidden-only'
       : 'orphan';
 
     const unsupportedConstructs = Array.from(unsupportedSet);
@@ -937,11 +991,19 @@ export async function inspectIdmlBuffer(
         storyId,
         entry.path
       );
+    } else if (storyContext === 'hidden-only') {
+      addFinding(
+        'warning',
+        'HIDDEN_STORY_REFERENCE',
+        `Öykü (${storyId}) yalnızca gizli belge çerçevelerinde referans alınıyor; düzenleme hedefi olarak kullanılamaz.`,
+        storyId,
+        entry.path
+      );
     } else if (storyContext === 'orphan') {
       addFinding(
         'warning',
         'ORPHAN_STORY',
-        `Öykü (Self="${storyId}") arşivde mevcut ancak hiçbir görünür TextFrame tarafından referans alınmıyor (yetim öykü). Düzenleme işlemlerinde hedef alınmamalıdır.`,
+        `Öykü (Self="${storyId}") arşivde mevcut ancak belge yayılımındaki hiçbir TextFrame tarafından referans alınmıyor (yetim öykü). Düzenleme işlemlerinde hedef alınmamalıdır.`,
         storyId,
         entry.path
       );

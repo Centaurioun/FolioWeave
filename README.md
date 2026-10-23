@@ -27,8 +27,11 @@
 
 ## 2. Güvenlik ve Dağıtım Sınırları (Önemli)
 
-- **Tek Kullanıcılı Özel Geliştirme Kapsamı**: Bu uygulama şu anda **kimlik doğrulama (authentication) içermez** ve dosyaları sunucu belleğinde **geçici (`ephemeral-in-memory`)** olarak tutar.
-- **Genel İnternete Açılmamalıdır**: Kimlik doğrulama, yetkilendirme ve kalıcı şifreli depolama eklenmeden çok kullanıcılı veya herkese açık (public) bir ortamda dağıtılmamalıdır.
+- **Tek Kullanıcılı Yerel Geliştirme Kapsamı**: Uygulama API'sinin genel kullanıcı kimlik doğrulaması yoktur; sunucu `127.0.0.1` üzerinde dinler ve belge/proje verileri süreç belleğinde tutulur. Uygulamayı ağ arabirimlerine veya herkese açık bir ortama açmayın.
+- **Sınırlı Yerel Eşleştirme**: Sunucu tarafında en az 32 karakterli `FOLIOWEAVE_LOCAL_PAIRING_SECRET` ayarlanırsa, same-origin yerel eşleştirme onay kayıtlarını etkinleştirir. Bu, paylaşılan sırrı bilen yerel operatörün kimliğini doğrular; işletim sistemi hesabı veya biyometrik kimlik kanıtı değildir. Onay kaydı tek başına yazma yetkisi sağlamaz.
+- **Yerel onay defteri**: Kayıtlar varsayılan olarak `~/.local/share/folioweave/approval-records-v1.json` altında `0600` izinleriyle atomik olarak saklanır. Konum `FOLIOWEAVE_APPROVAL_STORE_PATH` ile mutlak bir yola taşınabilir. Eşleştirme, plan/sürüm, kaynak SHA-256, belge parmak izi ve işlem özeti uyuşmazsa onay reddedilir; süre dolumu, iptal ve tek kullanımlı tüketim denetlenir.
+- **Yerel belge değişikliği kapalıdır**: Bu sürümde native/Adobe belge değişikliği uç noktası yoktur ve `nativeMutationEnabled` daima `false` döner. Onaylı işlem doğrulaması yalnızca salt okunur ön kontroldür; koruma koşulları son işlem sonrası incelenmeden `verified` sayılmaz.
+- **Genel dağıtım için uygun değildir**: Bu tek süreçli yerel sürüm çok kullanıcılı veya herkese açık dağıtım, genel API kimlik doğrulaması, şifreli proje depolaması ya da eşzamanlı çok süreçli onay yazımı sağlamaz.
 - **Gizlilik ve Git Hijyeni**: Yayımlanmamış gerçek `.docx` yazmaları, ticari dergi `.indd`/`.idml` arşivleri, lisanslı fontlar ve API anahtarları asla Git geçmişine eklenmemelidir.
 
 ---
