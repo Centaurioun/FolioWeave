@@ -1,0 +1,139 @@
+import assert from 'node:assert/strict';
+import { chmod, mkdtemp, mkdir, readFile, rm, symlink, link, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { test } from 'node:test';
+import { LocalArtifactStore } from '../src/server/artifact-store.ts';
+
+const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+async function temporaryRoot() { return await mkdtemp(join(tmpdir(), 'folioweave-artifacts-')); }
+
+ test('stores source bytes immutably and verifies reads by digest', async () => {
+  const root = await temporaryRoot();
+  try {
+    const store = new LocalArtifactStore(root, { now: () => 1_800_000_000_000 });
+    await store.load();
+    const bytes = Buffer.from('synthetic-source');
+    const metadata = await store.putSource({ projectId: 'project-1', bytes });
+    bytes.fill(0);
+    assert.equal(metadata.kind, 'source');
+    assert.equal(metadata.sha256, hash(Buffer.from('synthetic-source')));
+    assert.deepEqual(await store.read(metadata.artifactId), Buffer.from('synthetic-source'));
+    const replacement = await store.putSource({ projectId: 'project-1', bytes: Buffer.from('replacement') });
+    assert.notEqual(replacement.artifactId, metadata.artifactId);
+    assert.deepEqual(await store.read(metadata.artifactId), Buffer.from('synthetic-source'));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('uses disjoint generated source and derivative objects and only cleans eligible derivatives', async () => {
+  const root = await temporaryRoot();
+  try {
+    const store = new LocalArtifactStore(root);
+    await store.load();
+    const source = await store.putSource({ projectId: 'p', bytes: Buffer.from('source') });
+    const kept = await store.putDerivative({ projectId: 'p', sourceArtifactId: source.artifactId, jobId: 'j1', bytes: Buffer.from('draft') });
+    const cleanup = await store.putDerivative({ projectId: 'p', sourceArtifactId: source.artifactId, jobId: 'j2', bytes: Buffer.from('throwaway'), cleanupEligible: true });
+    assert.notEqual(source.artifactId, kept.artifactId);
+    assert.equal(kept.kind, 'derivative');
+    assert.deepEqual(await store.cleanupEligibleDerivatives(), [cleanup.artifactId]);
+    assert.deepEqual(await store.read(source.artifactId), Buffer.from('source'));
+    assert.deepEqual(await store.read(kept.artifactId), Buffer.from('draft'));
+    await assert.rejects(store.read(cleanup.artifactId));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('audit reports missing, corrupt, and orphan objects without deleting them', async () => {
+  const root = await temporaryRoot();
+  try {
+    const store = new LocalArtifactStore(root);
+    await store.load();
+    const source = await store.putSource({ projectId: 'p', bytes: Buffer.from('good') });
+    const sourcePath = join(root, 'objects', 'source', `${source.artifactId}.blob`);
+    await writeFile(sourcePath, Buffer.from('bad'));
+    const report = await store.audit();
+    assert.deepEqual(report.corruptArtifactIds, [source.artifactId]);
+    assert.deepEqual(await readFile(sourcePath), Buffer.from('bad'));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('fails closed on symlinked artifact leaves and rejects unrelated hard links', async () => {
+  const root = await temporaryRoot();
+  try {
+    const store = new LocalArtifactStore(root);
+    await store.load();
+    const victim = join(root, 'outside');
+    await writeFile(victim, Buffer.from('untouched'));
+    const source = await store.putSource({ projectId: 'p', bytes: Buffer.from('ok') });
+    const objectPath = join(root, 'objects', 'source', `${source.artifactId}.blob`);
+    await rm(objectPath);
+    await symlink(victim, objectPath);
+    await assert.rejects(store.read(source.artifactId));
+    assert.deepEqual(await readFile(victim), Buffer.from('untouched'));
+    await rm(objectPath);
+    await link(victim, objectPath);
+    await assert.rejects(store.read(source.artifactId));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('rejects symlinked root and derivative references to non-source artifacts', async () => {
+  const parent = await temporaryRoot();
+  const target = join(parent, 'target');
+  const alias = join(parent, 'alias');
+  try {
+    await mkdir(target);
+    await chmod(target, 0o700);
+    await symlink(target, alias);
+    const bad = new LocalArtifactStore(alias);
+    await assert.rejects(bad.load());
+    const store = new LocalArtifactStore(target);
+    await store.load();
+    await assert.rejects(store.putDerivative({ projectId: 'p', sourceArtifactId: 'not-real', jobId: 'j', bytes: Buffer.from('x') }));
+  } finally { await rm(parent, { recursive: true, force: true }); }
+});
+
+test('does not publish metadata when an injected artifact sync fault occurs', async () => {
+  const root = await temporaryRoot();
+  try {
+    const store = new LocalArtifactStore(root, { fault(point) { if (point === 'artifact-sync') throw new Error('injected'); } });
+    await store.load();
+    await assert.rejects(store.putSource({ projectId: 'p', bytes: Buffer.from('fault') }), /injected/);
+    assert.deepEqual(await store.list(), []);
+    assert.deepEqual((await store.audit()).orphanFileIds, []);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('reports missing and orphan objects, rejects traversal IDs, and leaves unknown files untouched', async () => {
+  const root = await temporaryRoot();
+  try {
+    const store = new LocalArtifactStore(root);
+    await store.load();
+    const source = await store.putSource({ projectId: 'p', bytes: Buffer.from('known') });
+    const sourcePath = join(root, 'objects', 'source', `${source.artifactId}.blob`);
+    await rm(sourcePath);
+    const orphanId = 'art_00000000-0000-4000-8000-000000000000';
+    const orphanPath = join(root, 'objects', 'source', `${orphanId}.blob`);
+    await writeFile(orphanPath, Buffer.from('unowned synthetic bytes'));
+    const unknownPath = join(root, 'objects', 'source', 'notes.txt');
+    await writeFile(unknownPath, Buffer.from('unrelated'));
+    assert.equal(await store.get('../../outside'), null);
+    await assert.rejects(store.read('../../outside'));
+    const report = await store.audit();
+    assert.deepEqual(report.missingArtifactIds, [source.artifactId]);
+    assert.deepEqual(report.orphanFileIds, [orphanId]);
+    assert.deepEqual(await readFile(orphanPath), Buffer.from('unowned synthetic bytes'));
+    assert.deepEqual(await readFile(unknownPath), Buffer.from('unrelated'));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('retains a published but unmanifested file as a reported orphan after a publication fault', async () => {
+  const root = await temporaryRoot();
+  try {
+    const store = new LocalArtifactStore(root, { fault(point) { if (point === 'artifact-rename') throw new Error('post-publication fault'); } });
+    await store.load();
+    await assert.rejects(store.putSource({ projectId: 'p', bytes: Buffer.from('synthetic orphan') }), /post-publication fault/);
+    const report = await store.audit();
+    assert.equal(report.orphanFileIds.length, 1);
+    assert.deepEqual(await readFile(join(root, 'objects', 'source', `${report.orphanFileIds[0]}.blob`)), Buffer.from('synthetic orphan'));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

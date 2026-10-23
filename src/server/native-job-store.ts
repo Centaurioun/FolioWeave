@@ -1,0 +1,391 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { z } from 'zod';
+import {
+  isAllowedNativeJobTransition,
+  NativeJobEventSchema,
+  NativeJobRecordSchema,
+  type NativeJobRecord,
+  type NativeJobState,
+} from '../../packages/contracts/src/index.ts';
+
+const ZERO_DIGEST = '0'.repeat(64);
+const DiskEventSchema = NativeJobEventSchema.extend({ job: NativeJobRecordSchema }).strict();
+const SnapshotSchema = z.object({
+  schemaVersion: z.literal(1),
+  sequence: z.number().int().nonnegative(),
+  lastDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  jobs: z.array(NativeJobRecordSchema),
+}).strict();
+type DiskEvent = ReturnType<typeof DiskEventSchema.parse>;
+type Snapshot = ReturnType<typeof SnapshotSchema.parse>;
+
+export interface NativeJobStoreOptions {
+  now?: () => number;
+  snapshotEvery?: number;
+  fault?: (point: string) => void | Promise<void>;
+}
+
+export class IdempotencyConflictError extends Error {
+  constructor() { super('Idempotency key already exists for a different request digest'); this.name = 'IdempotencyConflictError'; }
+}
+
+/**
+ * Durable local job journal. The journal is authoritative; snapshots only accelerate replay.
+ * Writes are serialized and protected by an exclusive per-append lock file. This is local,
+ * single-host coordination, not a distributed lock or protection from a hostile same-UID process.
+ */
+export class NativeJobStore {
+  private readonly root: string;
+  private readonly options: Required<Pick<NativeJobStoreOptions, 'now' | 'snapshotEvery'>> & NativeJobStoreOptions;
+  private readonly jobs = new Map<string, NativeJobRecord>();
+  private readonly idempotency = new Map<string, string>();
+  private diagnostics: string[] = [];
+  private sequence = 0;
+  private lastDigest = ZERO_DIGEST;
+  private loaded = false;
+  private poisoned = false;
+  private writeQueue: Promise<unknown> = Promise.resolve();
+
+  constructor(rootDir: string, options: NativeJobStoreOptions = {}) {
+    if (!path.isAbsolute(rootDir)) throw new Error('Native job store root must be absolute');
+    this.root = path.resolve(rootDir);
+    this.options = { now: options.now ?? Date.now, snapshotEvery: options.snapshotEvery ?? 32, ...options };
+    if (!Number.isSafeInteger(this.options.snapshotEvery) || this.options.snapshotEvery < 1) throw new Error('snapshotEvery must be a positive integer');
+  }
+
+  async load(): Promise<void> {
+    if (this.loaded) return;
+    await mkdir(this.root, { recursive: true, mode: 0o700 });
+    const rootStat = await lstat(this.root);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (rootStat.mode & 0o077) !== 0) {
+      throw new Error('Native job store root must be a private, non-symlink directory');
+    }
+    const snapshotPath = path.join(this.root, 'jobs.snapshot');
+    let checkpoint: Snapshot | undefined;
+    try {
+      const raw = (await readPrivateFile(snapshotPath)).toString('utf8');
+      try { checkpoint = SnapshotSchema.parse(JSON.parse(raw)); }
+      catch { throw new Error('Native job snapshot is corrupt or has an unknown schema'); }
+      if (new Set(checkpoint.jobs.map((job) => job.jobId)).size !== checkpoint.jobs.length) throw new Error('Native job snapshot contains duplicate job IDs');
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+    }
+
+    const journalPath = path.join(this.root, 'jobs.journal');
+    let bytes: Buffer;
+    try { bytes = await readPrivateFile(journalPath); }
+    catch (error) {
+      if (isMissing(error)) {
+        if (checkpoint && checkpoint.sequence > 0) throw new Error('Native job snapshot exists without its journal; writes are blocked');
+        this.loaded = true;
+        return;
+      }
+      throw error;
+    }
+    const completeLength = bytes.lastIndexOf(0x0a) + 1;
+    const completeBytes = bytes.subarray(0, completeLength);
+    const tailBytes = bytes.subarray(completeLength);
+    if (tailBytes.length > 0) {
+      this.diagnostics.push('Final unterminated journal bytes were preserved in a private recovery sidecar; only this uncommitted suffix was removed from the active journal.');
+      await this.preserveTornTail(tailBytes);
+      const before = await lstat(journalPath);
+      const handle = await open(journalPath, constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0));
+      try {
+        const after = await handle.stat();
+        if (!after.isFile() || before.dev !== after.dev || before.ino !== after.ino || after.nlink !== 1 || (after.mode & 0o077) !== 0) {
+          throw new Error('Native job journal changed before torn-tail recovery');
+        }
+        await handle.truncate(completeLength);
+        await handle.sync();
+      } finally { await handle.close(); }
+      await this.syncRootDirectory();
+    }
+    let checkpointMatched = checkpoint?.sequence === 0;
+    if (checkpointMatched && checkpoint?.lastDigest !== ZERO_DIGEST) throw this.corrupt('snapshot genesis digest mismatch');
+    for (const line of completeBytes.toString('utf8').split('\n').filter(Boolean)) {
+      let event: DiskEvent;
+      try { event = DiskEventSchema.parse(JSON.parse(line)); }
+      catch { throw this.corrupt('complete journal record is invalid'); }
+      if (event.sequence !== this.sequence + 1) throw this.corrupt('journal sequence gap');
+      if (event.previousDigest !== this.lastDigest) throw this.corrupt('journal hash-chain predecessor mismatch');
+      const { digest, ...body } = event;
+      if (hash(canonicalJson(body)) !== digest) throw this.corrupt('journal digest mismatch');
+      this.applyEvent(event);
+      if (checkpoint?.sequence === this.sequence) {
+        if (checkpoint.lastDigest !== this.lastDigest || canonicalJobs(checkpoint.jobs) !== canonicalJobs([...this.jobs.values()])) throw this.corrupt('snapshot does not match journal checkpoint');
+        checkpointMatched = true;
+      }
+    }
+    if (checkpoint && !checkpointMatched) throw this.corrupt('snapshot checkpoint is beyond valid journal history');
+    this.loaded = true;
+  }
+
+  async create(input: Omit<NativeJobRecord, 'schemaVersion' | 'jobId' | 'state' | 'jobVersion' | 'createdAt' | 'updatedAt'>): Promise<NativeJobRecord> {
+    return this.serialized(async () => {
+      this.assertWritable();
+      const key = idempotencyKey(input.projectId, input.idempotencyKey);
+      const existingId = this.idempotency.get(key);
+      if (existingId) {
+        const existing = this.jobs.get(existingId)!;
+        if (existing.requestDigest !== input.requestDigest) throw new IdempotencyConflictError();
+        return structuredClone(existing);
+      }
+      const now = new Date(this.options.now()).toISOString();
+      const job = NativeJobRecordSchema.parse({ ...input, schemaVersion: 1, jobId: randomUUID(), state: 'queued', jobVersion: 1, createdAt: now, updatedAt: now });
+      await this.append('job-created', job);
+      return structuredClone(job);
+    });
+  }
+
+  async get(jobId: string): Promise<NativeJobRecord | null> {
+    this.assertLoaded();
+    const job = this.jobs.get(jobId);
+    return job ? structuredClone(job) : null;
+  }
+
+  async findIdempotent(projectId: string, key: string): Promise<NativeJobRecord | null> {
+    this.assertLoaded();
+    const jobId = this.idempotency.get(idempotencyKey(projectId, key));
+    return jobId ? this.get(jobId) : null;
+  }
+
+  async transition(jobId: string, state: NativeJobState, details: { resultArtifactIds?: string[]; failureCode?: string } = {}): Promise<NativeJobRecord> {
+    return this.serialized(async () => {
+      this.assertWritable();
+      const current = this.jobs.get(jobId);
+      if (!current) throw new Error(`Unknown native job: ${jobId}`);
+      if (!isAllowedNativeJobTransition(current.state, state)) throw new Error(`Illegal native job transition: ${current.state} -> ${state}`);
+      const updated = NativeJobRecordSchema.parse({ ...current, ...details, state, jobVersion: current.jobVersion + 1, updatedAt: new Date(this.options.now()).toISOString() });
+      await this.append(state === 'unknown-outcome' || state === 'reconciliation-required' ? 'job-recovered' : 'job-transitioned', updated);
+      return structuredClone(updated);
+    });
+  }
+
+  async list(): Promise<NativeJobRecord[]> {
+    this.assertLoaded();
+    return [...this.jobs.values()].map((job) => structuredClone(job));
+  }
+
+  async recover(): Promise<NativeJobRecord[]> {
+    this.assertWritable();
+    const active = [...this.jobs.values()].filter((job) => job.state === 'running' || job.state === 'unknown-outcome');
+    const recovered: NativeJobRecord[] = [];
+    for (const job of active) {
+      if (job.state === 'running') await this.transition(job.jobId, 'unknown-outcome');
+      recovered.push(await this.transition(job.jobId, 'reconciliation-required'));
+    }
+    return recovered;
+  }
+
+  getRecoveryDiagnostics(): readonly string[] { return Object.freeze([...this.diagnostics]); }
+
+  private async append(eventType: DiskEvent['eventType'], job: NativeJobRecord): Promise<void> {
+    const sequence = this.sequence + 1;
+    const base = {
+      schemaVersion: 1 as const, sequence, eventId: randomUUID(), eventType, jobId: job.jobId,
+      jobVersion: job.jobVersion, state: job.state, occurredAt: job.updatedAt, previousDigest: this.lastDigest, job,
+    };
+    const event = DiskEventSchema.parse({ ...base, digest: hash(canonicalJson(base)) });
+    const line = `${JSON.stringify(event)}\n`;
+    const lockPath = path.join(this.root, 'jobs.writer-lock');
+    const lock = await acquireWriterLock(lockPath);
+    try {
+      await this.assertJournalHeadMatchesMemory();
+      await lock.writeFile(`${process.pid}\n`);
+      await lock.sync();
+      const journalPath = path.join(this.root, 'jobs.journal');
+      const priorStat = await lstatOptional(journalPath);
+      if (priorStat && (!priorStat.isFile() || priorStat.isSymbolicLink() || priorStat.nlink !== 1 || (priorStat.mode & 0o077) !== 0)) {
+        throw new Error('Native job journal must be a private regular file');
+      }
+      const handle = await open(journalPath, constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
+      try {
+        const opened = await handle.stat();
+        if (!opened.isFile() || opened.nlink !== 1 || (opened.mode & 0o077) !== 0 ||
+            (priorStat && (opened.dev !== priorStat.dev || opened.ino !== priorStat.ino))) {
+          throw new Error('Native job journal changed during open');
+        }
+        await handle.writeFile(line);
+        await this.options.fault?.('journal-write');
+        await handle.sync();
+        await this.options.fault?.('journal-sync');
+      } catch (error) { this.poisoned = true; throw error; }
+      finally { await handle.close(); }
+      this.applyEvent(event);
+      if (this.sequence % this.options.snapshotEvery === 0) {
+        try { await this.writeSnapshot(); }
+        catch (error) { this.poisoned = true; throw error; }
+      }
+    } finally {
+      await lock.close();
+      await rm(lockPath, { force: true });
+    }
+  }
+
+  private applyEvent(event: DiskEvent): void {
+    if (event.jobId !== event.job.jobId || event.jobVersion !== event.job.jobVersion || event.state !== event.job.state) throw this.corrupt('event summary does not match job payload');
+    const prior = this.jobs.get(event.jobId);
+    if (event.eventType === 'job-created') {
+      if (prior || event.job.state !== 'queued' || event.job.jobVersion !== 1) throw this.corrupt('invalid job creation event');
+      const collision = this.idempotency.get(idempotencyKey(event.job.projectId, event.job.idempotencyKey));
+      if (collision) throw this.corrupt('duplicate idempotency key in journal');
+    } else {
+      if (!prior || event.job.jobVersion !== prior.jobVersion + 1 || !isAllowedNativeJobTransition(prior.state, event.job.state)) throw this.corrupt('invalid transition event');
+      if (immutableIdentity(prior) !== immutableIdentity(event.job)) throw this.corrupt('job identity changed across transition');
+    }
+    this.installProjection(event.job);
+    this.sequence = event.sequence;
+    this.lastDigest = event.digest;
+  }
+
+  private installProjection(job: NativeJobRecord): void {
+    this.jobs.set(job.jobId, job);
+    this.idempotency.set(idempotencyKey(job.projectId, job.idempotencyKey), job.jobId);
+  }
+
+  private async writeSnapshot(): Promise<void> {
+    const snapshot = SnapshotSchema.parse({ schemaVersion: 1, sequence: this.sequence, lastDigest: this.lastDigest, jobs: [...this.jobs.values()] });
+    const target = path.join(this.root, 'jobs.snapshot');
+    const temp = path.join(this.root, `.jobs.snapshot.${randomUUID()}.tmp`);
+    const handle = await open(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
+    try {
+      await handle.writeFile(JSON.stringify(snapshot));
+      await this.options.fault?.('snapshot-write');
+      await handle.sync();
+      await this.options.fault?.('snapshot-sync');
+    } finally { await handle.close(); }
+    await rename(temp, target);
+    await this.options.fault?.('snapshot-rename');
+    await this.syncRootDirectory();
+  }
+
+  private async assertJournalHeadMatchesMemory(): Promise<void> {
+    const journalPath = path.join(this.root, 'jobs.journal');
+    let bytes: Buffer;
+    try { bytes = await readPrivateFile(journalPath); }
+    catch (error) {
+      if (isMissing(error) && this.sequence === 0) return;
+      this.poisoned = true;
+      throw new Error('Native job journal changed or disappeared since load; stale writer is blocked');
+    }
+    if (bytes.length === 0) {
+      if (this.sequence === 0) return;
+      this.poisoned = true;
+      throw new Error('Native job journal lost its committed history; stale writer is blocked');
+    }
+    if (bytes.at(-1) !== 0x0a) {
+      this.poisoned = true;
+      throw new Error('Native job journal has an uncommitted tail; writes are blocked');
+    }
+    const lines = bytes.toString('utf8').trimEnd().split('\n');
+    try {
+      const last = DiskEventSchema.parse(JSON.parse(lines.at(-1)!));
+      if (last.sequence !== this.sequence || last.digest !== this.lastDigest) throw new Error('head mismatch');
+    } catch {
+      this.poisoned = true;
+      throw new Error('Native job journal head differs from the loaded projection; stale writer is blocked');
+    }
+  }
+
+  private async preserveTornTail(tail: Buffer): Promise<void> {
+    const recoveryPath = path.join(this.root, `jobs.recovery-tail.${randomUUID()}`);
+    const tempPath = `${recoveryPath}.tmp`;
+    const handle = await open(tempPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
+    try {
+      await handle.writeFile(tail);
+      await this.options.fault?.('recovery-tail-write');
+      await handle.sync();
+      await this.options.fault?.('recovery-tail-sync');
+    } finally { await handle.close(); }
+    await rename(tempPath, recoveryPath);
+    await this.syncRootDirectory();
+  }
+
+  private async syncRootDirectory(): Promise<void> {
+    const dir = await open(this.root, constants.O_RDONLY);
+    try {
+      try { await dir.sync(); }
+      catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (!['EINVAL', 'ENOTSUP', 'EISDIR', 'ENOSYS'].includes(String(code))) throw error;
+      }
+    } finally { await dir.close(); }
+  }
+
+  private serialized<T>(work: () => Promise<T>): Promise<T> {
+    this.assertLoaded();
+    const result = this.writeQueue.then(work);
+    this.writeQueue = result.catch(() => undefined);
+    return result;
+  }
+  private assertLoaded(): void { if (!this.loaded) throw new Error('Native job store must be loaded before use'); }
+  private assertWritable(): void { this.assertLoaded(); if (this.poisoned) throw new Error('Native job store writer is poisoned; reload and reconcile before writing'); }
+  private corrupt(message: string): Error { this.diagnostics.push(`Journal corruption: ${message}`); return new Error(`Native job journal ${message}; writes are blocked`); }
+}
+
+function hash(value: string): string { return createHash('sha256').update(value).digest('hex'); }
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+function idempotencyKey(projectId: string, key: string): string { return `${projectId}\u0000${key}`; }
+function isMissing(error: unknown): boolean { return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'; }
+async function lstatOptional(filePath: string) {
+  try { return await lstat(filePath); }
+  catch (error) { if (isMissing(error)) return undefined; throw error; }
+}
+async function readPrivateFile(filePath: string): Promise<Buffer> {
+  const before = await lstat(filePath);
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
+    throw new Error(`Native job store file is not private and regular: ${path.basename(filePath)}`);
+  }
+  const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const after = await handle.stat();
+    if (!after.isFile() || after.nlink !== 1 || (after.mode & 0o077) !== 0 || before.dev !== after.dev || before.ino !== after.ino) {
+      throw new Error(`Native job store file changed during read: ${path.basename(filePath)}`);
+    }
+    return await handle.readFile();
+  } finally { await handle.close(); }
+}
+function immutableIdentity(job: NativeJobRecord): string {
+  return JSON.stringify({ projectId: job.projectId, idempotencyKey: job.idempotencyKey, requestDigest: job.requestDigest, mode: job.mode, documentId: job.documentId, sourceArtifactId: job.sourceArtifactId, sourceSha256: job.sourceSha256, issuePlanId: job.issuePlanId, issuePlanVersion: job.issuePlanVersion, operationDigest: job.operationDigest, approvalId: job.approvalId, createdAt: job.createdAt });
+}
+function canonicalJobs(jobs: NativeJobRecord[]): string {
+  return JSON.stringify([...jobs].sort((a, b) => a.jobId.localeCompare(b.jobId)));
+}
+async function acquireWriterLock(lockPath: string) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const handle = await open(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0) {
+        await handle.close();
+        throw new Error('Native job store lock file is not private and regular');
+      }
+      return handle;
+    }
+    catch (error) {
+      if (attempt > 0 || !isAlreadyExists(error)) throw new Error('Native job store writer lock is held; single-process writer required');
+      let ownerPid: number;
+      try { ownerPid = Number((await readPrivateFile(lockPath)).toString('utf8').trim()); }
+      catch { throw new Error('Native job store writer lock is unreadable; writes are blocked'); }
+      if (!Number.isSafeInteger(ownerPid) || ownerPid <= 0) throw new Error('Native job store writer lock has invalid owner; writes are blocked');
+      try { process.kill(ownerPid, 0); throw new Error('Native job store writer lock is held by a live process'); }
+      catch (probeError) {
+        if (probeError instanceof Error && probeError.message.includes('held by a live process')) throw probeError;
+        if (!(typeof probeError === 'object' && probeError !== null && 'code' in probeError && probeError.code === 'ESRCH')) throw new Error('Cannot verify writer lock owner; writes are blocked');
+      }
+      await rm(lockPath);
+    }
+  }
+  throw new Error('Unable to acquire native job writer lock');
+}
+function isAlreadyExists(error: unknown): boolean { return typeof error === 'object' && error !== null && 'code' in error && error.code === 'EEXIST'; }

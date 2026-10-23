@@ -798,6 +798,80 @@ export interface RendererAdapter {
 }
 
 // ---------------------------------------------------------------------------
+// 6.1 DURABLE LOCAL JOB AND ARTIFACT RECORDS (G0-STATE)
+// ---------------------------------------------------------------------------
+
+export const NativeJobStateSchema = z.enum([
+  'queued', 'running', 'succeeded', 'failed', 'unknown-outcome', 'reconciliation-required',
+]);
+export type NativeJobState = z.infer<typeof NativeJobStateSchema>;
+
+export const NativeJobRecordSchema = z.object({
+  schemaVersion: z.literal(1),
+  jobId: z.string().min(1).max(128),
+  projectId: z.string().min(1).max(128),
+  idempotencyKey: z.string().min(1).max(256),
+  requestDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  mode: z.enum(['inspect', 'mutate']),
+  documentId: z.string().min(1).max(128),
+  sourceArtifactId: z.string().min(1).max(128),
+  sourceSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  issuePlanId: z.string().min(1).max(128),
+  issuePlanVersion: z.number().int().positive(),
+  operationDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  approvalId: z.string().min(1).max(128).optional(),
+  state: NativeJobStateSchema,
+  jobVersion: z.number().int().positive(),
+  resultArtifactIds: z.array(z.string().min(1).max(128)).max(128).optional(),
+  failureCode: z.string().min(1).max(128).optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+}).strict();
+export type NativeJobRecord = z.infer<typeof NativeJobRecordSchema>;
+
+export const NativeJobEventSchema = z.object({
+  schemaVersion: z.literal(1),
+  sequence: z.number().int().positive(),
+  eventId: z.string().min(1).max(128),
+  eventType: z.enum(['job-created', 'job-transitioned', 'job-recovered']),
+  jobId: z.string().min(1).max(128),
+  jobVersion: z.number().int().positive(),
+  state: NativeJobStateSchema,
+  occurredAt: z.string().datetime(),
+  previousDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+}).strict();
+export type NativeJobEvent = z.infer<typeof NativeJobEventSchema>;
+
+export const NativeArtifactMetadataSchema = z.object({
+  schemaVersion: z.literal(1),
+  artifactId: z.string().min(1).max(128),
+  kind: z.enum(['source', 'derivative', 'proof', 'report']),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  sizeBytes: z.number().int().nonnegative(),
+  createdAt: z.string().datetime(),
+  projectId: z.string().min(1).max(128),
+  sourceArtifactId: z.string().min(1).max(128).optional(),
+  jobId: z.string().min(1).max(128).optional(),
+  validationStatus: z.enum(['unverified', 'structural', 'native-app-verified']),
+  cleanupEligible: z.boolean().default(false),
+}).strict();
+export type NativeArtifactMetadata = z.infer<typeof NativeArtifactMetadataSchema>;
+
+const NATIVE_JOB_TRANSITIONS: Readonly<Record<NativeJobState, readonly NativeJobState[]>> = {
+  queued: ['running', 'failed', 'unknown-outcome'],
+  running: ['succeeded', 'failed', 'unknown-outcome', 'reconciliation-required'],
+  succeeded: [],
+  failed: [],
+  'unknown-outcome': ['reconciliation-required', 'succeeded', 'failed'],
+  'reconciliation-required': ['succeeded', 'failed'],
+};
+
+export function isAllowedNativeJobTransition(from: NativeJobState, to: NativeJobState): boolean {
+  return NATIVE_JOB_TRANSITIONS[from]?.includes(to) ?? false;
+}
+
+// ---------------------------------------------------------------------------
 // 7. PROJECT & FILE METADATA CONTRACTS
 // ---------------------------------------------------------------------------
 
