@@ -40,6 +40,14 @@ export interface WorkspaceSnapshot {
   archetypes: LayoutArchetype[];
 }
 
+export interface ValidateEditOperationResponse {
+  valid: boolean;
+  authorizationStatus?: string;
+  nativeMutationEnabled?: boolean;
+  message?: string;
+  error?: string;
+}
+
 async function handleJson<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -139,15 +147,14 @@ export const api = {
   validateEditOperation(payload: {
     fileId: string;
     operation: EditOperation;
-    userApproved: boolean;
-  }): Promise<{ valid: boolean; message?: string; error?: string }> {
+  }): Promise<ValidateEditOperationResponse> {
     return fetch('/api/operations/validate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }).then(async (r) => {
       const data = await r.json();
-      return data;
+      return data as ValidateEditOperationResponse;
     });
   },
 

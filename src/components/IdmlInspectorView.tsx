@@ -422,6 +422,16 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                                     {story.editSafety}
                                   </div>
                                 </div>
+                              ) : story.storyContext === 'hidden-only' ? (
+                                <div className="space-y-0.5">
+                                  <span className="inline-flex items-center gap-1 text-[#B45309] font-medium">
+                                    <AlertTriangle className="w-3.5 h-3.5" />
+                                    Gizli çerçeve
+                                  </span>
+                                  <div className="text-[11px] font-mono text-[#78716C]">
+                                    {story.editSafety}
+                                  </div>
+                                </div>
                               ) : (
                                 <div className="space-y-0.5">
                                   <span className="inline-flex items-center gap-1 text-[#B45309] font-medium">
