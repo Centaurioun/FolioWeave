@@ -29,7 +29,7 @@ async function temporaryRoot() { return await mkdtemp(join(tmpdir(), 'folioweave
 test('uses disjoint generated source and derivative objects and only cleans eligible derivatives', async () => {
   const root = await temporaryRoot();
   try {
-    const store = new LocalArtifactStore(root);
+    const store = new LocalArtifactStore(root, { jobStateLookup: async jobId => jobId === 'j2' ? 'succeeded' : 'running' });
     await store.load();
     const source = await store.putSource({ projectId: 'p', bytes: Buffer.from('source') });
     const kept = await store.putDerivative({ projectId: 'p', sourceArtifactId: source.artifactId, jobId: 'j1', bytes: Buffer.from('draft') });

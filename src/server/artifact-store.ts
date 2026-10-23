@@ -3,17 +3,19 @@ import { constants } from 'node:fs';
 import { mkdir, open, readFile, readdir, lstat, link, rename, unlink, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { NativeArtifactMetadata, NativeArtifactMetadataSchema } from '../../packages/contracts/src/index.ts';
+import { NativeArtifactMetadata, NativeArtifactMetadataSchema, type NativeJobState } from '../../packages/contracts/src/index.ts';
 
 const MANIFEST = 'artifact-manifest-v1.json';
 const ManifestSchema = z.object({ schemaVersion: z.literal(1), artifacts: z.array(NativeArtifactMetadataSchema) }).strict();
 const HASH = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const SAFE_ID = /^art_[a-f0-9-]{36}$/;
-type ValidationStatus = 'unverified' | 'structural' | 'native-app-verified';
+type ValidationStatus = 'unverified' | 'structural';
 
 export interface LocalArtifactStoreOptions {
   now?: () => number;
   fault?: (point: string) => void | Promise<void>;
+  /** Missing, failed, or nonterminal lookups never authorize derivative deletion. */
+  jobStateLookup?: (jobId: string) => Promise<NativeJobState | null>;
 }
 
 /**
@@ -27,8 +29,10 @@ export class LocalArtifactStore {
   private root: string;
   private readonly now: () => number;
   private readonly fault: (point: string) => void | Promise<void>;
+  private readonly jobStateLookup?: LocalArtifactStoreOptions['jobStateLookup'];
   private artifacts = new Map<string, NativeArtifactMetadata>();
   private loaded = false;
+  private poisoned = false;
   private queue: Promise<void> = Promise.resolve();
 
   constructor(rootDir: string, options: LocalArtifactStoreOptions = {}) {
@@ -36,9 +40,11 @@ export class LocalArtifactStore {
     this.root = resolve(rootDir);
     this.now = options.now ?? Date.now;
     this.fault = options.fault ?? (() => undefined);
+    this.jobStateLookup = options.jobStateLookup;
   }
 
   async load(): Promise<void> {
+    if (this.loaded) return;
     await this.ensureSafeDirectory(this.root);
     this.root = await realpath(this.root);
     await this.ensureSafeDirectory(join(this.root, 'objects'));
@@ -46,21 +52,7 @@ export class LocalArtifactStore {
     await this.ensureSafeDirectory(join(this.root, 'objects', 'derivative'));
     const manifestPath = join(this.root, MANIFEST);
     try {
-      const stat = await lstat(manifestPath);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error('Unsafe artifact manifest');
-      const file = await open(manifestPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-      try {
-        const opened = await file.stat();
-        if (opened.dev !== stat.dev || opened.ino !== stat.ino || !opened.isFile() || opened.nlink !== 1) throw new Error('Artifact manifest changed during open');
-        const value = ManifestSchema.parse(JSON.parse(await file.readFile('utf8')));
-        const map = new Map<string, NativeArtifactMetadata>();
-        for (const raw of value.artifacts) {
-          const entry = NativeArtifactMetadataSchema.parse(raw);
-          if (!SAFE_ID.test(entry.artifactId) || map.has(entry.artifactId)) throw new Error('Invalid or duplicate artifact identity');
-          map.set(entry.artifactId, entry);
-        }
-        this.artifacts = map;
-      } finally { await file.close(); }
+      this.artifacts = await this.readManifest(manifestPath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       this.artifacts = new Map();
@@ -137,32 +129,60 @@ export class LocalArtifactStore {
 
   async cleanupEligibleDerivatives(): Promise<string[]> {
     return this.serialize(async () => {
-      this.requireLoaded();
-      const selected = [...this.artifacts.values()].filter(item => item.kind === 'derivative' && item.cleanupEligible);
+      this.requireWritable();
+      const selected: NativeArtifactMetadata[] = [];
+      for (const item of this.artifacts.values()) {
+        if (item.kind !== 'derivative' || !item.cleanupEligible || !item.jobId || !this.jobStateLookup) continue;
+        try {
+          const state = await this.jobStateLookup(item.jobId);
+          if (state === 'succeeded' || state === 'failed') selected.push(item);
+        } catch {
+          // An unavailable authoritative job state is never permission to delete.
+        }
+      }
       if (selected.length === 0) return [];
-      const next = new Map(this.artifacts);
-      for (const item of selected) next.delete(item.artifactId);
-      await this.persistManifest(next);
-      this.artifacts = next;
+
+      // Durably record intent before touching bytes. If a crash or unlink failure
+      // interrupts cleanup, a restart can distinguish pending deletion from a live
+      // artifact and retry without resurrecting active metadata.
+      const pending = new Map(this.artifacts);
+      for (const item of selected) pending.set(item.artifactId, { ...item, cleanupState: 'pending' });
+      await this.persistManifest(pending);
+      this.artifacts = pending;
+
       const removed: string[] = [];
+      const completed = new Set<string>();
       for (const item of selected) {
         try {
           const path = this.objectPath(item);
           const stat = await lstat(path);
           if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) continue;
+          await this.fault('artifact-cleanup-unlink');
           await unlink(path);
           removed.push(item.artifactId);
+          completed.add(item.artifactId);
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') completed.add(item.artifactId);
+          else throw error;
         }
       }
+
+      if (completed.size === 0) return [];
+      await this.syncDirectory(join(this.root, 'objects', 'derivative'));
+      const next = new Map(this.artifacts);
+      for (const artifactId of completed) next.delete(artifactId);
+      await this.persistManifest(next);
+      this.artifacts = next;
       return removed;
     });
   }
 
   private async put(input: { projectId: string; bytes: Buffer; validationStatus?: ValidationStatus; sourceArtifactId?: string; jobId?: string; cleanupEligible?: boolean }, kind: 'source' | 'derivative'): Promise<NativeArtifactMetadata> {
-    this.requireLoaded();
+    this.requireWritable();
     if (!input.projectId || input.projectId.length > 128 || !Buffer.isBuffer(input.bytes)) throw new Error('Invalid artifact input');
+    if (input.validationStatus !== undefined && input.validationStatus !== 'unverified' && input.validationStatus !== 'structural') {
+      throw new Error('Native-app-verified status requires validated native proof evidence');
+    }
     const artifactId = `art_${randomUUID()}`;
     const folder = join(this.root, 'objects', kind);
     const finalPath = join(folder, `${artifactId}.blob`);
@@ -202,6 +222,7 @@ export class LocalArtifactStore {
         ...(input.sourceArtifactId ? { sourceArtifactId: input.sourceArtifactId } : {}),
         ...(input.jobId ? { jobId: input.jobId } : {}),
         validationStatus: input.validationStatus ?? 'unverified',
+        cleanupState: 'active',
         cleanupEligible: kind === 'derivative' && input.cleanupEligible === true,
       });
       const next = new Map(this.artifacts);
@@ -226,6 +247,8 @@ export class LocalArtifactStore {
     const temp = join(this.root, `.manifest-${randomUUID()}.tmp`);
     const content = Buffer.from(JSON.stringify({ schemaVersion: 1, artifacts: [...entries.values()] }));
     const file = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
+    let renamed = false;
+    let directorySynced = false;
     try {
       try {
         await file.writeFile(content);
@@ -233,13 +256,46 @@ export class LocalArtifactStore {
         await file.sync();
         await this.fault('manifest-sync');
       } finally { await file.close(); }
+      await this.fault('manifest-before-rename');
       await rename(temp, path);
+      renamed = true;
+      await this.fault('manifest-after-rename');
+      await this.fault('manifest-directory-sync');
+      await this.syncDirectory(this.root);
+      directorySynced = true;
+      // Kept as a post-durability injection point for existing callers/tests.
+      await this.fault('manifest-rename');
     } catch (error) {
-      try { await unlink(temp); } catch { /* absent after rename or prior cleanup */ }
+      if (!renamed) {
+        try { await unlink(temp); } catch { /* absent after an earlier cleanup */ }
+      } else {
+        try {
+          this.artifacts = await this.readManifest(path);
+        } catch {
+          this.poisoned = true;
+        }
+        if (!directorySynced) this.poisoned = true;
+      }
       throw error;
     }
-    await this.syncDirectory(this.root);
-    await this.fault('manifest-rename');
+  }
+
+  private async readManifest(manifestPath: string): Promise<Map<string, NativeArtifactMetadata>> {
+    const stat = await lstat(manifestPath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error('Unsafe artifact manifest');
+    const file = await open(manifestPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const opened = await file.stat();
+      if (opened.dev !== stat.dev || opened.ino !== stat.ino || !opened.isFile() || opened.nlink !== 1) throw new Error('Artifact manifest changed during open');
+      const value = ManifestSchema.parse(JSON.parse(await file.readFile('utf8')));
+      const map = new Map<string, NativeArtifactMetadata>();
+      for (const raw of value.artifacts) {
+        const entry = NativeArtifactMetadataSchema.parse(raw);
+        if (!SAFE_ID.test(entry.artifactId) || map.has(entry.artifactId)) throw new Error('Invalid or duplicate artifact identity');
+        map.set(entry.artifactId, { ...entry, cleanupState: entry.cleanupState ?? 'active' });
+      }
+      return map;
+    } finally { await file.close(); }
   }
 
   private async ensureSafeDirectory(path: string): Promise<void> {
@@ -270,6 +326,11 @@ export class LocalArtifactStore {
 
   private requireLoaded(): void {
     if (!this.loaded) throw new Error('Artifact store is not loaded');
+  }
+
+  private requireWritable(): void {
+    this.requireLoaded();
+    if (this.poisoned) throw new Error('Artifact store writer is poisoned after an uncertain manifest commit; restart and reconcile before writing');
   }
 
   private async serialize<T>(operation: () => Promise<T>): Promise<T> {

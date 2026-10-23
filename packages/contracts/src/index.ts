@@ -854,6 +854,9 @@ export const NativeArtifactMetadataSchema = z.object({
   sourceArtifactId: z.string().min(1).max(128).optional(),
   jobId: z.string().min(1).max(128).optional(),
   validationStatus: z.enum(['unverified', 'structural', 'native-app-verified']),
+  // `pending` is a durable cleanup tombstone. Older manifests without this field
+  // remain valid and are treated as active by the artifact store.
+  cleanupState: z.enum(['active', 'pending']).optional(),
   cleanupEligible: z.boolean().default(false),
 }).strict();
 export type NativeArtifactMetadata = z.infer<typeof NativeArtifactMetadataSchema>;

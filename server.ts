@@ -159,8 +159,10 @@ function getDefaultApprovalStorePath(): string {
 export async function createAppServer(options: AppServerOptions = {}) {
   await projectRepository.ensureInitialized();
   const dataRoot = getDefaultDataRoot();
-  const artifactStore = options.artifactStore ?? new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), { now: options.now });
+  const artifactStore = options.artifactStore ?? new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'), {
+    jobStateLookup: async (jobId) => (await jobStore.get(jobId))?.state ?? null,
+  });
   await Promise.all([artifactStore.load(), jobStore.load()]);
   await jobStore.recover();
   const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(), {
