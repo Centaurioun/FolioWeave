@@ -190,7 +190,7 @@ An InDesign PDF with changed creation timestamp is not visually different by def
 
 Existing Turkish workbench can show: `Inspect native` (no write), evidence source and timestamp, object/frame mismatch overlay, clearly uncertain geometry, approval preview/diff of operations, job state, native output proof and preflight coverage. Never label a structural preview as an InDesign rendered page.
 
-A designer reviews uncertain frame-page mappings and archetype grouping decisions. Keep corrections as private, source-linked signals; do not train on unverified or mislabeled geometry.
+A designer reviews uncertain frame-page mappings and archetype grouping decisions. Keep corrections as private, source-linked signals; do not train on unverified or mislabeled geometry. **G6A can begin once G2 geometry goldens are accepted; do not block read-only Design DNA exploration on selecting a native writer.** Full manuscript fit and designer correction-time claims remain part of G6B after native proof G5.
 
 ## 11. Decision gates (acceptance before next capability)
 
@@ -202,7 +202,8 @@ A designer reviews uncertain frame-page mappings and archetype grouping decision
 | G3 — Three-way bridge | same target/version/document on Nutria, Zach and minimal custom candidate | arbitrary code exposed, unexpected write, unknown state silently retried |
 | G4 — Word placement | complete declared source text ledger and explicit unsupported flags; measured overset, editable output | text loss, unsupported footnotes silently dropped, page budget breached |
 | G5 — Proof and audit | correctly classified source/structural/native; known disabled checks show disabled; missing fonts/overset block | native export falsely called verified, incomplete preflight called clean |
-| G6 — Design DNA pilot | source-provenance, era-aware human-reviewed archetypes, designer correction time baseline | averages from wrong geometry, unverifiable source |
+| G6A — Read-only Design DNA pilot (after G2) | source-provenance, era-aware human-reviewed layout features/archetypes | averages from wrong geometry, unverifiable source |
+| G6B — Native placement fit (after G5) | actual source ledger + approved native proof + designer correction-time baseline | fabricated time savings or unverified full-issue publish claims |
 
 For native-dependent gates, **cannot run is not pass**. If a host, a private corpus or licensed fonts are unavailable, record `BLOCKED-NOT-TESTED` with requirements; continue only with independent synthetic/contract tasks.
 
