@@ -36,26 +36,26 @@
 ## 3. Çalıştırma, Doğrulama ve Yerel Gerçek Arşiv Testi
 
 ```bash
-# Bağımlılıkları yükle
-npm ci
+# Bun 1.4.0 ile kilit dosyasındaki bağımlılıkları değiştirmeden yükle
+bun install --frozen-lockfile
 
 # Geliştirme sunucusunu başlat (http://localhost:3000)
-npm run dev
+bun run dev
 
 # Otomatik birim, güvenlik ve sözleşme testlerini çalıştır
-npm test
+bun run test
 
 # TypeScript tip kontrolü
-npm run lint
+bun run lint
 
 # Üretim derlemesi
-npm run build
+bun run build
 ```
 
 ### Yerel Özel Dergi Arşivi ile Test (`tests/fixtures/local-private/`)
 Gerçek dergi `.idml` ve `.docx` dosyalarınızı Git'e eklemeden yerel olarak test etmek için:
 1. Dosyalarınızı `tests/fixtures/local-private/` dizinine kopyalayın (bu dizin `.gitignore` tarafından dışlanmıştır).
-2. `npm test` komutunu çalıştırın (`tests/local-corpus.test.ts` bu dizindeki tüm `.idml` ve `.docx` dosyalarını özel metinleri terminale yazdırmadan yapısal olarak denetler).
+2. `bun run test` komutunu çalıştırın (`tests/local-corpus.test.ts` bu dizindeki tüm `.idml` ve `.docx` dosyalarını özel metinleri terminale yazdırmadan yapısal olarak denetler).
 
 
 ---
@@ -94,4 +94,4 @@ PR [#1](https://github.com/Centaurioun/FolioWeave/pull/1) ve [#2](https://github
 - Stage 3–4: Uyumluluğu değerlendir; İngilizce teknik rapor hazırla ve ayrı PR oluştur.
 - Stage 5–6: İnsan onayıyla entegrasyon tasarımı, uygulama planı ve bağımsız kod PR'ları hazırla.
 
-**Geliştirme notu:** Daha önce tespit edilen npm/Bun kilit dosyası–CI uyumsuzluğu bu yerel iskelet çalışmasıyla çözülmüş sayılmaz. Bootstrap sırasında `npm ci` veya `npm test` çalıştırılması gerekmez; bu kontroller ancak uygun sonraki geliştirme görevinde doğrulanmalıdır.
+**Geliştirme notu:** `bun.lock` yetkili bağımlılık kilit dosyasıdır. CI, Bun 1.4.0 ile `bun install --frozen-lockfile` çalıştırır; Node.js 22.23.3 çalışma zamanı korunur.

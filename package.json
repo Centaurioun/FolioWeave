@@ -2,6 +2,7 @@
   "name": "folioweave-studio",
   "private": true,
   "version": "0.1.5-phase-a5",
+  "packageManager": "bun@1.4.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
