@@ -45,7 +45,7 @@ An external MCP server may offer all native InDesign powers, including generic s
 
 **Separate FolioWeave's stable API from every upstream server:**
 
-- **Fol ioWeave Core** (existing): `IdmlInspectionReport`, `StructuredArticle`, `VersionedIssuePlan`, `DesignProfile`, `EditOperation`, `RendererAdapter`.
+- **FolioWeave Core** (existing): `IdmlInspectionReport`, `StructuredArticle`, `VersionedIssuePlan`, `DesignProfile`, `EditOperation`, `RendererAdapter`.
 - **Renderer job coordinator** (new): owns persisted job state and immutable artifacts.
 - **Native Worker** (new, local): one selected upstream MCP library/driver; accepts only typed, allowlisted jobs, not arbitrary agent tool names.
 - **Audit engine** (new contract): measured native checks and explicit coverage; may run on same worker after a render, **not a second competing writer**.
