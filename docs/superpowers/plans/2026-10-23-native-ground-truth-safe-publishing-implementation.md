@@ -18,7 +18,7 @@
 1. **User authorization and phase boundaries:** separate Goal per gate; no autonomous execution of a later gate; explicit user approval for any local InDesign invocation, private-corpus access or code vendoring.
 2. **Original-byte immutability:** all work on unique derivative path; before/after original SHA; no source save, no licensed font/file in Git.
 3. **Git branch discipline:** start each gate from updated `main` using a dedicated branch or Codex native worktree; one PR/gate, no merge without explicit owner authorization. Use `superpowers:using-git-worktrees` for implementation isolation. Do not mix unrelated tasks. `.local/` continues ignored.
-4. **Skills:** before each task invoke relevant `superpowers:brainstorming` (if scope changes), `writing-plans` (when splitting tasks), `test-driven-development`, `systematic-debugging` on unexpected failures, `verification-before-completion`, `requesting-code-review` and `subagent-driven-development`/`dispatching-parallel-agents` only for genuinely independent files/tasks. Avoid conflicting edits; one native instance = one writer.
+4. **Skills and parallel delegation:** lead orchestrator assigns independent agents, owned source+test files and exclusive resources per [parallel execution protocol](2026-10-23-parallel-subagent-execution-protocol.md); before each task invoke relevant `superpowers:brainstorming` (if scope changes), `writing-plans` (when splitting tasks), `test-driven-development`, `systematic-debugging` on unexpected failures, `verification-before-completion`, `requesting-code-review` and `subagent-driven-development`/`dispatching-parallel-agents` only for genuinely independent files/tasks. Avoid conflicting edits; one native instance = one writer.
 5. **Evidence:** review claims and source paths against fresh code, state `NOT TESTED` when true. Demo artifacts must distinguish synthetic, source proof, native-produced, native-verified.
 6. **Existing contracts:** additive or versioned schema evolution. Preserve current `SCHEMA_VERSION='1.0.0'` compatibility; do not break current UI silently. No new “validateStoryTarget” clone or 7 service framework by default.
 7. **Git hygiene:** no commit of `.local/upstream-repos/`, `.local/test-corpus/`, `.local/artifacts/`, `.venv/`, real `.indd`, `.idml`, private `.docx`/PDF, OTF/fonts, API keys. Print file hashes/IDs, never private source text.
@@ -35,6 +35,23 @@
 - InDesign returns PDF then disconnects before response; retry must become `unknown-outcome` and reconcile, never blindly mutate a second time.
 
 These are part of the relevant task tests below, not optional future work.
+
+## Parallel execution mandate for Codex
+
+**Required execution approach:** On each separately approved gate, the lead Codex agent must apply **Superpowers §dispatching-parallel-agents§ / §subagent-driven-development§** where available and real independence exists. Use a dependency DAG and isolated worktrees/branches; launch multiple agents together for independent tasks, and have a separate reviewer examine each completed change. **Do not claim concurrency unless the runtime actually dispatched simultaneous agents.**
+
+**Read and follow:** [Parallel Subagent Execution Protocol](2026-10-23-parallel-subagent-execution-protocol.md). That protocol is part of this plan, not optional commentary. It specifies the orchestration task ledger, per-agent source **plus test** file ownership, role prompts, native-host lock, shared contracts/server ownership, verification checks, and actual concurrency reporting.
+
+- **Start-of-goal:** inspect accepted prerequisites, branch state and available agent slots. Partition into ready independent tasks; select up to actual resource capacity (initial practical target 4–6 only where enough ready tasks exist). Assign exact exclusive files and a unique ignored §.local/§ report path to each agent.
+- **Accelerate independent tracks:** after applicable G0 gate approvals, run G1-SCHEMA and G2-MATH independently in isolated branches/worktrees; G4-CONTENT is another candidate when its contract changes cannot collide. Within G3, Nutria/Zach/custom read-only code audits and synthetic tests can run in parallel. After G2-GOLDEN, run G6A read-only Design DNA alongside G3 if separately authorized.
+- **No unsafe overlap:** only one writer for §packages/contracts/src/index.ts§, §server.ts§, §src/server/repository.ts§ and shared CI files at any instant. Only one session/operator may make live **InDesign calls**, whether inspection or write. A dependency gate must pass before downstream tasks start.
+- **TDD ownership:** code agent writes its own failing test, confirms RED, implements minimal GREEN and confirms tests, while reviewer checks the result in a separate unique review report. Source reviewers/read-only exploration do not require worktrees.
+- **Integration:** lead reviews files/branches, merges accepted worker changes into the gate branch **serially**, checks §git diff --check§, runs full test/lint/build, verifies privacy and source hashes, and opens only the gate's PR. **Never auto-merge** or start the next gate without user authorization.
+- **Honest speed reporting:** number of actual parallel workers, task wall times, lock waits, conflicts and clean verification; no promised speedup or arbitrary “12 agents” requirement.
+
+**Agent allocation example:** At G3, three subagents analyze/test three backend candidates simultaneously with exclusive output directories while the orchestrator separately evaluates the test rubric. The actual native host comparisons then run **one at a time** on equivalent derivative files, followed by a single integration/decision review. At G0-CI, multiple *read-only* investigators may explore alternatives while only one agent edits the lockfile and workflow.
+
+---
 
 ## Phase dependency diagram
 
@@ -353,17 +370,17 @@ G1 can implement **synthetic-only inspection contract/fixture** without a native
 | `G6A-DNA-READ` | provenance-based read-only feature extraction and ranking | G2-GOLDEN | source goldens + designer labels; no write |
 | `G6B-DNA-FIT` | manuscript fit and designer correction-time evidence | G6A-DNA-READ,G5-PROOF | approved derivative, content ledger, correction-time comparison |
 
-**Parallelization rule:** G2-MATH and G4-CONTENT may run after stable G0; G1-SCHEMA can run alongside G2-MATH; G6A-DNA-READ may run beside G3-SHOOTOUT after G2-GOLDEN; audit-contract-only tests can run without host. **Never parallelize mutation jobs on the same InDesign instance or task groups changing `packages/contracts/src/index.ts` without assigned owner/merge sequencing**. Native pilots (G1/G3/G4/G5) run sequentially on isolated derivatives.
+**Parallelization rule:** apply the [parallel subagent execution protocol](2026-10-23-parallel-subagent-execution-protocol.md) with exclusive file ownership, staged dependency approval and a single native-host operator. G2-MATH and G4-CONTENT may run after stable G0; G1-SCHEMA can run alongside G2-MATH; G6A-DNA-READ may run beside G3-SHOOTOUT after G2-GOLDEN; audit-contract-only tests can run without host. **Never parallelize mutation jobs on the same InDesign instance or task groups changing `packages/contracts/src/index.ts` without assigned owner/merge sequencing**. Native pilots (G1/G3/G4/G5) run sequentially on isolated derivatives.
 
 ## Preflight checklist for Codex before **each** gate
 
-- [ ] Read root `AGENTS.md`, this plan, design spec and prior completed PR docs.
+- [ ] Read root `AGENTS.md`, this plan, [parallel agent protocol](2026-10-23-parallel-subagent-execution-protocol.md), design spec and prior completed PR docs.
 - [ ] Inspect current `main` and local `.local/` state; preserve owner's `.venv`, original corpus, upstream pinned clones.
 - [ ] Obtain explicit execution approval for this **specific gate**, not blanket all-phases authorization.
 - [ ] Resolve whether the gate is synthetic-only or requires a user-operated native InDesign host.
-- [ ] Create a dedicated worktree/branch and confirm clean baseline; if project sandbox restricts branches use native controls, don't force repository operations.
+- [ ] Lead Codex orchestrator creates a per-gate dependency/ownership manifest, dispatches ready independent tasks concurrently in separately owned branches/worktrees where supported, and records actual subagent count. Create clean, dedicated worktrees/branches without forcing repository operations.
 - [ ] For every task: run RED failing test → minimal GREEN → full suite → refactor → full suite → reviewer.
-- [ ] Record exact commands, exit codes, source hashes, test counts, host version, permission scope; no secret/private text in artifacts.
+- [ ] Lead integrator serially reviews/assembles agent changes, independently reruns targeted + full suite, and records actual parallel workers, lock waits and integration conflicts. Record exact commands, exit codes, source hashes, test counts, host version and permission scope; no secret/private text in artifacts.
 - [ ] Verify project source files changed match named task paths; inspect `git diff --check`, `git status`, staged files, ignore boundaries and license notice obligations.
 - [ ] Present PR with pass/fail/blockers/unknown state; do not merge it without owner.
 - [ ] Stop on failed gate, ask for next scoped Codex Goal. Never skip a required real native proof by calling the synthetic test “equivalent”.
