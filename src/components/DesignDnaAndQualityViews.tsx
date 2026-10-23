@@ -1,0 +1,575 @@
+import React, { useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  FileCode2,
+  HardDrive,
+  Info,
+  Play,
+  Server,
+  ShieldAlert,
+} from 'lucide-react';
+import {
+  DesignProfile,
+  IdmlInspectionReport,
+  StructuredArticle,
+  UploadedFileRecord,
+  VersionedIssuePlan,
+} from '../../packages/contracts/src/index.ts';
+import { HealthResponse } from '../lib/api.ts';
+
+// ---------------------------------------------------------------------------
+// 03. TASARIM DNA'SI VIEW
+// ---------------------------------------------------------------------------
+
+export const DesignDnaView: React.FC<{
+  designProfile: DesignProfile;
+}> = ({ designProfile }) => {
+  return (
+    <div className="space-y-8">
+      <div className="pb-6 border-b border-[#E7E2D8]">
+        <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
+          03. Tasarım DNA&apos;sı ve Mizanpaj Arketip Kütüphanesi
+        </p>
+        <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
+          {designProfile.publicationName}
+        </h1>
+        <p className="text-sm text-[#57534E] mt-1 max-w-2xl">
+          Dergi kimliğini oluşturan tipografik sabitler, ızgara (grid) kuralları ve kaynak sayfalara referans veren mizanpaj arketipleri.
+        </p>
+      </div>
+
+      {/* Explicit Honest Unavailability Banner for Phase B */}
+      <div className="p-4 bg-[#FEF3C7] border border-[#F59E0B] rounded-md text-xs text-[#92400E] flex items-start gap-3">
+        <Info className="w-4 h-4 shrink-0 mt-0.5" />
+        <div className="space-y-1">
+          <div className="font-semibold">
+            DURUM: 50 Sayılık Otomatik Stil Öğrenimi ve Kümeleme — Henüz Desteklenmiyor (Faz B)
+          </div>
+          <p>
+            Aşağıdaki <code className="font-mono">DesignProfile</code> ve mizanpaj arketipleri Faz A şema sözleşmesini ve sayı planlayıcı doğrulamasını göstermek üzere yüklenmiş <strong>örnek şablon verisidir (`status: &quot;sample-only&quot;`)</strong>. Faz B kapsamında 3–5 gerçek sayıdan başlayarak çoklu IDML özellik çıkarımı ve kümeleme eklenecektir.
+          </p>
+        </div>
+      </div>
+
+      {/* Global Style Tokens */}
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-4 p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs">
+        <div>
+          <span className="text-[#78716C] block">Sayfa Boyutu (mm)</span>
+          <span className="text-base font-mono tabular-nums font-semibold text-[#1C1917]">
+            {designProfile.pageDimensionsMm.width} × {designProfile.pageDimensionsMm.height} mm
+          </span>
+        </div>
+        <div>
+          <span className="text-[#78716C] block">Ana Gövde Puntosu / Satır Aralığı</span>
+          <span className="text-base font-mono tabular-nums font-semibold text-[#1C1917]">
+            {designProfile.globalTokens.primaryBodySizePt} pt /{' '}
+            {designProfile.globalTokens.primaryLeadingPt} pt
+          </span>
+        </div>
+        <div>
+          <span className="text-[#78716C] block">Yazı Tipi Aileleri</span>
+          <span className="font-semibold text-[#1C1917]">
+            {designProfile.globalTokens.fontFamilies.join(' · ')}
+          </span>
+        </div>
+        <div>
+          <span className="text-[#78716C] block">Izgara ve Marj Sistemi</span>
+          <span className="font-mono text-[#1C1917]">{designProfile.globalTokens.columnGrid}</span>
+        </div>
+      </div>
+
+      {/* Hard and Soft Rules */}
+      <div className="space-y-3">
+        <h2 className="text-base font-semibold text-[#1C1917]">
+          Tasarım Kuralları (Katı ve Esnek Kısıtlar)
+        </h2>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {designProfile.rules.map((rule) => (
+            <div
+              key={rule.ruleId}
+              className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-2 text-xs"
+            >
+              <div className="flex items-center justify-between font-mono tabular-nums text-[#57534E]">
+                <span>{rule.ruleId}</span>
+                <span
+                  className={
+                    rule.enforcement === 'hard'
+                      ? 'text-[#9A3412] font-semibold'
+                      : 'text-[#1E3A8A] font-medium'
+                  }
+                >
+                  {rule.enforcement === 'hard' ? 'KATI KURAL (Hard)' : 'ESNEK KURAL (Soft)'}
+                </span>
+              </div>
+              <h3 className="text-sm font-semibold text-[#1C1917]">{rule.title}</h3>
+              <p className="text-[#44403C] leading-relaxed">{rule.rationale}</p>
+              <div className="pt-1 text-[11px] font-mono text-[#78716C]">
+                Kaynak Kanıtı: {rule.sourceReferences.join(' · ')} (Destek: {rule.supportCount})
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Layout Archetypes Catalog */}
+      <div className="space-y-3">
+        <h2 className="text-base font-semibold text-[#1C1917]">
+          Kayıtlı Mizanpaj Arketipleri ({designProfile.archetypes.length})
+        </h2>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {designProfile.archetypes.map((arch) => (
+            <div
+              key={arch.archetypeId}
+              className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-2.5 text-xs"
+            >
+              <div className="flex items-center justify-between font-mono tabular-nums text-[#57534E]">
+                <span>ID: {arch.archetypeId}</span>
+                <span className="text-[#9A3412] font-semibold">
+                  Durum: {arch.status} · Rol: {arch.contentRole}
+                </span>
+              </div>
+              <h3 className="text-base font-serif-editorial font-semibold text-[#1C1917]">
+                {arch.label}
+              </h3>
+              {arch.description && <p className="text-[#44403C]">{arch.description}</p>}
+              <div className="text-[#57534E] font-mono">
+                Beklenen Yuvalar (Slots): <strong>{arch.expectedSlots.join(' · ')}</strong>
+              </div>
+              <div className="text-[#57534E] font-mono">
+                Katı Kısıtlar: {arch.hardConstraints.join(' · ')}
+              </div>
+              <div className="pt-1 border-t border-[#E7E2D8] text-[11px] font-mono text-[#78716C]">
+                Kaynak Kanıtı:{' '}
+                {arch.sourceEvidence
+                  .map(
+                    (ev) =>
+                      `${ev.issueId} / Sayfa ${ev.pageIndex} (Hash: ${ev.sourceFileHash})`
+                  )
+                  .join(' · ')}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// 07. KALİTE KONTROL (PREFLIGHT & CONSISTENCY) VIEW
+// ---------------------------------------------------------------------------
+
+export const QualityControlView: React.FC<{
+  idmlReports: Record<string, IdmlInspectionReport>;
+  articles: StructuredArticle[];
+  plan: VersionedIssuePlan | null;
+}> = ({ idmlReports, articles, plan }) => {
+  const reportList = Object.values(idmlReports);
+  const allFindings = reportList.flatMap((r) =>
+    r.findings.map((f) => ({ ...f, fileName: r.fileName }))
+  );
+  const totalOrphanStories = reportList.reduce((s, r) => s + r.counts.storiesOrphan, 0);
+  const totalDocxWarnings = articles.reduce(
+    (s, a) => s + a.lossAccounting.warnings.length,
+    0
+  );
+
+  return (
+    <div className="space-y-8">
+      <div className="pb-6 border-b border-[#E7E2D8]">
+        <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
+          07. Kalite Kontrol ve Kaynak Bütünlüğü Denetimi
+        </p>
+        <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
+          Yapısal Tutarlılık, Kayıp Muhasebesi ve Baskı Öncesi (Preflight) Özeti
+        </h1>
+      </div>
+
+      {/* Summary Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs">
+        <div>
+          <span className="text-[#78716C] block">IDML Yapısal Bulgular</span>
+          <span className="text-base font-mono tabular-nums font-semibold text-[#1C1917]">
+            {allFindings.length} bulgu ({totalOrphanStories} yetim öykü)
+          </span>
+        </div>
+        <div>
+          <span className="text-[#78716C] block">DOCX Metin Hesap Verebilirliği</span>
+          <span className="text-base font-mono tabular-nums font-semibold text-[#16A34A]">
+            %100 (Sessiz silme yok)
+          </span>
+        </div>
+        <div>
+          <span className="text-[#78716C] block">DOCX İnceleme Uyarıları</span>
+          <span className="text-base font-mono tabular-nums font-semibold text-[#D97706]">
+            {totalDocxWarnings} uyarı
+          </span>
+        </div>
+        <div>
+          <span className="text-[#78716C] block">Yerel InDesign Preflight</span>
+          <span className="text-base font-mono tabular-nums font-semibold text-[#78716C]">
+            Bağlı Değil (Faz D)
+          </span>
+        </div>
+      </div>
+
+      {/* IDML Findings List */}
+      <div className="border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-5 space-y-3">
+        <h2 className="text-base font-semibold text-[#1C1917]">
+          1. IDML Yapısal ve Referans Bulguları ({allFindings.length})
+        </h2>
+        {allFindings.length === 0 ? (
+          <p className="text-xs text-[#16A34A] flex items-center gap-1.5">
+            <CheckCircle2 className="w-4 h-4" />
+            Tüm IDML paketleri hatasız doğrulandı.
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {allFindings.map((f, idx) => (
+              <div
+                key={`${f.fileName}-${f.findingId}-${idx}`}
+                className="p-3 bg-white border border-[#E7E2D8] rounded text-xs flex items-start gap-2.5"
+              >
+                <AlertTriangle
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    f.severity === 'error' ? 'text-[#DC2626]' : 'text-[#D97706]'
+                  }`}
+                />
+                <div>
+                  <div className="font-mono font-semibold text-[#1C1917]">
+                    {f.fileName} · [{f.severity.toUpperCase()}] {f.code}
+                  </div>
+                  <p className="text-[#44403C] mt-0.5">{f.message}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* DOCX Loss Accounting Audit */}
+      <div className="border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-5 space-y-3">
+        <h2 className="text-base font-semibold text-[#1C1917]">
+          2. DOCX Kaynak Bütünlüğü ve Kayıp Muhasebesi ({articles.length} Makale)
+        </h2>
+        <div className="overflow-x-auto border border-[#E7E2D8] rounded">
+          <table className="w-full text-left border-collapse text-xs bg-white">
+            <thead>
+              <tr className="bg-[#F3EFE6] border-b border-[#E7E2D8] text-[#57534E]">
+                <th className="py-2.5 px-3 font-semibold">Makale</th>
+                <th className="py-2.5 px-3 font-semibold">SHA-256</th>
+                <th className="py-2.5 px-3 font-semibold text-right">Toplam Blok</th>
+                <th className="py-2.5 px-3 font-semibold text-right">Korunan</th>
+                <th className="py-2.5 px-3 font-semibold text-right">İnceleme Gerektiren</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#E7E2D8]">
+              {articles.map((a) => (
+                <tr key={a.articleId}>
+                  <td className="py-2.5 px-3 font-medium text-[#1C1917]">{a.title}</td>
+                  <td className="py-2.5 px-3 font-mono tabular-nums text-[#57534E]">
+                    {a.sourceSha256.slice(0, 14)}…
+                  </td>
+                  <td className="py-2.5 px-3 font-mono tabular-nums text-right">
+                    {a.lossAccounting.totalSourceBlocks}
+                  </td>
+                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#16A34A]">
+                    {a.lossAccounting.preservedBlocks}
+                  </td>
+                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#D97706]">
+                    {a.lossAccounting.reviewRequiredBlocks}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Native InDesign Preflight Notice */}
+      <div className="p-4 bg-white border border-[#E7E2D8] rounded-md text-xs text-[#57534E] space-y-1">
+        <div className="font-semibold text-[#1C1917]">
+          3. Yerel Baskı Öncesi Kontrol (DPI, CMYK Renk Profilleri ve Metin Taşması / Overset)
+        </div>
+        <p>
+          Gerçek satır sonu taşma (overset text) ölçümü, efektif görsel DPI kontrolü ve lisanslı font doğrulaması yalnızca yerel Adobe InDesign UXP adaptörü (Faz D) bağlandığında kesinleşir. Tarayıcı içinden sahte &quot;Baskıya Hazır (Press Ready)&quot; onayı verilmez.
+        </p>
+      </div>
+    </div>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// 08. DIŞA AKTARIM (EXPORTS & RENDER ADAPTERS) VIEW
+// ---------------------------------------------------------------------------
+
+export const ExportView: React.FC<{
+  projectId: string;
+  plan: VersionedIssuePlan | null;
+  idmlReports: Record<string, IdmlInspectionReport>;
+  files: UploadedFileRecord[];
+  onRunRenderJob: (adapterId: string) => Promise<{
+    jobId: string;
+    status: string;
+    artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
+    warnings: string[];
+  }>;
+  isBusy: boolean;
+}> = ({ plan, idmlReports, files, onRunRenderJob, isBusy }) => {
+  const [renderResult, setRenderResult] = useState<{
+    jobId: string;
+    status: string;
+    artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
+    warnings: string[];
+  } | null>(null);
+
+  const reportList = Object.values(idmlReports);
+
+  const handleDownloadReport = (rep: IdmlInspectionReport) => {
+    const blob = new Blob([JSON.stringify(rep, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `idml-inspection-${rep.fileName}-${rep.sha256.slice(0, 8)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="space-y-8">
+      <div className="pb-6 border-b border-[#E7E2D8]">
+        <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
+          08. Dışa Aktarım ve Üretim Adaptörü Durumu
+        </p>
+        <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
+          Doğrulanmış Rapor Çıktıları ve Yerel InDesign Köprüsü Sınırları
+        </h1>
+        <p className="text-sm text-[#57534E] mt-1 max-w-2xl">
+          İçe aktarılan özgün dosyalar asla üzerine yazılmaz. Tüm taslak ve denetim çıktıları yeni dosya adları ve doğrulama durumu (<code className="font-mono text-xs">validationStatus</code>) taşır.
+        </p>
+      </div>
+
+      {/* Supported Phase A Exports */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold text-[#1C1917]">
+              1. Şema Doğrulamalı Sayı Planı JSON (Aktif)
+            </h2>
+            <span className="text-xs font-mono text-[#16A34A] font-semibold">Destekleniyor</span>
+          </div>
+          <p className="text-xs text-[#57534E]">
+            Makale sıralaması, arketip adayları, sezgisel sayfa bütçesi ve SHA-256 doğrulama özetini içeren sürüm kontrollü JSON çıktısı.
+          </p>
+          {plan ? (
+            <a
+              href={`/api/issue-plans/${encodeURIComponent(plan.planId)}/export`}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-[#9A3412] hover:bg-[#7C2D12] rounded-md transition-colors whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Sayı Planını İndir ({plan.planId} · v{plan.version})</span>
+            </a>
+          ) : (
+            <p className="text-xs text-[#78716C]">Aktif sayı planı bulunamadı.</p>
+          )}
+        </div>
+
+        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold text-[#1C1917]">
+              2. IDML Yapısal Denetim Manifestoları (Aktif)
+            </h2>
+            <span className="text-xs font-mono text-[#16A34A] font-semibold">Destekleniyor</span>
+          </div>
+          <p className="text-xs text-[#57534E]">
+            Her IDML arşivi için çıkarılan Story/TextFrame grafiği, stil kimlikleri ve doğrulama bulgularını içeren tam JSON raporu.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {reportList.map((rep) => (
+              <button
+                key={rep.fileId}
+                type="button"
+                onClick={() => handleDownloadReport(rep)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded transition-colors whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{rep.fileName} Raporu</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Explicit Unavailability & RendererAdapter Execution Section (Rule 1, 2, 6) */}
+      <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#E7E2D8] pb-3">
+          <div>
+            <h2 className="text-base font-semibold text-[#1C1917]">
+              3. Dizgi Motoru ve Yerel Adobe InDesign Çıktıları (.indd / Üretilmiş PDF Provası)
+            </h2>
+            <p className="text-xs text-[#57534E]">
+              Sahte <code className="font-mono">.indd</code> veya sahte dizgi PDF&apos;i üretilmez. Aşağıdaki adaptörler gerçek yetenek durumlarını raporlar:
+            </p>
+          </div>
+          <span className="text-xs font-mono text-[#B45309] font-semibold whitespace-nowrap">
+            Native InDesign integration not yet connected
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          <div className="p-4 bg-white border border-[#E7E2D8] rounded space-y-2.5">
+            <div className="font-mono font-semibold text-[#1C1917]">
+              Adaptör A: dry-run-structural-validator
+            </div>
+            <p className="text-[#57534E]">
+              Yalnızca sayı planı ve EditOperation ön koşullarını doğrular; yapısal doğrulama raporu üretir.
+            </p>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={async () => {
+                const res = await onRunRenderJob('dry-run-structural-validator');
+                setRenderResult(res);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#1C1917] hover:bg-[#292524] rounded whitespace-nowrap"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>Yapısal Dry-Run Doğrulamasını Çalıştır</span>
+            </button>
+          </div>
+
+          <div className="p-4 bg-white border border-[#E7E2D8] rounded space-y-2.5">
+            <div className="font-mono font-semibold text-[#9A3412]">
+              Adaptör B: adobe-indesign-uxp-bridge (Faz D)
+            </div>
+            <p className="text-[#57534E]">
+              Yerel Adobe InDesign bağlantısı henüz yapılandırılmadı (<code className="font-mono">not-configured</code>). <code className="font-mono">.indd</code> ve dizgi doğrulanmış PDF provası için Faz D yerel UXP köprüsü gereklidir.
+            </p>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={async () => {
+                const res = await onRunRenderJob('adobe-indesign-uxp-bridge');
+                setRenderResult(res);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#9A3412] border border-[#9A3412] hover:bg-[#FFEDD5] rounded whitespace-nowrap"
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              <span>InDesign Adaptör Durumunu Sorgula</span>
+            </button>
+          </div>
+        </div>
+
+        {renderResult && (
+          <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
+            <div>
+              <strong>İş Kimliği (jobId):</strong> {renderResult.jobId} ·{' '}
+              <strong>Durum (RenderStatus):</strong>{' '}
+              <span
+                className={
+                  renderResult.status === 'structurally-validated'
+                    ? 'text-[#16A34A] font-semibold'
+                    : 'text-[#B45309] font-semibold'
+                }
+              >
+                {renderResult.status}
+              </span>
+            </div>
+            <div>
+              <strong>Üretilen Çıktılar (Artifacts):</strong>{' '}
+              {renderResult.artifacts.length === 0
+                ? 'Yok (Yerel InDesign bağlı değil)'
+                : renderResult.artifacts
+                    .map((a) => `${a.fileId} [${a.kind} / ${a.validationStatus}]`)
+                    .join(', ')}
+            </div>
+            {renderResult.warnings.map((w, i) => (
+              <div key={i} className="text-[#92400E]">
+                Uyarı: {w}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// 09. AYARLAR (SETTINGS, PRIVACY & MCP ARCHITECTURE) VIEW
+// ---------------------------------------------------------------------------
+
+export const SettingsView: React.FC<{
+  health: HealthResponse | null;
+}> = ({ health }) => {
+  return (
+    <div className="space-y-8">
+      <div className="pb-6 border-b border-[#E7E2D8]">
+        <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
+          09. Sistem Ayarları, Sunucu Gizliliği ve MCP Mimarisi
+        </p>
+        <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
+          Çalışma Ortamı Sınırları ve Uzantı Noktaları
+        </h1>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-6 text-xs">
+        {/* Server-Side AI Provider Card */}
+        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3">
+          <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
+            <Server className="w-4 h-4 text-[#9A3412]" />
+            <span>Sunucu Taraflı Gemini Sağlayıcısı</span>
+          </div>
+          <div className="font-mono tabular-nums text-[#44403C] space-y-1">
+            <div>
+              Durum:{' '}
+              <strong className={health?.aiProvider.available ? 'text-[#16A34A]' : 'text-[#B45309]'}>
+                {health?.aiProvider.available
+                  ? 'AI Hazır (Server Key Mevcut)'
+                  : 'AI Devre Dışı (Anahtar Tanımlı Değil)'}
+              </strong>
+            </div>
+            <div>Model: {health?.aiProvider.configuredModel ?? 'gemini-4-argon'}</div>
+            <div>Çalışma Modu: {health?.aiProvider.mode ?? 'server-side-opt-in'}</div>
+          </div>
+          <p className="text-[#57534E] leading-relaxed">
+            {health?.aiProvider.notice ??
+              'GEMINI_API_KEY yalnızca sunucu ortamında okunur; tarayıcıya asla gönderilmez ve uygulama açılışında otomatik model çağrısı yapılmaz.'}
+          </p>
+        </div>
+
+        {/* Ephemeral Storage Card */}
+        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3">
+          <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
+            <HardDrive className="w-4 h-4 text-[#9A3412]" />
+            <span>Geçici (Ephemeral) Veri Saklama Politikası</span>
+          </div>
+          <div className="font-mono text-[#44403C]">
+            Depolama Modu: <strong>{health?.storageMode ?? 'ephemeral-in-memory'}</strong>
+          </div>
+          <p className="text-[#57534E] leading-relaxed">
+            Faz A kanıt kavramı (PoC) kapsamında yüklenen dosyalar sunucu belleğinde değişmez (immutable) SHA-256 parmak izleriyle tutulur. Konteyner yeniden başlatıldığında sıfırlanır; gizli dergi arşivleri Git geçmişine veya genel buluta yazılmaz.
+          </p>
+        </div>
+
+        {/* MCP v2 & External Control Agents */}
+        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3">
+          <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
+            <FileCode2 className="w-4 h-4 text-[#9A3412]" />
+            <span>Harici Ajan & MCP v2 Köprüsü (Faz E)</span>
+          </div>
+          <div className="font-mono text-[#B45309] font-semibold">
+            Durum: Sözleşme Hazır · Sunucu Faz E&apos;de Etkinleşecek
+          </div>
+          <p className="text-[#57534E] leading-relaxed">
+            Codex, Claude Code ve Antigravity ajanları Faz E&apos;de <code className="font-mono">@modelcontextprotocol/server</code> (v2) üzerinden web arayüzünün kullandığı aynı servisleri (<code className="font-mono">inspectIdmlBuffer</code>, <code className="font-mono">parseDocxBuffer</code>, <code className="font-mono">validateIssuePlanProposal</code>) çağıracaktır.
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+};

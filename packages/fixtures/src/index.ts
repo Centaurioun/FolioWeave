@@ -1,0 +1,683 @@
+import JSZip from 'jszip';
+import {
+  DesignProfile,
+  LayoutArchetype,
+  SCHEMA_VERSION,
+} from '../../contracts/src/index.ts';
+
+/**
+ * Generates synthetic, redistributable binary test fixtures for exercising the IDML and DOCX parsers.
+ * NOTE: These are synthetic structural test packages for parser/invariant verification,
+ * NOT commercial magazine exports validated inside native Adobe InDesign.
+ */
+
+export async function buildSyntheticIdmlBuffer(
+  variant:
+    | 'minimal-valid'
+    | 'two-stories-with-orphan'
+    | 'threaded-story'
+    | 'broken-ref'
+    | 'xxe-attack'
+): Promise<Buffer> {
+  const zip = new JSZip();
+
+  zip.file('mimetype', 'application/vnd.adobe.indesign-idml-package', {
+    compression: 'STORE',
+  });
+
+  zip.file(
+    'META-INF/container.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="designmap.xml" media-type="text/xml"/>
+  </rootfiles>
+</container>`
+  );
+
+  zip.file(
+    'Resources/Styles.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Styles xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <RootParagraphStyleGroup Self="u_pstyle_root">
+    <ParagraphStyle Self="ParagraphStyle/Baslik_Ana" Name="Baslik_Ana" PointSize="34">
+      <Properties>
+        <AppliedFont type="string">Fraunces</AppliedFont>
+        <Leading type="unit">38</Leading>
+      </Properties>
+    </ParagraphStyle>
+    <ParagraphStyle Self="ParagraphStyle/Spot_Giris" Name="Spot_Giris" PointSize="13">
+      <Properties>
+        <AppliedFont type="string">Plus Jakarta Sans</AppliedFont>
+        <Leading type="unit">18</Leading>
+      </Properties>
+    </ParagraphStyle>
+    <ParagraphStyle Self="ParagraphStyle/Govde_Metin" Name="Govde_Metin" PointSize="9.5">
+      <Properties>
+        <AppliedFont type="string">Source Serif 4</AppliedFont>
+        <Leading type="unit">13.5</Leading>
+      </Properties>
+    </ParagraphStyle>
+    <ParagraphStyle Self="ParagraphStyle/Soru_Etiketi" Name="Soru_Etiketi" PointSize="10">
+      <Properties>
+        <AppliedFont type="string">Plus Jakarta Sans</AppliedFont>
+        <Leading type="unit">14</Leading>
+      </Properties>
+    </ParagraphStyle>
+  </RootParagraphStyleGroup>
+  <RootCharacterStyleGroup Self="u_cstyle_root">
+    <CharacterStyle Self="CharacterStyle/Vurgu_Italik" Name="Vurgu_Italik" FontStyle="Italic"/>
+    <CharacterStyle Self="CharacterStyle/Konusmaci_Kalin" Name="Konusmaci_Kalin" FontStyle="Bold"/>
+  </RootCharacterStyleGroup>
+  <RootObjectStyleGroup Self="u_ostyle_root">
+    <ObjectStyle Self="ObjectStyle/Metin_Sutunu" Name="Metin_Sutunu"/>
+    <ObjectStyle Self="ObjectStyle/Kapak_Gorsel_Cercevesi" Name="Kapak_Gorsel_Cercevesi"/>
+  </RootObjectStyleGroup>
+</idPkg:Styles>`
+  );
+
+  zip.file(
+    'Resources/Graphic.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Graphic xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Color Self="Color/Paper" Name="Paper" Model="Process" Space="CMYK" ColorValue="0 0 0 0"/>
+  <Color Self="Color/Black" Name="Black" Model="Process" Space="CMYK" ColorValue="0 0 0 100"/>
+  <Color Self="Color/Terracotta_Vurgu" Name="Terracotta_Vurgu" Model="Process" Space="CMYK" ColorValue="15 78 90 8"/>
+  <Color Self="Color/Arsiv_Lapis" Name="Arsiv_Lapis" Model="Process" Space="CMYK" ColorValue="92 70 10 4"/>
+</idPkg:Graphic>`
+  );
+
+  zip.file(
+    'Resources/Fonts.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Fonts xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <FontFamily Self="di39" Name="Fraunces"/>
+  <FontFamily Self="di42" Name="Source Serif 4"/>
+  <FontFamily Self="di45" Name="Plus Jakarta Sans"/>
+</idPkg:Fonts>`
+  );
+
+  if (variant === 'xxe-attack') {
+    zip.file(
+      'designmap.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE foo [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+<Document DOMVersion="19.0" Self="d">&xxe;</Document>`
+    );
+    return zip.generateAsync({ type: 'nodebuffer' });
+  }
+
+  if (variant === 'minimal-valid') {
+    zip.file(
+      'designmap.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0" Self="d">
+  <idPkg:Graphic src="Resources/Graphic.xml"/>
+  <idPkg:Fonts src="Resources/Fonts.xml"/>
+  <idPkg:Styles src="Resources/Styles.xml"/>
+  <idPkg:Spread src="Spreads/Spread_u101.xml"/>
+  <idPkg:Story src="Stories/Story_u201.xml"/>
+</Document>`
+    );
+
+    zip.file(
+      'Spreads/Spread_u101.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Spread Self="u101">
+    <Page Self="p12" Name="12" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28"/>
+    <Page Self="p13" Name="13" AppliedMaster="u_master_A" GeometricBounds="0 595.28 841.89 1190.55"/>
+    <TextFrame Self="tf_headline_12" ParentStory="u201" PreviousTextFrame="n" NextTextFrame="n" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" GeometricBounds="72 56 196 540">
+      <TextFramePreference TextColumnCount="1"/>
+    </TextFrame>
+    <Rectangle Self="rect_hero_12" ContentType="GraphicType" GeometricBounds="220 56 760 540">
+      <Image Self="img_hero_12">
+        <Link Self="lnk_12" LinkResourceURI="file:Links/kent_hafizasi_portre.tif"/>
+      </Image>
+    </Rectangle>
+  </Spread>
+</idPkg:Spread>`
+    );
+
+    zip.file(
+      'Stories/Story_u201.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u201" StoryTitle="Kent Hafizasi ve Mekan">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+        <Content>Kent Hafızası, Boşluk ve Bakırköy Kıyıları Üzerine Bir Söyleşi</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/Konusmaci_Kalin">
+        <Content>Editör: </Content>
+      </CharacterStyleRange>
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+        <Content>Yirmi birinci yüzyılda kıyı kentlerinin kıyı şeridiyle kurduğu görsel ve toplumsal ilişki nasıl dönüştü?</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+    );
+  } else if (variant === 'two-stories-with-orphan') {
+    // Demonstrates active Story (u310) + active Story (u320) + orphan Story (uc29)
+    // directly guarding against the historical Self="uc29" unused story bug in Section 5.2!
+    zip.file(
+      'designmap.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0" Self="d">
+  <idPkg:Graphic src="Resources/Graphic.xml"/>
+  <idPkg:Fonts src="Resources/Fonts.xml"/>
+  <idPkg:Styles src="Resources/Styles.xml"/>
+  <idPkg:Spread src="Spreads/Spread_u300.xml"/>
+  <idPkg:Story src="Stories/Story_u310.xml"/>
+  <idPkg:Story src="Stories/Story_u320.xml"/>
+  <idPkg:Story src="Stories/Story_uc29.xml"/>
+</Document>`
+    );
+
+    zip.file(
+      'Spreads/Spread_u300.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Spread Self="u300">
+    <Page Self="p24" Name="24" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28"/>
+    <Page Self="p25" Name="25" AppliedMaster="u_master_A" GeometricBounds="0 595.28 841.89 1190.55"/>
+    <TextFrame Self="tf_opener_24" ParentStory="u310" PreviousTextFrame="n" NextTextFrame="n" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" GeometricBounds="64 48 180 548">
+      <TextFramePreference TextColumnCount="1"/>
+    </TextFrame>
+    <TextFrame Self="tf_body_25" ParentStory="u320" PreviousTextFrame="n" NextTextFrame="n" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" GeometricBounds="64 640 780 1140">
+      <TextFramePreference TextColumnCount="2"/>
+    </TextFrame>
+    <Rectangle Self="rect_portrait_24" ContentType="GraphicType" GeometricBounds="200 48 780 548">
+      <Image Self="img_p24">
+        <Link Self="lnk_p24" LinkResourceURI="file:Links/atolye_portre_01.tif"/>
+      </Image>
+    </Rectangle>
+  </Spread>
+</idPkg:Spread>`
+    );
+
+    zip.file(
+      'Stories/Story_u310.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u310" StoryTitle="Acilis Baslik ve Spot">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana">
+      <CharacterStyleRange>
+        <Content>Tipografik Ritim ve Basılı Sayfanın Direnci</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Spot_Giris">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/Vurgu_Italik">
+        <Content>Dijital ekranların sonsuz kaydırma akışına karşı, baskı forması ve forma katlamasının yarattığı fiziksel duraklar üzerine bir inceleme.</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+    );
+
+    zip.file(
+      'Stories/Story_u320.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u320" StoryTitle="Ana Govde Metni">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange>
+        <Content>Bir dergi sayfasını açtığınızda göz önce boşlukları, ardından sütunların düşey dengesini ve başlığın ağırlık merkezini algılar. Izgara sistemi tasarımcıyı kısıtlamak için değil, tekrarlayan kararları standartlaştırarak yaratıcı müdahaleye alan açmak için vardır.</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange>
+        <Content>Önceki elli sayıda kullanılan kenar boşluğu oranları incelendiğinde, iç cilt payının dış kenara göre daima 1.35 kat daha geniş bırakıldığı görülür.</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+    );
+
+    // Orphan Story uc29: present in Stories/ and designmap.xml, but NO TextFrame references it!
+    zip.file(
+      'Stories/Story_uc29.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="uc29" StoryTitle="Eski Sablondan Kalan Yetim Oyku">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange>
+        <Content>UYARI: Bu öykü (Self="uc29") eski bir sayı şablonundan kalmıştır ve hiçbir görünür TextFrame tarafından referans alınmamaktadır.</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+    );
+  } else if (variant === 'threaded-story') {
+    zip.file(
+      'designmap.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0" Self="d">
+  <idPkg:Graphic src="Resources/Graphic.xml"/>
+  <idPkg:Fonts src="Resources/Fonts.xml"/>
+  <idPkg:Styles src="Resources/Styles.xml"/>
+  <idPkg:Spread src="Spreads/Spread_u401.xml"/>
+  <idPkg:Spread src="Spreads/Spread_u402.xml"/>
+  <idPkg:Story src="Stories/Story_u500.xml"/>
+</Document>`
+    );
+
+    zip.file(
+      'Spreads/Spread_u401.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Spread Self="u401">
+    <Page Self="p30" Name="30" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28"/>
+    <Page Self="p31" Name="31" AppliedMaster="u_master_A" GeometricBounds="0 595.28 841.89 1190.55"/>
+    <TextFrame Self="tf_chain_1" ParentStory="u500" PreviousTextFrame="n" NextTextFrame="tf_chain_2" GeometricBounds="80 56 760 540">
+      <TextFramePreference TextColumnCount="2"/>
+    </TextFrame>
+    <TextFrame Self="tf_chain_2" ParentStory="u500" PreviousTextFrame="tf_chain_1" NextTextFrame="tf_chain_3" GeometricBounds="80 640 760 1135">
+      <TextFramePreference TextColumnCount="2"/>
+    </TextFrame>
+  </Spread>
+</idPkg:Spread>`
+    );
+
+    zip.file(
+      'Spreads/Spread_u402.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Spread Self="u402">
+    <Page Self="p32" Name="32" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28"/>
+    <TextFrame Self="tf_chain_3" ParentStory="u500" PreviousTextFrame="tf_chain_2" NextTextFrame="n" GeometricBounds="80 56 760 540">
+      <TextFramePreference TextColumnCount="2"/>
+    </TextFrame>
+  </Spread>
+</idPkg:Spread>`
+    );
+
+    zip.file(
+      'Stories/Story_u500.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u500" StoryTitle="Uc Cerceveli Zincirli Deneme">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange>
+        <Content>Bu öykü iki farklı forma (Spread_u401 ve Spread_u402) üzerindeki üç ayrı TextFrame (tf_chain_1 -> tf_chain_2 -> tf_chain_3) boyunca zincirlenmiştir (threaded).</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+    );
+  } else if (variant === 'broken-ref') {
+    zip.file(
+      'designmap.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0" Self="d">
+  <idPkg:Styles src="Resources/Styles.xml"/>
+  <idPkg:Spread src="Spreads/Spread_u900.xml"/>
+  <idPkg:Story src="Stories/Story_missing_in_zip.xml"/>
+</Document>`
+    );
+
+    zip.file(
+      'Spreads/Spread_u900.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Spread Self="u900">
+    <Page Self="p1" Name="1" AppliedMaster="n" GeometricBounds="0 0 841.89 595.28"/>
+    <TextFrame Self="tf_dangling" ParentStory="u_nonexistent_story" PreviousTextFrame="n" NextTextFrame="tf_missing_next" GeometricBounds="60 60 400 500"/>
+  </Spread>
+</idPkg:Spread>`
+    );
+  }
+
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+export async function buildNonIdmlZipBuffer(): Promise<Buffer> {
+  const zip = new JSZip();
+  zip.file('readme.txt', 'Bu standart bir ZIP arşividir, IDML değildir.');
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+export async function buildSyntheticDocxBuffer(
+  variant: 'simple-article' | 'complex-article'
+): Promise<Buffer> {
+  const zip = new JSZip();
+
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+  );
+
+  if (variant === 'simple-article') {
+    zip.file(
+      'word/document.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Title"/></w:pPr>
+      <w:r><w:t>Anadolu Modernizminde Brütalist Cepheler ve Işık Kırıcılar</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Subtitle"/></w:pPr>
+      <w:r><w:t>1960–1980 Arası Kamu Yapılarında İklimsel Uyarlama ve Betonarme İfadecilik</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Byline"/></w:pPr>
+      <w:r><w:rPr><w:b/></w:rPr><w:t>Yazı: Doç. Dr. Selin Arslan</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Lead"/></w:pPr>
+      <w:r><w:rPr><w:i/></w:rPr><w:t>Ankara ve İzmir'deki kamu binalarında brüt beton yüzeyler yalnızca yapısal bir tercih değil, güneşin sert açısını iç mekânda yumuşatan birer topoğrafya elemanı olarak tasarlandı.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading2"/></w:pPr>
+      <w:r><w:t>1. Derin Denizlikler ve Gölgeli Koridorlar</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Normal"/></w:pPr>
+      <w:r><w:t>Yirminci yüzyıl ortası mimarlık dergilerinde yayımlanan yarışma projeleri incelendiğinde, cephe derinliğinin sadece plastik bir arayış olmadığı açıkça görülür. Mimarlar, mekanik iklimlendirme sistemlerinin henüz yaygınlaşmadığı bir dönemde yatay ve düşey güneş kırıcılarla doğal havalandırma koridorları ürettiler.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Quote"/></w:pPr>
+      <w:r><w:rPr><w:i/></w:rPr><w:t>“Cephe, iç mekânın dışarıya açılan perdesi değil; ışığı terbiye eden derin bir eşiktir.”</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Normal"/></w:pPr>
+      <w:r><w:t>Bugün bu yapıların pek çoğu doğrama değişiklikleri ve cephe kaplamaları nedeniyle özgün gölge oyunlarını yitirmiş durumdadır. Oysa arşiv fotoğrafları, brüt betonun dokusuyla öğle güneşinin kurduğu diyaloğu tüm netliğiyle belgelemektedir.</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>`
+    );
+  } else {
+    // complex-article: interview + table + footnote + embedded drawing reference + tracked change
+    zip.file(
+      'word/_rels/document.xml.rels',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/baski_atolyesi_01.jpg"/>
+</Relationships>`
+    );
+
+    zip.file('word/media/baski_atolyesi_01.jpg', Buffer.from('FFD8FFE000104A464946', 'hex'));
+
+    zip.file(
+      'word/footnotes.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:id="1">
+    <w:p><w:r><w:t>Bkz. İstanbul Matbaacılık Tarihi Arşivi, Defter No: 14, s. 88–92.</w:t></w:r></w:p>
+  </w:footnote>
+</w:footnotes>`
+    );
+
+    zip.file(
+      'word/document.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Title"/></w:pPr>
+      <w:r><w:t>Kurşun Hurufattan Dijital Formaya: Ustalarla Söyleşi</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Byline"/></w:pPr>
+      <w:r><w:t>Söyleşi: Kerem Özkan · Fotoğraflar: Deniz Kaya</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Normal"/></w:pPr>
+      <w:r><w:rPr><w:b/></w:rPr><w:t>Kerem Özkan: </w:t></w:r>
+      <w:r><w:t>Tipo baskı tezgâhından ofset ve masaüstü yayıncılığa geçişte sayfa oranları nasıl korundu?</w:t></w:r>
+      <w:r><w:footnoteReference w:id="1"/></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Normal"/></w:pPr>
+      <w:r><w:rPr><w:b/></w:rPr><w:t>Orhan Usta: </w:t></w:r>
+      <w:r><w:t>Kurşun dizgide her satır arası fiziksel bir metal boşluktu (reglet). Bilgisayara geçtiğimizde de aynı punto ve satır başı disiplinini stil şablonlarına işledik.</w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Dönem</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Ana Dizgi Tekniği</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Gövde Puntosu</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>1975–1992</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Linotype &amp; Tipo</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>10 pt / 12 pt</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>1993–2026</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>InDesign &amp; Ofset</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>9.5 pt / 13.5 pt</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Caption"/></w:pPr>
+      <w:r>
+        <w:drawing>
+          <a:graphic>
+            <a:blip r:embed="rIdImg1"/>
+          </a:graphic>
+        </w:drawing>
+      </w:r>
+      <w:r><w:t>Şekil 1: Cağaloğlu'ndaki eski hurufat kasaları ve katlama şeması.</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>`
+    );
+  }
+
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+export function buildSampleSourceProofPdfBuffer(): Buffer {
+  // Minimal valid single-page PDF 1.4 document with visible editorial proof header
+  const pdfContent = `%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 595 842] /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Length 258 >>
+stream
+BT
+/F1 18 Tf
+48 770 Td
+(KAYNAK PDF PROVASI — ORNEK VERI [DEMO_ONLY]) Tj
+/F1 11 Tf
+0 -28 Td
+(Sayi 48 - Sayfa 24-25: Tipografik Ritim ve Basili Sayfanin Direnci) Tj
+0 -20 Td
+(Bu PDF kullanici tarafindan saglanan kaynak prova referansini temsil eder.) Tj
+ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000229 00000 n 
+0000000297 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+606
+%%EOF`;
+  return Buffer.from(pdfContent, 'utf8');
+}
+
+export function getSampleArchetypes(): LayoutArchetype[] {
+  return [
+    {
+      schemaVersion: SCHEMA_VERSION,
+      archetypeId: 'sample-interview-opener',
+      label: 'Söyleşi Açılış Forması (Büyük Başlık + Portre)',
+      description:
+        'Sol sayfada tam boy portre görsel çerçevesi ve başlık bloğu; sağ sayfada iki sütun soru-cevap akışı.',
+      sourceEvidence: [
+        {
+          issueId: 'demo-issue-48',
+          pageIndex: 12,
+          sourceFileHash: 'DEMO_ONLY',
+          spreadId: 'u101',
+          note: 'Örnek veri — kullanıcı arşivinden çıkarılmış gerçek kural değildir.',
+        },
+      ],
+      contentRole: 'interview',
+      expectedSlots: ['headline', 'byline', 'heroImage', 'lead', 'body'],
+      hardConstraints: ['preserve_font_families', 'preserve_folio_geometry'],
+      softConstraints: ['image_crop_with_subject_safe_margin', 'adjust_body_frame_within_grid'],
+      recommendedColumns: 2,
+      adjustableGeometry: true,
+      confidence: null,
+      status: 'sample-only',
+    },
+    {
+      schemaVersion: SCHEMA_VERSION,
+      archetypeId: 'sample-essay-two-col',
+      label: 'Deneme / İnceleme İki Sütun Klasik Akış',
+      description:
+        'Üstte genişletilmiş spot ve ara başlık hiyerarşisi, altta 9.5/13.5 pt iki sütun dengeli metin.',
+      sourceEvidence: [
+        {
+          issueId: 'demo-issue-48',
+          pageIndex: 24,
+          sourceFileHash: 'DEMO_ONLY',
+          spreadId: 'u300',
+          note: 'Örnek veri — Faz B Tasarım DNA analizi öncesi şablon örneği.',
+        },
+      ],
+      contentRole: 'essay',
+      expectedSlots: ['headline', 'subtitle', 'byline', 'lead', 'heading', 'body', 'pullQuote'],
+      hardConstraints: ['preserve_font_families', 'preserve_column_gutter_5mm'],
+      softConstraints: ['pullquote_float_outer_column'],
+      recommendedColumns: 2,
+      adjustableGeometry: true,
+      confidence: null,
+      status: 'sample-only',
+    },
+    {
+      schemaVersion: SCHEMA_VERSION,
+      archetypeId: 'sample-dossier-table-spread',
+      label: 'Dosya & Arşiv Tablolu Çalışma Forması',
+      description:
+        'Dipnotlu ve karşılaştırma tablolu araştırma yazıları için geniş marjlı mizanpaj düzeni.',
+      sourceEvidence: [
+        {
+          issueId: 'demo-issue-47',
+          pageIndex: 30,
+          sourceFileHash: 'DEMO_ONLY',
+          spreadId: 'u401',
+          note: 'Örnek veri — Zincirli (threaded) üç çerçeveli akış örneği.',
+        },
+      ],
+      contentRole: 'dossier',
+      expectedSlots: ['headline', 'byline', 'body', 'table', 'footnote', 'caption'],
+      hardConstraints: ['preserve_table_column_headers', 'preserve_footnote_order'],
+      softConstraints: ['caption_align_bottom_grid'],
+      recommendedColumns: 2,
+      adjustableGeometry: false,
+      confidence: null,
+      status: 'sample-only',
+    },
+    {
+      schemaVersion: SCHEMA_VERSION,
+      archetypeId: 'sample-poetry-single-col',
+      label: 'Şiir / Kısa Metin Tek Sütun Geniş Boşluk',
+      description:
+        'Yüksek beyaz alan oranlı, satır kırma duyarlı tek sütun editoryal sayfa.',
+      sourceEvidence: [
+        {
+          issueId: 'demo-issue-46',
+          pageIndex: 44,
+          sourceFileHash: 'DEMO_ONLY',
+          note: 'Örnek veri',
+        },
+      ],
+      contentRole: 'poetry',
+      expectedSlots: ['headline', 'byline', 'body'],
+      hardConstraints: ['no_line_wrap_in_verse', 'preserve_font_families'],
+      softConstraints: ['optical_vertical_centering'],
+      recommendedColumns: 1,
+      adjustableGeometry: false,
+      confidence: null,
+      status: 'sample-only',
+    },
+  ];
+}
+
+export function getSampleDesignProfile(): DesignProfile {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    profileId: 'profile-demo-mizan',
+    version: '0.1.0-sample',
+    publicationName: 'Mizan & Bellek — Kültür ve Mimarlık Dergisi (ÖRNEK VERİ)',
+    issueLineageCount: 3,
+    pageDimensionsMm: {
+      width: 210,
+      height: 297,
+    },
+    globalTokens: {
+      fontFamilies: ['Fraunces', 'Source Serif 4', 'Plus Jakarta Sans'],
+      primaryBodySizePt: 9.5,
+      primaryLeadingPt: 13.5,
+      swatches: ['Paper', 'Black', 'Terracotta_Vurgu', 'Arsiv_Lapis'],
+      columnGrid: '2 Sütun · İç Marj 22mm · Dış Marj 16mm · Sütun Arası 5mm',
+    },
+    rules: [
+      {
+        ruleId: 'rule-sample-01',
+        category: 'typography',
+        title: 'Gövde Metni Punto ve Satır Aralığı Sabiti',
+        rationale:
+          'Örnek arşivde ana gövde metinleri Source Serif 4 (9.5 pt / 13.5 pt satır aralığı) ile dizilmiştir; taşma durumunda punto küçültülmesi yasaktır.',
+        enforcement: 'hard',
+        supportCount: 3,
+        confidence: null,
+        sourceReferences: ['demo-issue-48:p25', 'demo-issue-47:p30'],
+      },
+      {
+        ruleId: 'rule-sample-02',
+        category: 'folio',
+        title: 'Sayfa Numarası ve Bölüm Künyesi Konumu',
+        rationale:
+          'Alt dış köşe folio alanı (y=802 pt) sabittir; görsel çerçeveleri tam sayfa taşmalı (bleed) olmadıkça bu alana giremez.',
+        enforcement: 'hard',
+        supportCount: 3,
+        confidence: null,
+        sourceReferences: ['demo-issue-48:p12', 'demo-issue-48:p24'],
+      },
+      {
+        ruleId: 'rule-sample-03',
+        category: 'imagery',
+        title: 'Söyleşi Açılışlarında Sol Sayfa Portre Dengesi',
+        rationale:
+          'Söyleşi yazılarında açılış formasının sol sayfası portre görseline ve ana başlığa ayrılır.',
+        enforcement: 'soft',
+        supportCount: 2,
+        confidence: null,
+        sourceReferences: ['demo-issue-48:p12'],
+      },
+    ],
+    archetypes: getSampleArchetypes(),
+    isSampleData: true,
+  };
+}

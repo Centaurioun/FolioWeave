@@ -1,0 +1,181 @@
+import {
+  AIArticleProposal,
+  DesignProfile,
+  EditOperation,
+  IdmlInspectionReport,
+  IssuePlanArticleItem,
+  LayoutArchetype,
+  ProjectRecord,
+  StructuredArticle,
+  UploadedFileRecord,
+  VersionedIssuePlan,
+} from '../../packages/contracts/src/index.ts';
+
+export interface HealthResponse {
+  status: string;
+  phase: string;
+  storageMode: string;
+  aiProvider: {
+    available: boolean;
+    configuredModel: string;
+    mode: string;
+    notice: string;
+  };
+  renderers: Array<{
+    id: string;
+    label: string;
+    capabilities: string[];
+    connected: boolean;
+    reason?: string;
+  }>;
+}
+
+export interface WorkspaceSnapshot {
+  project: ProjectRecord;
+  files: UploadedFileRecord[];
+  idmlReports: Record<string, IdmlInspectionReport>;
+  articles: StructuredArticle[];
+  issuePlans: VersionedIssuePlan[];
+  designProfile: DesignProfile;
+  archetypes: LayoutArchetype[];
+}
+
+async function handleJson<T>(res: Response): Promise<T> {
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `İstek başarısız oldu (HTTP ${res.status})`);
+  }
+  return data as T;
+}
+
+export const api = {
+  getHealth(): Promise<HealthResponse> {
+    return fetch('/api/health').then((r) => handleJson<HealthResponse>(r));
+  },
+
+  listProjects(): Promise<{ projects: ProjectRecord[] }> {
+    return fetch('/api/projects').then((r) => handleJson<{ projects: ProjectRecord[] }>(r));
+  },
+
+  createProject(payload: {
+    name: string;
+    publicationTitle: string;
+    issnOrCode?: string;
+  }): Promise<{ project: ProjectRecord }> {
+    return fetch('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<{ project: ProjectRecord }>(r));
+  },
+
+  getProjectSnapshot(projectId: string): Promise<WorkspaceSnapshot> {
+    return fetch(`/api/projects/${encodeURIComponent(projectId)}`).then((r) =>
+      handleJson<WorkspaceSnapshot>(r)
+    );
+  },
+
+  uploadFile(
+    projectId: string,
+    file: File
+  ): Promise<{
+    file: UploadedFileRecord;
+    idmlReport?: IdmlInspectionReport;
+    article?: StructuredArticle;
+  }> {
+    const form = new FormData();
+    form.append('file', file);
+    return fetch(`/api/projects/${encodeURIComponent(projectId)}/files`, {
+      method: 'POST',
+      body: form,
+    }).then((r) =>
+      handleJson<{
+        file: UploadedFileRecord;
+        idmlReport?: IdmlInspectionReport;
+        article?: StructuredArticle;
+      }>(r)
+    );
+  },
+
+  loadSyntheticFixture(
+    projectId: string,
+    fixtureKey: string
+  ): Promise<{
+    file: UploadedFileRecord;
+    idmlReport?: IdmlInspectionReport;
+    article?: StructuredArticle;
+  }> {
+    return fetch(`/api/projects/${encodeURIComponent(projectId)}/fixtures`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fixtureKey }),
+    }).then((r) =>
+      handleJson<{
+        file: UploadedFileRecord;
+        idmlReport?: IdmlInspectionReport;
+        article?: StructuredArticle;
+      }>(r)
+    );
+  },
+
+  updateIssuePlan(
+    planId: string,
+    payload: {
+      expectedVersion: number;
+      issueTitle?: string;
+      issueNumber?: string;
+      targetPageBudget?: number;
+      status?: VersionedIssuePlan['status'];
+      articles?: IssuePlanArticleItem[];
+    }
+  ): Promise<{ plan: VersionedIssuePlan; warnings: string[] }> {
+    return fetch(`/api/issue-plans/${encodeURIComponent(planId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<{ plan: VersionedIssuePlan; warnings: string[] }>(r));
+  },
+
+  validateEditOperation(payload: {
+    fileId: string;
+    operation: EditOperation;
+    userApproved: boolean;
+  }): Promise<{ valid: boolean; message?: string; error?: string }> {
+    return fetch('/api/operations/validate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then(async (r) => {
+      const data = await r.json();
+      return data;
+    });
+  },
+
+  runRenderJob(payload: {
+    adapterId: string;
+    projectId: string;
+    issuePlanId: string;
+  }): Promise<{
+    jobId: string;
+    status: string;
+    artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
+    warnings: string[];
+  }> {
+    return fetch('/api/render-jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson(r));
+  },
+
+  suggestArticleWithAI(payload: {
+    projectId: string;
+    articleId: string;
+  }): Promise<{ proposal: AIArticleProposal }> {
+    return fetch('/api/ai/suggest-article', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<{ proposal: AIArticleProposal }>(r));
+  },
+};

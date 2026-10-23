@@ -1,0 +1,846 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  BookOpen,
+  CheckCircle2,
+  ClipboardCheck,
+  Compass,
+  Download,
+  FileArchive,
+  FileText,
+  FolderPlus,
+  Layers,
+  LayoutGrid,
+  Settings,
+  Sparkles,
+  Upload,
+} from 'lucide-react';
+import {
+  AIArticleProposal,
+  EditOperation,
+  IssuePlanArticleItem,
+  ProjectRecord,
+  VersionedIssuePlan,
+} from '../packages/contracts/src/index.ts';
+import { api, HealthResponse, WorkspaceSnapshot } from './lib/api.ts';
+import { IdmlInspectorView } from './components/IdmlInspectorView.tsx';
+import { ManuscriptLibraryView } from './components/ManuscriptLibraryView.tsx';
+import { IssuePlannerView } from './components/IssuePlannerView.tsx';
+import { LayoutWorkspaceView } from './components/LayoutWorkspaceView.tsx';
+import {
+  DesignDnaView,
+  ExportView,
+  QualityControlView,
+  SettingsView,
+} from './components/DesignDnaAndQualityViews.tsx';
+
+type NavSectionId =
+  | 'kontrol-merkezi'
+  | 'dergi-arsivi'
+  | 'tasarim-dnasi'
+  | 'icerik-kutuphanesi'
+  | 'sayi-planlayici'
+  | 'mizanpaj-calisma-alani'
+  | 'kalite-kontrol'
+  | 'disa-aktarim'
+  | 'ayarlar';
+
+const NAV_ITEMS: Array<{
+  id: NavSectionId;
+  code: string;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'kontrol-merkezi', code: '01', label: 'Kontrol Merkezi', icon: LayoutGrid },
+  { id: 'dergi-arsivi', code: '02', label: 'Dergi Arşivi (IDML)', icon: FileArchive },
+  { id: 'tasarim-dnasi', code: '03', label: "Tasarım DNA'sı", icon: Compass },
+  { id: 'icerik-kutuphanesi', code: '04', label: 'İçerik Kütüphanesi (DOCX)', icon: FileText },
+  { id: 'sayi-planlayici', code: '05', label: 'Sayı Planlayıcı', icon: BookOpen },
+  { id: 'mizanpaj-calisma-alani', code: '06', label: 'Mizanpaj Çalışma Alanı', icon: Layers },
+  { id: 'kalite-kontrol', code: '07', label: 'Kalite Kontrol', icon: ClipboardCheck },
+  { id: 'disa-aktarim', code: '08', label: 'Dışa Aktarım', icon: Download },
+  { id: 'ayarlar', code: '09', label: 'Ayarlar', icon: Settings },
+];
+
+const SYNTHETIC_FIXTURES = [
+  {
+    key: 'two-stories.idml',
+    label: 'two-stories.idml (Aktif u310/u320 + Yetim uc29)',
+    desc: 'Yetim öykü (Self="uc29") tespiti ve aktif çerçeve çözümleme testi.',
+  },
+  {
+    key: 'threaded-story.idml',
+    label: 'threaded-story.idml (Zincirli 3 Çerçeve)',
+    desc: 'İki forma (spread) boyunca 3 TextFrame üzerinden akan tek öykü testi.',
+  },
+  {
+    key: 'broken-ref.idml',
+    label: 'broken-ref.idml (Kırık ParentStory & Zincir)',
+    desc: 'Mevcut olmayan ParentStory ve NextTextFrame hata yakalama testi.',
+  },
+  {
+    key: 'simple-article.docx',
+    label: 'simple-article.docx (Başlık + Altbaşlık + Alıntı)',
+    desc: 'Sıralı kaynak blok (block-1..block-8) ve semantik rol çıkarımı.',
+  },
+  {
+    key: 'complex-article.docx',
+    label: 'complex-article.docx (Söyleşi + Tablo + Dipnot)',
+    desc: 'Tablo, dipnot ve gömülü görsel içeren karmaşık DOCX kayıp muhasebesi.',
+  },
+  {
+    key: 'non-idml.zip',
+    label: 'non-idml.zip (Reddedilen Standart ZIP)',
+    desc: 'designmap.xml içermeyen sıradan bir ZIP arşivinin reddedilmesini doğrular.',
+  },
+  {
+    key: 'xxe-attack.idml',
+    label: 'xxe-attack.idml (Reddedilen XXE/DOCTYPE Saldırısı)',
+    desc: 'XML varlık genişletme (ENTITY/DOCTYPE) güvenlik engellemesini doğrular.',
+  },
+];
+
+export default function App() {
+  const [activeNav, setActiveNav] = useState<NavSectionId>('kontrol-merkezi');
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [projects, setProjects] = useState<ProjectRecord[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<string>('project-demo-mizan');
+  const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
+  const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
+  const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
+  const [aiProposals, setAiProposals] = useState<Record<string, AIArticleProposal>>({});
+
+  // UI states
+  const [isBusy, setIsBusy] = useState<boolean>(false);
+  const [statusBanner, setStatusBanner] = useState<{
+    type: 'success' | 'error' | 'info';
+    text: string;
+  } | null>(null);
+
+  // New project form state
+  const [showNewProjectForm, setShowNewProjectForm] = useState(false);
+  const [newProjName, setNewProjName] = useState('');
+  const [newPubTitle, setNewPubTitle] = useState('');
+  const [newIssn, setNewIssn] = useState('');
+
+  const refreshWorkspace = useCallback(async (projectId: string) => {
+    setIsBusy(true);
+    try {
+      const [healthData, projList, snap] = await Promise.all([
+        api.getHealth(),
+        api.listProjects(),
+        api.getProjectSnapshot(projectId),
+      ]);
+      setHealth(healthData);
+      setProjects(projList.projects);
+      setSnapshot(snap);
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: (err as Error).message,
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshWorkspace(selectedProjectId);
+  }, [refreshWorkspace, selectedProjectId]);
+
+  const handleUploadFile = async (file: File) => {
+    setIsBusy(true);
+    setStatusBanner(null);
+    try {
+      const res = await api.uploadFile(selectedProjectId, file);
+      await refreshWorkspace(selectedProjectId);
+      setSelectedFileId(res.file.fileId);
+      if (res.article) {
+        setSelectedArticleId(res.article.articleId);
+      }
+      setStatusBanner({
+        type: res.file.status === 'unsupported' ? 'info' : 'success',
+        text: `"${res.file.originalName}" işlendi (${res.file.status}): ${res.file.statusMessage ?? ''}`,
+      });
+    } catch (err) {
+      await refreshWorkspace(selectedProjectId);
+      setStatusBanner({
+        type: 'error',
+        text: `Dosya Reddedildi: ${(err as Error).message}`,
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleLoadFixture = async (fixtureKey: string) => {
+    setIsBusy(true);
+    setStatusBanner(null);
+    try {
+      const res = await api.loadSyntheticFixture(selectedProjectId, fixtureKey);
+      await refreshWorkspace(selectedProjectId);
+      setSelectedFileId(res.file.fileId);
+      if (res.article) {
+        setSelectedArticleId(res.article.articleId);
+      }
+      setStatusBanner({
+        type: 'success',
+        text: `Sentetik test fikstürü "${fixtureKey}" gerçek sunucu ayrıştırıcısından geçirildi (SHA-256: ${res.file.sha256.slice(0, 10)}…).`,
+      });
+    } catch (err) {
+      await refreshWorkspace(selectedProjectId);
+      setStatusBanner({
+        type: 'error',
+        text: `Beklenen Güvenlik/Yapı Reddi (${fixtureKey}): ${(err as Error).message}`,
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleCreateProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newProjName.trim() || !newPubTitle.trim()) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Yeni proje oluşturmak için Proje Adı ve Dergi/Yayın Adı alanları zorunludur.',
+      });
+      return;
+    }
+    setIsBusy(true);
+    try {
+      const res = await api.createProject({
+        name: newProjName,
+        publicationTitle: newPubTitle,
+        issnOrCode: newIssn,
+      });
+      setNewProjName('');
+      setNewPubTitle('');
+      setNewIssn('');
+      setShowNewProjectForm(false);
+      setSelectedProjectId(res.project.projectId);
+      setStatusBanner({
+        type: 'success',
+        text: `"${res.project.name}" oluşturuldu (Örnek veriden bağımsız temiz çalışma alanı).`,
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: (err as Error).message,
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleSaveIssuePlan = async (
+    planId: string,
+    payload: {
+      expectedVersion: number;
+      issueTitle: string;
+      issueNumber: string;
+      targetPageBudget: number;
+      status: VersionedIssuePlan['status'];
+      articles: IssuePlanArticleItem[];
+    }
+  ) => {
+    const res = await api.updateIssuePlan(planId, payload);
+    await refreshWorkspace(selectedProjectId);
+    return { warnings: res.warnings };
+  };
+
+  const handleValidateOperation = async (payload: {
+    fileId: string;
+    operation: EditOperation;
+    userApproved: boolean;
+  }) => {
+    return api.validateEditOperation(payload);
+  };
+
+  const handleRequestAISuggestion = async (articleId: string) => {
+    setIsBusy(true);
+    setStatusBanner(null);
+    try {
+      const res = await api.suggestArticleWithAI({
+        projectId: selectedProjectId,
+        articleId,
+      });
+      setAiProposals((prev) => ({
+        ...prev,
+        [articleId]: res.proposal,
+      }));
+      setStatusBanner({
+        type: 'success',
+        text: `Gemini (${health?.aiProvider.configuredModel}) makale için mizanpaj arketipi önerisini üretti.`,
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'info',
+        text: (err as Error).message,
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const activeIssuePlan = snapshot?.issuePlans[0] ?? null;
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#F7F4EE] text-[#1C1917]">
+      {/* TOP BAR CONTRACT: 3 Zones separated by gap-8 */}
+      <header className="flex items-center justify-between gap-8 px-6 py-3.5 border-b border-[#E7E2D8] bg-[#FBF9F5]">
+        {/* Zone 1: Single text element wordmark */}
+        <a
+          href="#kontrol-merkezi"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveNav('kontrol-merkezi');
+          }}
+          className="text-lg font-serif-editorial font-bold tracking-tight text-[#1C1917] whitespace-nowrap shrink-0"
+        >
+          FolioWeave Studio
+        </a>
+
+        {/* Zone 2: 5 concise single-line text navigation links */}
+        <nav
+          aria-label="Üst Hızlı Gezinme"
+          className="hidden md:flex items-center gap-6 text-xs font-medium text-[#57534E]"
+        >
+          <button
+            type="button"
+            onClick={() => setActiveNav('kontrol-merkezi')}
+            className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
+              activeNav === 'kontrol-merkezi' ? 'text-[#9A3412] underline underline-offset-4' : ''
+            }`}
+          >
+            Kontrol Merkezi
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveNav('dergi-arsivi')}
+            className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
+              activeNav === 'dergi-arsivi' ? 'text-[#9A3412] underline underline-offset-4' : ''
+            }`}
+          >
+            Dergi Arşivi
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveNav('icerik-kutuphanesi')}
+            className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
+              activeNav === 'icerik-kutuphanesi' ? 'text-[#9A3412] underline underline-offset-4' : ''
+            }`}
+          >
+            İçerik Kütüphanesi
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveNav('sayi-planlayici')}
+            className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
+              activeNav === 'sayi-planlayici' ? 'text-[#9A3412] underline underline-offset-4' : ''
+            }`}
+          >
+            Sayı Planlayıcı
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveNav('mizanpaj-calisma-alani')}
+            className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
+              activeNav === 'mizanpaj-calisma-alani'
+                ? 'text-[#9A3412] underline underline-offset-4'
+                : ''
+            }`}
+          >
+            Mizanpaj Alanı
+          </button>
+        </nav>
+
+        {/* Zone 3: 1 primary action */}
+        <div className="flex items-center shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveNav('kontrol-merkezi');
+              setShowNewProjectForm((v) => !v);
+            }}
+            className="px-3.5 py-1.5 text-xs font-medium text-white bg-[#1C1917] hover:bg-[#292524] rounded-md transition-colors whitespace-nowrap shrink-0"
+          >
+            Yeni Yayın Projesi
+          </button>
+        </div>
+      </header>
+
+      {/* Main Editorial Workspace Shell: Left Sidebar + Main Viewport */}
+      <div className="flex-1 flex flex-col lg:flex-row">
+        {/* Left Sidebar (260px on desktop) */}
+        <aside className="w-full lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r border-[#E7E2D8] bg-[#FBF9F5] p-4 flex flex-col justify-between gap-6">
+          <div className="space-y-5">
+            {/* Project Switcher */}
+            <div className="space-y-1.5">
+              <label
+                htmlFor="active-project-select"
+                className="block text-[11px] font-semibold uppercase tracking-wider text-[#78716C]"
+              >
+                Aktif Yayın Projesi
+              </label>
+              <select
+                id="active-project-select"
+                value={selectedProjectId}
+                onChange={(e) => setSelectedProjectId(e.target.value)}
+                className="w-full px-2.5 py-2 text-xs font-medium bg-white border border-[#D6CEBE] rounded-md text-[#1C1917] focus:outline-none focus:border-[#9A3412]"
+              >
+                {projects.map((p) => (
+                  <option key={p.projectId} value={p.projectId}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              {snapshot?.project.isSampleData && (
+                <p className="text-[11px] text-[#9A3412] font-mono">
+                  Mod: ÖRNEK VERİ (Sentetik Fikstürler)
+                </p>
+              )}
+            </div>
+
+            {/* 9 Editorial Navigation Items */}
+            <nav aria-label="Ana Çalışma Alanı Bölümleri" className="space-y-1">
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const isActive = activeNav === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveNav(item.id)}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      isActive
+                        ? 'bg-[#1C1917] text-white'
+                        : 'text-[#44403C] hover:bg-[#EBE6DF] hover:text-[#1C1917]'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span className="font-mono text-[11px] opacity-70">{item.code}.</span>
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+
+          {/* Honest Environment Capabilities Footer inside Sidebar */}
+          <div className="pt-4 border-t border-[#E7E2D8] space-y-1.5 text-[11px] text-[#57534E] font-mono tabular-nums">
+            <div>Faz: A (IDML + DOCX + Plan)</div>
+            <div>
+              AI Durumu:{' '}
+              <span className={health?.aiProvider.available ? 'text-[#16A34A]' : 'text-[#78716C]'}>
+                {health?.aiProvider.available ? 'Hazır (Opt-in)' : 'Anahtar Yok'}
+              </span>
+            </div>
+            <div>InDesign UXP: Bağlı Değil (Faz D)</div>
+            <div>Depolama: Geçici Bellek (PoC)</div>
+          </div>
+        </aside>
+
+        {/* Main Content Viewport */}
+        <main className="flex-1 p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6">
+          {/* Prominent Sample Data Separation Banner (Rule 8) */}
+          {snapshot?.project.isSampleData && (
+            <div className="p-3.5 bg-[#FFFBEB] border border-[#F59E0B] rounded-md flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#92400E]">
+              <div>
+                <strong>ÖRNEK VERİ (SAMPLE DATA):</strong> Şu anda sentetik test fikstürleriyle oluşturulan örnek dergi projesini inceliyorsunuz. Bu veriler kullanıcı dosyalarından üretilmiş gibi sunulmaz. Kendi gerçek dosyalarınızla çalışmak için dosya yükleyebilir veya temiz bir proje açabilirsiniz.
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveNav('kontrol-merkezi');
+                  setShowNewProjectForm(true);
+                }}
+                className="px-3 py-1.5 text-xs font-medium text-[#92400E] border border-[#D97706] bg-white hover:bg-[#FEF3C7] rounded whitespace-nowrap shrink-0"
+              >
+                Temiz Proje Oluştur
+              </button>
+            </div>
+          )}
+
+          {/* Global Status / Error Notification Banner */}
+          {statusBanner && (
+            <div
+              role="status"
+              className={`p-3.5 rounded-md border text-xs flex items-center justify-between gap-3 ${
+                statusBanner.type === 'error'
+                  ? 'bg-white border-[#DC2626] text-[#DC2626]'
+                  : statusBanner.type === 'success'
+                  ? 'bg-white border-[#16A34A] text-[#16A34A]'
+                  : 'bg-white border-[#D97706] text-[#B45309]'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                {statusBanner.type === 'error' ? (
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                )}
+                <span>{statusBanner.text}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStatusBanner(null)}
+                className="text-xs underline whitespace-nowrap shrink-0"
+              >
+                Kapat
+              </button>
+            </div>
+          )}
+
+          {/* New Project Modal / Drawer */}
+          {showNewProjectForm && (
+            <form
+              onSubmit={(e) => void handleCreateProject(e)}
+              className="p-5 bg-[#FBF9F5] border border-[#9A3412] rounded-md space-y-4"
+            >
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-serif-editorial font-semibold text-[#1C1917] flex items-center gap-2">
+                  <FolderPlus className="w-4 h-4 text-[#9A3412]" />
+                  <span>Yeni Yayın / Dergi Projesi Oluştur (Örnek Veriden Bağımsız)</span>
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShowNewProjectForm(false)}
+                  className="text-xs text-[#57534E] hover:text-[#1C1917]"
+                >
+                  İptal
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+                <div>
+                  <label htmlFor="new-proj-name" className="block font-medium text-[#57534E] mb-1">
+                    Proje Çalışma Adı *
+                  </label>
+                  <input
+                    id="new-proj-name"
+                    type="text"
+                    required
+                    placeholder="Örn: Arredamento Sayı 380 Hazırlık"
+                    value={newProjName}
+                    onChange={(e) => setNewProjName(e.target.value)}
+                    className="w-full px-3 py-2 bg-white border border-[#D6CEBE] rounded text-[#1C1917]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="new-pub-title" className="block font-medium text-[#57534E] mb-1">
+                    Dergi / Yayın Adı *
+                  </label>
+                  <input
+                    id="new-pub-title"
+                    type="text"
+                    required
+                    placeholder="Örn: Arredamento Mimarlık"
+                    value={newPubTitle}
+                    onChange={(e) => setNewPubTitle(e.target.value)}
+                    className="w-full px-3 py-2 bg-white border border-[#D6CEBE] rounded text-[#1C1917]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="new-issn" className="block font-medium text-[#57534E] mb-1">
+                    ISSN veya Yayın Kodu (İsteğe Bağlı)
+                  </label>
+                  <input
+                    id="new-issn"
+                    type="text"
+                    placeholder="Örn: ISSN 1300-3801"
+                    value={newIssn}
+                    onChange={(e) => setNewIssn(e.target.value)}
+                    className="w-full px-3 py-2 bg-white border border-[#D6CEBE] rounded text-[#1C1917]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2">
+                <button
+                  type="submit"
+                  disabled={isBusy}
+                  className="px-4 py-2 text-xs font-medium text-white bg-[#9A3412] hover:bg-[#7C2D12] rounded-md transition-colors whitespace-nowrap"
+                >
+                  Projeyi Oluştur ve Geçiş Yap
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* VIEW 01: KONTROL MERKEZİ */}
+          {activeNav === 'kontrol-merkezi' && snapshot && (
+            <div className="space-y-8">
+              <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-6 border-b border-[#E7E2D8]">
+                <div>
+                  <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
+                    01. Editoryal Üretim Kontrol Merkezi
+                  </p>
+                  <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
+                    {snapshot.project.name}
+                  </h1>
+                  <p className="text-sm text-[#57534E] mt-1 max-w-2xl">
+                    Tasarımcıyı değiştirmeye çalışmak yerine tekrarlayan dizgi yükünü azaltan, kaynak metin ve SHA-256 bütünlüğünü koruyan mizanpaj hazırlık tezgâhı.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 shrink-0">
+                  <label className="cursor-pointer inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-[#9A3412] hover:bg-[#7C2D12] rounded-md transition-colors whitespace-nowrap shrink-0">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Gerçek Dosya Yükle (.idml, .docx, .pdf)</span>
+                    <input
+                      type="file"
+                      accept=".idml,.docx,.pdf,.png,.jpg,.indd,.zip"
+                      className="hidden"
+                      disabled={isBusy}
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) {
+                          void handleUploadFile(f);
+                          e.target.value = '';
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {/* 4-Column Summary Strip */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
+                  <span className="text-xs text-[#78716C] block">İçe Aktarılan IDML Paketleri</span>
+                  <span className="text-2xl font-mono tabular-nums font-semibold text-[#1C1917] mt-1 block">
+                    {Object.keys(snapshot.idmlReports).length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveNav('dergi-arsivi')}
+                    className="text-xs text-[#9A3412] hover:underline mt-2 inline-block"
+                  >
+                    IDML Yapısal Denetçisini Aç →
+                  </button>
+                </div>
+
+                <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
+                  <span className="text-xs text-[#78716C] block">Ayrıştırılan DOCX Yazmaları</span>
+                  <span className="text-2xl font-mono tabular-nums font-semibold text-[#1C1917] mt-1 block">
+                    {snapshot.articles.length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveNav('icerik-kutuphanesi')}
+                    className="text-xs text-[#9A3412] hover:underline mt-2 inline-block"
+                  >
+                    İçerik Kütüphanesini İncele →
+                  </button>
+                </div>
+
+                <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
+                  <span className="text-xs text-[#78716C] block">Sayı Planı (v{activeIssuePlan?.version ?? 1})</span>
+                  <span className="text-2xl font-mono tabular-nums font-semibold text-[#1C1917] mt-1 block">
+                    {activeIssuePlan?.articles.length ?? 0} makale
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveNav('sayi-planlayici')}
+                    className="text-xs text-[#9A3412] hover:underline mt-2 inline-block"
+                  >
+                    Sayı Planlayıcıya Git →
+                  </button>
+                </div>
+
+                <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
+                  <span className="text-xs text-[#78716C] block">Mizanpaj & Prova Alanı</span>
+                  <span className="text-2xl font-mono tabular-nums font-semibold text-[#1C1917] mt-1 block">
+                    3 Sütun
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveNav('mizanpaj-calisma-alani')}
+                    className="text-xs text-[#9A3412] hover:underline mt-2 inline-block"
+                  >
+                    Çalışma Alanını Başlat →
+                  </button>
+                </div>
+              </div>
+
+              {/* Interactive Synthetic Fixture Runner for Instant Verification */}
+              <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#E7E2D8] pb-3">
+                  <div>
+                    <h2 className="text-base font-semibold text-[#1C1917]">
+                      Sentetik Test Fikstürleri (Gerçek ZIP/XML Ayrıştırıcı ve Güvenlik Doğrulaması)
+                    </h2>
+                    <p className="text-xs text-[#57534E]">
+                      Aşağıdaki düğmeler gerçek ikili (binary) <code className="font-mono">.idml</code> ve <code className="font-mono">.docx</code> ZIP paketleri oluşturup sunucu ayrıştırıcısından geçirir:
+                    </p>
+                  </div>
+                  <span className="text-xs font-mono text-[#78716C] whitespace-nowrap">
+                    Bölüm 12 Kanıt Tabanlı Test Fikstürleri
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {SYNTHETIC_FIXTURES.map((fx) => (
+                    <div
+                      key={fx.key}
+                      className="p-3.5 bg-white border border-[#E7E2D8] rounded flex flex-col justify-between gap-3 text-xs"
+                    >
+                      <div>
+                        <div className="font-mono font-semibold text-[#1C1917]">{fx.label}</div>
+                        <p className="text-[#57534E] mt-1">{fx.desc}</p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleLoadFixture(fx.key)}
+                        className="self-start px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded transition-colors whitespace-nowrap"
+                      >
+                        Fikstürü Ayrıştır ve Test Et
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Recent Imported Files Table */}
+              <div className="border border-[#E7E2D8] bg-[#FBF9F5] rounded-md overflow-hidden">
+                <div className="px-4 py-3 bg-[#F3EFE6] border-b border-[#E7E2D8] flex items-center justify-between">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-[#57534E]">
+                    Projedeki Kaynak Dosyalar ve SHA-256 Kayıtları ({snapshot.files.length})
+                  </span>
+                  <span className="text-xs font-mono text-[#78716C]">Değiştirilemez Özgün Kopyalar</span>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs bg-white">
+                    <thead>
+                      <tr className="border-b border-[#E7E2D8] text-[#57534E] bg-[#FBF9F5]">
+                        <th className="py-2.5 px-3 font-semibold">Dosya Adı</th>
+                        <th className="py-2.5 px-3 font-semibold">Tür</th>
+                        <th className="py-2.5 px-3 font-semibold">Durum</th>
+                        <th className="py-2.5 px-3 font-semibold">Prova Sınıfı</th>
+                        <th className="py-2.5 px-3 font-semibold text-right">Boyut / SHA-256</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E7E2D8]">
+                      {snapshot.files.map((f) => (
+                        <tr key={f.fileId} className="hover:bg-[#FBF9F5]">
+                          <td className="py-2.5 px-3 font-semibold text-[#1C1917]">
+                            {f.originalName}
+                            {f.isSampleData && (
+                              <span className="ml-2 font-mono text-[11px] text-[#9A3412]">
+                                [ÖRNEK VERİ]
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono uppercase text-[#57534E]">{f.kind}</td>
+                          <td className="py-2.5 px-3 text-[#44403C]">
+                            <strong>{f.status}</strong> — {f.statusMessage}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-[#57534E]">{f.proofKind}</td>
+                          <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#57534E] whitespace-nowrap">
+                            {(f.sizeBytes / 1024).toFixed(1)} KB · {f.sha256.slice(0, 10)}…
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* VIEW 02: DERGİ ARŞİVİ & IDML INSPECTOR */}
+          {activeNav === 'dergi-arsivi' && snapshot && (
+            <IdmlInspectorView
+              files={snapshot.files}
+              idmlReports={snapshot.idmlReports}
+              selectedFileId={selectedFileId}
+              onSelectFile={setSelectedFileId}
+              onUploadFile={handleUploadFile}
+              onLoadFixture={handleLoadFixture}
+              isBusy={isBusy}
+            />
+          )}
+
+          {/* VIEW 03: TASARIM DNA'SI */}
+          {activeNav === 'tasarim-dnasi' && snapshot && (
+            <DesignDnaView designProfile={snapshot.designProfile} />
+          )}
+
+          {/* VIEW 04: İÇERİK KÜTÜPHANESİ (DOCX) */}
+          {activeNav === 'icerik-kutuphanesi' && snapshot && (
+            <ManuscriptLibraryView
+              articles={snapshot.articles}
+              selectedArticleId={selectedArticleId}
+              onSelectArticle={setSelectedArticleId}
+              onUploadDocx={handleUploadFile}
+              onLoadFixture={handleLoadFixture}
+              onRequestAISuggestion={handleRequestAISuggestion}
+              aiProposalsByArticleId={aiProposals}
+              aiAvailable={Boolean(health?.aiProvider.available)}
+              aiNotice={health?.aiProvider.notice ?? ''}
+              isBusy={isBusy}
+            />
+          )}
+
+          {/* VIEW 05: SAYI PLANLAYICI */}
+          {activeNav === 'sayi-planlayici' && snapshot && (
+            <IssuePlannerView
+              plan={activeIssuePlan}
+              articles={snapshot.articles}
+              archetypes={snapshot.archetypes}
+              idmlReports={snapshot.idmlReports}
+              onSavePlan={handleSaveIssuePlan}
+              isBusy={isBusy}
+            />
+          )}
+
+          {/* VIEW 06: MİZANPAJ ÇALIŞMA ALANI */}
+          {activeNav === 'mizanpaj-calisma-alani' && snapshot && (
+            <LayoutWorkspaceView
+              files={snapshot.files}
+              idmlReports={snapshot.idmlReports}
+              articles={snapshot.articles}
+              onValidateOperation={handleValidateOperation}
+              onRequestAISuggestion={handleRequestAISuggestion}
+              aiAvailable={Boolean(health?.aiProvider.available)}
+              isBusy={isBusy}
+            />
+          )}
+
+          {/* VIEW 07: KALİTE KONTROL */}
+          {activeNav === 'kalite-kontrol' && snapshot && (
+            <QualityControlView
+              idmlReports={snapshot.idmlReports}
+              articles={snapshot.articles}
+              plan={activeIssuePlan}
+            />
+          )}
+
+          {/* VIEW 08: DIŞA AKTARIM */}
+          {activeNav === 'disa-aktarim' && snapshot && (
+            <ExportView
+              projectId={selectedProjectId}
+              plan={activeIssuePlan}
+              idmlReports={snapshot.idmlReports}
+              files={snapshot.files}
+              onRunRenderJob={(adapterId) =>
+                api.runRenderJob({
+                  adapterId,
+                  projectId: selectedProjectId,
+                  issuePlanId: activeIssuePlan?.planId ?? 'plan-demo-01',
+                })
+              }
+              isBusy={isBusy}
+            />
+          )}
+
+          {/* VIEW 09: AYARLAR */}
+          {activeNav === 'ayarlar' && <SettingsView health={health} />}
+        </main>
+      </div>
+    </div>
+  );
+}

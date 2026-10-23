@@ -1,0 +1,598 @@
+import { z } from 'zod';
+
+export const SCHEMA_VERSION = '1.0.0' as const;
+
+// ---------------------------------------------------------------------------
+// 1. ARCHETYPE & DESIGN PROFILE CONTRACTS (Section 2 & 6.1)
+// ---------------------------------------------------------------------------
+
+export const ArchetypeSourceEvidenceSchema = z.object({
+  issueId: z.string().min(1),
+  pageIndex: z.number().int().nonnegative(),
+  sourceFileHash: z.string().min(1),
+  spreadId: z.string().optional(),
+  note: z.string().optional(),
+});
+
+export type ArchetypeSourceEvidence = z.infer<typeof ArchetypeSourceEvidenceSchema>;
+
+export const EditorialContentRoleSchema = z.enum([
+  'essay',
+  'interview',
+  'poetry',
+  'review',
+  'dossier',
+  'photo-essay',
+  'column',
+  'other',
+]);
+
+export type EditorialContentRole = z.infer<typeof EditorialContentRoleSchema>;
+
+export const LayoutArchetypeSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  archetypeId: z.string().min(1),
+  label: z.string().min(1),
+  description: z.string().optional(),
+  sourceEvidence: z.array(ArchetypeSourceEvidenceSchema).min(1),
+  contentRole: EditorialContentRoleSchema,
+  expectedSlots: z.array(z.string().min(1)),
+  hardConstraints: z.array(z.string().min(1)),
+  softConstraints: z.array(z.string().min(1)),
+  recommendedColumns: z.number().int().min(1).max(6).optional(),
+  adjustableGeometry: z.boolean().default(true),
+  confidence: z.number().min(0).max(1).nullable(),
+  status: z.enum(['sample-only', 'inferred-candidate', 'approved', 'rejected']),
+});
+
+export type LayoutArchetype = z.infer<typeof LayoutArchetypeSchema>;
+
+export const DesignRuleSchema = z.object({
+  ruleId: z.string().min(1),
+  category: z.enum(['typography', 'grid', 'margins', 'folio', 'imagery', 'hierarchy']),
+  title: z.string().min(1),
+  rationale: z.string().min(1),
+  enforcement: z.enum(['hard', 'soft']),
+  supportCount: z.number().int().nonnegative(),
+  confidence: z.number().min(0).max(1).nullable(),
+  sourceReferences: z.array(z.string()),
+});
+
+export type DesignRule = z.infer<typeof DesignRuleSchema>;
+
+export const DesignProfileSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  profileId: z.string().min(1),
+  version: z.string().min(1),
+  publicationName: z.string().min(1),
+  issueLineageCount: z.number().int().nonnegative(),
+  pageDimensionsMm: z.object({
+    width: z.number().positive(),
+    height: z.number().positive(),
+  }),
+  globalTokens: z.object({
+    fontFamilies: z.array(z.string()),
+    primaryBodySizePt: z.number().positive(),
+    primaryLeadingPt: z.number().positive(),
+    swatches: z.array(z.string()),
+    columnGrid: z.string(),
+  }),
+  rules: z.array(DesignRuleSchema),
+  archetypes: z.array(LayoutArchetypeSchema),
+  isSampleData: z.boolean(),
+});
+
+export type DesignProfile = z.infer<typeof DesignProfileSchema>;
+
+// ---------------------------------------------------------------------------
+// 2. IDML STRUCTURAL INSPECTION CONTRACTS (Section 5.1, 5.2)
+// ---------------------------------------------------------------------------
+
+export const ZipManifestEntrySchema = z.object({
+  path: z.string(),
+  compressedBytes: z.number().int().nonnegative(),
+  uncompressedBytes: z.number().int().nonnegative(),
+  compressionRatio: z.number().nonnegative(),
+  category: z.enum([
+    'designmap',
+    'story',
+    'spread',
+    'master-spread',
+    'styles',
+    'graphic',
+    'fonts',
+    'preferences',
+    'metadata',
+    'other',
+  ]),
+});
+
+export type ZipManifestEntry = z.infer<typeof ZipManifestEntrySchema>;
+
+export const IdmlStoryRecordSchema = z.object({
+  storyId: z.string().min(1),
+  filePath: z.string().min(1),
+  storyTitle: z.string().optional(),
+  characterCount: z.number().int().nonnegative(),
+  wordCount: z.number().int().nonnegative(),
+  paragraphCount: z.number().int().nonnegative(),
+  sampleExcerpt: z.string(),
+  appliedParagraphStyles: z.array(z.string()),
+  appliedCharacterStyles: z.array(z.string()),
+   referencedByFrameIds: z.array(z.string()),
+  referencedOnSpreadIds: z.array(z.string()),
+  isActive: z.boolean(), // true if referenced by >= 1 visible TextFrame on a spread
+  unsupportedConstructs: z.array(z.string()),
+});
+
+export type IdmlStoryRecord = z.infer<typeof IdmlStoryRecordSchema>;
+
+export const IdmlTextFrameRecordSchema = z.object({
+  frameId: z.string().min(1),
+  spreadId: z.string().min(1),
+  spreadType: z.enum(['document-spread', 'master-spread']),
+  pageId: z.string().optional(),
+  pageName: z.string().optional(),
+  parentStoryId: z.string().nullable(),
+  parentStoryResolved: z.boolean(),
+  previousFrameId: z.string().nullable(),
+  nextFrameId: z.string().nullable(),
+  objectStyle: z.string().optional(),
+  bounds: z
+    .object({
+      top: z.number(),
+      left: z.number(),
+      bottom: z.number(),
+      right: z.number(),
+    })
+    .nullable(),
+  columnCount: z.number().int().positive().optional(),
+  layerId: z.string().optional(),
+});
+
+export type IdmlTextFrameRecord = z.infer<typeof IdmlTextFrameRecordSchema>;
+
+export const IdmlImageFrameRecordSchema = z.object({
+  frameId: z.string().min(1),
+  spreadId: z.string().min(1),
+  pageName: z.string().optional(),
+  linkedResourceUri: z.string().nullable(),
+  contentType: z.string().optional(),
+  bounds: z
+    .object({
+      top: z.number(),
+      left: z.number(),
+      bottom: z.number(),
+      right: z.number(),
+    })
+    .nullable(),
+});
+
+export type IdmlImageFrameRecord = z.infer<typeof IdmlImageFrameRecordSchema>;
+
+export const IdmlSpreadRecordSchema = z.object({
+  spreadId: z.string().min(1),
+  filePath: z.string().min(1),
+  spreadType: z.enum(['document-spread', 'master-spread']),
+  pageCount: z.number().int().nonnegative(),
+  pages: z.array(
+    z.object({
+      pageId: z.string(),
+      name: z.string(),
+      appliedMaster: z.string().nullable(),
+      geometricBounds: z
+        .object({
+          top: z.number(),
+          left: z.number(),
+          bottom: z.number(),
+          right: z.number(),
+        })
+        .nullable(),
+    })
+  ),
+  textFrameIds: z.array(z.string()),
+  imageFrameIds: z.array(z.string()),
+});
+
+export type IdmlSpreadRecord = z.infer<typeof IdmlSpreadRecordSchema>;
+
+export const IdmlStyleRecordSchema = z.object({
+  styleId: z.string().min(1),
+  name: z.string().min(1),
+  kind: z.enum(['paragraph', 'character', 'object', 'table', 'cell']),
+  basedOn: z.string().nullable(),
+  fontFamily: z.string().nullable(),
+  pointSize: z.number().nullable(),
+  leading: z.string().nullable(),
+});
+
+export type IdmlStyleRecord = z.infer<typeof IdmlStyleRecordSchema>;
+
+export const IdmlValidationFindingSchema = z.object({
+  findingId: z.string().min(1),
+  severity: z.enum(['error', 'warning', 'info']),
+  code: z.enum([
+    'DANGLING_PARENT_STORY',
+    'ORPHAN_STORY',
+    'THREAD_CYCLE_DETECTED',
+    'BROKEN_THREAD_LINK',
+    'UNSUPPORTED_CONSTRUCT',
+    'MISSING_DESIGNMAP_TARGET',
+    'UNLINKED_IMAGE_ASSET',
+    'ARCHIVE_SECURITY_NOTICE',
+  ]),
+  message: z.string().min(1),
+  targetId: z.string().optional(),
+  filePath: z.string().optional(),
+});
+
+export type IdmlValidationFinding = z.infer<typeof IdmlValidationFindingSchema>;
+
+export const IdmlInspectionReportSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  fileId: z.string().min(1),
+  fileName: z.string().min(1),
+  sha256: z.string().min(1),
+  documentFingerprint: z.string().min(1),
+  inspectedAt: z.string(),
+  idmlVersion: z.string().nullable(),
+  status: z.enum(['parsed', 'partially-parsed', 'unsupported', 'rejected']),
+  previewMode: z.literal('approximate-structural-idml'),
+  counts: z.object({
+    zipEntries: z.number().int().nonnegative(),
+    totalUncompressedBytes: z.number().int().nonnegative(),
+    spreads: z.number().int().nonnegative(),
+    masterSpreads: z.number().int().nonnegative(),
+    pages: z.number().int().nonnegative(),
+    storiesTotal: z.number().int().nonnegative(),
+    storiesActive: z.number().int().nonnegative(),
+    storiesOrphan: z.number().int().nonnegative(),
+    textFrames: z.number().int().nonnegative(),
+    imageFrames: z.number().int().nonnegative(),
+    paragraphStyles: z.number().int().nonnegative(),
+    characterStyles: z.number().int().nonnegative(),
+    objectStyles: z.number().int().nonnegative(),
+    swatches: z.number().int().nonnegative(),
+  }),
+  zipManifest: z.array(ZipManifestEntrySchema),
+  spreads: z.array(IdmlSpreadRecordSchema),
+  stories: z.array(IdmlStoryRecordSchema),
+  textFrames: z.array(IdmlTextFrameRecordSchema),
+  imageFrames: z.array(IdmlImageFrameRecordSchema),
+  styles: z.array(IdmlStyleRecordSchema),
+  swatches: z.array(z.string()),
+  fonts: z.array(z.string()),
+  findings: z.array(IdmlValidationFindingSchema),
+  isSampleData: z.boolean(),
+});
+
+export type IdmlInspectionReport = z.infer<typeof IdmlInspectionReportSchema>;
+
+// ---------------------------------------------------------------------------
+// 3. DOCX CONTENT MODEL CONTRACTS (Section 5.3 & 6.2)
+// ---------------------------------------------------------------------------
+
+export const ContentSegmentRoleSchema = z.enum([
+  'headline',
+  'subtitle',
+  'byline',
+  'lead',
+  'heading',
+  'body',
+  'pullQuote',
+  'caption',
+  'table',
+  'footnote',
+  'unsupported',
+]);
+
+export type ContentSegmentRole = z.infer<typeof ContentSegmentRoleSchema>;
+
+export const ContentSegmentSchema = z.object({
+  sourceBlockId: z.string().min(1),
+  orderIndex: z.number().int().nonnegative(),
+  role: ContentSegmentRoleSchema,
+  styleName: z.string().nullable(),
+  headingLevel: z.number().int().min(1).max(6).nullable(),
+  text: z.string(),
+  charCount: z.number().int().nonnegative(),
+  wordCount: z.number().int().nonnegative(),
+  inlineFormatting: z.object({
+    hasBold: z.boolean(),
+    hasItalic: z.boolean(),
+    hasUnderline: z.boolean(),
+    hasLinks: z.boolean(),
+    hasFootnoteRefs: z.boolean(),
+  }),
+  tableMetadata: z
+    .object({
+      rows: z.number().int().nonnegative(),
+      cols: z.number().int().nonnegative(),
+    })
+    .nullable()
+    .optional(),
+  preservationStatus: z.enum(['preserved', 'review-required', 'unsupported']),
+  notes: z.array(z.string()),
+});
+
+export type ContentSegment = z.infer<typeof ContentSegmentSchema>;
+
+export const DocxLossAccountingSchema = z.object({
+  totalSourceBlocks: z.number().int().nonnegative(),
+  preservedBlocks: z.number().int().nonnegative(),
+  reviewRequiredBlocks: z.number().int().nonnegative(),
+  unsupportedBlocks: z.number().int().nonnegative(),
+  totalCharactersExtracted: z.number().int().nonnegative(),
+  totalWordsExtracted: z.number().int().nonnegative(),
+  footnotesDetected: z.number().int().nonnegative(),
+  tablesDetected: z.number().int().nonnegative(),
+  embeddedMediaCount: z.number().int().nonnegative(),
+  warnings: z.array(z.string()),
+});
+
+export type DocxLossAccounting = z.infer<typeof DocxLossAccountingSchema>;
+
+export const StructuredArticleSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  articleId: z.string().min(1),
+  sourceFileId: z.string().min(1),
+  sourceFileName: z.string().min(1),
+  sourceSha256: z.string().min(1),
+  importedAt: z.string(),
+  editorialType: EditorialContentRoleSchema,
+  title: z.string().min(1),
+  bylineCandidate: z.string().nullable(),
+  subtitleCandidate: z.string().nullable(),
+  segments: z.array(ContentSegmentSchema),
+  images: z.array(
+    z.object({
+      imageId: z.string(),
+      targetPath: z.string(),
+      contentType: z.string().optional(),
+      captionCandidate: z.string().nullable(),
+      status: z.enum(['embedded-reference', 'linked-upload']),
+    })
+  ),
+  lossAccounting: DocxLossAccountingSchema,
+  classificationMethod: z.enum(['deterministic-heuristic', 'ai-suggested', 'user-confirmed']),
+  classificationReviewRequired: z.boolean(),
+  isSampleData: z.boolean(),
+});
+
+export type StructuredArticle = z.infer<typeof StructuredArticleSchema>;
+
+// ---------------------------------------------------------------------------
+// 4. VERSIONED ISSUE PLAN CONTRACTS (Section 6.3 & 7)
+// ---------------------------------------------------------------------------
+
+export const PageRangeEstimateSchema = z.object({
+  min: z.number().int().positive(),
+  max: z.number().int().positive(),
+  source: z.literal('heuristic-unmeasured'),
+  rationale: z.string().optional(),
+});
+
+export type PageRangeEstimate = z.infer<typeof PageRangeEstimateSchema>;
+
+export const IssuePlanArticleItemSchema = z.object({
+  articleId: z.string().min(1),
+  position: z.number().int().positive(),
+  sectionLabel: z.string().min(1),
+  archetypeCandidates: z.array(z.string().min(1)).min(1),
+  estimatedPages: PageRangeEstimateSchema,
+  targetIssueFileId: z.string().nullable().optional(),
+  targetStoryId: z.string().nullable().optional(),
+  bindingStatus: z.enum(['unassigned', 'inferred', 'confirmed']).default('unassigned'),
+  locked: z.boolean(),
+  reviewRequired: z.boolean(),
+  notes: z.string().optional(),
+});
+
+export type IssuePlanArticleItem = z.infer<typeof IssuePlanArticleItemSchema>;
+
+export const VersionedIssuePlanSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  planId: z.string().min(1),
+  projectId: z.string().min(1),
+  publicationId: z.string().min(1),
+  issueTitle: z.string().min(1),
+  issueNumber: z.string().min(1),
+  version: z.number().int().positive(),
+  updatedAt: z.string(),
+  status: z.enum(['proposed', 'approved', 'processing', 'structurally-validated', 'native-verified', 'failed']),
+  targetPageBudget: z.number().int().positive(),
+  articles: z.array(IssuePlanArticleItemSchema),
+  createdBy: z.enum(['user-authored', 'user-or-ai-proposal', 'sample-seed']),
+  nativeLayoutVerified: z.literal(false),
+  isSampleData: z.boolean(),
+});
+
+export type VersionedIssuePlan = z.infer<typeof VersionedIssuePlanSchema>;
+
+// ---------------------------------------------------------------------------
+// 5. STRUCTURED EDIT OPERATION & SEMANTIC VALIDATOR (Section 6.4 & 6.5)
+// ---------------------------------------------------------------------------
+
+export const EditOperationSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  operationId: z.string().min(1),
+  documentFingerprint: z.string().min(1),
+  operation: z.enum([
+    'replace_story_content',
+    'assign_article_to_layout',
+    'replace_linked_asset',
+    'inspect_story_frames',
+  ]),
+  target: z.object({
+    storyId: z.string().optional(),
+    pageId: z.string().optional(),
+    frameId: z.string().optional(),
+    archetypeId: z.string().optional(),
+  }),
+  sourceArticleId: z.string().optional(),
+  bindingState: z.enum(['inferred', 'confirmed']).optional(),
+  preconditions: z.array(
+    z.object({
+      field: z.string().min(1),
+      operator: z.enum(['equals', 'exists', 'unchanged-hash']),
+      value: z.string().optional(),
+    })
+  ),
+  preserve: z.array(z.string()),
+  requiresApproval: z.boolean(),
+});
+
+export type EditOperation = z.infer<typeof EditOperationSchema>;
+
+export interface SemanticDocumentContext {
+  fingerprint: string;
+  activeStoryIds: ReadonlySet<string>;
+  orphanStoryIds: ReadonlySet<string>;
+  knownFrameIds: ReadonlySet<string>;
+  knownArchetypeIds: ReadonlySet<string>;
+  approvedOperationIds: ReadonlySet<string>;
+}
+
+export function validateStoryTarget(
+  op: EditOperation,
+  document: SemanticDocumentContext
+): { valid: true } {
+  // 1. Zod schema check
+  EditOperationSchema.parse(op);
+
+  // 2. Document fingerprint check
+  if (op.documentFingerprint !== document.fingerprint) {
+    throw new Error(
+      `BELGE_PARMAK_IZI_UYUSMAZLIGI: Kaynak belge bu öneriden sonra değişti (beklenen: ${op.documentFingerprint}, mevcut: ${document.fingerprint}).`
+    );
+  }
+
+  // 3. Active Story check (guarding against modifying orphan stories like Self="uc29")
+  if (op.operation === 'replace_story_content') {
+    if (!op.target.storyId) {
+      throw new Error('HEDEF_OYKU_EKSIK: replace_story_content işlemi için geçerli bir storyId gereklidir.');
+    }
+    if (document.orphanStoryIds.has(op.target.storyId)) {
+      throw new Error(
+        `YETIM_OYKU_HEDEFLENDI: Hedeflenen öykü (${op.target.storyId}) belgede görünür hiçbir TextFrame tarafından referans alınmıyor (yetim öykü).`
+      );
+    }
+    if (!document.activeStoryIds.has(op.target.storyId)) {
+      throw new Error(
+        `AKTIF_OLMAYAN_OYKU: Hedeflenen öykü (${op.target.storyId}) bu belgede aktif değil.`
+      );
+    }
+    if (op.bindingState !== 'confirmed') {
+      throw new Error(
+        'DOGRULANMAMIS_BAGLANTI: Yıkıcı/değiştirici öykü işlemleri için onaylanmış (confirmed) bağlantı zorunludur.'
+      );
+    }
+  }
+
+  // 4. Archetype validation
+  if (op.operation === 'assign_article_to_layout') {
+    if (!op.target.archetypeId || !document.knownArchetypeIds.has(op.target.archetypeId)) {
+      throw new Error(
+        `BILINMEYEN_ARKETIP: Hedeflenen mizanpaj arketipi (${op.target.archetypeId ?? 'boş'}) kayıtlı değil.`
+      );
+    }
+  }
+
+  // 5. Server-side approval verification
+  if (op.requiresApproval && !document.approvedOperationIds.has(op.operationId)) {
+    throw new Error(
+      `ONAY_GEREKLI: İşlem (${op.operationId}) sunucu tarafında imzalı/kayıtlı kullanıcı onayı gerektiriyor.`
+    );
+  }
+
+  return { valid: true };
+}
+
+// ---------------------------------------------------------------------------
+// 6. RENDERER ADAPTER CONTRACTS (Section 4)
+// ---------------------------------------------------------------------------
+
+export type RenderStatus =
+  | 'not-configured'
+  | 'queued'
+  | 'running'
+  | 'structurally-validated'
+  | 'visually-verified'
+  | 'failed';
+
+export interface RenderJobRequest {
+  projectId: string;
+  issuePlanId: string;
+  designProfileVersion: string;
+  approvedOperations: ReadonlyArray<EditOperation>;
+  outputDirectoryId: string;
+}
+
+export interface RenderArtifact {
+  kind: 'idml' | 'indd' | 'pdf-proof' | 'png-proof' | 'report';
+  fileId: string;
+  sha256: string;
+  validationStatus: 'unverified' | 'structural' | 'native-app-verified';
+}
+
+export interface RendererAdapter {
+  id: string;
+  label: string;
+  capabilities(): Promise<ReadonlyArray<string>>;
+  render(request: RenderJobRequest): Promise<{
+    jobId: string;
+    status: RenderStatus;
+    artifacts: ReadonlyArray<RenderArtifact>;
+    warnings: ReadonlyArray<string>;
+  }>;
+}
+
+// ---------------------------------------------------------------------------
+// 7. PROJECT & FILE METADATA CONTRACTS
+// ---------------------------------------------------------------------------
+
+export const UploadedFileRecordSchema = z.object({
+  fileId: z.string().min(1),
+  projectId: z.string().min(1),
+  originalName: z.string().min(1),
+  sanitizedName: z.string().min(1),
+  kind: z.enum(['idml', 'docx', 'pdf', 'image', 'unsupported']),
+  mimeType: z.string(),
+  sizeBytes: z.number().int().nonnegative(),
+  sha256: z.string().min(1),
+  uploadedAt: z.string(),
+  status: z.enum(['importing', 'parsed', 'partially-parsed', 'unsupported', 'rejected']),
+  proofKind: z.enum(['source-proof-pdf', 'approximate-idml-preview', 'none']),
+  statusMessage: z.string().optional(),
+  isSampleData: z.boolean(),
+});
+
+export type UploadedFileRecord = z.infer<typeof UploadedFileRecordSchema>;
+
+export const ProjectRecordSchema = z.object({
+  projectId: z.string().min(1),
+  name: z.string().min(1),
+  publicationTitle: z.string().min(1),
+  issnOrCode: z.string().optional(),
+  createdAt: z.string(),
+  isSampleData: z.boolean(),
+});
+
+export type ProjectRecord = z.infer<typeof ProjectRecordSchema>;
+
+// ---------------------------------------------------------------------------
+// 8. AI PROPOSAL CONTRACTS (Section 6.6 & 16)
+// ---------------------------------------------------------------------------
+
+export const AIArticleProposalSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  articleId: z.string().min(1),
+  suggestedEditorialType: EditorialContentRoleSchema,
+  recommendedArchetypeIds: z.array(z.string().min(1)).min(1),
+  rationale: z.string().min(1),
+  confidence: z.number().min(0).max(1),
+  unknowns: z.array(z.string()),
+  reviewRequired: z.literal(true),
+});
+
+export type AIArticleProposal = z.infer<typeof AIArticleProposalSchema>;

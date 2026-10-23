@@ -1,0 +1,703 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Eye,
+  FileArchive,
+  FileText,
+  Layers,
+  ShieldCheck,
+  Sparkles,
+} from 'lucide-react';
+import {
+  EditOperation,
+  IdmlInspectionReport,
+  SCHEMA_VERSION,
+  StructuredArticle,
+  UploadedFileRecord,
+} from '../../packages/contracts/src/index.ts';
+
+interface LayoutWorkspaceViewProps {
+  files: UploadedFileRecord[];
+  idmlReports: Record<string, IdmlInspectionReport>;
+  articles: StructuredArticle[];
+  onValidateOperation: (payload: {
+    fileId: string;
+    operation: EditOperation;
+    userApproved: boolean;
+  }) => Promise<{ valid: boolean; message?: string; error?: string }>;
+  onRequestAISuggestion: (articleId: string) => Promise<void>;
+  aiAvailable: boolean;
+  isBusy: boolean;
+}
+
+export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
+  files,
+  idmlReports,
+  articles,
+  onValidateOperation,
+  onRequestAISuggestion,
+  aiAvailable,
+  isBusy,
+}) => {
+  const idmlFiles = useMemo(() => files.filter((f) => f.kind === 'idml'), [files]);
+  const pdfFiles = useMemo(() => files.filter((f) => f.kind === 'pdf'), [files]);
+
+  const [previewMode, setPreviewMode] = useState<'idml-schematic' | 'source-pdf'>('idml-schematic');
+  const [selectedIdmlFileId, setSelectedIdmlFileId] = useState<string>(
+    idmlFiles[0]?.fileId ?? ''
+  );
+  const [selectedPdfFileId, setSelectedPdfFileId] = useState<string>(pdfFiles[0]?.fileId ?? '');
+  const [selectedSpreadIndex, setSelectedSpreadIndex] = useState(0);
+  const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
+  const [selectedStoryId, setSelectedStoryId] = useState<string | null>(null);
+
+  // Semantic EditOperation tester state
+  const [userApprovedCheckbox, setUserApprovedCheckbox] = useState(true);
+  const [bindingConfirmedCheckbox, setBindingConfirmedCheckbox] = useState(true);
+  const [validationResult, setValidationResult] = useState<{
+    valid: boolean;
+    text: string;
+  } | null>(null);
+
+  const activeReport = useMemo(() => {
+    const id = selectedIdmlFileId || idmlFiles[0]?.fileId;
+    return id ? idmlReports[id] : undefined;
+  }, [idmlFiles, idmlReports, selectedIdmlFileId]);
+
+  const activeSpread = useMemo(() => {
+    if (!activeReport) return null;
+    return activeReport.spreads[selectedSpreadIndex] ?? activeReport.spreads[0] ?? null;
+  }, [activeReport, selectedSpreadIndex]);
+
+  const spreadFrames = useMemo(() => {
+    if (!activeReport || !activeSpread) return [];
+    return activeReport.textFrames.filter((tf) => tf.spreadId === activeSpread.spreadId);
+  }, [activeReport, activeSpread]);
+
+  const spreadImages = useMemo(() => {
+    if (!activeReport || !activeSpread) return [];
+    return activeReport.imageFrames.filter((im) => im.spreadId === activeSpread.spreadId);
+  }, [activeReport, activeSpread]);
+
+  const currentStory = useMemo(() => {
+    if (!activeReport) return null;
+    if (selectedStoryId) {
+      return activeReport.stories.find((s) => s.storyId === selectedStoryId) ?? null;
+    }
+    if (selectedFrameId) {
+      const tf = activeReport.textFrames.find((f) => f.frameId === selectedFrameId);
+      if (tf?.parentStoryId) {
+        return activeReport.stories.find((s) => s.storyId === tf.parentStoryId) ?? null;
+      }
+    }
+    return activeReport.stories[0] ?? null;
+  }, [activeReport, selectedFrameId, selectedStoryId]);
+
+  const handleTestOperation = async (targetStoryId: string) => {
+    if (!activeReport) return;
+    const op: EditOperation = {
+      schemaVersion: SCHEMA_VERSION,
+      operationId: `op-test-${targetStoryId}`,
+      documentFingerprint: activeReport.documentFingerprint,
+      operation: 'replace_story_content',
+      target: {
+        storyId: targetStoryId,
+        frameId: selectedFrameId ?? undefined,
+      },
+      sourceArticleId: articles[0]?.articleId,
+      bindingState: bindingConfirmedCheckbox ? 'confirmed' : 'inferred',
+      preconditions: [
+        {
+          field: 'sha256',
+          operator: 'unchanged-hash',
+          value: activeReport.sha256,
+        },
+      ],
+      preserve: ['ParagraphStyle', 'CharacterStyle', 'TextFrameGeometry'],
+      requiresApproval: true,
+    };
+
+    const res = await onValidateOperation({
+      fileId: activeReport.fileId,
+      operation: op,
+      userApproved: userApprovedCheckbox,
+    });
+
+    setValidationResult({
+      valid: res.valid,
+      text: res.valid ? res.message || 'Doğrulandı' : res.error || 'Doğrulama reddedildi',
+    });
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Workspace Header & Mode Bar */}
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-5 border-b border-[#E7E2D8]">
+        <div>
+          <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
+            06. Üç Sütunlu Mizanpaj Çalışma Alanı (Sayfalar · Prova · İnceleme)
+          </p>
+          <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
+            Yapısal Forma Şeması, Kaynak PDF Provası ve Semantik Doğrulayıcı
+          </h1>
+        </div>
+
+        <div className="flex items-center gap-1 p-1 bg-[#EBE6DF] rounded-md shrink-0">
+          <button
+            type="button"
+            onClick={() => setPreviewMode('idml-schematic')}
+            className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+              previewMode === 'idml-schematic'
+                ? 'bg-[#FBF9F5] text-[#1C1917] shadow-xs'
+                : 'text-[#57534E] hover:text-[#1C1917]'
+            }`}
+          >
+            Yaklaşık Yapısal IDML Önizlemesi
+          </button>
+          <button
+            type="button"
+            onClick={() => setPreviewMode('source-pdf')}
+            className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+              previewMode === 'source-pdf'
+                ? 'bg-[#FBF9F5] text-[#1C1917] shadow-xs'
+                : 'text-[#57534E] hover:text-[#1C1917]'
+            }`}
+          >
+            Kaynak PDF Provası ({pdfFiles.length})
+          </button>
+        </div>
+      </div>
+
+      {/* THREE-COLUMN WORKSPACE (Spec Section 8) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* COLUMN 1: SAYFALAR / SPREADS / STORIES TREE (3 cols) */}
+        <div className="lg:col-span-3 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md divide-y divide-[#E7E2D8]">
+          <div className="p-3.5 space-y-2">
+            <label htmlFor="workspace-idml-select" className="block text-xs font-semibold uppercase tracking-wider text-[#57534E]">
+              1. SAYFALAR VE ÖYKÜLER
+            </label>
+            <select
+              id="workspace-idml-select"
+              value={activeReport?.fileId ?? ''}
+              onChange={(e) => {
+                setSelectedIdmlFileId(e.target.value);
+                setSelectedSpreadIndex(0);
+                setSelectedFrameId(null);
+                setSelectedStoryId(null);
+                setValidationResult(null);
+              }}
+              className="w-full px-2.5 py-1.5 text-xs bg-white border border-[#D6CEBE] rounded text-[#1C1917]"
+            >
+              {idmlFiles.map((f) => (
+                <option key={f.fileId} value={f.fileId}>
+                  {f.originalName} {f.isSampleData ? '(ÖRNEK)' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {activeReport && (
+            <>
+              {/* Spreads List */}
+              <div className="p-3.5 space-y-2">
+                <div className="text-xs font-semibold text-[#57534E] flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-[#9A3412]" />
+                  <span>Formalar (Spreads: {activeReport.spreads.length})</span>
+                </div>
+                <div className="space-y-1">
+                  {activeReport.spreads.map((sp, idx) => (
+                    <button
+                      key={sp.spreadId}
+                      type="button"
+                      onClick={() => {
+                        setSelectedSpreadIndex(idx);
+                        setPreviewMode('idml-schematic');
+                      }}
+                      className={`w-full text-left px-2.5 py-1.5 rounded text-xs font-mono tabular-nums transition-colors ${
+                        selectedSpreadIndex === idx
+                          ? 'bg-[#1C1917] text-white'
+                          : 'hover:bg-[#EBE6DF] text-[#1C1917]'
+                      }`}
+                    >
+                      Forma {sp.spreadId} · Sayfa: {sp.pages.map((p) => p.name).join(', ')} (
+                      {sp.textFrameIds.length} metin ç.)
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Stories List (Active vs Orphan) */}
+              <div className="p-3.5 space-y-2">
+                <div className="text-xs font-semibold text-[#57534E] flex items-center justify-between">
+                  <span>Arşivdeki Öyküler ({activeReport.stories.length})</span>
+                  <span className="font-mono text-[11px] text-[#78716C]">Self ID</span>
+                </div>
+                <div className="space-y-1.5">
+                  {activeReport.stories.map((st) => {
+                    const isSelected = currentStory?.storyId === st.storyId;
+                    return (
+                      <button
+                        key={st.storyId}
+                        type="button"
+                        onClick={() => {
+                          setSelectedStoryId(st.storyId);
+                          setValidationResult(null);
+                        }}
+                        className={`w-full text-left p-2.5 rounded border text-xs transition-colors ${
+                          isSelected
+                            ? 'bg-[#F0ECE1] border-[#9A3412]'
+                            : 'bg-white border-[#E7E2D8] hover:bg-[#F5F1E8]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between font-mono tabular-nums">
+                          <strong className="text-[#1C1917]">Story Self=&quot;{st.storyId}&quot;</strong>
+                          <span className={st.isActive ? 'text-[#16A34A]' : 'text-[#B45309] font-semibold'}>
+                            {st.isActive ? 'Aktif' : 'Yetim (Orphan)'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#57534E] truncate mt-0.5">
+                          {st.storyTitle || st.sampleExcerpt || '(İçerik yok)'}
+                        </div>
+                        <div className="text-[11px] font-mono text-[#78716C] mt-0.5">
+                          Çerçeveler: {st.referencedByFrameIds.join(', ') || 'Yok'}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* COLUMN 2: SAYFA / PROVA CANVAS (5 cols) */}
+        <div className="lg:col-span-5 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-4 space-y-4">
+          {previewMode === 'source-pdf' ? (
+            <div className="space-y-3">
+              <div className="p-3 bg-[#EFF6FF] border border-[#BFDBFE] rounded text-xs text-[#1E3A8A] flex items-center justify-between gap-2">
+                <div>
+                  <strong>KAYNAK PDF PROVASI (Source Proof)</strong> — Kullanıcı/arşiv tarafından yüklenen gerçek PDF belgesi. Tarayıcı tarafından üretilmiş sahte bir prova değildir.
+                </div>
+                {pdfFiles.length > 1 && (
+                  <select
+                    aria-label="Kaynak PDF dosyası seçin"
+                    value={selectedPdfFileId}
+                    onChange={(e) => setSelectedPdfFileId(e.target.value)}
+                    className="px-2 py-1 bg-white border border-[#93C5FD] rounded text-xs"
+                  >
+                    {pdfFiles.map((pf) => (
+                      <option key={pf.fileId} value={pf.fileId}>
+                        {pf.originalName}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              {pdfFiles.length === 0 ? (
+                <div className="p-12 text-center text-sm text-[#57534E] border border-dashed border-[#D6CEBE] rounded">
+                  Henüz yüklenmiş bir kaynak PDF provası yok.
+                </div>
+              ) : (
+                <div className="border border-[#D6CEBE] rounded bg-white overflow-hidden">
+                  <object
+                    data={`/api/files/${encodeURIComponent(
+                      selectedPdfFileId || pdfFiles[0].fileId
+                    )}/download?inline=1`}
+                    type="application/pdf"
+                    className="w-full h-[520px]"
+                    aria-label="Kaynak PDF Provası Görüntüleyici"
+                  >
+                    <div className="p-8 text-center space-y-3 text-xs text-[#44403C]">
+                      <p>
+                        Tarayıcı gömülü PDF eklentisi devre dışı. Kaynak PDF provasını doğrudan indirebilirsiniz:
+                      </p>
+                      <a
+                        href={`/api/files/${encodeURIComponent(
+                          selectedPdfFileId || pdfFiles[0].fileId
+                        )}/download`}
+                        className="inline-block px-4 py-2 bg-[#1C1917] text-white rounded"
+                      >
+                        Kaynak PDF Dosyasını İndir ({pdfFiles[0].originalName})
+                      </a>
+                    </div>
+                  </object>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {/* Explicit Mandatory Label per Rule 2 & Rule 6 */}
+              <div className="p-3 bg-[#FEF3C7] border border-[#F59E0B] rounded text-xs text-[#92400E]">
+                <strong>YAKLAŞIK YAPISAL IDML ÖNİZLEMESİ (Approximate Structural Preview)</strong> — Bu şema, <code className="font-mono">.idml</code> XML koordinatlarından yeniden oluşturulmuş yaklaşık bir geometri gösterimidir; Adobe InDesign dizgi motoru çıktısı (Generated Proof) değildir.
+              </div>
+
+              {!activeSpread ? (
+                <div className="p-12 text-center text-sm text-[#57534E]">
+                  Görüntülenecek IDML forması bulunamadı.
+                </div>
+              ) : (
+                <div className="border border-[#D6CEBE] bg-[#EBE6DF] p-4 rounded-md">
+                  <div className="flex items-center justify-between text-xs font-mono tabular-nums text-[#57534E] mb-2">
+                    <span>
+                      Forma: <strong>{activeSpread.spreadId}</strong> ({activeSpread.filePath})
+                    </span>
+                    <span>
+                      Sayfalar: {activeSpread.pages.map((p) => p.name).join(' – ')}
+                    </span>
+                  </div>
+
+                  {/* Interactive SVG Spread Schematic */}
+                  <svg
+                    viewBox="-20 -20 1240 890"
+                    className="w-full h-auto bg-[#E2DDD3] border border-[#D6CEBE] rounded"
+                    role="img"
+                    aria-label={`Forma ${activeSpread.spreadId} yaklaşık yapısal IDML şeması`}
+                  >
+                    {/* Pages */}
+                    {activeSpread.pages.map((page, pIdx) => {
+                      const b = page.geometricBounds ?? {
+                        top: 0,
+                        left: pIdx * 595.28,
+                        bottom: 841.89,
+                        right: (pIdx + 1) * 595.28,
+                      };
+                      const w = Math.max(100, b.right - b.left);
+                      const h = Math.max(100, b.bottom - b.top);
+                      return (
+                        <g key={page.pageId}>
+                          <rect
+                            x={b.left}
+                            y={b.top}
+                            width={w}
+                            height={h}
+                            fill="#FBF9F5"
+                            stroke="#A8A29E"
+                            strokeWidth={2}
+                          />
+                          {/* Margin Guide */}
+                          <rect
+                            x={b.left + 48}
+                            y={b.top + 60}
+                            width={Math.max(20, w - 96)}
+                            height={Math.max(20, h - 120)}
+                            fill="none"
+                            stroke="#E7E2D8"
+                            strokeDasharray="6 4"
+                            strokeWidth={1.5}
+                          />
+                          <text
+                            x={b.left + 24}
+                            y={b.bottom - 20}
+                            fontSize="18"
+                            fontFamily="IBM Plex Mono, monospace"
+                            fill="#57534E"
+                          >
+                            Sayfa {page.name} ({page.pageId})
+                          </text>
+                        </g>
+                      );
+                    })}
+
+                    {/* Image Frames */}
+                    {spreadImages.map((im) => {
+                      const b = im.bounds ?? { top: 200, left: 60, bottom: 700, right: 520 };
+                      const w = Math.max(40, b.right - b.left);
+                      const h = Math.max(40, b.bottom - b.top);
+                      return (
+                        <g key={im.frameId}>
+                          <rect
+                            x={b.left}
+                            y={b.top}
+                            width={w}
+                            height={h}
+                            fill="#DBEAFE"
+                            fillOpacity={0.65}
+                            stroke="#1E3A8A"
+                            strokeWidth={2}
+                          />
+                          <line
+                            x1={b.left}
+                            y1={b.top}
+                            x2={b.right}
+                            y2={b.bottom}
+                            stroke="#93C5FD"
+                            strokeWidth={1.5}
+                          />
+                          <line
+                            x1={b.right}
+                            y1={b.top}
+                            x2={b.left}
+                            y2={b.bottom}
+                            stroke="#93C5FD"
+                            strokeWidth={1.5}
+                          />
+                          <text
+                            x={b.left + 14}
+                            y={b.top + 28}
+                            fontSize="16"
+                            fontFamily="IBM Plex Mono, monospace"
+                            fill="#1E3A8A"
+                            fontWeight="600"
+                          >
+                            [Görsel Çerçevesi: {im.frameId}]
+                          </text>
+                          <text
+                            x={b.left + 14}
+                            y={b.top + 50}
+                            fontSize="14"
+                            fontFamily="IBM Plex Mono, monospace"
+                            fill="#1E40AF"
+                          >
+                            {im.linkedResourceUri ?? 'Bağlı URI Yok'}
+                          </text>
+                        </g>
+                      );
+                    })}
+
+                    {/* TextFrames */}
+                    {spreadFrames.map((tf) => {
+                      const b = tf.bounds ?? { top: 80, left: 60, bottom: 300, right: 520 };
+                      const w = Math.max(40, b.right - b.left);
+                      const h = Math.max(40, b.bottom - b.top);
+                      const isSelected = selectedFrameId === tf.frameId;
+                      const strokeColor = !tf.parentStoryResolved
+                        ? '#DC2626'
+                        : isSelected
+                        ? '#9A3412'
+                        : '#15803D';
+
+                      return (
+                        <g
+                          key={tf.frameId}
+                          onClick={() => {
+                            setSelectedFrameId(tf.frameId);
+                            if (tf.parentStoryId) setSelectedStoryId(tf.parentStoryId);
+                            setValidationResult(null);
+                          }}
+                          className="cursor-pointer"
+                        >
+                          <rect
+                            x={b.left}
+                            y={b.top}
+                            width={w}
+                            height={h}
+                            fill={
+                              !tf.parentStoryResolved
+                                ? '#FEE2E2'
+                                : isSelected
+                                ? '#FFEDD5'
+                                : '#DCFCE7'
+                            }
+                            fillOpacity={0.65}
+                            stroke={strokeColor}
+                            strokeWidth={isSelected ? 4 : 2}
+                          />
+                          {tf.columnCount === 2 && (
+                            <line
+                              x1={b.left + w / 2}
+                              y1={b.top}
+                              x2={b.left + w / 2}
+                              y2={b.bottom}
+                              stroke={strokeColor}
+                              strokeDasharray="5 5"
+                              strokeWidth={1.5}
+                            />
+                          )}
+                          <text
+                            x={b.left + 12}
+                            y={b.top + 26}
+                            fontSize="16"
+                            fontFamily="IBM Plex Mono, monospace"
+                            fill="#1C1917"
+                            fontWeight="600"
+                          >
+                            TextFrame: {tf.frameId}
+                          </text>
+                          <text
+                            x={b.left + 12}
+                            y={b.top + 48}
+                            fontSize="15"
+                            fontFamily="IBM Plex Mono, monospace"
+                            fill={!tf.parentStoryResolved ? '#DC2626' : '#15803D'}
+                          >
+                            ParentStory: &quot;{tf.parentStoryId ?? 'n'}&quot;{' '}
+                            {tf.parentStoryResolved ? '(Aktif)' : '(KIRIK!)'}
+                          </text>
+                          {(tf.previousFrameId || tf.nextFrameId) && (
+                            <text
+                              x={b.left + 12}
+                              y={b.top + 70}
+                              fontSize="13"
+                              fontFamily="IBM Plex Mono, monospace"
+                              fill="#57534E"
+                            >
+                              Zincir: {tf.previousFrameId ?? 'baş'} → {tf.nextFrameId ?? 'son'}
+                            </text>
+                          )}
+                        </g>
+                      );
+                    })}
+                  </svg>
+
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#57534E]">
+                    <span>
+                      Şemadaki herhangi bir metin çerçevesine tıklayarak sağ denetçide bağlı <code className="font-mono">Story</code> nesnesini inceleyebilirsiniz.
+                    </span>
+                    <span className="font-mono tabular-nums">
+                      Yeşil: Aktif TextFrame · Mavi: Görsel · Kırmızı: Kırık ParentStory
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* COLUMN 3: İNCELEME & SEMANTİK DOĞRULAMA (4 cols) */}
+        <div className="lg:col-span-4 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-4 space-y-5">
+          <div className="border-b border-[#E7E2D8] pb-3">
+            <span className="text-xs font-semibold uppercase tracking-wider text-[#57534E] block">
+              3. İNCELEME, DOĞRULAMA VE ÖNERİLER
+            </span>
+            <h2 className="text-base font-semibold text-[#1C1917] mt-0.5">
+              Seçili Öykü / Çerçeve Bağlantı Denetimi
+            </h2>
+          </div>
+
+          {!currentStory ? (
+            <p className="text-xs text-[#57534E]">
+              Denetlemek için sol listeden bir öykü veya ortadaki şemadan bir çerçeve seçin.
+            </p>
+          ) : (
+            <div className="space-y-4">
+              {/* Story Binding Details */}
+              <div className="p-3.5 bg-white border border-[#E7E2D8] rounded-md space-y-2 text-xs">
+                <div className="flex items-center justify-between font-mono tabular-nums">
+                  <strong className="text-sm text-[#1C1917]">
+                    Story Self=&quot;{currentStory.storyId}&quot;
+                  </strong>
+                  {currentStory.isActive ? (
+                    <span className="text-[#16A34A] font-semibold">AKTİF ÖYKÜ</span>
+                  ) : (
+                    <span className="text-[#B45309] font-semibold">YETİM ÖYKÜ (ORPHAN)</span>
+                  )}
+                </div>
+
+                <div className="text-[#57534E] font-mono tabular-nums">
+                  Dosya: {currentStory.filePath} · {currentStory.wordCount} kelime ·{' '}
+                  {currentStory.paragraphCount} paragraf
+                </div>
+
+                <div className="text-[#44403C] font-mono">
+                  Görünür Çerçeveler:{' '}
+                  <strong>
+                    {currentStory.referencedByFrameIds.length > 0
+                      ? currentStory.referencedByFrameIds.join(' → ')
+                      : 'Hiçbir TextFrame bu öyküyü referans almıyor!'}
+                  </strong>
+                </div>
+
+                <div className="p-2.5 bg-[#F7F4EE] rounded border border-[#E7E2D8] text-[#292524] leading-relaxed">
+                  {currentStory.sampleExcerpt || '(Metin içeriği boş)'}
+                </div>
+              </div>
+
+              {/* Deterministic EditOperation Semantic Validator Tester (Spec Section 6.4 & 6.5) */}
+              <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded-md space-y-3 text-xs">
+                <div className="flex items-center gap-1.5 font-semibold text-[#1C1917]">
+                  <ShieldCheck className="w-4 h-4 text-[#9A3412]" />
+                  <span>Deterministik EditOperation Semantik Doğrulayıcı</span>
+                </div>
+                <p className="text-[#57534E]">
+                  Bir öykünün içeriğini değiştirmeden (<code className="font-mono">replace_story_content</code>) önce belge parmak izini, öykünün aktif bir çerçeveye bağlı olup olmadığını (<code className="font-mono">Self=&quot;uc29&quot;</code> koruması) ve kullanıcı onayını test edin:
+                </p>
+
+                <div className="space-y-1.5">
+                  <label className="flex items-center gap-2 text-[#1C1917] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={bindingConfirmedCheckbox}
+                      onChange={(e) => setBindingConfirmedCheckbox(e.target.checked)}
+                    />
+                    <span>Bağlantı durumu onaylandı (bindingState: &quot;confirmed&quot;)</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-[#1C1917] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={userApprovedCheckbox}
+                      onChange={(e) => setUserApprovedCheckbox(e.target.checked)}
+                    />
+                    <span>Sunucu tarafı kullanıcı onayı mevcut (requiresApproval)</span>
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleTestOperation(currentStory.storyId)}
+                    className="px-3 py-1.5 text-xs font-medium text-white bg-[#1C1917] hover:bg-[#292524] rounded transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Seçili Öyküyü ({currentStory.storyId}) Doğrula
+                  </button>
+
+                  {activeReport?.stories.some((s) => s.storyId === 'uc29') &&
+                    currentStory.storyId !== 'uc29' && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleTestOperation('uc29')}
+                        className="px-3 py-1.5 text-xs font-medium text-[#9A3412] bg-white border border-[#9A3412] hover:bg-[#FFEDD5] rounded transition-colors whitespace-nowrap shrink-0"
+                      >
+                        Yetim Öykü (uc29) Reddi Test Et
+                      </button>
+                    )}
+                </div>
+
+                {validationResult && (
+                  <div
+                    className={`p-3 rounded border font-mono text-xs ${
+                      validationResult.valid
+                        ? 'bg-white border-[#16A34A] text-[#16A34A]'
+                        : 'bg-white border-[#DC2626] text-[#DC2626]'
+                    }`}
+                  >
+                    {validationResult.text}
+                  </div>
+                )}
+              </div>
+
+              {/* Opt-in AI Assistant Notice */}
+              <div className="p-3.5 bg-white border border-[#E7E2D8] rounded-md space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[#1C1917] flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-[#9A3412]" />
+                    <span>Yapay Zekâ Mizanpaj Eşleştirme</span>
+                  </span>
+                  <span className="font-mono text-[11px] text-[#78716C]">
+                    {aiAvailable ? 'AI Hazır' : 'Anahtar Yok'}
+                  </span>
+                </div>
+                <p className="text-[#57534E]">
+                  Yapay zekâ kaynak metni asla yeniden yazmaz; yalnızca yapısal özet üzerinden kayıtlı arketip adaylarını sıralar.
+                </p>
+                {articles[0] && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void onRequestAISuggestion(articles[0].articleId)}
+                    className="w-full px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded transition-colors whitespace-nowrap"
+                  >
+                    &quot;{articles[0].title.slice(0, 32)}...&quot; İçin AI Önerisi İste
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
