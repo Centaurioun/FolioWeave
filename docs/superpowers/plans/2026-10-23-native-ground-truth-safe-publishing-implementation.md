@@ -47,7 +47,9 @@ flowchart TD
  D --> E[Gate G3: 3-backend native read-only shootout]
  E --> F[Gate G4: controlled derivative-only DOCX placement]
  F --> G[Gate G5: coverage-aware audit and proof]
- G --> H[Gate G6: source-backed Design DNA pilot]
+ G --> H[Gate G6B: manuscript fit + correction-time validation]
+ D --> I[Gate G6A: read-only Design DNA feature inventory]
+ I --> H
 ```
 
 G1 can implement **synthetic-only inspection contract/fixture** without a native Mac; completing G1 native proof requires real licensed host. G2a is independent of G1, but G2b must wait for both. A branch from an earlier gate cannot be treated as merged until owner accepts it.
@@ -214,7 +216,8 @@ G1 can implement **synthetic-only inspection contract/fixture** without a native
 ### Task G3.1 — Test harness and capability inventory
 
 **Files**
-- Create: `packages/native-bridge/src/backends/backend-interface.ts`, `tests/native-backend-contract.test.ts` and local-only experimental drivers under `.local/integration-lab/native-shootout/`.
+- Prefer local-only experimental driver contracts and test harness under `.local/integration-lab/native-shootout/`; create `packages/native-bridge/src/backends/backend-interface.ts` **only after** a passing experiment proves the product needs it.
+- Test: local-only backend contract tests in the same ignored experiment area; promote a synthetic redistributable subset to `tests/native-backend-contract.test.ts` only if a chosen production adapter warrants it.
 - Output: `.local/artifacts/native-shootout/{nutria,zach,custom}/` (ignored).
 - Pinned upstream inputs: exact commits already inventoried under `.local/upstream-repos/`.
 
@@ -299,7 +302,9 @@ G1 can implement **synthetic-only inspection contract/fixture** without a native
 
 ## Phase G6 — Source-backed, era-aware Design DNA pilot
 
-### Task G6.1 — Extract provenance-rich layout features
+**Parallelization after plan review:** **G6A read-only feature extraction may start immediately after the accepted G2-GOLDEN gate**, in parallel with G3 native adapter experiments. G6B manuscript placement/fit and designer correction-time validation still depends on G5 proof. Do not hold G6A hostage to choosing a native writer; do not claim a full magazine publishing win until G6B.
+
+### Task G6A.1 — Extract provenance-rich layout features (read-only; after G2-GOLDEN)
 
 **Files**
 - Extend: `packages/contracts/src/index.ts` `DesignProfile`/`DesignRule` only additively; create `packages/design-dna/src/extract-features.ts`, `tests/design-dna.test.ts`.
@@ -309,7 +314,7 @@ G1 can implement **synthetic-only inspection contract/fixture** without a native
 - [ ] **GREEN:** source-linked layout features (page dimensions, body columns, title position/style, image occupancy, white-space, continuation mechanics), with issue/year/page/Story/frame IDs and evidence class.
 - [ ] **VERIFY:** designer can trace each archetype suggestion to its source page and reject uncertain cases; avoid directly summarizing 50 issues before accepted 3–5 golden issues.
 
-### Task G6.2 — First designer-reviewed archetype ranking
+### Task G6A.2 — First designer-reviewed archetype ranking (read-only)
 
 **Files**
 - Extend: `packages/issue-planner/src/index.ts` (use existing `UNASSIGNED_ARCHETYPE_ID` and version guards); optional `packages/design-dna/src/retrieve-archetypes.ts`; `tests/design-dna-ranking.test.ts`.
@@ -318,7 +323,15 @@ G1 can implement **synthetic-only inspection contract/fixture** without a native
 - [ ] **VERIFY:** compare to blind baseline on held-out issue pages; report coverage, designer decisions and measured correction minutes without inventing improvements.
 - [ ] **OPTIONAL ONLY AFTER G6:** local HURIDOCS visual detection benchmark, idmlkit surgical patch, DesignCraft composition trial, DocLayout-YOLO AGPL and model-weight permission gates; no default installs.
 
-**G6 exit gate:** limited, real, editor-reviewable Design DNA candidates grounded in verified object/page data. Scaling to all 50 issues is a separately approved plan.
+### Task G6B.1 — End-to-end placement fit and correction-time evidence (after G5)
+
+**Files**
+- Extend `packages/issue-planner/src/index.ts` and optionally `packages/design-dna/src/fit-feedback.ts`; test `tests/design-dna-fit.test.ts` and private ignored designer timing log.
+- [ ] **RED:** wrong era/article type selected, text ledger fails, native overset hidden, no approved layout, missing baseline correction-time data erroneously reported as improvement.
+- [ ] **GREEN:** score candidates only with approved G6A evidence and actual native G5 proof; capture review outcome, rejection rationale, corrected-frame/page counts and time per accepted page without leaking manuscripts.
+- [ ] **VERIFY:** compare held-out designer-selected baseline versus assisted derivative for the same article type, font environment and issue era; report sample size, distribution and limitations. An unmeasured benefit stays `unknown`.
+
+**G6 exit gate:** G6A delivers real source-provenanced editor-reviewable Design DNA candidates after G2. G6B adds independently proven native publishing results and designer correction measurements after G5. Scaling to all 50 issues remains a separately approved plan.
 
 ## Work package / PR schedule (not time estimates)
 
@@ -337,9 +350,10 @@ G1 can implement **synthetic-only inspection contract/fixture** without a native
 | `G4-WRITE` | approved native placement | G0-STATE,G3,G4-CONTENT | real derivative + no original-byte changes |
 | `G5-AUDIT` | preflight coverage | G1-NATIVE | positive/negative/disabled test |
 | `G5-PROOF` | attestation and UI | G4-WRITE,G5-AUDIT | independent proof and native status |
-| `G6-DNA` | provenance-based retrieval | G2-GOLDEN,G5-PROOF | golden labels + designer review |
+| `G6A-DNA-READ` | provenance-based read-only feature extraction and ranking | G2-GOLDEN | source goldens + designer labels; no write |
+| `G6B-DNA-FIT` | manuscript fit and designer correction-time evidence | G6A-DNA-READ,G5-PROOF | approved derivative, content ledger, correction-time comparison |
 
-**Parallelization rule:** G2-MATH and G4-CONTENT may run after stable G0; G1-SCHEMA can run alongside G2-MATH; audit-contract-only tests can run without host. **Never parallelize mutation jobs on the same InDesign instance or task groups changing `packages/contracts/src/index.ts` without assigned owner/merge sequencing**. Native pilots (G1/G3/G4/G5) run sequentially on isolated derivatives.
+**Parallelization rule:** G2-MATH and G4-CONTENT may run after stable G0; G1-SCHEMA can run alongside G2-MATH; G6A-DNA-READ may run beside G3-SHOOTOUT after G2-GOLDEN; audit-contract-only tests can run without host. **Never parallelize mutation jobs on the same InDesign instance or task groups changing `packages/contracts/src/index.ts` without assigned owner/merge sequencing**. Native pilots (G1/G3/G4/G5) run sequentially on isolated derivatives.
 
 ## Preflight checklist for Codex before **each** gate
 
