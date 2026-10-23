@@ -16,3 +16,10 @@ exports/
 *.docx
 !tests/fixtures/**
 tests/fixtures/local-private/
+# Local-only integration research (not GitHub/Google AI Studio material)
+/.local/
+
+# Optional Python virtual environments (repository root; never commit)
+/.venv/
+/venv/
+/env/
