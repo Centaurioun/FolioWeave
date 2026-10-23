@@ -599,10 +599,20 @@ export async function createAppServer(options: AppServerOptions = {}) {
       }
       const parsedOp = EditOperationSchema.parse(operation);
       const requiresApproval = isMutatingOperation(parsedOp.operation) || parsedOp.requiresApproval;
-      const effectiveOperation = { ...parsedOp, requiresApproval };
+      const semanticOperation = { ...parsedOp, requiresApproval: false };
       const snap = projectRepository.getWorkspaceSnapshot(file.projectId);
-      let approvedOperationIds = new Set<string>();
       let authorizationStatus: 'not-required' | 'approval-required' | 'recorded-approval-verified' = 'not-required';
+
+      // Complete the read-only semantic preflight before reporting any authorization success.
+      const result = validateStoryTarget(
+        semanticOperation,
+        getOperationContext(
+          report,
+          file.sha256,
+          new Set((snap?.archetypes ?? []).map((archetype) => archetype.archetypeId)),
+          new Set()
+        )
+      );
 
       if (requiresApproval) {
         authorizationStatus = 'approval-required';
@@ -614,19 +624,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
             error: 'ONAY_GEREKLI: Güncel sayı planına bağlı sunucu onayı gereklidir.',
           });
         }
-        const { scope } = buildApprovalScope(file.fileId, planId, expectedVersion, effectiveOperation);
+        const approvalOperation = { ...parsedOp, requiresApproval: true };
+        const { scope } = buildApprovalScope(file.fileId, planId, expectedVersion, approvalOperation);
         const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
-        let approvalVerified = false;
-        if (identity) {
-          try {
-            // Validation consumes this one-time authorization. It remains a read-only
-            // preflight; a future executor must define its own explicit consume boundary.
-            await approvalStore.consume(approvalId, scope, identity.actorId);
-            approvalVerified = true;
-          } catch {
-            approvalVerified = false;
-          }
-        }
+        const approvalVerified = identity
+          ? await approvalStore.verify(approvalId, scope, identity.actorId)
+          : false;
         if (!approvalVerified) {
           return res.status(422).json({
             valid: false,
@@ -636,18 +639,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
           });
         }
         authorizationStatus = 'recorded-approval-verified';
-        approvedOperationIds = new Set([effectiveOperation.operationId]);
       }
-
-      const result = validateStoryTarget(
-        effectiveOperation,
-        getOperationContext(
-          report,
-          file.sha256,
-          new Set((snap?.archetypes ?? []).map((archetype) => archetype.archetypeId)),
-          approvedOperationIds
-        )
-      );
 
       return res.json({
         valid: result.valid,

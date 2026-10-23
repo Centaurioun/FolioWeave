@@ -30,7 +30,6 @@ interface ApprovalFile {
 }
 
 const SCHEMA_VERSION = 1 as const;
-const EMPTY_FILE: ApprovalFile = { schemaVersion: SCHEMA_VERSION, records: [] };
 const HEX_SHA256 = /^[a-f0-9]{64}$/i;
 const RECORD_KEYS = ['approvalId', 'scope', 'actorId', 'createdAt', 'expiresAt', 'revokedAt', 'consumedAt'];
 const SCOPE_KEYS = [
@@ -125,6 +124,9 @@ function sameScope(a: ApprovalScope, b: ApprovalScope): boolean {
     a.capabilities.every((capability, index) => capability === b.capabilities[index]);
 }
 
+type PersistenceHook = (commitSnapshot: () => Promise<void>) => Promise<void>;
+type AfterRenameHook = () => Promise<void>;
+
 /**
  * Stores approval events; this class does not authenticate actors. Callers must pass
  * an actorId established by a separately verified local pairing flow. A persisted
@@ -134,19 +136,25 @@ function sameScope(a: ApprovalScope, b: ApprovalScope): boolean {
 export class LocalApprovalStore {
   private records: ApprovalRecord[] = [];
   private loaded = false;
+  private poisoned = false;
   private loadPromise?: Promise<ApprovalRecord[]>;
   private writeQueue: Promise<void> = Promise.resolve();
   private readonly now: () => number;
+  private readonly persistenceHook?: PersistenceHook;
+  private readonly afterRenameHook?: AfterRenameHook;
 
   constructor(
     private readonly storagePath: string,
-    options: { now?: () => number } = {}
+    options: { now?: () => number; persistenceHook?: PersistenceHook; afterRenameHook?: AfterRenameHook } = {}
   ) {
     if (!path.isAbsolute(storagePath)) throw new Error('APPROVAL_STORE_PATH_MUST_BE_ABSOLUTE');
     this.now = options.now ?? Date.now;
+    this.persistenceHook = options.persistenceHook;
+    this.afterRenameHook = options.afterRenameHook;
   }
 
   async load(): Promise<ApprovalRecord[]> {
+    if (this.poisoned) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
     if (this.loaded) return this.records.map(cloneRecord);
     if (!this.loadPromise) this.loadPromise = this.readStore();
     const rows = await this.loadPromise;
@@ -171,8 +179,7 @@ export class LocalApprovalStore {
         revokedAt: null,
         consumedAt: null,
       };
-      this.records.push(record);
-      await this.persist();
+      await this.commitSnapshot([...this.records.map(cloneRecord), record]);
       return cloneRecord(record);
     });
   }
@@ -191,9 +198,11 @@ export class LocalApprovalStore {
       if (record.actorId !== actorId) throw new Error('APPROVAL_ACTOR_MISMATCH');
       if (record.revokedAt) throw new Error('APPROVAL_ALREADY_REVOKED');
       if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
-      record.revokedAt = new Date(this.now()).toISOString();
-      await this.persist();
-      return cloneRecord(record);
+      const nextRecords = this.records.map(cloneRecord);
+      const nextRecord = nextRecords.find((row) => row.approvalId === approvalId)!;
+      nextRecord.revokedAt = new Date(this.now()).toISOString();
+      await this.commitSnapshot(nextRecords);
+      return cloneRecord(nextRecord);
     });
   }
 
@@ -224,9 +233,11 @@ export class LocalApprovalStore {
       if (Date.parse(record.expiresAt) <= this.now()) throw new Error('APPROVAL_EXPIRED');
       if (record.revokedAt) throw new Error('APPROVAL_REVOKED');
       if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
-      record.consumedAt = new Date(this.now()).toISOString();
-      await this.persist();
-      return cloneRecord(record);
+      const nextRecords = this.records.map(cloneRecord);
+      const nextRecord = nextRecords.find((row) => row.approvalId === approvalId)!;
+      nextRecord.consumedAt = new Date(this.now()).toISOString();
+      await this.commitSnapshot(nextRecords);
+      return cloneRecord(nextRecord);
     });
   }
 
@@ -271,12 +282,51 @@ export class LocalApprovalStore {
     }
   }
 
-  private async persist(): Promise<void> {
+  private async commitSnapshot(nextRecords: ApprovalRecord[]): Promise<void> {
+    try {
+      await this.persist(nextRecords);
+      this.records = nextRecords.map(cloneRecord);
+      this.loaded = true;
+    } catch (error) {
+      if (error && typeof error === 'object' && 'approvalStoreStateUncertain' in error) {
+        this.records = [];
+        this.loaded = false;
+        this.loadPromise = undefined;
+        this.poisoned = true;
+        throw error;
+      }
+      // A write can fail after rename (for example, during directory fsync). Re-read
+      // the authoritative file so memory follows whichever snapshot actually landed.
+      try {
+        this.records = await this.readStore();
+        this.loaded = true;
+      } catch {
+        // If disk state cannot be established, refuse all operations until restart.
+        this.records = [];
+        this.loaded = false;
+        this.loadPromise = undefined;
+        this.poisoned = true;
+      }
+      throw error;
+    }
+  }
+
+  private async persist(records: readonly ApprovalRecord[]): Promise<void> {
+    const commitSnapshot = async () => this.persistAtomically(records);
+    if (this.persistenceHook) {
+      await this.persistenceHook(commitSnapshot);
+    } else {
+      await commitSnapshot();
+    }
+  }
+
+  private async persistAtomically(records: readonly ApprovalRecord[]): Promise<void> {
     const directory = path.dirname(this.storagePath);
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const temporaryPath = `${this.storagePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    const bytes = Buffer.from(JSON.stringify({ schemaVersion: SCHEMA_VERSION, records: this.records }, null, 2) + '\n');
+    const bytes = Buffer.from(JSON.stringify({ schemaVersion: SCHEMA_VERSION, records }, null, 2) + '\n');
     let handle: Awaited<ReturnType<typeof open>> | undefined;
+    let renamed = false;
     try {
       handle = await open(temporaryPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
       await handle.writeFile(bytes);
@@ -284,12 +334,19 @@ export class LocalApprovalStore {
       await handle.close();
       handle = undefined;
       await rename(temporaryPath, this.storagePath);
+      renamed = true;
+      await this.afterRenameHook?.();
       await chmod(this.storagePath, 0o600);
       const directoryHandle = await open(directory, fsConstants.O_RDONLY);
       try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
     } catch (error) {
       if (handle) await handle.close().catch(() => undefined);
       await unlink(temporaryPath).catch(() => undefined);
+      if (renamed) {
+        const uncertain = error instanceof Error ? error : new Error('APPROVAL_STORE_COMMIT_STATE_UNCERTAIN');
+        Object.assign(uncertain, { approvalStoreStateUncertain: true });
+        throw uncertain;
+      }
       throw error;
     }
   }

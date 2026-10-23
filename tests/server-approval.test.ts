@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer, Server } from 'node:http';
@@ -36,6 +37,15 @@ async function post(baseUrl: string, route: string, body: unknown, cookie?: stri
     body: JSON.stringify(body),
   });
   return { response, body: await response.json() as Record<string, unknown> };
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
 }
 
 async function prepareTestState() {
@@ -134,6 +144,8 @@ test('paired approval is scoped to exact source, operation and plan and remains 
     assert.equal(validated.body.authorizationStatus, 'recorded-approval-verified');
     assert.equal(validated.body.nativeMutationEnabled, false);
     assert.equal(validated.body.preservationStatus, 'not-required');
+    const persistedApproval = await store.get(approval.approvalId);
+    assert.ok(persistedApproval);
 
     const replay = await post(baseUrl, '/api/operations/validate', {
       fileId: file.fileId,
@@ -142,8 +154,9 @@ test('paired approval is scoped to exact source, operation and plan and remains 
       expectedVersion: plan.version,
       approvalId: approval.approvalId,
     }, cookie);
-    assert.equal(replay.response.status, 422);
-    assert.match(String(replay.body.error), /ONAY_GEREKLI/);
+    assert.equal(replay.response.status, 200);
+    assert.equal(replay.body.authorizationStatus, 'recorded-approval-verified');
+    assert.equal((await store.get(approval.approvalId))?.consumedAt, null);
 
     const changedOperation = { ...operation, target: { storyId: 'different-story' } };
     const altered = await post(baseUrl, '/api/operations/validate', {
@@ -155,7 +168,8 @@ test('paired approval is scoped to exact source, operation and plan and remains 
     }, cookie);
     assert.equal(altered.response.status, 422);
     assert.equal(altered.body.nativeMutationEnabled, false);
-    assert.match(String(altered.body.error), /ONAY_GEREKLI/);
+    assert.match(String(altered.body.error), /AKTIF_OLMAYAN_OYKU/);
+    assert.equal(await store.verify(approval.approvalId, persistedApproval.scope, String(paired.body.actorId)), true);
 
     const secondApproval = await post(baseUrl, '/api/operations/approvals', {
       fileId: file.fileId,
@@ -176,6 +190,52 @@ test('paired approval is scoped to exact source, operation and plan and remains 
     }, cookie);
     assert.equal(replayAfterRevocation.response.status, 422);
     assert.equal(replayAfterRevocation.body.nativeMutationEnabled, false);
+  } finally {
+    await stopServer(server);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('invalid semantic preconditions are rejected before approval status and do not consume a valid scoped approval', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-server-approval-'));
+  const store = new LocalApprovalStore(path.join(directory, 'approval.json'));
+  const { server, baseUrl } = await startServer({ approvalStore: store, pairingSecret });
+  try {
+    const paired = await post(baseUrl, '/api/local-identity/pair', { pairingSecret });
+    const cookie = paired.response.headers.get('set-cookie')!.split(';', 1)[0]!;
+    const actorId = String(paired.body.actorId);
+    const { file, report, plan, operation: validOperation } = await prepareTestState();
+    const invalidOperation: EditOperation = {
+      ...validOperation,
+      operationId: 'op-invalid-precondition',
+      preconditions: [{ field: 'document.sha256', operator: 'unchanged-hash', value: '0'.repeat(64) }],
+    };
+    const approvalOperation = { ...invalidOperation, requiresApproval: true };
+    const approval = await store.create({
+      projectId: file.projectId,
+      documentId: file.fileId,
+      sourceSha256: file.sha256,
+      documentFingerprint: report.documentFingerprint,
+      operationDigest: crypto.createHash('sha256').update(canonicalJson(approvalOperation)).digest('hex'),
+      planId: plan.planId,
+      planVersion: plan.version,
+      capabilities: ['replace-story-content'],
+    }, actorId, new Date(Date.now() + 300_000).toISOString());
+    assert.equal(await store.verify(approval.approvalId, approval.scope, actorId), true);
+
+    const response = await post(baseUrl, '/api/operations/validate', {
+      fileId: file.fileId,
+      operation: invalidOperation,
+      planId: plan.planId,
+      expectedVersion: plan.version,
+      approvalId: approval.approvalId,
+    }, cookie);
+    assert.equal(response.response.status, 422);
+    assert.match(String(response.body.error), /ES_ON_KOSUL_HASH_UYUSMAZ/);
+    assert.equal(response.body.authorizationStatus, 'denied');
+    assert.equal(response.body.nativeMutationEnabled, false);
+    assert.equal(await store.verify(approval.approvalId, approval.scope, actorId), true);
+    assert.equal((await store.get(approval.approvalId))?.consumedAt, null);
   } finally {
     await stopServer(server);
     await rm(directory, { recursive: true, force: true });
