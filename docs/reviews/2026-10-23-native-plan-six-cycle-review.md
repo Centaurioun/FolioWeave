@@ -150,3 +150,24 @@ Design DNA pilot        vs Custom inspector
 No 12 upstream projects installed/run during this plan review; no InDesign test, no geometric accuracy benchmark, no measured latency/correction-time win, no verified model-weight license, no integration PR implementing any native code, no product artifact. Previous agent report claims remain differentiated from measured proofs.
 
 **Implementation readiness:** Plan is detailed enough to split into Codex tasks, but native stages require local Mac/InDesign permission and **explicit owner instruction** for each gate. The first recommended implementation request is **G0-CI**, not the entire roadmap.
+
+---
+
+## Post-review amendment: parallel multi-subagent implementation
+
+**Requested after original six-cycle plan review.** This amendment does **not** rewrite the original historical six cycles and does not claim that any implementation agents have actually run.
+
+The updated [execution plan](../superpowers/plans/2026-10-23-native-ground-truth-safe-publishing-implementation.md) now incorporates [Parallel Subagent Execution Protocol](../superpowers/plans/2026-10-23-parallel-subagent-execution-protocol.md). The concurrency design itself is refined in six short checks:
+
+1. **“More agents is always faster” → dependency DAG:** only ready, genuinely independent work can run together.
+2. **“Git worktree prevents collisions” → explicit semantic ownership:** no overlapping source, test, contract, server or lockfile writers.
+3. **“Three native backends can race in parallel” → only synthetic pilots in parallel:** actual InDesign access is serialized, including read-only inspection, to keep global state and benchmarks reliable.
+4. **“Agents can merge their own work” → one integration owner:** independent branch outputs are reviewed and integrated one at a time, followed by full tests, lint/build and source/privacy checks.
+5. **“A green subagent summary is sufficient” → evidence-first verification:** inspect diffs, commands, negative cases, actual agent count and independent reviewer findings.
+6. **“Parallel implementation can bypass gates” → separately authorized PR milestones:** accelerate **within** a reviewed gate, never silently advance G0 through G6.
+
+**Scheduling improvement retained:** G1-SCHEMA, G2-MATH and G4-CONTENT may overlap only after their corresponding G0 gates are approved and their shared contract writes serialized; G6A can overlap G3 following G2-GOLDEN. Nutria, Zach and custom backend **analysis/synthetic tests** can occur in parallel, but the native host uses a single exclusive lock.
+
+**Risk accepted:** coordination and integration overhead may outweigh parallel benefits for small gates. The orchestrator records real wall-clock duration, active worker count, lock contention and merge conflicts, and is permitted to run serially when the tasks are not independent.
+
+**No native code, application integration, benchmarks or agent runs were performed by this documentation-only amendment.**
