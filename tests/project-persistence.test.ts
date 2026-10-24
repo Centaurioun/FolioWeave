@@ -1,0 +1,106 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, readFile, writeFile, readdir } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { ProjectRepository } from '../src/server/repository.ts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+
+test('projects, original source bytes, parsed data, and plans survive repository restart', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-store-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const first = new ProjectRepository(root);
+  await first.ensureInitialized();
+  const project = first.createProject({ name: 'Persisted issue', publicationTitle: 'Local Journal' });
+  const idml = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const docx = await buildSyntheticDocxBuffer('simple-article');
+  const idmlResult = await first.ingestBuffer(project.projectId, 'layout.idml', idml, false);
+  const docxResult = await first.ingestBuffer(project.projectId, 'story.docx', docx, false);
+  const plan = first.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  first.saveIssuePlan({ ...plan, issueTitle: 'Persisted title', version: plan.version + 1 });
+
+  const reopened = new ProjectRepository(root);
+  await reopened.ensureInitialized();
+  const snapshot = reopened.getWorkspaceSnapshot(project.projectId)!;
+  assert.equal(snapshot.project.name, 'Persisted issue');
+  assert.equal(snapshot.files.length, 2);
+  assert.equal(snapshot.idmlReports[idmlResult.file.fileId]?.stories.length, 3);
+  assert.equal(snapshot.articles[0]?.segments[0]?.sourceBlockId, 'block-1');
+  assert.equal(snapshot.issuePlans[0]?.issueTitle, 'Persisted title');
+  assert.deepEqual(reopened.getFileBuffer(idmlResult.file.fileId), idml);
+  assert.deepEqual(reopened.getFileBuffer(docxResult.file.fileId), docx);
+  assert.equal(reopened.getFile(idmlResult.file.fileId)?.sha256, crypto.createHash('sha256').update(idml).digest('hex'));
+});
+
+test('repository refuses a persisted source whose bytes no longer match its recorded hash', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-corrupt-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const first = new ProjectRepository(root);
+  await first.ensureInitialized();
+  const project = first.createProject({ name: 'Integrity', publicationTitle: 'Journal' });
+  const bytes = await buildSyntheticDocxBuffer('simple-article');
+  const result = await first.ingestBuffer(project.projectId, 'story.docx', bytes, false);
+  const { writeFile } = await import('node:fs/promises');
+  await writeFile(path.join(root, 'source-bytes', `${result.file.fileId}.blob`), Buffer.from('tampered'));
+  const reopened = new ProjectRepository(root);
+  await assert.rejects(reopened.ensureInitialized(), /integrity check failed/i);
+});
+
+test('repository refuses traversal identities in its persisted manifest before opening source paths', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-path-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const first = new ProjectRepository(root);
+  await first.ensureInitialized();
+  const project = first.createProject({ name: 'Path validation', publicationTitle: 'Journal' });
+  const bytes = await buildSyntheticDocxBuffer('simple-article');
+  await first.ingestBuffer(project.projectId, 'article.docx', bytes, false);
+  const manifestPath = path.join(root, 'workspace-v1.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as { files: Array<{ fileId: string }> };
+  manifest.files[0]!.fileId = '../../outside';
+  await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+  const reopened = new ProjectRepository(root);
+  await assert.rejects(reopened.ensureInitialized(), /file identity|source file/i);
+  await assert.rejects(readFile(path.join(root, 'outside.blob')));
+});
+
+test('repository preserves the explicit unsupported native INDD status and refuses malformed PDF before writing a blob', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-unsupported-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = new ProjectRepository(root);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Unsupported native', publicationTitle: 'Journal' });
+  const indd = await repository.ingestBuffer(project.projectId, 'layout.indd', Buffer.from('binary'), false);
+  assert.equal(indd.file.status, 'unsupported');
+  assert.match(indd.file.statusMessage ?? '', /\.idml/);
+  const blobCountBeforeInvalidPdf = (await readdir(path.join(root, 'source-bytes'))).length;
+  await assert.rejects(repository.ingestBuffer(project.projectId, 'bad.pdf', Buffer.from('not pdf'), false), /PDF/);
+  assert.equal((await readdir(path.join(root, 'source-bytes'))).length, blobCountBeforeInvalidPdf);
+});
+
+test('repository does not allow one project to overwrite another project issue plan', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-plan-scope-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = new ProjectRepository(root);
+  await repository.ensureInitialized();
+  const first = repository.createProject({ name: 'First', publicationTitle: 'First Journal' });
+  const second = repository.createProject({ name: 'Second', publicationTitle: 'Second Journal' });
+  const firstPlan = repository.getWorkspaceSnapshot(first.projectId)!.issuePlans[0]!;
+  assert.throws(() => repository.saveIssuePlan({ ...firstPlan, projectId: second.projectId, version: firstPlan.version + 1 }), /PROJECT|KIMLIGI/);
+});
+
+test('rejected DOCX imports remain visible after restart with their original bytes and rejection status', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-rejected-docx-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = new ProjectRepository(root);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Rejected import', publicationTitle: 'Journal' });
+  const rejectedBytes = Buffer.from('not a DOCX archive');
+  await assert.rejects(repository.ingestBuffer(project.projectId, 'broken.docx', rejectedBytes, false));
+  const rejected = repository.getWorkspaceSnapshot(project.projectId)!.files.find((file) => file.originalName === 'broken.docx');
+  assert.equal(rejected?.status, 'rejected');
+  const reopened = new ProjectRepository(root);
+  await reopened.ensureInitialized();
+  assert.equal(reopened.getFile(rejected!.fileId)?.status, 'rejected');
+  assert.deepEqual(reopened.getFileBuffer(rejected!.fileId), rejectedBytes);
+});

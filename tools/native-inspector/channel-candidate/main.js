@@ -27,7 +27,7 @@ function validText(value) {
 }
 
 function validTicket(ticket) {
-  const ticketKeys = ['protocolVersion', 'sessionId', 'requestId', 'nonce', 'targetScopeDigest', 'pluginSha256', 'capabilities', 'issuedAt', 'expiresAt', 'credential', 'target'];
+  const ticketKeys = ['protocolVersion', 'sessionId', 'requestId', 'nonce', 'targetScopeDigest', 'activationScopeDigest', 'expectedHostVersion', 'expectedUxpVersion', 'pluginSha256', 'capabilities', 'issuedAt', 'expiresAt', 'credential', 'target'];
   const targetKeys = ['projectId', 'fileId', 'sourceArtifactId', 'sourceSha256', 'derivativeArtifactId', 'derivativeSha256', 'jobId', 'issuePlanId', 'issuePlanVersion', 'issuePlanDigest', 'materializationId', 'expectedPath'];
   if (!ticket || typeof ticket !== 'object' || Array.isArray(ticket)) return false;
   const keys = Object.keys(ticket);
@@ -35,7 +35,7 @@ function validTicket(ticket) {
   if (!exactKeys(ticket, optionalEndpoint ? ticketKeys.concat('endpoint') : ticketKeys) || !exactKeys(ticket.target, targetKeys)) return false;
   if (optionalEndpoint && ticket.endpoint !== ENDPOINT) return false;
   if (ticket.protocolVersion !== 'folio-native-host-channel-v1') return false;
-  for (const key of ['sessionId', 'requestId', 'nonce', 'targetScopeDigest', 'pluginSha256', 'issuedAt', 'expiresAt', 'credential']) {
+  for (const key of ['sessionId', 'requestId', 'nonce', 'targetScopeDigest', 'activationScopeDigest', 'expectedHostVersion', 'expectedUxpVersion', 'pluginSha256', 'issuedAt', 'expiresAt', 'credential']) {
     if (!validText(ticket[key])) return false;
   }
   if (!Array.isArray(ticket.capabilities) || ticket.capabilities.length !== 2 || ticket.capabilities[0] !== 'read-document-identity' || ticket.capabilities[1] !== 'read-document-state') return false;
@@ -95,6 +95,7 @@ async function sendOneReport() {
     requestId: ticket.requestId,
     nonce: ticket.nonce,
     targetScopeDigest: ticket.targetScopeDigest,
+    activationScopeDigest: ticket.activationScopeDigest,
     pluginSha256: ticket.pluginSha256,
     capabilities: ticket.capabilities,
     target: ticket.target,

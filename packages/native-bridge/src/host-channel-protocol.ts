@@ -12,6 +12,7 @@ const SHA256 = z.string().regex(/^[a-f0-9]{64}$/);
 const SafeId = z.string().min(1).max(128).regex(/^[A-Za-z0-9._:-]+$/);
 const BoundedText = z.string().min(1).max(4096);
 const DateTime = z.string().datetime();
+const Version = z.string().max(32).regex(/^\d+\.\d+(?:\.\d+){0,2}$/);
 const CapabilitiesSchema = z.tuple([z.literal('read-document-identity'), z.literal('read-document-state')]);
 
 export const HostChannelTargetSchema = z.object({
@@ -44,6 +45,9 @@ export const HostChannelTicketSchema = z.object({
   issuedAt: DateTime,
   expiresAt: DateTime,
   targetScopeDigest: SHA256,
+  activationScopeDigest: SHA256,
+  expectedHostVersion: Version,
+  expectedUxpVersion: Version,
   pluginSha256: SHA256,
   capabilities: CapabilitiesSchema,
   target: HostChannelTargetSchema,
@@ -53,8 +57,20 @@ export const HostChannelTicketSchema = z.object({
   if (!Number.isFinite(issued) || !Number.isFinite(expires) || expires <= issued || expires - issued > 60_000) {
     ctx.addIssue({ code: 'custom', path: ['expiresAt'], message: 'Ticket lifetime must be positive and at most 60 seconds.' });
   }
-  if (ticket.targetScopeDigest !== targetScopeDigest(ticket.target)) {
+  const target = HostChannelTargetSchema.safeParse(ticket.target);
+  if (target.success && ticket.targetScopeDigest !== targetScopeDigest(target.data)) {
     ctx.addIssue({ code: 'custom', path: ['targetScopeDigest'], message: 'Target scope digest does not match canonical target JSON.' });
+  }
+  const hostVersion = Version.safeParse(ticket.expectedHostVersion);
+  const uxpVersion = Version.safeParse(ticket.expectedUxpVersion);
+  const pluginDigest = SHA256.safeParse(ticket.pluginSha256);
+  const capabilities = CapabilitiesSchema.safeParse(ticket.capabilities);
+  if (target.success && hostVersion.success && uxpVersion.success && pluginDigest.success && capabilities.success &&
+      ticket.activationScopeDigest !== activationScopeDigest({
+        target: target.data, expectedHostVersion: hostVersion.data, expectedUxpVersion: uxpVersion.data,
+        pluginSha256: pluginDigest.data, capabilities: capabilities.data,
+      })) {
+    ctx.addIssue({ code: 'custom', path: ['activationScopeDigest'], message: 'Activation scope digest does not match owner-approved host and target scope.' });
   }
 });
 export type HostChannelTicket = z.infer<typeof HostChannelTicketSchema>;
@@ -74,6 +90,7 @@ export const HostChannelTransportReportSchema = z.object({
   requestId: RequestId,
   nonce: z.string().regex(/^[a-f0-9]{64}$/),
   targetScopeDigest: SHA256,
+  activationScopeDigest: SHA256,
   pluginSha256: SHA256,
   capabilities: CapabilitiesSchema,
   target: HostChannelTargetSchema,
@@ -111,6 +128,24 @@ export function targetScopeDigest(target: HostChannelTarget | unknown): string {
   return sha256CanonicalJson(parsed);
 }
 
+export function activationScopeDigest(value: {
+  target: unknown;
+  expectedHostVersion: string;
+  expectedUxpVersion: string;
+  pluginSha256: string;
+  capabilities: unknown;
+}): string {
+  const target = HostChannelTargetSchema.parse(value.target);
+  const hostVersion = Version.parse(value.expectedHostVersion);
+  const uxpVersion = Version.parse(value.expectedUxpVersion);
+  const pluginSha256 = SHA256.parse(value.pluginSha256);
+  const capabilities = CapabilitiesSchema.parse(value.capabilities);
+  return sha256CanonicalJson({
+    targetScopeDigest: targetScopeDigest(target), expectedHostVersion: hostVersion,
+    expectedUxpVersion: uxpVersion, pluginSha256, capabilities,
+  });
+}
+
 /**
  * Validates that an untrusted transport report claims the same ticket binding
  * and was captured within that ticket's lifetime. This proves only claimed
@@ -128,7 +163,9 @@ export function validateHostChannelReport(ticketValue: unknown, reportValue: unk
   return report.protocolVersion === ticket.protocolVersion &&
     report.sessionId === ticket.sessionId && report.requestId === ticket.requestId &&
     report.nonce === ticket.nonce && report.targetScopeDigest === ticket.targetScopeDigest &&
-    report.targetScopeDigest === targetScopeDigest(ticket.target) && report.pluginSha256 === ticket.pluginSha256 &&
+    report.targetScopeDigest === targetScopeDigest(ticket.target) && report.activationScopeDigest === ticket.activationScopeDigest &&
+    report.host.version === ticket.expectedHostVersion && report.host.uxpVersion === ticket.expectedUxpVersion &&
+    report.pluginSha256 === ticket.pluginSha256 &&
     canonicalJson(report.capabilities) === canonicalJson(ticket.capabilities) &&
     canonicalJson(report.target) === canonicalJson(ticket.target) &&
     report.host.name === 'InDesign' && report.host.version !== null && report.host.uxpVersion !== null &&

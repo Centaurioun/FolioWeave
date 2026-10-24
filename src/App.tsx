@@ -104,7 +104,13 @@ export default function App() {
   const [activeNav, setActiveNav] = useState<NavSectionId>('kontrol-merkezi');
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<string>('project-demo-mizan');
+  const [selectedProjectId, setSelectedProjectId] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('folioweave.activeProjectId') ?? '';
+    } catch {
+      return '';
+    }
+  });
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
@@ -124,15 +130,36 @@ export default function App() {
   const [newIssn, setNewIssn] = useState('');
 
   const refreshWorkspace = useCallback(async (projectId: string) => {
+    if (!projectId) {
+      try {
+        const [healthData, projList] = await Promise.all([api.getHealth(), api.listProjects()]);
+        setHealth(healthData);
+        setProjects(projList.projects);
+        setSnapshot(null);
+        const preferred = window.localStorage.getItem('folioweave.activeProjectId');
+        setSelectedProjectId((current) =>
+          projList.projects.some((project) => project.projectId === current)
+            ? current
+            : projList.projects.some((project) => project.projectId === preferred)
+              ? preferred!
+              : projList.projects[0]?.projectId ?? ''
+        );
+      } catch (err) {
+        setStatusBanner({ type: 'error', text: (err as Error).message });
+      }
+      return;
+    }
     setIsBusy(true);
     try {
-      const [healthData, projList, snap] = await Promise.all([
-        api.getHealth(),
-        api.listProjects(),
-        api.getProjectSnapshot(projectId),
-      ]);
+      const [healthData, projList] = await Promise.all([api.getHealth(), api.listProjects()]);
       setHealth(healthData);
       setProjects(projList.projects);
+      if (!projList.projects.some((project) => project.projectId === projectId)) {
+        setSnapshot(null);
+        setSelectedProjectId(projList.projects[0]?.projectId ?? '');
+        return;
+      }
+      const snap = await api.getProjectSnapshot(projectId);
       setSnapshot(snap);
     } catch (err) {
       setStatusBanner({
@@ -147,6 +174,15 @@ export default function App() {
   useEffect(() => {
     void refreshWorkspace(selectedProjectId);
   }, [refreshWorkspace, selectedProjectId]);
+
+  useEffect(() => {
+    if (!selectedProjectId) return;
+    try {
+      window.localStorage.setItem('folioweave.activeProjectId', selectedProjectId);
+    } catch {
+      // The application remains usable when browser storage is unavailable.
+    }
+  }, [selectedProjectId]);
 
   const handleUploadFile = async (file: File) => {
     setIsBusy(true);
@@ -436,7 +472,7 @@ export default function App() {
               </span>
             </div>
             <div>InDesign UXP: Bağlı Değil (Faz D)</div>
-            <div>Depolama: Geçici Bellek (PoC)</div>
+            <div>Depolama: {health?.storageMode ?? 'Yerel çalışma alanı'}</div>
           </div>
         </aside>
 
@@ -604,6 +640,48 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Connected production path: each step opens the existing working section. */}
+              <section aria-label="Sayı üretim akışı" className="grid grid-cols-2 xl:grid-cols-4 gap-3">
+                {[
+                  {
+                    label: '1 · Kaynakları içe aktar',
+                    detail: `${snapshot.files.filter((file) => file.kind === 'idml').length} IDML · ${snapshot.articles.length} DOCX`,
+                    section: 'dergi-arsivi' as NavSectionId,
+                    ready: snapshot.files.length > 0,
+                  },
+                  {
+                    label: '2 · Yapıyı ve içeriği incele',
+                    detail: `${Object.keys(snapshot.idmlReports).length} mizanpaj raporu · ${snapshot.articles.length} yazma`,
+                    section: 'tasarim-dnasi' as NavSectionId,
+                    ready: Object.keys(snapshot.idmlReports).length > 0 && snapshot.articles.length > 0,
+                  },
+                  {
+                    label: '3 · Sayıyı planla ve bağla',
+                    detail: `${activeIssuePlan?.articles.length ?? 0} makale · v${activeIssuePlan?.version ?? '—'}`,
+                    section: 'sayi-planlayici' as NavSectionId,
+                    ready: Boolean(activeIssuePlan?.articles.length),
+                  },
+                  {
+                    label: '4 · Kontrol et ve çıktı al',
+                    detail: activeIssuePlan?.status ?? 'Plan oluşturulmadı',
+                    section: 'disa-aktarim' as NavSectionId,
+                    ready: Boolean(activeIssuePlan?.articles.length),
+                  },
+                ].map((step) => (
+                  <button
+                    key={step.label}
+                    type="button"
+                    onClick={() => setActiveNav(step.section)}
+                    className="p-3 text-left bg-[#FBF9F5] border border-[#E7E2D8] hover:border-[#9A3412] rounded-md transition-colors"
+                  >
+                    <span className={`block text-xs font-semibold ${step.ready ? 'text-[#166534]' : 'text-[#9A3412]'}`}>
+                      {step.label}
+                    </span>
+                    <span className="block mt-1 text-[11px] text-[#57534E]">{step.detail}</span>
+                  </button>
+                ))}
+              </section>
+
               {/* 4-Column Summary Strip */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
@@ -765,7 +843,7 @@ export default function App() {
 
           {/* VIEW 03: TASARIM DNA'SI */}
           {activeNav === 'tasarim-dnasi' && snapshot && (
-            <DesignDnaView designProfile={snapshot.designProfile} />
+            <DesignDnaView designProfile={snapshot.designProfile} articles={snapshot.articles} />
           )}
 
           {/* VIEW 04: İÇERİK KÜTÜPHANESİ (DOCX) */}
@@ -834,6 +912,15 @@ export default function App() {
                   idempotencyKey,
                 })
               }
+              onGenerateProductionOutput={(layoutFileId, idempotencyKey) => {
+                if (!activeIssuePlan) return Promise.reject(new Error('Aktif sayı planı bulunamadı.'));
+                return api.generateProductionOutput({
+                  projectId: selectedProjectId,
+                  planId: activeIssuePlan.planId,
+                  layoutFileId,
+                  idempotencyKey,
+                });
+              }}
               isBusy={isBusy}
             />
           )}

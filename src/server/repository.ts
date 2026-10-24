@@ -1,17 +1,26 @@
 import crypto from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+import { constants as fsConstants, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, lstatSync, fstatSync, fsyncSync, chmodSync, existsSync } from 'node:fs';
 import {
   DesignProfile,
+  DesignProfileSchema,
   IdmlInspectionReport,
+  IdmlInspectionReportSchema,
   LayoutArchetype,
   ProjectRecord,
+  ProjectRecordSchema,
   SCHEMA_VERSION,
   StructuredArticle,
+  StructuredArticleSchema,
   UploadedFileRecord,
+  UploadedFileRecordSchema,
   VersionedIssuePlan,
+  VersionedIssuePlanSchema,
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../../packages/docx-core/src/index.ts';
-import { estimateHeuristicPageRange } from '../../packages/issue-planner/src/index.ts';
+import { deriveArchetypesFromIdml, estimateHeuristicPageRange } from '../../packages/issue-planner/src/index.ts';
 import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
@@ -35,7 +44,20 @@ export function sanitizeFilename(rawName: string): string {
   return base.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
 }
 
-class EphemeralProjectRepository {
+interface PersistedWorkspace {
+  schemaVersion: 1;
+  projects: ProjectRecord[];
+  files: UploadedFileRecord[];
+  idmlReports: Array<[string, IdmlInspectionReport]>;
+  articles: Array<[string, StructuredArticle]>;
+  issuePlans: Array<[string, VersionedIssuePlan]>;
+  designProfiles: Array<[string, DesignProfile]>;
+}
+
+const SOURCE_FILE_ID = /^file-[a-f0-9]{8}$/;
+const MAX_WORKSPACE_MANIFEST_BYTES = 64 * 1024 * 1024;
+
+export class ProjectRepository {
   private projects = new Map<string, ProjectRecord>();
   private files = new Map<string, UploadedFileRecord>();
   private fileBuffers = new Map<string, Buffer>();
@@ -44,10 +66,124 @@ class EphemeralProjectRepository {
   private issuePlans = new Map<string, VersionedIssuePlan>();
   private designProfiles = new Map<string, DesignProfile>();
   private initialized = false;
+  private initializing = false;
+  private initializationPromise: Promise<void> | null = null;
+  private dataRoot: string;
+
+  constructor(dataRoot = path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1')) {
+    if (!path.isAbsolute(dataRoot)) throw new Error('Project data root must be absolute');
+    this.dataRoot = path.resolve(dataRoot);
+  }
+
+  get isInitialized(): boolean {
+    return this.initialized;
+  }
+
+  configureDataRoot(root: string): void {
+    if (this.initialized) {
+      if (path.resolve(root) !== this.dataRoot) throw new Error('Project data root cannot change after repository initialization');
+      return;
+    }
+    if (!path.isAbsolute(root)) throw new Error('Project data root must be absolute');
+    this.dataRoot = path.resolve(root);
+  }
 
   async ensureInitialized(): Promise<void> {
     if (this.initialized) return;
-    this.initialized = true;
+    if (this.initializationPromise) return this.initializationPromise;
+    this.initializing = true;
+    this.initializationPromise = this.initializeWorkspace().finally(() => {
+      this.initializing = false;
+    });
+    return this.initializationPromise;
+  }
+
+  private async initializeWorkspace(): Promise<void> {
+    if (this.initialized) return;
+    mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
+    const rootStat = lstatSync(this.dataRoot);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
+    if ((rootStat.mode & 0o077) !== 0) chmodSync(this.dataRoot, 0o700);
+    const blobsDir = path.join(this.dataRoot, 'source-bytes');
+    mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
+    const blobStat = lstatSync(blobsDir);
+    if (!blobStat.isDirectory() || blobStat.isSymbolicLink()) throw new Error('Unsafe project source storage directory');
+    if ((blobStat.mode & 0o077) !== 0) chmodSync(blobsDir, 0o700);
+    const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
+    try {
+      const manifestStat = lstatSync(manifestPath);
+      if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1 || (manifestStat.mode & 0o077) !== 0) {
+        throw new Error('Unsafe persisted project manifest');
+      }
+      if (manifestStat.size > MAX_WORKSPACE_MANIFEST_BYTES) throw new Error('Persisted project manifest exceeds the supported size limit');
+      const manifestFd = openSync(manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      let manifestBytes: string;
+      try { manifestBytes = readFileSync(manifestFd, 'utf8'); } finally { closeSync(manifestFd); }
+      const raw = JSON.parse(manifestBytes) as Partial<PersistedWorkspace>;
+      if (raw.schemaVersion !== 1 || !Array.isArray(raw.projects) || !Array.isArray(raw.files) ||
+          !Array.isArray(raw.idmlReports) || !Array.isArray(raw.articles) || !Array.isArray(raw.issuePlans) || !Array.isArray(raw.designProfiles)) {
+        throw new Error('Invalid project workspace manifest');
+      }
+      const parsed: PersistedWorkspace = {
+        schemaVersion: 1,
+        projects: raw.projects.map((value) => ProjectRecordSchema.parse(value)),
+        files: raw.files.map((value) => UploadedFileRecordSchema.parse(value)),
+        idmlReports: raw.idmlReports.map(([id, value]) => [id, IdmlInspectionReportSchema.parse(value)]),
+        articles: raw.articles.map(([id, value]) => [id, StructuredArticleSchema.parse(value)]),
+        issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
+        designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
+      };
+      const projectIds = new Set(parsed.projects.map((project) => project.projectId));
+      const filesById = new Map<string, UploadedFileRecord>();
+      if (projectIds.size !== parsed.projects.length) throw new Error('Persisted project manifest contains duplicate project IDs');
+      for (const project of parsed.projects) this.projects.set(project.projectId, project);
+      for (const file of parsed.files) {
+        if (!SOURCE_FILE_ID.test(file.fileId) || !projectIds.has(file.projectId) || filesById.has(file.fileId)) {
+          throw new Error('Persisted source file identity or project reference is invalid');
+        }
+        filesById.set(file.fileId, file);
+        this.files.set(file.fileId, file);
+        const blobPath = path.join(blobsDir, `${file.fileId}.blob`);
+        const blobFd = openSync(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+        let bytes: Buffer;
+        try {
+          const st = fstatSync(blobFd);
+          if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) throw new Error('Unsafe persisted source file');
+          bytes = readFileSync(blobFd);
+        } finally { closeSync(blobFd); }
+        if (bytes.length !== file.sizeBytes || crypto.createHash('sha256').update(bytes).digest('hex') !== file.sha256) {
+          throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
+        }
+        this.fileBuffers.set(file.fileId, bytes);
+      }
+      for (const [id, value] of parsed.idmlReports) {
+        const source = filesById.get(id);
+        if (id !== value.fileId || source?.kind !== 'idml' || source.sha256 !== value.sha256) throw new Error('Persisted IDML report reference is invalid');
+        this.idmlReports.set(id, value);
+      }
+      for (const [id, value] of parsed.articles) {
+        const source = filesById.get(value.sourceFileId);
+        if (id !== value.articleId || source?.kind !== 'docx' || source.sha256 !== value.sourceSha256) throw new Error('Persisted DOCX article reference is invalid');
+        this.articles.set(id, value);
+      }
+      for (const [id, value] of parsed.issuePlans) {
+        if (id !== value.planId || !projectIds.has(value.projectId)) throw new Error('Persisted issue plan reference is invalid');
+        for (const item of value.articles) {
+          const article = this.articles.get(item.articleId);
+          if (!article || filesById.get(article.sourceFileId)?.projectId !== value.projectId) throw new Error('Persisted issue plan contains a foreign or missing article');
+          if (item.targetIssueFileId && filesById.get(item.targetIssueFileId)?.projectId !== value.projectId) throw new Error('Persisted issue plan contains a foreign layout target');
+        }
+        this.issuePlans.set(id, value);
+      }
+      for (const [id, value] of parsed.designProfiles) {
+        if (!projectIds.has(id) || value.profileId.length === 0) throw new Error('Persisted design profile reference is invalid');
+        this.designProfiles.set(id, value);
+      }
+      this.initialized = true;
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || existsSync(manifestPath)) throw error;
+    }
 
     const demoProjectId = 'project-demo-mizan';
     const now = new Date().toISOString();
@@ -146,6 +282,8 @@ class EphemeralProjectRepository {
     };
 
     this.issuePlans.set(demoPlan.planId, demoPlan);
+    this.initialized = true;
+    this.persist();
   }
 
   listProjects(): ProjectRecord[] {
@@ -208,6 +346,8 @@ class EphemeralProjectRepository {
     };
     this.issuePlans.set(initialPlan.planId, initialPlan);
 
+    this.persist();
+
     return record;
   }
 
@@ -234,14 +374,20 @@ class EphemeralProjectRepository {
       throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
     }
 
+    const derivedArchetypes = Object.values(idmlReports).flatMap((report) => deriveArchetypesFromIdml(report));
+    const workspaceDesignProfile: DesignProfile = {
+      ...designProfile,
+      archetypes: [...designProfile.archetypes, ...derivedArchetypes],
+    };
+
     return {
       project,
       files,
       idmlReports,
       articles,
       issuePlans,
-      designProfile,
-      archetypes: designProfile.archetypes,
+      designProfile: workspaceDesignProfile,
+      archetypes: workspaceDesignProfile.archetypes,
     };
   }
 
@@ -255,17 +401,31 @@ class EphemeralProjectRepository {
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
   }> {
+    if (!this.initialized && !this.initializing) await this.ensureInitialized();
     if (!this.projects.has(projectId)) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
     }
 
     const sanitizedName = sanitizeFilename(originalName);
     const lower = sanitizedName.toLowerCase();
+    if (!/\.(idml|zip|docx|pdf|png|jpe?g|indt|indd)$/.test(lower)) {
+      throw new Error(
+        `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg, .indd.`
+      );
+    }
+    if (lower.endsWith('.pdf') && buffer.slice(0, 5).toString('ascii') !== '%PDF-') {
+      throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
+    }
     const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
     const fileId = `file-${crypto.randomUUID().slice(0, 8)}`;
     const uploadedAt = new Date().toISOString();
 
-    // Preserve immutable raw bytes
+    // Persist the original bytes under a generated immutable name before recording metadata.
+    const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
+    const fd = openSync(blobPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+    try { writeFileSync(fd, buffer); fsyncSync(fd); } finally { closeSync(fd); }
+    const blobsDirectoryFd = openSync(path.dirname(blobPath), fsConstants.O_RDONLY);
+    try { fsyncSync(blobsDirectoryFd); } finally { closeSync(blobsDirectoryFd); }
     this.fileBuffers.set(fileId, Buffer.from(buffer));
 
     // Reject native binary .indd / .indt with honest message (Rule 6)
@@ -287,6 +447,7 @@ class EphemeralProjectRepository {
         isSampleData,
       };
       this.files.set(fileId, record);
+      this.persist();
       return { file: record };
     }
 
@@ -317,6 +478,7 @@ class EphemeralProjectRepository {
         };
         this.files.set(fileId, record);
         this.idmlReports.set(fileId, report);
+        this.persist();
         return { file: record, idmlReport: report };
       } catch (err) {
         const record: UploadedFileRecord = {
@@ -335,6 +497,7 @@ class EphemeralProjectRepository {
           isSampleData,
         };
         this.files.set(fileId, record);
+        this.persist();
         throw err;
       }
     }
@@ -369,6 +532,7 @@ class EphemeralProjectRepository {
         };
         this.files.set(fileId, record);
         this.articles.set(articleId, article);
+        this.persist();
         return { file: record, article };
       } catch (err) {
         const record: UploadedFileRecord = {
@@ -387,6 +551,7 @@ class EphemeralProjectRepository {
           isSampleData,
         };
         this.files.set(fileId, record);
+        this.persist();
         throw err;
       }
     }
@@ -415,6 +580,7 @@ class EphemeralProjectRepository {
         isSampleData,
       };
       this.files.set(fileId, record);
+      this.persist();
       return { file: record };
     }
 
@@ -436,6 +602,7 @@ class EphemeralProjectRepository {
         isSampleData,
       };
       this.files.set(fileId, record);
+      this.persist();
       return { file: record };
     }
 
@@ -469,7 +636,12 @@ class EphemeralProjectRepository {
   }
 
   saveIssuePlan(plan: VersionedIssuePlan): void {
+    const existing = this.issuePlans.get(plan.planId);
+    if (existing && existing.projectId !== plan.projectId) throw new Error('SAYI_PLANI_PROJE_KIMLIGI_DEGISIMI_REDDEDILDI');
+    if (existing && plan.version !== existing.version + 1) throw new Error('SAYI_PLANI_SURUM_ARTISI_GECERSIZ');
+    if (!existing && plan.version !== 1) throw new Error('SAYI_PLANI_ILK_SURUMU_GECERSIZ');
     this.issuePlans.set(plan.planId, plan);
+    this.persist();
   }
 
   getValidationContextForProject(projectId: string) {
@@ -483,6 +655,35 @@ class EphemeralProjectRepository {
       inspectedIdmlByFileId: new Map(Object.entries(snap.idmlReports)),
     };
   }
+
+  private persist(): void {
+    if (!this.initialized) return;
+    const workspace: PersistedWorkspace = {
+      schemaVersion: 1,
+      projects: [...this.projects.values()],
+      files: [...this.files.values()],
+      idmlReports: [...this.idmlReports.entries()],
+      articles: [...this.articles.entries()],
+      issuePlans: [...this.issuePlans.entries()],
+      designProfiles: [...this.designProfiles.entries()],
+    };
+    const target = path.join(this.dataRoot, 'workspace-v1.json');
+    const temporary = path.join(this.dataRoot, `.workspace-${crypto.randomUUID()}.tmp`);
+    const fd = openSync(temporary, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify(workspace));
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    renameSync(temporary, target);
+    const directoryFd = openSync(this.dataRoot, fsConstants.O_RDONLY);
+    try { fsyncSync(directoryFd); } finally { closeSync(directoryFd); }
+  }
 }
 
-export const projectRepository = new EphemeralProjectRepository();
+const defaultProjectRoot = process.env.FOLIOWEAVE_DATA_DIR
+  ? path.join(path.resolve(process.env.FOLIOWEAVE_DATA_DIR), 'projects-v1')
+  : process.env.NODE_TEST_CONTEXT
+    ? path.join(os.tmpdir(), `folioweave-test-workspace-${process.pid}-${crypto.randomUUID()}`)
+    : path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1');
+
+export const projectRepository = new ProjectRepository(defaultProjectRoot);

@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import {
   HOST_CHANNEL_CAPABILITIES,
   HOST_CHANNEL_PROTOCOL_VERSION,
+  activationScopeDigest,
   HostChannelTargetSchema,
   HostChannelTicketSchema,
   targetScopeDigest,
@@ -20,7 +21,13 @@ const MAX_RETAINED_SESSIONS = 256;
 
 export type ChannelCredentialLookup =
   | { readonly status: 'active'; readonly ticket: HostChannelTicket }
-  | { readonly status: 'expired' | 'revoked' | 'replayed' | 'unknown'; readonly sessionId?: string };
+  | { readonly status: 'expired' | 'revoked' | 'consumed' | 'unknown'; readonly sessionId?: string };
+
+export interface ObservedChannelSession {
+  readonly sessionId: string;
+  readonly state: SessionState;
+  readonly expiresAt: string;
+}
 
 /**
  * Ephemeral, one-use UXP channel credentials. Only a digest of the bearer
@@ -32,7 +39,7 @@ export class NativeChannelSessionManager {
 
   constructor(private readonly now: () => number = Date.now) {}
 
-  issue(targetValue: unknown, pluginSha256: string, lifetimeMs = 60_000): HostChannelTicket {
+  issue(targetValue: unknown, pluginSha256: string, expectedHostVersion: string, expectedUxpVersion: string, lifetimeMs = 60_000): HostChannelTicket {
     if (this.sessions.size >= MAX_RETAINED_SESSIONS) throw new Error('Host channel session capacity reached; restart is required to clear replay state');
     const target = HostChannelTargetSchema.parse(targetValue);
     if (!/^[a-f0-9]{64}$/.test(pluginSha256)) throw new Error('Invalid fixed UXP candidate digest');
@@ -48,6 +55,9 @@ export class NativeChannelSessionManager {
       issuedAt: new Date(issuedAtMs).toISOString(),
       expiresAt: new Date(issuedAtMs + lifetimeMs).toISOString(),
       targetScopeDigest: targetScopeDigest(target),
+      activationScopeDigest: activationScopeDigest({ target, expectedHostVersion, expectedUxpVersion, pluginSha256, capabilities: HOST_CHANNEL_CAPABILITIES }),
+      expectedHostVersion,
+      expectedUxpVersion,
       pluginSha256,
       capabilities: HOST_CHANNEL_CAPABILITIES,
       target,
@@ -63,13 +73,21 @@ export class NativeChannelSessionManager {
 
   get retainedSessionCount(): number { return this.sessions.size; }
 
+  observeSession(sessionId: string): ObservedChannelSession | null {
+    const session = this.sessions.get(sessionId);
+    if (!session) return null;
+    if (session.state === 'active' && this.now() >= Date.parse(session.ticket.expiresAt)) session.state = 'expired';
+    return { sessionId, state: session.state, expiresAt: session.ticket.expiresAt };
+  }
+
   consumeCredential(value: unknown): ChannelCredentialLookup {
     if (typeof value !== 'string' || value.length !== 43 || !/^[A-Za-z0-9_-]{43}$/.test(value)) return { status: 'unknown' };
     const candidate = digestBuffer(value);
     for (const [sessionId, session] of this.sessions) {
       if (!safeEqual(session.credentialDigest, candidate)) continue;
       if (session.state === 'revoked') return { status: 'revoked', sessionId };
-      if (session.state !== 'active') return { status: 'replayed', sessionId };
+      if (session.state === 'consumed') return { status: 'consumed', sessionId };
+      if (session.state === 'expired') return { status: 'expired', sessionId };
       if (this.now() >= Date.parse(session.ticket.expiresAt)) {
         session.state = 'expired';
         return { status: 'expired', sessionId };

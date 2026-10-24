@@ -13,6 +13,7 @@ import {
   IdmlInspectionReport,
   UploadedFileRecord,
 } from '../../packages/contracts/src/index.ts';
+import { buildIdmlSpreadPreview } from '../../packages/idml-core/src/structural-preview.ts';
 
 interface IdmlInspectorViewProps {
   files: UploadedFileRecord[];
@@ -33,9 +34,10 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
   onLoadFixture,
   isBusy,
 }) => {
-  const [activeTab, setActiveTab] = useState<'stories' | 'frames' | 'styles' | 'manifest' | 'findings'>('stories');
+  const [activeTab, setActiveTab] = useState<'preview' | 'stories' | 'frames' | 'styles' | 'manifest' | 'findings'>('preview');
   const [searchQuery, setSearchQuery] = useState('');
   const [storyFilter, setStoryFilter] = useState<'all' | 'active' | 'orphan'>('all');
+  const [previewSpreadId, setPreviewSpreadId] = useState<string | null>(null);
 
   const archiveFiles = useMemo(
     () => files.filter((f) => f.kind === 'idml' || f.kind === 'pdf' || f.kind === 'unsupported'),
@@ -321,6 +323,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                 <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-[#EBE6DF] rounded-md self-start">
                   {(
                     [
+                      { id: 'preview', label: 'Yapısal Önizleme' },
                       { id: 'stories', label: `Öyküler (${currentReport.stories.length})` },
                       { id: 'frames', label: `Metin Çerçeveleri (${currentReport.textFrames.length})` },
                       { id: 'styles', label: `Stiller (${currentReport.styles.length})` },
@@ -357,6 +360,74 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                   </div>
                 )}
               </div>
+
+              {activeTab === 'preview' && (() => {
+                const documentSpreads = currentReport.spreads.filter((spread) => spread.spreadType === 'document-spread');
+                const selectedSpreadId = documentSpreads.some((spread) => spread.spreadId === previewSpreadId)
+                  ? previewSpreadId!
+                  : documentSpreads[0]?.spreadId;
+                const preview = selectedSpreadId ? buildIdmlSpreadPreview(currentReport, selectedSpreadId) : null;
+                return (
+                  <section className="space-y-4" aria-label="Yaklaşık IDML yapısal önizlemesi">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h3 className="text-sm font-semibold text-[#1C1917]">Forma yerleşim iskeleti</h3>
+                        <p className="mt-1 text-xs text-[#78716C]">{currentReport.fileName} · {currentReport.sha256.slice(0, 16)}… · yaklaşık yapısal IDML önizlemesi</p>
+                      </div>
+                      {documentSpreads.length > 1 && (
+                        <label className="text-xs text-[#57534E] flex items-center gap-2">
+                          Forma
+                          <select
+                            value={selectedSpreadId ?? ''}
+                            onChange={(event) => setPreviewSpreadId(event.target.value)}
+                            className="px-2.5 py-1.5 text-xs bg-white border border-[#D6CEBE] rounded-md text-[#1C1917]"
+                          >
+                            {documentSpreads.map((spread) => <option key={spread.spreadId} value={spread.spreadId}>{spread.spreadId} · {spread.pageCount} sayfa</option>)}
+                          </select>
+                        </label>
+                      )}
+                    </div>
+                    {preview ? (
+                      <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_260px] gap-4 items-start">
+                        <div className="bg-[#D8D2C8] border border-[#C9C1B5] rounded-md p-4 sm:p-6 overflow-hidden">
+                          <div
+                            className="relative mx-auto w-full max-w-3xl bg-white shadow-sm border border-[#C7C1B8] overflow-hidden"
+                            style={{ aspectRatio: String(preview.aspectRatio) }}
+                            role="img"
+                            aria-label={`${preview.spreadId} için yaklaşık yerleşim önizlemesi`}
+                          >
+                            {preview.items.map((item) => (
+                              <div
+                                key={`${item.kind}-${item.id}`}
+                                title={`${item.id}${item.storyId ? ` · Story ${item.storyId}` : ''}${item.pageName ? ` · Sayfa ${item.pageName}` : ''} · ${item.confidence}`}
+                                className={`absolute overflow-hidden border ${item.kind === 'text' ? 'border-[#9A3412] bg-[#F5E7DC]/80' : 'border-[#1E3A8A] bg-[#DBEAFE]/75'} ${!item.visible ? 'opacity-30 border-dashed' : ''} ${item.confidence === 'nested-group-approximate' || item.confidence === 'ambiguous' ? 'border-dashed' : ''}`}
+                                style={{ left: `${item.x}%`, top: `${item.y}%`, width: `${item.width}%`, height: `${item.height}%` }}
+                                aria-label={`${item.kind === 'text' ? 'Metin' : 'Görsel'} ${item.id}`}
+                              >
+                                <span className="block px-1 py-0.5 text-[9px] sm:text-[10px] leading-tight text-[#1C1917] font-mono truncate">{item.storyId ? `${item.storyId} · ` : ''}{item.id}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                        <aside className="space-y-3 text-xs text-[#57534E]">
+                          <div className="border border-[#E7E2D8] rounded-md p-3 bg-white">
+                            <p className="font-semibold text-[#1C1917]">{preview.spreadId}</p>
+                            <p className="mt-1">{preview.items.length} ölçülebilir çerçeve · {preview.items.filter((item) => item.kind === 'text').length} metin · {preview.items.filter((item) => item.kind === 'image').length} görsel</p>
+                          </div>
+                          <p className="leading-relaxed">Bu çizim IDML koordinatlarından oluşturulmuş yapısal bir taslaktır. InDesign görüntülemesi, tipografi, taşma veya baskı provası değildir.</p>
+                          <div className="flex flex-wrap gap-x-4 gap-y-1">
+                            <span className="inline-flex items-center gap-1.5"><i className="w-3 h-3 border border-[#9A3412] bg-[#F5E7DC]" />Metin</span>
+                            <span className="inline-flex items-center gap-1.5"><i className="w-3 h-3 border border-[#1E3A8A] bg-[#DBEAFE]" />Görsel</span>
+                            <span className="inline-flex items-center gap-1.5"><i className="w-3 h-3 border border-dashed border-[#78716C]" />Yaklaşık / gizli</span>
+                          </div>
+                        </aside>
+                      </div>
+                    ) : (
+                      <div className="border border-dashed border-[#D6CEBE] rounded-md p-8 text-center text-sm text-[#57534E]">Bu formadaki çerçeveler için güvenilir koordinat bulunamadı; önizleme çizilmedi.</div>
+                    )}
+                  </section>
+                );
+              })()}
 
               {/* Tab 1: Stories Table */}
               {activeTab === 'stories' && (

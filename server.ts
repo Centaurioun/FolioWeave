@@ -31,7 +31,7 @@ import {
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
 } from './packages/fixtures/src/index.ts';
-import { projectRepository } from './src/server/repository.ts';
+import { ProjectRepository, projectRepository } from './src/server/repository.ts';
 import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore } from './src/server/artifact-store.ts';
@@ -42,6 +42,8 @@ import { TrustedNativeCatalog } from './src/server/trusted-native-catalog.ts';
 import { runSyntheticReadinessWorker } from './packages/native-bridge/src/synthetic-readiness-worker.ts';
 import { NativeHostChannelService, MAX_CHANNEL_REPORT_BYTES } from './src/server/native-channel-service.ts';
 import { isLoopbackHostAndOrigin } from './src/server/strict-json-object.ts';
+import { isSafeLocalMutationRequest } from './src/server/request-origin.ts';
+import { buildIssueProductionOutput } from './src/server/production-output.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -62,8 +64,7 @@ export interface AppServerOptions {
   materializationWorkspace?: string;
   dataRoot?: string;
   readinessSnapshotLookup?: typeof projectRepository.getWorkspaceSnapshot;
-  /** Synthetic test seam only. Production startServer intentionally leaves the UXP channel disabled. */
-  nativeChannelEnabled?: boolean;
+  projectRepository?: ProjectRepository;
   now?: () => number;
 }
 
@@ -169,9 +170,12 @@ function getDefaultApprovalStorePath(): string {
 }
 
 export async function createAppServer(options: AppServerOptions = {}) {
-  await projectRepository.ensureInitialized();
+  const repository = options.projectRepository ?? projectRepository;
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
-  const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), { now: options.now });
+  await repository.ensureInitialized();
+  const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
+    ...(options.now ? { now: options.now } : {}),
+  });
   const artifactStore = options.artifactStore ?? new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'), {
     jobStateLookup: async (jobId) => (await jobStore.get(jobId))?.state ?? null,
   });
@@ -190,7 +194,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     artifacts: artifactStore,
     jobs: jobStore,
     lookupCurrent: async (projectId) => {
-      const snapshot = (options.readinessSnapshotLookup ?? projectRepository.getWorkspaceSnapshot.bind(projectRepository))(projectId);
+      const snapshot = (options.readinessSnapshotLookup ?? repository.getWorkspaceSnapshot.bind(repository))(projectId);
       return snapshot ? { project: snapshot.project, files: snapshot.files, plans: snapshot.issuePlans } : null;
     },
     materializationWorkspace,
@@ -198,10 +202,20 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
 
   const app = express();
+  app.use((req, res, next) => {
+    if ((req.path === '/api' || req.path.startsWith('/api/')) && !isSafeLocalMutationRequest({
+      method: req.method,
+      host: req.get('host'),
+      origin: req.get('origin'),
+      fetchSite: req.get('sec-fetch-site'),
+    })) {
+      return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
+    }
+    next();
+  });
   app.post('/api/native-channel/report', express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }), async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false, nativeCommandDispatches: 0 as const };
-    if (options.nativeChannelEnabled !== true) return res.status(404).json({ error: 'NATIVE_CHANNEL_DISABLED', ...disabled });
     if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_HOST_ORIGIN_REQUIRED', ...disabled });
     if (!req.is('application/json')) return res.status(415).json({ error: 'NATIVE_CHANNEL_JSON_REQUIRED', ...disabled });
     const authorization = req.get('authorization');
@@ -218,25 +232,28 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.use(express.json({ limit: '5mb' }));
 
   const channelIssueAttempts = new Map<string, { startedAt: number; count: number }>();
-  app.post('/api/native-channel/sessions', (req, res) => {
+  app.post('/api/native-channel/pilot-activation', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
-    if (options.nativeChannelEnabled !== true) return res.status(404).json({ error: 'NATIVE_CHANNEL_DISABLED', ...disabled });
-    if (!hasSameOriginLoopbackRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
+    if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
-    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length !== 1 || typeof req.body.jobId !== 'string') {
-      return res.status(400).json({ error: 'READINESS_JOB_ID_REQUIRED', ...disabled });
+    const allowedKeys = ['jobId', 'expectedHostVersion', 'expectedUxpVersion', 'confirmReadOnly'];
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length !== allowedKeys.length ||
+        Object.keys(req.body).some((key) => !allowedKeys.includes(key)) || typeof req.body.jobId !== 'string' ||
+        typeof req.body.expectedHostVersion !== 'string' || typeof req.body.expectedUxpVersion !== 'string' || req.body.confirmReadOnly !== true) {
+      return res.status(400).json({ error: 'EXPLICIT_ONE_READ_ONLY_PILOT_CONFIRMATION_REQUIRED', ...disabled });
     }
     const now = (options.now ?? Date.now)();
     const attempt = channelIssueAttempts.get(identity.actorId);
     if (!attempt || now - attempt.startedAt >= 60_000) channelIssueAttempts.set(identity.actorId, { startedAt: now, count: 1 });
     else if (attempt.count >= 5) return res.status(429).json({ error: 'CHANNEL_PAIRING_RATE_LIMITED', ...disabled });
     else attempt.count += 1;
-    void nativeChannel.issue(req.body.jobId).then((ticket) => res.status(201).json({
+    void nativeChannel.issue(req.body.jobId, req.body.expectedHostVersion, req.body.expectedUxpVersion).then((ticket) => res.status(201).json({
       ticket,
-      classification: 'owner-issued-one-use-channel-ticket',
+      classification: 'owner-issued-one-read-only-pilot-activation',
       identityClaim: 'configured-local-secret-possession-only',
+      activationScopeDigest: ticket.activationScopeDigest,
       nativeInspectionAvailable: false,
       nativeMutationEnabled: false,
       nativeProofAllowed: false,
@@ -246,8 +263,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.post('/api/native-channel/sessions/:sessionId/revoke', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
-    if (options.nativeChannelEnabled !== true) return res.status(404).json({ error: 'NATIVE_CHANNEL_DISABLED', ...disabled });
-    if (!hasSameOriginLoopbackRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
+    if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
     const jobId = req.body?.jobId;
@@ -262,14 +278,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.get('/api/native-channel/sessions/:jobId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
-    if (options.nativeChannelEnabled !== true) return res.status(404).json({ error: 'NATIVE_CHANNEL_DISABLED', ...disabled });
-    if (!hasSameOriginLoopbackRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
+    if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
-    const job = await jobStore.get(req.params.jobId);
-    if (!job?.hostChannelSession) return res.status(404).json({ error: 'CHANNEL_SESSION_NOT_FOUND', ...disabled });
-    const { sessionId, requestId, phase, issuedAt, expiresAt, updatedAt, responseDigest } = job.hostChannelSession;
-    return res.json({ session: { sessionId, requestId, phase, issuedAt, expiresAt, updatedAt, responseDigest }, ...disabled });
+    const status = await nativeChannel.status(req.params.jobId);
+    if (!status) return res.status(404).json({ error: 'CHANNEL_SESSION_NOT_FOUND', ...disabled });
+    return res.json(status);
   });
 
   // Synthetic readiness only. The route resolves IDs through current application state,
@@ -280,11 +294,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
     let readinessJobResult: Awaited<ReturnType<NativeJobStore['get']>> = null;
+    let syntheticPilotEvidence: Record<string, unknown> | undefined;
     const catalog = new TrustedNativeCatalog({
       artifacts: artifactStore,
       jobs: jobStore,
       lookupCurrent: async (projectId) => {
-        const snapshot = (options.readinessSnapshotLookup ?? projectRepository.getWorkspaceSnapshot.bind(projectRepository))(projectId);
+        const snapshot = (options.readinessSnapshotLookup ?? repository.getWorkspaceSnapshot.bind(repository))(projectId);
         return snapshot ? { project: snapshot.project, files: snapshot.files, plans: snapshot.issuePlans } : null;
       },
       dispatch: async (resolution) => {
@@ -355,6 +370,23 @@ export async function createAppServer(options: AppServerOptions = {}) {
           });
           readinessJob = await jobStore.transition(readinessJob.jobId, 'succeeded');
           readinessJobResult = readinessJob;
+          const sourceMeta = await artifactStore.get(resolution.sourceArtifactId);
+          const derivativeMeta = await artifactStore.get(derivativeId);
+          if (!sourceMeta || !derivativeMeta || !readinessJob.workerSession || readinessJob.workerSession.phase !== 'worker-exited') {
+            throw new Error('Synthetic pilot evidence is incomplete; reconciliation required');
+          }
+          syntheticPilotEvidence = {
+            classification: 'synthetic-structural-idml-not-native-validated',
+            project: { projectId: resolution.projectId },
+            source: { fileId: resolution.fileId, artifactId: sourceMeta.artifactId, sha256: sourceMeta.sha256, sizeBytes: sourceMeta.sizeBytes },
+            issuePlan: { planId: resolution.issuePlanId, version: resolution.issuePlanVersion, digest: resolution.issuePlanDigest },
+            readinessJobId: readinessJob.jobId,
+            derivative: { artifactId: derivativeMeta.artifactId, sha256: derivativeMeta.sha256, sizeBytes: derivativeMeta.sizeBytes },
+            materialization: { materializationId: materialized.materializationId, path: materialized.absolutePath, sha256: materialized.sha256,
+              sizeBytes: materialized.sizeBytes, device: materialized.device, inode: materialized.inode, linkCount: materialized.linkCount },
+            worker: { phase: readinessJob.workerSession.phase, hostContacted: readinessJob.workerSession.hostContacted,
+              exitCode: readinessJob.workerSession.exitCode, responseDigest: readinessJob.workerSession.responseDigest },
+          };
           return { job: readinessJob, receipt };
         } catch (error) {
           const session = await jobStore.get(readinessJob.jobId);
@@ -376,7 +408,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
     try {
       const result = await catalog.dispatch(req.body);
       return res.status(result.status === 'existing-job' ? 200 : 201).json({ ...result,
-        ...(readinessJobResult ? { job: readinessJobResult } : {}), nativeInspectionAvailable: false, nativeMutationEnabled: false });
+        ...(readinessJobResult ? { job: readinessJobResult } : {}), ...(syntheticPilotEvidence ? { syntheticPilotEvidence } : {}),
+        nativeInspectionAvailable: false, nativeMutationEnabled: false });
     } catch (error) {
       return res.status(409).json({ error: 'NATIVE_READINESS_REFUSED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
     }
@@ -390,7 +423,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     res.json({
       status: 'ok',
       phase: 'Phase A.5 — Reliability, Security & Real-Document Readiness',
-      storageMode: 'ephemeral-projects-durable-jobs-and-artifacts',
+      storageMode: 'local-durable-projects-sources-and-artifacts',
       deploymentScope: 'loopback-single-user-dev-only',
       localPairingEnabled: localPairing.enabled,
       nativeMutationEnabled: false,
@@ -419,7 +452,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   // 2. GET /api/projects
   app.get('/api/projects', (_req, res) => {
     res.json({
-      projects: projectRepository.listProjects(),
+      projects: repository.listProjects(),
     });
   });
 
@@ -433,7 +466,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       if (!publicationTitle || typeof publicationTitle !== 'string' || !publicationTitle.trim()) {
         return res.status(400).json({ error: 'Yayın/dergi adı (publicationTitle) zorunludur.' });
       }
-      const created = projectRepository.createProject({
+      const created = repository.createProject({
         name,
         publicationTitle,
         issnOrCode,
@@ -446,7 +479,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   // 4. GET /api/projects/:projectId
   app.get('/api/projects/:projectId', (req, res) => {
-    const snap = projectRepository.getWorkspaceSnapshot(req.params.projectId);
+    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
     if (!snap) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
     }
@@ -461,7 +494,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
         return res.status(400).json({ error: 'Yüklenecek dosya (file) bulunamadı.' });
       }
       const originalName = Buffer.from(req.file.originalname, 'latin1').toString('utf8');
-      const result = await projectRepository.ingestBuffer(
+      const result = await repository.ingestBuffer(
         projectId,
         originalName,
         req.file.buffer,
@@ -540,7 +573,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
           return res.status(400).json({ error: `Bilinmeyen sentetik test fikstürü: ${fixtureKey}` });
       }
 
-      const result = await projectRepository.ingestBuffer(
+      const result = await repository.ingestBuffer(
         projectId,
         fileName,
         buffer,
@@ -560,7 +593,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   // 7. GET /api/files/:fileId/inspection
   app.get('/api/files/:fileId/inspection', (req, res) => {
-    const report = projectRepository.getIdmlReport(req.params.fileId);
+    const report = repository.getIdmlReport(req.params.fileId);
     if (!report) {
       return res.status(404).json({ error: 'Bu dosya için IDML yapısal denetim raporu bulunamadı.' });
     }
@@ -569,7 +602,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   // 8. GET /api/files/:fileId/articles
   app.get('/api/files/:fileId/articles', (req, res) => {
-    const article = projectRepository.getArticleByFileId(req.params.fileId);
+    const article = repository.getArticleByFileId(req.params.fileId);
     if (!article) {
       return res.status(404).json({ error: 'Bu dosya için ayrıştırılmış DOCX makalesi bulunamadı.' });
     }
@@ -578,8 +611,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   // 9. GET /api/files/:fileId/download
   app.get('/api/files/:fileId/download', (req, res) => {
-    const file = projectRepository.getFile(req.params.fileId);
-    const buf = projectRepository.getFileBuffer(req.params.fileId);
+    const file = repository.getFile(req.params.fileId);
+    const buf = repository.getFileBuffer(req.params.fileId);
     if (!file || !buf) {
       return res.status(404).json({ error: 'Dosya bulunamadı.' });
     }
@@ -593,16 +626,37 @@ export async function createAppServer(options: AppServerOptions = {}) {
     return res.send(buf);
   });
 
+  app.get('/api/artifacts/:artifactId/download', async (req, res) => {
+    try {
+      const metadata = await artifactStore.get(req.params.artifactId);
+      if (!metadata) return res.status(404).json({ error: 'Üretim çıktısı bulunamadı.' });
+      const bytes = await artifactStore.read(metadata.artifactId);
+      const isZip = bytes.length >= 4 && bytes.readUInt32LE(0) === 0x04034b50;
+      const isJson = !isZip && /^[\s\uFEFF]*[\[{]/.test(bytes.subarray(0, 128).toString('utf8'));
+      const extension = isZip ? 'zip' : isJson ? 'json' : 'bin';
+      res.setHeader('Content-Type', isZip ? 'application/zip' : isJson ? 'application/json; charset=utf-8' : 'application/octet-stream');
+      res.setHeader('X-Artifact-SHA256', metadata.sha256);
+      res.setHeader('X-Validation-Status', metadata.validationStatus);
+      res.setHeader('Content-Disposition', `attachment; filename="${metadata.kind === 'derivative' ? `folio-${metadata.artifactId}.${extension}` : `${metadata.artifactId}.${extension}`}"`);
+      return res.send(bytes);
+    } catch {
+      return res.status(409).json({ error: 'Üretim çıktısı bütünlük denetiminden geçmedi.' });
+    }
+  });
+
   // 10. POST /api/issue-plans
   app.post('/api/issue-plans', (req, res) => {
     try {
       const payload = req.body;
       const projectId = String(payload?.projectId || '');
-      const context = projectRepository.getValidationContextForProject(projectId);
+      const context = repository.getValidationContextForProject(projectId);
+      const requestedPlanId = typeof payload?.planId === 'string' ? payload.planId.trim() : '';
+      const planId = requestedPlanId || `plan-${crypto.randomUUID().slice(0, 8)}`;
+      if (repository.getIssuePlan(planId)) return res.status(409).json({ error: 'ISSUE_PLAN_ID_ALREADY_EXISTS' });
 
       const newPlan: VersionedIssuePlan = {
         schemaVersion: SCHEMA_VERSION,
-        planId: payload.planId || `plan-${crypto.randomUUID().slice(0, 8)}`,
+        planId,
         projectId,
         publicationId: payload.publicationId || `pub-${projectId}`,
         issueTitle: String(payload.issueTitle || 'Yeni Sayı Planı'),
@@ -618,7 +672,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       };
 
       const { warnings } = validateIssuePlanProposal(newPlan, context);
-      projectRepository.saveIssuePlan(newPlan);
+      repository.saveIssuePlan(newPlan);
       return res.status(201).json({ plan: newPlan, warnings });
     } catch (err) {
       return res.status(422).json({ error: (err as Error).message });
@@ -627,7 +681,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   // 11. GET /api/issue-plans/:id
   app.get('/api/issue-plans/:id', (req, res) => {
-    const plan = projectRepository.getIssuePlan(req.params.id);
+    const plan = repository.getIssuePlan(req.params.id);
     if (!plan) {
       return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
     }
@@ -637,7 +691,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   // 12. PATCH /api/issue-plans/:id
   app.patch('/api/issue-plans/:id', (req, res) => {
     try {
-      const existing = projectRepository.getIssuePlan(req.params.id);
+      const existing = repository.getIssuePlan(req.params.id);
       if (!existing) {
         return res.status(404).json({ error: 'Güncellenecek sayı planı bulunamadı.' });
       }
@@ -648,7 +702,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
         });
       }
 
-      const context = projectRepository.getValidationContextForProject(existing.projectId);
+      const context = repository.getValidationContextForProject(existing.projectId);
       const { plan, warnings } = applyIssuePlanUpdate(
         existing,
         expectedVersion,
@@ -662,7 +716,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
         context
       );
 
-      projectRepository.saveIssuePlan(plan);
+      repository.saveIssuePlan(plan);
       return res.json({ plan, warnings });
     } catch (err) {
       const msg = (err as Error).message;
@@ -673,7 +727,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   // 13. GET /api/issue-plans/:id/export
   app.get('/api/issue-plans/:id/export', (req, res) => {
-    const plan = projectRepository.getIssuePlan(req.params.id);
+    const plan = repository.getIssuePlan(req.params.id);
     if (!plan) {
       return res.status(404).json({ error: 'Dışa aktarılacak sayı planı bulunamadı.' });
     }
@@ -694,6 +748,75 @@ export async function createAppServer(options: AppServerOptions = {}) {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     return res.send(jsonBytes);
+  });
+
+  app.post('/api/issue-plans/:id/production-output', async (req, res) => {
+    try {
+      const plan = repository.getIssuePlan(req.params.id);
+      if (!plan) return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
+      const projectId = String(req.body?.projectId ?? '');
+      const layoutFileId = String(req.body?.layoutFileId ?? '');
+      const idempotencyKey = String(req.body?.idempotencyKey ?? '');
+      if (projectId !== plan.projectId || !layoutFileId || !idempotencyKey || idempotencyKey.length > 256) {
+        return res.status(400).json({ error: 'PROJECT_LAYOUT_AND_IDEMPOTENCY_KEY_REQUIRED' });
+      }
+      const snapshot = repository.getWorkspaceSnapshot(projectId);
+      const layoutFile = snapshot?.files.find((file) => file.fileId === layoutFileId && file.kind === 'idml');
+      const layoutBytes = repository.getFileBuffer(layoutFileId);
+      const layoutReport = repository.getIdmlReport(layoutFileId);
+      if (!snapshot || !layoutFile || !layoutBytes || !layoutReport) return res.status(404).json({ error: 'PROJECT_LAYOUT_REPORT_OR_SOURCE_NOT_FOUND' });
+      if (layoutFile.status !== 'parsed' && layoutFile.status !== 'partially-parsed') {
+        return res.status(422).json({ error: 'IDML_LAYOUT_NOT_READY_FOR_STRUCTURAL_OUTPUT' });
+      }
+      const articleIds = new Set(plan.articles.map((item) => item.articleId));
+      const articles = snapshot.articles.filter((article) => articleIds.has(article.articleId));
+      if (articles.length !== articleIds.size) return res.status(422).json({ error: 'ISSUE_PLAN_REFERENCES_MISSING_ARTICLE' });
+      const sourceDocxBytesByFileId = new Map<string, Buffer>();
+      for (const article of articles) {
+        if (snapshot.files.some((file) => file.fileId === article.sourceFileId && file.projectId === projectId)) {
+          const bytes = repository.getFileBuffer(article.sourceFileId);
+          if (bytes) sourceDocxBytesByFileId.set(article.sourceFileId, bytes);
+        }
+      }
+      const sourceArtifacts = await artifactStore.list();
+      let sourceArtifact = sourceArtifacts.find((item) => item.kind === 'source' && item.projectId === projectId && item.sha256 === layoutFile.sha256);
+      if (!sourceArtifact) sourceArtifact = await artifactStore.putSource({ projectId, bytes: layoutBytes });
+      if (sourceArtifact.sha256 !== layoutFile.sha256) return res.status(409).json({ error: 'LAYOUT_SOURCE_ARTIFACT_IDENTITY_MISMATCH' });
+
+      const requestIdentity = { projectId, planId: plan.planId, planVersion: plan.version, layoutFileId, layoutSha256: layoutFile.sha256, mode: 'issue-production-package' };
+      const requestDigest = crypto.createHash('sha256').update(canonicalJson(requestIdentity)).digest('hex');
+      const existing = await jobStore.findIdempotent(projectId, idempotencyKey);
+      if (existing) {
+        if (existing.requestDigest !== requestDigest) throw new IdempotencyConflictError();
+        const artifacts = [];
+        for (const artifactId of existing.resultArtifactIds ?? []) {
+          const metadata = await artifactStore.get(artifactId);
+          if (!metadata) return res.status(409).json({ error: 'PERSISTED_PRODUCTION_ARTIFACT_MISSING' });
+          try { await artifactStore.read(metadata.artifactId); }
+          catch { return res.status(409).json({ error: 'PERSISTED_PRODUCTION_ARTIFACT_INTEGRITY_FAILURE' }); }
+          artifacts.push({ kind: 'production-package', fileId: metadata.artifactId, sha256: metadata.sha256, validationStatus: metadata.validationStatus });
+        }
+        return res.json({ jobId: existing.jobId, status: existing.state === 'succeeded' ? 'structurally-validated' : existing.state, artifacts, warnings: ['Kalıcı idempotent üretim çıktısı döndürüldü.'], job: existing, nativeMutationEnabled: false });
+      }
+
+      const generated = await buildIssueProductionOutput({ projectId, plan, layoutFile, layoutBytes, layoutReport, articles, sourceDocxBytesByFileId });
+      let job = await jobStore.create({ projectId, idempotencyKey, requestDigest, mode: 'inspect', documentId: layoutFileId, sourceArtifactId: sourceArtifact.artifactId, sourceSha256: sourceArtifact.sha256, issuePlanId: plan.planId, issuePlanVersion: plan.version });
+      job = await jobStore.transition(job.jobId, 'running');
+      const outputArtifact = await artifactStore.putDerivative({ projectId, sourceArtifactId: sourceArtifact.artifactId, jobId: job.jobId, bytes: generated.bytes, validationStatus: generated.validationStatus });
+      job = await jobStore.transition(job.jobId, 'succeeded', { resultArtifactIds: [outputArtifact.artifactId] });
+      return res.status(201).json({
+        jobId: job.jobId,
+        status: 'structurally-validated',
+        job,
+        artifacts: [{ kind: 'production-package', fileId: outputArtifact.artifactId, sha256: outputArtifact.sha256, validationStatus: outputArtifact.validationStatus, fileName: generated.fileName, contentType: generated.contentType }],
+        warnings: generated.warnings,
+        provenance: generated.provenance,
+        nativeMutationEnabled: false,
+      });
+    } catch (err) {
+      if (err instanceof IdempotencyConflictError) return res.status(409).json({ error: 'IDEMPOTENCY_KEY_REQUEST_CONFLICT' });
+      return res.status(422).json({ error: (err as Error).message, nativeMutationEnabled: false });
+    }
   });
 
   // Local pairing authenticates possession of a configured workstation secret, not an OS account.
@@ -735,12 +858,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
     planId: string,
     expectedVersion: number,
     effectiveOperation: ReturnType<typeof EditOperationSchema.parse>
-  ): { scope: ApprovalScope; report: NonNullable<ReturnType<typeof projectRepository.getIdmlReport>> } => {
-    const file = projectRepository.getFile(fileId);
-    const report = projectRepository.getIdmlReport(fileId);
+  ): { scope: ApprovalScope; report: NonNullable<ReturnType<typeof repository.getIdmlReport>> } => {
+    const file = repository.getFile(fileId);
+    const report = repository.getIdmlReport(fileId);
     if (!file || file.kind !== 'idml' || !report) throw new Error('IDML_DOCUMENT_NOT_FOUND');
     if (file.sha256 !== report.sha256) throw new Error('SOURCE_FINGERPRINT_MISMATCH');
-    const plan = projectRepository.getIssuePlan(planId);
+    const plan = repository.getIssuePlan(planId);
     if (!plan || plan.projectId !== file.projectId) throw new Error('ISSUE_PLAN_PROJECT_MISMATCH');
     if (plan.version !== expectedVersion) throw new Error('STALE_ISSUE_PLAN_VERSION');
     const capability = mutatingOperationCapabilities[effectiveOperation.operation];
@@ -778,8 +901,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
       }
       const effectiveOperation = { ...parsedOperation, requiresApproval: true };
       const { scope, report } = buildApprovalScope(String(fileId || ''), planId, expectedVersion, effectiveOperation);
-      const file = projectRepository.getFile(String(fileId));
-      const snapshot = projectRepository.getWorkspaceSnapshot(file!.projectId);
+      const file = repository.getFile(String(fileId));
+      const snapshot = repository.getWorkspaceSnapshot(file!.projectId);
       const semanticContext = getOperationContext(
         report,
         scope.sourceSha256,
@@ -822,15 +945,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.post('/api/operations/validate', async (req, res) => {
     try {
       const { fileId, operation, planId, expectedVersion, approvalId } = req.body ?? {};
-      const file = projectRepository.getFile(String(fileId || ''));
-      const report = projectRepository.getIdmlReport(String(fileId || ''));
+      const file = repository.getFile(String(fileId || ''));
+      const report = repository.getIdmlReport(String(fileId || ''));
       if (!file || file.kind !== 'idml' || !report) {
         return res.status(404).json({ error: 'Hedef IDML denetim raporu bulunamadı.' });
       }
       const parsedOp = EditOperationSchema.parse(operation);
       const requiresApproval = isMutatingOperation(parsedOp.operation) || parsedOp.requiresApproval;
       const semanticOperation = { ...parsedOp, requiresApproval: false };
-      const snap = projectRepository.getWorkspaceSnapshot(file.projectId);
+      const snap = repository.getWorkspaceSnapshot(file.projectId);
       let authorizationStatus: 'not-required' | 'approval-required' | 'recorded-approval-verified' = 'not-required';
 
       // Complete the read-only semantic preflight before reporting any authorization success.
@@ -911,10 +1034,10 @@ export async function createAppServer(options: AppServerOptions = {}) {
           !idempotencyKey.trim() || idempotencyKey.length > 256) {
         return res.status(400).json({ error: 'PROJECT_PLAN_SOURCE_AND_IDEMPOTENCY_KEY_REQUIRED', nativeMutationEnabled: false });
       }
-      const snapshot = projectRepository.getWorkspaceSnapshot(projectId);
+      const snapshot = repository.getWorkspaceSnapshot(projectId);
       const plan = snapshot?.issuePlans.find((candidate) => candidate.planId === issuePlanId);
       const sourceFile = snapshot?.files.find((candidate) => candidate.fileId === sourceFileId && candidate.kind === 'idml');
-      const sourceBytes = projectRepository.getFileBuffer(sourceFileId);
+      const sourceBytes = repository.getFileBuffer(sourceFileId);
       if (!snapshot || !plan || !sourceFile || !sourceBytes) {
         return res.status(404).json({ error: 'PROJECT_PLAN_OR_SOURCE_NOT_FOUND', nativeMutationEnabled: false });
       }
@@ -1030,7 +1153,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.post('/api/ai/suggest-article', async (req, res) => {
     try {
       const { projectId, articleId } = req.body ?? {};
-      const snap = projectRepository.getWorkspaceSnapshot(String(projectId || ''));
+      const snap = repository.getWorkspaceSnapshot(String(projectId || ''));
       if (!snap) {
         return res.status(404).json({ error: 'Proje bulunamadı.' });
       }

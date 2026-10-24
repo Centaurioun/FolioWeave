@@ -455,7 +455,9 @@ function isValidHostChannelSessionUpdate(before: NativeJobRecord['hostChannelSes
   if (before === undefined) return after.phase === 'pairing-active' && after.responseDigest === undefined;
   return before.sessionId === after.sessionId && before.requestId === after.requestId &&
     before.credentialDigest === after.credentialDigest && before.nonceDigest === after.nonceDigest &&
-    before.targetScopeDigest === after.targetScopeDigest && before.pluginSha256 === after.pluginSha256 &&
+    before.targetScopeDigest === after.targetScopeDigest && before.activationScopeDigest === after.activationScopeDigest &&
+    before.expectedHostVersion === after.expectedHostVersion && before.expectedUxpVersion === after.expectedUxpVersion &&
+    before.pluginSha256 === after.pluginSha256 &&
     before.issuedAt === after.issuedAt && before.expiresAt === after.expiresAt &&
     (before.responseDigest === undefined || before.responseDigest === after.responseDigest) &&
     HOST_CHANNEL_PHASE_TRANSITIONS[before.phase].includes(after.phase);

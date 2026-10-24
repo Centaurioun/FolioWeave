@@ -1,5 +1,7 @@
 # G1 Local UXP Host Channel Owner Approval Packet
 
+> **Superseded:** this earlier review packet predates the one-shot owner activation route and contains stale source hashes. Use [the current first live communication pilot packet](2026-10-24-g1-first-live-communication-pilot.md) for measured hashes, current activation steps, and authorization boundaries. It is still true that no live test is authorized.
+
 ## Proposed authorization
 
 **No live InDesign test is authorized by this packet.** The current candidate may only be reviewed statically and exercised with the synthetic Node test client. Enabling the production route, installing/loading the plugin, or contacting an actual InDesign process requires a separate explicit owner authorization after UXP compatibility is verified.
@@ -8,7 +10,7 @@
 
 - Transport: one UXP-initiated HTTP `POST` to `http://127.0.0.1:3000/api/native-channel/report`.
 - Listener: existing FolioWeave Express server, bound by `startServer()` to numeric loopback `127.0.0.1`; no additional listener.
-- Production state: channel routes are disabled unless an internal option is explicitly enabled; production `startServer()` does not set that option.
+- Production state: no active credential exists at normal startup. A paired owner must explicitly request a one-job, one-use ticket; report credentials and sessions remain in-memory and expire within 60 seconds.
 - Manifest: UXP v5, InDesign host `ID`, minimum host `18.5.0`, one panel entrypoint, one network permission `http://127.0.0.1:3000`.
 - Allowed read-only calls: `app.documents.length`; if exactly one, read document `id`, `fullName`, `filePath`, `saved`, `modified`; read `host.name`, `host.version`, and `versions.uxp`.
 - Prohibited: opening/closing documents, reading story or page content, changing metadata, saving, exporting, executing arbitrary code, or issuing native commands.
@@ -27,7 +29,7 @@ The current pairing is possession of a configured local secret. It does not veri
 ## Candidate identity and versions
 
 - Candidate manifest ID: `com.folioweave.native-host-channel-candidate`, version `0.1.0`.
-- Reviewed source hashes (SHA-256): `main.js` `4bd548606bf3eed069bcffd7ec3b2255255a17c52a66373ce7578faa34069ce6`; `manifest.json` `bc25e69135df1ceabd57d19db7220721f9b57d9975cd98b506e60a52078fd8f6`; `index.html` `768cd7b0ef96a9f15b30ac832550f5d05e7d97649dabad71f7238d9dc3fb3dce`.
+- Source hashes are maintained only in the current packet; historical hashes in this file are stale and must not be used for verification.
 - Candidate source digest is calculated and bound to a ticket at issuance; it is a digest of local source bytes and does not attest the executing plugin package.
 - Minimum InDesign version declared: `18.5.0`.
 - Minimum UXP version accepted by the synthetic server: `7.1.0`.

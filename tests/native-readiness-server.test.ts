@@ -65,7 +65,7 @@ test('synthetic readiness binds the child receipt to current project identity an
     const body = request(f);
     const send = () => fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const first = await send();
-    const result = await first.json() as { status: string; nativeInspectionAvailable: boolean; nativeMutationEnabled: boolean; job: { state: string; workerSession?: { hostContacted: false; phase: string } } };
+    const result = await first.json() as { status: string; nativeInspectionAvailable: boolean; nativeMutationEnabled: boolean; job: { jobId: string; state: string; workerSession?: { hostContacted: false; phase: string } }; syntheticPilotEvidence?: Record<string, any> };
     assert.equal(first.status, 201, JSON.stringify(result));
     assert.equal(result.status, 'synthetic-readiness-dispatched');
     assert.equal(result.nativeInspectionAvailable, false);
@@ -73,6 +73,12 @@ test('synthetic readiness binds the child receipt to current project identity an
     assert.equal(result.job.state, 'succeeded');
     assert.equal(result.job.workerSession?.hostContacted, false);
     assert.equal(result.job.workerSession?.phase, 'worker-exited');
+    assert.equal(result.syntheticPilotEvidence?.classification, 'synthetic-structural-idml-not-native-validated');
+    assert.equal(result.syntheticPilotEvidence?.readinessJobId, result.job.jobId);
+    assert.equal(result.syntheticPilotEvidence?.materialization?.sha256, result.syntheticPilotEvidence?.derivative?.sha256);
+    assert.equal(result.syntheticPilotEvidence?.materialization?.linkCount, 1);
+    assert.equal(result.syntheticPilotEvidence?.worker?.hostContacted, false);
+    assert.equal(result.syntheticPilotEvidence?.worker?.phase, 'worker-exited');
     const retry = await send();
     assert.equal(retry.status, 200);
     assert.equal((await f.jobs.list()).filter((job) => job.idempotencyKey === body.idempotencyKey).length, 1);
