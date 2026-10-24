@@ -101,7 +101,9 @@ test('catalog revalidation failure after running marks the readiness job failed 
     return lookupCount >= 3 ? null : originalLookup(projectId);
   } });
   try {
-    const response = await fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: await pair(f.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify(request(f)) });
+    const cookie = await pair(f.baseUrl);
+    const send = () => fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify(request(f)) });
+    const response = await send();
     assert.equal(response.status, 409);
     const readinessJob = (await f.jobs.list()).find(job => job.idempotencyKey === 'readiness-once');
     assert.ok(readinessJob);
@@ -117,6 +119,10 @@ test('catalog revalidation failure after running marks the readiness job failed 
     assert.equal(derivative?.kind, 'derivative');
     assert.equal(derivative?.sourceArtifactId, f.source.artifactId);
     assert.equal(derivative?.jobId, derivativeJob?.jobId);
+    const replay = await send();
+    assert.equal(replay.status, 409, 'same idempotency key refuses a retry of the failed job');
+    assert.equal((await f.jobs.list()).filter(job => job.idempotencyKey === 'readiness-once').length, 1);
+    assert.equal((await readdir(path.join(f.directory, 'materialized')).catch(() => [] as string[])).length, 0);
   } finally {
     await stop(f.server);
     await rm(f.directory, { recursive: true, force: true });
