@@ -96,6 +96,7 @@ async function sendOneReport() {
     nonce: ticket.nonce,
     targetScopeDigest: ticket.targetScopeDigest,
     pluginSha256: ticket.pluginSha256,
+    capabilities: ticket.capabilities,
     target: ticket.target,
     capturedAt: new Date().toISOString(),
     host: {

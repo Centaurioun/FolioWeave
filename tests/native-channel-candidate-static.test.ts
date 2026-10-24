@@ -77,6 +77,7 @@ test('no request is made on load; one valid click sends one fixed authenticated 
   assert.equal(body.sessionId, 's1');
   assert.equal(body.requestId, 'r1');
   assert.equal(body.nonce, 'n1');
+  assert.deepEqual(body.capabilities, ticket().capabilities);
   assert.deepEqual(body.target, ticket().target);
   assert.deepEqual(body.docs, [{ id: '27', fullName: '/derivative.idml', filePath: '/derivative.idml', saved: true, modified: false }]);
   assert.equal('editorialContent' in body, false);
