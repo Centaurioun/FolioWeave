@@ -151,7 +151,7 @@ test('spread page order and page counts, candidate page uncertainty and object t
   const noPage = envelope(); noPage.objects[0].pageIds = { status: 'unknown' };
   const pageCoverage = noPage.fieldAvailability.find((item: any) => item.fieldId === 'object.pageIds'); pageCoverage.status = 'unknown'; pageCoverage.reason = 'Page association unavailable';
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(noPage).success, true);
-  const invalid = envelope(); invalid.objects[0].rawBounds = measured({ ...bounds, width: 0 });
+  const invalid = envelope(); invalid.objects[0].rawBounds = measured({ ...bounds, width: -1 });
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(invalid).success, false);
   const mismatchOrder = envelope(); mismatchOrder.pages[0].index = 2;
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(mismatchOrder).success, false);
@@ -176,6 +176,17 @@ test('geometry is finite, positive, bounded and explicitly coordinate-qualified'
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(value).success, true);
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse({ ...value, pages: [{ ...value.pages[0], bounds: measured({ ...bounds, width: -1 }) }] }).success, false);
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse({ ...value, coordinates: { ...value.coordinates, transform: measured([1, 0, Infinity, 1, 0, 0]) } }).success, false);
+});
+
+test('measured object bounds preserve zero-area geometry while page and spread bounds require area', () => {
+  const zeroWidth = envelope(); zeroWidth.objects[0].rawBounds = measured({ ...bounds, width: 0 });
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(zeroWidth).success, true);
+  const zeroHeight = envelope(); zeroHeight.objects[0].rawBounds = measured({ ...bounds, height: 0 });
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(zeroHeight).success, true);
+  const zeroPage = envelope(); zeroPage.pages[0].bounds = measured({ ...bounds, width: 0 });
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(zeroPage).success, false);
+  const zeroSpread = envelope(); zeroSpread.spreads[0].bounds = measured({ ...bounds, height: 0 });
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(zeroSpread).success, false);
 });
 
 test('availability rejects contradictory state/value and allows explicit unknown or unsupported', () => {

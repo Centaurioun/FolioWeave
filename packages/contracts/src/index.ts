@@ -890,6 +890,12 @@ const NativeBoundsSchema = z.object({
   width: NativeFiniteSchema.positive(),
   height: NativeFiniteSchema.positive(),
 }).strict();
+const NativeObjectBoundsSchema = z.object({
+  x: NativeFiniteSchema,
+  y: NativeFiniteSchema,
+  width: NativeFiniteSchema.nonnegative(),
+  height: NativeFiniteSchema.nonnegative(),
+}).strict();
 function boundedEnumerableKeys(value: object, limit: number): string[] | undefined {
   const keys: string[] = [];
   for (const key in value) {
@@ -929,6 +935,7 @@ export const NativeFieldValueSchema = z.object({
     z.null(),
     z.array(z.union([NativeTextSchema, NativeFiniteSchema, z.boolean()])).max(256),
     NativeBoundsSchema,
+    NativeObjectBoundsSchema,
   ]).optional(),
 }).strict().superRefine((field, ctx) => {
   const hasValue = Object.prototype.hasOwnProperty.call(field, 'value');
@@ -979,6 +986,10 @@ const NativeMeasuredBoundsSchema = NativeFieldValueSchema.refine(
   (field) => field.status !== 'measured' || NativeBoundsSchema.safeParse(field.value).success,
   'Measured bounds must have finite coordinates and positive dimensions.'
 );
+const NativeMeasuredObjectBoundsSchema = NativeFieldValueSchema.refine(
+  (field) => field.status !== 'measured' || NativeObjectBoundsSchema.safeParse(field.value).success,
+  'Measured object bounds must have finite coordinates and nonnegative dimensions.'
+);
 export const NativeSpreadRecordSchema = z.object({
   id: NativeIdSchema,
   type: z.enum(['document-spread', 'master-spread']),
@@ -1002,7 +1013,7 @@ export const NativeObjectRecordSchema = z.object({
   spreadId: NativeIdSchema,
   pageIds: NativeStringListFieldSchema,
   kind: z.enum(['text-frame', 'image-frame', 'graphic', 'group', 'other']),
-  rawBounds: NativeMeasuredBoundsSchema,
+  rawBounds: NativeMeasuredObjectBoundsSchema,
   transform: NativeFieldValueSchema,
   geometryInterpretation: z.enum(['raw-object-space', 'approximate-document-space', 'unknown']),
   visible: NativeBooleanFieldSchema,
