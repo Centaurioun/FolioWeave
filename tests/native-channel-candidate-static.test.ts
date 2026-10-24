@@ -1,0 +1,94 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+const root = process.cwd();
+const manifest = JSON.parse(readFileSync(join(root, 'tools/native-inspector/channel-candidate/manifest.json'), 'utf8')) as Record<string, any>;
+const html = readFileSync(join(root, 'tools/native-inspector/channel-candidate/index.html'), 'utf8');
+const source = readFileSync(join(root, 'tools/native-inspector/channel-candidate/main.js'), 'utf8');
+
+function setup(documents: unknown[], host = { name: 'InDesign', version: '21.0.0' }, versions = { uxp: '8.0.0' }) {
+  const elements: Record<string, any> = {};
+  for (const id of ['ticket', 'send', 'status']) elements[id] = { value: '', textContent: '', disabled: false, handlers: {}, addEventListener(event: string, handler: Function) { this.handlers[event] = handler; } };
+  let commands: Record<string, Function> = {};
+  const calls: unknown[] = [];
+  const app = { documents: { get length() { return documents.length; }, item(index: number) { return documents[index]; } } };
+  const sandbox = {
+    document: { getElementById(id: string) { return elements[id]; } },
+    require(specifier: string) {
+      if (specifier === 'indesign') return { app };
+      if (specifier === 'uxp') return { entrypoints: { setup(config: any) { commands = config.commands; } }, host, versions };
+      throw new Error(`Unapproved module: ${specifier}`);
+    },
+    fetch: (...args: unknown[]) => { calls.push(args); return Promise.resolve({ ok: true, status: 200, json: async () => ({ accepted: true }) }); },
+    Promise, JSON, String, Number, Object, Array, RegExp, Error, Date, Math,
+  };
+  runInNewContext(source, sandbox, { timeout: 1000 });
+  return { elements, commands, calls };
+}
+
+function ticket() {
+  return {
+    protocolVersion: 'folio-native-host-channel-v1', sessionId: 's1', requestId: 'r1', nonce: 'n1',
+    targetScopeDigest: 'scope-sha256', pluginSha256: 'plugin-sha256', capabilities: ['read-document-identity'],
+    issuedAt: '2026-10-24T14:00:00Z', expiresAt: '2026-10-24T15:00:00Z', credential: 'opaque-credential',
+    target: { projectId: 'p1', fileId: 'f1', sourceArtifactId: 'a1', sourceSha256: 'source-sha256', derivativeArtifactId: 'd1', derivativeSha256: 'derivative-sha256', jobId: 'j1', issuePlanId: 'ip1', issuePlanVersion: 2, issuePlanDigest: 'plan-sha256', materializationId: 'm1', expectedPath: '/derivative.idml' },
+  };
+}
+
+test('manifest is InDesign only with exactly one fixed loopback network permission', () => {
+  assert.equal(manifest.manifestVersion, 5);
+  assert.deepEqual(manifest.host, { app: 'ID', minVersion: '18.5.0' });
+  assert.deepEqual(manifest.requiredPermissions?.network?.domains, ['http://127.0.0.1:3000']);
+  assert.deepEqual(Object.keys(manifest.requiredPermissions).sort(), ['network']);
+});
+
+test('panel requires an explicit action and bounds pasted ticket input', () => {
+  assert.match(html, /<textarea[^>]+maxlength="16384"/);
+  assert.match(html, /type="button"/);
+  assert.match(html, /id="send"/);
+  assert.match(source, /addEventListener\('click'/);
+});
+
+test('no request is made on load; one valid click sends one fixed authenticated POST and claims an untrusted report', async () => {
+  const context = setup([{ id: 27, fullName: '/derivative.idml', filePath: '/derivative.idml', saved: true, modified: false }]);
+  assert.equal(context.calls.length, 0);
+  context.elements.ticket.value = JSON.stringify(ticket());
+  context.elements.send.handlers.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(context.calls.length, 1);
+  const [url, options] = context.calls[0] as [string, any];
+  assert.equal(url, 'http://127.0.0.1:3000/api/native-channel/report');
+  assert.equal(options.method, 'POST');
+  assert.equal(options.headers.Authorization, 'Bearer opaque-credential');
+  assert.equal(options.headers['Content-Type'], 'application/json');
+  const body = JSON.parse(options.body);
+  assert.equal(body.classification, 'authenticated-transport-session-report-untrusted');
+  assert.equal(body.protocolVersion, 'folio-native-host-channel-v1');
+  assert.equal(body.sessionId, 's1');
+  assert.equal(body.requestId, 'r1');
+  assert.equal(body.nonce, 'n1');
+  assert.deepEqual(body.target, ticket().target);
+  assert.deepEqual(body.docs, [{ id: '27', fullName: '/derivative.idml', filePath: '/derivative.idml', saved: true, modified: false }]);
+  assert.equal('editorialContent' in body, false);
+});
+
+test('invalid ticket and second click never cause extra requests', async () => {
+  const context = setup([]);
+  context.elements.ticket.value = '{"protocolVersion":"wrong"}';
+  context.elements.send.handlers.click();
+  context.elements.ticket.value = JSON.stringify(ticket());
+  context.elements.send.handlers.click();
+  context.elements.send.handlers.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(context.calls.length, 1);
+});
+
+test('source contains no arbitrary host commands, file access, retry logic, or non-loopback network destination', () => {
+  assert.doesNotMatch(source, /\.open\s*\(|\.close\s*\(|\.save\s*\(|\.export\s*\(|eval\s*\(|Function\s*\(/i);
+  assert.doesNotMatch(source, /localFileSystem|\.fs\b|XMLHttpRequest|WebSocket|setTimeout|setInterval/i);
+  assert.match(source, /http:\/\/127\.0\.0\.1:3000\/api\/native-channel\/report/);
+  assert.match(source, /authenticated-transport-session-report-untrusted/);
+});
