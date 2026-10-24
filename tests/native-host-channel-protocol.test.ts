@@ -29,7 +29,7 @@ const report = () => ({
   classification: 'authenticated-transport-session-report-untrusted' as const,
   protocolVersion: ticket.protocolVersion, sessionId: ticket.sessionId, requestId: ticket.requestId,
   nonce: ticket.nonce, targetScopeDigest: ticket.targetScopeDigest, pluginSha256: ticket.pluginSha256,
-  target, capturedAt: '2026-10-24T10:00:20.000Z',
+  capabilities: [...ticket.capabilities], target, capturedAt: '2026-10-24T10:00:20.000Z',
   host: { name: 'InDesign' as const, version: '21.0', uxpVersion: '8.0' },
   documentCount: 1, docs: [{ id: 'doc-1', fullName: '/tmp/issue.idml', filePath: '/tmp/issue.idml', saved: true, modified: false }],
 });
@@ -55,6 +55,9 @@ test('transport report is strict, bounded, and separately classified as untruste
   assert.equal(HostChannelTransportReportSchema.safeParse(report()).success, true);
   assert.equal(HostChannelTransportReportSchema.safeParse({ ...report(), extra: 1 }).success, false);
   assert.equal(HostChannelTransportReportSchema.safeParse({ ...report(), documentCount: 1_000_001, docs: [] }).success, false);
+  assert.equal(HostChannelTransportReportSchema.safeParse({ ...report(), capabilities: ['read-document-identity'] }).success, false);
+  const { capabilities: _capabilities, ...missingCapabilities } = report();
+  assert.equal(HostChannelTransportReportSchema.safeParse(missingCapabilities).success, false);
   assert.equal(HostChannelTransportReportSchema.safeParse({ ...report(), host: { name: null, version: null, uxpVersion: null } }).success, true);
   assert.equal(HostChannelTransportReportSchema.safeParse({ ...report(), classification: 'native-app-verified' }).success, false);
 });
@@ -63,6 +66,9 @@ test('validator accepts only correlated report claims with exact target digest a
   assert.equal(validateHostChannelReport(ticket, report()), true);
   assert.equal(validateHostChannelReport(ticket, { ...report(), requestId: randomUUID() }), false);
   assert.equal(validateHostChannelReport(ticket, { ...report(), targetScopeDigest: 'e'.repeat(64) }), false);
+  assert.equal(validateHostChannelReport(ticket, { ...report(), capabilities: ['read-document-identity'] }), false);
+  const { capabilities: _capabilities, ...missingCapabilities } = report();
+  assert.equal(validateHostChannelReport(ticket, missingCapabilities), false);
   assert.equal(validateHostChannelReport(ticket, { ...report(), capturedAt: '2026-10-24T10:00:31.000Z' }), false);
   assert.equal(validateHostChannelReport(ticket, { ...report(), target: { ...target, issuePlanVersion: 4 } }), false);
   assert.equal(validateHostChannelReport(ticket, { ...report(), host: { name: 'InDesign', version: null, uxpVersion: '1' } }), false);

@@ -75,6 +75,7 @@ export const HostChannelTransportReportSchema = z.object({
   nonce: z.string().regex(/^[a-f0-9]{64}$/),
   targetScopeDigest: SHA256,
   pluginSha256: SHA256,
+  capabilities: CapabilitiesSchema,
   target: HostChannelTargetSchema,
   capturedAt: DateTime,
   host: z.object({
@@ -128,6 +129,7 @@ export function validateHostChannelReport(ticketValue: unknown, reportValue: unk
     report.sessionId === ticket.sessionId && report.requestId === ticket.requestId &&
     report.nonce === ticket.nonce && report.targetScopeDigest === ticket.targetScopeDigest &&
     report.targetScopeDigest === targetScopeDigest(ticket.target) && report.pluginSha256 === ticket.pluginSha256 &&
+    canonicalJson(report.capabilities) === canonicalJson(ticket.capabilities) &&
     canonicalJson(report.target) === canonicalJson(ticket.target) &&
     report.host.name === 'InDesign' && report.host.version !== null && report.host.uxpVersion !== null &&
     Number.isFinite(captured) && captured >= issued && captured < expires;
