@@ -49,6 +49,68 @@ test('illegal transitions fail without changing the projection', async (t) => {
   assert.equal((await store.get(created.jobId))?.jobVersion, 1);
 });
 
+test('worker lifecycle is journaled without changing job state and is replayed', async (t) => {
+  const { root, store } = await fixture(t);
+  const job = await store.create(input());
+  await store.transition(job.jobId, 'running');
+  const session = {
+    workerKind: 'synthetic-readiness' as const, sessionId: 'a'.repeat(32), childPid: 42,
+    requestDigest: digest('c'), nonceDigest: digest('d'), phase: 'starting' as const,
+    deadlineAt: '2026-10-24T00:00:30.000Z', updatedAt: '2026-10-24T00:00:01.000Z', hostContacted: false as const,
+  };
+  await store.recordWorkerLifecycle(job.jobId, session);
+  await store.recordWorkerLifecycle(job.jobId, { ...session, phase: 'ready', updatedAt: '2026-10-24T00:00:01.500Z' });
+  await store.recordWorkerLifecycle(job.jobId, { ...session, phase: 'dispatched', updatedAt: '2026-10-24T00:00:01.750Z' });
+  assert.equal((await store.get(job.jobId))?.state, 'running');
+  assert.equal((await store.get(job.jobId))?.jobVersion, 5);
+  const reopened = new NativeJobStore(root);
+  await reopened.load();
+  assert.equal((await reopened.get(job.jobId))?.workerSession?.phase, 'dispatched');
+  assert.equal((await reopened.recover())[0]?.workerSession?.phase, 'reconciliation-required');
+});
+
+test('worker lifecycle cannot replay a session, regress phases or record a native host claim', async (t) => {
+  const { store } = await fixture(t);
+  const job = await store.create(input());
+  await store.transition(job.jobId, 'running');
+  const impossibleFirst = await store.create(input({ idempotencyKey: 'request-2' }));
+  await store.transition(impossibleFirst.jobId, 'running');
+  const base = {
+    workerKind: 'synthetic-readiness' as const, sessionId: 'b'.repeat(32), requestDigest: digest('c'),
+    nonceDigest: digest('d'), phase: 'starting' as const, deadlineAt: '2026-10-24T00:00:30.000Z',
+    updatedAt: '2026-10-24T00:00:01.000Z', hostContacted: false as const,
+  };
+  await assert.rejects(store.recordWorkerLifecycle(impossibleFirst.jobId, { ...base, phase: 'response-received' }), /phase/i);
+  await store.recordWorkerLifecycle(job.jobId, base);
+  await store.recordWorkerLifecycle(job.jobId, { ...base, phase: 'ready', updatedAt: '2026-10-24T00:00:01.500Z' });
+  const dispatched = { ...base, phase: 'dispatched' as const, updatedAt: '2026-10-24T00:00:01.750Z' };
+  await store.recordWorkerLifecycle(job.jobId, dispatched);
+  await assert.rejects(store.recordWorkerLifecycle(job.jobId, dispatched), /session|phase/i);
+  await assert.rejects(store.recordWorkerLifecycle(job.jobId, { ...base, sessionId: 'c'.repeat(32), phase: 'starting' }), /phase|session/i);
+  await assert.rejects(store.recordWorkerLifecycle(job.jobId, { ...base, hostContacted: true } as never));
+});
+
+test('termination acknowledgement requires a monotonic child session and cannot be fabricated', async (t) => {
+  const { store } = await fixture(t);
+  const job = await store.create(input());
+  await store.transition(job.jobId, 'running');
+  const base = { workerKind: 'synthetic-readiness' as const, sessionId: 'e'.repeat(32), childPid: 123,
+    requestDigest: digest('c'), nonceDigest: digest('d'), deadlineAt: '2026-10-24T00:00:30.000Z',
+    updatedAt: '2026-10-24T00:00:01.000Z', hostContacted: false as const };
+  await store.recordWorkerLifecycle(job.jobId, { ...base, phase: 'starting' });
+  await store.recordWorkerLifecycle(job.jobId, { ...base, phase: 'ready', updatedAt: '2026-10-24T00:00:01.500Z' });
+  await store.recordWorkerLifecycle(job.jobId, { ...base, phase: 'dispatched', updatedAt: '2026-10-24T00:00:01.750Z' });
+  await store.recordWorkerLifecycle(job.jobId, { ...base, phase: 'cancellation-requested', updatedAt: '2026-10-24T00:00:02.000Z' });
+  await assert.rejects(store.recordWorkerLifecycle(job.jobId, { ...base, phase: 'termination-acknowledged', terminationAcknowledged: true, updatedAt: '2026-10-24T00:00:02.500Z' }), /evidence/i);
+  await assert.rejects(store.recordWorkerLifecycle(job.jobId, { ...base, phase: 'termination-acknowledged', terminationAcknowledged: true, exitCode: null, updatedAt: '2026-10-24T00:00:02.750Z' } as never), /schema|invalid|evidence/i);
+  await store.recordWorkerLifecycle(job.jobId, { ...base, phase: 'termination-acknowledged', terminationAcknowledged: true, exitSignal: 'SIGKILL', updatedAt: '2026-10-24T00:00:03.000Z' });
+  await store.recordWorkerLifecycle(job.jobId, { ...base, phase: 'unknown-outcome', terminationAcknowledged: true, exitSignal: 'SIGKILL', updatedAt: '2026-10-24T00:00:03.500Z' });
+  await store.transition(job.jobId, 'unknown-outcome');
+  await store.recordWorkerLifecycle(job.jobId, { ...base, phase: 'reconciliation-required', terminationAcknowledged: true, exitSignal: 'SIGKILL', updatedAt: '2026-10-24T00:00:04.000Z' });
+  await store.transition(job.jobId, 'reconciliation-required');
+  await assert.rejects(store.recordWorkerLifecycle(job.jobId, { ...base, childPid: 456, phase: 'unknown-outcome', terminationAcknowledged: true, exitCode: 0, updatedAt: '2026-10-24T00:00:04.000Z' }), /identity|evidence|phase/i);
+});
+
 test('complete journal corruption blocks reads that could authorize writes', async (t) => {
   const { root, store } = await fixture(t);
   await store.create(input());

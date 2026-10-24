@@ -104,6 +104,29 @@ export class LocalArtifactStore {
     return [...this.artifacts.values()].map(value => ({ ...value }));
   }
 
+  async recordMaterialization(record: NonNullable<NativeArtifactMetadata['materializations']>[number]): Promise<void> {
+    return this.serialize(async () => {
+      this.requireWritable();
+      const derivative = this.artifacts.get(record.derivativeArtifactId);
+      const source = this.artifacts.get(record.sourceArtifactId);
+      if (!derivative || derivative.kind !== 'derivative' || derivative.projectId !== record.projectId ||
+          derivative.sha256 !== record.sha256 || derivative.sizeBytes !== record.sizeBytes ||
+          derivative.sourceArtifactId !== record.sourceArtifactId || derivative.jobId !== record.jobId ||
+          !source || source.kind !== 'source' || source.projectId !== record.projectId || source.sha256 !== record.sourceSha256) {
+        throw new Error('Materialization provenance lineage or digest mismatch');
+      }
+      const current = derivative.materializations ?? [];
+      if (current.some((item) => item.materializationId === record.materializationId || item.fileName === record.fileName)) {
+        throw new Error('Materialization identity already exists');
+      }
+      const updated = NativeArtifactMetadataSchema.parse({ ...derivative, materializations: [...current, record] });
+      const next = new Map(this.artifacts);
+      next.set(derivative.artifactId, updated);
+      await this.persistManifest(next);
+      this.artifacts = next;
+    });
+  }
+
   async audit(): Promise<{ orphanFileIds: string[]; missingArtifactIds: string[]; corruptArtifactIds: string[] }> {
     this.requireLoaded();
     const known = new Set(this.artifacts.keys());

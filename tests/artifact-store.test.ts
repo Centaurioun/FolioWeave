@@ -26,6 +26,28 @@ async function temporaryRoot() { return await mkdtemp(join(tmpdir(), 'folioweave
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test('records immutable native materialization provenance in the existing manifest', async () => {
+  const root = await temporaryRoot();
+  try {
+    const store = new LocalArtifactStore(root);
+    await store.load();
+    const source = await store.putSource({ projectId: 'p', bytes: Buffer.from('source') });
+    const derivative = await store.putDerivative({ projectId: 'p', sourceArtifactId: source.artifactId, jobId: 'j', bytes: Buffer.from('derivative') });
+    const record = {
+      materializationId: 'mat_00000000-0000-4000-8000-000000000000', projectId: 'p', sourceArtifactId: source.artifactId,
+      derivativeArtifactId: derivative.artifactId, jobId: 'j', fileName: '00000000-0000-4000-8000-000000000000.idml',
+      format: 'idml' as const, sourceSha256: source.sha256, sha256: derivative.sha256, sizeBytes: 10, device: 1, inode: 2,
+      linkCount: 1 as const, createdAt: '2026-10-24T00:00:00.000Z', state: 'ready' as const, cleanupEligible: false as const,
+    };
+    await store.recordMaterialization(record);
+    assert.deepEqual((await store.get(derivative.artifactId))?.materializations, [record]);
+    const reopened = new LocalArtifactStore(root);
+    await reopened.load();
+    assert.deepEqual((await reopened.get(derivative.artifactId))?.materializations, [record]);
+    await assert.rejects(store.recordMaterialization({ ...record, sourceSha256: '0'.repeat(64) }), /lineage|mismatch/i);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test('uses disjoint generated source and derivative objects and only cleans eligible derivatives', async () => {
   const root = await temporaryRoot();
   try {

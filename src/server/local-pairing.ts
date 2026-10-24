@@ -9,10 +9,12 @@ export interface LocalPairingOptions {
   now?: () => number;
   sessionTtlMs?: number;
   maxAttempts?: number;
+  attemptWindowMs?: number;
 }
 
 const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_ATTEMPTS = 5;
+const DEFAULT_ATTEMPT_WINDOW_MS = 60_000;
 
 /**
  * In-memory proof of possession of a locally configured pairing secret.
@@ -26,6 +28,8 @@ export class LocalPairing {
   private readonly sessionTtlMs: number;
   private readonly maxAttempts: number;
   private failedAttempts = 0;
+  private attemptsStartedAt = 0;
+  private readonly attemptWindowMs: number;
   private readonly sessions = new Map<string, LocalPairingIdentity>();
 
   constructor(pairingSecret: string | undefined, options: LocalPairingOptions = {}) {
@@ -42,6 +46,9 @@ export class LocalPairing {
     this.maxAttempts = Number.isInteger(options.maxAttempts) && (options.maxAttempts ?? 0) > 0
       ? options.maxAttempts!
       : DEFAULT_MAX_ATTEMPTS;
+    this.attemptWindowMs = Number.isFinite(options.attemptWindowMs) && (options.attemptWindowMs ?? 0) > 0
+      ? options.attemptWindowMs!
+      : DEFAULT_ATTEMPT_WINDOW_MS;
   }
 
   get enabled(): boolean {
@@ -49,13 +56,20 @@ export class LocalPairing {
   }
 
   pair(candidateSecret: string): { sessionToken: string; identity: LocalPairingIdentity } | null {
-    if (!this.enabled || this.failedAttempts >= this.maxAttempts) return null;
+    if (!this.enabled) return null;
+    const now = this.now();
+    if (now - this.attemptsStartedAt >= this.attemptWindowMs) {
+      this.failedAttempts = 0;
+      this.attemptsStartedAt = now;
+    }
+    if (this.failedAttempts >= this.maxAttempts) return null;
 
     // Hash both inputs to the same fixed-size representation before constant-time comparison.
     const candidateDigest = createHash('sha256').update(candidateSecret).digest();
     const configuredDigest = createHash('sha256').update(this.configuredSecret!).digest();
     const matches = timingSafeEqual(candidateDigest, configuredDigest);
     if (!matches) {
+      if (this.failedAttempts === 0) this.attemptsStartedAt = now;
       this.failedAttempts += 1;
       return null;
     }

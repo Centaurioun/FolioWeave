@@ -13,6 +13,18 @@ import {
 
 const ZERO_DIGEST = '0'.repeat(64);
 const DiskEventSchema = NativeJobEventSchema.extend({ job: NativeJobRecordSchema }).strict();
+const WORKER_PHASE_TRANSITIONS: Readonly<Record<NonNullable<NativeJobRecord['workerSession']>['phase'], readonly NonNullable<NativeJobRecord['workerSession']>['phase'][]>> = {
+  starting: ['ready', 'dispatched', 'worker-exited-unexpectedly', 'unknown-outcome', 'reconciliation-required'],
+  ready: ['dispatched', 'cancellation-requested', 'worker-exited', 'worker-exited-unexpectedly', 'unknown-outcome', 'reconciliation-required'],
+  dispatched: ['cancellation-requested', 'termination-acknowledged', 'worker-exited', 'worker-exited-unexpectedly', 'response-received', 'unknown-outcome', 'reconciliation-required'],
+  'cancellation-requested': ['termination-acknowledged', 'worker-exited-unexpectedly', 'unknown-outcome', 'reconciliation-required'],
+  'termination-acknowledged': ['worker-exited', 'worker-exited-unexpectedly', 'unknown-outcome', 'reconciliation-required'],
+  'worker-exited': ['response-received', 'unknown-outcome', 'reconciliation-required'],
+  'worker-exited-unexpectedly': ['unknown-outcome', 'reconciliation-required'],
+  'response-received': ['worker-exited', 'cancellation-requested', 'unknown-outcome', 'reconciliation-required'],
+  'unknown-outcome': ['reconciliation-required'],
+  'reconciliation-required': [],
+};
 const SnapshotSchema = z.object({
   schemaVersion: z.literal(1),
   sequence: z.number().int().nonnegative(),
@@ -164,6 +176,20 @@ export class NativeJobStore {
     });
   }
 
+  async recordWorkerLifecycle(jobId: string, session: NonNullable<NativeJobRecord['workerSession']>): Promise<NativeJobRecord> {
+    return this.serialized(async () => {
+      this.assertWritable();
+      const current = this.jobs.get(jobId);
+      if (!current || (current.state !== 'running' && current.state !== 'unknown-outcome' && current.state !== 'reconciliation-required')) throw new Error('Worker lifecycle requires an active native job');
+      if (session.hostContacted !== false) throw new Error('Synthetic lifecycle cannot claim native host contact');
+      const prior = current.workerSession;
+      if (!isValidWorkerSessionUpdate(prior, session)) throw new Error('Worker session identity, evidence or phase transition is invalid');
+      const updated = NativeJobRecordSchema.parse({ ...current, workerSession: session, jobVersion: current.jobVersion + 1, updatedAt: session.updatedAt });
+      await this.append('worker-lifecycle', updated);
+      return structuredClone(updated);
+    });
+  }
+
   async list(): Promise<NativeJobRecord[]> {
     this.assertLoaded();
     return [...this.jobs.values()].map((job) => structuredClone(job));
@@ -174,6 +200,10 @@ export class NativeJobStore {
     const active = [...this.jobs.values()].filter((job) => job.state === 'running' || job.state === 'unknown-outcome');
     const recovered: NativeJobRecord[] = [];
     for (const job of active) {
+      if (job.workerSession && job.workerSession.phase !== 'reconciliation-required') {
+        const session = { ...job.workerSession, phase: 'reconciliation-required' as const, updatedAt: new Date(this.options.now()).toISOString() };
+        await this.recordWorkerLifecycle(job.jobId, session);
+      }
       if (job.state === 'running') await this.transition(job.jobId, 'unknown-outcome');
       recovered.push(await this.transition(job.jobId, 'reconciliation-required'));
     }
@@ -233,7 +263,14 @@ export class NativeJobStore {
       const collision = this.idempotency.get(idempotencyKey(event.job.projectId, event.job.idempotencyKey));
       if (collision) throw this.corrupt('duplicate idempotency key in journal');
     } else {
-      if (!prior || event.job.jobVersion !== prior.jobVersion + 1 || !isAllowedNativeJobTransition(prior.state, event.job.state)) throw this.corrupt('invalid transition event');
+      if (!prior || event.job.jobVersion !== prior.jobVersion + 1) throw this.corrupt('invalid transition event');
+      if (event.eventType === 'worker-lifecycle') {
+        const before = prior.workerSession;
+        const after = event.job.workerSession;
+        if (!after || event.job.state !== prior.state || !isValidWorkerSessionUpdate(before, after)) {
+          throw this.corrupt('invalid worker lifecycle event');
+        }
+      } else if (!isAllowedNativeJobTransition(prior.state, event.job.state)) throw this.corrupt('invalid transition event');
       if (immutableIdentity(prior) !== immutableIdentity(event.job)) throw this.corrupt('job identity changed across transition');
     }
     this.installProjection(event.job);
@@ -357,6 +394,20 @@ async function readPrivateFile(filePath: string): Promise<Buffer> {
 }
 function immutableIdentity(job: NativeJobRecord): string {
   return JSON.stringify({ projectId: job.projectId, idempotencyKey: job.idempotencyKey, requestDigest: job.requestDigest, mode: job.mode, documentId: job.documentId, sourceArtifactId: job.sourceArtifactId, sourceSha256: job.sourceSha256, issuePlanId: job.issuePlanId, issuePlanVersion: job.issuePlanVersion, operationDigest: job.operationDigest, approvalId: job.approvalId, createdAt: job.createdAt });
+}
+function isValidWorkerSessionUpdate(before: NativeJobRecord['workerSession'], after: NonNullable<NativeJobRecord['workerSession']>): boolean {
+  if (after.hostContacted !== false) return false;
+  if (after.phase === 'termination-acknowledged' && (after.terminationAcknowledged !== true || (after.exitCode == null && after.exitSignal === undefined))) return false;
+  if (after.terminationAcknowledged === true && ((after.exitCode == null && after.exitSignal === undefined) ||
+      !['termination-acknowledged', 'worker-exited', 'worker-exited-unexpectedly', 'unknown-outcome', 'reconciliation-required'].includes(after.phase))) return false;
+  if (!before) return after.phase === 'starting' && after.terminationAcknowledged !== true && after.exitCode === undefined && after.responseDigest === undefined;
+  return before.sessionId === after.sessionId && before.requestDigest === after.requestDigest && before.nonceDigest === after.nonceDigest &&
+    before.deadlineAt === after.deadlineAt && (!before.childPid || before.childPid === after.childPid) &&
+    (!before.responseDigest || before.responseDigest === after.responseDigest) &&
+    (before.exitCode === undefined || before.exitCode === after.exitCode) &&
+    (before.exitSignal === undefined || before.exitSignal === after.exitSignal) &&
+    (before.terminationAcknowledged !== true || after.terminationAcknowledged === true) &&
+    WORKER_PHASE_TRANSITIONS[before.phase].includes(after.phase);
 }
 function canonicalJobs(jobs: NativeJobRecord[]): string {
   return JSON.stringify([...jobs].sort((a, b) => a.jobId.localeCompare(b.jobId)));
