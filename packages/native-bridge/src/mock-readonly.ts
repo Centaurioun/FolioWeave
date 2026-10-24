@@ -124,7 +124,26 @@ export function inspectMockReadOnly(
   const parsedRequest = NativeInspectionRequestSchema.safeParse(rawRequest);
   if (!parsedRequest.success) return { ok: false, error: error('INVALID_REQUEST', 'Request does not match the bounded inspect-only schema.') };
   const request = parsedRequest.data;
-  const parsedEnvelope = safeParseNativeInspectionEnvelope(inputEnvelope, { maxBytes: ENVELOPE_BYTE_LIMIT });
+  if (request.nativeDocumentId !== undefined) {
+    return { ok: false, error: error('TARGET_UNAVAILABLE', 'Mock inspection cannot bind a native document identifier.', request.requestId) };
+  }
+  let normalizedEnvelope: ReturnType<typeof normalizeJson>;
+  try { normalizedEnvelope = normalizeJson(inputEnvelope, ENVELOPE_BYTE_LIMIT); }
+  catch { normalizedEnvelope = undefined; }
+  if (normalizedEnvelope?.value && typeof normalizedEnvelope.value === 'object' && !Array.isArray(normalizedEnvelope.value)) {
+    const rawEnvelope = normalizedEnvelope.value as Record<string, JsonValue>;
+    const rawProvenance = rawEnvelope.provenance;
+    const rawTarget = rawEnvelope.target;
+    const rawEnvelopeRequest = rawEnvelope.request;
+    const hasNativeId = (value: JsonValue | undefined): boolean => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.prototype.hasOwnProperty.call(value, 'nativeDocumentId');
+    if (rawProvenance === null || typeof rawProvenance !== 'object' || Array.isArray(rawProvenance) || rawProvenance.kind !== 'mock') {
+      return { ok: false, error: error('TARGET_UNAVAILABLE', 'Mock inspection requires mock provenance.', request.requestId) };
+    }
+    if (hasNativeId(rawTarget) || hasNativeId(rawEnvelopeRequest)) {
+      return { ok: false, error: error('TARGET_UNAVAILABLE', 'Mock inspection cannot include a native document identifier.', request.requestId) };
+    }
+  }
+  const parsedEnvelope = safeParseNativeInspectionEnvelope(normalizedEnvelope?.value ?? inputEnvelope, { maxBytes: ENVELOPE_BYTE_LIMIT });
   if (!parsedEnvelope.success) {
     const tooLarge = parsedEnvelope.error.issues.some((issue) => issue.message.includes('exceeds') || issue.message.includes('byte limit'));
     return { ok: false, error: error(tooLarge ? 'PAYLOAD_TOO_LARGE' : 'INSPECTION_UNAVAILABLE', tooLarge ? 'Inspection envelope exceeds the payload limit.' : 'Injected inspection envelope is invalid.') };

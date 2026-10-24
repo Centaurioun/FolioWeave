@@ -64,6 +64,28 @@ test('valid synthetic inspection is schema-valid and deterministic with injected
     ? (inspectMockReadOnly(request(), fixture(), () => '2026-10-25T00:00:00.000Z') as { ok: true; digest: string }).digest : '');
 });
 
+test('mock boundary refuses host-observed provenance even when native identity matches', () => {
+  const source = fixture();
+  source.target.nativeDocumentId = 'native-doc-1';
+  source.request.nativeDocumentId = 'native-doc-1';
+  source.provenance = { kind: 'host-observed', host: measured('Adobe InDesign'), version: measured('21.0'), capabilities: ['inspect-geometry', 'inspect-stories', 'inspect-styles'] };
+  const nativeRequest = { ...request(), nativeDocumentId: 'native-doc-1' };
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(source).success, true);
+  const result = inspectMockReadOnly(nativeRequest, source, clock);
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.error.code, 'TARGET_UNAVAILABLE');
+});
+
+test('mock boundary rejects a synthetic envelope carrying native document identity', () => {
+  const source = fixture() as unknown as Record<string, any>;
+  source.target.nativeDocumentId = 'native-doc-1';
+  source.request.nativeDocumentId = 'native-doc-1';
+  const nativeRequest = { ...request(), nativeDocumentId: 'native-doc-1' };
+  const result = inspectMockReadOnly(nativeRequest, source, clock);
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.error.code, 'TARGET_UNAVAILABLE');
+});
+
 test('request identity must exactly match the injected target and envelope', () => {
   for (const identity of ['projectId', 'sourceArtifactId', 'sourceSha256', 'derivativeArtifactId', 'derivativeSha256', 'expectedIssuePlanId', 'expectedIssuePlanVersion', 'requestId', 'opaqueTargetId']) {
     const changed = request() as Record<string, unknown>;
