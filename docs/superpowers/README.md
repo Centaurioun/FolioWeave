@@ -11,6 +11,7 @@
 5. **[Six-Cycle Iterative Refinement of the plan](../reviews/2026-10-23-native-plan-six-cycle-review.md)** — separate 6 iterations examining project fit, overengineering, security, scheduling, empirical tests and Codex execution. Revisions already applied to the plan/spec.
 6. **[Previous 12-project source review](../reviews/2026-10-23-integration-evaluation/README.md)** — pinned upstream IDs, licenses, candidate comparisons; do not conflate source review with runtime proof.
 7. **[G1.2 read-only transport and exact targeting plan](plans/2026-10-24-g1-native-readonly-transport-targeting.md)** — synthetic trusted-target guard and fail-closed host boundary; native host verification remains separately gated.
+8. **[G1 native pilot preflight design](specs/2026-10-24-g1-native-pilot-preflight-design.md)** and **[implementation plan](plans/2026-10-24-g1-native-pilot-preflight.md)** — sourced UXP feasibility, static read-only probe candidate, local inventory, and synthetic-only pilot gate; no live InDesign invocation.
 
 ## Launch policy
 
