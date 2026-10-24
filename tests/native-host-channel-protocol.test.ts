@@ -7,6 +7,7 @@ import {
   HostChannelTicketSchema,
   HostChannelTransportReportSchema,
   canonicalJson,
+  activationScopeDigest,
   sha256CanonicalJson,
   targetScopeDigest,
   validateHostChannelReport,
@@ -18,19 +19,21 @@ const target = {
   issuePlanVersion: 3, issuePlanDigest: 'c'.repeat(64), materializationId: 'materialization-1', expectedPath: '/tmp/issue.idml',
 };
 const issuedAt = '2026-10-24T10:00:00.000Z';
-const ticket = {
+const ticketBase = {
   protocolVersion: HOST_CHANNEL_PROTOCOL_VERSION,
   sessionId: '1'.repeat(32), requestId: randomUUID(), nonce: '2'.repeat(64),
   credential: Buffer.alloc(32, 7).toString('base64url'), issuedAt,
   expiresAt: '2026-10-24T10:00:30.000Z', targetScopeDigest: targetScopeDigest(target),
+  expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0',
   pluginSha256: 'd'.repeat(64), capabilities: [...HOST_CHANNEL_CAPABILITIES], target,
 };
+const ticket = { ...ticketBase, activationScopeDigest: activationScopeDigest(ticketBase) };
 const report = () => ({
   classification: 'authenticated-transport-session-report-untrusted' as const,
   protocolVersion: ticket.protocolVersion, sessionId: ticket.sessionId, requestId: ticket.requestId,
-  nonce: ticket.nonce, targetScopeDigest: ticket.targetScopeDigest, pluginSha256: ticket.pluginSha256,
+  nonce: ticket.nonce, targetScopeDigest: ticket.targetScopeDigest, activationScopeDigest: ticket.activationScopeDigest, pluginSha256: ticket.pluginSha256,
   capabilities: [...ticket.capabilities], target, capturedAt: '2026-10-24T10:00:20.000Z',
-  host: { name: 'InDesign' as const, version: '21.0', uxpVersion: '8.0' },
+  host: { name: 'InDesign' as const, version: ticket.expectedHostVersion, uxpVersion: ticket.expectedUxpVersion },
   documentCount: 1, docs: [{ id: 'doc-1', fullName: '/tmp/issue.idml', filePath: '/tmp/issue.idml', saved: true, modified: false }],
 });
 
@@ -47,6 +50,8 @@ test('strict ticket schema accepts a bounded valid ticket and rejects malformed 
   assert.equal(HostChannelTicketSchema.safeParse({ ...ticket, nonce: 'A'.repeat(64) }).success, false);
   assert.equal(HostChannelTicketSchema.safeParse({ ...ticket, targetScopeDigest: 'not-a-digest' }).success, false);
   assert.equal(HostChannelTicketSchema.safeParse({ ...ticket, capabilities: ['discover-host'] }).success, false);
+  assert.equal(HostChannelTicketSchema.safeParse({ ...ticket, expectedHostVersion: 'latest' }).success, false);
+  assert.equal(HostChannelTicketSchema.safeParse({ ...ticket, activationScopeDigest: 'e'.repeat(64) }).success, false);
   assert.equal(HostChannelTicketSchema.safeParse({ ...ticket, issuedAt: 'not-a-time' }).success, false);
   assert.equal(HostChannelTicketSchema.safeParse({ ...ticket, expiresAt: '2026-10-24T10:01:01.000Z' }).success, false);
 });
@@ -72,5 +77,7 @@ test('validator accepts only correlated report claims with exact target digest a
   assert.equal(validateHostChannelReport(ticket, { ...report(), capturedAt: '2026-10-24T10:00:31.000Z' }), false);
   assert.equal(validateHostChannelReport(ticket, { ...report(), target: { ...target, issuePlanVersion: 4 } }), false);
   assert.equal(validateHostChannelReport(ticket, { ...report(), host: { name: 'InDesign', version: null, uxpVersion: '1' } }), false);
+  assert.equal(validateHostChannelReport(ticket, { ...report(), host: { name: 'InDesign', version: '21.0.1', uxpVersion: ticket.expectedUxpVersion } }), false);
+  assert.equal(validateHostChannelReport(ticket, { ...report(), host: { name: 'InDesign', version: ticket.expectedHostVersion, uxpVersion: '8.0.1' } }), false);
 });
 

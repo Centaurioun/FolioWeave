@@ -62,8 +62,6 @@ export interface AppServerOptions {
   materializationWorkspace?: string;
   dataRoot?: string;
   readinessSnapshotLookup?: typeof projectRepository.getWorkspaceSnapshot;
-  /** Synthetic test seam only. Production startServer intentionally leaves the UXP channel disabled. */
-  nativeChannelEnabled?: boolean;
   now?: () => number;
 }
 
@@ -201,7 +199,6 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.post('/api/native-channel/report', express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }), async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false, nativeCommandDispatches: 0 as const };
-    if (options.nativeChannelEnabled !== true) return res.status(404).json({ error: 'NATIVE_CHANNEL_DISABLED', ...disabled });
     if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_HOST_ORIGIN_REQUIRED', ...disabled });
     if (!req.is('application/json')) return res.status(415).json({ error: 'NATIVE_CHANNEL_JSON_REQUIRED', ...disabled });
     const authorization = req.get('authorization');
@@ -218,25 +215,28 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.use(express.json({ limit: '5mb' }));
 
   const channelIssueAttempts = new Map<string, { startedAt: number; count: number }>();
-  app.post('/api/native-channel/sessions', (req, res) => {
+  app.post('/api/native-channel/pilot-activation', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
-    if (options.nativeChannelEnabled !== true) return res.status(404).json({ error: 'NATIVE_CHANNEL_DISABLED', ...disabled });
-    if (!hasSameOriginLoopbackRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
+    if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
-    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length !== 1 || typeof req.body.jobId !== 'string') {
-      return res.status(400).json({ error: 'READINESS_JOB_ID_REQUIRED', ...disabled });
+    const allowedKeys = ['jobId', 'expectedHostVersion', 'expectedUxpVersion', 'confirmReadOnly'];
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length !== allowedKeys.length ||
+        Object.keys(req.body).some((key) => !allowedKeys.includes(key)) || typeof req.body.jobId !== 'string' ||
+        typeof req.body.expectedHostVersion !== 'string' || typeof req.body.expectedUxpVersion !== 'string' || req.body.confirmReadOnly !== true) {
+      return res.status(400).json({ error: 'EXPLICIT_ONE_READ_ONLY_PILOT_CONFIRMATION_REQUIRED', ...disabled });
     }
     const now = (options.now ?? Date.now)();
     const attempt = channelIssueAttempts.get(identity.actorId);
     if (!attempt || now - attempt.startedAt >= 60_000) channelIssueAttempts.set(identity.actorId, { startedAt: now, count: 1 });
     else if (attempt.count >= 5) return res.status(429).json({ error: 'CHANNEL_PAIRING_RATE_LIMITED', ...disabled });
     else attempt.count += 1;
-    void nativeChannel.issue(req.body.jobId).then((ticket) => res.status(201).json({
+    void nativeChannel.issue(req.body.jobId, req.body.expectedHostVersion, req.body.expectedUxpVersion).then((ticket) => res.status(201).json({
       ticket,
-      classification: 'owner-issued-one-use-channel-ticket',
+      classification: 'owner-issued-one-read-only-pilot-activation',
       identityClaim: 'configured-local-secret-possession-only',
+      activationScopeDigest: ticket.activationScopeDigest,
       nativeInspectionAvailable: false,
       nativeMutationEnabled: false,
       nativeProofAllowed: false,
@@ -246,8 +246,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.post('/api/native-channel/sessions/:sessionId/revoke', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
-    if (options.nativeChannelEnabled !== true) return res.status(404).json({ error: 'NATIVE_CHANNEL_DISABLED', ...disabled });
-    if (!hasSameOriginLoopbackRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
+    if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
     const jobId = req.body?.jobId;
@@ -262,14 +261,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.get('/api/native-channel/sessions/:jobId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
-    if (options.nativeChannelEnabled !== true) return res.status(404).json({ error: 'NATIVE_CHANNEL_DISABLED', ...disabled });
-    if (!hasSameOriginLoopbackRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
+    if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
-    const job = await jobStore.get(req.params.jobId);
-    if (!job?.hostChannelSession) return res.status(404).json({ error: 'CHANNEL_SESSION_NOT_FOUND', ...disabled });
-    const { sessionId, requestId, phase, issuedAt, expiresAt, updatedAt, responseDigest } = job.hostChannelSession;
-    return res.json({ session: { sessionId, requestId, phase, issuedAt, expiresAt, updatedAt, responseDigest }, ...disabled });
+    const status = await nativeChannel.status(req.params.jobId);
+    if (!status) return res.status(404).json({ error: 'CHANNEL_SESSION_NOT_FOUND', ...disabled });
+    return res.json(status);
   });
 
   // Synthetic readiness only. The route resolves IDs through current application state,
@@ -280,6 +277,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
     let readinessJobResult: Awaited<ReturnType<NativeJobStore['get']>> = null;
+    let syntheticPilotEvidence: Record<string, unknown> | undefined;
     const catalog = new TrustedNativeCatalog({
       artifacts: artifactStore,
       jobs: jobStore,
@@ -355,6 +353,23 @@ export async function createAppServer(options: AppServerOptions = {}) {
           });
           readinessJob = await jobStore.transition(readinessJob.jobId, 'succeeded');
           readinessJobResult = readinessJob;
+          const sourceMeta = await artifactStore.get(resolution.sourceArtifactId);
+          const derivativeMeta = await artifactStore.get(derivativeId);
+          if (!sourceMeta || !derivativeMeta || !readinessJob.workerSession || readinessJob.workerSession.phase !== 'worker-exited') {
+            throw new Error('Synthetic pilot evidence is incomplete; reconciliation required');
+          }
+          syntheticPilotEvidence = {
+            classification: 'synthetic-structural-idml-not-native-validated',
+            project: { projectId: resolution.projectId },
+            source: { fileId: resolution.fileId, artifactId: sourceMeta.artifactId, sha256: sourceMeta.sha256, sizeBytes: sourceMeta.sizeBytes },
+            issuePlan: { planId: resolution.issuePlanId, version: resolution.issuePlanVersion, digest: resolution.issuePlanDigest },
+            readinessJobId: readinessJob.jobId,
+            derivative: { artifactId: derivativeMeta.artifactId, sha256: derivativeMeta.sha256, sizeBytes: derivativeMeta.sizeBytes },
+            materialization: { materializationId: materialized.materializationId, path: materialized.absolutePath, sha256: materialized.sha256,
+              sizeBytes: materialized.sizeBytes, device: materialized.device, inode: materialized.inode, linkCount: materialized.linkCount },
+            worker: { phase: readinessJob.workerSession.phase, hostContacted: readinessJob.workerSession.hostContacted,
+              exitCode: readinessJob.workerSession.exitCode, responseDigest: readinessJob.workerSession.responseDigest },
+          };
           return { job: readinessJob, receipt };
         } catch (error) {
           const session = await jobStore.get(readinessJob.jobId);
@@ -376,7 +391,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
     try {
       const result = await catalog.dispatch(req.body);
       return res.status(result.status === 'existing-job' ? 200 : 201).json({ ...result,
-        ...(readinessJobResult ? { job: readinessJobResult } : {}), nativeInspectionAvailable: false, nativeMutationEnabled: false });
+        ...(readinessJobResult ? { job: readinessJobResult } : {}), ...(syntheticPilotEvidence ? { syntheticPilotEvidence } : {}),
+        nativeInspectionAvailable: false, nativeMutationEnabled: false });
     } catch (error) {
       return res.status(409).json({ error: 'NATIVE_READINESS_REFUSED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
     }

@@ -22,11 +22,11 @@ async function listen(app: Express) {
 }
 async function stop(server: Server) { await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())); }
 
-async function fixture(options: { nativeChannelEnabled?: boolean } = {}) {
+async function fixture(options: { now?: () => number; fault?: (point: string) => void } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-host-channel-'));
   const artifacts = new LocalArtifactStore(path.join(directory, 'artifacts'));
   await artifacts.load();
-  const jobs = new NativeJobStore(path.join(directory, 'jobs'));
+  const jobs = new NativeJobStore(path.join(directory, 'jobs'), { ...(options.now ? { now: options.now } : {}), ...(options.fault ? { fault: options.fault } : {}) });
   const project = projectRepository.createProject({ name: 'G1 host channel synthetic', publicationTitle: 'Synthetic only' });
   const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
   const file = await projectRepository.ingestBuffer(project.projectId, 'channel-synthetic.idml', bytes, false);
@@ -38,7 +38,7 @@ async function fixture(options: { nativeChannelEnabled?: boolean } = {}) {
     pairingSecret: SECRET,
     materializationWorkspace: path.join(directory, 'materialized'),
     dataRoot: path.join(directory, 'data'),
-    nativeChannelEnabled: options.nativeChannelEnabled,
+    now: options.now,
   });
   const target = await listen(app);
   return { directory, artifacts, jobs, project, file: file.file, source, plan, ...target };
@@ -59,15 +59,16 @@ function readinessRequest(f: Awaited<ReturnType<typeof fixture>>) {
     issuePlanId: f.plan.planId, expectedIssuePlanVersion: f.plan.version, idempotencyKey: 'channel-readiness-once' };
 }
 
-async function readyAndTicket(f: Awaited<ReturnType<typeof fixture>>, cookie: string) {
+async function readyAndTicket(f: Awaited<ReturnType<typeof fixture>>, cookie: string, expectedHostVersion = '21.0.0', expectedUxpVersion = '8.0.0') {
   const ready = await fetch(`${f.baseUrl}/api/native-readiness`, {
     method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify(readinessRequest(f)),
   });
   assert.equal(ready.status, 201);
   const readyBody = await ready.json() as { job: { jobId: string; state: string } };
   assert.equal(readyBody.job.state, 'succeeded');
-  const issued = await fetch(`${f.baseUrl}/api/native-channel/sessions`, {
-    method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({ jobId: readyBody.job.jobId }),
+  const issued = await fetch(`${f.baseUrl}/api/native-channel/pilot-activation`, {
+    method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jobId: readyBody.job.jobId, expectedHostVersion, expectedUxpVersion, confirmReadOnly: true }),
   });
   assert.equal(issued.status, 201);
   return { jobId: readyBody.job.jobId, ticket: (await issued.json() as { ticket: Record<string, any> }).ticket };
@@ -82,6 +83,7 @@ function validReport(ticket: Record<string, any>, overrides: Record<string, unkn
     requestId: ticket.requestId,
     nonce: ticket.nonce,
     targetScopeDigest: ticket.targetScopeDigest,
+    activationScopeDigest: ticket.activationScopeDigest,
     pluginSha256: ticket.pluginSha256,
     capabilities: ticket.capabilities,
     target: ticket.target,
@@ -122,13 +124,13 @@ test('production channel is disabled by default and exposes no host mutation', a
   const response = await fetch(`${f.baseUrl}/api/native-channel/report`, {
     method: 'POST', headers: { Origin: f.baseUrl, 'Content-Type': 'application/json', Authorization: `Bearer ${'a'.repeat(43)}` }, body: '{}',
   });
-  assert.equal(response.status, 404);
+  assert.equal(response.status, 409);
   assert.equal((await response.json() as Record<string, unknown>).nativeMutationEnabled, false);
   assert.deepEqual(await f.jobs.list(), []);
 });
 
 test('real loopback HTTP synthetic client accepts one exact bound report as untrusted and rejects replay', async (t) => {
-  const f = await fixture({ nativeChannelEnabled: true });
+  const f = await fixture();
   t.after(async () => { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); });
   const cookie = await pairedCookie(f.baseUrl);
   const { jobId, ticket } = await readyAndTicket(f, cookie);
@@ -165,7 +167,7 @@ test('real loopback HTTP synthetic client accepts one exact bound report as untr
 });
 
 test('wrong Host or Origin is refused before consuming the session and no wildcard CORS is emitted', async (t) => {
-  const f = await fixture({ nativeChannelEnabled: true });
+  const f = await fixture();
   t.after(async () => { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); });
   const { jobId, ticket } = await readyAndTicket(f, await pairedCookie(f.baseUrl));
   const wrongOrigin = await sendReport(f.baseUrl, ticket, validReport(ticket), { Origin: 'http://evil.example:3000' });
@@ -187,7 +189,7 @@ test('untrusted static reports, wrong target/capability and modified host state 
     { label: 'wrong exact path despite duplicate basename', report: (ticket) => validReport(ticket, { docs: [{ ...validReport(ticket).docs[0], filePath: `/elsewhere/${path.basename(ticket.target.expectedPath)}` }] }) },
   ];
   for (const item of cases) {
-    const f = await fixture({ nativeChannelEnabled: true });
+    const f = await fixture();
     try {
       const { jobId, ticket } = await readyAndTicket(f, await pairedCookie(f.baseUrl));
       const response = await sendReport(f.baseUrl, ticket, item.report(ticket));
@@ -201,7 +203,7 @@ test('untrusted static reports, wrong target/capability and modified host state 
 });
 
 test('duplicate JSON keys and bearer replay are refused and durably burned', async (t) => {
-  const f = await fixture({ nativeChannelEnabled: true });
+  const f = await fixture();
   t.after(async () => { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); });
   const { jobId, ticket } = await readyAndTicket(f, await pairedCookie(f.baseUrl));
   const raw = JSON.stringify(validReport(ticket)).replace('"sessionId":', '"sessionId":"forged","sessionId":');
@@ -213,14 +215,74 @@ test('duplicate JSON keys and bearer replay are refused and durably burned', asy
 });
 
 test('session issuance requires paired same-origin owner and one successful readiness job', async (t) => {
-  const f = await fixture({ nativeChannelEnabled: true });
+  const f = await fixture();
   t.after(async () => { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); });
   const cookie = await pairedCookie(f.baseUrl);
-  const unpaired = await fetch(`${f.baseUrl}/api/native-channel/sessions`, { method: 'POST', headers: { Origin: f.baseUrl, 'Content-Type': 'application/json' }, body: JSON.stringify({ jobId: 'unknown' }) });
+  const unpaired = await fetch(`${f.baseUrl}/api/native-channel/pilot-activation`, { method: 'POST', headers: { Origin: f.baseUrl, 'Content-Type': 'application/json' }, body: JSON.stringify({ jobId: 'unknown', expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0', confirmReadOnly: true }) });
   assert.equal(unpaired.status, 401);
-  const forged = await fetch(`${f.baseUrl}/api/native-channel/sessions`, { method: 'POST', headers: { Origin: 'http://evil.example', Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({ jobId: 'unknown' }) });
+  const forged = await fetch(`${f.baseUrl}/api/native-channel/pilot-activation`, { method: 'POST', headers: { Origin: 'http://evil.example', Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({ jobId: 'unknown', expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0', confirmReadOnly: true }) });
   assert.equal(forged.status, 403);
-  const missing = await fetch(`${f.baseUrl}/api/native-channel/sessions`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({ jobId: 'unknown' }) });
+  const missing = await fetch(`${f.baseUrl}/api/native-channel/pilot-activation`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({ jobId: 'unknown', expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0', confirmReadOnly: true }) });
   assert.equal(missing.status, 409);
   assert.deepEqual(await f.jobs.list(), []);
+});
+
+test('owner activation accepts the exact four-component InDesign build version', async (t) => {
+  const f = await fixture();
+  t.after(async () => { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); });
+  const { ticket } = await readyAndTicket(f, await pairedCookie(f.baseUrl), '21.6.0.57', '8.0.0');
+  assert.equal(ticket.expectedHostVersion, '21.6.0.57');
+});
+
+test('owner status records passive ticket expiry durably and expired ticket is never accepted', async (t) => {
+  let clock = Date.parse('2026-10-24T12:00:00.000Z');
+  const f = await fixture({ now: () => clock });
+  t.after(async () => { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); });
+  const cookie = await pairedCookie(f.baseUrl);
+  const { jobId, ticket } = await readyAndTicket(f, cookie);
+  assert.equal((await f.jobs.get(jobId))?.hostChannelSession?.phase, 'pairing-active');
+  clock = Date.parse(ticket.expiresAt);
+  const status = await fetch(`${f.baseUrl}/api/native-channel/sessions/${jobId}`, { headers: { Origin: f.baseUrl, Cookie: cookie } });
+  assert.equal(status.status, 200);
+  const body = await status.json() as { session: { phase: string; durablePhase: string; observedPhase: string; reconciliationRequired: boolean } };
+  assert.equal(body.session.phase, 'expired');
+  assert.equal(body.session.durablePhase, 'expired');
+  assert.equal(body.session.observedPhase, 'expired');
+  assert.equal(body.session.reconciliationRequired, false);
+  assert.equal((await f.jobs.get(jobId))?.hostChannelSession?.phase, 'expired');
+  const report = await sendReport(f.baseUrl, ticket, validReport(ticket));
+  assert.equal(report.status, 409);
+  assert.equal((await f.jobs.get(jobId))?.hostChannelSession?.phase, 'expired');
+  const again = await fetch(`${f.baseUrl}/api/native-channel/sessions/${jobId}`, { headers: { Origin: f.baseUrl, Cookie: cookie } });
+  assert.equal((await again.json() as { session: { phase: string } }).session.phase, 'expired');
+});
+
+test('owner revocation burns an unused one-use ticket', async (t) => {
+  const f = await fixture();
+  t.after(async () => { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); });
+  const cookie = await pairedCookie(f.baseUrl);
+  const { jobId, ticket } = await readyAndTicket(f, cookie);
+  const revoke = await fetch(`${f.baseUrl}/api/native-channel/sessions/${ticket.sessionId}/revoke`, {
+    method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({ jobId }),
+  });
+  assert.equal(revoke.status, 200);
+  assert.equal((await f.jobs.get(jobId))?.hostChannelSession?.phase, 'revoked');
+  assert.equal((await sendReport(f.baseUrl, ticket, validReport(ticket))).status, 409);
+  assert.equal((await f.jobs.get(jobId))?.hostChannelSession?.phase, 'revoked');
+});
+
+test('journal failure after credential consumption returns uncertainty and never retries', async (t) => {
+  let failWrites = false;
+  const f = await fixture({ fault: (point) => { if (failWrites && point === 'journal-write') throw new Error('injected journal failure'); } });
+  t.after(async () => { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); });
+  const cookie = await pairedCookie(f.baseUrl);
+  const { jobId, ticket } = await readyAndTicket(f, cookie);
+  failWrites = true;
+  const first = await sendReport(f.baseUrl, ticket, validReport(ticket));
+  assert.equal(first.status, 409);
+  assert.equal((await first.json() as { reason: string }).reason, 'session-outcome-uncertain');
+  const status = await fetch(`${f.baseUrl}/api/native-channel/sessions/${jobId}`, { headers: { Origin: f.baseUrl, Cookie: cookie } });
+  assert.equal(status.status, 200);
+  assert.equal((await status.json() as { session: { phase: string; reconciliationRequired: boolean } }).session.reconciliationRequired, true);
+  assert.equal((await sendReport(f.baseUrl, ticket, validReport(ticket))).status, 409);
 });

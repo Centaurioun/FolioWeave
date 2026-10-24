@@ -210,6 +210,7 @@ function parseArgs(argv: string[]): Record<string, string> {
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
     if (!key?.startsWith('--')) throw new Error('Expected named options. See `bun run pilot:prepare -- --help`.');
+    if (key === '--help') { values[key] = ''; continue; }
     const value = argv[++i];
     if (!value || value.startsWith('--')) throw new Error(`Option ${key} requires a value.`);
     if (values[key]) throw new Error(`Option ${key} was supplied more than once.`);

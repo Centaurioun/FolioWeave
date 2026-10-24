@@ -76,7 +76,8 @@ test('host channel lifecycle persists only digests and requires reconciliation a
   await store.transition(job.jobId, 'succeeded');
   const channel = {
     sessionId: 'f'.repeat(32), requestId: 'request-1', credentialDigest: digest('1'), nonceDigest: digest('2'),
-    targetScopeDigest: digest('3'), pluginSha256: digest('4'), phase: 'pairing-active' as const,
+    targetScopeDigest: digest('3'), activationScopeDigest: digest('5'), expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0',
+    pluginSha256: digest('4'), phase: 'pairing-active' as const,
     issuedAt: '2026-10-24T00:00:00.000Z', expiresAt: '2026-10-24T00:01:00.000Z', updatedAt: '2026-10-24T00:00:00.000Z',
   };
   await store.recordHostChannelLifecycle(job.jobId, channel);
