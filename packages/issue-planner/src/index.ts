@@ -11,6 +11,137 @@ import {
 
 export const UNASSIGNED_ARCHETYPE_ID = 'unassigned-archetype' as const;
 
+/** Build source-linked spread candidates without claiming a native or visual measurement. */
+export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutArchetype[] {
+  if (report.status !== 'parsed' && report.status !== 'partially-parsed') return [];
+  return report.spreads
+    .filter((spread) => spread.spreadType === 'document-spread')
+    .map((spread, pageIndex) => {
+      const textFrames = report.textFrames.filter((frame) => frame.spreadId === spread.spreadId && frame.isVisible);
+      const imageFrames = report.imageFrames.filter((frame) => frame.spreadId === spread.spreadId && frame.isVisible);
+      const storyIds = new Set(textFrames.map((frame) => frame.parentStoryId).filter((id): id is string => Boolean(id)));
+      const stories = report.stories.filter((story) => storyIds.has(story.storyId) && story.isActive);
+      const expectedSlots = new Set<string>();
+      for (const story of stories) {
+        for (const styleName of story.appliedParagraphStyles) {
+          const normalized = normalizeSlot(styleName);
+          if (/headline|title|başlık/.test(normalized)) expectedSlots.add('headline');
+          else if (/subtitle|dek|spot|altbaşlık/.test(normalized)) expectedSlots.add('subtitle');
+          else if (/byline|author|yazar/.test(normalized)) expectedSlots.add('byline');
+          else if (/quote|alıntı/.test(normalized)) expectedSlots.add('pullQuote');
+          else if (/caption|altyazı/.test(normalized)) expectedSlots.add('caption');
+          else if (/heading|ara başlık/.test(normalized)) expectedSlots.add('heading');
+        }
+      }
+      if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
+      if (imageFrames.length > 0) expectedSlots.add('image');
+      if (expectedSlots.size === 0) expectedSlots.add('body');
+      const columns = textFrames.map((frame) => frame.columnCount).filter((count): count is number => Number.isInteger(count) && count !== undefined && count > 0);
+      const recommendedColumns = columns.length ? Math.max(1, Math.min(6, Math.round(columns.reduce((sum, count) => sum + count, 0) / columns.length))) : undefined;
+      const archetypeId = `idml-${report.sha256.slice(0, 10)}-${spread.spreadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+      return {
+        schemaVersion: SCHEMA_VERSION,
+        archetypeId,
+        label: `${report.fileName} · ${spread.spreadId} (${textFrames.length} metin ç.)`,
+        description: `${textFrames.length} görünür metin ve ${imageFrames.length} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
+        sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
+        contentRole: 'other' as const,
+        expectedSlots: [...expectedSlots].sort(),
+        hardConstraints: [],
+        softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],
+        ...(recommendedColumns ? { recommendedColumns } : {}),
+        adjustableGeometry: true,
+        confidence: null,
+        status: report.isSampleData ? 'sample-only' as const : 'inferred-candidate' as const,
+      };
+    });
+}
+
+export interface ArchetypeRecommendation {
+  archetypeId: string;
+  label: string;
+  score: number;
+  rationale: string;
+  evidence: string[];
+  sourceEvidence: LayoutArchetype['sourceEvidence'];
+  confidence: number | null;
+  status: LayoutArchetype['status'];
+  reviewRequired: true;
+}
+
+const SLOT_ROLE_ALIASES: Record<string, string[]> = {
+  headline: ['headline', 'title', 'başlık'],
+  subtitle: ['subtitle', 'dek', 'spot', 'altbaşlık'],
+  byline: ['byline', 'author', 'yazar'],
+  lead: ['lead', 'opening', 'giriş', 'açılış'],
+  heading: ['heading', 'section heading', 'ara başlık'],
+  body: ['body', 'text', 'metin', 'gövde'],
+  pullQuote: ['pullquote', 'pull quote', 'quote', 'alıntı'],
+  caption: ['caption', 'cutline', 'altyazı'],
+  table: ['table', 'tablo'],
+  footnote: ['footnote', 'dipnot'],
+  image: ['image', 'photo', 'visual', 'görsel', 'fotoğraf'],
+};
+
+function normalizeSlot(value: string): string {
+  return value.toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
+}
+
+/**
+ * Rank existing, source-backed layout archetypes against extracted article structure.
+ * Scores are deterministic relevance scores, not model confidence or measured fit.
+ */
+export function recommendArchetypes(
+  article: StructuredArticle,
+  archetypes: readonly LayoutArchetype[],
+  limit = 3
+): ArchetypeRecommendation[] {
+  if (!Number.isInteger(limit) || limit < 1) return [];
+
+  const presentRoles = new Set<string>(article.segments.map((segment) => segment.role));
+  if (article.images.length > 0 || article.lossAccounting.embeddedMediaCount > 0) {
+    presentRoles.add('image');
+  }
+  const roleEvidence = Array.from(presentRoles).sort();
+
+  return archetypes
+    .filter((archetype) => archetype.status !== 'rejected')
+    .map((archetype) => {
+      const matches = archetype.expectedSlots.filter((slot) => {
+        const normalized = normalizeSlot(slot);
+        return Object.entries(SLOT_ROLE_ALIASES).some(
+          ([role, aliases]) =>
+            presentRoles.has(role) &&
+            aliases.some((alias) => normalizeSlot(alias) === normalized)
+        );
+      });
+      const roleMatch = archetype.contentRole === article.editorialType;
+      const totalSignals = Math.max(1, archetype.expectedSlots.length + 1);
+      const score = Number(((matches.length + Number(roleMatch)) / totalSignals).toFixed(3));
+      const evidence = [
+        `DOCX editorialType=${article.editorialType}${roleMatch ? ' (eşleşti)' : ' (eşleşmedi)'}`,
+        `Kaynak blok rolleri: ${roleEvidence.join(', ') || 'belirlenmedi'}`,
+        matches.length
+          ? `Arketip yuvalarıyla eşleşen roller: ${matches.join(', ')}`
+          : 'Beklenen yuvalarla eşleşen kaynak rolü yok',
+        `Arketip kaynak kanıtı: ${archetype.sourceEvidence.length} referans`,
+      ];
+      return {
+        archetypeId: archetype.archetypeId,
+        label: archetype.label,
+        score,
+        rationale: `Yapısal benzerlik adayı (puan ${score}); yerel dizgi/uyum ölçümü değildir. Tasarımcı doğrulaması gerekir.`,
+        evidence,
+        sourceEvidence: archetype.sourceEvidence,
+        confidence: archetype.confidence,
+        status: archetype.status,
+        reviewRequired: true as const,
+      };
+    })
+    .sort((a, b) => b.score - a.score || a.archetypeId.localeCompare(b.archetypeId))
+    .slice(0, limit);
+}
+
 export interface IssuePlanValidationContext {
   knownArticleIds: ReadonlySet<string>;
   knownArchetypeIds: ReadonlySet<string>;

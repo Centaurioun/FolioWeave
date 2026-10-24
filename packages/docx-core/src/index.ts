@@ -996,3 +996,54 @@ export async function parseDocxBuffer(
 
   return StructuredArticleSchema.parse(article);
 }
+
+/**
+ * Creates a source-ordered editorial ledger sidecar without rewriting prose.
+ * `segments` retain parser order and their original strings, including leading
+ * and trailing whitespace. Any source block ordering defect fails closed.
+ */
+export function buildArticleEditorialLedger(article: StructuredArticle): {
+  format: 'folioweave-editorial-ledger';
+  formatVersion: 1;
+  articleId: string;
+  source: { fileId: string; fileName: string; sha256: string };
+  editorialType: StructuredArticle['editorialType'];
+  title: string;
+  bylineCandidate: string | null;
+  subtitleCandidate: string | null;
+  sourceBlockOrder: string[];
+  segments: StructuredArticle['segments'];
+  lossAccounting: StructuredArticle['lossAccounting'];
+  classificationMethod: StructuredArticle['classificationMethod'];
+  classificationReviewRequired: boolean;
+} {
+  const seen = new Set<string>();
+  for (const [index, segment] of article.segments.entries()) {
+    if (segment.orderIndex !== index) {
+      throw new Error(`DOCX source order is not contiguous at ${segment.sourceBlockId}`);
+    }
+    if (seen.has(segment.sourceBlockId)) {
+      throw new Error(`Duplicate DOCX source block identity: ${segment.sourceBlockId}`);
+    }
+    seen.add(segment.sourceBlockId);
+  }
+  return {
+    format: 'folioweave-editorial-ledger',
+    formatVersion: 1,
+    articleId: article.articleId,
+    source: {
+      fileId: article.sourceFileId,
+      fileName: article.sourceFileName,
+      sha256: article.sourceSha256,
+    },
+    editorialType: article.editorialType,
+    title: article.title,
+    bylineCandidate: article.bylineCandidate,
+    subtitleCandidate: article.subtitleCandidate,
+    sourceBlockOrder: article.segments.map(segment => segment.sourceBlockId),
+    segments: article.segments.map(segment => ({ ...segment })),
+    lossAccounting: { ...article.lossAccounting, warnings: [...article.lossAccounting.warnings] },
+    classificationMethod: article.classificationMethod,
+    classificationReviewRequired: article.classificationReviewRequired,
+  };
+}

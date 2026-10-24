@@ -18,6 +18,7 @@ import {
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import { HealthResponse } from '../lib/api.ts';
+import { recommendArchetypes } from '../../packages/issue-planner/src/index.ts';
 
 // ---------------------------------------------------------------------------
 // 03. TASARIM DNA'SI VIEW
@@ -25,7 +26,12 @@ import { HealthResponse } from '../lib/api.ts';
 
 export const DesignDnaView: React.FC<{
   designProfile: DesignProfile;
-}> = ({ designProfile }) => {
+  articles?: StructuredArticle[];
+}> = ({ designProfile, articles = [] }) => {
+  const recommendations = articles.map((article) => ({
+    article,
+    options: recommendArchetypes(article, designProfile.archetypes),
+  }));
   return (
     <div className="space-y-8">
       <div className="pb-6 border-b border-[#E7E2D8]">
@@ -40,24 +46,54 @@ export const DesignDnaView: React.FC<{
         </p>
       </div>
 
-      {/* Explicit Honest Unavailability Banner for Phase B */}
+      {/* Evidence boundary */}
       <div className="p-4 bg-[#FEF3C7] border border-[#F59E0B] rounded-md text-xs text-[#92400E] flex items-start gap-3">
         <Info className="w-4 h-4 shrink-0 mt-0.5" />
         <div className="space-y-1">
           <div className="font-semibold">
-            DURUM: 50 Sayılık Otomatik Stil Öğrenimi ve Kümeleme — Henüz Desteklenmiyor (Faz B)
+            Kanıta Dayalı Öneriler · Gerçek Stil Ölçümleri Ayrı Tutulur
           </div>
           {designProfile.isSampleData ? (
             <p>
-              Aşağıdaki <code className="font-mono">DesignProfile</code> ve mizanpaj arketipleri Faz A/A.5 şema sözleşmesini ve sayı planlayıcı doğrulamasını göstermek üzere yüklenmiş <strong>örnek şablon verisidir (<code className="font-mono">status: &quot;sample-only&quot;</code>)</strong>. Gerçek kullanıcı projelerine kopyalanmaz.
+              Aşağıdaki <code className="font-mono">DesignProfile</code> ve arketipler <strong>örnek şablon verisidir (<code className="font-mono">status: &quot;sample-only&quot;</code>)</strong>. Aşağıdaki öneriler yalnızca görüntülenen makale yapısıyla arketip rol/yuva eşleşmesini sıralar; gerçek projelere aktarılmaz.
             </p>
           ) : (
             <p>
-              Bu proje <strong>temiz kullanıcı projesidir (<code className="font-mono">isSampleData: false</code>)</strong>. Sentetik örnek derginin tipografi kuralları veya arketipleri bu projeye kopyalanmamıştır. Faz B kapsamında içe aktardığınız gerçek <code className="font-mono">.idml</code> sayılarından otomatik Tasarım DNA&apos;sı çıkarılacaktır.
+              Bu proje <strong>kullanıcı projesidir (<code className="font-mono">isSampleData: false</code>)</strong>. IDML geometrisi, stil örnekleri ve DOCX blok rolleri kaynak verisine dayanır. Öneri puanı deterministik yapısal sıralamadır; tasarım uyumu, dizgi sığması veya otomatik öğrenilmiş stil olarak yorumlanamaz.
             </p>
           )}
         </div>
       </div>
+
+      <section className="space-y-3" aria-labelledby="article-recommendations-heading">
+        <h2 id="article-recommendations-heading" className="text-base font-semibold text-[#1C1917]">
+          Makale İçin Arketip Önerileri ({articles.length})
+        </h2>
+        {articles.length === 0 ? (
+          <p className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs text-[#57534E]">
+            Öneri oluşturmak için bu projede ayrıştırılmış DOCX makalesi gerekir.
+          </p>
+        ) : recommendations.map(({ article, options }) => (
+          <article key={article.articleId} className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-2">
+            <h3 className="font-semibold text-sm text-[#1C1917]">{article.title}</h3>
+            {options.length === 0 ? (
+              <p className="text-xs text-[#57534E]">Kaynak kanıtı bulunan arketip yok; öneri üretilemedi.</p>
+            ) : options.map((option) => (
+              <div key={option.archetypeId} className="p-3 bg-white border border-[#E7E2D8] rounded text-xs space-y-1.5">
+                <div className="flex items-center justify-between gap-3">
+                  <strong className="text-[#1C1917]">{option.label}</strong>
+                  <span className="font-mono text-[#9A3412]">Yapısal puan {option.score} · inceleme gerekli</span>
+                </div>
+                <p className="text-[#57534E]">{option.rationale}</p>
+                <p className="text-[#57534E]">{option.evidence.join(' · ')}</p>
+                <p className="font-mono text-[11px] text-[#78716C]">
+                  Kaynak: {option.sourceEvidence.map((ref) => `${ref.issueId}, s.${ref.pageIndex} (${ref.sourceFileHash.slice(0, 12)}…)`).join(' · ')}
+                </p>
+              </div>
+            ))}
+          </article>
+        ))}
+      </section>
 
       {/* Global Style Tokens */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4 p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs">
@@ -99,7 +135,7 @@ export const DesignDnaView: React.FC<{
         </h2>
         {designProfile.rules.length === 0 ? (
           <div className="p-6 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs text-[#57534E]">
-            Bu temiz kullanıcı projesinde henüz çıkarılmış veya onaylanmış tasarım kuralı bulunmuyor (sentetik örnek kurallar gerçek projelere bulaştırılmaz).
+            Bu projede henüz kaynakla desteklenen veya onaylanmış tasarım kuralı yok. İçe aktarılan IDML ve DOCX kanıtı incelemeye hazır olduğunda kurallar kullanıcı incelemesiyle eklenebilir.
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -140,7 +176,7 @@ export const DesignDnaView: React.FC<{
         </h2>
         {designProfile.archetypes.length === 0 ? (
           <div className="p-6 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs text-[#57534E]">
-            Bu projede henüz tanımlanmış mizanpaj arketipi bulunmuyor. Sayı Planlayıcı&apos;da makaleleriniz için geçici olarak <code className="font-mono">unassigned-archetype</code> kullanabilir veya Faz B Tasarım DNA çıkarımını bekleyebilirsiniz.
+            Bu projede henüz kaynakla desteklenen mizanpaj arketipi yok. Makaleler sayı planına eklenebilir; arketip seçimi için kaynağı ve kanıtı olan bir aday gerekir.
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -342,18 +378,44 @@ export const ExportView: React.FC<{
     artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
     warnings: string[];
   }>;
+  onGenerateProductionOutput: (sourceFileId: string, idempotencyKey: string) => Promise<{
+    jobId: string;
+    status: string;
+    artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string; fileName?: string }>;
+    warnings: string[];
+  }>;
   isBusy: boolean;
-}> = ({ plan, idmlReports, files, onRunRenderJob, isBusy }) => {
+}> = ({ plan, idmlReports, files, onRunRenderJob, onGenerateProductionOutput, isBusy }) => {
   const [renderResult, setRenderResult] = useState<{
     jobId: string;
     status: string;
     artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
     warnings: string[];
   } | null>(null);
+  const [productionResult, setProductionResult] = useState<{
+    jobId: string;
+    status: string;
+    artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string; fileName?: string }>;
+    warnings: string[];
+  } | null>(null);
+  const [productionError, setProductionError] = useState<string | null>(null);
+  const [isGeneratingProduction, setIsGeneratingProduction] = useState(false);
 
   const reportList = Object.values(idmlReports);
   const sourceFileId = plan?.articles.find((article) => article.targetIssueFileId)?.targetIssueFileId ??
     files.find((file) => file.kind === 'idml')?.fileId;
+  const handleGenerateProductionOutput = async () => {
+    if (!sourceFileId) return;
+    setProductionError(null);
+    setIsGeneratingProduction(true);
+    try {
+      setProductionResult(await onGenerateProductionOutput(sourceFileId, globalThis.crypto.randomUUID()));
+    } catch (error) {
+      setProductionError((error as Error).message);
+    } finally {
+      setIsGeneratingProduction(false);
+    }
+  };
   const runDurableInspection = (adapterId: string) => {
     if (!sourceFileId) return Promise.reject(new Error('IDML kaynak dosyası bulunamadı.'));
     return onRunRenderJob(adapterId, sourceFileId, globalThis.crypto.randomUUID());
@@ -386,6 +448,23 @@ export const ExportView: React.FC<{
       </div>
 
       {/* Supported Phase A Exports */}
+      <section className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-4" aria-labelledby="production-package-heading">
+        <div>
+          <h2 id="production-package-heading" className="text-base font-semibold text-[#1C1917]">Kaynak Koruyan Sayı Teslim Paketi</h2>
+          <p className="mt-1 text-xs text-[#57534E]">Özgün IDML/DOCX baytları, sayı planı, sıralı makale içerik defterleri, Story/frame eşleme kaydı, uyarılar ve SHA-256 manifesti. İçerik IDML Story'lerine yazılmaz; paket tasarımcıya inceleme ve yerel InDesign uygulaması için hazırlanır, PDF provası değildir.</p>
+        </div>
+        <button type="button" disabled={isBusy || isGeneratingProduction || !plan || !sourceFileId} onClick={() => void handleGenerateProductionOutput()} className="px-4 py-2 text-xs font-medium text-white bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 rounded-md">{isGeneratingProduction ? 'Teslim paketi hazırlanıyor…' : 'Yeni Sayı Teslim Paketi Oluştur'}</button>
+        {productionError && <p role="alert" className="text-xs text-[#DC2626]">{productionError}</p>}
+        {productionResult && <div className="space-y-2 p-3 bg-white border border-[#D6CEBE] rounded-md text-xs">
+          <p>İş {productionResult.jobId} · {productionResult.status}</p>
+          {productionResult.artifacts.map((artifact) => <div key={artifact.fileId} className="flex flex-wrap items-center gap-3">
+            <a className="underline text-[#9A3412]" href={`/api/artifacts/${encodeURIComponent(artifact.fileId)}/download`}>{artifact.fileName ?? 'Üretim paketini indir'}</a>
+            <code>{artifact.sha256}</code><span>{artifact.validationStatus}</span>
+          </div>)}
+          {productionResult.warnings.map((warning, index) => <p key={index} className="text-[#92400E]">Uyarı: {warning}</p>)}
+        </div>}
+      </section>
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-4">
           <div className="flex items-center justify-between">
@@ -578,18 +657,18 @@ export const SettingsView: React.FC<{
         <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3">
           <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
             <HardDrive className="w-4 h-4 text-[#9A3412]" />
-            <span>Geçici (Ephemeral) Veri Saklama & Dağıtım Sınırı</span>
+            <span>Yerel Kalıcı Saklama & Dağıtım Sınırı</span>
           </div>
           <div className="font-mono text-[#44403C] space-y-1">
             <div>
-              Depolama Modu: <strong>{health?.storageMode ?? 'ephemeral-in-memory'}</strong>
+              Depolama Modu: <strong>{health?.storageMode ?? 'yerel-kalıcı'}</strong>
             </div>
             <div>
               Dağıtım Kapsamı: <strong>Özel Tek Kullanıcılı Geliştirme (Kimlik Doğrulama Yok)</strong>
             </div>
           </div>
           <p className="text-[#57534E] leading-relaxed">
-            Faz A.5 kapsamında yüklenen dosyalar sunucu belleğinde değişmez (immutable) SHA-256 parmak izleriyle tutulur ve süreç yeniden başlatıldığında sıfırlanır. Kimlik doğrulama ve kalıcı şifreli depolama eklenmeden genel (public) internete açılmamalıdır.
+            Projeler, özgün kaynak baytları ve üretim çıktıları bu bilgisayarda SHA-256 doğrulamasıyla kalıcı tutulur. Depolama yerel kullanıcı hesabı kapsamındadır ve şifrelenmiş değildir; uygulama yalnızca loopback üzerinde çalışır.
           </p>
         </div>
 
