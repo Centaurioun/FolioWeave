@@ -149,12 +149,12 @@ ${paddingComment}
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
   <Spread Self="u101">
-    <Page Self="p12" Name="12" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28"/>
-    <Page Self="p13" Name="13" AppliedMaster="u_master_A" GeometricBounds="0 595.28 841.89 1190.55"/>
-    <TextFrame Self="tf_headline_12" ParentStory="u201" PreviousTextFrame="n" NextTextFrame="n" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" GeometricBounds="72 56 196 540">
+    <Page Self="p12" Name="12" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>
+    <Page Self="p13" Name="13" AppliedMaster="u_master_A" GeometricBounds="0 595.28 841.89 1190.55" ItemTransform="1 0 0 1 0 0"/>
+    <TextFrame Self="tf_headline_12" ParentStory="u201" PreviousTextFrame="n" NextTextFrame="n" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" GeometricBounds="72 56 196 540" ItemTransform="1 0 0 1 0 0">
       <TextFramePreference TextColumnCount="1"/>
     </TextFrame>
-    <Rectangle Self="rect_hero_12" ContentType="GraphicType" GeometricBounds="220 56 760 540">
+    <Rectangle Self="rect_hero_12" ContentType="GraphicType" GeometricBounds="220 56 760 540" ItemTransform="1 0 0 1 0 0">
       <Image Self="img_hero_12">
         <Link Self="lnk_12" LinkResourceURI="file:Links/kent_hafizasi_portre.tif"/>
       </Image>
@@ -204,15 +204,15 @@ ${paddingComment}
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
   <Spread Self="u300">
-    <Page Self="p24" Name="24" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28"/>
-    <Page Self="p25" Name="25" AppliedMaster="u_master_A" GeometricBounds="0 595.28 841.89 1190.55"/>
-    <TextFrame Self="tf_opener_24" ParentStory="u310" PreviousTextFrame="n" NextTextFrame="n" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" GeometricBounds="64 48 180 548">
+    <Page Self="p24" Name="24" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>
+    <Page Self="p25" Name="25" AppliedMaster="u_master_A" GeometricBounds="0 595.28 841.89 1190.55" ItemTransform="1 0 0 1 0 0"/>
+    <TextFrame Self="tf_opener_24" ParentStory="u310" PreviousTextFrame="n" NextTextFrame="n" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" GeometricBounds="64 48 180 548" ItemTransform="1 0 0 1 0 0">
       <TextFramePreference TextColumnCount="1"/>
     </TextFrame>
-    <TextFrame Self="tf_body_25" ParentStory="u320" PreviousTextFrame="n" NextTextFrame="n" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" GeometricBounds="64 640 780 1140">
+    <TextFrame Self="tf_body_25" ParentStory="u320" PreviousTextFrame="n" NextTextFrame="n" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" GeometricBounds="64 640 780 1140" ItemTransform="1 0 0 1 0 0">
       <TextFramePreference TextColumnCount="2"/>
     </TextFrame>
-    <Rectangle Self="rect_portrait_24" ContentType="GraphicType" GeometricBounds="200 48 780 548">
+    <Rectangle Self="rect_portrait_24" ContentType="GraphicType" GeometricBounds="200 48 780 548" ItemTransform="1 0 0 1 0 0">
       <Image Self="img_p24">
         <Link Self="lnk_p24" LinkResourceURI="file:Links/atolye_portre_01.tif"/>
       </Image>
@@ -281,8 +281,8 @@ ${paddingComment}
 </Document>`);
     zip.file('Spreads/Spread_batch.xml', `<?xml version="1.0" encoding="UTF-8"?>
 <idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging"><Spread Self="spread_batch">
-  <Page Self="page_batch" Name="1" GeometricBounds="0 0 800 600"/>
-  <TextFrame Self="frame_batch_a" ParentStory="batch_a" GeometricBounds="10 10 390 290"/><TextFrame Self="frame_batch_b" ParentStory="batch_b" GeometricBounds="10 310 390 590"/><TextFrame Self="frame_batch_c" ParentStory="batch_c" GeometricBounds="410 10 790 590"/>
+  <Page Self="page_batch" Name="1" GeometricBounds="0 0 800 600" ItemTransform="1 0 0 1 0 0"/>
+  <TextFrame Self="frame_batch_a" ParentStory="batch_a" GeometricBounds="10 10 390 290" ItemTransform="1 0 0 1 0 0"/><TextFrame Self="frame_batch_b" ParentStory="batch_b" GeometricBounds="10 310 390 590" ItemTransform="1 0 0 1 0 0"/><TextFrame Self="frame_batch_c" ParentStory="batch_c" GeometricBounds="410 10 790 590" ItemTransform="1 0 0 1 0 0"/>
 </Spread></idPkg:Spread>`);
     const story = (id: string, title: string, content: string) => `<?xml version="1.0" encoding="UTF-8"?>
 <idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging"><Story Self="${id}" StoryTitle="${title}">
@@ -311,12 +311,12 @@ ${paddingComment}
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
   <Spread Self="u401">
-    <Page Self="p30" Name="30" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28"/>
-    <Page Self="p31" Name="31" AppliedMaster="u_master_A" GeometricBounds="0 595.28 841.89 1190.55"/>
-    <TextFrame Self="tf_chain_1" ParentStory="u500" PreviousTextFrame="n" NextTextFrame="tf_chain_2" GeometricBounds="80 56 760 540">
+    <Page Self="p30" Name="30" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>
+    <Page Self="p31" Name="31" AppliedMaster="u_master_A" GeometricBounds="0 595.28 841.89 1190.55" ItemTransform="1 0 0 1 0 0"/>
+    <TextFrame Self="tf_chain_1" ParentStory="u500" PreviousTextFrame="n" NextTextFrame="tf_chain_2" GeometricBounds="80 56 760 540" ItemTransform="1 0 0 1 0 0">
       <TextFramePreference TextColumnCount="2"/>
     </TextFrame>
-    <TextFrame Self="tf_chain_2" ParentStory="u500" PreviousTextFrame="tf_chain_1" NextTextFrame="tf_chain_3" GeometricBounds="80 640 760 1135">
+    <TextFrame Self="tf_chain_2" ParentStory="u500" PreviousTextFrame="tf_chain_1" NextTextFrame="tf_chain_3" GeometricBounds="80 640 760 1135" ItemTransform="1 0 0 1 0 0">
       <TextFramePreference TextColumnCount="2"/>
     </TextFrame>
   </Spread>
@@ -328,8 +328,8 @@ ${paddingComment}
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
   <Spread Self="u402">
-    <Page Self="p32" Name="32" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28"/>
-    <TextFrame Self="tf_chain_3" ParentStory="u500" PreviousTextFrame="tf_chain_2" NextTextFrame="n" GeometricBounds="80 56 760 540">
+    <Page Self="p32" Name="32" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>
+    <TextFrame Self="tf_chain_3" ParentStory="u500" PreviousTextFrame="tf_chain_2" NextTextFrame="n" GeometricBounds="80 56 760 540" ItemTransform="1 0 0 1 0 0">
       <TextFramePreference TextColumnCount="2"/>
     </TextFrame>
   </Spread>
@@ -370,8 +370,8 @@ ${paddingComment}
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:MasterSpread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
   <MasterSpread Self="u_master_A">
-    <Page Self="mp1" Name="A-Master" GeometricBounds="0 0 841.89 595.28"/>
-    <TextFrame Self="tf_master_folio" ParentStory="u_master_folio" PreviousTextFrame="n" NextTextFrame="n" GeometricBounds="800 48 825 200"/>
+    <Page Self="mp1" Name="A-Master" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>
+    <TextFrame Self="tf_master_folio" ParentStory="u_master_folio" PreviousTextFrame="n" NextTextFrame="n" GeometricBounds="800 48 825 200" ItemTransform="1 0 0 1 0 0"/>
   </MasterSpread>
 </idPkg:MasterSpread>`
     );
@@ -381,18 +381,18 @@ ${paddingComment}
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
   <Spread Self="u600">
-    <Page Self="p40" Name="40" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28"/>
-    <Group Self="grp_outer">
-      <Group Self="grp_inner">
-        <TextFrame Self="tf_nested_caption" ParentStory="u_grouped" PreviousTextFrame="n" NextTextFrame="n" GeometricBounds="520 60 580 500"/>
-        <Oval Self="oval_nested_photo" ContentType="GraphicType" GeometricBounds="120 60 500 500">
+    <Page Self="p40" Name="40" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>
+    <Group Self="grp_outer" ItemTransform="1 0 0 1 0 0">
+      <Group Self="grp_inner" ItemTransform="1 0 0 1 0 0">
+        <TextFrame Self="tf_nested_caption" ParentStory="u_grouped" PreviousTextFrame="n" NextTextFrame="n" GeometricBounds="520 60 580 500" ItemTransform="1 0 0 1 0 0"/>
+        <Oval Self="oval_nested_photo" ContentType="GraphicType" GeometricBounds="120 60 500 500" ItemTransform="1 0 0 1 0 0">
           <Image Self="img_nested">
             <Link Self="lnk_nested" LinkResourceURI="file:Links/nested_oval.tif"/>
           </Image>
         </Oval>
       </Group>
     </Group>
-    <TextFrame Self="tf_table_holder" ParentStory="u_table_unsupported" PreviousTextFrame="n" NextTextFrame="n" GeometricBounds="600 60 780 500"/>
+    <TextFrame Self="tf_table_holder" ParentStory="u_table_unsupported" PreviousTextFrame="n" NextTextFrame="n" GeometricBounds="600 60 780 500" ItemTransform="1 0 0 1 0 0"/>
   </Spread>
 </idPkg:Spread>`
     );
@@ -452,14 +452,14 @@ ${paddingComment}
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
   <Spread Self="u700">
-    <Page Self="p50" Name="50" AppliedMaster="n" GeometricBounds="0 0 841.89 595.28"/>
+    <Page Self="p50" Name="50" AppliedMaster="n" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>
     <!-- Non-reciprocal & duplicate target: both tf_a1 and tf_a2 point NextTextFrame to tf_b, while tf_b has PreviousTextFrame="n" -->
-    <TextFrame Self="tf_a1" ParentStory="u710" PreviousTextFrame="n" NextTextFrame="tf_b" GeometricBounds="50 50 200 250"/>
-    <TextFrame Self="tf_a2" ParentStory="u710" PreviousTextFrame="n" NextTextFrame="tf_b" GeometricBounds="50 260 200 450"/>
-    <TextFrame Self="tf_b" ParentStory="u710" PreviousTextFrame="n" NextTextFrame="n" GeometricBounds="220 50 400 450"/>
+    <TextFrame Self="tf_a1" ParentStory="u710" PreviousTextFrame="n" NextTextFrame="tf_b" GeometricBounds="50 50 200 250" ItemTransform="1 0 0 1 0 0"/>
+    <TextFrame Self="tf_a2" ParentStory="u710" PreviousTextFrame="n" NextTextFrame="tf_b" GeometricBounds="50 260 200 450" ItemTransform="1 0 0 1 0 0"/>
+    <TextFrame Self="tf_b" ParentStory="u710" PreviousTextFrame="n" NextTextFrame="n" GeometricBounds="220 50 400 450" ItemTransform="1 0 0 1 0 0"/>
     <!-- Cyclic thread: tf_c1 <-> tf_c2 -->
-    <TextFrame Self="tf_c1" ParentStory="u720" PreviousTextFrame="tf_c2" NextTextFrame="tf_c2" GeometricBounds="420 50 550 250"/>
-    <TextFrame Self="tf_c2" ParentStory="u720" PreviousTextFrame="tf_c1" NextTextFrame="tf_c1" GeometricBounds="420 260 550 450"/>
+    <TextFrame Self="tf_c1" ParentStory="u720" PreviousTextFrame="tf_c2" NextTextFrame="tf_c2" GeometricBounds="420 50 550 250" ItemTransform="1 0 0 1 0 0"/>
+    <TextFrame Self="tf_c2" ParentStory="u720" PreviousTextFrame="tf_c1" NextTextFrame="tf_c1" GeometricBounds="420 260 550 450" ItemTransform="1 0 0 1 0 0"/>
   </Spread>
 </idPkg:Spread>`
     );
@@ -503,8 +503,8 @@ ${paddingComment}
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
   <Spread Self="u900">
-    <Page Self="p1" Name="1" AppliedMaster="n" GeometricBounds="0 0 841.89 595.28"/>
-    <TextFrame Self="tf_dangling" ParentStory="u_nonexistent_story" PreviousTextFrame="n" NextTextFrame="tf_missing_next" GeometricBounds="60 60 400 500"/>
+    <Page Self="p1" Name="1" AppliedMaster="n" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>
+    <TextFrame Self="tf_dangling" ParentStory="u_nonexistent_story" PreviousTextFrame="n" NextTextFrame="tf_missing_next" GeometricBounds="60 60 400 500" ItemTransform="1 0 0 1 0 0"/>
   </Spread>
 </idPkg:Spread>`
     );
