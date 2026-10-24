@@ -1,0 +1,92 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { link, mkdir, open, lstat, realpath, unlink } from 'node:fs/promises';
+import path from 'node:path';
+import type { NativeArtifactMetadata, NativeJobRecord } from '../../packages/contracts/src/index.ts';
+import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
+
+export interface ArtifactAccess {
+  get(artifactId: string): Promise<NativeArtifactMetadata | null>;
+  read(artifactId: string): Promise<Buffer>;
+}
+export interface JobAccess { get(jobId: string): Promise<NativeJobRecord | null>; }
+export interface MaterializationRecord {
+  materializationId: string; derivativeArtifactId: string; projectId: string; sourceArtifactId: string; jobId: string;
+  fileName: string; format: 'idml'; sourceSha256: string; sha256: string; sizeBytes: number; device: number; inode: number;
+  linkCount: 1; createdAt: string; state: 'ready'; cleanupEligible: false;
+}
+export interface MaterializationRegistry { recordMaterialization(record: MaterializationRecord): Promise<void>; }
+export interface MaterializedDerivative extends MaterializationRecord { absolutePath: string; workspaceRoot: string; }
+
+const HASH = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const ID = /^art_[a-f0-9-]{36}$/;
+
+/** Creates a new private, byte-identical IDML copy. Published copies are retained on every uncertain outcome. */
+export class NativeDerivativeMaterializer {
+  constructor(private readonly workspace: string, private readonly artifacts: ArtifactAccess,
+    private readonly jobs: JobAccess, private readonly registry: MaterializationRegistry) {
+    if (!path.isAbsolute(workspace)) throw new Error('Materialization workspace must be absolute');
+  }
+
+  async materialize(artifactId: string): Promise<MaterializedDerivative> {
+    if (!ID.test(artifactId)) throw new Error('Invalid derivative artifact ID');
+    const derivative = await this.artifacts.get(artifactId);
+    if (!derivative || derivative.kind !== 'derivative' || derivative.cleanupState !== 'active' || !derivative.sourceArtifactId || !derivative.jobId) throw new Error('Active derivative artifact is required');
+    const [source, job, bytes] = await Promise.all([
+      this.artifacts.get(derivative.sourceArtifactId), this.jobs.get(derivative.jobId), this.artifacts.read(artifactId),
+    ]);
+    if (!source || source.kind !== 'source' || source.projectId !== derivative.projectId ||
+      job?.state !== 'succeeded' || job.projectId !== derivative.projectId || job.sourceArtifactId !== source.artifactId ||
+      job.sourceSha256 !== source.sha256 || !job.resultArtifactIds?.includes(artifactId)) throw new Error('Derivative lineage or successful job membership is invalid');
+    if (bytes.length !== derivative.sizeBytes || HASH(bytes) !== derivative.sha256) throw new Error('Derivative bytes do not match artifact metadata');
+    await inspectIdmlBuffer(bytes, { fileId: artifactId, fileName: 'derivative.idml' });
+
+    await mkdir(this.workspace, { recursive: true, mode: 0o700 });
+    const rootStat = await lstat(this.workspace);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (rootStat.mode & 0o077) !== 0 || rootStat.uid !== process.getuid?.()) throw new Error('Materialization workspace must be a private, owned non-symlink directory');
+    const root = await realpath(this.workspace);
+    const name = `${randomUUID()}.idml`;
+    const finalPath = path.join(root, name);
+    const tempPath = path.join(root, `.${randomUUID()}.tmp`);
+    const file = await open(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
+    try {
+      await file.writeFile(bytes);
+      await file.chmod(0o400);
+      await file.sync();
+    } catch (error) { await file.close(); throw error; }
+    await file.close();
+    try {
+      await link(tempPath, finalPath); // same-filesystem atomic no-replace publication
+      await unlink(tempPath);
+      const directory = await open(root, constants.O_RDONLY);
+      try {
+        try { await directory.sync(); }
+        catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (!['EINVAL', 'ENOTSUP', 'EISDIR', 'ENOSYS'].includes(String(code))) throw error;
+        }
+      } finally { await directory.close(); }
+      const before = await lstat(finalPath);
+      if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0 || (before.mode & 0o222) !== 0) throw new Error('Unsafe materialized IDML file');
+      const readHandle = await open(finalPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      let readback: Buffer;
+      let opened;
+      try { opened = await readHandle.stat(); readback = await readHandle.readFile(); }
+      finally { await readHandle.close(); }
+      if (!opened!.isFile() || opened!.nlink !== 1 || opened!.dev !== before.dev || opened!.ino !== before.ino ||
+        readback!.length !== bytes.length || HASH(readback!) !== derivative.sha256) throw new Error('Materialized file identity or bytes changed');
+      const record: MaterializationRecord = {
+        materializationId: `mat_${randomUUID()}`, derivativeArtifactId: artifactId, projectId: derivative.projectId,
+        sourceArtifactId: source.artifactId, jobId: job.jobId, fileName: name, format: 'idml',
+        sourceSha256: source.sha256, sha256: derivative.sha256, sizeBytes: bytes.length, device: Number(opened!.dev),
+        inode: Number(opened!.ino), linkCount: 1, createdAt: new Date().toISOString(), state: 'ready', cleanupEligible: false,
+      };
+      await this.registry.recordMaterialization(record);
+      return { ...record, absolutePath: finalPath, workspaceRoot: root };
+    } catch (error) {
+      // Do not unlink after publication: on an uncertain failure the artifact may be referenced.
+      try { await unlink(tempPath); } catch { /* already published or absent */ }
+      throw error;
+    }
+  }
+}

@@ -49,11 +49,14 @@ test('re-pairing with a new manager preserves actor identity and issues a new to
   assert.notEqual(second.sessionToken, first.sessionToken);
 });
 
-test('failed attempts are bounded and a successful pair resets the counter', () => {
-  const pairing = new LocalPairing(secret, { maxAttempts: 2 });
+test('failed attempts are bounded per window and recover after expiry', () => {
+  let now = 1_800_000_000_000;
+  const pairing = new LocalPairing(secret, { now: () => now, maxAttempts: 2, attemptWindowMs: 1_000 });
   assert.equal(pairing.pair('wrong'), null);
   assert.ok(pairing.pair(secret));
   assert.equal(pairing.pair('wrong'), null);
   assert.equal(pairing.pair('wrong'), null);
   assert.equal(pairing.pair(secret), null);
+  now += 1_000;
+  assert.ok(pairing.pair(secret));
 });
