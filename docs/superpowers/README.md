@@ -10,6 +10,7 @@
 4. **[Parallel Subagent Execution Protocol](plans/2026-10-23-parallel-subagent-execution-protocol.md)** — multi-agent DAG, branch/worktree isolation, exclusive file ownership, native-host single-writer lock, per-gate integration/test/review and measured concurrency.
 5. **[Six-Cycle Iterative Refinement of the plan](../reviews/2026-10-23-native-plan-six-cycle-review.md)** — separate 6 iterations examining project fit, overengineering, security, scheduling, empirical tests and Codex execution. Revisions already applied to the plan/spec.
 6. **[Previous 12-project source review](../reviews/2026-10-23-integration-evaluation/README.md)** — pinned upstream IDs, licenses, candidate comparisons; do not conflate source review with runtime proof.
+7. **[G1.2 read-only transport and exact targeting plan](plans/2026-10-24-g1-native-readonly-transport-targeting.md)** — synthetic trusted-target guard and fail-closed host boundary; native host verification remains separately gated.
 
 ## Launch policy
 
