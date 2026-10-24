@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { composeIdmlStories, composeIdmlStory } from '../packages/idml-core/src/composer/index.ts';
@@ -121,6 +122,29 @@ test('composes three active Stories atomically and preserves unselected package 
   assert.equal((await out.file('Stories/Story_u330.xml')!.async('string')).includes('AppliedCharacterStyle="CharacterStyle/Vurgu_Italik"'), true);
   assert.deepEqual(await out.file('Stories/Story_uc29.xml')!.async('nodebuffer'), untouched);
   assert.deepEqual(await out.file('Resources/Fonts.xml')!.async('nodebuffer'), unrelated);
+});
+
+test('identical batch inputs produce identical ZIP hashes across timestamp boundaries', async () => {
+  const source = await buildSyntheticIdmlBuffer('three-active-stories');
+  const replacements = [
+    { storyId: 'batch_a', paragraphs: ['Başlık'], paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
+    { storyId: 'batch_b', paragraphs: ['Gövde'], paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+    { storyId: 'batch_c', paragraphs: ['Alıntı'], paragraphStyleId: 'ParagraphStyle/Soru_Etiketi' },
+  ];
+  const first = await composeIdmlStories({ source, replacements });
+  await new Promise((resolve) => setTimeout(resolve, 2_100));
+  const second = await composeIdmlStories({ source, replacements });
+  const digest = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
+  assert.equal(digest(first.buffer), digest(second.buffer));
+  assert.equal(first.outputSha256, second.outputSha256);
+
+  const zip = await JSZip.loadAsync(first.buffer);
+  assert.equal(Object.values(zip.files).filter((entry) => entry.dir).length, 0, 'implicit directory entries are not emitted');
+  assert.ok(Object.values(zip.files).every((entry) => entry.date.getTime() === new Date('2000-01-01T00:00:00.000Z').getTime()));
+  const localNameLength = first.buffer.readUInt16LE(26);
+  assert.equal(first.buffer.toString('utf8', 30, 30 + localNameLength), 'mimetype');
+  assert.equal(first.buffer.readUInt16LE(8), 0, 'IDML mimetype remains stored without compression');
+  await inspectIdmlBuffer(first.buffer, { fileId: 'deterministic-output', fileName: 'deterministic.idml' });
 });
 
 test('prevalidates duplicate and unsafe batch targets', async () => {

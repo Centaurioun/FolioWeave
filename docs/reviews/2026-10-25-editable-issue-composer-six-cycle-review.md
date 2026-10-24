@@ -47,12 +47,12 @@ These six cycles are successive engineering review passes through requirements a
 
 ## Verification record
 
-- `npm test`: **279 passed, 0 failed**.
+- `npm test`: **281 passed, 0 failed** after deterministic retry regression was added.
 - `npm run lint -- --pretty false`: passed (`tsc --noEmit`).
 - `npm run build`: passed. Vite emitted an existing config warning about `__dirname` under the native config loader and a chunk-size warning for the 501 kB minified JavaScript bundle.
 - `git diff --check`: passed on the complete staged change set, including this report.
 - Browser workflow: one three-article composition completed and downloaded. Downloaded synthetic IDML SHA-256: `c4f3123e752140aa12ecbc723a5f1e1bf4ccd58c8352ab04748c0f54036b2e29`. Source IDML SHA-256: `7c467b44687569d4146b8f3458490311cdea7c45b20d30267fcd115680efeb16`. Verified targets: `batch_a`/`frame_batch_a`, `batch_b`/`frame_batch_b`, `batch_c`/`frame_batch_c`; three source blocks each. Eight untouched decompressed entries matched. This browser artifact predates the final mandatory detailed QC-report contract; the later API acceptance tests passed against that contract.
-- GitHub Actions checks on the pushed PR head are pending; GitGuardian Security Checks passed. PR remains open and must not be merged.
+- Earlier PR-head GitHub Actions and GitGuardian checks passed. The deterministic retry follow-up is awaiting its own final-head CI run.
 
 ## Remaining limits
 
@@ -65,3 +65,11 @@ These six cycles are successive engineering review passes through requirements a
 ## Disposition
 
 Suitable to update the existing PR after final diff/path/privacy inspection and a final PR-state check. Do not merge. Report only the verified synthetic structural workflow; do not claim publication readiness or native rendering.
+
+## Deterministic Retry Follow-up (2026-10-25)
+
+The first implementation fixed per-file XML content but allowed JSZip to assign current timestamps to non-`mimetype` entries and to synthesize implicit directory entries. A retry after derivative publication could therefore regenerate different bytes and collide with the existing job artifact identity. The writer now pins the timestamp on every emitted file and passes `createFolders: false` so no clock-dependent folder entries are added. `mimetype` remains first and stored; IDML is reopened and validated after generation.
+
+The regression in `tests/issue-composition-recovery.test.ts` uses the real `composeIdmlStories`, `ProjectRepository`, `NativeJobStore` and `LocalArtifactStore`. It injects failure at `after-derivative` before QC publication, verifies a reconciliation-required job with exactly one retained derivative and no QC, restarts all stores after a delay, recomposes the same proposal, confirms identical output SHA-256, reuses the same derivative artifact, publishes exactly one valid QC report, completes the record/job and verifies source IDML/DOCX bytes remain unchanged. No ambiguous state is reported as success.
+
+The composer regression waits across a ZIP timestamp boundary, compares output hashes, checks stable entry timestamps and confirms there are no synthesized folder entries. Follow-up verification: `npm test` **281 passed, 0 failed**; `npm run lint -- --pretty false` passed; `npm run build` passed with the two noted Vite warnings; `git diff --check` passed. Final PR CI for this follow-up is awaiting push.

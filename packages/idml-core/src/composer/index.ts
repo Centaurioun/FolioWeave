@@ -45,6 +45,10 @@ const zipLimits: ZipSecurityLimits = {
   maxUncompressedBytes: 80 * 1024 * 1024, maxSingleEntryUncompressedBytes: 25 * 1024 * 1024,
   maxEntries: 1500, maxCompressionRatio: 120,
 };
+// ZIP timestamps have a two-second DOS resolution. Pin every entry to a stable,
+// ZIP-valid epoch so retries of the same approved composition produce identical
+// package bytes even when they run in a later process.
+const deterministicZipDate = new Date('2000-01-01T00:00:00.000Z');
 
 function sha256(value: Buffer): string {
   return crypto.createHash('sha256').update(value).digest('hex');
@@ -155,7 +159,10 @@ export async function composeIdmlStories(request: ComposeIdmlStoriesRequest): Pr
   if (ordered[0]?.[0] !== 'mimetype') throw new Error('IDML mimetype entry is missing.');
   for (const [path, entry] of ordered) zip.file(path, targetXml.get(path) ?? entry.buffer, {
     compression: path === 'mimetype' ? 'STORE' : 'DEFLATE',
-    ...(path === 'mimetype' ? { date: new Date('2000-01-01T00:00:00.000Z') } : {}),
+    date: deterministicZipDate,
+    // Directory entries are optional in ZIP/IDML. The hardened source loader
+    // exposes file entries only; do not let JSZip synthesize timestamped folders.
+    createFolders: false,
   });
   const output = await zip.generateAsync({ type: 'nodebuffer', mimeType: 'application/vnd.adobe.indesign-idml-package', compression: 'DEFLATE', compressionOptions: { level: 6 } });
   const outReport = await inspectIdmlBuffer(output, { fileId: 'batch-output', fileName: 'composed.idml' });
