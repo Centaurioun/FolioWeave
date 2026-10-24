@@ -18,6 +18,7 @@ import {
 import {
   AIArticleProposal,
   EditOperation,
+  IssueCompositionRequest,
   IssuePlanArticleItem,
   ProjectRecord,
   VersionedIssuePlan,
@@ -82,6 +83,11 @@ const SYNTHETIC_FIXTURES = [
     key: 'simple-article.docx',
     label: 'simple-article.docx (Başlık + Altbaşlık + Alıntı)',
     desc: 'Sıralı kaynak blok (block-1..block-8) ve semantik rol çıkarımı.',
+  },
+  {
+    key: 'plain-article.docx',
+    label: 'plain-article.docx (Düzenlenebilir metin denemesi)',
+    desc: 'Biçimlendirme run’ı veya desteklenmeyen OOXML nesnesi içermeyen çok paragraflı sentetik makale.',
   },
   {
     key: 'complex-article.docx',
@@ -283,6 +289,25 @@ export default function App() {
     const res = await api.updateIssuePlan(planId, payload);
     await refreshWorkspace(selectedProjectId);
     return { warnings: res.warnings };
+  };
+
+  const handleComposeIssue = async (input: IssueCompositionRequest) => {
+    if (!snapshot || snapshot.project.isSampleData) throw new Error('Gerçek bir yayın projesi seçilmelidir; örnek proje salt okunurdur.');
+    const plan = activeIssuePlan;
+    const layout = snapshot.files.find((file) => file.fileId === input.idmlSourceFileId && file.kind === 'idml');
+    if (!plan || plan.projectId !== selectedProjectId || plan.planId !== input.planId || plan.version !== input.planVersion || input.projectId !== selectedProjectId || !layout || layout.sha256 !== input.idmlSourceSha256) {
+      throw new Error('Proje, kaynak IDML veya sayı planı onaylanan tekliften sonra değişti.');
+    }
+    for (const item of input.articles) {
+      const article = snapshot.articles.find((candidate) => candidate.articleId === item.articleId);
+      const docx = snapshot.files.find((file) => file.fileId === item.docxFileId && file.kind === 'docx');
+      if (!article || !docx || article.sourceFileId !== item.docxFileId || article.sourceSha256 !== item.docxSha256 || docx.sha256 !== item.docxSha256) {
+        throw new Error(`Makale ${item.articleId} kaynağı onaylanan tekliften sonra değişti.`);
+      }
+    }
+    const result = await api.composeIdml(input);
+    await refreshWorkspace(selectedProjectId);
+    return result;
   };
 
   const handleValidateOperation = async (payload: {
@@ -877,6 +902,7 @@ export default function App() {
           {/* VIEW 06: MİZANPAJ ÇALIŞMA ALANI */}
           {activeNav === 'mizanpaj-calisma-alani' && snapshot && (
             <LayoutWorkspaceView
+              projectId={selectedProjectId}
               files={snapshot.files}
               idmlReports={snapshot.idmlReports}
               articles={snapshot.articles}
@@ -884,6 +910,9 @@ export default function App() {
               onRequestAISuggestion={handleRequestAISuggestion}
               aiAvailable={Boolean(health?.aiProvider.available)}
               isBusy={isBusy}
+              plan={activeIssuePlan ?? undefined}
+              issueCompositions={snapshot.issueCompositions}
+              onComposeIssue={handleComposeIssue}
             />
           )}
 

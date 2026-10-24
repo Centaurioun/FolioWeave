@@ -50,6 +50,7 @@ export class LocalArtifactStore {
     await this.ensureSafeDirectory(join(this.root, 'objects'));
     await this.ensureSafeDirectory(join(this.root, 'objects', 'source'));
     await this.ensureSafeDirectory(join(this.root, 'objects', 'derivative'));
+    await this.ensureSafeDirectory(join(this.root, 'objects', 'report'));
     const manifestPath = join(this.root, MANIFEST);
     try {
       this.artifacts = await this.readManifest(manifestPath);
@@ -71,6 +72,15 @@ export class LocalArtifactStore {
       const source = this.artifacts.get(input.sourceArtifactId);
       if (!source || source.kind !== 'source' || source.projectId !== input.projectId) throw new Error('Derivative source artifact is missing or mismatched');
       return this.put(input, 'derivative');
+    });
+  }
+
+  async putReport(input: { projectId: string; sourceArtifactId: string; jobId: string; bytes: Buffer }): Promise<NativeArtifactMetadata> {
+    return this.serialize(async () => {
+      this.requireLoaded();
+      const source = this.artifacts.get(input.sourceArtifactId);
+      if (!source || source.kind !== 'source' || source.projectId !== input.projectId) throw new Error('Report source artifact is missing or mismatched');
+      return this.put({ ...input, validationStatus: 'structural' }, 'report');
     });
   }
 
@@ -200,7 +210,7 @@ export class LocalArtifactStore {
     });
   }
 
-  private async put(input: { projectId: string; bytes: Buffer; validationStatus?: ValidationStatus; sourceArtifactId?: string; jobId?: string; cleanupEligible?: boolean }, kind: 'source' | 'derivative'): Promise<NativeArtifactMetadata> {
+  private async put(input: { projectId: string; bytes: Buffer; validationStatus?: ValidationStatus; sourceArtifactId?: string; jobId?: string; cleanupEligible?: boolean }, kind: 'source' | 'derivative' | 'report'): Promise<NativeArtifactMetadata> {
     this.requireWritable();
     if (!input.projectId || input.projectId.length > 128 || !Buffer.isBuffer(input.bytes)) throw new Error('Invalid artifact input');
     if (input.validationStatus !== undefined && input.validationStatus !== 'unverified' && input.validationStatus !== 'structural') {
@@ -261,7 +271,7 @@ export class LocalArtifactStore {
   }
 
   private objectPath(metadata: NativeArtifactMetadata): string {
-    if (!SAFE_ID.test(metadata.artifactId) || !['source', 'derivative'].includes(metadata.kind)) throw new Error('Invalid artifact reference');
+    if (!SAFE_ID.test(metadata.artifactId) || !['source', 'derivative', 'report'].includes(metadata.kind)) throw new Error('Invalid artifact reference');
     return join(this.root, 'objects', metadata.kind, `${metadata.artifactId}.blob`);
   }
 

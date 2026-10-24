@@ -157,7 +157,11 @@ export class NativeJobStore {
       }
       const now = new Date(this.options.now()).toISOString();
       const job = NativeJobRecordSchema.parse({ ...input, schemaVersion: 1, jobId: randomUUID(), state: 'queued', jobVersion: 1, createdAt: now, updatedAt: now });
+      await this.options.fault?.('job-create-before-append');
       await this.append('job-created', job);
+      // This point models a caller-visible failure after the durable creation event.
+      // A retry must discover the existing idempotent record instead of creating another.
+      await this.options.fault?.('job-create-after-append');
       return structuredClone(job);
     });
   }
@@ -181,7 +185,10 @@ export class NativeJobStore {
       if (!current) throw new Error(`Unknown native job: ${jobId}`);
       if (!isAllowedNativeJobTransition(current.state, state)) throw new Error(`Illegal native job transition: ${current.state} -> ${state}`);
       const updated = NativeJobRecordSchema.parse({ ...current, ...details, state, jobVersion: current.jobVersion + 1, updatedAt: new Date(this.options.now()).toISOString() });
+      await this.options.fault?.(`job-transition-${state}-before-append`);
       await this.append(state === 'unknown-outcome' || state === 'reconciliation-required' ? 'job-recovered' : 'job-transitioned', updated);
+      // As above, retry/reconciliation observes the committed transition from the journal.
+      await this.options.fault?.(`job-transition-${state}-after-append`);
       return structuredClone(updated);
     });
   }

@@ -13,6 +13,7 @@ import {
   SCHEMA_VERSION,
   ZipManifestEntry,
 } from '../../contracts/src/index.ts';
+import { resolveContainingPage } from './geometry.ts';
 
 export interface IdmlParseOptions {
   fileId: string;
@@ -720,9 +721,6 @@ export async function inspectIdmlBuffer(
       geometricBounds: parseBoundsAttribute(p['@_GeometricBounds']),
     }));
 
-    const defaultPageName = pages[0]?.name;
-    const defaultPageId = pages[0]?.pageId;
-
     // Collect frames at spread level, inside nested groups, and inside page nodes if any
     const discoveredFrames = collectFramesRecursively(spreadNode, null, 0, []);
     for (const pNode of pageNodes) {
@@ -769,6 +767,8 @@ export async function inspectIdmlBuffer(
         const colCountRaw = tf.TextFramePreference?.['@_TextColumnCount'];
         const columnCount = colCountRaw ? Number(colCountRaw) : undefined;
         const bounds = extractBoundsFromGeometry(tf);
+        const pageAssignment = resolveContainingPage(bounds, pages.map((page) => ({ pageId: page.pageId, bounds: page.geometricBounds })));
+        const attributedPage = pageAssignment.status === 'resolved' ? pages.find((page) => page.pageId === pageAssignment.pageId) : undefined;
         const layerId = tf['@_ItemLayer'] ? String(tf['@_ItemLayer']) : undefined;
         const layerVisible = layerId ? layerVisibility.get(layerId) === true : true;
         const isVisible = item.visible && layerVisible;
@@ -785,6 +785,10 @@ export async function inspectIdmlBuffer(
           );
         } else if (item.nestingDepth > 0) {
           resolutionConfidence = 'nested-group-approximate';
+        }
+        if (!attributedPage) {
+          resolutionConfidence = 'ambiguous';
+          addFinding('warning', 'AMBIGUOUS_RESOLUTION', `TextFrame (${frameId}) tek bir sayfaya güvenle atanamadı (${pageAssignment.status === 'ambiguous' ? pageAssignment.reason : 'unknown'}).`, frameId, entry.path);
         }
 
         if (parentStoryId) {
@@ -820,8 +824,8 @@ export async function inspectIdmlBuffer(
           spreadId,
           spreadType,
           isVisible,
-          pageId: defaultPageId,
-          pageName: defaultPageName,
+          pageId: attributedPage?.pageId,
+          pageName: attributedPage?.name,
           parentStoryId,
           parentStoryResolved: false,
           previousFrameId,
@@ -872,7 +876,9 @@ export async function inspectIdmlBuffer(
         }
 
         const bounds = extractBoundsFromGeometry(rect);
-        const resolutionConfidence: IdmlImageFrameRecord['resolutionConfidence'] = !bounds
+        const pageAssignment = resolveContainingPage(bounds, pages.map((page) => ({ pageId: page.pageId, bounds: page.geometricBounds })));
+        const attributedPage = pageAssignment.status === 'resolved' ? pages.find((page) => page.pageId === pageAssignment.pageId) : undefined;
+        const resolutionConfidence: IdmlImageFrameRecord['resolutionConfidence'] = !bounds || !attributedPage
           ? 'ambiguous'
           : item.nestingDepth > 0
           ? 'nested-group-approximate'
@@ -885,7 +891,7 @@ export async function inspectIdmlBuffer(
           spreadId,
           spreadType,
           isVisible: item.visible && imageLayerVisible,
-          pageName: defaultPageName,
+          pageName: attributedPage?.name,
           parentGroupId: item.parentGroupId,
           nestingDepth: item.nestingDepth,
           resolutionConfidence,

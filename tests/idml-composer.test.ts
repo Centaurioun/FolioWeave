@@ -1,0 +1,159 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import JSZip from 'jszip';
+import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { composeIdmlStories, composeIdmlStory } from '../packages/idml-core/src/composer/index.ts';
+import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+
+test('composes a single active simple Story and labels structural-only proof', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  const result = await composeIdmlStory({
+    source, storyId: 'u201', text: 'Yeni & güvenli <metin>',
+    paragraphStyleId: 'ParagraphStyle/Baslik_Ana',
+  });
+  assert.notEqual(result.sourceSha256, result.outputSha256);
+  assert.equal(result.changedStoryId, 'u201');
+  assert.equal(result.nativeLayoutVerified, false);
+  assert.equal(result.overset, 'not-measured');
+  assert.equal(result.proofLabel, 'approximate-structural-idml');
+  const zip = await JSZip.loadAsync(result.buffer);
+  assert.equal(await zip.file('Stories/Story_u201.xml')!.async('string').then((s) => s.includes('Yeni &amp; güvenli &lt;metin&gt;')), true);
+  const localNameLength = result.buffer.readUInt16LE(26);
+  assert.equal(result.buffer.toString('utf8', 30, 30 + localNameLength), 'mimetype');
+  assert.equal(result.buffer.readUInt16LE(8), 0); // local header compression method: STORE
+});
+
+test('refuses orphan Stories and safely replaces supported multi-range Stories', async () => {
+  const orphan = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  await assert.rejects(() => composeIdmlStory({
+    source: orphan, storyId: 'uc29', text: 'must refuse', paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+  }), /not an active editable document Story/);
+  const multi = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const composed = await composeIdmlStory({
+    source: multi, storyId: 'u320', paragraphs: ['Body paragraph one', 'Body paragraph two'], paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+  });
+  const zip = await JSZip.loadAsync(composed.buffer);
+  const xml = await zip.file('Stories/Story_u320.xml')!.async('string');
+  assert.match(xml, /<ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle\/Govde_Metin"><CharacterStyleRange><Content>Body paragraph one<\/Content><\/CharacterStyleRange><\/ParagraphStyleRange><ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle\/Govde_Metin"><CharacterStyleRange><Content>Body paragraph two<\/Content>/);
+  assert.equal((xml.match(/<Br\/>/g) ?? []).length, 0);
+  const report = await inspectIdmlBuffer(composed.buffer, { fileId: 'reviewed-output', fileName: 'reviewed.idml' });
+  const story = report.stories.find((item) => item.storyId === 'u320')!;
+  assert.equal(story.paragraphCount, 2);
+  assert.equal(story.characterCount, 'Body paragraph one\nBody paragraph two'.length);
+});
+
+test('refuses unknown style identifiers', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  await assert.rejects(() => composeIdmlStory({
+    source, storyId: 'u201', text: 'x', paragraphStyleId: 'missing',
+  }), /does not resolve/);
+});
+
+test('retains explicit paragraph boundaries as separate IDML paragraph ranges', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  const result = await composeIdmlStory({
+    source, storyId: 'u201', paragraphs: ['First paragraph', 'Second paragraph'],
+    paragraphStyleId: 'ParagraphStyle/Baslik_Ana',
+  });
+  const zip = await JSZip.loadAsync(result.buffer);
+  const xml = await zip.file('Stories/Story_u201.xml')!.async('string');
+  assert.match(xml, /<ParagraphStyleRange[^>]*><CharacterStyleRange[^>]*><Content>First paragraph<\/Content><\/CharacterStyleRange><\/ParagraphStyleRange><ParagraphStyleRange[^>]*><CharacterStyleRange[^>]*><Content>Second paragraph<\/Content>/);
+  assert.equal((xml.match(/<Br\/>/g) ?? []).length, 0);
+  assert.equal((xml.match(/<Content>/g) ?? []).length, 2);
+  const report = await inspectIdmlBuffer(result.buffer, { fileId: 'paragraph-output', fileName: 'paragraphs.idml' });
+  const story = report.stories.find((item) => item.storyId === 'u201')!;
+  assert.equal(story.paragraphCount, 2);
+  assert.equal(story.characterCount, 'First paragraph\nSecond paragraph'.length);
+});
+
+test('applies role-specific paragraph and character styles for mapped paragraphs', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  const result = await composeIdmlStory({
+    source, storyId: 'u201', paragraphs: [
+      { text: 'Headline', paragraphStyleId: 'ParagraphStyle/Baslik_Ana', characterStyleId: 'CharacterStyle/Konusmaci_Kalin' },
+      { text: 'Body', paragraphStyleId: 'ParagraphStyle/Govde_Metin', characterStyleId: 'CharacterStyle/Vurgu_Italik' },
+    ],
+  });
+  const zip = await JSZip.loadAsync(result.buffer);
+  const xml = await zip.file('Stories/Story_u201.xml')!.async('string');
+  assert.match(xml, /<ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle\/Baslik_Ana"><CharacterStyleRange AppliedCharacterStyle="CharacterStyle\/Konusmaci_Kalin"><Content>Headline<\/Content><\/CharacterStyleRange><\/ParagraphStyleRange><ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle\/Govde_Metin"><CharacterStyleRange AppliedCharacterStyle="CharacterStyle\/Vurgu_Italik"><Content>Body<\/Content><\/CharacterStyleRange><\/ParagraphStyleRange>/);
+  assert.equal((xml.match(/<Br\/>/g) ?? []).length, 0);
+});
+
+test('preserves tabs and maps forced line breaks to IDML U+2028', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  const result = await composeIdmlStory({
+    source, storyId: 'u201', paragraphs: ['bir\tiki\nüç'], paragraphStyleId: 'ParagraphStyle/Baslik_Ana',
+  });
+  const zip = await JSZip.loadAsync(result.buffer);
+  const xml = await zip.file('Stories/Story_u201.xml')!.async('string');
+  assert.ok(xml.includes('bir\tiki\u2028üç'));
+});
+
+test('composes three active Stories atomically and preserves unselected package bytes', async () => {
+  const base = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const sourceZip = await JSZip.loadAsync(base);
+  const templateStory = await sourceZip.file('Stories/Story_u320.xml')!.async('string');
+  sourceZip.file('Stories/Story_u330.xml', templateStory.replaceAll('u320', 'u330'));
+  const map = await sourceZip.file('designmap.xml')!.async('string');
+  sourceZip.file('designmap.xml', map.replace('</Document>', '  <idPkg:Story src="Stories/Story_u330.xml"/>\n</Document>'));
+  const spread = await sourceZip.file('Spreads/Spread_u300.xml')!.async('string');
+  const frame = spread.match(/<TextFrame Self="tf_body_25"[^>]*>[\s\S]*?<\/TextFrame>/)![0]
+    .replace('tf_body_25', 'tf_body_330').replace('ParentStory="u320"', 'ParentStory="u330"');
+  sourceZip.file('Spreads/Spread_u300.xml', spread.replace('</Spread>', `    ${frame}\n  </Spread>`));
+  const source = await sourceZip.generateAsync({ type: 'nodebuffer' });
+  const before = await JSZip.loadAsync(source);
+  const untouched = await before.file('Stories/Story_uc29.xml')!.async('nodebuffer');
+  const unrelated = await before.file('Resources/Fonts.xml')!.async('nodebuffer');
+  const result = await composeIdmlStories({ source, replacements: [
+    { storyId: 'u310', paragraphs: ['Headline'], paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
+    { storyId: 'u320', paragraphs: ['Body', 'Second body'], paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+    { storyId: 'u330', paragraphs: [{ text: 'Styled', paragraphStyleId: 'ParagraphStyle/Govde_Metin', characterStyleId: 'CharacterStyle/Vurgu_Italik' }] },
+  ] });
+  assert.deepEqual(result.changedStoryIds, ['u310', 'u320', 'u330']);
+  const out = await JSZip.loadAsync(result.buffer);
+  for (const [id, expected] of [['u310', 'Headline'], ['u320', 'Body'], ['u330', 'Styled']]) {
+    const xml = await out.file(`Stories/Story_${id}.xml`)!.async('string');
+    assert.ok(xml.includes(expected));
+  }
+  const body = await out.file('Stories/Story_u320.xml')!.async('string');
+  assert.equal((body.match(/<ParagraphStyleRange/g) ?? []).length, 2);
+  assert.equal((await out.file('Stories/Story_u330.xml')!.async('string')).includes('AppliedCharacterStyle="CharacterStyle/Vurgu_Italik"'), true);
+  assert.deepEqual(await out.file('Stories/Story_uc29.xml')!.async('nodebuffer'), untouched);
+  assert.deepEqual(await out.file('Resources/Fonts.xml')!.async('nodebuffer'), unrelated);
+});
+
+test('identical batch inputs produce identical ZIP hashes across timestamp boundaries', async () => {
+  const source = await buildSyntheticIdmlBuffer('three-active-stories');
+  const replacements = [
+    { storyId: 'batch_a', paragraphs: ['Başlık'], paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
+    { storyId: 'batch_b', paragraphs: ['Gövde'], paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+    { storyId: 'batch_c', paragraphs: ['Alıntı'], paragraphStyleId: 'ParagraphStyle/Soru_Etiketi' },
+  ];
+  const first = await composeIdmlStories({ source, replacements });
+  await new Promise((resolve) => setTimeout(resolve, 2_100));
+  const second = await composeIdmlStories({ source, replacements });
+  const digest = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
+  assert.equal(digest(first.buffer), digest(second.buffer));
+  assert.equal(first.outputSha256, second.outputSha256);
+
+  const zip = await JSZip.loadAsync(first.buffer);
+  assert.equal(Object.values(zip.files).filter((entry) => entry.dir).length, 0, 'implicit directory entries are not emitted');
+  assert.ok(Object.values(zip.files).every((entry) => entry.date.getTime() === new Date('2000-01-01T00:00:00.000Z').getTime()));
+  const localNameLength = first.buffer.readUInt16LE(26);
+  assert.equal(first.buffer.toString('utf8', 30, 30 + localNameLength), 'mimetype');
+  assert.equal(first.buffer.readUInt16LE(8), 0, 'IDML mimetype remains stored without compression');
+  await inspectIdmlBuffer(first.buffer, { fileId: 'deterministic-output', fileName: 'deterministic.idml' });
+});
+
+test('prevalidates duplicate and unsafe batch targets', async () => {
+  const source = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  await assert.rejects(() => composeIdmlStories({ source, replacements: [
+    { storyId: 'u310', paragraphs: ['a'], paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
+    { storyId: 'u310', paragraphs: ['b'], paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
+  ] }), /Duplicate or unsafe/);
+  await assert.rejects(() => composeIdmlStories({ source, replacements: [
+    { storyId: '../u310', paragraphs: ['a'], paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
+  ] }), /Duplicate or unsafe/);
+});

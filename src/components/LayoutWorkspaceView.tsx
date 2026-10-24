@@ -15,9 +15,28 @@ import {
   SCHEMA_VERSION,
   StructuredArticle,
   UploadedFileRecord,
+  IssueCompositionRecord,
+  VersionedIssuePlan,
+  IssueCompositionRequest,
 } from '../../packages/contracts/src/index.ts';
+import { EditableIssueComposerPanel, ComposerMapping } from './EditableIssueComposerPanel.tsx';
+
+type CompletedIssueCompositionRecord = IssueCompositionRecord & {
+  lifecycleStatus: 'completed';
+  derivativeArtifactId: string;
+  qcArtifactId: string;
+  idmlSourceFileId: string;
+  articles: Array<{ articleId: string }>;
+};
+
+function isCompletedIssueCompositionRecord(record: IssueCompositionRecord): record is CompletedIssueCompositionRecord {
+  return 'lifecycleStatus' in record && record.lifecycleStatus === 'completed' &&
+    'idmlSourceFileId' in record && typeof record.derivativeArtifactId === 'string' &&
+    typeof record.qcArtifactId === 'string' && Array.isArray(record.articles);
+}
 
 interface LayoutWorkspaceViewProps {
+  projectId: string;
   files: UploadedFileRecord[];
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
@@ -34,16 +53,23 @@ interface LayoutWorkspaceViewProps {
   onRequestAISuggestion: (articleId: string) => Promise<void>;
   aiAvailable: boolean;
   isBusy: boolean;
+  plan?: VersionedIssuePlan;
+  issueCompositions?: IssueCompositionRecord[];
+  onComposeIssue?: (request: IssueCompositionRequest) => Promise<{ composition: IssueCompositionRecord; idmlDownloadUrl: string; qcDownloadUrl: string }>;
 }
 
 export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   files,
+  projectId,
   idmlReports,
   articles,
   onValidateOperation,
   onRequestAISuggestion,
   aiAvailable,
   isBusy,
+  plan,
+  issueCompositions = [],
+  onComposeIssue,
 }) => {
   const idmlFiles = useMemo(() => files.filter((f) => f.kind === 'idml'), [files]);
   const pdfFiles = useMemo(() => files.filter((f) => f.kind === 'pdf'), [files]);
@@ -56,6 +82,12 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   const [selectedSpreadIndex, setSelectedSpreadIndex] = useState(0);
   const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
   const [selectedStoryId, setSelectedStoryId] = useState<string | null>(null);
+  const [composerMappings, setComposerMappings] = useState<ComposerMapping[]>([]);
+  const [composerConfirmed, setComposerConfirmed] = useState(false);
+  const [composerStatus, setComposerStatus] = useState<'idle' | 'loading' | 'refused' | 'success' | 'error'>('idle');
+  const [composerMessage, setComposerMessage] = useState('');
+  const [composedRecord, setComposedRecord] = useState<IssueCompositionRecord | null>(null);
+  const [selectedCompositionId, setSelectedCompositionId] = useState('');
 
   // Semantic EditOperation tester state
   const [bindingConfirmedCheckbox, setBindingConfirmedCheckbox] = useState(true);
@@ -136,6 +168,35 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     });
   };
 
+  const handleCompose = async (request: IssueCompositionRequest) => {
+    if (!selectedIdmlFileId || !onComposeIssue || !plan || request.projectId !== projectId || request.planId !== plan.planId || request.planVersion !== plan.version || request.idmlSourceFileId !== selectedIdmlFileId) {
+      setComposerStatus('refused');
+      setComposerMessage('Proje, IDML kaynağı veya sayı planı teklif onayından sonra değişti.');
+      setComposerConfirmed(false);
+      return;
+    }
+    setComposerStatus('loading');
+    setComposerMessage('');
+    try {
+      const result = await onComposeIssue(request);
+      setComposedRecord(result.composition);
+      setSelectedCompositionId(result.composition.compositionId);
+      setComposerStatus('success');
+      setComposerMessage(`Tamamlanmış kayıt ${result.composition.compositionId} olarak kaydedildi.`);
+    } catch (error) {
+      setComposerStatus('error');
+      setComposerMessage((error as Error).message);
+    }
+  };
+
+  const completedCompositions = [...issueCompositions]
+    .filter(isCompletedIssueCompositionRecord)
+    .filter((record) => record.idmlSourceFileId === (activeReport?.fileId ?? ''))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const selectedPersistedComposition = completedCompositions.find((record) => record.compositionId === selectedCompositionId);
+  const shownComposition = composedRecord ?? selectedPersistedComposition ?? completedCompositions[0];
+  const shownCompositionArticleCount = shownComposition && Array.isArray(shownComposition.articles) ? shownComposition.articles.length : 1;
+
   return (
     <div className="space-y-6">
       {/* Workspace Header & Mode Bar */}
@@ -192,6 +253,10 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                 setSelectedFrameId(null);
                 setSelectedStoryId(null);
                 setValidationResult(null);
+                setComposerMappings([]);
+                setComposerConfirmed(false);
+                setComposedRecord(null);
+                setComposerStatus('idle');
               }}
               className="w-full px-2.5 py-1.5 text-xs bg-white border border-[#D6CEBE] rounded text-[#1C1917]"
             >
@@ -696,6 +761,43 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
           )}
         </div>
       </div>
+      {activeReport && onComposeIssue && plan && <section className="rounded-md border border-[#E7E2D8] bg-white p-4" aria-label="Düzenlenebilir sayı oluşturucu">
+        {completedCompositions.length > 0 && <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center">
+          <label htmlFor="reopen-composition" className="text-xs font-semibold text-[#57534E]">Tamamlanmış yapısal sayıyı yeniden aç</label>
+          <select id="reopen-composition" className="rounded border border-[#D6CEBE] bg-white px-2.5 py-2 text-sm text-[#1C1917] focus:outline-none focus:ring-2 focus:ring-[#9A3412]" value={selectedCompositionId || completedCompositions[0]!.compositionId} onChange={(event) => { setSelectedCompositionId(event.target.value); setComposedRecord(null); setComposerStatus('idle'); }}>
+            {completedCompositions.map((record) => <option key={record.compositionId} value={record.compositionId}>{record.compositionId} · {record.articles.length} makale · {new Date(record.createdAt).toLocaleString('tr-TR')}</option>)}
+          </select>
+        </div>}
+        <EditableIssueComposerPanel
+          projectId={projectId}
+          plan={plan}
+          idmlSources={idmlFiles.filter((file) => !file.isSampleData)}
+          sourceIdmlFileId={selectedIdmlFileId}
+          onSourceIdmlFileIdChange={(fileId) => {
+            setSelectedIdmlFileId(fileId);
+            setComposerMappings([]);
+            setComposerConfirmed(false);
+            setComposedRecord(null);
+            setComposerStatus('idle');
+            setSelectedStoryId(null);
+            setSelectedFrameId(null);
+            setSelectedSpreadIndex(0);
+          }}
+          articles={articles.filter((article) => !article.isSampleData)}
+          activeStories={activeReport.stories}
+          styles={activeReport.styles}
+          mappings={composerMappings}
+          onMappingsChange={setComposerMappings}
+          confirmed={composerConfirmed}
+          onConfirmationChange={setComposerConfirmed}
+          onCompose={handleCompose}
+          status={composerStatus === 'idle' && shownComposition ? 'success' : composerStatus}
+          statusMessage={composerMessage || (composerStatus === 'idle' && shownComposition ? `Önceki tamamlanmış kayıt: ${shownComposition.compositionId} · ${shownCompositionArticleCount} makale` : undefined)}
+          structuralDownloadUrl={shownComposition?.derivativeArtifactId ? `/api/artifacts/${encodeURIComponent(shownComposition.derivativeArtifactId)}/download` : null}
+          qcDownloadUrl={shownComposition?.qcArtifactId ? `/api/artifacts/${encodeURIComponent(shownComposition.qcArtifactId)}/download` : null}
+          disabled={isBusy}
+        />
+      </section>}
     </div>
   );
 };

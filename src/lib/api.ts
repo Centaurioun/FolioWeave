@@ -4,6 +4,9 @@ import {
   EditOperation,
   IdmlInspectionReport,
   IssuePlanArticleItem,
+  IssueCompositionRecord,
+  IssueCompositionRecordV2,
+  IssueCompositionRequest,
   LayoutArchetype,
   ProjectRecord,
   StructuredArticle,
@@ -37,6 +40,7 @@ export interface WorkspaceSnapshot {
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
   issuePlans: VersionedIssuePlan[];
+  issueCompositions: IssueCompositionRecord[];
   designProfile: DesignProfile;
   archetypes: LayoutArchetype[];
 }
@@ -202,6 +206,30 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }).then((r) => handleJson<ProductionJobResult>(r));
+  },
+
+  composeIdml(payload: IssueCompositionRequest): Promise<{
+    composition: IssueCompositionRecordV2;
+    job: { jobId: string; state: string };
+    idmlDownloadUrl: string;
+    qcDownloadUrl: string;
+    nativeLayoutVerified: false;
+  }> {
+    return fetch(`/api/issue-plans/${encodeURIComponent(payload.planId)}/compose-idml`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then((response) => handleJson(response));
+  },
+
+  getComposition(compositionId: string, projectId: string): Promise<{
+    composition: IssueCompositionRecordV2;
+    job: { jobId: string; state: string };
+    idmlDownloadUrl: string;
+    qcDownloadUrl: string;
+  }> {
+    const query = new URLSearchParams({ projectId });
+    return fetch(`/api/compositions/${encodeURIComponent(compositionId)}?${query}`).then((response) => handleJson(response));
   },
 
   suggestArticleWithAI(payload: {
