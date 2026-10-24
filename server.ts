@@ -138,6 +138,13 @@ function getCookie(req: express.Request, name: string): string | undefined {
   return undefined;
 }
 
+function containsConfirmedStoryBinding(articles: unknown): boolean {
+  return Array.isArray(articles) && articles.some((article) =>
+    article !== null && typeof article === 'object' &&
+    (article as Record<string, unknown>).bindingStatus === 'confirmed'
+  );
+}
+
 function hasSameOriginLoopbackRequest(req: express.Request): boolean {
   const origin = req.get('origin');
   const host = req.get('host');
@@ -391,6 +398,14 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.post('/api/issue-plans', (req, res) => {
     try {
       const payload = req.body;
+      if (containsConfirmedStoryBinding(payload?.articles)) {
+        if (!hasSameOriginLoopbackRequest(req)) {
+          return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
+        }
+        if (!localPairing.authenticate(getCookie(req, 'folio_local_session'))) {
+          return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED_TO_CONFIRM_BINDING' });
+        }
+      }
       const projectId = String(payload?.projectId || '');
       const context = projectRepository.getValidationContextForProject(projectId);
 
@@ -431,6 +446,14 @@ export async function createAppServer(options: AppServerOptions = {}) {
   // 12. PATCH /api/issue-plans/:id
   app.patch('/api/issue-plans/:id', (req, res) => {
     try {
+      if (containsConfirmedStoryBinding(req.body?.articles)) {
+        if (!hasSameOriginLoopbackRequest(req)) {
+          return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
+        }
+        if (!localPairing.authenticate(getCookie(req, 'folio_local_session'))) {
+          return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED_TO_CONFIRM_BINDING' });
+        }
+      }
       const existing = projectRepository.getIssuePlan(req.params.id);
       if (!existing) {
         return res.status(404).json({ error: 'Güncellenecek sayı planı bulunamadı.' });

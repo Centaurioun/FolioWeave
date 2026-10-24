@@ -39,6 +39,19 @@ async function post(baseUrl: string, route: string, body: unknown, cookie?: stri
   return { response, body: await response.json() as Record<string, unknown> };
 }
 
+async function patch(baseUrl: string, route: string, body: unknown, cookie?: string) {
+  const response = await fetch(`${baseUrl}${route}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: baseUrl,
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+  return { response, body: await response.json() as Record<string, unknown> };
+}
+
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (value && typeof value === 'object') {
@@ -371,6 +384,66 @@ test('client-confirmed Story bindings must match the current versioned issue pla
         assert.equal(validation.body.nativeMutationEnabled, false);
       }
     }
+  } finally {
+    if (originalPlan) projectRepository.saveIssuePlan(originalPlan);
+    await stopServer(server);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('only a paired local session can persist a confirmed Story binding', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-server-approval-'));
+  const store = new LocalApprovalStore(path.join(directory, 'approval.json'));
+  const { server, baseUrl } = await startServer({ approvalStore: store, pairingSecret });
+  let originalPlan: Awaited<ReturnType<typeof prepareTestState>>['plan'] | undefined;
+  try {
+    const { file, report, plan } = await prepareTestState();
+    originalPlan = plan;
+    const article = plan.articles.find((candidate) =>
+      candidate.targetIssueFileId === file.fileId && candidate.targetStoryId &&
+      report.stories.some((story) => story.storyId === candidate.targetStoryId && story.isActive)
+    )!;
+    const unconfirmedPlan = {
+      ...plan,
+      articles: plan.articles.map((candidate) => candidate.articleId === article.articleId
+        ? { ...candidate, bindingStatus: 'inferred' as const }
+        : candidate),
+    };
+    projectRepository.saveIssuePlan(unconfirmedPlan);
+    const confirmedArticles = unconfirmedPlan.articles.map((candidate) => candidate.articleId === article.articleId
+      ? { ...candidate, bindingStatus: 'confirmed' as const }
+      : candidate);
+    const route = `/api/issue-plans/${encodeURIComponent(plan.planId)}`;
+    const payload = {
+      expectedVersion: unconfirmedPlan.version,
+      issueTitle: unconfirmedPlan.issueTitle,
+      issueNumber: unconfirmedPlan.issueNumber,
+      targetPageBudget: unconfirmedPlan.targetPageBudget,
+      status: unconfirmedPlan.status,
+      articles: confirmedArticles,
+    };
+
+    const createConfirmed = await post(baseUrl, '/api/issue-plans', {
+      projectId: plan.projectId,
+      planId: 'plan-unpaired-confirmation-test',
+      issueTitle: plan.issueTitle,
+      issueNumber: plan.issueNumber,
+      targetPageBudget: plan.targetPageBudget,
+      articles: confirmedArticles,
+    });
+    assert.equal(createConfirmed.response.status, 401);
+
+    const unpaired = await patch(baseUrl, route, payload);
+    assert.equal(unpaired.response.status, 401);
+    assert.equal(projectRepository.getIssuePlan(plan.planId)?.version, unconfirmedPlan.version);
+    assert.equal(projectRepository.getIssuePlan(plan.planId)?.articles.find((candidate) => candidate.articleId === article.articleId)?.bindingStatus, 'inferred');
+
+    const paired = await post(baseUrl, '/api/local-identity/pair', { pairingSecret });
+    const cookie = paired.response.headers.get('set-cookie')!.split(';', 1)[0]!;
+    const authorized = await patch(baseUrl, route, payload, cookie);
+    assert.equal(authorized.response.status, 200);
+    assert.equal(projectRepository.getIssuePlan(plan.planId)?.version, unconfirmedPlan.version + 1);
+    assert.equal(projectRepository.getIssuePlan(plan.planId)?.articles.find((candidate) => candidate.articleId === article.articleId)?.bindingStatus, 'confirmed');
   } finally {
     if (originalPlan) projectRepository.saveIssuePlan(originalPlan);
     await stopServer(server);
