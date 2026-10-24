@@ -51,14 +51,34 @@ test('synthetic metadata harness binds the entire base target and refuses mutati
 
   const mutation = inspectSyntheticNativeMetadata({ ...request, capabilities: ['execute-script'] }, input);
   assert.equal(mutation.ok, false);
+  const duplicateCapability = inspectSyntheticNativeMetadata({ ...request, capabilities: [...request.capabilities, 'inspect-fonts'] }, input);
+  assert.equal(duplicateCapability.ok, false);
 
   const wrongFingerprint = inspectSyntheticNativeMetadata({ ...request, derivativeSha256: 'c'.repeat(64) }, input);
   assert.equal(wrongFingerprint.ok, false);
+
+  const coreOnly = inspectSyntheticNativeMetadata({ ...request, capabilities: ['inspect-geometry', 'inspect-stories', 'inspect-styles'] }, input);
+  assert.equal(coreOnly.ok, false);
 });
 
 test('extension schema rejects dangling references, invented unavailable values and native provenance claims', () => {
   const input = fixture() as Record<string, any>;
   assert.equal(NativeInspectionExtensionSchema.safeParse(input).success, true);
+
+  const extensionNotRequested = structuredClone(input);
+  extensionNotRequested.requestedCapabilities = ['inspect-geometry', 'inspect-stories', 'inspect-styles'];
+  extensionNotRequested.capabilityCoverage = extensionNotRequested.capabilityCoverage.map((row: { capability: string }) => ({
+    capability: row.capability,
+    status: 'not-measured',
+    observedCount: 0,
+    totalCount: null,
+    reason: 'This extension capability was not requested.',
+  }));
+  extensionNotRequested.fieldAvailability = [];
+  extensionNotRequested.fonts = [];
+  extensionNotRequested.links = [];
+  extensionNotRequested.masterOverrides = [];
+  assert.equal(NativeInspectionExtensionSchema.safeParse(extensionNotRequested).success, true);
 
   const danglingFrame = structuredClone(input);
   danglingFrame.fonts[0].frameId = 'foreign-frame';
@@ -76,15 +96,35 @@ test('extension schema rejects dangling references, invented unavailable values 
   duplicateOverride.masterOverrides.push({ ...duplicateOverride.masterOverrides[0] });
   assert.equal(NativeInspectionExtensionSchema.safeParse(duplicateOverride).success, false);
 
-  const oversized = {
-    ...input,
-    fonts: Array.from({ length: 3_000 }, (_, index) => ({
+  const missingAvailability = structuredClone(input);
+  missingAvailability.fieldAvailability = missingAvailability.fieldAvailability.filter((field: { fieldId: string }) => field.fieldId !== 'font.family');
+  assert.equal(NativeInspectionExtensionSchema.safeParse(missingAvailability).success, false);
+
+  const statusMismatch = structuredClone(input);
+  statusMismatch.fieldAvailability.find((field: { fieldId: string; recordId: string }) => field.fieldId === 'font.family' && field.recordId === 'font-synthetic-002').status = 'measured';
+  assert.equal(NativeInspectionExtensionSchema.safeParse(statusMismatch).success, false);
+
+  const largeFonts = Array.from({ length: 3_000 }, (_, index) => ({
       id: `font-large-${index}`,
       frameId: 'frame-synthetic-001',
       family: { status: 'measured', value: 'f'.repeat(256) },
       postScriptName: { status: 'measured', value: 'p'.repeat(256) },
       availability: 'available',
-    })),
+  }));
+  const oversized = {
+    ...input,
+    fonts: largeFonts,
+    fieldAvailability: [
+      ...input.fieldAvailability.filter((field: { fieldId: string }) => !field.fieldId.startsWith('font.')),
+      ...largeFonts.flatMap((font, index) => [
+        { fieldId: 'font.family', recordId: font.id, status: 'measured' },
+        { fieldId: 'font.postScriptName', recordId: font.id, status: 'measured' },
+        { fieldId: 'font.availability', recordId: font.id, status: 'measured' },
+      ]),
+    ],
+    capabilityCoverage: input.capabilityCoverage.map((row: { capability: string }) => row.capability === 'inspect-fonts'
+      ? { capability: 'inspect-fonts', status: 'complete', observedCount: 3_000, totalCount: 3_000 }
+      : row),
   };
   assert.equal(NativeInspectionExtensionSchema.safeParse(oversized).success, true);
   const bounded = safeParseNativeInspectionExtension(oversized);

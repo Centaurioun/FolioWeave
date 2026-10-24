@@ -50,6 +50,21 @@ interface NativeDetails {
   fonts: NativeFontUsage[];
   links: NativeLinkedAsset[];
   masterOverrides: NativeMasterOverride[];
+  capabilityCoverage: Array<{
+    capability: 'inspect-fonts' | 'inspect-links' | 'inspect-master-overrides';
+    status: 'complete' | 'partial' | 'unknown' | 'unsupported' | 'not-measured';
+    observedCount: number;
+    totalCount: number | null;
+    reason?: string;
+  }>;
+  fieldAvailability: Array<{
+    fieldId: 'font.family' | 'font.postScriptName' | 'font.availability' |
+      'link.state' | 'masterOverride.masterItemId' |
+      'masterOverride.masterPageId' | 'masterOverride.state';
+    recordId: string;
+    status: 'measured' | 'unknown' | 'unsupported' | 'not-measured';
+    reason?: string;
+  }>;
 }
 ```
 
@@ -58,8 +73,9 @@ Required validator rules for integration:
 1. Reuse the shared bounded ID/string schemas; reject unknown keys, oversize arrays, duplicate record IDs, non-finite geometry, and values attached to non-`measured` states.
 2. Require `font.frameId` to resolve to an inspected frame; `link.objectId` and `masterOverride.objectId` to resolve to inspected objects. If a measured master ID/page ID is reported, it must resolve to the corresponding object/page collection.
 3. Add these field availability identifiers: `font.family`, `font.postScriptName`, `font.availability`, `link.state`, `masterOverride.masterItemId`, `masterOverride.masterPageId`, and `masterOverride.state`. Statuses must agree with each corresponding record and be present even when unsupported.
-4. A synthetic envelope must keep `provenance.kind: 'mock'`, omit `nativeDocumentId`, and keep host/version `not-measured`. A schema-valid `host-observed` record remains an untrusted claim until a separately approved host channel binds it to exact target bytes and session evidence.
-5. Keep group ancestry in the existing `NativeObjectRecord.groupIds`. The new override record links a document object to its master object/page; it does not infer an override from shared names or visual similarity.
+4. Add one `capabilityCoverage` row for each extension capability. Its observed count must equal its record count. An unrequested, unsupported, unknown or not-measured capability cannot carry records; an omitted capability must report `not-measured` with a reason. Complete coverage requires equal observed/total counts; partial coverage requires an unknown or larger total and a reason.
+5. A synthetic envelope must keep `provenance.kind: 'mock'`, omit `nativeDocumentId`, and keep host/version `not-measured`. A schema-valid `host-observed` record remains an untrusted claim until a separately approved host channel binds it to exact target bytes and session evidence.
+6. Keep group ancestry in the existing `NativeObjectRecord.groupIds`. The new override record links a document object to its master object/page; it does not infer an override from shared names or visual similarity.
 
 The scoped implementation in `packages/renderer-contracts/src/native-inspection.ts` follows this proposal locally. Its `host-reported-untrusted` provenance literal is a shape label only, not an attestation. The public synthetic entrypoint rejects it and uses only the existing mock provenance path.
 

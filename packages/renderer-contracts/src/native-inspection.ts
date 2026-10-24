@@ -19,10 +19,14 @@ export const NATIVE_INSPECTION_CAPABILITIES = Object.freeze([
   'inspect-master-overrides',
 ] as const);
 const CORE_CAPABILITIES = ['inspect-geometry', 'inspect-stories', 'inspect-styles'] as const;
+const EXTENSION_CAPABILITIES = ['inspect-fonts', 'inspect-links', 'inspect-master-overrides'] as const;
 
 export const NativeInspectionExtensionRequestSchema = NativeInspectionRequestSchema.extend({
   capabilities: z.array(z.enum(NATIVE_INSPECTION_CAPABILITIES)).min(3).max(NATIVE_INSPECTION_CAPABILITIES.length),
 }).strict().superRefine((request, ctx) => {
+  if (new Set(request.capabilities).size !== request.capabilities.length) {
+    ctx.addIssue({ code: 'custom', path: ['capabilities'], message: 'Inspection capabilities must not contain duplicates.' });
+  }
   for (const capability of CORE_CAPABILITIES) {
     if (!request.capabilities.includes(capability)) {
       ctx.addIssue({ code: 'custom', path: ['capabilities'], message: `Core capability ${capability} is required for the normalized inspection.` });
@@ -62,6 +66,43 @@ export const NativeMasterOverrideSchema = z.object({
   state: z.enum(['override', 'inherited', 'master-only', 'unknown', 'unsupported', 'not-measured']),
 }).strict();
 
+const NativeExtensionFieldAvailabilitySchema = z.object({
+  fieldId: z.enum([
+    'font.family', 'font.postScriptName', 'font.availability',
+    'link.state',
+    'masterOverride.masterItemId', 'masterOverride.masterPageId', 'masterOverride.state',
+  ]),
+  recordId: z.string().min(1).max(256),
+  status: z.enum(['measured', 'unknown', 'unsupported', 'not-measured']),
+  reason: z.string().min(1).max(256).optional(),
+}).strict().superRefine((field, ctx) => {
+  if (field.status !== 'measured' && field.reason === undefined) {
+    ctx.addIssue({ code: 'custom', path: ['reason'], message: 'Unavailable extension fields require an explanation.' });
+  }
+});
+
+const NativeExtensionCapabilityCoverageSchema = z.object({
+  capability: z.enum(EXTENSION_CAPABILITIES),
+  status: z.enum(['complete', 'partial', 'unknown', 'unsupported', 'not-measured']),
+  observedCount: z.number().int().nonnegative().max(10_000),
+  totalCount: z.number().int().nonnegative().max(10_000).nullable(),
+  reason: z.string().min(1).max(256).optional(),
+}).strict().superRefine((coverage, ctx) => {
+  if (coverage.status === 'complete' && (coverage.totalCount === null || coverage.totalCount !== coverage.observedCount)) {
+    ctx.addIssue({ code: 'custom', path: ['totalCount'], message: 'Complete extension coverage requires equal observed and total counts.' });
+  }
+  if (coverage.status === 'partial' && coverage.totalCount !== null && coverage.observedCount >= coverage.totalCount) {
+    ctx.addIssue({ code: 'custom', path: ['totalCount'], message: 'Partial extension coverage requires an unknown or greater total count.' });
+  }
+  if (coverage.status !== 'complete' && coverage.reason === undefined) {
+    ctx.addIssue({ code: 'custom', path: ['reason'], message: 'Incomplete extension coverage requires an explanation.' });
+  }
+  if (['unknown', 'unsupported', 'not-measured'].includes(coverage.status) &&
+      (coverage.observedCount !== 0 || coverage.totalCount !== null)) {
+    ctx.addIssue({ code: 'custom', path: ['observedCount'], message: 'Unknown or unavailable capabilities cannot claim observed records or totals.' });
+  }
+});
+
 /**
  * Additive G1 metadata extension kept outside shared domain contracts until coordinator review.
  * `host-reported-untrusted` is a shape label only; it is never a native attestation.
@@ -71,6 +112,8 @@ export const NativeInspectionExtensionSchema = z.object({
   provenance: z.enum(['synthetic', 'host-reported-untrusted']),
   requestedCapabilities: z.array(z.enum(NATIVE_INSPECTION_CAPABILITIES)).min(3).max(NATIVE_INSPECTION_CAPABILITIES.length),
   baseInspection: NativeInspectionEnvelopeSchema,
+  capabilityCoverage: z.array(NativeExtensionCapabilityCoverageSchema).length(EXTENSION_CAPABILITIES.length),
+  fieldAvailability: z.array(NativeExtensionFieldAvailabilitySchema).max(70_000),
   fonts: z.array(NativeFontUsageSchema).max(10_000),
   links: z.array(NativeLinkedAssetSchema).max(10_000),
   masterOverrides: z.array(NativeMasterOverrideSchema).max(10_000),
@@ -85,6 +128,30 @@ export const NativeInspectionExtensionSchema = z.object({
   const baseCore = [...envelope.baseInspection.request.capabilities].sort();
   if (requestedCore.length !== CORE_CAPABILITIES.length || requestedCore.some((capability, index) => capability !== baseCore[index])) {
     ctx.addIssue({ code: 'custom', path: ['requestedCapabilities'], message: 'The base inspection must bind the full core capability set.' });
+  }
+  if (new Set(envelope.requestedCapabilities).size !== envelope.requestedCapabilities.length) {
+    ctx.addIssue({ code: 'custom', path: ['requestedCapabilities'], message: 'Inspection capabilities must not contain duplicates.' });
+  }
+
+  const capabilityRows = new Map(envelope.capabilityCoverage.map((row) => [row.capability, row]));
+  const coverageRecords: Readonly<Record<(typeof EXTENSION_CAPABILITIES)[number], number>> = {
+    'inspect-fonts': envelope.fonts.length,
+    'inspect-links': envelope.links.length,
+    'inspect-master-overrides': envelope.masterOverrides.length,
+  };
+  for (const capability of EXTENSION_CAPABILITIES) {
+    const row = capabilityRows.get(capability);
+    if (!row) {
+      ctx.addIssue({ code: 'custom', path: ['capabilityCoverage'], message: `Missing coverage row for ${capability}.` });
+      continue;
+    }
+    const requested = envelope.requestedCapabilities.includes(capability);
+    if ((!requested && row.status !== 'not-measured') || (requested && row.status === 'not-measured')) {
+      ctx.addIssue({ code: 'custom', path: ['capabilityCoverage'], message: `Capability request and coverage state disagree for ${capability}.` });
+    }
+    if (row.observedCount !== coverageRecords[capability]) {
+      ctx.addIssue({ code: 'custom', path: ['capabilityCoverage'], message: `Observed count disagrees with records for ${capability}.` });
+    }
   }
 
   if (envelope.provenance === 'synthetic') {
@@ -116,13 +183,46 @@ export const NativeInspectionExtensionSchema = z.object({
       ctx.addIssue({ code: 'custom', path: ['masterOverrides', index, 'masterPageId'], message: 'Measured master page references an unknown page.' });
     }
   });
+
+  const expectedAvailability = new Map<string, NativeInspectionExtension['fieldAvailability'][number]['status']>();
+  const expect = (fieldId: NativeInspectionExtension['fieldAvailability'][number]['fieldId'], recordId: string, status: NativeInspectionExtension['fieldAvailability'][number]['status']): void => {
+    expectedAvailability.set(`${fieldId}:${recordId}`, status);
+  };
+  for (const font of envelope.fonts) {
+    expect('font.family', font.id, font.family.status);
+    expect('font.postScriptName', font.id, font.postScriptName.status);
+    const availabilityStatus = ['available', 'missing', 'substituted'].includes(font.availability) ? 'measured' : font.availability;
+    expect('font.availability', font.id, availabilityStatus as NativeInspectionExtension['fieldAvailability'][number]['status']);
+  }
+  for (const link of envelope.links) expect('link.state', link.id, ['linked', 'embedded', 'missing', 'out-of-date'].includes(link.state) ? 'measured' : link.state as NativeInspectionExtension['fieldAvailability'][number]['status']);
+  for (const override of envelope.masterOverrides) {
+    expect('masterOverride.masterItemId', override.objectId, override.masterItemId.status);
+    expect('masterOverride.masterPageId', override.objectId, override.masterPageId.status);
+    const state = ['override', 'inherited', 'master-only'].includes(override.state) ? 'measured' : override.state;
+    expect('masterOverride.state', override.objectId, state as NativeInspectionExtension['fieldAvailability'][number]['status']);
+  }
+  const seenAvailability = new Set<string>();
+  envelope.fieldAvailability.forEach((field, index) => {
+    const key = `${field.fieldId}:${field.recordId}`;
+    const expected = expectedAvailability.get(key);
+    if (expected === undefined || expected !== field.status || seenAvailability.has(key)) {
+      ctx.addIssue({ code: 'custom', path: ['fieldAvailability', index], message: 'Extension field coverage is missing, duplicated, unbound or inconsistent.' });
+    }
+    seenAvailability.add(key);
+  });
+  if (seenAvailability.size !== expectedAvailability.size) {
+    ctx.addIssue({ code: 'custom', path: ['fieldAvailability'], message: 'Every extension record field requires one matching availability row.' });
+  }
 });
 
 export type NativeInspectionExtension = z.infer<typeof NativeInspectionExtensionSchema>;
+export type NativeInspectionExtensionRequest = z.infer<typeof NativeInspectionExtensionRequestSchema>;
 export type NativeInspectionObservation = z.infer<typeof NativeInspectionObservationSchema>;
 export type NativeFontUsage = z.infer<typeof NativeFontUsageSchema>;
 export type NativeLinkedAsset = z.infer<typeof NativeLinkedAssetSchema>;
 export type NativeMasterOverride = z.infer<typeof NativeMasterOverrideSchema>;
+export type NativeExtensionFieldAvailability = z.infer<typeof NativeExtensionFieldAvailabilitySchema>;
+export type NativeExtensionCapabilityCoverage = z.infer<typeof NativeExtensionCapabilityCoverageSchema>;
 
 export function safeParseNativeInspectionExtension(
   input: unknown,
