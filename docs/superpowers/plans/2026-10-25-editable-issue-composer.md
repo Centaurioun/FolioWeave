@@ -64,4 +64,4 @@
 - [x] Run full existing `npm test`, `npm run lint`, `npm run build`, and `git diff --check`; Bun was unavailable in the environment.
 - [x] Run secret/private-file scan and inspect all staged paths. Do not run InDesign.
 - [x] Dispatch Luna Medium independent read-only review, verify its findings against the diff/tests and fix blocking/important findings.
-- [ ] Commit the integrated feature and create one unmerged PR targeting `main`; report branch, commit, PR URL, test evidence, unsupported cases and native status.
+- [x] Commit the integrated feature and create one unmerged PR targeting `main`; report branch, commit, PR URL, test evidence, unsupported cases and native status.
