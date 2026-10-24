@@ -56,32 +56,32 @@ No agent may edit another owner's listed files. All subagents use GPT-6 Luna Med
 
 ### Task 1 — Versioned identity and record contracts
 
-- [ ] Add failing contract tests for valid synthetic target/envelope, required identity, unsupported schema version, strict unknown fields, invalid hashes, non-finite/invalid geometry, contradictory counts/completeness, duplicate IDs, dangling page/spread/story/style/thread refs, unsupported vs measured fields, and aggregate payload bound.
-- [ ] Run only `bun test tests/native-inspection-contract.test.ts`; confirm expected behavioral RED (not import/type errors).
-- [ ] Add bounded strict schemas/types for target, provenance, coordinate context, spread, page, object/frame, story/thread, style, field availability, collection completeness, structured errors, and inspection envelope. Add one exported safe parser/validator for aggregate serialized size.
-- [ ] Re-run focused contract tests, then `bun run lint` and targeted existing contract tests.
-- [ ] Review schema additions against existing `NativeJobRecord`, `NativeArtifactMetadata`, `IdmlInspectionReport`, and Story context types; keep compatibility additive.
+- [x] Add failing contract tests for valid synthetic target/envelope, required identity, unsupported schema version, strict unknown fields, invalid hashes, non-finite/invalid geometry, contradictory counts/completeness, duplicate IDs, dangling page/spread/story/style/thread refs, unsupported vs measured fields, and aggregate payload bound.
+- [x] Run only `bun test tests/native-inspection-contract.test.ts`; confirm expected behavioral RED (not import/type errors).
+- [x] Add bounded strict schemas/types for target, provenance, coordinate context, spread, page, object/frame, story/thread, style, field availability, collection completeness, structured errors, and inspection envelope. Add one exported safe parser/validator for aggregate serialized size.
+- [x] Re-run focused contract tests, then `bun run lint` and targeted existing contract tests.
+- [x] Review schema additions against existing `NativeJobRecord`, `NativeArtifactMetadata`, `IdmlInspectionReport`, and Story context types; keep compatibility additive.
 
 ### Task 2 — Synthetic fixture
 
-- [ ] Create a small tracked JSON fixture with exactly two synthetic pages, one Story linked through two visible frames, consistent reciprocal thread references, stable IDs/order, explicit point units/origin, one unresolved/unsupported measurement, complete collection counts, and mock provenance.
-- [ ] Add fixture test parsing the fixture with the public envelope contract and asserting identities/references/uncertainty remain explicit.
-- [ ] Run focused fixture test and check the fixture contains no real names, document paths, editorial copy or licensed assets.
+- [x] Create a small tracked JSON fixture with exactly two synthetic pages, one Story linked through two visible frames, consistent reciprocal thread references, stable IDs/order, explicit point units/origin, one unresolved/unsupported measurement, complete collection counts, and mock provenance.
+- [x] Add fixture test parsing the fixture with the public envelope contract and asserting identities/references/uncertainty remain explicit.
+- [x] Run focused fixture test and check the fixture contains no real names, document paths, editorial copy or licensed assets.
 
 ### Task 3 — Deterministic read-only mock
 
-- [ ] Add failing tests for static inspect-only capabilities, valid fixture-backed inspection, exact request/response target identity, wrong project/source/derivative/plan/target rejection, unknown or mutation capability rejection, malformed/oversized request rejection, structured error categories, stable ordering, injected time, and mock/native proof distinction.
-- [ ] Verify RED before implementation.
-- [ ] Implement a tiny typed mock API with no filesystem, network, process, dynamic module, native host, approval, job mutation or artifact-store imports. It should accept an injected fixture and clock and return deterministic normalized output or a bounded typed error.
-- [ ] Sort identity collections by stable IDs while preserving explicit semantic order for pages/spreads; canonical digest must exclude injected observation time.
-- [ ] Verify GREEN and inspect imports for prohibited side effects.
+- [x] Add failing tests for static inspect-only capabilities, valid fixture-backed inspection, exact request/response target identity, wrong project/source/derivative/plan/target rejection, unknown or mutation capability rejection, malformed/oversized request rejection, structured error categories, stable ordering, injected time, and mock/native proof distinction.
+- [x] Verify RED before implementation.
+- [x] Implement a tiny typed mock API with no filesystem, network, process, dynamic module, native host, approval, job mutation or artifact-store imports. It should accept an injected fixture and clock and return deterministic normalized output or a bounded typed error.
+- [x] Sort identity collections by stable IDs while preserving explicit semantic order for pages/spreads; canonical digest must exclude injected observation time.
+- [x] Verify GREEN and inspect imports for prohibited side effects.
 
 ### Task 4 — Integration and full verification
 
-- [ ] Register every G1.1 test file in the explicitly enumerated `package.json` test command.
-- [ ] Run focused inspection contract, fixture and mock tests plus existing G0-policy/G0-state test files.
-- [ ] Run `bun run test`, `bun run lint`, `bun run build`, `git diff --check`.
-- [ ] Confirm no private/unapproved files are staged and every new test is present in the standard command.
+- [x] Register every G1.1 test file in the explicitly enumerated `package.json` test command.
+- [x] Run focused inspection contract, fixture and mock tests plus existing G0-policy/G0-state test files.
+- [x] Run `bun run test`, `bun run lint`, `bun run build`, `git diff --check`.
+- [x] Confirm no private/unapproved files are staged and every new test is present in the standard command.
 - [ ] Obtain independent security review; fix blocking findings and rerun affected checks.
 - [ ] Complete Six Cycle refinement in `.local/artifacts/agent-runs/g1-schema/six-cycle-refinement.md`.
 
