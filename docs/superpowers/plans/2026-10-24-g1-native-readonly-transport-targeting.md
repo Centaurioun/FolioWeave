@@ -39,7 +39,7 @@ Workers used disjoint source paths. Tests depend on their frozen interface; pack
 - [x] Run focused, complete test, lint, build, and diff checks with Bun 1.4.0.
 - [x] Obtain independent security review, address findings by keeping unauthenticated host responses unavailable, and record remaining NO-GO findings.
 - [x] Complete six refinement cycles and record evidence under `.local/artifacts/agent-runs/g1-native/six-cycle-refinement.md`.
-- [ ] Commit, push, open scoped PR to `main`, verify hosted CI; stop without merging.
+- [x] Commit and push branch `feat/g1-native-readonly-transport-targeting`; open PR #9 to `main`; both hosted workflow checks passed. Stop without merging.
 
 ## Exit status
 
