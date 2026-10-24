@@ -1,0 +1,124 @@
+{
+  "schemaVersion": "1.0.0",
+  "target": {
+    "schemaVersion": "1.0.0",
+    "projectId": "project-synthetic-001",
+    "sourceArtifactId": "artifact-source-synthetic-001",
+    "sourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "derivativeArtifactId": "artifact-derivative-synthetic-001",
+    "derivativeSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "expectedIssuePlanId": "issue-plan-synthetic-001",
+    "expectedIssuePlanVersion": 1,
+    "requestId": "request-synthetic-001",
+    "opaqueTargetId": "opaque-target-synthetic-001"
+  },
+  "request": {
+    "schemaVersion": "1.0.0",
+    "projectId": "project-synthetic-001",
+    "sourceArtifactId": "artifact-source-synthetic-001",
+    "sourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "derivativeArtifactId": "artifact-derivative-synthetic-001",
+    "derivativeSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "expectedIssuePlanId": "issue-plan-synthetic-001",
+    "expectedIssuePlanVersion": 1,
+    "requestId": "request-synthetic-001",
+    "opaqueTargetId": "opaque-target-synthetic-001",
+    "mode": "inspect",
+    "capabilities": ["inspect-geometry", "inspect-stories", "inspect-styles"]
+  },
+  "provenance": {
+    "kind": "mock",
+    "host": { "status": "not-measured" },
+    "version": { "status": "not-measured" },
+    "capabilities": ["inspect-read-only", "inspect-geometry", "inspect-stories", "inspect-styles"]
+  },
+  "coordinates": {
+    "units": { "status": "measured", "value": "pt" },
+    "origin": { "status": "measured", "value": "top-left" },
+    "referenceFrame": { "status": "measured", "value": "spread" },
+    "xAxisDirection": { "status": "measured", "value": "right" },
+    "yAxisDirection": { "status": "measured", "value": "down" },
+    "transform": { "status": "measured", "value": [1, 0, 0, 1, 0, 0] }
+  },
+  "inspectionCompleteness": "complete",
+  "unresolvedReferences": [],
+  "collections": {
+    "spreads": { "observedCount": 1, "totalCount": 1, "completeness": "complete" },
+    "pages": { "observedCount": 2, "totalCount": 2, "completeness": "complete" },
+    "objects": { "observedCount": 2, "totalCount": 2, "completeness": "complete" },
+    "frames": { "observedCount": 2, "totalCount": 2, "completeness": "complete" },
+    "stories": { "observedCount": 1, "totalCount": 1, "completeness": "complete" },
+    "styles": { "observedCount": 1, "totalCount": 1, "completeness": "complete" }
+  },
+  "spreads": [
+    {
+      "id": "spread-synthetic-001",
+      "type": "document-spread",
+      "pageCount": 2,
+      "bounds": { "status": "measured", "value": { "x": 0, "y": 0, "width": 1224, "height": 792 } },
+      "pageIds": ["page-synthetic-001", "page-synthetic-002"]
+    }
+  ],
+  "pages": [
+    { "id": "page-synthetic-001", "spreadId": "spread-synthetic-001", "index": 0, "type": "document-page", "bounds": { "status": "measured", "value": { "x": 0, "y": 0, "width": 612, "height": 792 } } },
+    { "id": "page-synthetic-002", "spreadId": "spread-synthetic-001", "index": 1, "type": "document-page", "bounds": { "status": "measured", "value": { "x": 612, "y": 0, "width": 612, "height": 792 } } }
+  ],
+  "objects": [
+    { "id": "object-synthetic-001", "spreadId": "spread-synthetic-001", "pageIds": { "status": "measured", "value": ["page-synthetic-001"] }, "kind": "text-frame", "rawBounds": { "status": "measured", "value": { "x": 36, "y": 36, "width": 540, "height": 720 } }, "transform": { "status": "measured", "value": [1, 0, 0, 1, 36, 36] }, "geometryInterpretation": "raw-object-space", "visible": { "status": "measured", "value": true }, "hidden": { "status": "measured", "value": false }, "masterContext": { "status": "unknown" }, "groupIds": { "status": "measured", "value": [] } },
+    { "id": "object-synthetic-002", "spreadId": "spread-synthetic-001", "pageIds": { "status": "measured", "value": ["page-synthetic-002"] }, "kind": "text-frame", "rawBounds": { "status": "measured", "value": { "x": 648, "y": 36, "width": 540, "height": 720 } }, "transform": { "status": "measured", "value": [1, 0, 0, 1, 648, 36] }, "geometryInterpretation": "raw-object-space", "visible": { "status": "measured", "value": true }, "hidden": { "status": "measured", "value": false }, "masterContext": { "status": "unknown" }, "groupIds": { "status": "measured", "value": [] } }
+  ],
+  "frames": [
+    { "id": "frame-synthetic-001", "objectId": "object-synthetic-001", "spreadId": "spread-synthetic-001", "pageIds": { "status": "measured", "value": ["page-synthetic-001"] }, "storyId": { "status": "measured", "value": "story-synthetic-001" }, "styleIds": { "status": "measured", "value": ["style-synthetic-001"] }, "previousFrameId": { "status": "measured", "value": null }, "nextFrameId": { "status": "measured", "value": "frame-synthetic-002" } },
+    { "id": "frame-synthetic-002", "objectId": "object-synthetic-002", "spreadId": "spread-synthetic-001", "pageIds": { "status": "measured", "value": ["page-synthetic-002"] }, "storyId": { "status": "measured", "value": "story-synthetic-001" }, "styleIds": { "status": "measured", "value": ["style-synthetic-001"] }, "previousFrameId": { "status": "measured", "value": "frame-synthetic-001" }, "nextFrameId": { "status": "measured", "value": null } }
+  ],
+  "stories": [
+    { "id": "story-synthetic-001", "context": "document-active", "name": { "status": "measured", "value": "Synthetic Story" }, "overset": { "status": "measured", "value": false }, "frameIds": { "status": "measured", "value": ["frame-synthetic-001", "frame-synthetic-002"] }, "styleIds": { "status": "measured", "value": ["style-synthetic-001"] } }
+  ],
+  "styles": [
+    { "id": "style-synthetic-001", "kind": "paragraph", "name": { "status": "measured", "value": "Synthetic Style" }, "basedOn": { "status": "unknown" } }
+  ],
+  "fieldAvailability": [
+    { "fieldId": "coordinates.units", "status": "measured" },
+    { "fieldId": "coordinates.origin", "status": "measured" },
+    { "fieldId": "coordinates.referenceFrame", "status": "measured" },
+    { "fieldId": "coordinates.xAxisDirection", "status": "measured" },
+    { "fieldId": "coordinates.yAxisDirection", "status": "measured" },
+    { "fieldId": "coordinates.transform", "status": "measured" },
+    { "fieldId": "spread.bounds", "status": "measured", "recordId": "spread-synthetic-001" },
+    { "fieldId": "page.bounds", "status": "measured", "recordId": "page-synthetic-001" },
+    { "fieldId": "page.bounds", "status": "measured", "recordId": "page-synthetic-002" },
+    { "fieldId": "object.pageIds", "status": "measured", "recordId": "object-synthetic-001" },
+    { "fieldId": "object.rawBounds", "status": "measured", "recordId": "object-synthetic-001" },
+    { "fieldId": "object.transform", "status": "measured", "recordId": "object-synthetic-001" },
+    { "fieldId": "object.visible", "status": "measured", "recordId": "object-synthetic-001" },
+    { "fieldId": "object.hidden", "status": "measured", "recordId": "object-synthetic-001" },
+    { "fieldId": "object.masterContext", "status": "unknown", "reason": "Synthetic fixture does not model master assignment", "recordId": "object-synthetic-001" },
+    { "fieldId": "object.groupIds", "status": "measured", "recordId": "object-synthetic-001" },
+    { "fieldId": "object.pageIds", "status": "measured", "recordId": "object-synthetic-002" },
+    { "fieldId": "object.rawBounds", "status": "measured", "recordId": "object-synthetic-002" },
+    { "fieldId": "object.transform", "status": "measured", "recordId": "object-synthetic-002" },
+    { "fieldId": "object.visible", "status": "measured", "recordId": "object-synthetic-002" },
+    { "fieldId": "object.hidden", "status": "measured", "recordId": "object-synthetic-002" },
+    { "fieldId": "object.masterContext", "status": "unknown", "reason": "Synthetic fixture does not model master assignment", "recordId": "object-synthetic-002" },
+    { "fieldId": "object.groupIds", "status": "measured", "recordId": "object-synthetic-002" },
+    { "fieldId": "frame.pageIds", "status": "measured", "recordId": "frame-synthetic-001" },
+    { "fieldId": "frame.storyId", "status": "measured", "recordId": "frame-synthetic-001" },
+    { "fieldId": "frame.styleIds", "status": "measured", "recordId": "frame-synthetic-001" },
+    { "fieldId": "frame.previousFrameId", "status": "measured", "recordId": "frame-synthetic-001" },
+    { "fieldId": "frame.nextFrameId", "status": "measured", "recordId": "frame-synthetic-001" },
+    { "fieldId": "frame.pageIds", "status": "measured", "recordId": "frame-synthetic-002" },
+    { "fieldId": "frame.storyId", "status": "measured", "recordId": "frame-synthetic-002" },
+    { "fieldId": "frame.styleIds", "status": "measured", "recordId": "frame-synthetic-002" },
+    { "fieldId": "frame.previousFrameId", "status": "measured", "recordId": "frame-synthetic-002" },
+    { "fieldId": "frame.nextFrameId", "status": "measured", "recordId": "frame-synthetic-002" },
+    { "fieldId": "story.name", "status": "measured", "recordId": "story-synthetic-001" },
+    { "fieldId": "story.context", "status": "measured", "recordId": "story-synthetic-001" },
+    { "fieldId": "story.overset", "status": "measured", "recordId": "story-synthetic-001" },
+    { "fieldId": "story.frameIds", "status": "measured", "recordId": "story-synthetic-001" },
+    { "fieldId": "story.styleIds", "status": "measured", "recordId": "story-synthetic-001" },
+    { "fieldId": "style.name", "status": "measured", "recordId": "style-synthetic-001" },
+    { "fieldId": "style.basedOn", "status": "unknown", "reason": "Synthetic fixture has no parent-style relation", "recordId": "style-synthetic-001" }
+  ],
+  "capturedAt": "2026-10-24T12:00:00.000Z",
+  "cursor": null
+}
