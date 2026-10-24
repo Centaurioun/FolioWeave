@@ -336,7 +336,7 @@ export const ExportView: React.FC<{
   plan: VersionedIssuePlan | null;
   idmlReports: Record<string, IdmlInspectionReport>;
   files: UploadedFileRecord[];
-  onRunRenderJob: (adapterId: string) => Promise<{
+  onRunRenderJob: (adapterId: string, sourceFileId: string, idempotencyKey: string) => Promise<{
     jobId: string;
     status: string;
     artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
@@ -352,6 +352,12 @@ export const ExportView: React.FC<{
   } | null>(null);
 
   const reportList = Object.values(idmlReports);
+  const sourceFileId = plan?.articles.find((article) => article.targetIssueFileId)?.targetIssueFileId ??
+    files.find((file) => file.kind === 'idml')?.fileId;
+  const runDurableInspection = (adapterId: string) => {
+    if (!sourceFileId) return Promise.reject(new Error('IDML kaynak dosyası bulunamadı.'));
+    return onRunRenderJob(adapterId, sourceFileId, globalThis.crypto.randomUUID());
+  };
 
   const handleDownloadReport = (rep: IdmlInspectionReport) => {
     const blob = new Blob([JSON.stringify(rep, null, 2)], {
@@ -458,7 +464,7 @@ export const ExportView: React.FC<{
               type="button"
               disabled={isBusy}
               onClick={async () => {
-                const res = await onRunRenderJob('dry-run-structural-validator');
+                const res = await runDurableInspection('dry-run-structural-validator');
                 setRenderResult(res);
               }}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#1C1917] hover:bg-[#292524] rounded whitespace-nowrap"
@@ -479,7 +485,7 @@ export const ExportView: React.FC<{
               type="button"
               disabled={isBusy}
               onClick={async () => {
-                const res = await onRunRenderJob('adobe-indesign-uxp-bridge');
+                const res = await runDurableInspection('adobe-indesign-uxp-bridge');
                 setRenderResult(res);
               }}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#9A3412] border border-[#9A3412] hover:bg-[#FFEDD5] rounded whitespace-nowrap"

@@ -1,0 +1,150 @@
+import assert from 'node:assert/strict';
+import { chmod, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { NativeJobStore } from '../src/server/native-job-store.ts';
+
+const digest = (ch: string) => ch.repeat(64);
+const input = (overrides: Record<string, unknown> = {}) => ({
+  projectId: 'project-1', idempotencyKey: 'request-1', requestDigest: digest('a'), mode: 'inspect' as const,
+  documentId: 'document-1', sourceArtifactId: 'source-1', sourceSha256: digest('b'),
+  issuePlanId: 'plan-1', issuePlanVersion: 1, ...overrides,
+});
+
+async function fixture(t: test.TestContext, options: ConstructorParameters<typeof NativeJobStore>[1] = {}) {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-journal-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new NativeJobStore(root, options);
+  await store.load();
+  return { root, store };
+}
+
+test('journal persists jobs, replays hash-chained transitions and checkpoint snapshots', async (t) => {
+  const { root, store } = await fixture(t, { snapshotEvery: 2, now: () => Date.parse('2026-10-24T00:00:00.000Z') });
+  const created = await store.create(input());
+  assert.equal(created.state, 'queued');
+  assert.equal((await store.transition(created.jobId, 'running')).jobVersion, 2);
+  await store.transition(created.jobId, 'unknown-outcome');
+  const recoveredStore = new NativeJobStore(root);
+  await recoveredStore.load();
+  const replayed = await recoveredStore.get(created.jobId);
+  assert.equal(replayed?.state, 'unknown-outcome');
+  assert.equal(replayed?.jobVersion, 3);
+  assert.equal((await recoveredStore.list()).length, 1);
+});
+
+test('idempotency converges for matching requests and rejects a conflicting digest', async (t) => {
+  const { store } = await fixture(t);
+  const [a, b] = await Promise.all([store.create(input()), store.create(input())]);
+  assert.equal(a.jobId, b.jobId);
+  assert.equal((await store.findIdempotent('project-1', 'request-1'))?.jobId, a.jobId);
+  await assert.rejects(store.create(input({ requestDigest: digest('c') })), /idempotency/i);
+});
+
+test('illegal transitions fail without changing the projection', async (t) => {
+  const { store } = await fixture(t);
+  const created = await store.create(input());
+  await assert.rejects(store.transition(created.jobId, 'succeeded'), /transition/i);
+  assert.equal((await store.get(created.jobId))?.jobVersion, 1);
+});
+
+test('complete journal corruption blocks reads that could authorize writes', async (t) => {
+  const { root, store } = await fixture(t);
+  await store.create(input());
+  const { appendFile, readFile } = await import('node:fs/promises');
+  const journal = path.join(root, 'jobs.journal');
+  const content = await readFile(journal, 'utf8');
+  await appendFile(journal, content.split('\n')[0] + '\n');
+  const reopened = new NativeJobStore(root);
+  await assert.rejects(reopened.load(), /corrupt|sequence|digest/i);
+  assert.ok(reopened.getRecoveryDiagnostics().some((message) => /corrupt|sequence|digest/i.test(message)));
+});
+
+test('final unterminated journal tail is ignored and diagnosed; recovery never retries running work', async (t) => {
+  const { root, store } = await fixture(t);
+  const job = await store.create(input());
+  await store.transition(job.jobId, 'running');
+  const { appendFile } = await import('node:fs/promises');
+  const journalPath = path.join(root, 'jobs.journal');
+  const validPrefix = await (await import('node:fs/promises')).readFile(journalPath);
+  const tail = Buffer.from('{"partial":');
+  await appendFile(journalPath, tail);
+  const reopened = new NativeJobStore(root);
+  await reopened.load();
+  assert.ok(reopened.getRecoveryDiagnostics().some((message) => /unterminated|discarded/i.test(message)));
+  assert.deepEqual(await (await import('node:fs/promises')).readFile(journalPath), validPrefix);
+  const recoveryFiles = (await (await import('node:fs/promises')).readdir(root)).filter((name) => name.startsWith('jobs.recovery-tail.'));
+  assert.equal(recoveryFiles.length, 1);
+  assert.deepEqual(await (await import('node:fs/promises')).readFile(path.join(root, recoveryFiles[0]!)), tail);
+  const recovered = await reopened.recover();
+  assert.equal(recovered[0]?.state, 'reconciliation-required');
+  assert.equal((await reopened.get(job.jobId))?.state, 'reconciliation-required');
+});
+
+test('failed fsync poisons the writer and does not report a durable create', async (t) => {
+  let fail = true;
+  const { root } = await fixture(t);
+  const store = new NativeJobStore(root, { fault: (point) => { if (point === 'journal-sync' && fail) { fail = false; throw new Error('injected sync failure'); } } });
+  await store.load();
+  await assert.rejects(store.create(input()), /sync failure/i);
+  await assert.rejects(store.create(input({ idempotencyKey: 'request-2' })), /poison/i);
+});
+
+test('a surviving non-genesis snapshot without its journal fails closed', async (t) => {
+  const { root, store } = await fixture(t, { snapshotEvery: 1 });
+  const created = await store.create(input());
+  await rm(path.join(root, 'jobs.journal'));
+  const reopened = new NativeJobStore(root);
+  await assert.rejects(reopened.load(), /snapshot exists without its journal/i);
+  assert.ok(created.jobId);
+});
+
+test('a stale process projection cannot append a duplicate sequence after another writer commits', async (t) => {
+  const { root, store } = await fixture(t);
+  const stale = new NativeJobStore(root);
+  await stale.load();
+  await store.create(input());
+  await assert.rejects(stale.create(input({ idempotencyKey: 'request-2' })), /stale writer/i);
+  const reopened = new NativeJobStore(root);
+  await reopened.load();
+  assert.equal((await reopened.list()).length, 1);
+});
+
+test('store rejects non-private roots and symlinked snapshot, journal and writer lock leaves', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-journal-security-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const openRoot = path.join(root, 'open-root');
+  await import('node:fs/promises').then(({ mkdir }) => mkdir(openRoot));
+  await chmod(openRoot, 0o755);
+  await assert.rejects(new NativeJobStore(openRoot).load(), /private/i);
+  const aliasRoot = path.join(root, 'alias-root');
+  const actualRoot = path.join(root, 'actual-root');
+  await import('node:fs/promises').then(({ mkdir }) => mkdir(actualRoot, { mode: 0o700 }));
+  await symlink(actualRoot, aliasRoot);
+  await assert.rejects(new NativeJobStore(aliasRoot).load(), /non-symlink/i);
+
+  const snapshotRoot = path.join(root, 'snapshot');
+  await import('node:fs/promises').then(({ mkdir }) => mkdir(snapshotRoot, { mode: 0o700 }));
+  const snapshotTarget = path.join(root, 'snapshot-target');
+  await writeFile(snapshotTarget, '{}', { mode: 0o600 });
+  await symlink(snapshotTarget, path.join(snapshotRoot, 'jobs.snapshot'));
+  await assert.rejects(new NativeJobStore(snapshotRoot).load(), /not private and regular/i);
+
+  const journalRoot = path.join(root, 'journal');
+  await import('node:fs/promises').then(({ mkdir }) => mkdir(journalRoot, { mode: 0o700 }));
+  const journalTarget = path.join(root, 'journal-target');
+  await writeFile(journalTarget, '', { mode: 0o600 });
+  await symlink(journalTarget, path.join(journalRoot, 'jobs.journal'));
+  await assert.rejects(new NativeJobStore(journalRoot).load(), /not private and regular/i);
+
+  const lockRoot = path.join(root, 'lock');
+  const lockStore = new NativeJobStore(lockRoot);
+  await lockStore.load();
+  const lockTarget = path.join(root, 'lock-target');
+  await writeFile(lockTarget, '123\n', { mode: 0o600 });
+  await symlink(lockTarget, path.join(lockRoot, 'jobs.writer-lock'));
+  await assert.rejects(lockStore.create(input()), /writer lock/i);
+  assert.equal(await (await import('node:fs/promises')).readFile(lockTarget, 'utf8'), '123\n');
+});

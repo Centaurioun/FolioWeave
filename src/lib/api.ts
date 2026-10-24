@@ -162,11 +162,15 @@ export const api = {
     adapterId: string;
     projectId: string;
     issuePlanId: string;
+    sourceFileId: string;
+    idempotencyKey: string;
   }): Promise<{
     jobId: string;
     status: string;
     artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
     warnings: string[];
+    job?: { jobId: string; state: string; jobVersion: number };
+    nativeMutationEnabled?: boolean;
   }> {
     return fetch('/api/render-jobs', {
       method: 'POST',

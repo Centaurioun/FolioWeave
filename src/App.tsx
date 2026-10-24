@@ -825,11 +825,13 @@ export default function App() {
               plan={activeIssuePlan}
               idmlReports={snapshot.idmlReports}
               files={snapshot.files}
-              onRunRenderJob={(adapterId) =>
+              onRunRenderJob={(adapterId, sourceFileId, idempotencyKey) =>
                 api.runRenderJob({
                   adapterId,
                   projectId: selectedProjectId,
                   issuePlanId: activeIssuePlan?.planId ?? 'plan-demo-01',
+                  sourceFileId,
+                  idempotencyKey,
                 })
               }
               isBusy={isBusy}

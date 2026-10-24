@@ -1,0 +1,344 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { mkdir, open, readFile, readdir, lstat, link, rename, unlink, realpath } from 'node:fs/promises';
+import { isAbsolute, join, resolve, sep } from 'node:path';
+import { z } from 'zod';
+import { NativeArtifactMetadata, NativeArtifactMetadataSchema, type NativeJobState } from '../../packages/contracts/src/index.ts';
+
+const MANIFEST = 'artifact-manifest-v1.json';
+const ManifestSchema = z.object({ schemaVersion: z.literal(1), artifacts: z.array(NativeArtifactMetadataSchema) }).strict();
+const HASH = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const SAFE_ID = /^art_[a-f0-9-]{36}$/;
+type ValidationStatus = 'unverified' | 'structural';
+
+export interface LocalArtifactStoreOptions {
+  now?: () => number;
+  fault?: (point: string) => void | Promise<void>;
+  /** Missing, failed, or nonterminal lookups never authorize derivative deletion. */
+  jobStateLookup?: (jobId: string) => Promise<NativeJobState | null>;
+}
+
+/**
+ * Local immutable artifact storage. The caller supplies only trusted root configuration;
+ * IDs and all relative object names are generated here. Portable Node/Bun fs APIs cannot
+ * make every multi-syscall operation immune to a hostile process running as the same OS
+ * user. The store narrows that risk with private roots, O_NOFOLLOW, exclusive creation,
+ * inode checks, and no request-controlled paths; it is not a defense against same-UID races.
+ */
+export class LocalArtifactStore {
+  private root: string;
+  private readonly now: () => number;
+  private readonly fault: (point: string) => void | Promise<void>;
+  private readonly jobStateLookup?: LocalArtifactStoreOptions['jobStateLookup'];
+  private artifacts = new Map<string, NativeArtifactMetadata>();
+  private loaded = false;
+  private poisoned = false;
+  private queue: Promise<void> = Promise.resolve();
+
+  constructor(rootDir: string, options: LocalArtifactStoreOptions = {}) {
+    if (!rootDir || !isAbsolute(rootDir)) throw new Error('Artifact root must be absolute');
+    this.root = resolve(rootDir);
+    this.now = options.now ?? Date.now;
+    this.fault = options.fault ?? (() => undefined);
+    this.jobStateLookup = options.jobStateLookup;
+  }
+
+  async load(): Promise<void> {
+    if (this.loaded) return;
+    await this.ensureSafeDirectory(this.root);
+    this.root = await realpath(this.root);
+    await this.ensureSafeDirectory(join(this.root, 'objects'));
+    await this.ensureSafeDirectory(join(this.root, 'objects', 'source'));
+    await this.ensureSafeDirectory(join(this.root, 'objects', 'derivative'));
+    const manifestPath = join(this.root, MANIFEST);
+    try {
+      this.artifacts = await this.readManifest(manifestPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      this.artifacts = new Map();
+      await this.persistManifest(this.artifacts);
+    }
+    this.loaded = true;
+  }
+
+  async putSource(input: { projectId: string; bytes: Buffer; validationStatus?: ValidationStatus }): Promise<NativeArtifactMetadata> {
+    return this.serialize(async () => this.put(input, 'source'));
+  }
+
+  async putDerivative(input: { projectId: string; sourceArtifactId: string; jobId: string; bytes: Buffer; validationStatus?: ValidationStatus; cleanupEligible?: boolean }): Promise<NativeArtifactMetadata> {
+    return this.serialize(async () => {
+      this.requireLoaded();
+      const source = this.artifacts.get(input.sourceArtifactId);
+      if (!source || source.kind !== 'source' || source.projectId !== input.projectId) throw new Error('Derivative source artifact is missing or mismatched');
+      return this.put(input, 'derivative');
+    });
+  }
+
+  async get(artifactId: string): Promise<NativeArtifactMetadata | null> {
+    this.requireLoaded();
+    if (!SAFE_ID.test(artifactId)) return null;
+    const value = this.artifacts.get(artifactId);
+    return value ? { ...value } : null;
+  }
+
+  async read(artifactId: string): Promise<Buffer> {
+    this.requireLoaded();
+    const metadata = this.artifacts.get(artifactId);
+    if (!metadata || !SAFE_ID.test(artifactId)) throw new Error('Artifact not found');
+    const path = this.objectPath(metadata);
+    const before = await lstat(path);
+    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw new Error('Unsafe artifact object');
+    const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    let bytes: Buffer;
+    try {
+      const after = await file.stat();
+      if (!after.isFile() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino) throw new Error('Artifact object changed during read');
+      bytes = await file.readFile();
+    } finally { await file.close(); }
+    if (bytes.length !== metadata.sizeBytes || HASH(bytes) !== metadata.sha256) throw new Error('Artifact integrity check failed');
+    return bytes;
+  }
+
+  async list(): Promise<NativeArtifactMetadata[]> {
+    this.requireLoaded();
+    return [...this.artifacts.values()].map(value => ({ ...value }));
+  }
+
+  async audit(): Promise<{ orphanFileIds: string[]; missingArtifactIds: string[]; corruptArtifactIds: string[] }> {
+    this.requireLoaded();
+    const known = new Set(this.artifacts.keys());
+    const orphanFileIds: string[] = [];
+    for (const kind of ['source', 'derivative'] as const) {
+      const entries = await readdir(join(this.root, 'objects', kind), { withFileTypes: true });
+      for (const entry of entries) {
+        const match = /^(art_[a-f0-9-]{36})\.blob$/.exec(entry.name);
+        if (match && !known.has(match[1])) orphanFileIds.push(match[1]);
+      }
+    }
+    const missingArtifactIds: string[] = [];
+    const corruptArtifactIds: string[] = [];
+    for (const metadata of this.artifacts.values()) {
+      try { await this.read(metadata.artifactId); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') missingArtifactIds.push(metadata.artifactId);
+        else corruptArtifactIds.push(metadata.artifactId);
+      }
+    }
+    return { orphanFileIds: orphanFileIds.sort(), missingArtifactIds: missingArtifactIds.sort(), corruptArtifactIds: corruptArtifactIds.sort() };
+  }
+
+  async cleanupEligibleDerivatives(): Promise<string[]> {
+    return this.serialize(async () => {
+      this.requireWritable();
+      const selected: NativeArtifactMetadata[] = [];
+      for (const item of this.artifacts.values()) {
+        if (item.kind !== 'derivative' || !item.cleanupEligible || !item.jobId || !this.jobStateLookup) continue;
+        try {
+          const state = await this.jobStateLookup(item.jobId);
+          if (state === 'succeeded' || state === 'failed') selected.push(item);
+        } catch {
+          // An unavailable authoritative job state is never permission to delete.
+        }
+      }
+      if (selected.length === 0) return [];
+
+      // Durably record intent before touching bytes. If a crash or unlink failure
+      // interrupts cleanup, a restart can distinguish pending deletion from a live
+      // artifact and retry without resurrecting active metadata.
+      const pending = new Map(this.artifacts);
+      for (const item of selected) pending.set(item.artifactId, { ...item, cleanupState: 'pending' });
+      await this.persistManifest(pending);
+      this.artifacts = pending;
+
+      const removed: string[] = [];
+      const completed = new Set<string>();
+      for (const item of selected) {
+        try {
+          const path = this.objectPath(item);
+          const stat = await lstat(path);
+          if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) continue;
+          await this.fault('artifact-cleanup-unlink');
+          await unlink(path);
+          removed.push(item.artifactId);
+          completed.add(item.artifactId);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') completed.add(item.artifactId);
+          else throw error;
+        }
+      }
+
+      if (completed.size === 0) return [];
+      await this.syncDirectory(join(this.root, 'objects', 'derivative'));
+      const next = new Map(this.artifacts);
+      for (const artifactId of completed) next.delete(artifactId);
+      await this.persistManifest(next);
+      this.artifacts = next;
+      return removed;
+    });
+  }
+
+  private async put(input: { projectId: string; bytes: Buffer; validationStatus?: ValidationStatus; sourceArtifactId?: string; jobId?: string; cleanupEligible?: boolean }, kind: 'source' | 'derivative'): Promise<NativeArtifactMetadata> {
+    this.requireWritable();
+    if (!input.projectId || input.projectId.length > 128 || !Buffer.isBuffer(input.bytes)) throw new Error('Invalid artifact input');
+    if (input.validationStatus !== undefined && input.validationStatus !== 'unverified' && input.validationStatus !== 'structural') {
+      throw new Error('Native-app-verified status requires validated native proof evidence');
+    }
+    const artifactId = `art_${randomUUID()}`;
+    const folder = join(this.root, 'objects', kind);
+    const finalPath = join(folder, `${artifactId}.blob`);
+    const tempPath = join(folder, `.tmp-${randomUUID()}`);
+    const originalHash = HASH(input.bytes);
+    try {
+      const file = await open(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
+      try {
+        await file.writeFile(input.bytes);
+        await this.fault('artifact-write');
+        await file.sync();
+        await this.fault('artifact-sync');
+      } finally { await file.close(); }
+      const check = await readFile(tempPath);
+      if (HASH(check) !== originalHash) throw new Error('Artifact changed before publication');
+    } catch (error) {
+      try { await unlink(tempPath); } catch { /* absent after an earlier failure */ }
+      throw error;
+    }
+    try {
+      await link(tempPath, finalPath); // Atomic no-replace publication on the same filesystem.
+      await unlink(tempPath);
+      await this.syncDirectory(folder);
+      await this.fault('artifact-rename');
+      const stat = await lstat(finalPath);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error('Unsafe published artifact');
+      const stored = await readFile(finalPath);
+      if (stored.length !== input.bytes.length || HASH(stored) !== originalHash) throw new Error('Published artifact integrity check failed');
+      const metadata = NativeArtifactMetadataSchema.parse({
+        schemaVersion: 1,
+        artifactId,
+        kind,
+        sha256: originalHash,
+        sizeBytes: stored.length,
+        createdAt: new Date(this.now()).toISOString(),
+        projectId: input.projectId,
+        ...(input.sourceArtifactId ? { sourceArtifactId: input.sourceArtifactId } : {}),
+        ...(input.jobId ? { jobId: input.jobId } : {}),
+        validationStatus: input.validationStatus ?? 'unverified',
+        cleanupState: 'active',
+        cleanupEligible: kind === 'derivative' && input.cleanupEligible === true,
+      });
+      const next = new Map(this.artifacts);
+      next.set(artifactId, metadata);
+      await this.persistManifest(next);
+      this.artifacts = next;
+      return { ...metadata };
+    } catch (error) {
+      // A published but unmanifested blob is deliberately retained and reported as orphan.
+      try { await unlink(tempPath); } catch { /* temp may already be gone */ }
+      throw error;
+    }
+  }
+
+  private objectPath(metadata: NativeArtifactMetadata): string {
+    if (!SAFE_ID.test(metadata.artifactId) || !['source', 'derivative'].includes(metadata.kind)) throw new Error('Invalid artifact reference');
+    return join(this.root, 'objects', metadata.kind, `${metadata.artifactId}.blob`);
+  }
+
+  private async persistManifest(entries: Map<string, NativeArtifactMetadata>): Promise<void> {
+    const path = join(this.root, MANIFEST);
+    const temp = join(this.root, `.manifest-${randomUUID()}.tmp`);
+    const content = Buffer.from(JSON.stringify({ schemaVersion: 1, artifacts: [...entries.values()] }));
+    const file = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
+    let renamed = false;
+    let directorySynced = false;
+    try {
+      try {
+        await file.writeFile(content);
+        await this.fault('manifest-write');
+        await file.sync();
+        await this.fault('manifest-sync');
+      } finally { await file.close(); }
+      await this.fault('manifest-before-rename');
+      await rename(temp, path);
+      renamed = true;
+      await this.fault('manifest-after-rename');
+      await this.fault('manifest-directory-sync');
+      await this.syncDirectory(this.root);
+      directorySynced = true;
+      // Kept as a post-durability injection point for existing callers/tests.
+      await this.fault('manifest-rename');
+    } catch (error) {
+      if (!renamed) {
+        try { await unlink(temp); } catch { /* absent after an earlier cleanup */ }
+      } else {
+        try {
+          this.artifacts = await this.readManifest(path);
+        } catch {
+          this.poisoned = true;
+        }
+        if (!directorySynced) this.poisoned = true;
+      }
+      throw error;
+    }
+  }
+
+  private async readManifest(manifestPath: string): Promise<Map<string, NativeArtifactMetadata>> {
+    const stat = await lstat(manifestPath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error('Unsafe artifact manifest');
+    const file = await open(manifestPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const opened = await file.stat();
+      if (opened.dev !== stat.dev || opened.ino !== stat.ino || !opened.isFile() || opened.nlink !== 1) throw new Error('Artifact manifest changed during open');
+      const value = ManifestSchema.parse(JSON.parse(await file.readFile('utf8')));
+      const map = new Map<string, NativeArtifactMetadata>();
+      for (const raw of value.artifacts) {
+        const entry = NativeArtifactMetadataSchema.parse(raw);
+        if (!SAFE_ID.test(entry.artifactId) || map.has(entry.artifactId)) throw new Error('Invalid or duplicate artifact identity');
+        map.set(entry.artifactId, { ...entry, cleanupState: entry.cleanupState ?? 'active' });
+      }
+      return map;
+    } finally { await file.close(); }
+  }
+
+  private async ensureSafeDirectory(path: string): Promise<void> {
+    const absolute = resolve(path);
+    await mkdir(absolute, { recursive: true, mode: 0o700 });
+    const stat = await lstat(absolute);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0) {
+      throw new Error(`Unsafe or non-private artifact directory: ${absolute}`);
+    }
+    // Once the configured root is canonicalized, all managed descendants must remain
+    // beneath it without symlink components. Ancestors chosen by the OS (for example
+    // macOS /tmp -> /private/tmp) are trusted configuration, not request input.
+    if (absolute !== this.root) {
+      const relative = absolute.slice(this.root.length).split(sep).filter(Boolean);
+      let current = this.root;
+      for (const component of relative) {
+        current = join(current, component);
+        const child = await lstat(current);
+        if (!child.isDirectory() || child.isSymbolicLink()) throw new Error(`Unsafe artifact directory: ${current}`);
+      }
+    }
+  }
+
+  private async syncDirectory(path: string): Promise<void> {
+    const handle = await open(path, constants.O_RDONLY);
+    try { await handle.sync(); } finally { await handle.close(); }
+  }
+
+  private requireLoaded(): void {
+    if (!this.loaded) throw new Error('Artifact store is not loaded');
+  }
+
+  private requireWritable(): void {
+    this.requireLoaded();
+    if (this.poisoned) throw new Error('Artifact store writer is poisoned after an uncertain manifest commit; restart and reconcile before writing');
+  }
+
+  private async serialize<T>(operation: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const next = new Promise<void>(resolve => { release = resolve; });
+    const prior = this.queue;
+    this.queue = prior.then(() => next);
+    await prior;
+    try { return await operation(); } finally { release(); }
+  }
+}
