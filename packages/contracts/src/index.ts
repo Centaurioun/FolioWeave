@@ -1364,7 +1364,7 @@ export type NativeInspectionEnvelope = z.infer<typeof NativeInspectionEnvelopeSc
 
 export function safeParseNativeInspectionEnvelope(
   input: unknown,
-  options: { maxBytes?: number } = {}
+  options: { maxBytes?: number; rejectObject?: (value: object) => boolean } = {}
 ): ReturnType<typeof NativeInspectionEnvelopeSchema.safeParse> {
   const failure = (message: string) => ({
     success: false as const,
@@ -1406,6 +1406,7 @@ export function safeParseNativeInspectionEnvelope(
       if (typeof value === 'boolean') { serializedBytes += value ? 4 : 5; continue; }
       if (typeof value === 'number') { if (!Number.isFinite(value)) return false; serializedBytes += String(value).length; continue; }
       if (typeof value !== 'object' || ancestors.has(value)) return false;
+      if (options.rejectObject?.(value)) return false;
       if (Object.getOwnPropertySymbols(value).length > 0) return false;
       ancestors.add(value);
       stack.push({ value, depth: entry.depth, exit: true });
