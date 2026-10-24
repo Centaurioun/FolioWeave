@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   PilotProbeRequestSchema,
   PilotHostObservationSchema,
+  PilotStaticUXPReportSchema,
   evaluateSyntheticPilotObservation,
   type PilotTrustedContext,
 } from '../packages/native-bridge/src/pilot-protocol.ts';
@@ -12,8 +13,14 @@ const target = {
   projectId: 'project-pilot',
   sourceArtifactId: 'art_source',
   sourceSha256: 'a'.repeat(64),
+  sourceSizeBytes: 101,
+  sourceDevice: 7,
+  sourceInode: 8,
   derivativeArtifactId: 'art_derivative',
   derivativeSha256: 'b'.repeat(64),
+  derivativeSizeBytes: 202,
+  derivativeDevice: 9,
+  derivativeInode: 10,
   materializationId: 'mat_pilot',
   jobId: 'job_pilot',
   issuePlanId: 'plan_pilot',
@@ -33,8 +40,16 @@ const request = {
   probeVersion: '0.1.0',
   capabilities: ['discover-host', 'enumerate-open-documents', 'read-document-identity', 'read-document-state'],
 } as const;
+const sourceIntegrity = { sha256: target.sourceSha256, sizeBytes: target.sourceSizeBytes, device: target.sourceDevice, inode: target.sourceInode };
+const derivativeIntegrity = { sha256: target.derivativeSha256, sizeBytes: target.derivativeSizeBytes, device: target.derivativeDevice, inode: target.derivativeInode };
+const completeIntegrity = {
+  sourceIntegrityBefore: sourceIntegrity,
+  sourceIntegrityAfter: sourceIntegrity,
+  derivativeIntegrityBefore: derivativeIntegrity,
+  derivativeIntegrityAfter: derivativeIntegrity,
+};
 const observation = {
-  kind: 'host-reported-untrusted',
+  kind: 'request-correlated-host-observation-untrusted',
   requestId: request.requestId,
   sessionId: request.sessionId,
   nonce: request.nonce,
@@ -71,12 +86,98 @@ test('host report schema is strict and bounded and labels reports untrusted', ()
   assert.equal(PilotHostObservationSchema.safeParse({ ...observation, documents: [{ ...observation.documents[0], storyText: 'private' }] }).success, false);
 });
 
+test('static UXP report schema matches the unbound console shape and never promotes it', () => {
+  const report = {
+    classification: 'host-reported-unbound-untrusted',
+    status: 'reported',
+    host: { name: 'InDesign', version: '20.0.0', uxpVersion: '8.0.0' },
+    documentCount: 1,
+    documents: [{ id: '27', fullName: target.expectedPath, filePath: target.expectedPath, saved: true, modified: false }],
+  };
+  assert.equal(PilotStaticUXPReportSchema.safeParse(report).success, true);
+  assert.equal(PilotStaticUXPReportSchema.safeParse({ ...report, host: { name: null, version: null, uxpVersion: null }, documents: [{ id: null, fullName: null, filePath: null, saved: null, modified: null }] }).success, true);
+  assert.equal(PilotStaticUXPReportSchema.safeParse({ ...report, documents: [] }).success, false);
+  for (const bindingField of ['requestId', 'sessionId', 'nonce', 'probeSha256', 'capturedAt']) {
+    assert.equal(PilotStaticUXPReportSchema.safeParse({ ...report, [bindingField]: 'forged' }).success, false, bindingField);
+  }
+  assert.equal(PilotStaticUXPReportSchema.safeParse({ ...report, documents: [{ ...report.documents[0], fullName: 'x'.repeat(1025) }] }).success, false);
+  assert.equal(PilotStaticUXPReportSchema.safeParse({ classification: 'host-reported-unbound-untrusted', status: 'blocked-document-count', host: report.host, documentCount: 2, documents: [] }).success, true);
+  assert.equal(PilotStaticUXPReportSchema.safeParse({ classification: 'host-reported-unbound-untrusted', status: 'blocked-document-count', host: report.host, documentCount: 1, documents: [] }).success, false);
+  assert.equal(PilotStaticUXPReportSchema.safeParse({ classification: 'host-reported-unbound-untrusted', status: 'blocked-report-size' }).success, true);
+  const promoted = evaluateSyntheticPilotObservation(request, report, context(), completeIntegrity);
+  assert.equal(promoted.status, 'blocked');
+  assert.equal(promoted.reason, 'unbound-static-uxp-report');
+  assert.equal(promoted.nativeDispatchAllowed, false);
+  assert.equal(promoted.nativeProofAllowed, false);
+});
+
 test('exact matching yields only an untrusted host report and never authorizes native actions or proof', () => {
-  const result = evaluateSyntheticPilotObservation(request, observation, context());
+  const result = evaluateSyntheticPilotObservation(request, observation, context(), completeIntegrity);
   assert.equal(result.status, 'matched-untrusted-host-report');
   assert.equal(result.nativeDispatchAllowed, false);
   assert.equal(result.nativeProofAllowed, false);
   assert.equal('envelope' in result, false);
+});
+
+test('matching requires source and derivative before/after integrity snapshots', () => {
+  const result = evaluateSyntheticPilotObservation(request, observation, context());
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.reason, 'source-integrity-not-measured');
+  assert.equal(result.nativeDispatchAllowed, false);
+  assert.equal(result.nativeProofAllowed, false);
+});
+
+test('missing, partial and malformed integrity snapshots preserve not-measured or invalid status', () => {
+  const missing = evaluateSyntheticPilotObservation(request, observation, context());
+  assert.equal(missing.status, 'blocked');
+  assert.equal(missing.reason, 'source-integrity-not-measured');
+
+  const derivativeMissing = evaluateSyntheticPilotObservation(request, observation, context(), {
+    sourceIntegrityBefore: sourceIntegrity, sourceIntegrityAfter: sourceIntegrity,
+  });
+  assert.equal(derivativeMissing.status, 'blocked');
+  assert.equal(derivativeMissing.reason, 'derivative-integrity-not-measured');
+
+  const partial = evaluateSyntheticPilotObservation(request, observation, context(), {
+    ...completeIntegrity, sourceIntegrityAfter: undefined,
+  });
+  assert.equal(partial.status, 'blocked');
+  assert.equal(partial.reason, 'source-integrity-invalid');
+
+  const malformed = evaluateSyntheticPilotObservation(request, observation, context(), {
+    ...completeIntegrity, derivativeIntegrityBefore: { ...derivativeIntegrity, sizeBytes: -1 },
+  });
+  assert.equal(malformed.status, 'blocked');
+  assert.equal(malformed.reason, 'derivative-integrity-invalid');
+  for (const result of [missing, derivativeMissing, partial, malformed]) {
+    assert.equal(result.nativeDispatchAllowed, false);
+    assert.equal(result.nativeProofAllowed, false);
+  }
+});
+
+test('integrity snapshots must agree with each other and authorized hash, size and filesystem identity', () => {
+  const cases = [
+    { ...completeIntegrity, sourceIntegrityAfter: { ...sourceIntegrity, sha256: '0'.repeat(64) } },
+    { ...completeIntegrity, sourceIntegrityAfter: { ...sourceIntegrity, sizeBytes: sourceIntegrity.sizeBytes + 1 } },
+    { ...completeIntegrity, sourceIntegrityAfter: { ...sourceIntegrity, device: sourceIntegrity.device + 1 } },
+    { ...completeIntegrity, sourceIntegrityAfter: { ...sourceIntegrity, inode: sourceIntegrity.inode + 1 } },
+    { ...completeIntegrity, derivativeIntegrityAfter: { ...derivativeIntegrity, sha256: '0'.repeat(64) } },
+    { ...completeIntegrity, derivativeIntegrityAfter: { ...derivativeIntegrity, sizeBytes: derivativeIntegrity.sizeBytes + 1 } },
+    { ...completeIntegrity, derivativeIntegrityAfter: { ...derivativeIntegrity, device: derivativeIntegrity.device + 1 } },
+    { ...completeIntegrity, derivativeIntegrityAfter: { ...derivativeIntegrity, inode: derivativeIntegrity.inode + 1 } },
+  ];
+  for (const snapshotOptions of cases) {
+    const result = evaluateSyntheticPilotObservation(request, observation, context(), snapshotOptions);
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.nativeDispatchAllowed, false);
+    assert.equal(result.nativeProofAllowed, false);
+  }
+  const callerSupplied = evaluateSyntheticPilotObservation(request, observation, context(), completeIntegrity);
+  assert.equal(callerSupplied.status, 'matched-untrusted-host-report');
+  assert.equal(callerSupplied.nativeDispatchAllowed, false);
+  assert.equal(callerSupplied.nativeProofAllowed, false);
+  assert.equal('sourceIntegrity' in callerSupplied, false);
+  assert.equal('nativeAttestation' in callerSupplied, false);
 });
 
 test('wrong session, replayed nonce, expiry, stale plan, and wrong probe digest all refuse', () => {
@@ -126,10 +227,11 @@ test('timeout, cancellation, crash, unknown host outcome, partial response and s
     assert.equal(result.nativeProofAllowed, false);
   }
   const sourceDrift = evaluateSyntheticPilotObservation(request, observation, context(), {
+    ...completeIntegrity,
     sourceIntegrityBefore: { sha256: target.sourceSha256, sizeBytes: 100, device: 1, inode: 2 },
     sourceIntegrityAfter: { sha256: '0'.repeat(64), sizeBytes: 100, device: 1, inode: 2 },
   });
-  assert.notEqual(sourceDrift.status, 'matched-untrusted-host-report');
+  assert.equal(sourceDrift.reason, 'source-integrity-drift');
   assert.equal(sourceDrift.nativeDispatchAllowed, false);
 });
 

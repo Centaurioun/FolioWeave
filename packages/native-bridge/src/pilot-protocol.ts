@@ -4,6 +4,12 @@ import { z } from 'zod';
 const ID = z.string().min(1).max(128).regex(/^[A-Za-z0-9._:-]+$/);
 const SHA256 = z.string().regex(/^[a-f0-9]{64}$/);
 const BOUNDED_PATH = z.string().min(1).max(4096);
+const BoundedIntegritySnapshotSchema = z.object({
+  sha256: SHA256,
+  sizeBytes: z.number().int().safe().min(0).max(512 * 1024 * 1024),
+  device: z.number().int().safe().min(0),
+  inode: z.number().int().safe().min(0),
+}).strict();
 
 export const PILOT_READ_ONLY_CAPABILITIES = Object.freeze([
   'discover-host',
@@ -24,8 +30,14 @@ export const PilotProbeRequestSchema = z.object({
   projectId: ID,
   sourceArtifactId: ID,
   sourceSha256: SHA256,
+  sourceSizeBytes: z.number().int().safe().min(0).max(512 * 1024 * 1024),
+  sourceDevice: z.number().int().safe().min(0),
+  sourceInode: z.number().int().safe().min(0),
   derivativeArtifactId: ID,
   derivativeSha256: SHA256,
+  derivativeSizeBytes: z.number().int().safe().min(0).max(512 * 1024 * 1024),
+  derivativeDevice: z.number().int().safe().min(0),
+  derivativeInode: z.number().int().safe().min(0),
   materializationId: ID,
   jobId: ID,
   issuePlanId: ID,
@@ -59,7 +71,7 @@ const PilotDocumentObservationSchema = z.object({
 }).strict();
 
 export const PilotHostObservationSchema = z.object({
-  kind: z.literal('host-reported-untrusted'),
+  kind: z.literal('request-correlated-host-observation-untrusted'),
   requestId: ID,
   sessionId: z.string().regex(/^[a-f0-9]{32,128}$/),
   nonce: z.string().regex(/^[a-f0-9]{64,128}$/),
@@ -74,12 +86,56 @@ export const PilotHostObservationSchema = z.object({
 }).strict();
 export type PilotHostObservation = z.infer<typeof PilotHostObservationSchema>;
 
+const StaticUXPTextSchema = z.string().max(1024).nullable();
+const StaticUXPDocumentSchema = z.object({
+  id: StaticUXPTextSchema,
+  fullName: StaticUXPTextSchema,
+  filePath: StaticUXPTextSchema,
+  saved: z.boolean().nullable(),
+  modified: z.boolean().nullable(),
+}).strict();
+const StaticUXPHostSchema = z.object({
+  name: StaticUXPTextSchema,
+  version: StaticUXPTextSchema,
+  uxpVersion: StaticUXPTextSchema,
+}).strict();
+const STATIC_UXP_CLASSIFICATION = z.literal('host-reported-unbound-untrusted');
+
+/** Exact shape emitted to the UXP console. It contains no request/session binding. */
+export const PilotStaticUXPReportSchema = z.union([
+  z.object({
+    classification: STATIC_UXP_CLASSIFICATION,
+    status: z.literal('reported'),
+    host: StaticUXPHostSchema,
+    documentCount: z.literal(1),
+    documents: z.tuple([StaticUXPDocumentSchema]),
+  }).strict(),
+  z.object({
+    classification: STATIC_UXP_CLASSIFICATION,
+    status: z.literal('blocked-document-count'),
+    host: StaticUXPHostSchema,
+    documentCount: z.number().int().min(0).max(1_000_000).nullable(),
+    documents: z.tuple([]),
+  }).strict().refine((report) => report.documentCount !== 1, 'Blocked document count cannot equal one.'),
+  z.object({
+    classification: STATIC_UXP_CLASSIFICATION,
+    status: z.literal('blocked-report-size'),
+  }).strict(),
+]);
+export type PilotStaticUXPReport = z.infer<typeof PilotStaticUXPReportSchema>;
+
 export interface PilotTargetBinding {
   readonly projectId: string;
   readonly sourceArtifactId: string;
   readonly sourceSha256: string;
+  readonly sourceSizeBytes: number;
+  readonly sourceDevice: number;
+  readonly sourceInode: number;
   readonly derivativeArtifactId: string;
   readonly derivativeSha256: string;
+  readonly derivativeSizeBytes: number;
+  readonly derivativeDevice: number;
+  readonly derivativeInode: number;
   readonly materializationId: string;
   readonly jobId: string;
   readonly issuePlanId: string;
@@ -110,6 +166,7 @@ export interface PilotIntegritySnapshot {
   readonly inode: number;
 }
 
+/** Synthetic caller-supplied fixture facts only; never host-authenticated proof. */
 export interface PilotEvaluationOptions {
   readonly executionState?: PilotExecutionState;
   readonly sourceIntegrityBefore?: PilotIntegritySnapshot;
@@ -121,6 +178,7 @@ export interface PilotEvaluationOptions {
 export type PilotEvaluationReason =
   | 'invalid-request'
   | 'invalid-host-report'
+  | 'unbound-static-uxp-report'
   | 'request-scope-mismatch'
   | 'stale-issue-plan'
   | 'invalid-session-or-replay'
@@ -135,7 +193,11 @@ export type PilotEvaluationReason =
   | 'document-not-saved'
   | 'document-modified'
   | 'source-integrity-drift'
-  | 'derivative-integrity-drift';
+  | 'source-integrity-not-measured'
+  | 'source-integrity-invalid'
+  | 'derivative-integrity-drift'
+  | 'derivative-integrity-not-measured'
+  | 'derivative-integrity-invalid';
 
 export type PilotEvaluation =
   | { readonly status: 'matched-untrusted-host-report'; readonly reason: 'exact-single-document-match'; readonly nativeDispatchAllowed: false; readonly nativeProofAllowed: false; readonly hostDocumentId: number }
@@ -147,8 +209,11 @@ function blocked(reason: PilotEvaluationReason): PilotEvaluation {
 
 function sameTarget(target: PilotTargetBinding, request: PilotProbeRequest): boolean {
   return target.projectId === request.projectId && target.sourceArtifactId === request.sourceArtifactId &&
-    target.sourceSha256 === request.sourceSha256 && target.derivativeArtifactId === request.derivativeArtifactId &&
-    target.derivativeSha256 === request.derivativeSha256 && target.materializationId === request.materializationId &&
+    target.sourceSha256 === request.sourceSha256 && target.sourceSizeBytes === request.sourceSizeBytes &&
+    target.sourceDevice === request.sourceDevice && target.sourceInode === request.sourceInode &&
+    target.derivativeArtifactId === request.derivativeArtifactId && target.derivativeSha256 === request.derivativeSha256 &&
+    target.derivativeSizeBytes === request.derivativeSizeBytes && target.derivativeDevice === request.derivativeDevice &&
+    target.derivativeInode === request.derivativeInode && target.materializationId === request.materializationId &&
     target.jobId === request.jobId && target.issuePlanId === request.issuePlanId &&
     target.issuePlanVersion === request.issuePlanVersion && target.issuePlanDigest === request.issuePlanDigest &&
     target.expectedPath === request.expectedPath && target.expectedProbeSha256 === request.expectedProbeSha256;
@@ -165,12 +230,22 @@ function versionAtLeast(actual: string, minimum: readonly [number, number, numbe
   return true;
 }
 
-function integrityMatches(before?: PilotIntegritySnapshot, after?: PilotIntegritySnapshot, expectedHash?: string): boolean {
-  if (!before && !after) return true;
-  if (!before || !after) return false;
-  return before.sha256 === after.sha256 && before.sizeBytes === after.sizeBytes &&
-    before.device === after.device && before.inode === after.inode &&
-    (expectedHash === undefined || before.sha256 === expectedHash);
+type IntegrityComparison = 'match' | 'not-measured' | 'invalid' | 'drift';
+function integrityMatches(
+  beforeValue: unknown,
+  afterValue: unknown,
+  expected: { sha256: string; sizeBytes: number; device: number; inode: number },
+): IntegrityComparison {
+  if (beforeValue === undefined && afterValue === undefined) return 'not-measured';
+  if (beforeValue === undefined || afterValue === undefined) return 'invalid';
+  const before = BoundedIntegritySnapshotSchema.safeParse(beforeValue);
+  const after = BoundedIntegritySnapshotSchema.safeParse(afterValue);
+  if (!before.success || !after.success) return 'invalid';
+  const sameSnapshot = before.data.sha256 === after.data.sha256 && before.data.sizeBytes === after.data.sizeBytes &&
+    before.data.device === after.data.device && before.data.inode === after.data.inode;
+  if (!sameSnapshot || before.data.sha256 !== expected.sha256 || before.data.sizeBytes !== expected.sizeBytes ||
+      before.data.device !== expected.device || before.data.inode !== expected.inode) return 'drift';
+  return 'match';
 }
 
 /** Stable digest for synthetic fixture correlation. This does not authenticate a host report. */
@@ -202,6 +277,7 @@ export function evaluateSyntheticPilotObservation(
   const expiry = Date.parse(request.expiresAt);
   if (context.now < issued || context.now >= expiry) return blocked('expired-authorization');
   if ((options.executionState ?? 'response') !== 'response') return blocked('non-response-outcome');
+  if (PilotStaticUXPReportSchema.safeParse(observationValue).success) return blocked('unbound-static-uxp-report');
   const observationResult = PilotHostObservationSchema.safeParse(observationValue);
   if (!observationResult.success) return blocked('invalid-host-report');
   const observation = observationResult.data;
@@ -215,7 +291,13 @@ export function evaluateSyntheticPilotObservation(
   if (document.fullName !== request.expectedPath || document.filePath !== request.expectedPath) return blocked('document-target-mismatch');
   if (!document.saved) return blocked('document-not-saved');
   if (document.modified) return blocked('document-modified');
-  if (!integrityMatches(options.sourceIntegrityBefore, options.sourceIntegrityAfter, request.sourceSha256)) return blocked('source-integrity-drift');
-  if (!integrityMatches(options.derivativeIntegrityBefore, options.derivativeIntegrityAfter, request.derivativeSha256)) return blocked('derivative-integrity-drift');
+  const sourceIntegrity = integrityMatches(options.sourceIntegrityBefore, options.sourceIntegrityAfter, {
+    sha256: request.sourceSha256, sizeBytes: request.sourceSizeBytes, device: request.sourceDevice, inode: request.sourceInode,
+  });
+  if (sourceIntegrity !== 'match') return blocked(`source-integrity-${sourceIntegrity}` as PilotEvaluationReason);
+  const derivativeIntegrity = integrityMatches(options.derivativeIntegrityBefore, options.derivativeIntegrityAfter, {
+    sha256: request.derivativeSha256, sizeBytes: request.derivativeSizeBytes, device: request.derivativeDevice, inode: request.derivativeInode,
+  });
+  if (derivativeIntegrity !== 'match') return blocked(`derivative-integrity-${derivativeIntegrity}` as PilotEvaluationReason);
   return { status: 'matched-untrusted-host-report', reason: 'exact-single-document-match', nativeDispatchAllowed: false, nativeProofAllowed: false, hostDocumentId: document.id };
 }

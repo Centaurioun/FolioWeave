@@ -22,6 +22,15 @@ This packet describes a future, separately authorized read-only host observation
 | Declared candidate permissions | None. Candidate does not declare filesystem, network, clipboard, process-launch, or inter-plugin communication permissions. |
 | Native inspection / mutation / proof | `DISABLED`; no native transport configured and no proof promotion path exercised. |
 
+## Two distinct UXP-related report formats
+
+These are different formats with different trust meanings and must not be merged:
+
+1. **Static UXP console report:** `PilotStaticUXPReportSchema` describes the actual candidate output. It is bounded and strict: classification `host-reported-unbound-untrusted`; one of `reported`, `blocked-document-count`, or the minimal `blocked-report-size` fallback; nullable host strings; a reported document count; and a bounded `documents` array with nullable ID/path/state fields. `reported` means exactly one document record; `blocked-document-count` has an empty array and a count other than one (or unknown). It contains no request ID, session, nonce, capture time, or probe attestation. It is only a host console claim.
+2. **Synthetic request-correlated observation:** `PilotHostObservationSchema` describes a distinct test protocol envelope that carries request/session/nonce/probe correlation values. The static plugin does not produce this envelope and has no FolioWeave channel. The synthetic evaluator rejects a valid static console report as `unbound-static-uxp-report`; a correlated envelope remains an untrusted synthetic claim and cannot authorize dispatch or proof.
+
+`PilotProbeRequestSchema` binds the server-owned authorized source/derivative hashes, sizes, device/inode identities, materialization, exact path, and issue-plan version/digest. Positive synthetic evaluation requires before-and-after integrity snapshots for both source and derivative, each matching those authorized identities. Missing snapshots remain `NOT-MEASURED`; incomplete or malformed snapshots are invalid; changed identity or bytes are drift. These caller-provided synthetic snapshots are never native attestation. Every evaluator outcome keeps `nativeDispatchAllowed: false` and `nativeProofAllowed: false`.
+
 The bundle version observed on this development machine must not be copied into a future owner-machine approval as though it were the target host's version.
 
 ## Fixed synthetic child and private IPC
@@ -44,7 +53,7 @@ The process pairing boundary authenticates only the child launched by this paren
 
 ## Static UXP candidate boundary
 
-The uninstalled command candidate uses only fixed imports from `indesign` and `uxp`. It reads host/version and, only when exactly one document is open, the limited reported fields `id`, `fullName`, `filePath`, `saved`, and `modified`. It does not read editorial content, pages, Stories, frames, geometry, fonts, or styles; it does not open/select/close/save/export/mutate; it accepts no caller code or path; and it writes no file or network message. Its console output is host-reported untrusted data and is not authenticated FolioWeave IPC.
+The uninstalled command candidate uses only fixed imports from `indesign` and `uxp`. It reads host/version and, only when exactly one document is open, the limited reported fields `id`, `fullName`, `filePath`, `saved`, and `modified`. It does not read editorial content, pages, Stories, frames, geometry, fonts, or styles; it does not open/select/close/save/export/mutate; it accepts no caller code or path; and it writes no file or network message. Its output is the separate `host-reported-unbound-untrusted` static report described above, not a request-correlated `PilotHostObservationSchema` value.
 
 Official API basis: [InDesign UXP plugins](https://developer.adobe.com/indesign/uxp/introduction/next-steps/script-and-plugin/), [documents collection](https://developer.adobe.com/indesign/uxp/dom/api/d/documents/), [Document fields](https://developer.adobe.com/indesign/uxp/dom/api/d/document/), [plugin manifest permissions](https://developer.adobe.com/indesign/uxp/plugins/concepts/manifest/), and [InDesign UXP host information recipe](https://developer.adobe.com/indesign/uxp/resources/recipes/host-info/). These sources describe API availability, not exact file-byte continuity, authenticated external IPC, document ID durability, or transaction guarantees.
 

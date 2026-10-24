@@ -42,6 +42,8 @@ The candidate can report a host's assertions but cannot prove which bytes InDesi
 - Paths are opaque data; normalization never grants authority and hash/path checks do not claim host-open byte identity.
 - A supported-looking bundle version is not treated as proof of runtime UXP/API compatibility; unknown stays unknown.
 - Valid host-reported JSON remains unauthenticated; all results prohibit native proof and native dispatch.
+- Static console output stays unbound and untrusted; it cannot satisfy the separate request-correlated observation contract.
+- Missing/incomplete/malformed integrity snapshots cannot produce even a synthetic target match; successful synthetic matches remain non-native claims.
 
 ## File map and ownership
 
@@ -77,6 +79,16 @@ No concurrent task may edit `packages/contracts/src/index.ts`, `package.json`, o
 - [x] Test malformed/oversized payload, forged session, nonce replay, expiry, wrong capability, wrong script digest, wrong path/hash/source/derivative, same-basename ambiguity, wrong/frontmost/closed/unsaved/modified/duplicate doc, partial fields, timeout/cancel/crash/unknown, and source-integrity drift. Assert no native call/dispatch seam is present or invoked.
 - [x] Register tests in the explicit test command and prove native provenance cannot be promoted.
 
+### Task 2B — Integrity evidence and unbound UXP report contract (Lead)
+
+**Files:** `packages/native-bridge/src/pilot-protocol.ts`, `tests/native-pilot-protocol.test.ts`, `tools/native-inspector/pilot/main.js`, `tests/native-pilot-probe-static.test.ts`, approval packet.
+
+- [x] Require before/after source and derivative snapshots; validate hash, size, device and inode against each other and the server-owned request target.
+- [x] Preserve explicit `not-measured`, `invalid`, and `drift` refusals; keep all outcomes native dispatch/proof false, including matches made with synthetic caller-provided snapshots.
+- [x] Define the exact static UXP console report separately from the request-correlated synthetic observation schema; label static output unbound and untrusted.
+- [x] Align static field types/nullability/cardinality, reject static report promotion, and keep exact-one-document behavior without active/frontmost fallback.
+- [x] Document both formats and the integrity evidence boundary in the owner packet.
+
 ### Task 2A — Fixed child IPC identity and termination boundary (Lead)
 
 **Files:** `packages/native-bridge/src/synthetic-readiness-worker.ts`, `server.ts`, `tests/synthetic-readiness-worker.test.ts`.
@@ -94,7 +106,7 @@ No concurrent task may edit `packages/contracts/src/index.ts`, `package.json`, o
 
 - [x] Create an InDesign-only command plugin manifest with minimum host version 18.5.0 and no declared permissions (therefore no file, network, clipboard, process-launch, or IPC permission).
 - [x] Implement a one-shot, fixed `require('indesign')` read-only report of bounded host/version plus the limited open-document identity fields `id`, `fullName`, `filePath`, `saved`, and `modified`; never use `activeDocument`, open/close/select/save/export/mutate APIs or caller-supplied code/path.
-- [x] Emit only a bounded `host-reported-untrusted` report to UXP developer console; do not expose a server, filesystem handoff, automatic host connection, or native success status.
+- [x] Emit only a bounded `host-reported-unbound-untrusted` report to UXP developer console; do not expose a server, filesystem handoff, automatic host connection, or native success status.
 - [x] Add static tests for manifest permissions/version/host, closed code/capabilities, and absence of dangerous execution/mutation/network/file APIs. Run syntax/static validation with non-Adobe tools only; do not load or execute it in UXP.
 - [x] Record candidate SHA-256 in the owner packet after final edits.
 

@@ -22,31 +22,32 @@ function boundedBoolean(value) {
 function emitReport() {
   const count = app.documents.length;
   const report = {
-    classification: 'host-reported-untrusted',
+    classification: 'host-reported-unbound-untrusted',
     host: {
       name: boundedText(host && host.name),
       version: boundedText(host && host.version),
       uxpVersion: boundedText(versions && versions.uxp),
     },
     status: count === 1 ? 'reported' : 'blocked-document-count',
-    documentCount: Number.isFinite(count) && count >= 0 ? Math.min(count, 1000000) : null,
+    documentCount: Number.isSafeInteger(count) && count >= 0 ? Math.min(count, 1000000) : null,
+    documents: [],
   };
 
   if (count === 1) {
     const doc = app.documents.item(0);
-    report.documents = [{
+    report.documents.push({
       id: boundedText(doc.id),
       fullName: boundedText(doc.fullName),
       filePath: boundedText(doc.filePath),
       saved: boundedBoolean(doc.saved),
       modified: boundedBoolean(doc.modified),
-    }];
+    });
   }
 
   let output = JSON.stringify(report);
   if (output.length > MAX_REPORT_CHARS) {
     output = JSON.stringify({
-      classification: 'host-reported-untrusted',
+      classification: 'host-reported-unbound-untrusted',
       status: 'blocked-report-size',
     });
   }
