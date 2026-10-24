@@ -40,6 +40,8 @@
     "yAxisDirection": { "status": "measured", "value": "down" },
     "transform": { "status": "measured", "value": [1, 0, 0, 1, 0, 0] }
   },
+  "inspectionCompleteness": "complete",
+  "unresolvedReferences": [],
   "collections": {
     "spreads": { "observedCount": 1, "totalCount": 1, "completeness": "complete" },
     "pages": { "observedCount": 2, "totalCount": 2, "completeness": "complete" },

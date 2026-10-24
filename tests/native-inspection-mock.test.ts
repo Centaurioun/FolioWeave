@@ -32,6 +32,7 @@ function fixture(): contracts.NativeInspectionEnvelope {
     request: { ...target, mode: 'inspect', capabilities: ['inspect-geometry', 'inspect-stories', 'inspect-styles'] },
     provenance: { kind: 'mock', host: { status: 'not-measured' }, version: { status: 'not-measured' }, capabilities: ['inspect-geometry', 'inspect-stories', 'inspect-styles'] },
     coordinates: { units: measured('pt'), origin: measured('top-left'), referenceFrame: measured('document'), xAxisDirection: measured('right'), yAxisDirection: measured('down'), transform: measured([1, 0, 0, 1, 0, 0]) },
+    inspectionCompleteness: 'complete', unresolvedReferences: [],
     collections: Object.fromEntries(['spreads', 'pages', 'objects', 'frames', 'stories', 'styles'].map((name) => [name, { observedCount: 1, totalCount: 1, completeness: 'complete' }])) as contracts.NativeInspectionEnvelope['collections'],
     spreads: [{ id: 'spread-1', type: 'document-spread', pageCount: 1, bounds: measured(bounds), pageIds: ['page-1'] }],
     pages: [{ id: 'page-1', spreadId: 'spread-1', index: 0, type: 'document-page', bounds: measured(bounds) }],

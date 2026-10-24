@@ -33,6 +33,8 @@ function envelope(): any {
       xAxisDirection: measured('right'), yAxisDirection: measured('down'),
       transform: { status: 'measured', value: [1, 0, 0, 1, 0, 0] },
     },
+    inspectionCompleteness: 'complete',
+    unresolvedReferences: [],
     collections: {
       spreads: { observedCount: 1, totalCount: 1, completeness: 'complete' }, pages: { observedCount: 1, totalCount: 1, completeness: 'complete' },
       objects: { observedCount: 1, totalCount: 1, completeness: 'complete' }, frames: { observedCount: 1, totalCount: 1, completeness: 'complete' },
@@ -210,12 +212,113 @@ test('cross-record references, uniqueness and collection completeness/counts are
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse({ ...value, stories: [...value.stories, value.stories[0]] }).success, false);
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse({ ...value, collections: { ...value.collections, pages: { observedCount: 1, totalCount: 2, completeness: 'complete' } } }).success, false);
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse({ ...value, collections: { ...value.collections, pages: { observedCount: 0, totalCount: 1, completeness: 'partial' } } }).success, false);
-  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse({ ...value, cursor: 'next-page', collections: { ...value.collections, pages: { observedCount: 1, totalCount: 2, completeness: 'partial', cursor: 'next-page' } } }).success, true);
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse({ ...value, cursor: 'next-page', inspectionCompleteness: 'partial', collections: { ...value.collections, pages: { observedCount: 1, totalCount: 2, completeness: 'partial', cursor: 'next-page' } } }).success, true);
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse({ ...value, collections: { ...value.collections, pages: { observedCount: 2, totalCount: 1, completeness: 'partial', cursor: 'next-page' } }, cursor: 'next-page' }).success, false);
   const badCoverage = envelope(); badCoverage.fieldAvailability[0].status = 'unsupported';
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(badCoverage).success, false);
   const omittedCoverage = envelope(); omittedCoverage.fieldAvailability.pop();
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(omittedCoverage).success, false);
+});
+
+test('partial page collection preserves declared spread topology and marks inspection incomplete', () => {
+  const value = envelope();
+  value.spreads[0].pageCount = 2;
+  value.spreads[0].pageIds.push('page-2');
+  value.pages[0].index = 0;
+  value.collections.pages = { observedCount: 1, totalCount: 2, completeness: 'partial', cursor: 'pages-next' };
+  value.cursor = 'pages-next';
+  value.inspectionCompleteness = 'partial';
+  value.unresolvedReferences = [{ sourceCollection: 'spreads', sourceId: 'spread-1', field: 'pageIds', targetCollection: 'pages', targetId: 'page-2' }];
+
+  const parsed = contracts.NativeInspectionEnvelopeSchema.safeParse(value);
+  assert.equal(parsed.success, true, parsed.success ? '' : JSON.stringify(parsed.error.issues));
+  if (parsed.success) {
+    assert.equal(parsed.data.inspectionCompleteness, 'partial');
+    assert.deepEqual(parsed.data.unresolvedReferences, value.unresolvedReferences);
+  }
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse({ ...value, unresolvedReferences: [] }).success, false);
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse({ ...value, inspectionCompleteness: 'complete' }).success, false);
+
+  const noCursor = { ...value, cursor: null };
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(noCursor).success, false);
+  const wrongDeclaredCount = { ...value, spreads: [{ ...value.spreads[0], pageCount: 1 }] };
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(wrongDeclaredCount).success, false);
+  const observedContradiction = { ...value, pages: [{ ...value.pages[0], index: 1 }] };
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(observedContradiction).success, false);
+});
+
+test('partial references are unresolved only when their target collection is partial', () => {
+  const value = envelope();
+  value.frames[0].storyId = measured('story-2');
+  value.stories[0].context = 'unknown';
+  const contextCoverage = value.fieldAvailability.find((item: any) => item.fieldId === 'story.context');
+  contextCoverage.status = 'unknown'; contextCoverage.reason = 'Story target context not resolved';
+  value.stories[0].frameIds = measured([]);
+  value.collections.stories = { observedCount: 1, totalCount: 2, completeness: 'partial', cursor: 'stories-next' };
+  value.cursor = 'stories-next';
+  value.inspectionCompleteness = 'partial';
+  value.unresolvedReferences = [{ sourceCollection: 'frames', sourceId: 'frame-1', field: 'storyId', targetCollection: 'stories', targetId: 'story-2' }];
+  const parsed = contracts.NativeInspectionEnvelopeSchema.safeParse(value);
+  assert.equal(parsed.success, true, parsed.success ? '' : JSON.stringify(parsed.error.issues));
+
+  const completeTarget = structuredClone(value);
+  completeTarget.collections.stories = { observedCount: 1, totalCount: 1, completeness: 'complete' };
+  completeTarget.cursor = null;
+  completeTarget.inspectionCompleteness = 'complete';
+  completeTarget.unresolvedReferences = [];
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(completeTarget).success, false);
+});
+
+test('missing group targets are unresolved only for a partial object collection', () => {
+  const value = envelope();
+  value.objects[0].groupIds = measured(['object-2']);
+  value.collections.objects = { observedCount: 1, totalCount: 2, completeness: 'partial', cursor: 'objects-next' };
+  value.cursor = 'objects-next';
+  value.inspectionCompleteness = 'partial';
+  value.unresolvedReferences = [{ sourceCollection: 'objects', sourceId: 'object-1', field: 'groupIds', targetCollection: 'objects', targetId: 'object-2' }];
+  const parsed = contracts.NativeInspectionEnvelopeSchema.safeParse(value);
+  assert.equal(parsed.success, true, parsed.success ? '' : JSON.stringify(parsed.error.issues));
+
+  const complete = structuredClone(value);
+  complete.collections.objects = { observedCount: 1, totalCount: 1, completeness: 'complete' };
+  complete.cursor = null;
+  complete.inspectionCompleteness = 'complete';
+  complete.unresolvedReferences = [];
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(complete).success, false);
+});
+
+test('frame owners must be text-frame objects with matching measured page candidates', () => {
+  for (const kind of ['image-frame', 'graphic', 'group', 'other']) {
+    const value = envelope(); value.objects[0].kind = kind;
+    assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(value).success, false, `accepted owner kind ${kind}`);
+  }
+  const pageMismatch = envelope(); pageMismatch.frames[0].pageIds = measured([]);
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(pageMismatch).success, false);
+  const spreadMismatch = envelope(); spreadMismatch.objects[0].spreadId = 'missing-spread';
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(spreadMismatch).success, false);
+});
+
+test('document-active Story context requires an observed visible document text frame', () => {
+  const emptyMembership = envelope(); emptyMembership.stories[0].frameIds = measured([]);
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(emptyMembership).success, false);
+
+  const hidden = envelope(); hidden.objects[0].hidden = measured(true);
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(hidden).success, false);
+  const invisible = envelope(); invisible.objects[0].visible = measured(false);
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(invisible).success, false);
+  const masterSpread = envelope();
+  masterSpread.spreads[0].type = 'master-spread';
+  masterSpread.pages[0].type = 'master-page';
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(masterSpread).success, false);
+
+  const unresolvedContext = envelope();
+  unresolvedContext.stories[0].context = 'unknown';
+  const contextCoverage = unresolvedContext.fieldAvailability.find((item: any) => item.fieldId === 'story.context');
+  contextCoverage.status = 'unknown'; contextCoverage.reason = 'Story target context not resolved';
+  unresolvedContext.stories[0].frameIds = { status: 'unsupported' };
+  const membershipCoverage = unresolvedContext.fieldAvailability.find((item: any) => item.fieldId === 'story.frameIds');
+  membershipCoverage.status = 'unsupported'; membershipCoverage.reason = 'Story frame membership unavailable';
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(unresolvedContext).success, true);
 });
 
 test('two-frame stories validate forward and reverse input order with two linked pages', () => {
@@ -227,12 +330,16 @@ test('story/frame membership is bidirectional when both sides are measured', () 
   const omitted = envelope(); omitted.stories[0].frameIds = measured([]);
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(omitted).success, false);
   const disagreement = envelope(); disagreement.stories[0].frameIds = measured([]); disagreement.frames[0].storyId = { status: 'unknown' };
+  disagreement.stories[0].context = 'unknown';
+  const disagreementContext = disagreement.fieldAvailability.find((item: any) => item.fieldId === 'story.context'); disagreementContext.status = 'unknown'; disagreementContext.reason = 'Story target context unresolved';
   const frameCoverage = disagreement.fieldAvailability.find((item: any) => item.fieldId === 'frame.storyId'); frameCoverage.status = 'unknown'; frameCoverage.reason = 'Frame story ownership unavailable';
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(disagreement).success, true);
-  const ownershipUnknown = envelope(); ownershipUnknown.stories[0].frameIds = { status: 'unsupported' };
+  const ownershipUnknown = envelope(); ownershipUnknown.stories[0].context = 'unknown'; ownershipUnknown.stories[0].frameIds = { status: 'unsupported' };
+  const ownershipContext = ownershipUnknown.fieldAvailability.find((item: any) => item.fieldId === 'story.context'); ownershipContext.status = 'unknown'; ownershipContext.reason = 'Story target context unsupported';
   const storyCoverage = ownershipUnknown.fieldAvailability.find((item: any) => item.fieldId === 'story.frameIds'); storyCoverage.status = 'unsupported'; storyCoverage.reason = 'Story frame membership unsupported';
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(ownershipUnknown).success, true);
-  const membershipUnknown = envelope(); membershipUnknown.stories[0].frameIds = { status: 'unknown' };
+  const membershipUnknown = envelope(); membershipUnknown.stories[0].context = 'unknown'; membershipUnknown.stories[0].frameIds = { status: 'unknown' };
+  const membershipContext = membershipUnknown.fieldAvailability.find((item: any) => item.fieldId === 'story.context'); membershipContext.status = 'unknown'; membershipContext.reason = 'Story target context unresolved';
   const unknownCoverage = membershipUnknown.fieldAvailability.find((item: any) => item.fieldId === 'story.frameIds'); unknownCoverage.status = 'unknown'; unknownCoverage.reason = 'Story frame membership not resolved';
   assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(membershipUnknown).success, true);
   const mismatch = envelope(); mismatch.stories[0].frameIds = measured([]);
