@@ -15,7 +15,12 @@ import {
   SCHEMA_VERSION,
   StructuredArticle,
   UploadedFileRecord,
+  IssueCompositionRecord,
+  CompositionBlockAccounting,
+  CompositionStyleMapping,
+  VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
+import { EditableIssueComposerPanel, ComposerMapping } from './EditableIssueComposerPanel.tsx';
 
 interface LayoutWorkspaceViewProps {
   files: UploadedFileRecord[];
@@ -34,6 +39,15 @@ interface LayoutWorkspaceViewProps {
   onRequestAISuggestion: (articleId: string) => Promise<void>;
   aiAvailable: boolean;
   isBusy: boolean;
+  plan?: VersionedIssuePlan;
+  issueCompositions?: IssueCompositionRecord[];
+  onComposeIssue?: (payload: {
+    articleId: string;
+    sourceIdmlFileId: string;
+    targetStoryId: string;
+    styleMappings: CompositionStyleMapping[];
+    blockAccounting: CompositionBlockAccounting[];
+  }) => Promise<IssueCompositionRecord>;
 }
 
 export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
@@ -44,6 +58,9 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   onRequestAISuggestion,
   aiAvailable,
   isBusy,
+  plan,
+  issueCompositions = [],
+  onComposeIssue,
 }) => {
   const idmlFiles = useMemo(() => files.filter((f) => f.kind === 'idml'), [files]);
   const pdfFiles = useMemo(() => files.filter((f) => f.kind === 'pdf'), [files]);
@@ -56,6 +73,11 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   const [selectedSpreadIndex, setSelectedSpreadIndex] = useState(0);
   const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
   const [selectedStoryId, setSelectedStoryId] = useState<string | null>(null);
+  const [composerMappings, setComposerMappings] = useState<ComposerMapping[]>([]);
+  const [composerConfirmed, setComposerConfirmed] = useState(false);
+  const [composerStatus, setComposerStatus] = useState<'idle' | 'loading' | 'refused' | 'success' | 'error'>('idle');
+  const [composerMessage, setComposerMessage] = useState('');
+  const [composedRecord, setComposedRecord] = useState<IssueCompositionRecord | null>(null);
 
   // Semantic EditOperation tester state
   const [bindingConfirmedCheckbox, setBindingConfirmedCheckbox] = useState(true);
@@ -136,6 +158,65 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     });
   };
 
+  const handleCompose = async (payload: { articleId: string; mappings: ComposerMapping[]; confirmed: true }) => {
+    const article = articles.find((item) => item.articleId === payload.articleId);
+    if (!article || !selectedIdmlFileId || !onComposeIssue || !plan) {
+      setComposerStatus('refused');
+      setComposerMessage('Proje, IDML düzeni, sayı planı veya DOCX kaydı bulunamadı.');
+      return;
+    }
+    const storyIds = [...new Set(payload.mappings.map((mapping) => mapping.storyId))];
+    if (storyIds.length !== 1) {
+      setComposerStatus('refused');
+      setComposerMessage('Bir makalenin desteklenen tüm blokları tek bir mevcut Story içine yerleştirilmelidir.');
+      return;
+    }
+    const targetStoryId = storyIds[0]!;
+    const roleMappings = new Map<string, { editorialRole: string; paragraphStyleId: string; characterStyleId?: string }>();
+    for (const mapping of payload.mappings) {
+      const block = article.segments.find((segment) => segment.sourceBlockId === mapping.sourceBlockId)!;
+      const next = { editorialRole: block.role, paragraphStyleId: mapping.styleId!, ...(mapping.characterStyleId ? { characterStyleId: mapping.characterStyleId } : {}) };
+      const previous = roleMappings.get(block.role);
+      if (previous && (previous.paragraphStyleId !== next.paragraphStyleId || previous.characterStyleId !== next.characterStyleId)) {
+        setComposerStatus('refused');
+        setComposerMessage('Aynı editoryal role sahip bloklar için tek bir mevcut paragraf stili seçilmelidir.');
+        return;
+      }
+      roleMappings.set(block.role, next);
+    }
+    const styleMappings = [...roleMappings.values()];
+    const blockAccounting: CompositionBlockAccounting[] = article.segments.map((segment) => ({
+      articleId: article.articleId,
+      sourceFileId: article.sourceFileId,
+      sourceSha256: article.sourceSha256,
+      sourceBlockId: segment.sourceBlockId,
+      disposition: 'placed',
+      targetStoryId,
+    }));
+    setComposerStatus('loading');
+    setComposerMessage('');
+    try {
+      const record = await onComposeIssue({
+        articleId: article.articleId,
+        sourceIdmlFileId: selectedIdmlFileId,
+        targetStoryId,
+        styleMappings,
+        blockAccounting,
+      });
+      setComposedRecord(record);
+      setComposerStatus('success');
+      setComposerMessage(`Üretim kaydı ${record.compositionId} olarak kaydedildi.`);
+    } catch (error) {
+      setComposerStatus('error');
+      setComposerMessage((error as Error).message);
+    }
+  };
+
+  const previousComposition = [...issueCompositions]
+    .filter((record) => record.sourceIdmlFileId === (activeReport?.fileId ?? ''))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+  const shownComposition = composedRecord ?? previousComposition;
+
   return (
     <div className="space-y-6">
       {/* Workspace Header & Mode Bar */}
@@ -192,6 +273,10 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                 setSelectedFrameId(null);
                 setSelectedStoryId(null);
                 setValidationResult(null);
+                setComposerMappings([]);
+                setComposerConfirmed(false);
+                setComposedRecord(null);
+                setComposerStatus('idle');
               }}
               className="w-full px-2.5 py-1.5 text-xs bg-white border border-[#D6CEBE] rounded text-[#1C1917]"
             >
@@ -696,6 +781,23 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
           )}
         </div>
       </div>
+      {activeReport && onComposeIssue && plan && <section className="rounded-md border border-[#E7E2D8] bg-white p-4" aria-label="Düzenlenebilir sayı oluşturucu">
+        <EditableIssueComposerPanel
+          articles={articles.filter((article) => !article.isSampleData)}
+          activeStories={activeReport.stories}
+          styles={activeReport.styles}
+          mappings={composerMappings}
+          onMappingsChange={setComposerMappings}
+          confirmed={composerConfirmed}
+          onConfirmationChange={setComposerConfirmed}
+          onCompose={handleCompose}
+          status={composerStatus === 'idle' && shownComposition ? 'success' : composerStatus}
+          statusMessage={composerMessage || (composerStatus === 'idle' && shownComposition ? `Önceki kayıt: ${shownComposition.compositionId} · ${shownComposition.classification}` : undefined)}
+          structuralDownloadUrl={shownComposition ? `/api/artifacts/${encodeURIComponent(shownComposition.derivativeArtifactId)}/download` : null}
+          qcDownloadUrl={shownComposition ? `/api/artifacts/${encodeURIComponent(shownComposition.qcArtifactId)}/download` : null}
+          disabled={isBusy}
+        />
+      </section>}
     </div>
   );
 };

@@ -89,6 +89,35 @@ test('repository does not allow one project to overwrite another project issue p
   assert.throws(() => repository.saveIssuePlan({ ...firstPlan, projectId: second.projectId, version: firstPlan.version + 1 }), /PROJECT|KIMLIGI/);
 });
 
+test('manifest write and rename failures roll back project state before returning failure', async (t) => {
+  for (const stage of ['manifest-write', 'manifest-rename'] as const) {
+    const root = await mkdtemp(path.join(os.tmpdir(), `folioweave-project-${stage}-`));
+    t.after(async () => rm(root, { recursive: true, force: true }));
+    let activeFailure: string | null = null;
+    const repository = new ProjectRepository(root, (current) => {
+      if (current === activeFailure) throw new Error(`injected ${current}`);
+    });
+    await repository.ensureInitialized();
+    activeFailure = stage;
+    assert.throws(() => repository.createProject({ name: 'Must roll back', publicationTitle: 'Journal' }), /injected/);
+    assert.equal(repository.listProjects().some((project) => project.name === 'Must roll back'), false);
+  }
+});
+
+test('directory fsync failure rolls back memory and fail-stops later manifest writes', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-fsync-failure-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  let failDirectorySync = false;
+  const repository = new ProjectRepository(root, (stage) => {
+    if (stage === 'manifest-directory-fsync' && failDirectorySync) throw new Error('injected directory fsync');
+  });
+  await repository.ensureInitialized();
+  failDirectorySync = true;
+  assert.throws(() => repository.createProject({ name: 'Not durable', publicationTitle: 'Journal' }), /injected directory fsync/);
+  assert.equal(repository.listProjects().some((project) => project.name === 'Not durable'), false);
+  assert.throws(() => repository.createProject({ name: 'Blocked after uncertain durability', publicationTitle: 'Journal' }), /PERSISTENCE_STATE_UNCERTAIN/);
+});
+
 test('rejected DOCX imports remain visible after restart with their original bytes and rejection status', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-rejected-docx-'));
   t.after(async () => rm(root, { recursive: true, force: true }));

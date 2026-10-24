@@ -9,6 +9,7 @@ import { createServer as createViteServer } from 'vite';
 import {
   EditOperation,
   EditOperationSchema,
+  IssueCompositionRequestSchema,
   SCHEMA_VERSION,
   validateStoryTarget,
   VersionedIssuePlan,
@@ -44,6 +45,9 @@ import { NativeHostChannelService, MAX_CHANNEL_REPORT_BYTES } from './src/server
 import { isLoopbackHostAndOrigin } from './src/server/strict-json-object.ts';
 import { isSafeLocalMutationRequest } from './src/server/request-origin.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
+import { IssueCompositionService } from './src/server/issue-composition-service.ts';
+import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
+import { composeIdmlStory } from './packages/idml-core/src/composer/index.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -199,6 +203,37 @@ export async function createAppServer(options: AppServerOptions = {}) {
     },
     materializationWorkspace,
     now: options.now,
+  });
+  const issueCompositionService = new IssueCompositionService({
+    repository: {
+      resolve: (request) => {
+        const snapshot = repository.getWorkspaceSnapshot(request.projectId);
+        const sourceIdml = snapshot?.files.find((file) => file.fileId === request.sourceIdmlFileId);
+        const sourceDocx = snapshot?.files.find((file) => file.fileId === request.sourceDocxFileId);
+        const article = repository.getArticle(request.articleId);
+        const plan = repository.getIssuePlan(request.issuePlanId);
+        const sourceIdmlBytes = repository.getFileBuffer(request.sourceIdmlFileId);
+        const sourceDocxBytes = repository.getFileBuffer(request.sourceDocxFileId);
+        if (!snapshot || !sourceIdml || !sourceDocx || !article || !plan || !sourceIdmlBytes || !sourceDocxBytes) return undefined;
+        return { project: snapshot.project, sourceIdml, sourceIdmlBytes, sourceDocx, sourceDocxBytes, article, plan };
+      },
+      findCompositionByRequestDigest: (projectId, requestDigest) => repository.findCompositionByRequestDigest(projectId, requestDigest),
+      saveIssueComposition: (record) => repository.saveIssueComposition(record),
+    },
+    artifacts: artifactStore,
+    jobs: jobStore,
+    compose: async ({ request, sourceIdmlBytes, article }) => {
+      const ledger = buildDocxFidelityLedger(article);
+      if (ledger.entries.some((entry) => entry.classification !== 'preserved-text')) throw new Error('COMPOSITION_DOCX_FIDELITY_UNSUPPORTED');
+      const paragraphs = ledger.entries.map((entry) => {
+        const mapping = request.styleMappings.find((item) => item.editorialRole === entry.role);
+        if (!mapping) throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${entry.role}`);
+        return { text: entry.text, paragraphStyleId: mapping.paragraphStyleId, characterStyleId: mapping.characterStyleId };
+      });
+      const result = await composeIdmlStory({ source: sourceIdmlBytes, storyId: request.targetStoryId, paragraphs });
+      return { bytes: result.buffer, warnings: result.warnings, overset: result.overset, nativeLayoutVerified: result.nativeLayoutVerified };
+    },
+    now: options.now ? () => new Date(options.now!()) : undefined,
   });
 
   const app = express();
@@ -557,6 +592,10 @@ export async function createAppServer(options: AppServerOptions = {}) {
           buffer = await buildSyntheticDocxBuffer('simple-article');
           fileName = 'simple-article.docx';
           break;
+        case 'plain-article.docx':
+          buffer = await buildSyntheticDocxBuffer('plain-article');
+          fileName = 'plain-article.docx';
+          break;
         case 'complex-article.docx':
           buffer = await buildSyntheticDocxBuffer('complex-article');
           fileName = 'complex-article.docx';
@@ -632,16 +671,66 @@ export async function createAppServer(options: AppServerOptions = {}) {
       if (!metadata) return res.status(404).json({ error: 'Üretim çıktısı bulunamadı.' });
       const bytes = await artifactStore.read(metadata.artifactId);
       const isZip = bytes.length >= 4 && bytes.readUInt32LE(0) === 0x04034b50;
+      const firstNameLength = isZip && bytes.length >= 30 ? bytes.readUInt16LE(26) : 0;
+      const firstExtraLength = isZip && bytes.length >= 30 ? bytes.readUInt16LE(28) : 0;
+      const firstEntryName = firstNameLength ? bytes.toString('utf8', 30, 30 + firstNameLength) : '';
+      const firstEntryStart = 30 + firstNameLength + firstExtraLength;
+      const firstEntrySize = isZip && bytes.length >= 22 ? bytes.readUInt32LE(18) : 0;
+      const isIdml = isZip && firstEntryName === 'mimetype' && bytes.readUInt16LE(8) === 0 &&
+        bytes.subarray(firstEntryStart, firstEntryStart + firstEntrySize).toString('utf8') === 'application/vnd.adobe.indesign-idml-package';
       const isJson = !isZip && /^[\s\uFEFF]*[\[{]/.test(bytes.subarray(0, 128).toString('utf8'));
-      const extension = isZip ? 'zip' : isJson ? 'json' : 'bin';
-      res.setHeader('Content-Type', isZip ? 'application/zip' : isJson ? 'application/json; charset=utf-8' : 'application/octet-stream');
+      const extension = isIdml ? 'idml' : isZip ? 'zip' : isJson ? 'json' : 'bin';
+      res.setHeader('Content-Type', isIdml ? 'application/vnd.adobe.indesign-idml-package' : isZip ? 'application/zip' : isJson ? 'application/json; charset=utf-8' : 'application/octet-stream');
       res.setHeader('X-Artifact-SHA256', metadata.sha256);
       res.setHeader('X-Validation-Status', metadata.validationStatus);
-      res.setHeader('Content-Disposition', `attachment; filename="${metadata.kind === 'derivative' ? `folio-${metadata.artifactId}.${extension}` : `${metadata.artifactId}.${extension}`}"`);
+      const fileName = metadata.kind === 'report' ? `folio-${metadata.artifactId}-qc.${extension}` : `folio-${metadata.artifactId}.${extension}`;
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
       return res.send(bytes);
     } catch {
       return res.status(409).json({ error: 'Üretim çıktısı bütünlük denetiminden geçmedi.' });
     }
+  });
+
+  app.post('/api/issue-plans/:id/compose-idml', async (req, res) => {
+    try {
+      const parsed = IssueCompositionRequestSchema.safeParse({ ...req.body, issuePlanId: req.params.id });
+      if (!parsed.success) return res.status(400).json({ error: 'INVALID_COMPOSITION_REQUEST', details: parsed.error.issues });
+      const record = await issueCompositionService.compose(parsed.data);
+      const job = await jobStore.get(record.jobId);
+      return res.status(201).json({
+        composition: record,
+        job,
+        idmlDownloadUrl: `/api/artifacts/${encodeURIComponent(record.derivativeArtifactId)}/download`,
+        qcDownloadUrl: `/api/artifacts/${encodeURIComponent(record.qcArtifactId)}/download`,
+        nativeLayoutVerified: false,
+      });
+    } catch (err) {
+      const message = (err as Error).message;
+      const status = message.includes('NOT_FOUND') ? 404 : message.includes('SURUM') ? 409 : 422;
+      return res.status(status).json({ error: message, nativeLayoutVerified: false });
+    }
+  });
+
+  app.get('/api/compositions/:id', async (req, res) => {
+    const record = repository.getIssueComposition(req.params.id);
+    if (!record) return res.status(404).json({ error: 'COMPOSITION_NOT_FOUND' });
+    if (record.projectId !== String(req.query.projectId ?? '')) return res.status(404).json({ error: 'COMPOSITION_NOT_FOUND' });
+    const derivative = await artifactStore.get(record.derivativeArtifactId);
+    const qc = await artifactStore.get(record.qcArtifactId);
+    if (!derivative || !qc) return res.status(409).json({ error: 'COMPOSITION_ARTIFACT_MISSING' });
+    try {
+      await artifactStore.read(record.derivativeArtifactId);
+      await artifactStore.read(record.qcArtifactId);
+    } catch {
+      return res.status(409).json({ error: 'COMPOSITION_ARTIFACT_INTEGRITY_FAILURE' });
+    }
+    const job = await jobStore.get(record.jobId);
+    return res.json({
+      composition: record,
+      job,
+      idmlDownloadUrl: `/api/artifacts/${encodeURIComponent(record.derivativeArtifactId)}/download`,
+      qcDownloadUrl: `/api/artifacts/${encodeURIComponent(record.qcArtifactId)}/download`,
+    });
   });
 
   // 10. POST /api/issue-plans

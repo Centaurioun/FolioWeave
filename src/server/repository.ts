@@ -1,12 +1,14 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { constants as fsConstants, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, lstatSync, fstatSync, fsyncSync, chmodSync, existsSync } from 'node:fs';
+import { constants as fsConstants, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, lstatSync, fstatSync, fsyncSync, chmodSync, existsSync, unlinkSync } from 'node:fs';
 import {
   DesignProfile,
   DesignProfileSchema,
   IdmlInspectionReport,
   IdmlInspectionReportSchema,
+  IssueCompositionRecord,
+  IssueCompositionRecordSchema,
   LayoutArchetype,
   ProjectRecord,
   ProjectRecordSchema,
@@ -35,6 +37,7 @@ export interface ProjectWorkspaceSnapshot {
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
   issuePlans: VersionedIssuePlan[];
+  issueCompositions: IssueCompositionRecord[];
   designProfile: DesignProfile;
   archetypes: LayoutArchetype[];
 }
@@ -52,6 +55,7 @@ interface PersistedWorkspace {
   articles: Array<[string, StructuredArticle]>;
   issuePlans: Array<[string, VersionedIssuePlan]>;
   designProfiles: Array<[string, DesignProfile]>;
+  issueCompositions: Array<[string, IssueCompositionRecord]>;
 }
 
 const SOURCE_FILE_ID = /^file-[a-f0-9]{8}$/;
@@ -65,12 +69,19 @@ export class ProjectRepository {
   private articles = new Map<string, StructuredArticle>();
   private issuePlans = new Map<string, VersionedIssuePlan>();
   private designProfiles = new Map<string, DesignProfile>();
+  private issueCompositions = new Map<string, IssueCompositionRecord>();
+  private committedWorkspace: PersistedWorkspace | null = null;
+  private committedFileBuffers = new Map<string, Buffer>();
+  private persistenceUncertain = false;
   private initialized = false;
   private initializing = false;
   private initializationPromise: Promise<void> | null = null;
   private dataRoot: string;
 
-  constructor(dataRoot = path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1')) {
+  constructor(
+    dataRoot = path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1'),
+    private readonly fault?: (stage: 'manifest-write' | 'manifest-rename' | 'manifest-directory-fsync') => void,
+  ) {
     if (!path.isAbsolute(dataRoot)) throw new Error('Project data root must be absolute');
     this.dataRoot = path.resolve(dataRoot);
   }
@@ -132,6 +143,7 @@ export class ProjectRepository {
         articles: raw.articles.map(([id, value]) => [id, StructuredArticleSchema.parse(value)]),
         issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
         designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
+        issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
       };
       const projectIds = new Set(parsed.projects.map((project) => project.projectId));
       const filesById = new Map<string, UploadedFileRecord>();
@@ -179,7 +191,12 @@ export class ProjectRepository {
         if (!projectIds.has(id) || value.profileId.length === 0) throw new Error('Persisted design profile reference is invalid');
         this.designProfiles.set(id, value);
       }
+      for (const [id, value] of parsed.issueCompositions) {
+        if (id !== value.compositionId || !projectIds.has(value.projectId)) throw new Error('Persisted composition reference is invalid');
+        this.issueCompositions.set(id, value);
+      }
       this.initialized = true;
+      this.rememberCommittedWorkspace(parsed);
       return;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || existsSync(manifestPath)) throw error;
@@ -369,6 +386,7 @@ export class ProjectRepository {
     const issuePlans = Array.from(this.issuePlans.values()).filter(
       (p) => p.projectId === projectId
     );
+    const issueCompositions = this.listIssueCompositions(projectId);
     const designProfile = this.designProfiles.get(projectId);
     if (!designProfile) {
       throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
@@ -386,6 +404,7 @@ export class ProjectRepository {
       idmlReports,
       articles,
       issuePlans,
+      issueCompositions,
       designProfile: workspaceDesignProfile,
       archetypes: workspaceDesignProfile.archetypes,
     };
@@ -635,6 +654,36 @@ export class ProjectRepository {
     return this.issuePlans.get(planId);
   }
 
+  getIssueComposition(compositionId: string): IssueCompositionRecord | undefined {
+    return this.issueCompositions.get(compositionId);
+  }
+
+  listIssueCompositions(projectId: string): IssueCompositionRecord[] {
+    return [...this.issueCompositions.values()].filter((record) => record.projectId === projectId);
+  }
+
+  findCompositionByRequestDigest(projectId: string, requestDigest: string): IssueCompositionRecord | undefined {
+    return [...this.issueCompositions.values()].find((record) => record.projectId === projectId && record.requestDigest === requestDigest);
+  }
+
+  saveIssueComposition(record: IssueCompositionRecord): void {
+    const parsed = IssueCompositionRecordSchema.parse(record);
+    const project = this.projects.get(parsed.projectId);
+    if (!project || project.isSampleData) throw new Error('COMPOSITION_PROJECT_NOT_WRITABLE');
+    const sourceLayout = this.files.get(parsed.sourceIdmlFileId);
+    const sourceArticle = this.articles.get(parsed.articleId);
+    const sourceDocx = this.files.get(parsed.sourceDocxFileId);
+    if (sourceLayout?.projectId !== parsed.projectId || sourceLayout.sha256 !== parsed.sourceIdmlSha256 ||
+        sourceArticle?.sourceSha256 !== parsed.sourceDocxSha256 || sourceArticle.sourceFileId !== parsed.sourceDocxFileId ||
+        sourceDocx?.projectId !== parsed.projectId || sourceDocx.sha256 !== parsed.sourceDocxSha256) {
+      throw new Error('COMPOSITION_SOURCE_IDENTITY_MISMATCH');
+    }
+    const existing = this.issueCompositions.get(parsed.compositionId);
+    if (existing && existing.requestDigest !== parsed.requestDigest) throw new Error('COMPOSITION_ID_COLLISION');
+    this.issueCompositions.set(parsed.compositionId, parsed);
+    this.persist();
+  }
+
   saveIssuePlan(plan: VersionedIssuePlan): void {
     const existing = this.issuePlans.get(plan.planId);
     if (existing && existing.projectId !== plan.projectId) throw new Error('SAYI_PLANI_PROJE_KIMLIGI_DEGISIMI_REDDEDILDI');
@@ -658,6 +707,10 @@ export class ProjectRepository {
 
   private persist(): void {
     if (!this.initialized) return;
+    if (this.persistenceUncertain) {
+      this.restoreCommittedWorkspace();
+      throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
+    }
     const workspace: PersistedWorkspace = {
       schemaVersion: 1,
       projects: [...this.projects.values()],
@@ -666,17 +719,51 @@ export class ProjectRepository {
       articles: [...this.articles.entries()],
       issuePlans: [...this.issuePlans.entries()],
       designProfiles: [...this.designProfiles.entries()],
+      issueCompositions: [...this.issueCompositions.entries()],
     };
     const target = path.join(this.dataRoot, 'workspace-v1.json');
     const temporary = path.join(this.dataRoot, `.workspace-${crypto.randomUUID()}.tmp`);
-    const fd = openSync(temporary, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+    let renamed = false;
     try {
-      writeFileSync(fd, JSON.stringify(workspace));
-      fsyncSync(fd);
-    } finally { closeSync(fd); }
-    renameSync(temporary, target);
-    const directoryFd = openSync(this.dataRoot, fsConstants.O_RDONLY);
-    try { fsyncSync(directoryFd); } finally { closeSync(directoryFd); }
+      this.fault?.('manifest-write');
+      const fd = openSync(temporary, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+      try {
+        writeFileSync(fd, JSON.stringify(workspace));
+        fsyncSync(fd);
+      } finally { closeSync(fd); }
+      this.fault?.('manifest-rename');
+      renameSync(temporary, target);
+      renamed = true;
+      const directoryFd = openSync(this.dataRoot, fsConstants.O_RDONLY);
+      try {
+        this.fault?.('manifest-directory-fsync');
+        fsyncSync(directoryFd);
+      } finally { closeSync(directoryFd); }
+      this.rememberCommittedWorkspace(workspace);
+    } catch (error) {
+      try { if (existsSync(temporary)) unlinkSync(temporary); } catch { /* best effort temp cleanup */ }
+      if (renamed) this.persistenceUncertain = true;
+      this.restoreCommittedWorkspace();
+      throw error;
+    }
+  }
+
+  private rememberCommittedWorkspace(workspace: PersistedWorkspace): void {
+    this.committedWorkspace = structuredClone(workspace);
+    this.committedFileBuffers = new Map([...this.fileBuffers.entries()].map(([id, bytes]) => [id, Buffer.from(bytes)]));
+  }
+
+  private restoreCommittedWorkspace(): void {
+    if (!this.committedWorkspace) return;
+    const state = this.committedWorkspace;
+    this.projects = new Map(state.projects.map((value) => [value.projectId, value]));
+    this.files = new Map(state.files.map((value) => [value.fileId, value]));
+    this.fileBuffers = new Map([...this.committedFileBuffers.entries()].map(([id, bytes]) => [id, Buffer.from(bytes)]));
+    this.idmlReports = new Map(state.idmlReports);
+    this.articles = new Map(state.articles);
+    this.issuePlans = new Map(state.issuePlans);
+    this.designProfiles = new Map(state.designProfiles);
+    this.issueCompositions = new Map(state.issueCompositions ?? []);
   }
 }
 

@@ -429,6 +429,100 @@ export const StructuredArticleSchema = z.object({
 export type StructuredArticle = z.infer<typeof StructuredArticleSchema>;
 
 // ---------------------------------------------------------------------------
+// 5. EDITABLE ISSUE COMPOSITION CONTRACTS
+// ---------------------------------------------------------------------------
+
+export const CompositionBlockDispositionSchema = z.enum([
+  'placed',
+  'preserved-as-sidecar',
+  'blocked-unsupported',
+  'explicitly-excluded-by-user',
+]);
+export type CompositionBlockDisposition = z.infer<typeof CompositionBlockDispositionSchema>;
+
+export const CompositionBlockAccountingSchema = z.object({
+  articleId: z.string().min(1),
+  sourceFileId: z.string().min(1),
+  sourceSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  sourceBlockId: z.string().min(1),
+  disposition: CompositionBlockDispositionSchema,
+  targetStoryId: z.string().min(1).optional(),
+  reason: z.string().optional(),
+});
+export type CompositionBlockAccounting = z.infer<typeof CompositionBlockAccountingSchema>;
+
+export const CompositionStyleMappingSchema = z.object({
+  editorialRole: z.string().min(1),
+  paragraphStyleId: z.string().min(1),
+  characterStyleId: z.string().min(1).optional(),
+});
+export type CompositionStyleMapping = z.infer<typeof CompositionStyleMappingSchema>;
+
+export const IssueCompositionRequestSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  projectId: z.string().min(1),
+  issuePlanId: z.string().min(1),
+  issuePlanVersion: z.number().int().positive(),
+  sourceIdmlFileId: z.string().min(1),
+  sourceIdmlSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  articleId: z.string().min(1),
+  sourceDocxFileId: z.string().min(1),
+  sourceDocxSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  targetStoryId: z.string().min(1),
+  styleMappings: z.array(CompositionStyleMappingSchema).min(1),
+  blockAccounting: z.array(CompositionBlockAccountingSchema).min(1),
+  confirmed: z.literal(true),
+  idempotencyKey: z.string().min(8).max(128),
+}).strict().superRefine((request, ctx) => {
+  const roles = new Set<string>();
+  for (const mapping of request.styleMappings) {
+    if (roles.has(mapping.editorialRole)) ctx.addIssue({ code: 'custom', path: ['styleMappings'], message: `Duplicate editorial role mapping: ${mapping.editorialRole}` });
+    roles.add(mapping.editorialRole);
+  }
+  const blocks = new Set<string>();
+  for (const block of request.blockAccounting) {
+    const key = `${block.articleId}/${block.sourceBlockId}`;
+    if (blocks.has(key)) ctx.addIssue({ code: 'custom', path: ['blockAccounting'], message: `Duplicate source block accounting: ${key}` });
+    blocks.add(key);
+  }
+});
+export type IssueCompositionRequest = z.infer<typeof IssueCompositionRequestSchema>;
+
+export const CompositionQcClassificationSchema = z.enum([
+  'structurally-composed',
+  'composition-incomplete',
+  'composition-refused',
+  'native-layout-unverified',
+]);
+export type CompositionQcClassification = z.infer<typeof CompositionQcClassificationSchema>;
+
+export const IssueCompositionRecordSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  compositionId: z.string().min(1),
+  jobId: z.string().min(1),
+  projectId: z.string().min(1),
+  issuePlanId: z.string().min(1),
+  issuePlanVersion: z.number().int().positive(),
+  sourceIdmlFileId: z.string().min(1),
+  sourceIdmlSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  articleId: z.string().min(1),
+  sourceDocxFileId: z.string().min(1),
+  sourceDocxSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  targetStoryId: z.string().min(1),
+  derivativeArtifactId: z.string().min(1),
+  derivativeSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  qcArtifactId: z.string().min(1),
+  requestDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  classification: CompositionQcClassificationSchema,
+  blockAccounting: z.array(CompositionBlockAccountingSchema),
+  warnings: z.array(z.string()),
+  overset: z.literal('not-measured'),
+  nativeLayoutVerified: z.literal(false),
+  createdAt: z.string().datetime(),
+}).strict();
+export type IssueCompositionRecord = z.infer<typeof IssueCompositionRecordSchema>;
+
+// ---------------------------------------------------------------------------
 // 4. VERSIONED ISSUE PLAN CONTRACTS (Section 6.3 & 7)
 // ---------------------------------------------------------------------------
 
@@ -837,7 +931,7 @@ export const NativeJobRecordSchema = z.object({
   projectId: z.string().min(1).max(128),
   idempotencyKey: z.string().min(1).max(256),
   requestDigest: z.string().regex(/^[a-f0-9]{64}$/),
-  mode: z.enum(['inspect', 'mutate']),
+  mode: z.enum(['inspect', 'mutate', 'compose-idml']),
   documentId: z.string().min(1).max(128),
   sourceArtifactId: z.string().min(1).max(128),
   sourceSha256: z.string().regex(/^[a-f0-9]{64}$/),

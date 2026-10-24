@@ -17,12 +17,15 @@ import {
 } from 'lucide-react';
 import {
   AIArticleProposal,
+  CompositionBlockAccounting,
+  CompositionStyleMapping,
   EditOperation,
   IssuePlanArticleItem,
   ProjectRecord,
   VersionedIssuePlan,
 } from '../packages/contracts/src/index.ts';
 import { api, HealthResponse, WorkspaceSnapshot } from './lib/api.ts';
+import { estimateHeuristicPageRange } from '../packages/issue-planner/src/index.ts';
 import { IdmlInspectorView } from './components/IdmlInspectorView.tsx';
 import { ManuscriptLibraryView } from './components/ManuscriptLibraryView.tsx';
 import { IssuePlannerView } from './components/IssuePlannerView.tsx';
@@ -82,6 +85,11 @@ const SYNTHETIC_FIXTURES = [
     key: 'simple-article.docx',
     label: 'simple-article.docx (Başlık + Altbaşlık + Alıntı)',
     desc: 'Sıralı kaynak blok (block-1..block-8) ve semantik rol çıkarımı.',
+  },
+  {
+    key: 'plain-article.docx',
+    label: 'plain-article.docx (Düzenlenebilir metin denemesi)',
+    desc: 'Biçimlendirme run’ı veya desteklenmeyen OOXML nesnesi içermeyen çok paragraflı sentetik makale.',
   },
   {
     key: 'complex-article.docx',
@@ -283,6 +291,69 @@ export default function App() {
     const res = await api.updateIssuePlan(planId, payload);
     await refreshWorkspace(selectedProjectId);
     return { warnings: res.warnings };
+  };
+
+  const handleComposeIssue = async (input: {
+    articleId: string;
+    sourceIdmlFileId: string;
+    targetStoryId: string;
+    styleMappings: CompositionStyleMapping[];
+    blockAccounting: CompositionBlockAccounting[];
+  }) => {
+    if (!snapshot || snapshot.project.isSampleData) throw new Error('Gerçek bir yayın projesi seçilmelidir; örnek proje salt okunurdur.');
+    const article = snapshot.articles.find((item) => item.articleId === input.articleId);
+    const layout = snapshot.files.find((file) => file.fileId === input.sourceIdmlFileId && file.kind === 'idml');
+    let plan = activeIssuePlan;
+    if (!article || !layout || !plan || plan.projectId !== selectedProjectId) throw new Error('Proje, DOCX, IDML veya sayı planı kimliği geçerli değil.');
+    const existingItem = plan.articles.find((item) => item.articleId === article.articleId);
+    const matchingArchetype = snapshot.archetypes.find((item) => item.contentRole === article.editorialType) ?? snapshot.archetypes[0];
+    if (!existingItem && !matchingArchetype) throw new Error('Yerleşim önerisi için doğrulanmış bir IDML arketipi bulunamadı.');
+    const updatedItem: IssuePlanArticleItem = {
+      ...(existingItem ?? {
+        articleId: article.articleId,
+        position: plan.articles.length + 1,
+        sectionLabel: article.editorialType,
+        archetypeCandidates: [matchingArchetype!.archetypeId],
+        estimatedPages: estimateHeuristicPageRange(article, matchingArchetype),
+        locked: false,
+        reviewRequired: false,
+      }),
+      targetIssueFileId: layout.fileId,
+      targetStoryId: input.targetStoryId,
+      bindingStatus: 'confirmed',
+      reviewRequired: false,
+    };
+    if (!existingItem || existingItem.targetIssueFileId !== layout.fileId || existingItem.targetStoryId !== input.targetStoryId || existingItem.bindingStatus !== 'confirmed') {
+      const updated = await api.updateIssuePlan(plan.planId, {
+        expectedVersion: plan.version,
+        issueTitle: plan.issueTitle,
+        issueNumber: plan.issueNumber,
+        targetPageBudget: plan.targetPageBudget,
+        status: plan.status,
+        articles: plan.articles.filter((item) => item.articleId !== article.articleId).concat(updatedItem),
+      });
+      plan = updated.plan;
+    }
+    const sourceDocx = snapshot.files.find((file) => file.fileId === article.sourceFileId);
+    if (!sourceDocx) throw new Error('Makalenin kaynak DOCX dosyası bulunamadı.');
+    const result = await api.composeIdml(plan.planId, {
+      schemaVersion: '1.0.0',
+      projectId: selectedProjectId,
+      issuePlanId: plan.planId,
+      issuePlanVersion: plan.version,
+      sourceIdmlFileId: layout.fileId,
+      sourceIdmlSha256: layout.sha256,
+      articleId: article.articleId,
+      sourceDocxFileId: sourceDocx.fileId,
+      sourceDocxSha256: sourceDocx.sha256,
+      targetStoryId: input.targetStoryId,
+      styleMappings: input.styleMappings,
+      blockAccounting: input.blockAccounting,
+      confirmed: true,
+      idempotencyKey: crypto.randomUUID(),
+    });
+    await refreshWorkspace(selectedProjectId);
+    return result.composition;
   };
 
   const handleValidateOperation = async (payload: {
@@ -884,6 +955,9 @@ export default function App() {
               onRequestAISuggestion={handleRequestAISuggestion}
               aiAvailable={Boolean(health?.aiProvider.available)}
               isBusy={isBusy}
+              plan={activeIssuePlan ?? undefined}
+              issueCompositions={snapshot.issueCompositions}
+              onComposeIssue={handleComposeIssue}
             />
           )}
 

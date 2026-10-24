@@ -22,6 +22,7 @@ export type SyntheticIdmlVariant =
   | 'thread-anomalies';
 
 export type SyntheticDocxVariant =
+  | 'plain-article'
   | 'simple-article'
   | 'complex-article'
   | 'revisions-and-formatting';
@@ -512,7 +513,19 @@ export async function buildSyntheticDocxBuffer(
 </Types>`
   );
 
-  if (variant === 'simple-article') {
+  if (variant === 'plain-article') {
+    zip.file(
+      'word/document.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>İstanbul kıyısında yeni eşikler</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t xml:space="preserve">Kıyı belleği, boşluk ve gündelik yaşam üzerine özgün sentetik bir metin.</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>İkinci paragraf: taş, su ve kent arasında kurulan ilişki.</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+    );
+  } else if (variant === 'simple-article') {
     zip.file(
       'word/document.xml',
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
