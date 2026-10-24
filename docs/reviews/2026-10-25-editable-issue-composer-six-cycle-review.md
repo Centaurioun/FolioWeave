@@ -50,9 +50,9 @@ These six cycles are successive engineering review passes through requirements a
 - `npm test`: **279 passed, 0 failed**.
 - `npm run lint -- --pretty false`: passed (`tsc --noEmit`).
 - `npm run build`: passed. Vite emitted an existing config warning about `__dirname` under the native config loader and a chunk-size warning for the 501 kB minified JavaScript bundle.
-- `git diff --check`: passed before this report was added; rerun after final documentation edits.
+- `git diff --check`: passed on the complete staged change set, including this report.
 - Browser workflow: one three-article composition completed and downloaded. Downloaded synthetic IDML SHA-256: `c4f3123e752140aa12ecbc723a5f1e1bf4ccd58c8352ab04748c0f54036b2e29`. Source IDML SHA-256: `7c467b44687569d4146b8f3458490311cdea7c45b20d30267fcd115680efeb16`. Verified targets: `batch_a`/`frame_batch_a`, `batch_b`/`frame_batch_b`, `batch_c`/`frame_batch_c`; three source blocks each. Eight untouched decompressed entries matched. This browser artifact predates the final mandatory detailed QC-report contract; the later API acceptance tests passed against that contract.
-- Final PR-head CI is pending until push. PR remains open and must not be merged.
+- GitHub Actions checks on the pushed PR head are pending; GitGuardian Security Checks passed. PR remains open and must not be merged.
 
 ## Remaining limits
 
