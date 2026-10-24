@@ -25,6 +25,16 @@ const WORKER_PHASE_TRANSITIONS: Readonly<Record<NonNullable<NativeJobRecord['wor
   'unknown-outcome': ['reconciliation-required'],
   'reconciliation-required': [],
 };
+const HOST_CHANNEL_PHASE_TRANSITIONS: Readonly<Record<NonNullable<NativeJobRecord['hostChannelSession']>['phase'], readonly NonNullable<NativeJobRecord['hostChannelSession']>['phase'][]>> = {
+  'pairing-active': ['request-dispatched', 'revoked', 'expired', 'refused', 'reconciliation-required'],
+  'request-dispatched': ['response-received', 'refused', 'unknown-outcome', 'reconciliation-required'],
+  'response-received': [],
+  revoked: [],
+  expired: [],
+  refused: [],
+  'unknown-outcome': ['reconciliation-required'],
+  'reconciliation-required': [],
+};
 const SnapshotSchema = z.object({
   schemaVersion: z.literal(1),
   sequence: z.number().int().nonnegative(),
@@ -190,6 +200,19 @@ export class NativeJobStore {
     });
   }
 
+  async recordHostChannelLifecycle(jobId: string, session: NonNullable<NativeJobRecord['hostChannelSession']>): Promise<NativeJobRecord> {
+    return this.serialized(async () => {
+      this.assertWritable();
+      const current = this.jobs.get(jobId);
+      if (!current || current.state !== 'succeeded') throw new Error('Host channel lifecycle requires a successfully completed readiness job');
+      const prior = current.hostChannelSession;
+      if (!isValidHostChannelSessionUpdate(prior, session)) throw new Error('Host channel session identity, evidence or phase transition is invalid');
+      const updated = NativeJobRecordSchema.parse({ ...current, hostChannelSession: session, jobVersion: current.jobVersion + 1, updatedAt: session.updatedAt });
+      await this.append('host-channel-session', updated);
+      return structuredClone(updated);
+    });
+  }
+
   async list(): Promise<NativeJobRecord[]> {
     this.assertLoaded();
     return [...this.jobs.values()].map((job) => structuredClone(job));
@@ -197,8 +220,21 @@ export class NativeJobStore {
 
   async recover(): Promise<NativeJobRecord[]> {
     this.assertWritable();
-    const active = [...this.jobs.values()].filter((job) => job.state === 'running' || job.state === 'unknown-outcome');
     const recovered: NativeJobRecord[] = [];
+    for (const job of [...this.jobs.values()]) {
+      const session = job.hostChannelSession;
+      if (!session || !['pairing-active', 'request-dispatched', 'unknown-outcome'].includes(session.phase)) continue;
+      const updatedAt = new Date(this.options.now()).toISOString();
+      if (session.phase === 'pairing-active') {
+        recovered.push(await this.recordHostChannelLifecycle(job.jobId, { ...session, phase: 'reconciliation-required', updatedAt }));
+      } else if (session.phase === 'request-dispatched') {
+        const unknown = await this.recordHostChannelLifecycle(job.jobId, { ...session, phase: 'unknown-outcome', updatedAt });
+        recovered.push(await this.recordHostChannelLifecycle(job.jobId, { ...unknown.hostChannelSession!, phase: 'reconciliation-required', updatedAt: new Date(this.options.now()).toISOString() }));
+      } else {
+        recovered.push(await this.recordHostChannelLifecycle(job.jobId, { ...session, phase: 'reconciliation-required', updatedAt }));
+      }
+    }
+    const active = [...this.jobs.values()].filter((job) => job.state === 'running' || job.state === 'unknown-outcome');
     for (const job of active) {
       if (job.workerSession && job.workerSession.phase !== 'reconciliation-required') {
         const session = { ...job.workerSession, phase: 'reconciliation-required' as const, updatedAt: new Date(this.options.now()).toISOString() };
@@ -269,6 +305,10 @@ export class NativeJobStore {
         const after = event.job.workerSession;
         if (!after || event.job.state !== prior.state || !isValidWorkerSessionUpdate(before, after)) {
           throw this.corrupt('invalid worker lifecycle event');
+        }
+      } else if (event.eventType === 'host-channel-session') {
+        if (event.job.state !== prior.state || !isValidHostChannelSessionUpdate(prior.hostChannelSession, event.job.hostChannelSession!)) {
+          throw this.corrupt('invalid host channel session event');
         }
       } else if (!isAllowedNativeJobTransition(prior.state, event.job.state)) throw this.corrupt('invalid transition event');
       if (immutableIdentity(prior) !== immutableIdentity(event.job)) throw this.corrupt('job identity changed across transition');
@@ -408,6 +448,17 @@ function isValidWorkerSessionUpdate(before: NativeJobRecord['workerSession'], af
     (before.exitSignal === undefined || before.exitSignal === after.exitSignal) &&
     (before.terminationAcknowledged !== true || after.terminationAcknowledged === true) &&
     WORKER_PHASE_TRANSITIONS[before.phase].includes(after.phase);
+}
+function isValidHostChannelSessionUpdate(before: NativeJobRecord['hostChannelSession'], after: NonNullable<NativeJobRecord['hostChannelSession']>): boolean {
+  if (!after) return false;
+  if (after.phase === 'response-received' && after.responseDigest === undefined) return false;
+  if (before === undefined) return after.phase === 'pairing-active' && after.responseDigest === undefined;
+  return before.sessionId === after.sessionId && before.requestId === after.requestId &&
+    before.credentialDigest === after.credentialDigest && before.nonceDigest === after.nonceDigest &&
+    before.targetScopeDigest === after.targetScopeDigest && before.pluginSha256 === after.pluginSha256 &&
+    before.issuedAt === after.issuedAt && before.expiresAt === after.expiresAt &&
+    (before.responseDigest === undefined || before.responseDigest === after.responseDigest) &&
+    HOST_CHANNEL_PHASE_TRANSITIONS[before.phase].includes(after.phase);
 }
 function canonicalJobs(jobs: NativeJobRecord[]): string {
   return JSON.stringify([...jobs].sort((a, b) => a.jobId.localeCompare(b.jobId)));

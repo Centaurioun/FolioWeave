@@ -806,6 +806,28 @@ export const NativeJobStateSchema = z.enum([
 ]);
 export type NativeJobState = z.infer<typeof NativeJobStateSchema>;
 
+export const NativeHostChannelSessionSchema = z.object({
+  sessionId: z.string().regex(/^[a-f0-9]{32}$/),
+  requestId: z.string().min(1).max(128),
+  credentialDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  nonceDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  targetScopeDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  pluginSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  phase: z.enum(['pairing-active', 'request-dispatched', 'response-received', 'revoked', 'expired', 'refused', 'unknown-outcome', 'reconciliation-required']),
+  issuedAt: z.string().datetime(),
+  expiresAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+  responseDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+}).strict().superRefine((session, ctx) => {
+  if (Date.parse(session.expiresAt) <= Date.parse(session.issuedAt)) {
+    ctx.addIssue({ code: 'custom', path: ['expiresAt'], message: 'Channel session expiry must follow issue time.' });
+  }
+  if (Date.parse(session.expiresAt) - Date.parse(session.issuedAt) > 60_000) {
+    ctx.addIssue({ code: 'custom', path: ['expiresAt'], message: 'Channel session lifetime exceeds the one-minute bound.' });
+  }
+});
+export type NativeHostChannelSession = z.infer<typeof NativeHostChannelSessionSchema>;
+
 export const NativeJobRecordSchema = z.object({
   schemaVersion: z.literal(1),
   jobId: z.string().min(1).max(128),
@@ -820,6 +842,7 @@ export const NativeJobRecordSchema = z.object({
   issuePlanVersion: z.number().int().positive(),
   operationDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   approvalId: z.string().min(1).max(128).optional(),
+  hostChannelSession: NativeHostChannelSessionSchema.optional(),
   workerSession: z.object({
     workerKind: z.literal('synthetic-readiness'),
     sessionId: z.string().regex(/^[a-f0-9]{32,128}$/),
@@ -848,7 +871,7 @@ export const NativeJobEventSchema = z.object({
   schemaVersion: z.literal(1),
   sequence: z.number().int().positive(),
   eventId: z.string().min(1).max(128),
-  eventType: z.enum(['job-created', 'job-transitioned', 'job-recovered', 'worker-lifecycle']),
+  eventType: z.enum(['job-created', 'job-transitioned', 'job-recovered', 'worker-lifecycle', 'host-channel-session']),
   jobId: z.string().min(1).max(128),
   jobVersion: z.number().int().positive(),
   state: NativeJobStateSchema,

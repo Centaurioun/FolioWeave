@@ -69,6 +69,26 @@ test('worker lifecycle is journaled without changing job state and is replayed',
   assert.equal((await reopened.recover())[0]?.workerSession?.phase, 'reconciliation-required');
 });
 
+test('host channel lifecycle persists only digests and requires reconciliation after restart', async (t) => {
+  const { root, store } = await fixture(t);
+  const job = await store.create(input());
+  await store.transition(job.jobId, 'running');
+  await store.transition(job.jobId, 'succeeded');
+  const channel = {
+    sessionId: 'f'.repeat(32), requestId: 'request-1', credentialDigest: digest('1'), nonceDigest: digest('2'),
+    targetScopeDigest: digest('3'), pluginSha256: digest('4'), phase: 'pairing-active' as const,
+    issuedAt: '2026-10-24T00:00:00.000Z', expiresAt: '2026-10-24T00:01:00.000Z', updatedAt: '2026-10-24T00:00:00.000Z',
+  };
+  await store.recordHostChannelLifecycle(job.jobId, channel);
+  assert.equal((await store.get(job.jobId))?.state, 'succeeded');
+  const reopened = new NativeJobStore(root);
+  await reopened.load();
+  assert.equal((await reopened.get(job.jobId))?.hostChannelSession?.phase, 'pairing-active');
+  assert.equal((await reopened.recover())[0]?.hostChannelSession?.phase, 'reconciliation-required');
+  assert.equal((await reopened.get(job.jobId))?.state, 'succeeded');
+  await assert.rejects(reopened.recordHostChannelLifecycle(job.jobId, { ...channel, phase: 'response-received', updatedAt: '2026-10-24T00:00:02.000Z', responseDigest: digest('5') }), /phase|transition/i);
+});
+
 test('worker lifecycle cannot replay a session, regress phases or record a native host claim', async (t) => {
   const { store } = await fixture(t);
   const job = await store.create(input());
