@@ -1,0 +1,62 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import JSZip from 'jszip';
+import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { validateIssueCompositionOutput } from '../src/server/issue-composition-qc.ts';
+
+const expected = ['batch_a', 'batch_b', 'batch_c'].map((storyId, index) => ({
+  storyId, paragraphs: [
+    { text: `Article ${index + 1} heading`, paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
+    { text: `Article ${index + 1} body.`, paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+  ],
+}));
+
+async function composedFixture() {
+  const source = await buildSyntheticIdmlBuffer('three-active-stories');
+  const zip = await JSZip.loadAsync(source);
+  for (const item of expected) {
+    const name = `Stories/Story_${item.storyId}.xml`;
+    zip.file(name, `<?xml version="1.0"?><idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging"><Story Self="${item.storyId}" StoryTitle="composed">
+      <ParagraphStyleRange AppliedParagraphStyle="${item.paragraphs[0].paragraphStyleId}"><CharacterStyleRange><Content>${item.paragraphs[0].text}</Content></CharacterStyleRange></ParagraphStyleRange>
+      <ParagraphStyleRange AppliedParagraphStyle="${item.paragraphs[1].paragraphStyleId}"><CharacterStyleRange><Content>${item.paragraphs[1].text}</Content></CharacterStyleRange></ParagraphStyleRange>
+    </Story></idPkg:Story>`);
+  }
+  return { source, output: await zip.generateAsync({ type: 'nodebuffer' }) };
+}
+
+test('independent QC verifies active story identities, exact paragraph text/styles, and byte-identical other entries', async () => {
+  const { source, output } = await composedFixture();
+  const qc = await validateIssueCompositionOutput(source, output, expected);
+  assert.equal(qc.status, 'passed');
+  assert.equal(qc.nativeLayoutVerified, false);
+  assert.equal(qc.sourceSha256.length, 64);
+  assert.equal(qc.outputSha256.length, 64);
+  assert.equal(qc.sourceBytesPreserved, true);
+  assert.equal(qc.unchangedEntryCount, 8); // all non-target entries including the orphan story
+  assert.deepEqual(qc.verifiedStories, ['batch_a', 'batch_b', 'batch_c']);
+});
+
+test('QC rejects wrong text, paragraph boundaries, styles, inactive and duplicate targets', async () => {
+  const { source, output } = await composedFixture();
+  await assert.rejects(validateIssueCompositionOutput(source, output, [
+    { ...expected[0], paragraphs: [{ ...expected[0].paragraphs[0], text: 'altered' }, expected[0].paragraphs[1]] }, expected[1], expected[2],
+  ]), /QC_TEXT_MISMATCH/);
+  await assert.rejects(validateIssueCompositionOutput(source, output, [
+    { ...expected[0], paragraphs: [expected[0].paragraphs[0]] }, expected[1], expected[2],
+  ]), /QC_PARAGRAPH_BOUNDARY_MISMATCH/);
+  await assert.rejects(validateIssueCompositionOutput(source, output, [
+    { ...expected[0], paragraphs: [{ ...expected[0].paragraphs[0], paragraphStyleId: 'wrong' }, expected[0].paragraphs[1]] }, expected[1], expected[2],
+  ]), /QC_STYLE_MISMATCH/);
+  await assert.rejects(validateIssueCompositionOutput(source, output, [
+    ...expected.slice(0, 2), { ...expected[2], storyId: 'uc29' },
+  ]), /QC_TARGET_STORY_NOT_ACTIVE/);
+  await assert.rejects(validateIssueCompositionOutput(source, output, [expected[0], expected[1], expected[0]]), /QC_TARGET_STORY_IDS_INVALID/);
+});
+
+test('QC detects mutations to every non-target package entry', async () => {
+  const { source, output } = await composedFixture();
+  const zip = await JSZip.loadAsync(output);
+  zip.file('Stories/Story_batch_orphan.xml', '<changed/>');
+  const mutated = await zip.generateAsync({ type: 'nodebuffer' });
+  await assert.rejects(validateIssueCompositionOutput(source, mutated, expected), /QC_UNEXPECTED_ENTRY_CHANGE/);
+});

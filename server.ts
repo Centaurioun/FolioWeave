@@ -10,6 +10,7 @@ import {
   EditOperation,
   EditOperationSchema,
   IssueCompositionRequestSchema,
+  isIssueCompositionRecordComplete,
   SCHEMA_VERSION,
   validateStoryTarget,
   VersionedIssuePlan,
@@ -47,7 +48,8 @@ import { isSafeLocalMutationRequest } from './src/server/request-origin.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
 import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
-import { composeIdmlStory } from './packages/idml-core/src/composer/index.ts';
+import { composeIdmlStories } from './packages/idml-core/src/composer/index.ts';
+import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -208,30 +210,49 @@ export async function createAppServer(options: AppServerOptions = {}) {
     repository: {
       resolve: (request) => {
         const snapshot = repository.getWorkspaceSnapshot(request.projectId);
-        const sourceIdml = snapshot?.files.find((file) => file.fileId === request.sourceIdmlFileId);
-        const sourceDocx = snapshot?.files.find((file) => file.fileId === request.sourceDocxFileId);
-        const article = repository.getArticle(request.articleId);
-        const plan = repository.getIssuePlan(request.issuePlanId);
-        const sourceIdmlBytes = repository.getFileBuffer(request.sourceIdmlFileId);
-        const sourceDocxBytes = repository.getFileBuffer(request.sourceDocxFileId);
-        if (!snapshot || !sourceIdml || !sourceDocx || !article || !plan || !sourceIdmlBytes || !sourceDocxBytes) return undefined;
-        return { project: snapshot.project, sourceIdml, sourceIdmlBytes, sourceDocx, sourceDocxBytes, article, plan };
+        const sourceIdml = snapshot?.files.find((file) => file.fileId === request.idmlSourceFileId);
+        const sourceIdmlBytes = repository.getFileBuffer(request.idmlSourceFileId);
+        const plan = repository.getIssuePlan(request.planId);
+        if (!snapshot || !sourceIdml || !sourceIdmlBytes || !plan) return undefined;
+        const articles = request.articles.map((item) => {
+          const sourceDocx = snapshot.files.find((file) => file.fileId === item.docxFileId);
+          const article = repository.getArticle(item.articleId);
+          const sourceDocxBytes = repository.getFileBuffer(item.docxFileId);
+          return sourceDocx && article && sourceDocxBytes ? { article, sourceDocx, sourceDocxBytes } : undefined;
+        });
+        const resolvedArticles = articles.filter((item): item is NonNullable<typeof item> => item !== undefined);
+        if (resolvedArticles.length !== articles.length) return undefined;
+        return { project: snapshot.project, sourceIdml, sourceIdmlBytes, articles: resolvedArticles, plan };
       },
       findCompositionByRequestDigest: (projectId, requestDigest) => repository.findCompositionByRequestDigest(projectId, requestDigest),
+      findCompositionByJobId: (jobId) => repository.findCompositionByJobId(jobId),
       saveIssueComposition: (record) => repository.saveIssueComposition(record),
     },
     artifacts: artifactStore,
     jobs: jobStore,
-    compose: async ({ request, sourceIdmlBytes, article }) => {
-      const ledger = buildDocxFidelityLedger(article);
-      if (ledger.entries.some((entry) => entry.classification !== 'preserved-text')) throw new Error('COMPOSITION_DOCX_FIDELITY_UNSUPPORTED');
-      const paragraphs = ledger.entries.map((entry) => {
-        const mapping = request.styleMappings.find((item) => item.editorialRole === entry.role);
-        if (!mapping) throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${entry.role}`);
-        return { text: entry.text, paragraphStyleId: mapping.paragraphStyleId, characterStyleId: mapping.characterStyleId };
+    compose: async ({ request, sourceIdmlBytes, articles }) => {
+      const replacements = articles.map(({ article }, index) => {
+        const requested = request.articles[index];
+        const ledger = buildDocxFidelityLedger(article);
+        if (ledger.entries.length !== requested.blocks.length || ledger.entries.some((entry, entryIndex) =>
+          entry.classification !== 'preserved-text' || entry.sourceBlockId !== requested.blocks[entryIndex]?.sourceBlockId ||
+          entry.orderIndex !== requested.blocks[entryIndex]?.orderIndex || entry.role !== requested.blocks[entryIndex]?.role)) {
+          throw new Error(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
+        }
+        const paragraphs = ledger.entries.map((entry) => {
+          const mapping = requested.roleStyleMappings.find((item) => item.role === entry.role);
+          if (!mapping?.paragraphStyleId) throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${entry.role}`);
+          return { text: entry.text, paragraphStyleId: mapping.paragraphStyleId, characterStyleId: mapping.characterStyleId };
+        });
+        return { storyId: requested.targetStoryId, paragraphs };
       });
-      const result = await composeIdmlStory({ source: sourceIdmlBytes, storyId: request.targetStoryId, paragraphs });
-      return { bytes: result.buffer, warnings: result.warnings, overset: result.overset, nativeLayoutVerified: result.nativeLayoutVerified };
+      const result = await composeIdmlStories({ source: sourceIdmlBytes, replacements });
+      const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements);
+      return {
+        bytes: result.buffer, warnings: result.warnings, overset: result.overset,
+        nativeLayoutVerified: result.nativeLayoutVerified, classification: qc.status === 'passed' ? 'structurally-composed' : 'composition-incomplete',
+        structuralValidationReport: qc,
+      };
     },
     now: options.now ? () => new Date(options.now!()) : undefined,
   });
@@ -693,10 +714,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   app.post('/api/issue-plans/:id/compose-idml', async (req, res) => {
     try {
-      const parsed = IssueCompositionRequestSchema.safeParse({ ...req.body, issuePlanId: req.params.id });
+      const parsed = IssueCompositionRequestSchema.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: 'INVALID_COMPOSITION_REQUEST', details: parsed.error.issues });
+      if (parsed.data.planId !== req.params.id) return res.status(409).json({ error: 'COMPOSITION_PLAN_ROUTE_MISMATCH' });
       const record = await issueCompositionService.compose(parsed.data);
+      if (!isIssueCompositionRecordComplete(record) || !record.derivativeArtifactId || !record.qcArtifactId) return res.status(409).json({ error: 'COMPOSITION_NOT_DURABLY_COMPLETE' });
       const job = await jobStore.get(record.jobId);
+      if (!job || job.state !== 'succeeded') return res.status(409).json({ error: 'COMPOSITION_JOB_NOT_SUCCEEDED' });
       return res.status(201).json({
         composition: record,
         job,
@@ -715,6 +739,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const record = repository.getIssueComposition(req.params.id);
     if (!record) return res.status(404).json({ error: 'COMPOSITION_NOT_FOUND' });
     if (record.projectId !== String(req.query.projectId ?? '')) return res.status(404).json({ error: 'COMPOSITION_NOT_FOUND' });
+    if (!isIssueCompositionRecordComplete(record) || !record.derivativeArtifactId || !record.qcArtifactId) return res.status(409).json({ error: 'COMPOSITION_NOT_DURABLY_COMPLETE' });
     const derivative = await artifactStore.get(record.derivativeArtifactId);
     const qc = await artifactStore.get(record.qcArtifactId);
     if (!derivative || !qc) return res.status(409).json({ error: 'COMPOSITION_ARTIFACT_MISSING' });
@@ -725,6 +750,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return res.status(409).json({ error: 'COMPOSITION_ARTIFACT_INTEGRITY_FAILURE' });
     }
     const job = await jobStore.get(record.jobId);
+    if (!job || job.state !== 'succeeded') return res.status(409).json({ error: 'COMPOSITION_JOB_NOT_SUCCEEDED' });
     return res.json({
       composition: record,
       job,

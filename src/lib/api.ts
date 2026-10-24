@@ -5,6 +5,7 @@ import {
   IdmlInspectionReport,
   IssuePlanArticleItem,
   IssueCompositionRecord,
+  IssueCompositionRecordV2,
   IssueCompositionRequest,
   LayoutArchetype,
   ProjectRecord,
@@ -207,13 +208,14 @@ export const api = {
     }).then((r) => handleJson<ProductionJobResult>(r));
   },
 
-  composeIdml(planId: string, payload: IssueCompositionRequest): Promise<{
-    composition: IssueCompositionRecord;
+  composeIdml(payload: IssueCompositionRequest): Promise<{
+    composition: IssueCompositionRecordV2;
+    job: { jobId: string; state: string };
     idmlDownloadUrl: string;
     qcDownloadUrl: string;
     nativeLayoutVerified: false;
   }> {
-    return fetch(`/api/issue-plans/${encodeURIComponent(planId)}/compose-idml`, {
+    return fetch(`/api/issue-plans/${encodeURIComponent(payload.planId)}/compose-idml`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -221,7 +223,8 @@ export const api = {
   },
 
   getComposition(compositionId: string, projectId: string): Promise<{
-    composition: IssueCompositionRecord;
+    composition: IssueCompositionRecordV2;
+    job: { jobId: string; state: string };
     idmlDownloadUrl: string;
     qcDownloadUrl: string;
   }> {

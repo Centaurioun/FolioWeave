@@ -6,6 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { SCHEMA_VERSION, type IssueCompositionRecord } from '../packages/contracts/src/index.ts';
 
 test('projects, original source bytes, parsed data, and plans survive repository restart', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-store-'));
@@ -132,4 +133,64 @@ test('rejected DOCX imports remain visible after restart with their original byt
   await reopened.ensureInitialized();
   assert.equal(reopened.getFile(rejected!.fileId)?.status, 'rejected');
   assert.deepEqual(reopened.getFileBuffer(rejected!.fileId), rejectedBytes);
+});
+
+test('V2 composition lifecycle and artifact identities survive restart with job lookup', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-composition-record-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = new ProjectRepository(root);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Composition persistence', publicationTitle: 'Synthetic Journal' });
+  const idmlBytes = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const docxBytes = await buildSyntheticDocxBuffer('simple-article');
+  const idml = await repository.ingestBuffer(project.projectId, 'source.idml', idmlBytes, false);
+  const docx = await repository.ingestBuffer(project.projectId, 'source.docx', docxBytes, false);
+  const plan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  const article = docx.article!;
+  const now = '2026-10-25T12:00:00.000Z';
+  const record: IssueCompositionRecord = {
+    schemaVersion: SCHEMA_VERSION,
+    compositionId: 'composition-job-v2',
+    jobId: 'job-v2-test',
+    projectId: project.projectId,
+    planId: plan.planId,
+    planVersion: plan.version,
+    idmlSourceFileId: idml.file.fileId,
+    idmlSourceSha256: idml.file.sha256,
+    articles: [{
+      articleId: article.articleId,
+      docxFileId: docx.file.fileId,
+      docxSha256: docx.file.sha256,
+      targetStoryId: 'u320',
+      blocks: article.segments.map((segment, orderIndex) => ({
+        sourceBlockId: segment.sourceBlockId,
+        orderIndex,
+        role: segment.role,
+        preservationStatus: segment.preservationStatus,
+      })),
+    }],
+    requestDigest: crypto.createHash('sha256').update('composition request').digest('hex'),
+    lifecycleStatus: 'queued',
+    warnings: [],
+    overset: 'not-measured',
+    nativeLayoutVerified: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  repository.saveIssueComposition(record);
+  repository.saveIssueComposition({ ...record, lifecycleStatus: 'running', updatedAt: now });
+  const artifactIds = { derivativeArtifactId: 'art_derivative', derivativeSha256: crypto.createHash('sha256').update('derivative').digest('hex'), qcArtifactId: 'art_qc', classification: 'structurally-composed' as const };
+  repository.saveIssueComposition({ ...record, ...artifactIds, lifecycleStatus: 'artifacts-published', updatedAt: now });
+  repository.saveIssueComposition({ ...record, ...artifactIds, lifecycleStatus: 'completed', updatedAt: now });
+
+  const reopened = new ProjectRepository(root);
+  await reopened.ensureInitialized();
+  const restored = reopened.findCompositionByJobId('job-v2-test');
+  assert.equal(restored?.lifecycleStatus, 'completed');
+  assert.equal(restored?.derivativeArtifactId, 'art_derivative');
+  assert.equal(restored?.qcArtifactId, 'art_qc');
+  assert.equal(reopened.findCompositionByRequestDigest(project.projectId, record.requestDigest)?.jobId, 'job-v2-test');
+  assert.throws(() => reopened.saveIssueComposition({ ...record, lifecycleStatus: 'reconciliation-required', ...artifactIds, updatedAt: now }), /LIFECYCLE_TRANSITION_INVALID/);
+  assert.throws(() => reopened.saveIssueComposition({ ...record, lifecycleStatus: 'completed', ...artifactIds, derivativeSha256: crypto.createHash('sha256').update('different').digest('hex'), updatedAt: now }), /ARTIFACT_IDENTITY_CHANGED/);
 });

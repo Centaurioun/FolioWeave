@@ -16,13 +16,27 @@ import {
   StructuredArticle,
   UploadedFileRecord,
   IssueCompositionRecord,
-  CompositionBlockAccounting,
-  CompositionStyleMapping,
   VersionedIssuePlan,
+  IssueCompositionRequest,
 } from '../../packages/contracts/src/index.ts';
 import { EditableIssueComposerPanel, ComposerMapping } from './EditableIssueComposerPanel.tsx';
 
+type CompletedIssueCompositionRecord = IssueCompositionRecord & {
+  lifecycleStatus: 'completed';
+  derivativeArtifactId: string;
+  qcArtifactId: string;
+  idmlSourceFileId: string;
+  articles: Array<{ articleId: string }>;
+};
+
+function isCompletedIssueCompositionRecord(record: IssueCompositionRecord): record is CompletedIssueCompositionRecord {
+  return 'lifecycleStatus' in record && record.lifecycleStatus === 'completed' &&
+    'idmlSourceFileId' in record && typeof record.derivativeArtifactId === 'string' &&
+    typeof record.qcArtifactId === 'string' && Array.isArray(record.articles);
+}
+
 interface LayoutWorkspaceViewProps {
+  projectId: string;
   files: UploadedFileRecord[];
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
@@ -41,17 +55,12 @@ interface LayoutWorkspaceViewProps {
   isBusy: boolean;
   plan?: VersionedIssuePlan;
   issueCompositions?: IssueCompositionRecord[];
-  onComposeIssue?: (payload: {
-    articleId: string;
-    sourceIdmlFileId: string;
-    targetStoryId: string;
-    styleMappings: CompositionStyleMapping[];
-    blockAccounting: CompositionBlockAccounting[];
-  }) => Promise<IssueCompositionRecord>;
+  onComposeIssue?: (request: IssueCompositionRequest) => Promise<{ composition: IssueCompositionRecord; idmlDownloadUrl: string; qcDownloadUrl: string }>;
 }
 
 export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   files,
+  projectId,
   idmlReports,
   articles,
   onValidateOperation,
@@ -78,6 +87,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   const [composerStatus, setComposerStatus] = useState<'idle' | 'loading' | 'refused' | 'success' | 'error'>('idle');
   const [composerMessage, setComposerMessage] = useState('');
   const [composedRecord, setComposedRecord] = useState<IssueCompositionRecord | null>(null);
+  const [selectedCompositionId, setSelectedCompositionId] = useState('');
 
   // Semantic EditOperation tester state
   const [bindingConfirmedCheckbox, setBindingConfirmedCheckbox] = useState(true);
@@ -158,64 +168,34 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     });
   };
 
-  const handleCompose = async (payload: { articleId: string; mappings: ComposerMapping[]; confirmed: true }) => {
-    const article = articles.find((item) => item.articleId === payload.articleId);
-    if (!article || !selectedIdmlFileId || !onComposeIssue || !plan) {
+  const handleCompose = async (request: IssueCompositionRequest) => {
+    if (!selectedIdmlFileId || !onComposeIssue || !plan || request.projectId !== projectId || request.planId !== plan.planId || request.planVersion !== plan.version || request.idmlSourceFileId !== selectedIdmlFileId) {
       setComposerStatus('refused');
-      setComposerMessage('Proje, IDML düzeni, sayı planı veya DOCX kaydı bulunamadı.');
+      setComposerMessage('Proje, IDML kaynağı veya sayı planı teklif onayından sonra değişti.');
+      setComposerConfirmed(false);
       return;
     }
-    const storyIds = [...new Set(payload.mappings.map((mapping) => mapping.storyId))];
-    if (storyIds.length !== 1) {
-      setComposerStatus('refused');
-      setComposerMessage('Bir makalenin desteklenen tüm blokları tek bir mevcut Story içine yerleştirilmelidir.');
-      return;
-    }
-    const targetStoryId = storyIds[0]!;
-    const roleMappings = new Map<string, { editorialRole: string; paragraphStyleId: string; characterStyleId?: string }>();
-    for (const mapping of payload.mappings) {
-      const block = article.segments.find((segment) => segment.sourceBlockId === mapping.sourceBlockId)!;
-      const next = { editorialRole: block.role, paragraphStyleId: mapping.styleId!, ...(mapping.characterStyleId ? { characterStyleId: mapping.characterStyleId } : {}) };
-      const previous = roleMappings.get(block.role);
-      if (previous && (previous.paragraphStyleId !== next.paragraphStyleId || previous.characterStyleId !== next.characterStyleId)) {
-        setComposerStatus('refused');
-        setComposerMessage('Aynı editoryal role sahip bloklar için tek bir mevcut paragraf stili seçilmelidir.');
-        return;
-      }
-      roleMappings.set(block.role, next);
-    }
-    const styleMappings = [...roleMappings.values()];
-    const blockAccounting: CompositionBlockAccounting[] = article.segments.map((segment) => ({
-      articleId: article.articleId,
-      sourceFileId: article.sourceFileId,
-      sourceSha256: article.sourceSha256,
-      sourceBlockId: segment.sourceBlockId,
-      disposition: 'placed',
-      targetStoryId,
-    }));
     setComposerStatus('loading');
     setComposerMessage('');
     try {
-      const record = await onComposeIssue({
-        articleId: article.articleId,
-        sourceIdmlFileId: selectedIdmlFileId,
-        targetStoryId,
-        styleMappings,
-        blockAccounting,
-      });
-      setComposedRecord(record);
+      const result = await onComposeIssue(request);
+      setComposedRecord(result.composition);
+      setSelectedCompositionId(result.composition.compositionId);
       setComposerStatus('success');
-      setComposerMessage(`Üretim kaydı ${record.compositionId} olarak kaydedildi.`);
+      setComposerMessage(`Tamamlanmış kayıt ${result.composition.compositionId} olarak kaydedildi.`);
     } catch (error) {
       setComposerStatus('error');
       setComposerMessage((error as Error).message);
     }
   };
 
-  const previousComposition = [...issueCompositions]
-    .filter((record) => record.sourceIdmlFileId === (activeReport?.fileId ?? ''))
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
-  const shownComposition = composedRecord ?? previousComposition;
+  const completedCompositions = [...issueCompositions]
+    .filter(isCompletedIssueCompositionRecord)
+    .filter((record) => record.idmlSourceFileId === (activeReport?.fileId ?? ''))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const selectedPersistedComposition = completedCompositions.find((record) => record.compositionId === selectedCompositionId);
+  const shownComposition = composedRecord ?? selectedPersistedComposition ?? completedCompositions[0];
+  const shownCompositionArticleCount = shownComposition && Array.isArray(shownComposition.articles) ? shownComposition.articles.length : 1;
 
   return (
     <div className="space-y-6">
@@ -782,7 +762,27 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
         </div>
       </div>
       {activeReport && onComposeIssue && plan && <section className="rounded-md border border-[#E7E2D8] bg-white p-4" aria-label="Düzenlenebilir sayı oluşturucu">
+        {completedCompositions.length > 0 && <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center">
+          <label htmlFor="reopen-composition" className="text-xs font-semibold text-[#57534E]">Tamamlanmış yapısal sayıyı yeniden aç</label>
+          <select id="reopen-composition" className="rounded border border-[#D6CEBE] bg-white px-2.5 py-2 text-sm text-[#1C1917] focus:outline-none focus:ring-2 focus:ring-[#9A3412]" value={selectedCompositionId || completedCompositions[0]!.compositionId} onChange={(event) => { setSelectedCompositionId(event.target.value); setComposedRecord(null); setComposerStatus('idle'); }}>
+            {completedCompositions.map((record) => <option key={record.compositionId} value={record.compositionId}>{record.compositionId} · {record.articles.length} makale · {new Date(record.createdAt).toLocaleString('tr-TR')}</option>)}
+          </select>
+        </div>}
         <EditableIssueComposerPanel
+          projectId={projectId}
+          plan={plan}
+          idmlSources={idmlFiles.filter((file) => !file.isSampleData)}
+          sourceIdmlFileId={selectedIdmlFileId}
+          onSourceIdmlFileIdChange={(fileId) => {
+            setSelectedIdmlFileId(fileId);
+            setComposerMappings([]);
+            setComposerConfirmed(false);
+            setComposedRecord(null);
+            setComposerStatus('idle');
+            setSelectedStoryId(null);
+            setSelectedFrameId(null);
+            setSelectedSpreadIndex(0);
+          }}
           articles={articles.filter((article) => !article.isSampleData)}
           activeStories={activeReport.stories}
           styles={activeReport.styles}
@@ -792,9 +792,9 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
           onConfirmationChange={setComposerConfirmed}
           onCompose={handleCompose}
           status={composerStatus === 'idle' && shownComposition ? 'success' : composerStatus}
-          statusMessage={composerMessage || (composerStatus === 'idle' && shownComposition ? `Önceki kayıt: ${shownComposition.compositionId} · ${shownComposition.classification}` : undefined)}
-          structuralDownloadUrl={shownComposition ? `/api/artifacts/${encodeURIComponent(shownComposition.derivativeArtifactId)}/download` : null}
-          qcDownloadUrl={shownComposition ? `/api/artifacts/${encodeURIComponent(shownComposition.qcArtifactId)}/download` : null}
+          statusMessage={composerMessage || (composerStatus === 'idle' && shownComposition ? `Önceki tamamlanmış kayıt: ${shownComposition.compositionId} · ${shownCompositionArticleCount} makale` : undefined)}
+          structuralDownloadUrl={shownComposition?.derivativeArtifactId ? `/api/artifacts/${encodeURIComponent(shownComposition.derivativeArtifactId)}/download` : null}
+          qcDownloadUrl={shownComposition?.qcArtifactId ? `/api/artifacts/${encodeURIComponent(shownComposition.qcArtifactId)}/download` : null}
           disabled={isBusy}
         />
       </section>}

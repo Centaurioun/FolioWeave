@@ -9,6 +9,8 @@ import {
   IdmlInspectionReportSchema,
   IssueCompositionRecord,
   IssueCompositionRecordSchema,
+  IssueCompositionRecordV2Schema,
+  LegacyIssueCompositionRecordSchema,
   LayoutArchetype,
   ProjectRecord,
   ProjectRecordSchema,
@@ -666,20 +668,60 @@ export class ProjectRepository {
     return [...this.issueCompositions.values()].find((record) => record.projectId === projectId && record.requestDigest === requestDigest);
   }
 
+  findCompositionByJobId(jobId: string): IssueCompositionRecord | undefined {
+    return [...this.issueCompositions.values()].find((record) => record.jobId === jobId);
+  }
+
   saveIssueComposition(record: IssueCompositionRecord): void {
     const parsed = IssueCompositionRecordSchema.parse(record);
     const project = this.projects.get(parsed.projectId);
     if (!project || project.isSampleData) throw new Error('COMPOSITION_PROJECT_NOT_WRITABLE');
-    const sourceLayout = this.files.get(parsed.sourceIdmlFileId);
-    const sourceArticle = this.articles.get(parsed.articleId);
-    const sourceDocx = this.files.get(parsed.sourceDocxFileId);
-    if (sourceLayout?.projectId !== parsed.projectId || sourceLayout.sha256 !== parsed.sourceIdmlSha256 ||
-        sourceArticle?.sourceSha256 !== parsed.sourceDocxSha256 || sourceArticle.sourceFileId !== parsed.sourceDocxFileId ||
-        sourceDocx?.projectId !== parsed.projectId || sourceDocx.sha256 !== parsed.sourceDocxSha256) {
-      throw new Error('COMPOSITION_SOURCE_IDENTITY_MISMATCH');
+    const v2 = IssueCompositionRecordV2Schema.safeParse(parsed);
+    if (v2.success) {
+      const value = v2.data;
+      const sourceLayout = this.files.get(value.idmlSourceFileId);
+      const plan = this.issuePlans.get(value.planId);
+      if (sourceLayout?.projectId !== value.projectId || sourceLayout.kind !== 'idml' || sourceLayout.sha256 !== value.idmlSourceSha256 ||
+          plan?.projectId !== value.projectId || plan.version !== value.planVersion) throw new Error('COMPOSITION_SOURCE_OR_PLAN_IDENTITY_MISMATCH');
+      for (const item of value.articles) {
+        const sourceArticle = this.articles.get(item.articleId);
+        const sourceDocx = this.files.get(item.docxFileId);
+        if (!sourceArticle || sourceArticle.sourceSha256 !== item.docxSha256 || sourceArticle.sourceFileId !== item.docxFileId ||
+            sourceDocx?.projectId !== value.projectId || sourceDocx.kind !== 'docx' || sourceDocx.sha256 !== item.docxSha256) {
+          throw new Error('COMPOSITION_SOURCE_IDENTITY_MISMATCH');
+        }
+      }
+    } else {
+      const legacy = LegacyIssueCompositionRecordSchema.parse(parsed);
+      const sourceLayout = this.files.get(legacy.sourceIdmlFileId);
+      const sourceArticle = this.articles.get(legacy.articleId);
+      const sourceDocx = this.files.get(legacy.sourceDocxFileId);
+      if (sourceLayout?.projectId !== legacy.projectId || sourceLayout.sha256 !== legacy.sourceIdmlSha256 ||
+          sourceArticle?.sourceSha256 !== legacy.sourceDocxSha256 || sourceArticle.sourceFileId !== legacy.sourceDocxFileId ||
+          sourceDocx?.projectId !== legacy.projectId || sourceDocx.sha256 !== legacy.sourceDocxSha256) throw new Error('COMPOSITION_SOURCE_IDENTITY_MISMATCH');
     }
     const existing = this.issueCompositions.get(parsed.compositionId);
-    if (existing && existing.requestDigest !== parsed.requestDigest) throw new Error('COMPOSITION_ID_COLLISION');
+    const byJob = [...this.issueCompositions.values()].find((entry) => entry.jobId === parsed.jobId);
+    const byDigest = [...this.issueCompositions.values()].find((entry) => entry.projectId === parsed.projectId && entry.requestDigest === parsed.requestDigest);
+    if ((existing && (existing.requestDigest !== parsed.requestDigest || existing.jobId !== parsed.jobId)) ||
+        (byJob && byJob.compositionId !== parsed.compositionId) ||
+        (byDigest && (byDigest.jobId !== parsed.jobId || byDigest.compositionId !== parsed.compositionId))) {
+      throw new Error('COMPOSITION_IDEMPOTENCY_RECORD_CONFLICT');
+    }
+    const existingV2 = existing ? IssueCompositionRecordV2Schema.safeParse(existing) : undefined;
+    if (existing && existingV2?.success && v2.success) {
+      if (!sameCompositionIdentity(existingV2.data, v2.data) || !canAdvanceComposition(existingV2.data.lifecycleStatus, v2.data.lifecycleStatus)) {
+        throw new Error('COMPOSITION_LIFECYCLE_TRANSITION_INVALID');
+      }
+      if ((existingV2.data.derivativeArtifactId && existingV2.data.derivativeArtifactId !== v2.data.derivativeArtifactId) ||
+          (existingV2.data.qcArtifactId && existingV2.data.qcArtifactId !== v2.data.qcArtifactId) ||
+          (existingV2.data.derivativeSha256 && existingV2.data.derivativeSha256 !== v2.data.derivativeSha256)) {
+        throw new Error('COMPOSITION_ARTIFACT_IDENTITY_CHANGED');
+      }
+    } else if (existing && !v2.success) {
+      if (JSON.stringify(existing) !== JSON.stringify(parsed)) throw new Error('LEGACY_COMPOSITION_RECORD_IMMUTABLE');
+      return;
+    }
     this.issueCompositions.set(parsed.compositionId, parsed);
     this.persist();
   }
@@ -774,3 +816,24 @@ const defaultProjectRoot = process.env.FOLIOWEAVE_DATA_DIR
     : path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1');
 
 export const projectRepository = new ProjectRepository(defaultProjectRoot);
+
+type CompositionV2 = ReturnType<typeof IssueCompositionRecordV2Schema.parse>;
+function sameCompositionIdentity(a: CompositionV2, b: CompositionV2): boolean {
+  return a.compositionId === b.compositionId && a.jobId === b.jobId && a.projectId === b.projectId &&
+    a.planId === b.planId && a.planVersion === b.planVersion && a.idmlSourceFileId === b.idmlSourceFileId &&
+    a.idmlSourceSha256 === b.idmlSourceSha256 && JSON.stringify(a.articles) === JSON.stringify(b.articles) &&
+    a.requestDigest === b.requestDigest;
+}
+
+function canAdvanceComposition(from: CompositionV2['lifecycleStatus'], to: CompositionV2['lifecycleStatus']): boolean {
+  if (from === to) return true;
+  const transitions: Record<CompositionV2['lifecycleStatus'], readonly CompositionV2['lifecycleStatus'][]> = {
+    queued: ['running', 'reconciliation-required', 'failed'],
+    running: ['artifacts-published', 'reconciliation-required', 'failed'],
+    'artifacts-published': ['completed', 'reconciliation-required'],
+    'reconciliation-required': ['artifacts-published', 'completed', 'failed'],
+    completed: [],
+    failed: [],
+  };
+  return transitions[from].includes(to);
+}

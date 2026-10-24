@@ -31,6 +31,15 @@ export interface ComposeIdmlStoryResult {
   proofLabel: 'approximate-structural-idml';
 }
 
+export interface ComposeIdmlStoriesRequest {
+  source: Buffer;
+  replacements: Array<{ storyId: string; paragraphs: Array<string | ComposeIdmlParagraph>; paragraphStyleId?: string; characterStyleId?: string }>;
+}
+
+export interface ComposeIdmlStoriesResult extends Omit<ComposeIdmlStoryResult, 'changedStoryId'> {
+  changedStoryIds: string[];
+}
+
 const zipLimits: ZipSecurityLimits = {
   archiveLabel: 'IDML', maxCompressedBytes: 25 * 1024 * 1024,
   maxUncompressedBytes: 80 * 1024 * 1024, maxSingleEntryUncompressedBytes: 25 * 1024 * 1024,
@@ -55,9 +64,9 @@ function toIdmlText(value: string): string {
  * Replace exactly one simple Story's single Content node. The intentionally narrow lexical
  * subset retains all surrounding XML bytes and fails closed on markup or ambiguous content.
  */
-export async function composeIdmlStory(request: ComposeIdmlStoryRequest): Promise<ComposeIdmlStoryResult> {
-  if (!request.storyId || (request.text === undefined && request.paragraphs === undefined)) throw new Error('Missing required Story composition input.');
+function normalizeParagraphs(request: Pick<ComposeIdmlStoryRequest, 'text' | 'paragraphs' | 'paragraphStyleId' | 'characterStyleId'>): ComposeIdmlParagraph[] {
   if (request.text !== undefined && request.paragraphs !== undefined) throw new Error('Provide either text or paragraphs, not both.');
+  if (request.text === undefined && request.paragraphs === undefined) throw new Error('Missing required Story composition input.');
   const inputParagraphs = request.paragraphs ?? [request.text!];
   if (!Array.isArray(inputParagraphs) || inputParagraphs.length === 0) throw new Error('Paragraphs must be a non-empty ordered array.');
   const paragraphs = inputParagraphs.map((item): ComposeIdmlParagraph => {
@@ -69,25 +78,11 @@ export async function composeIdmlStory(request: ComposeIdmlStoryRequest): Promis
     return { ...item, characterStyleId: item.characterStyleId ?? request.characterStyleId };
   });
   if (paragraphs.some(({ text }) => /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(text))) throw new Error('Text contains XML-invalid control characters.');
+  return paragraphs;
+}
 
-  const report = await inspectIdmlBuffer(request.source, { fileId: 'composer-source', fileName: 'source.idml' });
-  const matches = report.stories.filter((story) => story.storyId === request.storyId);
-  if (matches.length !== 1) throw new Error('Target Story is missing or ambiguous.');
-  const target = matches[0];
-  if (!target.isActive || target.storyContext !== 'document-active' || target.editSafety !== 'safe-editable') {
-    throw new Error(`Target Story is not an active editable document Story (${target.storyContext}/${target.editSafety}).`);
-  }
-  for (const paragraph of paragraphs) {
-    if (!report.styles.some((style) => style.styleId === paragraph.paragraphStyleId && style.kind === 'paragraph')) throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
-    if (paragraph.characterStyleId && !report.styles.some((style) => style.styleId === paragraph.characterStyleId && style.kind === 'character')) throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
-  }
-  const { entries } = await loadAndValidateZipArchive(request.source, zipLimits);
-  const storyEntry = entries.get(target.filePath);
-  if (!storyEntry) throw new Error('Target Story package entry is missing.');
-  let xml = storyEntry.buffer.toString('utf8');
-  // Accept only a Story whose direct content consists entirely of ParagraphStyleRange nodes,
-  // whose children consist only of CharacterStyleRange -> plain-text Content. This admits
-  // differing existing run counts while excluding objects, tables, breaks, and unknown markup.
+function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagraph[]): string {
+  let xml = sourceXml;
   if (/<(?:Table|Footnote|Note|Br|HyperlinkTextSource|TextFrame|Rectangle|ContentType|TextVariable)\b/.test(xml) || /<!\[CDATA\[|<!--/.test(xml)) {
     throw new Error('Target Story uses unsupported or ambiguous XML structure; no edit was made.');
   }
@@ -123,31 +118,76 @@ export async function composeIdmlStory(request: ComposeIdmlStoryRequest): Promis
     const characterStyleAttribute = paragraph.characterStyleId ? ` AppliedCharacterStyle="${escapeXml(paragraph.characterStyleId)}"` : '';
     return `<ParagraphStyleRange AppliedParagraphStyle="${escapeXml(paragraph.paragraphStyleId)}"><CharacterStyleRange${characterStyleAttribute}><Content>${escapeXml(toIdmlText(paragraph.text))}</Content></CharacterStyleRange></ParagraphStyleRange>`;
   }).join('');
-  xml = xml.slice(0, bodyStart) + replacement + xml.slice(bodyEnd);
+  return xml.slice(0, bodyStart) + replacement + xml.slice(bodyEnd);
+}
+
+/** Validate and compose a set of active Stories from the same immutable source archive. */
+export async function composeIdmlStories(request: ComposeIdmlStoriesRequest): Promise<ComposeIdmlStoriesResult> {
+  if (!request || !Buffer.isBuffer(request.source) || !Array.isArray(request.replacements) || request.replacements.length === 0) throw new Error('At least one Story replacement is required.');
+  const ids = request.replacements.map((item) => item?.storyId);
+  if (ids.some((id) => typeof id !== 'string' || !id || id.includes('/') || id.includes('\\') || id.includes('\0')) || new Set(ids).size !== ids.length) throw new Error('Duplicate or unsafe Story target.');
+
+  // Read and validate the source exactly once. All replacement XML is derived from
+  // these original entry bytes; the archive is rebuilt only after every target passes.
+  const report = await inspectIdmlBuffer(request.source, { fileId: 'batch-source', fileName: 'source.idml' });
+  const sourceEntries = (await loadAndValidateZipArchive(request.source, zipLimits)).entries;
+  const targetXml = new Map<string, Buffer>();
+  for (const replacement of request.replacements) {
+    const matches = report.stories.filter((story) => story.storyId === replacement.storyId);
+    if (matches.length !== 1) throw new Error(`Target Story is missing or ambiguous: ${replacement.storyId}`);
+    const target = matches[0];
+    if (!target.isActive || target.storyContext !== 'document-active' || target.editSafety !== 'safe-editable') {
+      throw new Error(`Target Story is not an active editable document Story (${target.storyId}/${target.storyContext}/${target.editSafety}).`);
+    }
+    const paragraphs = normalizeParagraphs({ paragraphs: replacement.paragraphs, paragraphStyleId: replacement.paragraphStyleId, characterStyleId: replacement.characterStyleId });
+    for (const paragraph of paragraphs) {
+      if (!report.styles.some((style) => style.styleId === paragraph.paragraphStyleId && style.kind === 'paragraph')) throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
+      if (paragraph.characterStyleId && !report.styles.some((style) => style.styleId === paragraph.characterStyleId && style.kind === 'character')) throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
+    }
+    const entry = sourceEntries.get(target.filePath);
+    if (!entry) throw new Error(`Target Story package entry is missing: ${replacement.storyId}`);
+    if (targetXml.has(target.filePath)) throw new Error(`Multiple target identities resolve to one Story entry: ${target.filePath}`);
+    targetXml.set(target.filePath, Buffer.from(rewriteStoryXml(entry.buffer.toString('utf8'), paragraphs), 'utf8'));
+  }
 
   const zip = new JSZip();
-  // JSZip object enumeration order defines local-header order; mimetype is deliberately first.
-  const ordered = [...entries.entries()].sort(([a], [b]) => a === 'mimetype' ? -1 : b === 'mimetype' ? 1 : a.localeCompare(b));
+  const ordered = [...sourceEntries.entries()].sort(([a], [b]) => a === 'mimetype' ? -1 : b === 'mimetype' ? 1 : a.localeCompare(b));
   if (ordered[0]?.[0] !== 'mimetype') throw new Error('IDML mimetype entry is missing.');
-  for (const [path, entry] of ordered) {
-    zip.file(path, path === target.filePath ? Buffer.from(xml, 'utf8') : entry.buffer, {
-      compression: path === 'mimetype' ? 'STORE' : 'DEFLATE',
-      ...(path === 'mimetype' ? { date: new Date('2000-01-01T00:00:00.000Z') } : {}),
-    });
-  }
+  for (const [path, entry] of ordered) zip.file(path, targetXml.get(path) ?? entry.buffer, {
+    compression: path === 'mimetype' ? 'STORE' : 'DEFLATE',
+    ...(path === 'mimetype' ? { date: new Date('2000-01-01T00:00:00.000Z') } : {}),
+  });
   const output = await zip.generateAsync({ type: 'nodebuffer', mimeType: 'application/vnd.adobe.indesign-idml-package', compression: 'DEFLATE', compressionOptions: { level: 6 } });
-  const outputReport = await inspectIdmlBuffer(output, { fileId: 'composer-output', fileName: 'composed.idml' });
-  const outputTarget = outputReport.stories.filter((story) => story.storyId === request.storyId);
-  if (outputTarget.length !== 1 || !outputTarget[0].isActive || outputTarget[0].storyContext !== 'document-active') throw new Error('Output Story failed independent structural reinspection.');
-  const reloaded = await loadAndValidateZipArchive(output, zipLimits);
-  for (const [path, before] of entries) {
-    if (path === target.filePath) continue;
-    const after = reloaded.entries.get(path);
-    if (!after || !before.buffer.equals(after.buffer)) throw new Error(`Untouched IDML package entry changed: ${path}`);
+  const outReport = await inspectIdmlBuffer(output, { fileId: 'batch-output', fileName: 'composed.idml' });
+  for (const item of request.replacements) {
+    const before = report.stories.find((story) => story.storyId === item.storyId)!;
+    const after = outReport.stories.filter((story) => story.storyId === item.storyId);
+    if (after.length !== 1 || !after[0].isActive || after[0].storyContext !== 'document-active' || after[0].editSafety !== 'safe-editable') throw new Error(`Output Story failed independent structural reinspection: ${item.storyId}`);
+    if (JSON.stringify(after[0].referencedByFrameIds) !== JSON.stringify(before.referencedByFrameIds)) throw new Error(`Output Story frame identities changed: ${item.storyId}`);
+    const zipPath = after[0].filePath;
+    if (!targetXml.has(zipPath)) throw new Error(`Output Story path identity changed: ${item.storyId}`);
   }
+  const after = await loadAndValidateZipArchive(output, zipLimits);
+  for (const [path, entry] of sourceEntries) {
+    const result = after.entries.get(path);
+    if (!result) throw new Error(`Output package entry was removed: ${path}`);
+    if (targetXml.has(path)) {
+      if (!result.buffer.equals(targetXml.get(path)!)) throw new Error(`Output Story failed byte-level replacement verification: ${path}`);
+    } else if (!result.buffer.equals(entry.buffer)) throw new Error(`Untouched IDML package entry changed: ${path}`);
+  }
+  for (const path of after.entries.keys()) if (!sourceEntries.has(path)) throw new Error(`Output package entry was added: ${path}`);
   return {
-    buffer: output, sourceSha256: sha256(request.source), outputSha256: sha256(output), changedStoryId: request.storyId,
+    buffer: output, sourceSha256: sha256(request.source), outputSha256: sha256(output), changedStoryIds: [...ids],
     warnings: ['Structural validation only; native InDesign layout and overset were not measured.'],
     overset: 'not-measured', nativeLayoutVerified: false, proofLabel: 'approximate-structural-idml',
   };
+}
+
+export async function composeIdmlStory(request: ComposeIdmlStoryRequest): Promise<ComposeIdmlStoryResult> {
+  if (request.text !== undefined && request.paragraphs !== undefined) throw new Error('Provide either text or paragraphs, not both.');
+  if (request.text === undefined && request.paragraphs === undefined) throw new Error('Missing required Story composition input.');
+  const result = await composeIdmlStories({ source: request.source, replacements: [{
+    storyId: request.storyId, paragraphs: normalizeParagraphs(request),
+  }] });
+  return { ...result, changedStoryId: request.storyId };
 }

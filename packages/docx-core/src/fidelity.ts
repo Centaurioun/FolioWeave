@@ -41,6 +41,9 @@ export function buildDocxFidelityLedger(article: StructuredArticle): DocxFidelit
     if (segment.role === 'unsupported') unsupportedConstructs.push('unsupported-source-block');
     if (segment.inlineFormatting.hasLinks) unsupportedConstructs.push('hyperlink-boundaries-unavailable');
     if (segment.inlineFormatting.hasFootnoteRefs) unsupportedConstructs.push('footnote-reference-position-unavailable');
+    if (segment.inlineFormatting.isPartialRunFormatting) unsupportedConstructs.push('partial-inline-formatting-boundaries-unavailable');
+    if ((segment.revisions ?? []).length > 0) unsupportedConstructs.push('tracked-revision-policy-required');
+    if ((segment.referencedFootnoteIds ?? []).length > 0 || segment.footnoteId) unsupportedConstructs.push('footnote-content-not-placed');
 
     const classification: DocxFidelityClass = segment.preservationStatus === 'unsupported' || segment.role === 'unsupported'
       ? 'unsupported'

@@ -14,6 +14,7 @@
 
 ## Existing reports deliberately preserved
 
+- [Editable Issue Composer six-cycle implementation review (2026-10-25)](./2026-10-25-editable-issue-composer-six-cycle-review.md) — implementation evidence, refinement decisions, final test/build results and native-rendering limits for PR #15.
 - [Phase A six-cycle review](./phase-a-six-cycle.md).
 - [Phase A.5 agent-produced verification report](./phase-a5-verification-report.md).
 

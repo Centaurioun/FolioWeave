@@ -19,7 +19,8 @@ export type SyntheticIdmlVariant =
   | 'xxe-attack'
   | 'xxe-late-entity'
   | 'nested-groups-and-master'
-  | 'thread-anomalies';
+  | 'thread-anomalies'
+  | 'three-active-stories';
 
 export type SyntheticDocxVariant =
   | 'plain-article'
@@ -271,6 +272,26 @@ ${paddingComment}
   </Story>
 </idPkg:Story>`
     );
+  } else if (variant === 'three-active-stories') {
+    zip.file('designmap.xml', `<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0" Self="d">
+  <idPkg:Styles src="Resources/Styles.xml"/><idPkg:Spread src="Spreads/Spread_batch.xml"/>
+  <idPkg:Story src="Stories/Story_batch_a.xml"/><idPkg:Story src="Stories/Story_batch_b.xml"/><idPkg:Story src="Stories/Story_batch_c.xml"/>
+  <idPkg:Story src="Stories/Story_batch_orphan.xml"/>
+</Document>`);
+    zip.file('Spreads/Spread_batch.xml', `<?xml version="1.0" encoding="UTF-8"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging"><Spread Self="spread_batch">
+  <Page Self="page_batch" Name="1" GeometricBounds="0 0 800 600"/>
+  <TextFrame Self="frame_batch_a" ParentStory="batch_a" GeometricBounds="10 10 390 290"/><TextFrame Self="frame_batch_b" ParentStory="batch_b" GeometricBounds="10 310 390 590"/><TextFrame Self="frame_batch_c" ParentStory="batch_c" GeometricBounds="410 10 790 590"/>
+</Spread></idPkg:Spread>`);
+    const story = (id: string, title: string, content: string) => `<?xml version="1.0" encoding="UTF-8"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging"><Story Self="${id}" StoryTitle="${title}">
+  <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin"><CharacterStyleRange><Content>${content}</Content></CharacterStyleRange></ParagraphStyleRange>
+</Story></idPkg:Story>`;
+    zip.file('Stories/Story_batch_a.xml', story('batch_a', 'Batch A', 'Existing active story A.'));
+    zip.file('Stories/Story_batch_b.xml', story('batch_b', 'Batch B', 'Existing active story B.'));
+    zip.file('Stories/Story_batch_c.xml', story('batch_c', 'Batch C', 'Existing active story C.'));
+    zip.file('Stories/Story_batch_orphan.xml', story('uc29', 'Orphan', 'Must remain untouched.'));
   } else if (variant === 'threaded-story') {
     zip.file(
       'designmap.xml',

@@ -1,0 +1,117 @@
+import crypto from 'node:crypto';
+import { XMLParser } from 'fast-xml-parser';
+import {
+  inspectIdmlBuffer,
+  loadAndValidateZipArchive,
+  ZipSecurityLimits,
+} from '../../packages/idml-core/src/index.ts';
+
+export interface ExpectedStoryParagraph {
+  text: string;
+  paragraphStyleId: string;
+  characterStyleId?: string;
+}
+
+export interface ExpectedStoryReplacement {
+  storyId: string;
+  paragraphs: ExpectedStoryParagraph[];
+}
+
+export interface IssueCompositionQcReport {
+  status: 'passed';
+  sourceSha256: string;
+  outputSha256: string;
+  sourceBytesPreserved: true;
+  verifiedStories: string[];
+  unchangedEntryCount: number;
+  nativeLayoutVerified: false;
+}
+
+const LIMITS: ZipSecurityLimits = {
+  archiveLabel: 'IDML', maxCompressedBytes: 25 * 1024 * 1024,
+  maxUncompressedBytes: 80 * 1024 * 1024, maxSingleEntryUncompressedBytes: 25 * 1024 * 1024,
+  maxEntries: 1500, maxCompressionRatio: 120,
+};
+const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', textNodeName: '#text', parseTagValue: false, trimValues: false });
+const list = <T>(value: T | T[] | undefined): T[] => value === undefined ? [] : Array.isArray(value) ? value : [value];
+const sha = (value: Buffer) => crypto.createHash('sha256').update(value).digest('hex');
+const attr = (node: any, name: string) => node?.[`@_${name}`] ?? node?.[`@_idPkg:${name}`];
+const decodeContents = (value: unknown): string => {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string' || typeof value === 'number') return String(value);
+  if (Array.isArray(value)) return value.map(decodeContents).join('');
+  if (typeof value === 'object') return decodeContents((value as any)['#text']);
+  return '';
+};
+
+/** Independently checks a writer result against the original IDML package and approved paragraph ledger. */
+export async function validateIssueCompositionOutput(
+  sourceBytes: Buffer,
+  outputBytes: Buffer,
+  replacements: ExpectedStoryReplacement[]
+): Promise<IssueCompositionQcReport> {
+  if (!replacements.length || new Set(replacements.map((item) => item.storyId)).size !== replacements.length) {
+    throw new Error('QC_TARGET_STORY_IDS_INVALID');
+  }
+  const [source, output] = await Promise.all([
+    loadAndValidateZipArchive(sourceBytes, LIMITS), loadAndValidateZipArchive(outputBytes, LIMITS),
+  ]);
+  const mapTargets = new Map<string, ExpectedStoryReplacement>();
+  for (const item of replacements) {
+    const path = [...source.entries.keys()].find((name) => {
+      if (!name.startsWith('Stories/') || !name.endsWith('.xml')) return false;
+      const parsed = parser.parse(source.entries.get(name)!.buffer.toString('utf8'));
+      return attr(parsed.Story ?? parsed['idPkg:Story']?.Story, 'Self') === item.storyId;
+    });
+    if (!path) throw new Error(`QC_TARGET_STORY_MISSING:${item.storyId}`);
+    mapTargets.set(path, item);
+  }
+  const sourceReport = await inspectIdmlBuffer(sourceBytes, { fileId: 'qc-source', fileName: 'source.idml' });
+  const outputReport = await inspectIdmlBuffer(outputBytes, { fileId: 'qc-output', fileName: 'composed.idml' });
+  for (const item of replacements) {
+    const sourceStory = sourceReport.stories.filter((story) => story.storyId === item.storyId);
+    const outputStories = outputReport.stories.filter((story) => story.storyId === item.storyId);
+    if (sourceStory.length !== 1 || !sourceStory[0].isActive || sourceStory[0].editSafety !== 'safe-editable') throw new Error(`QC_TARGET_STORY_NOT_ACTIVE_OR_SAFE:${item.storyId}`);
+    if (outputStories.length !== 1 || !outputStories[0].isActive || outputStories[0].editSafety !== 'safe-editable') throw new Error(`QC_OUTPUT_STORY_NOT_ACTIVE_OR_SAFE:${item.storyId}`);
+    const beforeFrames = [...sourceStory[0].referencedByFrameIds].sort();
+    const afterFrames = [...outputStories[0].referencedByFrameIds].sort();
+    if (JSON.stringify(beforeFrames) !== JSON.stringify(afterFrames)) throw new Error(`QC_TARGET_FRAME_IDENTITY_CHANGED:${item.storyId}`);
+  }
+
+  for (const [path, expected] of mapTargets) {
+    const entry = output.entries.get(path);
+    if (!entry) throw new Error(`QC_OUTPUT_STORY_MISSING:${expected.storyId}`);
+    const root = parser.parse(entry.buffer.toString('utf8'));
+    const story = root.Story ?? root['idPkg:Story']?.Story;
+    if (attr(story, 'Self') !== expected.storyId) throw new Error(`QC_OUTPUT_STORY_ID_MISMATCH:${expected.storyId}`);
+    const ranges = list(story?.ParagraphStyleRange);
+    if (ranges.length !== expected.paragraphs.length) throw new Error(`QC_PARAGRAPH_BOUNDARY_MISMATCH:${expected.storyId}`);
+    for (let i = 0; i < ranges.length; i++) {
+      if (attr(ranges[i], 'AppliedParagraphStyle') !== expected.paragraphs[i].paragraphStyleId) {
+        throw new Error(`QC_STYLE_MISMATCH:${expected.storyId}:${i}`);
+      }
+      const paragraphStyleExists = outputReport.styles.some((style) => style.kind === 'paragraph' && style.styleId === expected.paragraphs[i].paragraphStyleId);
+      if (!paragraphStyleExists) throw new Error(`QC_STYLE_REFERENCE_MISSING:${expected.storyId}:${i}`);
+      const characterRanges = list(ranges[i].CharacterStyleRange);
+      const text = characterRanges.map((range: any) => decodeContents(range.Content)).join('');
+      const expectedText = expected.paragraphs[i].text.replace(/\r\n?|\n/g, '\u2028');
+      if (text !== expectedText) throw new Error(`QC_TEXT_MISMATCH:${expected.storyId}:${i}`);
+      if (expected.paragraphs[i].characterStyleId) {
+        const allMapped = characterRanges.length > 0 && characterRanges.every((range: any) => attr(range, 'AppliedCharacterStyle') === expected.paragraphs[i].characterStyleId);
+        const characterStyleExists = outputReport.styles.some((style) => style.kind === 'character' && style.styleId === expected.paragraphs[i].characterStyleId);
+        if (!allMapped || !characterStyleExists) throw new Error(`QC_CHARACTER_STYLE_MISMATCH:${expected.storyId}:${i}`);
+      }
+    }
+  }
+  for (const [path, oldEntry] of source.entries) {
+    const newEntry = output.entries.get(path);
+    if (!newEntry) throw new Error(`QC_PACKAGE_ENTRY_REMOVED:${path}`);
+    if (!mapTargets.has(path) && !oldEntry.buffer.equals(newEntry.buffer)) throw new Error(`QC_UNEXPECTED_ENTRY_CHANGE:${path}`);
+  }
+  for (const path of output.entries.keys()) if (!source.entries.has(path)) throw new Error(`QC_PACKAGE_ENTRY_ADDED:${path}`);
+  return {
+    status: 'passed', sourceSha256: sha(sourceBytes), outputSha256: sha(outputBytes),
+    sourceBytesPreserved: true, verifiedStories: replacements.map((item) => item.storyId),
+    unchangedEntryCount: source.entries.size - mapTargets.size, nativeLayoutVerified: false,
+  };
+}

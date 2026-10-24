@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
-import { randomUUID } from 'node:crypto';
-import { IssueCompositionRecordSchema, IssueCompositionRequestSchema } from '../../packages/contracts/src/index.ts';
+import {
+  IssueCompositionRecordV2Schema,
+  IssueCompositionRequestSchema,
+  SCHEMA_VERSION,
+  canonicalizeIssueCompositionProposal,
+  isIssueCompositionRecordComplete,
+} from '../../packages/contracts/src/index.ts';
 import type {
   IssueCompositionRecord,
   IssueCompositionRequest,
@@ -12,25 +17,35 @@ import type {
   UploadedFileRecord,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
+import { IdempotencyConflictError } from './native-job-store.ts';
+import { buildDocxFidelityLedger } from '../../packages/docx-core/src/fidelity.ts';
+
+type CompleteCompositionRecord = ReturnType<typeof IssueCompositionRecordV2Schema.parse>;
+
+export interface ResolvedCompositionArticle {
+  article: StructuredArticle;
+  sourceDocx: UploadedFileRecord;
+  sourceDocxBytes: Buffer;
+}
 
 export interface ResolvedIssueComposition {
   project: ProjectRecord;
   sourceIdml: UploadedFileRecord;
   sourceIdmlBytes: Buffer;
-  sourceDocx: UploadedFileRecord;
-  sourceDocxBytes: Buffer;
-  article: StructuredArticle;
+  articles: ResolvedCompositionArticle[];
   plan: VersionedIssuePlan;
 }
 
 export interface IssueCompositionRepositoryPort {
   resolve(request: IssueCompositionRequest): ResolvedIssueComposition | undefined;
   findCompositionByRequestDigest(projectId: string, requestDigest: string): IssueCompositionRecord | undefined;
+  findCompositionByJobId(jobId: string): IssueCompositionRecord | undefined;
   saveIssueComposition(record: IssueCompositionRecord): void;
 }
 
 export interface IssueCompositionArtifactStorePort {
   list(): Promise<NativeArtifactMetadata[]>;
+  read(artifactId: string): Promise<Buffer>;
   putSource(input: { projectId: string; bytes: Buffer }): Promise<NativeArtifactMetadata>;
   putDerivative(input: {
     projectId: string;
@@ -44,6 +59,8 @@ export interface IssueCompositionArtifactStorePort {
 
 export interface IssueCompositionJobStorePort {
   create(input: Omit<NativeJobRecord, 'schemaVersion' | 'jobId' | 'state' | 'jobVersion' | 'createdAt' | 'updatedAt'>): Promise<NativeJobRecord>;
+  findIdempotent(projectId: string, key: string): Promise<NativeJobRecord | null>;
+  get(jobId: string): Promise<NativeJobRecord | null>;
   transition(jobId: string, state: NativeJobState, details?: { resultArtifactIds?: string[]; failureCode?: string }): Promise<NativeJobRecord>;
 }
 
@@ -52,242 +69,470 @@ export interface IssueCompositionOutput {
   warnings: string[];
   overset: 'not-measured';
   nativeLayoutVerified: false;
+  classification: 'structurally-composed' | 'composition-incomplete' | 'composition-refused' | 'native-layout-unverified';
+  structuralValidationReport: {
+    status: 'passed';
+    sourceSha256: string;
+    outputSha256: string;
+    sourceBytesPreserved: true;
+    verifiedStories: string[];
+    unchangedEntryCount: number;
+    nativeLayoutVerified: false;
+  };
 }
 
 export interface IssueCompositionServiceDependencies {
   repository: IssueCompositionRepositoryPort;
   artifacts: IssueCompositionArtifactStorePort;
-  jobs?: IssueCompositionJobStorePort;
+  jobs: IssueCompositionJobStorePort;
   compose(input: {
     request: IssueCompositionRequest;
     sourceIdmlBytes: Buffer;
-    sourceDocxBytes: Buffer;
-    article: StructuredArticle;
+    articles: Array<{ article: StructuredArticle; sourceDocxBytes: Buffer }>;
   }): Promise<IssueCompositionOutput> | IssueCompositionOutput;
+  fault?: (point: string) => void | Promise<void>;
   now?: () => Date;
 }
 
-function digestRequest(request: IssueCompositionRequest): string {
-  // Property order is fixed by constructing a fresh object. Idempotency keys are
-  // deliberately excluded: the digest names the requested composition content.
-  const identity = {
-    projectId: request.projectId,
-    issuePlanId: request.issuePlanId,
-    issuePlanVersion: request.issuePlanVersion,
-    sourceIdmlFileId: request.sourceIdmlFileId,
-    sourceIdmlSha256: request.sourceIdmlSha256,
-    articleId: request.articleId,
-    sourceDocxFileId: request.sourceDocxFileId,
-    sourceDocxSha256: request.sourceDocxSha256,
-    targetStoryId: request.targetStoryId,
-    styleMappings: request.styleMappings,
-    blockAccounting: request.blockAccounting,
-    confirmed: request.confirmed,
-  };
-  return crypto.createHash('sha256').update(JSON.stringify(identity)).digest('hex');
-}
-
-function sha256(bytes: Buffer): string {
+function sha256(bytes: Buffer | string): string {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
 
-/**
- * Validates caller intent against repository state, composes on copied bytes,
- * and stores the derivative and QC report using the existing artifact store.
- */
+function requestDigest(request: IssueCompositionRequest): string {
+  const { proposalDigest: _proposalDigest, ...proposal } = request;
+  return sha256(canonicalizeIssueCompositionProposal(proposal));
+}
+
+/** Cross-store coordinator. NativeJobStore owns key/digest idempotency; repo records are commit evidence. */
 export class IssueCompositionService {
-  private readonly inFlight = new Map<string, Promise<IssueCompositionRecord>>();
+  private readonly inFlight = new Map<string, { digest: string; promise: Promise<CompleteCompositionRecord> }>();
 
   constructor(private readonly dependencies: IssueCompositionServiceDependencies) {}
 
-  async compose(request: IssueCompositionRequest): Promise<IssueCompositionRecord> {
-    request = IssueCompositionRequestSchema.parse(request);
+  async compose(input: IssueCompositionRequest): Promise<CompleteCompositionRecord> {
+    const request = IssueCompositionRequestSchema.parse(input);
+    const digest = requestDigest(request);
+    if (!request.proposalDigest || request.proposalDigest !== digest) throw new Error('COMPOSITION_PROPOSAL_DIGEST_MISMATCH');
+    const key = `${request.projectId}\u0000${request.idempotencyKey}`;
+    const pending = this.inFlight.get(key);
+    if (pending?.digest === digest) return pending.promise;
+    if (pending) await pending.promise.catch(() => undefined);
+    const promise = this.run(request, digest);
+    this.inFlight.set(key, { digest, promise });
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlight.get(key)?.promise === promise) this.inFlight.delete(key);
+    }
+  }
+
+  private async run(request: IssueCompositionRequest, digest: string): Promise<CompleteCompositionRecord> {
+    const existingJob = await this.dependencies.jobs.findIdempotent(request.projectId, request.idempotencyKey);
+    if (existingJob && existingJob.requestDigest !== digest) throw new IdempotencyConflictError();
+
     const context = this.dependencies.repository.resolve(request);
     if (!context) throw new Error('COMPOSITION_PROJECT_SOURCE_OR_PLAN_NOT_FOUND');
     this.validate(request, context);
-    const requestDigest = digestRequest(request);
 
-    const existing = this.dependencies.repository.findCompositionByRequestDigest(request.projectId, requestDigest);
-    if (existing) return existing;
-    const active = this.inFlight.get(requestDigest);
-    if (active) return active;
+    const sourceArtifact = await this.ensureSourceArtifact(request, context);
+    let job = existingJob;
+    if (!job) {
+      await this.dependencies.fault?.('before-job-create');
+      job = await this.dependencies.jobs.create({
+        projectId: request.projectId,
+        idempotencyKey: request.idempotencyKey,
+        requestDigest: digest,
+        mode: 'compose-idml',
+        documentId: request.idmlSourceFileId,
+        sourceArtifactId: sourceArtifact.artifactId,
+        sourceSha256: sourceArtifact.sha256,
+        issuePlanId: request.planId,
+        issuePlanVersion: request.planVersion,
+      });
+      await this.dependencies.fault?.('after-job-create');
+    }
+    if (job.requestDigest !== digest) throw new IdempotencyConflictError();
+    if (job.projectId !== request.projectId || job.mode !== 'compose-idml' ||
+        job.documentId !== request.idmlSourceFileId || job.sourceArtifactId !== sourceArtifact.artifactId ||
+        job.sourceSha256 !== request.idmlSourceSha256 || job.issuePlanId !== request.planId || job.issuePlanVersion !== request.planVersion) {
+      throw new Error('COMPOSITION_JOB_IDENTITY_MISMATCH');
+    }
 
-    const work = this.composeAndPersist(request, context, requestDigest);
-    this.inFlight.set(requestDigest, work);
+    const saved = this.findRecord(request.projectId, digest, job.jobId);
+    if (saved?.lifecycleStatus === 'completed') {
+      if (job.state !== 'succeeded' || !isIssueCompositionRecordComplete(saved)) {
+        throw new Error('COMPOSITION_COMPLETED_RECORD_JOB_MISMATCH');
+      }
+      await this.verifyRecordArtifacts(saved, job);
+      return saved as CompleteCompositionRecord;
+    }
+    if (job.state === 'failed') throw new Error(`COMPOSITION_JOB_FAILED:${job.failureCode ?? 'unknown'}`);
+
+    if (job.state === 'queued') {
+      await this.dependencies.fault?.('before-job-running');
+      job = await this.dependencies.jobs.transition(job.jobId, 'running');
+      await this.dependencies.fault?.('after-job-running');
+    }
+
+    if (job.state === 'succeeded') {
+      return this.recoverSucceededJob(request, digest, context, sourceArtifact, job, saved);
+    }
+
+    // A durable record plus artifacts is enough to finish a retry without invoking the writer.
+    if (saved?.derivativeArtifactId && saved.qcArtifactId) {
+      await this.verifyRecordArtifacts(saved, job);
+      try {
+        return await this.commitPersistedArtifacts(request, digest, saved, job);
+      } catch (error) {
+        await this.markReconciliation(request, digest, job, saved);
+        throw error;
+      }
+    }
+
+    // Unknown outcomes with no manifest-visible output cannot be distinguished from a lost
+    // immutable-store publication. Refuse to publish a second derivative under that job.
+    if (job.state === 'reconciliation-required' && !(await this.hasVisibleJobArtifacts(job.jobId))) {
+      throw new Error('COMPOSITION_RECONCILIATION_REQUIRED_NO_VISIBLE_ARTIFACTS');
+    }
+
+    if (!saved || saved.lifecycleStatus === 'queued' || saved.lifecycleStatus === 'running') {
+      await this.persistLifecycle(request, digest, job.jobId, 'running', saved);
+    }
+    let derivative: NativeArtifactMetadata | undefined;
+    let qcArtifact: NativeArtifactMetadata | undefined;
     try {
-      return await work;
+      const output = await this.dependencies.compose({
+        request,
+        sourceIdmlBytes: Buffer.from(context.sourceIdmlBytes),
+        articles: context.articles.map(({ article, sourceDocxBytes }) => ({ article, sourceDocxBytes: Buffer.from(sourceDocxBytes) })),
+      });
+      if (output.bytes.length === 0 || output.nativeLayoutVerified !== false || output.overset !== 'not-measured') {
+        throw new Error('COMPOSITION_OUTPUT_PROOF_CLASSIFICATION_INVALID');
+      }
+      const qc = output.structuralValidationReport;
+      if (output.classification !== 'structurally-composed' || !qc || qc.status !== 'passed' ||
+          qc.sourceSha256 !== request.idmlSourceSha256 || qc.outputSha256 !== sha256(output.bytes) ||
+          qc.sourceBytesPreserved !== true || qc.nativeLayoutVerified !== false ||
+          qc.unchangedEntryCount < 0 || !Number.isInteger(qc.unchangedEntryCount) ||
+          JSON.stringify(qc.verifiedStories) !== JSON.stringify(request.articles.map((article) => article.targetStoryId))) {
+        throw new Error(`COMPOSITION_QC_NOT_COMPLETE:${output.classification}`);
+      }
+
+      derivative = await this.getOrPutArtifact('derivative', request.projectId, sourceArtifact.artifactId, job.jobId, output.bytes);
+      await this.dependencies.fault?.('after-derivative');
+      const qcPayload = this.buildQc(request, digest, derivative.sha256, output);
+      qcArtifact = await this.getOrPutArtifact('report', request.projectId, sourceArtifact.artifactId, job.jobId, qcPayload);
+      await this.dependencies.fault?.('after-qc');
+
+      const pendingRecord = this.buildRecord(request, digest, job.jobId, 'artifacts-published', {
+        derivativeArtifactId: derivative.artifactId,
+        derivativeSha256: derivative.sha256,
+        qcArtifactId: qcArtifact.artifactId,
+        classification: output.classification,
+        warnings: output.warnings,
+      }, saved);
+      await this.dependencies.fault?.('before-pending-record');
+      this.dependencies.repository.saveIssueComposition(pendingRecord);
+      await this.dependencies.fault?.('after-pending-record');
+      await this.dependencies.fault?.('before-job-succeeded');
+      try {
+        job = await this.dependencies.jobs.transition(job.jobId, 'succeeded', {
+          resultArtifactIds: [derivative.artifactId, qcArtifact.artifactId],
+        });
+      } catch (error) {
+        const observed = await this.dependencies.jobs.get(job.jobId);
+        if (observed?.state === 'succeeded') {
+          await this.persistLifecycle(request, digest, job.jobId, 'reconciliation-required', pendingRecord);
+        } else {
+          await this.persistLifecycle(request, digest, job.jobId, 'reconciliation-required', pendingRecord);
+          if (observed?.state === 'running') {
+            try { await this.dependencies.jobs.transition(job.jobId, 'reconciliation-required'); } catch { /* outcome remains pending */ }
+          }
+        }
+        throw error;
+      }
+      await this.dependencies.fault?.('after-job-succeeded');
+      return this.completeRecord(request, digest, pendingRecord, job);
     } catch (error) {
-      this.inFlight.delete(requestDigest);
+      const observed = await this.dependencies.jobs.get(job.jobId).catch(() => null);
+      const currentRecord = this.findRecord(request.projectId, digest, job.jobId) ?? saved;
+      if (observed?.state !== 'succeeded' && observed?.state !== 'failed') {
+        await this.markReconciliation(request, digest, observed ?? job, currentRecord, derivative, qcArtifact);
+      } else if (observed?.state === 'succeeded' && currentRecord && currentRecord.lifecycleStatus !== 'completed') {
+        await this.markReconciliation(request, digest, observed, currentRecord, derivative, qcArtifact);
+      }
       throw error;
+    }
+  }
+
+  private async markReconciliation(request: IssueCompositionRequest, digest: string, job: NativeJobRecord,
+    currentRecord?: CompleteCompositionRecord, derivative?: NativeArtifactMetadata, qcArtifact?: NativeArtifactMetadata): Promise<void> {
+    const persisted = this.findRecord(request.projectId, digest, job.jobId) ?? currentRecord;
+    const visible = await this.dependencies.artifacts.list().catch(() => []);
+    const derivativeRecord = derivative ?? visible.find((item) => item.jobId === job.jobId && item.kind === 'derivative');
+    const qcRecord = qcArtifact ?? visible.find((item) => item.jobId === job.jobId && item.kind === 'report');
+    if (persisted?.lifecycleStatus !== 'completed') {
+      const candidate = this.buildRecord(request, digest, job.jobId, 'reconciliation-required', {
+        ...(derivativeRecord ? { derivativeArtifactId: derivativeRecord.artifactId, derivativeSha256: derivativeRecord.sha256 } : {}),
+        ...(qcRecord ? { qcArtifactId: qcRecord.artifactId } : {}),
+        ...(persisted?.classification ? { classification: persisted.classification } : {}),
+        warnings: persisted?.warnings ?? [],
+      }, persisted);
+      try { this.dependencies.repository.saveIssueComposition(candidate); } catch { /* preserve ambiguous durable outcome for restart inspection */ }
+    }
+    const current = await this.dependencies.jobs.get(job.jobId).catch(() => null);
+    if (current && (current.state === 'running' || current.state === 'unknown-outcome')) {
+      try { await this.dependencies.jobs.transition(current.jobId, 'reconciliation-required'); } catch { /* journal will be re-read on retry */ }
     }
   }
 
   private validate(request: IssueCompositionRequest, context: ResolvedIssueComposition): void {
-    const { project, sourceIdml, sourceIdmlBytes, sourceDocx, sourceDocxBytes, article, plan } = context;
+    const { project, sourceIdml, sourceIdmlBytes, articles, plan } = context;
     if (project.projectId !== request.projectId || project.isSampleData ||
-        sourceIdml.projectId !== project.projectId || sourceIdml.fileId !== request.sourceIdmlFileId ||
-        sourceIdml.kind !== 'idml' || sourceIdml.sha256 !== request.sourceIdmlSha256 ||
-        sourceDocx.projectId !== project.projectId || sourceDocx.fileId !== request.sourceDocxFileId ||
-        sourceDocx.kind !== 'docx' || sourceDocx.sha256 !== request.sourceDocxSha256 ||
-        article.articleId !== request.articleId || article.sourceFileId !== sourceDocx.fileId ||
-        article.sourceSha256 !== sourceDocx.sha256 || article.isSampleData ||
-        plan.projectId !== project.projectId || plan.planId !== request.issuePlanId ||
-        plan.version !== request.issuePlanVersion || plan.isSampleData) {
+        sourceIdml.projectId !== project.projectId || sourceIdml.fileId !== request.idmlSourceFileId ||
+        sourceIdml.kind !== 'idml' || sourceIdml.sha256 !== request.idmlSourceSha256 ||
+        sourceIdml.isSampleData ||
+        plan.projectId !== project.projectId || plan.planId !== request.planId || plan.version !== request.planVersion || plan.isSampleData ||
+        sourceIdml.status !== 'parsed' || sourceIdmlBytes.byteLength !== sourceIdml.sizeBytes || sha256(sourceIdmlBytes) !== sourceIdml.sha256) {
       throw new Error('COMPOSITION_SOURCE_OR_PLAN_IDENTITY_MISMATCH');
     }
-    if (sourceIdml.status !== 'parsed' || sourceDocx.status !== 'parsed') {
-      throw new Error('COMPOSITION_SOURCE_NOT_FULLY_PARSED');
+    const byId = new Map(articles.map((item) => [item.article.articleId, item]));
+    if (byId.size !== articles.length || articles.length !== request.articles.length) throw new Error('COMPOSITION_ARTICLE_SET_MISMATCH');
+    for (const requested of request.articles) {
+      const resolved = byId.get(requested.articleId);
+      const binding = plan.articles.find((item) => item.articleId === requested.articleId);
+      if (!resolved || !binding || !resolved.sourceDocx || !resolved.sourceDocxBytes ||
+          resolved.sourceDocx.fileId !== requested.docxFileId || resolved.sourceDocx.sha256 !== requested.docxSha256 ||
+          resolved.sourceDocx.projectId !== project.projectId || resolved.sourceDocx.kind !== 'docx' ||
+          resolved.sourceDocx.status !== 'parsed' || resolved.sourceDocx.isSampleData || resolved.article.isSampleData ||
+          resolved.article.sourceFileId !== requested.docxFileId || resolved.article.sourceSha256 !== requested.docxSha256 ||
+          resolved.sourceDocxBytes.byteLength !== resolved.sourceDocx.sizeBytes || sha256(resolved.sourceDocxBytes) !== requested.docxSha256 ||
+          binding.bindingStatus !== 'confirmed' || binding.targetIssueFileId !== sourceIdml.fileId || binding.targetStoryId !== requested.targetStoryId) {
+        throw new Error('COMPOSITION_ARTICLE_OR_BINDING_IDENTITY_MISMATCH');
+      }
+      if (resolved.article.segments.length !== requested.blocks.length || requested.blocks.some((block, index) => {
+        const segment = resolved.article.segments[index];
+        return !segment || block.orderIndex !== index || block.sourceBlockId !== segment.sourceBlockId ||
+          block.role !== segment.role || block.preservationStatus !== segment.preservationStatus;
+      })) throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
+      const fidelity = buildDocxFidelityLedger(resolved.article);
+      if (fidelity.entries.some((entry) => entry.classification !== 'preserved-text')) {
+        throw new Error(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
+      }
+      const roleFormatting = new Map<string, string>();
+      for (const segment of resolved.article.segments) {
+        const formatting = segment.inlineFormatting;
+        const paragraphFormatting = segment.paragraphFormatting;
+        if (formatting.isPartialRunFormatting || formatting.hasLinks || formatting.hasFootnoteRefs ||
+            segment.revisions.length > 0 || segment.tableMetadata || segment.role === 'table' || segment.role === 'unsupported') {
+          throw new Error(`COMPOSITION_DOCX_FORMAT_OR_REVISION_UNSUPPORTED:${requested.articleId}:${segment.sourceBlockId}`);
+        }
+        const emphasis = JSON.stringify({ bold: formatting.hasBold || Boolean(paragraphFormatting?.hasParagraphDefaultBold),
+          italic: formatting.hasItalic || Boolean(paragraphFormatting?.hasParagraphDefaultItalic), underline: formatting.hasUnderline });
+        const prior = roleFormatting.get(segment.role);
+        if (prior !== undefined && prior !== emphasis) {
+          throw new Error(`COMPOSITION_ROLE_FORMATTING_AMBIGUOUS:${requested.articleId}:${segment.role}`);
+        }
+        roleFormatting.set(segment.role, emphasis);
+        const mapping = requested.roleStyleMappings.find((item) => item.role === segment.role);
+        if (!mapping?.paragraphStyleId) throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${requested.articleId}:${segment.role}`);
+        const needsCharacterStyle = formatting.hasBold || formatting.hasItalic || formatting.hasUnderline ||
+          Boolean(paragraphFormatting?.hasParagraphDefaultBold || paragraphFormatting?.hasParagraphDefaultItalic);
+        if (needsCharacterStyle && !mapping.characterStyleId) {
+          throw new Error(`COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`);
+        }
+      }
     }
-    if (sourceIdmlBytes.byteLength !== sourceIdml.sizeBytes || sha256(sourceIdmlBytes) !== sourceIdml.sha256 ||
-        sourceDocxBytes.byteLength !== sourceDocx.sizeBytes || sha256(sourceDocxBytes) !== sourceDocx.sha256) {
-      throw new Error('COMPOSITION_SOURCE_BYTES_FINGERPRINT_MISMATCH');
-    }
-    const binding = plan.articles.find((item) => item.articleId === article.articleId);
-    if (!request.confirmed || !binding || binding.bindingStatus !== 'confirmed' ||
-        binding.targetIssueFileId !== sourceIdml.fileId || binding.targetStoryId !== request.targetStoryId) {
-      throw new Error('COMPOSITION_BINDING_OR_CONFIRMATION_INVALID');
-    }
-
-    const segments = article.segments;
-    const accounting = request.blockAccounting.filter((item) => item.articleId === article.articleId);
-    if (accounting.length !== segments.length || segments.some((segment, index) => {
-      const item = accounting[index];
-      const styleMapping = request.styleMappings.find((mapping) => mapping.editorialRole === segment.role);
-      const hasWholeBlockCharacterStyle = segment.inlineFormatting.hasBold || segment.inlineFormatting.hasItalic || segment.inlineFormatting.hasUnderline ||
-        segment.paragraphFormatting?.hasParagraphDefaultBold || segment.paragraphFormatting?.hasParagraphDefaultItalic;
-      return !item || item.sourceFileId !== sourceDocx.fileId || item.sourceSha256 !== sourceDocx.sha256 ||
-        item.sourceBlockId !== segment.sourceBlockId ||
-        item.disposition !== 'placed' || item.targetStoryId !== request.targetStoryId ||
-        segment.preservationStatus !== 'preserved' || segment.unsupportedFormattingFlags.length > 0 ||
-        segment.role === 'table' || segment.role === 'footnote' || segment.role === 'unsupported' ||
-        segment.inlineFormatting.isPartialRunFormatting || segment.inlineFormatting.hasLinks || segment.inlineFormatting.hasFootnoteRefs ||
-        (hasWholeBlockCharacterStyle && !styleMapping?.characterStyleId) || !styleMapping;
-    })) {
-      throw new Error('COMPOSITION_BLOCK_ACCOUNTING_MISMATCH');
-    }
-    if (request.blockAccounting.some((item) => item.articleId !== article.articleId)) {
-      throw new Error('COMPOSITION_BLOCK_ACCOUNTING_EXTRA_ARTICLE');
-    }
-    if (request.styleMappings.length === 0) throw new Error('COMPOSITION_STYLE_MAPPING_REQUIRED');
   }
 
-  private async ensureSourceArtifact(
-    projectId: string,
-    bytes: Buffer,
-    expectedSha256: string
-  ): Promise<NativeArtifactMetadata> {
-    const existing = (await this.dependencies.artifacts.list()).find((artifact) =>
-      artifact.kind === 'source' && artifact.projectId === projectId && artifact.sha256 === expectedSha256
-    );
-    const artifact = existing ?? await this.dependencies.artifacts.putSource({ projectId, bytes: Buffer.from(bytes) });
-    if (artifact.sha256 !== expectedSha256 || artifact.sizeBytes !== bytes.byteLength) {
-      throw new Error('COMPOSITION_SOURCE_ARTIFACT_IDENTITY_MISMATCH');
+  private async ensureSourceArtifact(request: IssueCompositionRequest, context: ResolvedIssueComposition): Promise<NativeArtifactMetadata> {
+    const list = await this.dependencies.artifacts.list();
+    const existing = list.find((artifact) => artifact.kind === 'source' && artifact.projectId === request.projectId && artifact.sha256 === request.idmlSourceSha256);
+    const source = existing ?? await this.dependencies.artifacts.putSource({ projectId: request.projectId, bytes: Buffer.from(context.sourceIdmlBytes) });
+    const read = await this.dependencies.artifacts.read(source.artifactId);
+    if (source.sha256 !== request.idmlSourceSha256 || source.sizeBytes !== context.sourceIdmlBytes.length || !read.equals(context.sourceIdmlBytes)) {
+      throw new Error('COMPOSITION_SOURCE_ARTIFACT_INTEGRITY_FAILURE');
     }
+    return source;
+  }
+
+  private async getOrPutArtifact(kind: 'derivative' | 'report', projectId: string, sourceArtifactId: string, jobId: string, bytes: Buffer): Promise<NativeArtifactMetadata> {
+    const digest = sha256(bytes);
+    const entries = await this.dependencies.artifacts.list();
+    const byJob = entries.filter((item) => item.jobId === jobId && item.projectId === projectId && item.kind === kind);
+    if (byJob.length > 1) throw new Error('COMPOSITION_DUPLICATE_ARTIFACTS_REQUIRE_RECONCILIATION');
+    const existing = byJob.find((item) => item.sha256 === digest && item.sourceArtifactId === sourceArtifactId);
+    if (existing) {
+      if (!(await this.dependencies.artifacts.read(existing.artifactId)).equals(bytes)) throw new Error('COMPOSITION_ARTIFACT_CONTENT_MISMATCH');
+      return existing;
+    }
+    if (byJob.length) throw new Error('COMPOSITION_JOB_ARTIFACT_IDENTITY_CONFLICT');
+    const artifact = kind === 'derivative'
+      ? await this.dependencies.artifacts.putDerivative({ projectId, sourceArtifactId, jobId, bytes: Buffer.from(bytes), validationStatus: 'structural' })
+      : await this.dependencies.artifacts.putReport({ projectId, sourceArtifactId, jobId, bytes: Buffer.from(bytes) });
+    if (artifact.sha256 !== digest || artifact.sizeBytes !== bytes.length ||
+        !(await this.dependencies.artifacts.read(artifact.artifactId)).equals(bytes)) throw new Error('COMPOSITION_ARTIFACT_INTEGRITY_FAILURE');
     return artifact;
   }
 
-  private async composeAndPersist(
-    request: IssueCompositionRequest,
-    context: ResolvedIssueComposition,
-    requestDigest: string
-  ): Promise<IssueCompositionRecord> {
-    const output = await this.dependencies.compose({
-      request,
-      sourceIdmlBytes: Buffer.from(context.sourceIdmlBytes),
-      sourceDocxBytes: Buffer.from(context.sourceDocxBytes),
-      article: context.article,
-    });
-    if (output.nativeLayoutVerified !== false || output.overset !== 'not-measured' || output.bytes.length === 0) {
-      throw new Error('COMPOSITION_OUTPUT_PROOF_CLASSIFICATION_INVALID');
-    }
-    const sourceArtifact = await this.ensureSourceArtifact(
-      request.projectId, context.sourceIdmlBytes, request.sourceIdmlSha256
-    );
-    let job = this.dependencies.jobs ? await this.dependencies.jobs.create({
-      projectId: request.projectId,
-      idempotencyKey: request.idempotencyKey,
-      requestDigest,
-      mode: 'compose-idml',
-      documentId: request.sourceIdmlFileId,
-      sourceArtifactId: sourceArtifact.artifactId,
-      sourceSha256: sourceArtifact.sha256,
-      issuePlanId: request.issuePlanId,
-      issuePlanVersion: request.issuePlanVersion,
-    }) : undefined;
-    if (job && job.state === 'queued') job = await this.dependencies.jobs!.transition(job.jobId, 'running');
-    else if (job && job.state !== 'running') throw new Error('COMPOSITION_JOB_NOT_RESTARTABLE');
-    const lineageId = job?.jobId ?? `composition-${requestDigest}`;
-    try {
-    const derivative = await this.dependencies.artifacts.putDerivative({
-      projectId: request.projectId,
-      sourceArtifactId: sourceArtifact.artifactId,
-      jobId: lineageId,
-      bytes: Buffer.from(output.bytes),
-      validationStatus: 'structural',
-    });
-    const classification = request.blockAccounting.some((block) => block.disposition !== 'placed')
-      ? 'composition-incomplete' : 'structurally-composed';
-    const qcPayload = Buffer.from(JSON.stringify({
-      schemaVersion: '1.0.0',
-      kind: 'editable-idml-structural-qc',
-      classification,
-      requestDigest,
-      projectId: request.projectId,
-      issuePlanId: request.issuePlanId,
-      issuePlanVersion: request.issuePlanVersion,
-      sourceIdmlFileId: request.sourceIdmlFileId,
-      sourceIdmlSha256: request.sourceIdmlSha256,
-      sourceDocxFileId: request.sourceDocxFileId,
-      sourceDocxSha256: request.sourceDocxSha256,
-      articleId: request.articleId,
-      targetStoryId: request.targetStoryId,
-      sourceBlockPlacementLedger: request.blockAccounting,
-      derivativeSha256: derivative.sha256,
-      warnings: output.warnings,
-      overset: 'not-measured',
-      nativeLayoutVerified: false,
-      nativeCompatibility: 'NOT TESTED',
+  private buildQc(request: IssueCompositionRequest, digest: string, derivativeSha256: string, output: IssueCompositionOutput): Buffer {
+    return Buffer.from(JSON.stringify({
+      schemaVersion: '1.0.0', kind: 'editable-idml-structural-qc', classification: output.classification,
+      requestDigest: digest, projectId: request.projectId, planId: request.planId, planVersion: request.planVersion,
+      idmlSourceFileId: request.idmlSourceFileId, idmlSourceSha256: request.idmlSourceSha256,
+      articles: request.articles, derivativeSha256, warnings: output.warnings,
+      structuralValidationReport: output.structuralValidationReport,
+      overset: 'not-measured', nativeLayoutVerified: false, nativeCompatibility: 'NOT TESTED',
     }, null, 2));
-    const qcArtifact = await this.dependencies.artifacts.putReport({
-      projectId: request.projectId,
-      sourceArtifactId: sourceArtifact.artifactId,
-      jobId: lineageId,
-      bytes: qcPayload,
+  }
+
+  private async persistLifecycle(request: IssueCompositionRequest, digest: string, jobId: string,
+    lifecycleStatus: CompleteCompositionRecord['lifecycleStatus'], existing?: CompleteCompositionRecord): Promise<void> {
+    const record = this.buildRecord(request, digest, jobId, lifecycleStatus, {
+      ...(existing?.derivativeArtifactId ? { derivativeArtifactId: existing.derivativeArtifactId, derivativeSha256: existing.derivativeSha256 } : {}),
+      ...(existing?.qcArtifactId ? { qcArtifactId: existing.qcArtifactId } : {}),
+      ...(existing?.classification ? { classification: existing.classification } : {}),
+      warnings: existing?.warnings ?? [],
+    }, existing);
+    this.dependencies.repository.saveIssueComposition(record);
+  }
+
+  private buildRecord(request: IssueCompositionRequest, digest: string, jobId: string,
+    lifecycleStatus: CompleteCompositionRecord['lifecycleStatus'], fields: {
+      derivativeArtifactId?: string; derivativeSha256?: string; qcArtifactId?: string;
+      classification?: CompleteCompositionRecord['classification']; warnings: string[];
+    }, existing?: CompleteCompositionRecord): CompleteCompositionRecord {
+    const now = (this.dependencies.now?.() ?? new Date()).toISOString();
+    return IssueCompositionRecordV2Schema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      compositionId: existing?.compositionId ?? `composition-${jobId}`,
+      jobId, projectId: request.projectId, planId: request.planId, planVersion: request.planVersion,
+      idmlSourceFileId: request.idmlSourceFileId, idmlSourceSha256: request.idmlSourceSha256,
+      articles: request.articles.map((article) => ({
+        articleId: article.articleId, docxFileId: article.docxFileId, docxSha256: article.docxSha256,
+        targetStoryId: article.targetStoryId, blocks: article.blocks,
+      })),
+      requestDigest: digest, lifecycleStatus,
+      ...(fields.derivativeArtifactId ? { derivativeArtifactId: fields.derivativeArtifactId } : {}),
+      ...(fields.derivativeSha256 ? { derivativeSha256: fields.derivativeSha256 } : {}),
+      ...(fields.qcArtifactId ? { qcArtifactId: fields.qcArtifactId } : {}),
+      ...(fields.classification ? { classification: fields.classification } : {}),
+      warnings: [...fields.warnings], overset: 'not-measured', nativeLayoutVerified: false,
+      createdAt: existing?.createdAt ?? now, updatedAt: now,
     });
-    const record: IssueCompositionRecord = {
-      schemaVersion: '1.0.0',
-      compositionId: `composition-${randomUUID()}`,
-      jobId: job?.jobId ?? lineageId,
-      projectId: request.projectId,
-      issuePlanId: request.issuePlanId,
-      issuePlanVersion: request.issuePlanVersion,
-      sourceIdmlFileId: request.sourceIdmlFileId,
-      sourceIdmlSha256: request.sourceIdmlSha256,
-      articleId: request.articleId,
-      sourceDocxFileId: request.sourceDocxFileId,
-      sourceDocxSha256: request.sourceDocxSha256,
-      targetStoryId: request.targetStoryId,
-      derivativeArtifactId: derivative.artifactId,
-      derivativeSha256: derivative.sha256,
-      qcArtifactId: qcArtifact.artifactId,
-      requestDigest,
-      classification,
-      blockAccounting: request.blockAccounting,
-      warnings: [...output.warnings],
-      overset: 'not-measured',
-      nativeLayoutVerified: false,
-      createdAt: (this.dependencies.now?.() ?? new Date()).toISOString(),
-    };
-    const parsedRecord = IssueCompositionRecordSchema.parse(record);
-    this.dependencies.repository.saveIssueComposition(parsedRecord);
-    if (job) await this.dependencies.jobs!.transition(job.jobId, 'succeeded', { resultArtifactIds: [derivative.artifactId, qcArtifact.artifactId] });
-    return parsedRecord;
-    } catch (error) {
-      if (job?.state === 'running') {
-        try { await this.dependencies.jobs!.transition(job.jobId, 'failed', { failureCode: 'COMPOSITION_PERSISTENCE_OR_ARTIFACT_FAILURE' }); }
-        catch { /* Keep the original failure; job store itself will retain any poisoned-write evidence. */ }
-      }
-      throw error;
+  }
+
+  private findRecord(projectId: string, digest: string, jobId: string): CompleteCompositionRecord | undefined {
+    const record = this.dependencies.repository.findCompositionByJobId(jobId) ??
+      this.dependencies.repository.findCompositionByRequestDigest(projectId, digest);
+    if (!record || !('lifecycleStatus' in record)) return undefined;
+    return IssueCompositionRecordV2Schema.parse(record);
+  }
+
+  private async verifyRecordArtifacts(record: CompleteCompositionRecord, job: NativeJobRecord): Promise<void> {
+    if (!record.derivativeArtifactId || !record.derivativeSha256 || !record.qcArtifactId) {
+      throw new Error('COMPOSITION_RECORD_ARTIFACTS_INCOMPLETE');
     }
+    const derivative = await this.dependencies.artifacts.list().then((items) => items.find((item) => item.artifactId === record.derivativeArtifactId));
+    const qc = await this.dependencies.artifacts.list().then((items) => items.find((item) => item.artifactId === record.qcArtifactId));
+    if (!derivative || !qc || derivative.kind !== 'derivative' || qc.kind !== 'report' ||
+        derivative.projectId !== record.projectId || qc.projectId !== record.projectId ||
+        derivative.sourceArtifactId !== job.sourceArtifactId || qc.sourceArtifactId !== job.sourceArtifactId ||
+        derivative.jobId !== job.jobId || qc.jobId !== job.jobId ||
+        derivative.validationStatus !== 'structural' || qc.validationStatus !== 'structural' ||
+        derivative.sha256 !== record.derivativeSha256 || !job.resultArtifactIds?.includes(derivative.artifactId) && job.state === 'succeeded' ||
+        !job.resultArtifactIds?.includes(qc.artifactId) && job.state === 'succeeded' ||
+        job.state === 'succeeded' && (job.resultArtifactIds?.length !== 2 || new Set(job.resultArtifactIds).size !== 2)) {
+      throw new Error('COMPOSITION_ARTIFACT_JOB_LINEAGE_MISMATCH');
+    }
+    const derivativeBytes = await this.dependencies.artifacts.read(derivative.artifactId);
+    const qcBytes = await this.dependencies.artifacts.read(qc.artifactId);
+    if (sha256(derivativeBytes) !== record.derivativeSha256 || sha256(qcBytes) !== qc.sha256) {
+      throw new Error('COMPOSITION_ARTIFACT_REOPEN_INTEGRITY_FAILURE');
+    }
+    let report: unknown;
+    try { report = JSON.parse(qcBytes.toString('utf8')); }
+    catch { throw new Error('COMPOSITION_QC_REPORT_INVALID'); }
+    if (!report || typeof report !== 'object' ||
+        (report as Record<string, unknown>).classification !== 'structurally-composed' ||
+        (report as Record<string, unknown>).requestDigest !== record.requestDigest ||
+        (report as Record<string, unknown>).derivativeSha256 !== record.derivativeSha256 ||
+        (report as Record<string, unknown>).nativeLayoutVerified !== false ||
+        (report as Record<string, unknown>).overset !== 'not-measured' ||
+        (report as Record<string, unknown>).projectId !== record.projectId ||
+        (report as Record<string, unknown>).planId !== record.planId ||
+        (report as Record<string, unknown>).planVersion !== record.planVersion ||
+        (report as Record<string, unknown>).idmlSourceFileId !== record.idmlSourceFileId ||
+        (report as Record<string, unknown>).idmlSourceSha256 !== record.idmlSourceSha256) {
+      throw new Error('COMPOSITION_QC_REPORT_IDENTITY_MISMATCH');
+    }
+    const qcArticles = (report as Record<string, unknown>).articles;
+    if (!Array.isArray(qcArticles) || qcArticles.length !== record.articles.length || record.articles.some((article, index) => {
+      const reported = qcArticles[index] as Record<string, unknown> | undefined;
+      return !reported || reported.articleId !== article.articleId || reported.docxFileId !== article.docxFileId ||
+        reported.docxSha256 !== article.docxSha256 || reported.targetStoryId !== article.targetStoryId ||
+        JSON.stringify(reported.blocks) !== JSON.stringify(article.blocks);
+    })) throw new Error('COMPOSITION_QC_ARTICLE_IDENTITY_MISMATCH');
+  }
+
+  private async hasVisibleJobArtifacts(jobId: string): Promise<boolean> {
+    return (await this.dependencies.artifacts.list()).some((item) => item.jobId === jobId && (item.kind === 'derivative' || item.kind === 'report'));
+  }
+
+  private async recoverSucceededJob(request: IssueCompositionRequest, digest: string, context: ResolvedIssueComposition,
+    sourceArtifact: NativeArtifactMetadata, job: NativeJobRecord, record?: CompleteCompositionRecord): Promise<CompleteCompositionRecord> {
+    if (record?.derivativeArtifactId && record.qcArtifactId) {
+      await this.verifyRecordArtifacts(record, job);
+      return this.completeRecord(request, digest, record, job);
+    }
+    const resultIds = job.resultArtifactIds ?? [];
+    const available = await this.dependencies.artifacts.list();
+    const derivative = available.find((item) => resultIds.includes(item.artifactId) && item.kind === 'derivative');
+    const qc = available.find((item) => resultIds.includes(item.artifactId) && item.kind === 'report');
+    if (!derivative || !qc) throw new Error('COMPOSITION_SUCCEEDED_JOB_ARTIFACTS_MISSING');
+    const [derivativeBytes, qcBytes] = await Promise.all([
+      this.dependencies.artifacts.read(derivative.artifactId), this.dependencies.artifacts.read(qc.artifactId),
+    ]);
+    const report = JSON.parse(qcBytes.toString('utf8')) as { classification?: CompleteCompositionRecord['classification']; warnings?: string[] };
+    const pending = this.buildRecord(request, digest, job.jobId, 'artifacts-published', {
+      derivativeArtifactId: derivative.artifactId, derivativeSha256: sha256(derivativeBytes), qcArtifactId: qc.artifactId,
+      classification: report.classification, warnings: report.warnings ?? [],
+    }, record);
+    this.dependencies.repository.saveIssueComposition(pending);
+    await this.verifyRecordArtifacts(pending, job);
+    return this.completeRecord(request, digest, pending, job);
+  }
+
+  private async commitPersistedArtifacts(request: IssueCompositionRequest, digest: string, record: CompleteCompositionRecord,
+    job: NativeJobRecord): Promise<CompleteCompositionRecord> {
+    await this.verifyRecordArtifacts(record, job);
+    if (job.state !== 'succeeded') {
+      await this.dependencies.fault?.('before-job-succeeded');
+      const next = await this.dependencies.jobs.transition(job.jobId, 'succeeded', {
+        resultArtifactIds: [record.derivativeArtifactId!, record.qcArtifactId!],
+      });
+      await this.dependencies.fault?.('after-job-succeeded');
+      return this.completeRecord(request, digest, record, next);
+    }
+    return this.completeRecord(request, digest, record, job);
+  }
+
+  private async completeRecord(request: IssueCompositionRequest, digest: string, record: CompleteCompositionRecord,
+    job: NativeJobRecord): Promise<CompleteCompositionRecord> {
+    if (job.state !== 'succeeded') throw new Error('COMPOSITION_JOB_NOT_SUCCEEDED');
+    await this.verifyRecordArtifacts(record, job);
+    const completed = this.buildRecord(request, digest, job.jobId, 'completed', {
+      derivativeArtifactId: record.derivativeArtifactId,
+      derivativeSha256: record.derivativeSha256,
+      qcArtifactId: record.qcArtifactId,
+      classification: 'structurally-composed',
+      warnings: record.warnings,
+    }, record);
+    await this.dependencies.fault?.('before-completed-record');
+    this.dependencies.repository.saveIssueComposition(completed);
+    await this.dependencies.fault?.('after-completed-record');
+    const final = this.findRecord(request.projectId, digest, job.jobId) ?? completed;
+    if (!isIssueCompositionRecordComplete(final)) throw new Error('COMPOSITION_COMPLETED_RECORD_VALIDATION_FAILURE');
+    return final as CompleteCompositionRecord;
   }
 }
