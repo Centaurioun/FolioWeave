@@ -40,6 +40,8 @@ import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
 import { TrustedNativeCatalog } from './src/server/trusted-native-catalog.ts';
 import { runSyntheticReadinessWorker } from './packages/native-bridge/src/synthetic-readiness-worker.ts';
+import { NativeHostChannelService, MAX_CHANNEL_REPORT_BYTES } from './src/server/native-channel-service.ts';
+import { isLoopbackHostAndOrigin } from './src/server/strict-json-object.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -60,6 +62,8 @@ export interface AppServerOptions {
   materializationWorkspace?: string;
   dataRoot?: string;
   readinessSnapshotLookup?: typeof projectRepository.getWorkspaceSnapshot;
+  /** Synthetic test seam only. Production startServer intentionally leaves the UXP channel disabled. */
+  nativeChannelEnabled?: boolean;
   now?: () => number;
 }
 
@@ -182,9 +186,91 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
   const materializationWorkspace = path.resolve(options.materializationWorkspace ?? path.join(dataRoot, 'native-materializations'));
   const materializer = new NativeDerivativeMaterializer(materializationWorkspace, artifactStore, jobStore, artifactStore);
+  const nativeChannel = new NativeHostChannelService({
+    artifacts: artifactStore,
+    jobs: jobStore,
+    lookupCurrent: async (projectId) => {
+      const snapshot = (options.readinessSnapshotLookup ?? projectRepository.getWorkspaceSnapshot.bind(projectRepository))(projectId);
+      return snapshot ? { project: snapshot.project, files: snapshot.files, plans: snapshot.issuePlans } : null;
+    },
+    materializationWorkspace,
+    now: options.now,
+  });
 
   const app = express();
+  app.post('/api/native-channel/report', express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }), async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false, nativeCommandDispatches: 0 as const };
+    if (options.nativeChannelEnabled !== true) return res.status(404).json({ error: 'NATIVE_CHANNEL_DISABLED', ...disabled });
+    if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_HOST_ORIGIN_REQUIRED', ...disabled });
+    if (!req.is('application/json')) return res.status(415).json({ error: 'NATIVE_CHANNEL_JSON_REQUIRED', ...disabled });
+    const authorization = req.get('authorization');
+    const bearer = authorization && /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authorization)?.[1];
+    const rawBody = Buffer.isBuffer(req.body) ? req.body as Buffer : Buffer.alloc(0);
+    try {
+      const result = await nativeChannel.accept(bearer, rawBody);
+      if (result.status === 'accepted-untrusted') return res.status(200).json({ ...result, ...disabled });
+      return res.status(409).json({ error: 'NATIVE_CHANNEL_REPORT_REFUSED', reason: result.reason, ...disabled });
+    } catch {
+      return res.status(409).json({ error: 'NATIVE_CHANNEL_REPORT_REFUSED', reason: 'channel-session-unavailable', ...disabled });
+    }
+  });
   app.use(express.json({ limit: '5mb' }));
+
+  const channelIssueAttempts = new Map<string, { startedAt: number; count: number }>();
+  app.post('/api/native-channel/sessions', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
+    if (options.nativeChannelEnabled !== true) return res.status(404).json({ error: 'NATIVE_CHANNEL_DISABLED', ...disabled });
+    if (!hasSameOriginLoopbackRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
+    const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
+    if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length !== 1 || typeof req.body.jobId !== 'string') {
+      return res.status(400).json({ error: 'READINESS_JOB_ID_REQUIRED', ...disabled });
+    }
+    const now = (options.now ?? Date.now)();
+    const attempt = channelIssueAttempts.get(identity.actorId);
+    if (!attempt || now - attempt.startedAt >= 60_000) channelIssueAttempts.set(identity.actorId, { startedAt: now, count: 1 });
+    else if (attempt.count >= 5) return res.status(429).json({ error: 'CHANNEL_PAIRING_RATE_LIMITED', ...disabled });
+    else attempt.count += 1;
+    void nativeChannel.issue(req.body.jobId).then((ticket) => res.status(201).json({
+      ticket,
+      classification: 'owner-issued-one-use-channel-ticket',
+      identityClaim: 'configured-local-secret-possession-only',
+      nativeInspectionAvailable: false,
+      nativeMutationEnabled: false,
+      nativeProofAllowed: false,
+    })).catch(() => res.status(409).json({ error: 'NATIVE_CHANNEL_SESSION_REFUSED', ...disabled }));
+  });
+
+  app.post('/api/native-channel/sessions/:sessionId/revoke', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
+    if (options.nativeChannelEnabled !== true) return res.status(404).json({ error: 'NATIVE_CHANNEL_DISABLED', ...disabled });
+    if (!hasSameOriginLoopbackRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
+    const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
+    if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
+    const jobId = req.body?.jobId;
+    try {
+      const revoked = await nativeChannel.revoke(jobId, req.params.sessionId);
+      return revoked ? res.json({ revoked: true, ...disabled }) : res.status(409).json({ error: 'CHANNEL_SESSION_NOT_REVOCABLE', ...disabled });
+    } catch {
+      return res.status(409).json({ error: 'CHANNEL_SESSION_NOT_REVOCABLE', ...disabled });
+    }
+  });
+
+  app.get('/api/native-channel/sessions/:jobId', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
+    if (options.nativeChannelEnabled !== true) return res.status(404).json({ error: 'NATIVE_CHANNEL_DISABLED', ...disabled });
+    if (!hasSameOriginLoopbackRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
+    const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
+    if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
+    const job = await jobStore.get(req.params.jobId);
+    if (!job?.hostChannelSession) return res.status(404).json({ error: 'CHANNEL_SESSION_NOT_FOUND', ...disabled });
+    const { sessionId, requestId, phase, issuedAt, expiresAt, updatedAt, responseDigest } = job.hostChannelSession;
+    return res.json({ session: { sessionId, requestId, phase, issuedAt, expiresAt, updatedAt, responseDigest }, ...disabled });
+  });
 
   // Synthetic readiness only. The route resolves IDs through current application state,
   // requires a paired same-origin loopback session, and never enables native inspection or mutation.
