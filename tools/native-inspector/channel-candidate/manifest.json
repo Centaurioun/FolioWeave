@@ -3,11 +3,18 @@
   "id": "com.folioweave.native-host-channel-candidate",
   "name": "FolioWeave Native Host Channel Candidate",
   "version": "0.1.0",
-  "main": "main.js",
+  "main": "index.html",
   "host": {
     "app": "ID",
     "minVersion": "18.5.0"
   },
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "nativeHostChannelPanel",
+      "label": { "default": "Native Host Channel" }
+    }
+  ],
   "requiredPermissions": {
     "network": {
       "domains": ["http://127.0.0.1:3000"]

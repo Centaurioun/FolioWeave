@@ -12,27 +12,27 @@ const source = readFileSync(join(root, 'tools/native-inspector/channel-candidate
 function setup(documents: unknown[], host = { name: 'InDesign', version: '21.0.0' }, versions = { uxp: '8.0.0' }) {
   const elements: Record<string, any> = {};
   for (const id of ['ticket', 'send', 'status']) elements[id] = { value: '', textContent: '', disabled: false, handlers: {}, addEventListener(event: string, handler: Function) { this.handlers[event] = handler; } };
-  let commands: Record<string, Function> = {};
+  let panels: Record<string, any> = {};
   const calls: unknown[] = [];
   const app = { documents: { get length() { return documents.length; }, item(index: number) { return documents[index]; } } };
   const sandbox = {
     document: { getElementById(id: string) { return elements[id]; } },
     require(specifier: string) {
       if (specifier === 'indesign') return { app };
-      if (specifier === 'uxp') return { entrypoints: { setup(config: any) { commands = config.commands; } }, host, versions };
+      if (specifier === 'uxp') return { entrypoints: { setup(config: any) { panels = config.panels; } }, host, versions };
       throw new Error(`Unapproved module: ${specifier}`);
     },
     fetch: (...args: unknown[]) => { calls.push(args); return Promise.resolve({ ok: true, status: 200, json: async () => ({ accepted: true }) }); },
     Promise, JSON, String, Number, Object, Array, RegExp, Error, Date, Math,
   };
   runInNewContext(source, sandbox, { timeout: 1000 });
-  return { elements, commands, calls };
+  return { elements, panels, calls };
 }
 
 function ticket() {
   return {
     protocolVersion: 'folio-native-host-channel-v1', sessionId: 's1', requestId: 'r1', nonce: 'n1',
-    targetScopeDigest: 'scope-sha256', pluginSha256: 'plugin-sha256', capabilities: ['read-document-identity'],
+    targetScopeDigest: 'scope-sha256', pluginSha256: 'plugin-sha256', capabilities: ['read-document-identity', 'read-document-state'],
     issuedAt: '2026-10-24T14:00:00Z', expiresAt: '2026-10-24T15:00:00Z', credential: 'opaque-credential',
     target: { projectId: 'p1', fileId: 'f1', sourceArtifactId: 'a1', sourceSha256: 'source-sha256', derivativeArtifactId: 'd1', derivativeSha256: 'derivative-sha256', jobId: 'j1', issuePlanId: 'ip1', issuePlanVersion: 2, issuePlanDigest: 'plan-sha256', materializationId: 'm1', expectedPath: '/derivative.idml' },
   };
@@ -41,6 +41,11 @@ function ticket() {
 test('manifest is InDesign only with exactly one fixed loopback network permission', () => {
   assert.equal(manifest.manifestVersion, 5);
   assert.deepEqual(manifest.host, { app: 'ID', minVersion: '18.5.0' });
+  assert.equal(manifest.main, 'index.html');
+  assert.deepEqual(manifest.entrypoints, [{ type: 'panel', id: 'nativeHostChannelPanel', label: { default: 'Native Host Channel' } }]);
+  assert.match(source, /entrypoints\.setup\s*\(\s*\{\s*panels\s*:/);
+  assert.match(source, /nativeHostChannelPanel\s*:\s*\{\s*create\s*\(rootNode\)/);
+  assert.match(html, /<script src="main\.js"><\/script>/);
   assert.deepEqual(manifest.requiredPermissions?.network?.domains, ['http://127.0.0.1:3000']);
   assert.deepEqual(Object.keys(manifest.requiredPermissions).sort(), ['network']);
 });
@@ -54,6 +59,8 @@ test('panel requires an explicit action and bounds pasted ticket input', () => {
 
 test('no request is made on load; one valid click sends one fixed authenticated POST and claims an untrusted report', async () => {
   const context = setup([{ id: 27, fullName: '/derivative.idml', filePath: '/derivative.idml', saved: true, modified: false }]);
+  assert.equal(context.calls.length, 0);
+  context.panels.nativeHostChannelPanel.create({ getElementById(id: string) { return context.elements[id]; } });
   assert.equal(context.calls.length, 0);
   context.elements.ticket.value = JSON.stringify(ticket());
   context.elements.send.handlers.click();
@@ -77,6 +84,7 @@ test('no request is made on load; one valid click sends one fixed authenticated 
 
 test('invalid ticket and second click never cause extra requests', async () => {
   const context = setup([]);
+  context.panels.nativeHostChannelPanel.create({ getElementById(id: string) { return context.elements[id]; } });
   context.elements.ticket.value = '{"protocolVersion":"wrong"}';
   context.elements.send.handlers.click();
   context.elements.ticket.value = JSON.stringify(ticket());

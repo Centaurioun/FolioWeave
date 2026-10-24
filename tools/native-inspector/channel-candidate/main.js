@@ -1,13 +1,14 @@
 'use strict';
 
 const { app } = require('indesign');
-const { host, versions } = require('uxp');
+const { entrypoints, host, versions } = require('uxp');
 
 const ENDPOINT = 'http://127.0.0.1:3000/api/native-channel/report';
 const MAX_TICKET_CHARS = 16384;
 const MAX_REPORT_CHARS = 32768;
 const MAX_FIELD_CHARS = 2048;
 let requestStarted = false;
+let panelRoot = null;
 
 function boundedText(value) {
   if (value === undefined || value === null) return null;
@@ -37,7 +38,7 @@ function validTicket(ticket) {
   for (const key of ['sessionId', 'requestId', 'nonce', 'targetScopeDigest', 'pluginSha256', 'issuedAt', 'expiresAt', 'credential']) {
     if (!validText(ticket[key])) return false;
   }
-  if (!Array.isArray(ticket.capabilities) || ticket.capabilities.length !== 1 || ticket.capabilities[0] !== 'read-document-identity') return false;
+  if (!Array.isArray(ticket.capabilities) || ticket.capabilities.length !== 2 || ticket.capabilities[0] !== 'read-document-identity' || ticket.capabilities[1] !== 'read-document-state') return false;
   for (const key of targetKeys) {
     if (key === 'issuePlanVersion') {
       if (!Number.isSafeInteger(ticket.target[key]) || ticket.target[key] < 0) return false;
@@ -50,14 +51,14 @@ function validTicket(ticket) {
 }
 
 function status(message) {
-  const element = document.getElementById('status');
+  const element = panelRoot && panelRoot.getElementById('status');
   if (element) element.textContent = message;
 }
 
 async function sendOneReport() {
   if (requestStarted) return;
-  const input = document.getElementById('ticket');
-  const button = document.getElementById('send');
+  const input = panelRoot && panelRoot.getElementById('ticket');
+  const button = panelRoot && panelRoot.getElementById('send');
   const raw = input && input.value;
   if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_TICKET_CHARS) {
     status('Ticket is empty or exceeds the allowed size.');
@@ -124,4 +125,14 @@ async function sendOneReport() {
   }
 }
 
-document.getElementById('send').addEventListener('click', sendOneReport);
+entrypoints.setup({
+  panels: {
+    nativeHostChannelPanel: {
+      create(rootNode) {
+        panelRoot = rootNode;
+        const button = panelRoot && panelRoot.getElementById('send');
+        if (button) button.addEventListener('click', sendOneReport);
+      },
+    },
+  },
+});
