@@ -86,6 +86,20 @@ test('mock boundary rejects a synthetic envelope carrying native document identi
   if (!result.ok) assert.equal(result.error.code, 'TARGET_UNAVAILABLE');
 });
 
+test('mock boundary refuses accessor-backed host provenance when JSON normalization fails', () => {
+  const source = fixture() as unknown as Record<string, unknown>;
+  const hostProvenance = { kind: 'host-observed', host: measured('Adobe InDesign'), version: measured('21.0'), capabilities: ['inspect-geometry', 'inspect-stories', 'inspect-styles'] };
+  Object.defineProperty(source, 'provenance', { enumerable: true, configurable: true, get: () => hostProvenance });
+  assert.equal(contracts.NativeInspectionEnvelopeSchema.safeParse(source).success, true);
+  const result = inspectMockReadOnly(request(), source, clock);
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.equal(result.error.code, 'INSPECTION_UNAVAILABLE');
+    assert.equal(result.error.message, 'Inspection envelope is not bounded plain JSON data.');
+    assert.equal(contracts.NativeInspectionErrorSchema.safeParse(result.error).success, true);
+  }
+});
+
 test('request identity must exactly match the injected target and envelope', () => {
   for (const identity of ['projectId', 'sourceArtifactId', 'sourceSha256', 'derivativeArtifactId', 'derivativeSha256', 'expectedIssuePlanId', 'expectedIssuePlanVersion', 'requestId', 'opaqueTargetId']) {
     const changed = request() as Record<string, unknown>;

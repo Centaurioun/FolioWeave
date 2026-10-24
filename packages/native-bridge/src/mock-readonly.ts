@@ -130,7 +130,10 @@ export function inspectMockReadOnly(
   let normalizedEnvelope: ReturnType<typeof normalizeJson>;
   try { normalizedEnvelope = normalizeJson(inputEnvelope, ENVELOPE_BYTE_LIMIT); }
   catch { normalizedEnvelope = undefined; }
-  if (normalizedEnvelope?.value && typeof normalizedEnvelope.value === 'object' && !Array.isArray(normalizedEnvelope.value)) {
+  if (!normalizedEnvelope) {
+    return { ok: false, error: error('INSPECTION_UNAVAILABLE', 'Inspection envelope is not bounded plain JSON data.', request.requestId) };
+  }
+  if (normalizedEnvelope.value && typeof normalizedEnvelope.value === 'object' && !Array.isArray(normalizedEnvelope.value)) {
     const rawEnvelope = normalizedEnvelope.value as Record<string, JsonValue>;
     const rawProvenance = rawEnvelope.provenance;
     const rawTarget = rawEnvelope.target;
@@ -143,7 +146,7 @@ export function inspectMockReadOnly(
       return { ok: false, error: error('TARGET_UNAVAILABLE', 'Mock inspection cannot include a native document identifier.', request.requestId) };
     }
   }
-  const parsedEnvelope = safeParseNativeInspectionEnvelope(normalizedEnvelope?.value ?? inputEnvelope, { maxBytes: ENVELOPE_BYTE_LIMIT });
+  const parsedEnvelope = safeParseNativeInspectionEnvelope(normalizedEnvelope.value, { maxBytes: ENVELOPE_BYTE_LIMIT });
   if (!parsedEnvelope.success) {
     const tooLarge = parsedEnvelope.error.issues.some((issue) => issue.message.includes('exceeds') || issue.message.includes('byte limit'));
     return { ok: false, error: error(tooLarge ? 'PAYLOAD_TOO_LARGE' : 'INSPECTION_UNAVAILABLE', tooLarge ? 'Inspection envelope exceeds the payload limit.' : 'Injected inspection envelope is invalid.') };
