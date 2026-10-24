@@ -8,10 +8,11 @@
     "dev": "tsx server.ts",
     "start": "node --import tsx server.ts",
     "build": "vite build",
+    "pilot:preflight": "tsx tools/native-inspector/preflight.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/core.test.ts tests/operation-preconditions.test.ts tests/approval-gates.test.ts tests/local-pairing.test.ts tests/server-approval.test.ts tests/local-corpus.test.ts tests/native-job-contracts.test.ts tests/native-job-store.test.ts tests/artifact-store.test.ts tests/artifact-manifest-recovery.test.ts tests/artifact-cleanup-safety.test.ts tests/artifact-proof-classification.test.ts tests/native-job-server.test.ts tests/native-inspection-contract.test.ts tests/native-inspection-fixture.test.ts tests/native-inspection-mock.test.ts tests/native-targeting.test.ts tests/native-derivative-materializer.test.ts tests/synthetic-readiness-worker.test.ts tests/trusted-native-catalog.test.ts tests/native-readiness-server.test.ts"
+    "test": "tsx --test tests/core.test.ts tests/operation-preconditions.test.ts tests/approval-gates.test.ts tests/local-pairing.test.ts tests/server-approval.test.ts tests/local-corpus.test.ts tests/native-job-contracts.test.ts tests/native-job-store.test.ts tests/artifact-store.test.ts tests/artifact-manifest-recovery.test.ts tests/artifact-cleanup-safety.test.ts tests/artifact-proof-classification.test.ts tests/native-job-server.test.ts tests/native-inspection-contract.test.ts tests/native-inspection-fixture.test.ts tests/native-inspection-mock.test.ts tests/native-targeting.test.ts tests/native-derivative-materializer.test.ts tests/synthetic-readiness-worker.test.ts tests/trusted-native-catalog.test.ts tests/native-readiness-server.test.ts tests/native-pilot-preflight.test.ts tests/native-pilot-protocol.test.ts tests/native-pilot-probe-static.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

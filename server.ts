@@ -240,10 +240,16 @@ export async function createAppServer(options: AppServerOptions = {}) {
           await mkdir(lockRoot, { recursive: true, mode: 0o700 });
           const lockRootStat = await lstat(lockRoot);
           if (!lockRootStat.isDirectory() || lockRootStat.isSymbolicLink() || (lockRootStat.mode & 0o077) !== 0) throw new Error('Worker lock directory is unsafe');
-          const receipt = await runSyntheticReadinessWorker({ jobId: readinessJob.jobId, materialization: materialized, deadlineMs: 15_000 }, {
+          const receipt = await runSyntheticReadinessWorker({ jobId: readinessJob.jobId, scope: {
+            projectId: resolution.projectId, documentId: resolution.fileId,
+            sourceArtifactId: resolution.sourceArtifactId, sourceSha256: resolution.sourceSha256,
+            derivativeArtifactId: derivativeId, issuePlanId: resolution.issuePlanId,
+            issuePlanVersion: resolution.issuePlanVersion, catalogRequestDigest: resolution.requestDigest,
+          }, materialization: materialized, deadlineMs: 15_000 }, {
             lockPath: path.join(lockRoot, 'worker.lock'),
             now: options.now,
             onLifecycle: async (event) => {
+              if (event.requestId !== readinessJob?.jobId) throw new Error('Worker IPC request ID does not match the durable readiness job');
               const phaseByEvent = { locked: 'starting', ready: 'ready', running: 'dispatched', 'cancellation-requested': 'cancellation-requested', 'termination-acknowledged': 'termination-acknowledged', 'response-received': 'response-received', exited: 'worker-exited', 'unknown-outcome': 'unknown-outcome' } as const;
               if (event.state === 'refused') return;
               const phase = phaseByEvent[event.state];

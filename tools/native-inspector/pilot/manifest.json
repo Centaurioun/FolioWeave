@@ -1,0 +1,20 @@
+{
+  "manifestVersion": 5,
+  "id": "com.folioweave.native-pilot-probe",
+  "name": "FolioWeave Native Pilot Probe",
+  "version": "0.1.0",
+  "main": "main.js",
+  "host": {
+    "app": "ID",
+    "minVersion": "18.5.0"
+  },
+  "entrypoints": [
+    {
+      "type": "command",
+      "id": "reportOpenDocumentIdentity",
+      "label": {
+        "default": "Report Open Document Identity"
+      }
+    }
+  ]
+}
