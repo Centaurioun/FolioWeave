@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdtemp, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { Express } from 'express';
@@ -20,17 +20,17 @@ async function listen(app: Express) {
   return { server, baseUrl: `http://127.0.0.1:${address.port}` };
 }
 async function stop(server: Server) { await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())); }
-async function fixture() {
+async function fixture(options: { now?: () => number; readinessSnapshotLookup?: typeof projectRepository.getWorkspaceSnapshot } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-native-readiness-'));
   const artifacts = new LocalArtifactStore(path.join(directory, 'artifacts'));
   await artifacts.load();
-  const jobs = new NativeJobStore(path.join(directory, 'jobs'));
+  const jobs = new NativeJobStore(path.join(directory, 'jobs'), options.now ? { now: options.now } : {});
   const project = projectRepository.createProject({ name: 'G1 readiness', publicationTitle: 'Synthetic only' });
   const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
   const ingested = await projectRepository.ingestBuffer(project.projectId, 'synthetic.idml', bytes, false);
   const source = await artifacts.putSource({ projectId: project.projectId, bytes, validationStatus: 'structural' });
   const plan = projectRepository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
-  const app = await createAppServer({ artifactStore: artifacts, jobStore: jobs, pairingSecret: SECRET, materializationWorkspace: path.join(directory, 'materialized') });
+  const app = await createAppServer({ artifactStore: artifacts, jobStore: jobs, pairingSecret: SECRET, materializationWorkspace: path.join(directory, 'materialized'), dataRoot: path.join(directory, 'data'), ...(options.now ? { now: options.now } : {}), ...(options.readinessSnapshotLookup ? { readinessSnapshotLookup: options.readinessSnapshotLookup } : {}) });
   const target = await listen(app);
   return { directory, artifacts, jobs, project, source, file: ingested.file, plan, ...target };
 }
@@ -90,5 +90,84 @@ test('client paths or forged evidence are rejected without dispatch', async () =
     assert.equal(JSON.stringify(body).includes('/etc/passwd'), false);
     assert.deepEqual(await f.jobs.list(), []);
     assert.equal((await f.artifacts.list()).filter((artifact) => artifact.kind === 'derivative').length, 0);
+  } finally { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); }
+});
+
+test('catalog revalidation failure after running marks the readiness job failed without worker dispatch', async () => {
+  const originalLookup = projectRepository.getWorkspaceSnapshot.bind(projectRepository);
+  let lookupCount = 0;
+  const f = await fixture({ readinessSnapshotLookup: (projectId) => {
+    lookupCount += 1;
+    return lookupCount >= 3 ? null : originalLookup(projectId);
+  } });
+  try {
+    const response = await fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: await pair(f.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify(request(f)) });
+    assert.equal(response.status, 409);
+    const readinessJob = (await f.jobs.list()).find(job => job.idempotencyKey === 'readiness-once');
+    assert.ok(readinessJob);
+    assert.equal(readinessJob.state, 'failed');
+    assert.equal(readinessJob.failureCode, 'worker-not-dispatched');
+    assert.equal(readinessJob.workerSession, undefined, 'no worker lifecycle or termination evidence exists before dispatch');
+    assert.equal(lookupCount, 3, 'failure must be injected at the final pre-dispatch catalog resolution');
+    assert.equal((await readdir(path.join(f.directory, 'materialized')).catch(() => [] as string[])).length, 0, 'worker lock/materialization directory must not be created before revalidation');
+    const derivativeJob = (await f.jobs.list()).find(job => job.idempotencyKey.startsWith('readiness-derivative:'));
+    assert.equal(derivativeJob?.state, 'succeeded', 'completed derivative lineage remains intact');
+    assert.equal(derivativeJob?.resultArtifactIds?.length, 1);
+    const derivative = await f.artifacts.get(derivativeJob!.resultArtifactIds![0]!);
+    assert.equal(derivative?.kind, 'derivative');
+    assert.equal(derivative?.sourceArtifactId, f.source.artifactId);
+    assert.equal(derivative?.jobId, derivativeJob?.jobId);
+  } finally {
+    await stop(f.server);
+    await rm(f.directory, { recursive: true, force: true });
+  }
+});
+
+test('failure to persist the pre-dispatch failed state is never reported as a terminal job', async () => {
+  const f = await fixture();
+  const originalRecordMaterialization = f.artifacts.recordMaterialization.bind(f.artifacts);
+  const originalTransition = f.jobs.transition.bind(f.jobs);
+  f.artifacts.recordMaterialization = async () => { throw new Error('SIMULATED_MATERIALIZATION_MANIFEST_FAILURE'); };
+  f.jobs.transition = (jobId, state, details) => state === 'failed'
+    ? Promise.reject(new Error('SIMULATED_JOB_JOURNAL_FAILURE'))
+    : originalTransition(jobId, state, details);
+  try {
+    const response = await fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: await pair(f.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify(request(f)) });
+    assert.equal(response.status, 409);
+    assert.deepEqual(await response.json(), { error: 'NATIVE_READINESS_REFUSED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
+    const readinessJob = (await f.jobs.list()).find(job => job.idempotencyKey === 'readiness-once');
+    assert.equal(readinessJob?.state, 'running', 'the route must not claim a failed terminal transition that did not persist');
+    assert.equal(readinessJob?.workerSession, undefined);
+    const recovered = new NativeJobStore(path.join(f.directory, 'jobs'));
+    await recovered.load();
+    assert.equal((await recovered.recover())[0]?.state, 'reconciliation-required', 'startup reconciliation resolves the interrupted durable running record without retry');
+  } finally {
+    f.artifacts.recordMaterialization = originalRecordMaterialization;
+    f.jobs.transition = originalTransition;
+    await stop(f.server);
+    await rm(f.directory, { recursive: true, force: true });
+  }
+});
+
+test('dispatched route timeout persists unknown outcome and reconciliation without host termination claims', async () => {
+  const base = Date.parse('2026-10-24T00:00:00.000Z');
+  let nowCalls = 0;
+  const now = () => {
+    nowCalls += 1;
+    return nowCalls >= 18 ? base + 20_000 : base + nowCalls;
+  };
+  const f = await fixture({ now });
+  try {
+    const response = await fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: await pair(f.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify(request(f)) });
+    assert.equal(response.status, 409);
+    const readinessJob = (await f.jobs.list()).find(job => job.idempotencyKey === 'readiness-once');
+    assert.ok(readinessJob);
+    assert.equal(readinessJob.state, 'reconciliation-required');
+    assert.equal(readinessJob.workerSession?.phase, 'reconciliation-required');
+    assert.equal(readinessJob.workerSession?.hostContacted, false);
+    assert.equal(readinessJob.workerSession?.terminationAcknowledged, true, 'this acknowledges only the synthetic child close');
+    assert.ok(nowCalls >= 18);
+    assert.equal((await f.jobs.list()).filter(job => job.idempotencyKey === 'readiness-once').length, 1, 'uncertain outcome is not automatically retried');
+    await access(path.join(f.directory, 'data', 'native-worker', 'worker.lock'));
   } finally { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); }
 });

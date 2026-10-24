@@ -58,6 +58,8 @@ export interface AppServerOptions {
   jobStore?: NativeJobStore;
   pairingSecret?: string;
   materializationWorkspace?: string;
+  dataRoot?: string;
+  readinessSnapshotLookup?: typeof projectRepository.getWorkspaceSnapshot;
   now?: () => number;
 }
 
@@ -164,7 +166,7 @@ function getDefaultApprovalStorePath(): string {
 
 export async function createAppServer(options: AppServerOptions = {}) {
   await projectRepository.ensureInitialized();
-  const dataRoot = getDefaultDataRoot();
+  const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), { now: options.now });
   const artifactStore = options.artifactStore ?? new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'), {
     jobStateLookup: async (jobId) => (await jobStore.get(jobId))?.state ?? null,
@@ -196,7 +198,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       artifacts: artifactStore,
       jobs: jobStore,
       lookupCurrent: async (projectId) => {
-        const snapshot = projectRepository.getWorkspaceSnapshot(projectId);
+        const snapshot = (options.readinessSnapshotLookup ?? projectRepository.getWorkspaceSnapshot.bind(projectRepository))(projectId);
         return snapshot ? { project: snapshot.project, files: snapshot.files, plans: snapshot.issuePlans } : null;
       },
       dispatch: async (resolution) => {
@@ -229,22 +231,21 @@ export async function createAppServer(options: AppServerOptions = {}) {
         if (readinessJob.requestDigest !== resolution.requestDigest || readinessJob.state !== 'queued') throw new Error('Readiness request is already active or completed; automatic replay is refused');
         readinessJob = await jobStore.transition(readinessJob.jobId, 'running');
 
-        const latest = await catalog.resolve(req.body);
-        if (latest.requestDigest !== resolution.requestDigest) throw new Error('Catalog identity changed before worker handoff');
-        const materialized = await materializer.materialize(derivativeId);
-        const lockRoot = path.join(dataRoot, 'native-worker');
-        await mkdir(lockRoot, { recursive: true, mode: 0o700 });
-        const lockRootStat = await lstat(lockRoot);
-        if (!lockRootStat.isDirectory() || lockRootStat.isSymbolicLink() || (lockRootStat.mode & 0o077) !== 0) throw new Error('Worker lock directory is unsafe');
         let workerDispatched = false;
         try {
+          const latest = await catalog.resolve(req.body);
+          if (latest.requestDigest !== resolution.requestDigest) throw new Error('Catalog identity changed before worker handoff');
+          const materialized = await materializer.materialize(derivativeId);
+          const lockRoot = path.join(dataRoot, 'native-worker');
+          await mkdir(lockRoot, { recursive: true, mode: 0o700 });
+          const lockRootStat = await lstat(lockRoot);
+          if (!lockRootStat.isDirectory() || lockRootStat.isSymbolicLink() || (lockRootStat.mode & 0o077) !== 0) throw new Error('Worker lock directory is unsafe');
           const receipt = await runSyntheticReadinessWorker({ jobId: readinessJob.jobId, materialization: materialized, deadlineMs: 15_000 }, {
             lockPath: path.join(lockRoot, 'worker.lock'),
             now: options.now,
             onLifecycle: async (event) => {
               const phaseByEvent = { locked: 'starting', ready: 'ready', running: 'dispatched', 'cancellation-requested': 'cancellation-requested', 'termination-acknowledged': 'termination-acknowledged', 'response-received': 'response-received', exited: 'worker-exited', 'unknown-outcome': 'unknown-outcome' } as const;
               if (event.state === 'refused') return;
-              if (event.state === 'running') workerDispatched = true;
               const phase = phaseByEvent[event.state];
               if (readinessJob?.workerSession?.phase === phase) return;
               if (!readinessJob) throw new Error('Readiness job disappeared before lifecycle persistence');
@@ -255,6 +256,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
                 ...(event.exitCode !== undefined && event.exitCode !== null ? { exitCode: event.exitCode } : {}), ...(event.exitSignal ? { exitSignal: event.exitSignal } : {}), ...(event.responseDigest ? { responseDigest: event.responseDigest } : {}),
               });
               readinessJob = updated;
+              // The worker emits this event immediately before stdin.end(frame). If persistence
+              // fails here, the request has not been handed to the child and is definitely unsent.
+              if (event.state === 'running') workerDispatched = true;
             },
           });
           readinessJob = await jobStore.transition(readinessJob.jobId, 'succeeded');

@@ -17,6 +17,10 @@ export interface MaterializationRecord {
 }
 export interface MaterializationRegistry { recordMaterialization(record: MaterializationRecord): Promise<void>; }
 export interface MaterializedDerivative extends MaterializationRecord { absolutePath: string; workspaceRoot: string; }
+export interface NativeDerivativeMaterializerOptions {
+  /** Deterministic fault points used by focused filesystem-safety tests. */
+  fault?: (point: 'before-temp-write' | 'after-temp-write' | 'before-temp-chmod' | 'after-temp-chmod' | 'before-temp-sync' | 'after-temp-sync', tempPath: string) => void | Promise<void>;
+}
 
 const HASH = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const ID = /^art_[a-f0-9-]{36}$/;
@@ -24,7 +28,8 @@ const ID = /^art_[a-f0-9-]{36}$/;
 /** Creates a new private, byte-identical IDML copy. Published copies are retained on every uncertain outcome. */
 export class NativeDerivativeMaterializer {
   constructor(private readonly workspace: string, private readonly artifacts: ArtifactAccess,
-    private readonly jobs: JobAccess, private readonly registry: MaterializationRegistry) {
+    private readonly jobs: JobAccess, private readonly registry: MaterializationRegistry,
+    private readonly options: NativeDerivativeMaterializerOptions = {}) {
     if (!path.isAbsolute(workspace)) throw new Error('Materialization workspace must be absolute');
   }
 
@@ -49,12 +54,24 @@ export class NativeDerivativeMaterializer {
     const finalPath = path.join(root, name);
     const tempPath = path.join(root, `.${randomUUID()}.tmp`);
     const file = await open(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
+    let tempIdentity;
     try {
+      tempIdentity = await file.stat();
+      await this.options.fault?.('before-temp-write', tempPath);
       await file.writeFile(bytes);
+      await this.options.fault?.('after-temp-write', tempPath);
+      await this.options.fault?.('before-temp-chmod', tempPath);
       await file.chmod(0o400);
+      await this.options.fault?.('after-temp-chmod', tempPath);
+      await this.options.fault?.('before-temp-sync', tempPath);
       await file.sync();
-    } catch (error) { await file.close(); throw error; }
-    await file.close();
+      await this.options.fault?.('after-temp-sync', tempPath);
+      await file.close();
+    } catch (error) {
+      try { await file.close(); } catch { /* close was already attempted or the handle is invalid */ }
+      if (tempIdentity) await unlinkOwnedTemporary(tempPath, tempIdentity);
+      throw error;
+    }
     try {
       await link(tempPath, finalPath); // same-filesystem atomic no-replace publication
       await unlink(tempPath);
@@ -84,9 +101,25 @@ export class NativeDerivativeMaterializer {
       await this.registry.recordMaterialization(record);
       return { ...record, absolutePath: finalPath, workspaceRoot: root };
     } catch (error) {
-      // Do not unlink after publication: on an uncertain failure the artifact may be referenced.
-      try { await unlink(tempPath); } catch { /* already published or absent */ }
+      // Only remove our temp name. If publication already happened, leave finalPath intact.
+      if (tempIdentity) await unlinkOwnedTemporary(tempPath, tempIdentity, finalPath);
       throw error;
     }
+  }
+}
+
+async function unlinkOwnedTemporary(tempPath: string, identity: { dev: number | bigint; ino: number | bigint }, publishedPath?: string): Promise<void> {
+  try {
+    const current = await lstat(tempPath);
+    if (!current.isFile() || current.isSymbolicLink() || current.dev !== identity.dev || current.ino !== identity.ino) return;
+    if (current.nlink === 1) {
+      await unlink(tempPath);
+      return;
+    }
+    if (current.nlink !== 2 || !publishedPath) return;
+    const published = await lstat(publishedPath);
+    if (published.isFile() && !published.isSymbolicLink() && published.dev === identity.dev && published.ino === identity.ino) await unlink(tempPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
 }
