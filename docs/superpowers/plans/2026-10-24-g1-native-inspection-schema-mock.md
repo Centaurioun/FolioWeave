@@ -87,8 +87,8 @@ No agent may edit another owner's listed files. All subagents use GPT-6 Luna Med
 
 ### Task 5 — PR and stop gate
 
-- [ ] Commit only reviewed G1.1 source, synthetic fixture, tests, package registration and this implementation plan.
-- [ ] Push the dedicated branch and open a PR targeting `main` with title `feat(native-inspection): add versioned read-only contracts and deterministic mock`.
-- [ ] Verify hosted CI for the exact head SHA, PR open state, branch/tree status and final diff.
-- [ ] Report `G1.1 SCHEMA/MOCK VERIFIED` only if every exit criterion has direct evidence. Otherwise report incomplete/blocked items without claiming native inspection verification.
-- [ ] Stop after PR creation and review; do not merge or begin G1.2.
+- [x] Commit only reviewed G1.1 source, synthetic fixture, tests, package registration and this implementation plan.
+- [x] Push the dedicated branch and open a PR targeting `main` with title `feat(native-inspection): add versioned read-only contracts and deterministic mock`.
+- [x] Verify hosted CI for the exact head SHA, PR open state, branch/tree status and final diff.
+- [x] Report `G1.1 SCHEMA/MOCK VERIFIED` only if every exit criterion has direct evidence. Otherwise report incomplete/blocked items without claiming native inspection verification.
+- [x] Stop after PR creation and review; do not merge or begin G1.2.
