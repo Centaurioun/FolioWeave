@@ -24,8 +24,21 @@ export interface SyntheticMaterialization {
   readonly absolutePath: string;
 }
 
+/** Server-resolved job scope carried through the private IPC frame. */
+export interface SyntheticWorkerScope {
+  readonly projectId: string;
+  readonly documentId: string;
+  readonly sourceArtifactId: string;
+  readonly sourceSha256: string;
+  readonly derivativeArtifactId: string;
+  readonly issuePlanId: string;
+  readonly issuePlanVersion: number;
+  readonly catalogRequestDigest: string;
+}
+
 export interface SyntheticWorkerInput {
   readonly jobId: string;
+  readonly scope: SyntheticWorkerScope;
   readonly materialization: SyntheticMaterialization;
   readonly deadlineMs: number;
 }
@@ -33,12 +46,15 @@ export interface SyntheticWorkerInput {
 export interface SyntheticLifecycleEvent {
   readonly state: 'locked' | 'ready' | 'running' | 'cancellation-requested' | 'termination-acknowledged' | 'response-received' | 'exited' | 'unknown-outcome' | 'refused';
   readonly sessionId: string;
+  /** Existing durable readiness job ID; also the one-use IPC request identifier. */
+  readonly requestId: string;
   readonly childPid?: number;
   readonly requestDigest: string;
   readonly nonceDigest: string;
   readonly deadlineAt: string;
   readonly occurredAt: string;
   readonly hostContacted: false;
+  /** Confirms only this direct child process closed; it says nothing about InDesign. */
   readonly terminationAcknowledged?: boolean;
   readonly exitCode?: number | null;
   readonly exitSignal?: NodeJS.Signals | null;
@@ -49,6 +65,7 @@ export interface SyntheticReadinessReceipt {
   readonly kind: 'mock';
   readonly hostContacted: false;
   readonly jobId: string;
+  readonly requestId: string;
   readonly materializationId: string;
   readonly fileName: string;
   readonly sha256: string;
@@ -74,7 +91,7 @@ export interface SyntheticWorkerOptions {
   readonly signal?: AbortSignal;
 }
 
-const CHILD = String.raw`const fs=require('node:fs'), crypto=require('node:crypto'); let data=''; process.stdin.setEncoding('utf8'); process.stdin.on('data',c=>{data+=c;if(Buffer.byteLength(data)>16384)process.exit(21)}); process.stdin.on('end',()=>{try{if(!data.endsWith('\n')||data.indexOf('\n')!==data.length-1)process.exit(22);const q=JSON.parse(data);if(q.parentPid!==process.ppid)process.exit(26);const fd=fs.openSync(q.path,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);try{const s=fs.fstatSync(fd);if(!s.isFile()||s.dev!==q.target.device||s.ino!==q.target.inode||s.nlink!==1||s.size!==q.target.sizeBytes)process.exit(23);const b=fs.readFileSync(fd),after=fs.fstatSync(fd),hash=crypto.createHash('sha256').update(b).digest('hex');if(b.length!==q.target.sizeBytes||after.dev!==s.dev||after.ino!==s.ino||after.nlink!==1||hash!==q.target.sha256)process.exit(24);const r={sessionId:q.sessionId,nonce:q.nonce,requestDigest:q.requestDigest,parentPid:process.ppid,capability:'inspect-idml-bytes',target:q.target,receipt:{kind:'mock',hostContacted:false,sha256:hash,sizeBytes:b.length,device:s.dev,inode:s.ino,linkCount:1}};process.stdout.write(JSON.stringify(r)+'\n')}finally{fs.closeSync(fd)}}catch{process.exit(25)}});`;
+const CHILD = String.raw`const fs=require('node:fs'), crypto=require('node:crypto'); let data=''; process.stdin.setEncoding('utf8'); process.stdin.on('data',c=>{data+=c;if(Buffer.byteLength(data)>16384)process.exit(21)}); process.stdin.on('end',()=>{try{if(!data.endsWith('\n')||data.indexOf('\n')!==data.length-1)process.exit(22);const q=JSON.parse(data),keys=['requestId','sessionId','nonce','requestDigest','parentPid','path','deadlineMs','capability','target'];if(!q||Object.keys(q).length!==keys.length||!keys.every(k=>Object.hasOwn(q,k))||q.parentPid!==process.ppid||typeof q.requestId!=='string'||!q.requestId||q.capability!=='inspect-idml-bytes'||!Number.isSafeInteger(q.deadlineMs)||q.deadlineMs<1||q.deadlineMs>30000||q.target.path!==q.path)process.exit(26);const fd=fs.openSync(q.path,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);try{const s=fs.fstatSync(fd);if(!s.isFile()||s.dev!==q.target.device||s.ino!==q.target.inode||s.nlink!==1||s.size!==q.target.sizeBytes)process.exit(23);const b=fs.readFileSync(fd),after=fs.fstatSync(fd),hash=crypto.createHash('sha256').update(b).digest('hex');if(b.length!==q.target.sizeBytes||after.dev!==s.dev||after.ino!==s.ino||after.nlink!==1||hash!==q.target.sha256)process.exit(24);const r={requestId:q.requestId,sessionId:q.sessionId,nonce:q.nonce,requestDigest:q.requestDigest,parentPid:process.ppid,capability:'inspect-idml-bytes',target:q.target,receipt:{kind:'mock',hostContacted:false,sha256:hash,sizeBytes:b.length,device:s.dev,inode:s.ino,linkCount:1}};process.stdout.write(JSON.stringify(r)+'\n')}finally{fs.closeSync(fd)}}catch{process.exit(25)}});`;
 
 const sha = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex');
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -86,7 +103,12 @@ function fail(message: string): never { throw new Error(message); }
 
 function validate(input: SyntheticWorkerInput): { path: string; target: Record<string, unknown>; request: Record<string, unknown>; digest: string } {
   const m = input?.materialization;
+  const scope = input?.scope;
   if (!input || typeof input.jobId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(input.jobId) ||
+      !scope || !/^[A-Za-z0-9._:-]{1,128}$/.test(scope.projectId) || !/^[A-Za-z0-9._:-]{1,128}$/.test(scope.documentId) ||
+      !/^[A-Za-z0-9._:-]{1,128}$/.test(scope.sourceArtifactId) || !/^[a-f0-9]{64}$/.test(scope.sourceSha256) ||
+      !/^[A-Za-z0-9._:-]{1,128}$/.test(scope.derivativeArtifactId) || !/^[A-Za-z0-9._:-]{1,128}$/.test(scope.issuePlanId) ||
+      !Number.isSafeInteger(scope.issuePlanVersion) || scope.issuePlanVersion < 1 || !/^[a-f0-9]{64}$/.test(scope.catalogRequestDigest) ||
       !m || typeof m.materializationId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(m.materializationId) ||
       typeof m.fileName !== 'string' || !m.fileName.endsWith('.idml') || m.fileName !== basename(m.fileName) || m.fileName.includes(sep) ||
       !isAbsolute(m.workspaceRoot) || !isAbsolute(m.absolutePath) || resolve(m.absolutePath) !== resolve(m.workspaceRoot, m.fileName) ||
@@ -94,7 +116,7 @@ function validate(input: SyntheticWorkerInput): { path: string; target: Record<s
       !Number.isSafeInteger(m.device) || !Number.isSafeInteger(m.inode) || m.linkCount !== 1 ||
       !Number.isSafeInteger(input.deadlineMs) || input.deadlineMs < 1 || input.deadlineMs > MAX_DEADLINE_MS) fail('Invalid synthetic worker request.');
   const path = resolve(m.workspaceRoot, m.fileName);
-  const target = { materializationId: m.materializationId, fileName: m.fileName, sha256: m.sha256, sizeBytes: m.sizeBytes, device: m.device, inode: m.inode, linkCount: m.linkCount };
+  const target = { ...scope, path, derivativeSha256: m.sha256, materializationId: m.materializationId, fileName: m.fileName, sha256: m.sha256, sizeBytes: m.sizeBytes, device: m.device, inode: m.inode, linkCount: m.linkCount };
   const request = { jobId: input.jobId, materializationId: m.materializationId, target, capability: CAPABILITY, deadlineMs: input.deadlineMs };
   return { path, target, request, digest: sha(JSON.stringify(request)) };
 }
@@ -108,11 +130,12 @@ export async function runSyntheticReadinessWorker(input: SyntheticWorkerInput, o
   if (!/^[a-f0-9]{32,128}$/.test(sessionId) || !/^[a-f0-9]{32,128}$/.test(nonce) || consumedNonces.has(nonce)) fail('Session or nonce is invalid or already consumed.');
   consumedNonces.add(nonce); // A failed/dispatched nonce is never made available for retry.
   const parentPid = process.pid;
-  const requestDigest = sha(JSON.stringify({ sessionId, nonce, parentPid, path: prepared.path, request: prepared.request }));
+  const requestId = input.jobId;
+  const requestDigest = sha(JSON.stringify({ requestId, sessionId, nonce, parentPid, path: prepared.path, request: prepared.request }));
   const startedAt = now();
   const deadlineAt = startedAt + input.deadlineMs;
   const event = async (state: SyntheticLifecycleEvent['state'], fields: Partial<SyntheticLifecycleEvent> = {}): Promise<void> => {
-    await options.onLifecycle?.({ state, sessionId, requestDigest, nonceDigest: sha(nonce), deadlineAt: iso(deadlineAt), occurredAt: iso(now()), hostContacted: false, ...fields });
+    await options.onLifecycle?.({ state, sessionId, requestId, requestDigest, nonceDigest: sha(nonce), deadlineAt: iso(deadlineAt), occurredAt: iso(now()), hostContacted: false, ...fields });
   };
   try {
     const lockDirectory = await lstat(dirname(options.lockPath));
@@ -170,7 +193,7 @@ export async function runSyntheticReadinessWorker(input: SyntheticWorkerInput, o
     if (now() >= deadlineAt || options.signal?.aborted) fail('Worker deadline or cancellation arrived before dispatch.');
     await event('ready', { childPid: pid });
     if (now() >= deadlineAt || options.signal?.aborted) fail('Worker deadline or cancellation arrived before dispatch.');
-    const request = { sessionId, nonce, requestDigest, parentPid, path: prepared.path, target: prepared.target };
+    const request = { requestId, sessionId, nonce, requestDigest, parentPid, path: prepared.path, deadlineMs: input.deadlineMs, capability: CAPABILITY, target: prepared.target };
     const frame = Buffer.from(JSON.stringify(request) + '\n');
     if (frame.byteLength > MAX_REQUEST_BYTES) fail('Worker request exceeds size bound.');
     await event('running', { childPid: pid });
@@ -184,6 +207,8 @@ export async function runSyntheticReadinessWorker(input: SyntheticWorkerInput, o
       options.signal.addEventListener('abort', onAbort, { once: true });
       removeAbortListener = () => options.signal?.removeEventListener('abort', onAbort);
     });
+    // Node's child `close` event follows OS process exit and stdio closure. It is
+    // process-level evidence for this synthetic worker only, never host evidence.
     const close = await Promise.race([
       closePromise,
       cancellation,
@@ -197,8 +222,8 @@ export async function runSyntheticReadinessWorker(input: SyntheticWorkerInput, o
     try { responseValue = JSON.parse(responseText); } catch { fail('Worker response is not JSON.'); }
     if (JSON.stringify(responseValue) !== responseText) fail('Worker response is not a canonical, duplicate-free envelope.');
     const outer = responseValue as Record<string, unknown>;
-    if (!exactKeys(outer, ['sessionId', 'nonce', 'requestDigest', 'parentPid', 'capability', 'target', 'receipt']) ||
-        outer.sessionId !== sessionId || outer.nonce !== nonce || outer.requestDigest !== requestDigest || outer.parentPid !== parentPid || outer.capability !== CAPABILITY ||
+    if (!exactKeys(outer, ['requestId', 'sessionId', 'nonce', 'requestDigest', 'parentPid', 'capability', 'target', 'receipt']) ||
+        outer.requestId !== requestId || outer.sessionId !== sessionId || outer.nonce !== nonce || outer.requestDigest !== requestDigest || outer.parentPid !== parentPid || outer.capability !== CAPABILITY ||
         JSON.stringify(outer.target) !== JSON.stringify(prepared.target)) fail('Worker response envelope does not match the request.');
     const receipt = outer.receipt;
     if (!exactKeys(receipt, ['kind', 'hostContacted', 'sha256', 'sizeBytes', 'device', 'inode', 'linkCount']) ||
@@ -206,8 +231,8 @@ export async function runSyntheticReadinessWorker(input: SyntheticWorkerInput, o
         receipt.sizeBytes !== input.materialization.sizeBytes || receipt.device !== input.materialization.device ||
         receipt.inode !== input.materialization.inode || receipt.linkCount !== 1 || now() > deadlineAt) fail('Synthetic receipt does not match the materialized file or deadline.');
     await event('response-received', { childPid: pid, responseDigest: sha(responseBytes) });
-    await event('exited', { childPid: pid, exitCode: close.code, responseDigest: sha(responseBytes) });
-    return Object.freeze({ kind: 'mock', hostContacted: false, jobId: input.jobId, materializationId: input.materialization.materializationId, fileName: input.materialization.fileName, sha256: input.materialization.sha256, sizeBytes: input.materialization.sizeBytes, device: input.materialization.device, inode: input.materialization.inode, linkCount: 1, requestDigest, sessionId, nonce, capability: CAPABILITY });
+    await event('exited', { childPid: pid, exitCode: close.code, terminationAcknowledged: true, responseDigest: sha(responseBytes) });
+    return Object.freeze({ kind: 'mock', hostContacted: false, jobId: input.jobId, requestId, materializationId: input.materialization.materializationId, fileName: input.materialization.fileName, sha256: input.materialization.sha256, sizeBytes: input.materialization.sizeBytes, device: input.materialization.device, inode: input.materialization.inode, linkCount: 1, requestDigest, sessionId, nonce, capability: CAPABILITY });
   } catch (error) {
     if (timeout) clearTimeout(timeout);
     let terminationAcknowledged = false;

@@ -1,6 +1,6 @@
 # G1 Native Pilot Preflight Design
 
-**Status:** Design for a synthetic-only preflight; native invocation remains disabled.  
+**Status:** Synthetic-only preflight with a fixed child-process IPC boundary; native invocation remains disabled.
 **Research date:** 2026-10-24.  
 **Baseline:** `18a2f72c8a7a11c6cd45e841780bcff7eb9fa3b9`.
 
@@ -26,7 +26,7 @@ The current G1 readiness path resolves source/derivative/job/plan authority from
 | Script permissions | Script permissions are implicit/fixed. Adobe's manifest guide describes broad filesystem/network/launch permissions; its file recipe separately describes script access to `plugin-temp:/`, so exact script filesystem behavior is not fully consistent across pages. | Host/UXP-dependent | Do not choose `.idjs` as a least-privilege bridge. Candidate is a plugin with no declared permissions and no use of filesystem/network APIs. | High that permissions are fixed; exact filesystem interpretation remains unresolved. |
 | Plugin permissions | Plugin permissions are explicit. `localFileSystem` supports sandbox/request/fullAccess; network and other permissions are declared. Omitted permissions default to no access. | Manifest v5 current in docs | Candidate declares no permissions: no filesystem, network, clipboard, process launch, or plugin IPC. DOM access itself is not capability-sandboxed; static review remains necessary. | High for manifest model. |
 | Inter-plugin communication | Adobe documents communication among plugins loaded in the same host; it cannot invoke a plugin in another application. | Release-dependent | This is not a FolioWeave-to-InDesign control channel and does not establish authenticated external IPC. | High for documented scope. |
-| Local application inventory | No Adobe API is required to read macOS app bundle metadata. | OS-specific | Use bounded filesystem reads of application `Info.plist` only. Do not launch app, query process, send Apple Events, or inspect user documents. Report UXP runtime and host session unknown. | Local inspector tests establish behavior; not proof of host runtime. |
+| Local application inventory | No Adobe API is required to read macOS app bundle metadata. Current InDesign app bundles may use binary plist format. | OS-specific | Use bounded filesystem reads of application metadata and, for binary plists, a fixed `/usr/bin/plutil` metadata extraction with fixed key/arguments, no shell and no Adobe process. Do not launch app, query process, send Apple Events, or inspect user documents. Report UXP runtime and host session unknown. | Local synthetic tests and one opt-in local inventory establish only bundle metadata, not proof of host runtime. |
 
 ## Sourced references
 
@@ -50,17 +50,21 @@ All sources below are official Adobe documentation; no third-party code or instr
 
 ## Selected approach
 
-Select **Option B: a fixed, owner-invoked UXP command plugin candidate** for a future limited host API observation. This is a static candidate, not installed or executed by this Goal. InDesign 18.5.0 is the documented minimum for UXP plugins. The manifest declares no permissions and the implementation only reads bounded host/document identity and state fields. The candidate has no endpoint, file write, network, process launch, caller-supplied code, open/select/save/export, mutation, or broad page/Story/style extraction.
+Select **a fixed audited child process with private stdio IPC** for the local synthetic worker boundary. The parent starts only the repository's fixed worker using the current Node executable, literal audited worker source, `shell: false`, a minimal environment, and inherited private stdin/stdout pipes. There is no shell, generic command interface, or network listener. This choice applies only to the synthetic worker and synthetic tests in this Goal; it does not connect to InDesign.
 
-Option A (`.idjs`) is not selected because its permissions are fixed and Adobe says Scripts-panel invocation ignores `setResult()`. Option C (OS-level automation) is not selected because reviewed sources do not establish an authenticated external control interface or the needed host/file identity guarantees. A UXP plugin is still only a host-facing API probe; it is not FolioWeave's authenticated worker bridge.
+Each frame is bounded, single-line canonical JSON and binds `requestId` (the durable readiness job ID), fresh `sessionId`, one-use cryptographic nonce, request digest, parent PID, closed capability, and the full server-resolved target scope: project/document, source artifact/hash, derivative artifact/hash, issue-plan ID/version, catalog request digest, materialization ID/path/hash/size/device/inode/link count. The child response must echo the exact values and the parent rejects extra, missing, stale, replayed, or mismatched fields. Existing job idempotency and the durable worker-session journal prevent a consumed or uncertain job from being dispatched again after restart; the nonce is never persisted in clear text.
+
+The local pairing boundary is the parent-created child handle plus private inherited pipes, parent PID check, and fresh challenge. It authenticates this synthetic child exchange only; it does not prove a human identity or an InDesign host identity. A Node child `close` event plus exit code/signal is OS-observed termination evidence for that child process. It is never evidence that InDesign stopped or that any GUI operation ended. Timeout, disconnect, or uncertainty retains the existing lock and job reconciliation state; there is no automatic retry.
+
+The static UXP command remains an uninstalled, unexecuted host API candidate only. It has no channel to this child process and will not be run in this Goal. A future owner-authorized host observation is a separate task. `.idjs` is not selected because its permissions are fixed/broad and Scripts-panel `script.setResult()` is ignored; OS automation is not selected because reviewed sources do not establish authenticated external host IPC.
 
 ## Exact targeting and evidence protocol
 
 1. FolioWeave resolves the source, derivative, job and current issue-plan identity from the existing application-owned catalog; callers provide opaque IDs only.
-2. The existing materializer creates and retains a fresh, private generated derivative and records SHA-256, byte length, path and filesystem identity in the existing artifact manifest. The fixed synthetic worker may prove it read those exact bytes; it does not prove InDesign opened them.
+2. The existing materializer creates and retains a fresh, private generated derivative and records SHA-256, byte length, path and filesystem identity in the existing artifact manifest. The parent starts only the fixed synthetic child and sends the exact job/source/derivative/plan/materialization identity over private stdio. The child may prove it read those exact bytes; it does not prove InDesign opened them.
 3. A future owner manually opens only that generated derivative in a single-purpose InDesign session. The UXP candidate enumerates the bounded open-document collection and reports `id`, `fullName`, `filePath`, `saved` and `modified`; it never reads `activeDocument` or changes the host document.
 4. A future verifier must compare exactly one host-reported document path with the approved generated derivative and bind the report to a fresh request/session/nonce and fixed probe digest. Same basename, duplicate ID/path, no match, multiple matches, unsaved/modified, unsupported/unknown API, stale challenge or any mismatch refuses.
-5. Capture pre/post artifact filesystem identity and SHA-256, host-reported document ID/path/state, application/UXP version, and explicit limits. Host fields remain claims unless a separately reviewed authenticated channel binds the worker to the actual host process and result.
+5. For the synthetic worker, record the durable job/request identity, session/nonce digests, exact materialization identity, response digest, and OS-observed child exit status. A direct child exit is never promoted to InDesign termination or native-operation success. Any later host fields remain claims unless a separately reviewed authenticated channel binds the worker to the actual host process and result.
 
 The protocol cannot prove that the GUI application parsed the same byte sequence whose path/hash FolioWeave measured. A path/hash before and after, host-reported path, document ID, worker PID, or script digest cannot independently close this TOCTOU gap. If exact opened-byte continuity is required, live inspection stays blocked until a documented, authenticated OS/host mechanism can prove it.
 
@@ -70,4 +74,5 @@ The protocol cannot prove that the GUI application parsed the same byte sequence
 - Synthetic evaluation returns only a bounded `matched-untrusted-host-report` candidate or a refusal. Every result fixes `nativeDispatchAllowed: false` and `nativeProofAllowed: false`.
 - Native capabilities stay inspect-only and are not reachable through production routing. No host request is dispatched by this Goal.
 - Timeout, cancellation after dispatch, host crash, malformed/partial response, dirty-state change, identity drift, source modification, or uncertain host completion requires quarantine and reconciliation; no automatic retry or cleanup.
+- No human identity is verified by the synthetic process-pairing boundary; native inspection dispatch and mutation remain disabled until a separate trusted host/identity protocol is reviewed.
 - Real native inspection and mutation remain **NO-GO**. Preflight may be **BLOCKED — NATIVE HOST NOT VERIFIED** even if synthetic tests pass.

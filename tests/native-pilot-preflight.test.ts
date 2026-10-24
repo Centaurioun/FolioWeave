@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { inspectLocalInDesignHost, type LocalHostInventorySource } from '../packages/native-bridge/src/pilot-preflight.ts';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createMacOSHostInventorySource, inspectLocalInDesignHost, type LocalHostInventorySource } from '../packages/native-bridge/src/pilot-preflight.ts';
 
 function source(version?: string, overrides: Partial<LocalHostInventorySource> = {}): LocalHostInventorySource {
   return {
@@ -55,4 +58,53 @@ test('non-macOS platform is unsupported without probing candidates', async () =>
   assert.equal(report.installation, 'unsupported-platform');
   assert.equal(report.hostCompatibility, 'unknown');
   assert.equal(probed, false);
+});
+
+test('recognizes the normal nested Adobe InDesign app bundle layout and two-part bundle versions', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'folio-pilot-inventory-'));
+  try {
+    const app = join(root, 'Adobe InDesign 2025', 'Adobe InDesign 2025.app');
+    await mkdir(join(app, 'Contents'), { recursive: true });
+    await writeFile(join(app, 'Contents', 'Info.plist'), '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>20.0</string></dict></plist>');
+    const source = createMacOSHostInventorySource({ platform: 'darwin', applicationRoots: [root] });
+    const report = await inspectLocalInDesignHost(source);
+    assert.equal(report.installation, 'installed');
+    assert.equal(report.bundleVersion, '20.0');
+    assert.equal(report.documentedPluginMinimum, 'met');
+    assert.equal(report.hostCompatibility, 'unknown');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('multiple installed InDesign bundles are ambiguous and do not select the first', async () => {
+  const report = await inspectLocalInDesignHost(source('20.0.0', {
+    async candidates() { return ['/Applications/Adobe InDesign A.app', '/Applications/Adobe InDesign B.app']; },
+  }));
+  assert.equal(report.installation, 'unknown');
+  assert.equal(report.bundlePath, undefined);
+});
+
+test('binary Info.plist version is read through the injected fixed metadata reader', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'folio-pilot-binary-plist-'));
+  let readPath = '';
+  try {
+    const app = join(root, 'Adobe InDesign.app');
+    await mkdir(join(app, 'Contents'), { recursive: true });
+    await writeFile(join(app, 'Contents', 'Info.plist'), Buffer.from('bplist00synthetic'));
+    const source = createMacOSHostInventorySource({
+      platform: 'darwin',
+      applicationRoots: [root],
+      readBinaryPlistVersion: async (plistPath) => {
+        readPath = plistPath;
+        return '21.6.0.57';
+      },
+    });
+    const report = await inspectLocalInDesignHost(source);
+    assert.equal(report.bundleVersion, '21.6.0.57');
+    assert.equal(report.documentedPluginMinimum, 'met');
+    assert.equal(readPath, join(app, 'Contents', 'Info.plist'));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

@@ -9,7 +9,7 @@ const source = readFileSync(join(root, 'tools/native-inspector/pilot/main.js'), 
 
 test('pilot manifest is an InDesign command plugin with no permissions', () => {
   assert.equal(manifest.manifestVersion, 5);
-  assert.deepEqual(manifest.host, [{ app: 'ID', minVersion: '18.5.0' }]);
+  assert.deepEqual(manifest.host, { app: 'ID', minVersion: '18.5.0' });
   assert.ok(Array.isArray(manifest.entrypoints));
   assert.equal((manifest.entrypoints as Array<{ type: string }>).length, 1);
   assert.equal((manifest.entrypoints as Array<{ type: string }>)[0]?.type, 'command');

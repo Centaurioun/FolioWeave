@@ -12,6 +12,7 @@
 6. **[Previous 12-project source review](../reviews/2026-10-23-integration-evaluation/README.md)** — pinned upstream IDs, licenses, candidate comparisons; do not conflate source review with runtime proof.
 7. **[G1.2 read-only transport and exact targeting plan](plans/2026-10-24-g1-native-readonly-transport-targeting.md)** — synthetic trusted-target guard and fail-closed host boundary; native host verification remains separately gated.
 8. **[G1 native pilot preflight design](specs/2026-10-24-g1-native-pilot-preflight-design.md)** and **[implementation plan](plans/2026-10-24-g1-native-pilot-preflight.md)** — sourced UXP feasibility, static read-only probe candidate, local inventory, and synthetic-only pilot gate; no live InDesign invocation.
+9. **[G1 native pilot owner approval packet](plans/2026-10-24-g1-native-pilot-approval-packet.md)** — synthetic child IPC boundary, candidate hashes, measured/not-measured facts, future read-only procedure, and explicit no-go gate for native dispatch.
 
 ## Launch policy
 
