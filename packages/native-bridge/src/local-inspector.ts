@@ -1,8 +1,8 @@
+import { types as nodeTypes } from 'node:util';
 import {
   NativeInspectionErrorSchema,
   NativeInspectionRequestSchema,
-  NativeInspectionEnvelopeSchema,
-  NativeTargetSchema,
+  safeParseNativeInspectionEnvelope,
   SCHEMA_VERSION,
   type NativeInspectionError,
   type NativeInspectionRequest,
@@ -32,9 +32,12 @@ export interface LocalReadOnlyInspectionTransport {
 export type LocalInspectionResult = { readonly ok: false; readonly error: NativeInspectionError };
 
 const UNAVAILABLE = 'No trusted local native inspection transport is configured.';
-const TIMEOUT = 'Local native inspection timed out.';
-const CANCELLED = 'Local native inspection was cancelled.';
-const DISCONNECTED = 'Local native inspection transport disconnected.';
+const TIMEOUT = 'Local native inspection timed out; worker outcome is unknown. Reconcile before another request.';
+const CANCELLED_BEFORE_DISPATCH = 'Local native inspection was cancelled before transport dispatch.';
+const CANCELLED_OUTCOME_UNKNOWN = 'Local native inspection was cancelled; cancellation does not confirm worker termination. Worker outcome is unknown. Reconcile before another request.';
+const DISCONNECTED = 'Local native inspection transport disconnected; worker outcome is unknown. Reconcile before another request.';
+const MALFORMED_RESPONSE = 'Local native inspection response is malformed, non-JSON, or exceeds the inspection envelope limit.';
+const UNEXPECTED_RESPONSE = 'Local native inspection response has an unsupported provenance kind.';
 const RESPONSE_MISMATCH = 'Local native inspection response does not match the resolved target and request.';
 const UNAUTHENTICATED = 'No authenticated local worker can attest this host observation.';
 
@@ -105,7 +108,7 @@ export async function inspectResolvedNativeTarget(
     return { ok: false, error: inspectionError('INSPECTION_UNAVAILABLE', UNAVAILABLE, requestId) };
   }
   if (options.signal?.aborted) {
-    return { ok: false, error: inspectionError('INSPECTION_UNAVAILABLE', CANCELLED, requestId) };
+    return { ok: false, error: inspectionError('INSPECTION_UNAVAILABLE', CANCELLED_BEFORE_DISPATCH, requestId) };
   }
   const timeoutMs = options.timeoutMs ?? 10_000;
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 120_000) {
@@ -141,30 +144,31 @@ export async function inspectResolvedNativeTarget(
   try {
     const outcome = await Promise.race([transport.inspect(target, parsedRequest.data, controller.signal), timeout, cancellation]);
     if (outcome.kind === 'disconnected') {
-      return { ok: false, error: inspectionError('INSPECTION_UNAVAILABLE', DISCONNECTED, requestId, true) };
+      return { ok: false, error: inspectionError('INSPECTION_UNAVAILABLE', DISCONNECTED, requestId) };
     }
-    const parsed = NativeInspectionEnvelopeSchema.safeParse(outcome.payload);
-    if (!parsed.success ||
-      !sameIdentity(request, parsed.data.request) ||
-      !NativeTargetSchema.safeParse(parsed.data.target).success ||
-      !sameTargetIdentity(request, parsed.data.target) ||
-      parsed.data.provenance.kind !== 'host-observed') {
+    const parsed = safeParseNativeInspectionEnvelope(outcome.payload, {
+      rejectObject: (value) => nodeTypes.isProxy(value),
+    });
+    if (!parsed.success) {
+      return { ok: false, error: inspectionError('INVALID_REQUEST', MALFORMED_RESPONSE, requestId) };
+    }
+    if (!sameIdentity(request, parsed.data.request) || !sameTargetIdentity(request, parsed.data.target)) {
       return { ok: false, error: inspectionError('IDENTITY_MISMATCH', RESPONSE_MISMATCH, requestId) };
     }
-    if (target.nativeDocumentId !== undefined && parsed.data.target.nativeDocumentId !== target.nativeDocumentId) {
-      return { ok: false, error: inspectionError('IDENTITY_MISMATCH', RESPONSE_MISMATCH, requestId) };
+    if (parsed.data.provenance.kind !== 'host-observed') {
+      return { ok: false, error: inspectionError('INVALID_REQUEST', UNEXPECTED_RESPONSE, requestId) };
     }
     // The repository has no authenticated worker/pairing verifier. A schema-valid
     // `host-observed` payload is only a claim and must never be promoted to success.
     return { ok: false, error: inspectionError('INSPECTION_UNAVAILABLE', UNAUTHENTICATED, requestId) };
   } catch {
     if (timedOut) {
-      return { ok: false, error: inspectionError('INSPECTION_UNAVAILABLE', TIMEOUT, requestId, true) };
+      return { ok: false, error: inspectionError('INSPECTION_UNAVAILABLE', TIMEOUT, requestId) };
     }
     if (cancelled || options.signal?.aborted) {
-      return { ok: false, error: inspectionError('INSPECTION_UNAVAILABLE', CANCELLED, requestId) };
+      return { ok: false, error: inspectionError('INSPECTION_UNAVAILABLE', CANCELLED_OUTCOME_UNKNOWN, requestId) };
     }
-    return { ok: false, error: inspectionError('INSPECTION_UNAVAILABLE', DISCONNECTED, requestId, true) };
+    return { ok: false, error: inspectionError('INSPECTION_UNAVAILABLE', DISCONNECTED, requestId) };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     options.signal?.removeEventListener('abort', onAbort);

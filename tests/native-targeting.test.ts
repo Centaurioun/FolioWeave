@@ -63,6 +63,18 @@ function isResolutionError(value: unknown): value is { code: string } {
   return !!value && typeof value === 'object' && 'code' in value;
 }
 
+async function hostObservedEnvelope(request: NativeInspectionRequest): Promise<Record<string, any>> {
+  const envelope = JSON.parse(await readFile(new URL('./fixtures/native-inspection-synthetic.json', import.meta.url), 'utf8')) as Record<string, any>;
+  const { mode: _mode, capabilities: _capabilities, ...nativeTarget } = request;
+  envelope.target = nativeTarget;
+  envelope.request = request;
+  envelope.provenance = {
+    kind: 'host-observed', host: { status: 'measured', value: 'Adobe InDesign' },
+    version: { status: 'measured', value: '21.0' }, capabilities: ['inspect-geometry', 'inspect-stories', 'inspect-styles'],
+  };
+  return envelope;
+}
+
 test('exact trusted target resolves only after metadata, plan, open state, path and bytes match', async (t) => {
   const setupResult = await setup(t);
   const resolved = await resolveNativeTarget(setupResult.request, setupResult.evidence);
@@ -172,6 +184,11 @@ test('a valid resolved target dispatches one typed request and never retries a d
   });
   assert.equal(result.ok, false);
   assert.equal(dispatches, 1);
+  if (!result.ok) {
+    assert.equal(result.error.code, 'INSPECTION_UNAVAILABLE');
+    assert.equal(result.error.retryable, false);
+    assert.match(result.error.message, /worker outcome is unknown.*reconcile/i);
+  }
   const replay = await inspectResolvedNativeTarget(resolved, {
     async inspect() { dispatches += 1; return { kind: 'disconnected' }; },
   });
@@ -189,16 +206,32 @@ test('timeouts, cancellation, malformed response, and missing transport fail wit
   const hung = inspectResolvedNativeTarget(resolved, { async inspect(_target, _request, signal) { dispatches += 1; timeoutSignal = signal; return new Promise(() => undefined); } }, { timeoutMs: 5 });
   const timeout = await hung;
   assert.equal(timeout.ok, false);
+  if (!timeout.ok) {
+    assert.equal(NativeInspectionErrorSchema.safeParse(timeout.error).success, true);
+    assert.equal(timeout.error.code, 'INSPECTION_UNAVAILABLE');
+    assert.equal(timeout.error.retryable, false);
+    assert.match(timeout.error.message, /timed out.*outcome is unknown.*reconcile/i);
+  }
   assert.equal(dispatches, 1);
   assert.equal(timeoutSignal?.aborted, true);
-  const absent = await inspectResolvedNativeTarget(resolved);
+  const absentTarget = await resolveNativeTarget(base.request, base.evidence);
+  assert.equal(isResolutionError(absentTarget), false);
+  if (isResolutionError(absentTarget)) return;
+  const absent = await inspectResolvedNativeTarget(absentTarget);
   assert.equal(absent.ok, false);
   const alreadyCancelled = new AbortController();
   alreadyCancelled.abort();
-  const cancelledBeforeDispatch = await inspectResolvedNativeTarget(resolved, {
+  const cancelBeforeTarget = await resolveNativeTarget(base.request, base.evidence);
+  assert.equal(isResolutionError(cancelBeforeTarget), false);
+  if (isResolutionError(cancelBeforeTarget)) return;
+  const cancelledBeforeDispatch = await inspectResolvedNativeTarget(cancelBeforeTarget, {
     async inspect() { dispatches += 1; return { kind: 'disconnected' }; },
   }, { signal: alreadyCancelled.signal });
   assert.equal(cancelledBeforeDispatch.ok, false);
+  if (!cancelledBeforeDispatch.ok) {
+    assert.equal(cancelledBeforeDispatch.error.retryable, false);
+    assert.match(cancelledBeforeDispatch.error.message, /cancelled before transport dispatch/i);
+  }
   assert.equal(dispatches, 1);
   const cancelTarget = await resolveNativeTarget(base.request, base.evidence);
   assert.equal(isResolutionError(cancelTarget), false);
@@ -208,7 +241,13 @@ test('timeouts, cancellation, malformed response, and missing transport fail wit
   const running = inspectResolvedNativeTarget(cancelTarget, { async inspect(_target, _request, signal) { dispatches += 1; runningSignal = signal; return new Promise(() => undefined); } }, { signal: duringCancel.signal });
   await new Promise(resolve => setImmediate(resolve));
   duringCancel.abort();
-  assert.equal((await running).ok, false);
+  const cancelledDuringDispatch = await running;
+  assert.equal(cancelledDuringDispatch.ok, false);
+  if (!cancelledDuringDispatch.ok) {
+    assert.equal(cancelledDuringDispatch.error.code, 'INSPECTION_UNAVAILABLE');
+    assert.equal(cancelledDuringDispatch.error.retryable, false);
+    assert.match(cancelledDuringDispatch.error.message, /cancellation does not confirm worker termination.*reconcile/i);
+  }
   assert.equal(runningSignal?.aborted, true);
   assert.equal(dispatches, 2);
   const malformedTarget = await resolveNativeTarget(base.request, base.evidence);
@@ -216,6 +255,70 @@ test('timeouts, cancellation, malformed response, and missing transport fail wit
   if (isResolutionError(malformedTarget)) return;
   const malformed = await inspectResolvedNativeTarget(malformedTarget, { async inspect() { return { kind: 'response', payload: { fake: true } }; } });
   assert.equal(malformed.ok, false);
+  if (!malformed.ok) {
+    assert.equal(NativeInspectionErrorSchema.safeParse(malformed.error).success, true);
+    assert.equal(malformed.error.code, 'INVALID_REQUEST');
+    assert.notEqual(malformed.error.code, 'IDENTITY_MISMATCH');
+  }
+});
+
+test('transport response parsing rejects oversized, cyclic, accessor-backed, and deep payloads with structured malformed errors', async (t) => {
+  const base = await setup(t);
+  const payload = await hostObservedEnvelope(base.request);
+  const cyclic = await hostObservedEnvelope(base.request);
+  cyclic.untrusted = cyclic;
+  let getterReads = 0;
+  const accessorBacked = await hostObservedEnvelope(base.request);
+  Object.defineProperty(accessorBacked, 'provenance', {
+    enumerable: true,
+    get() { getterReads += 1; return payload.provenance; },
+  });
+  const deep = await hostObservedEnvelope(base.request);
+  let cursor = deep;
+  for (let depth = 0; depth < 40; depth += 1) {
+    const next: Record<string, unknown> = {};
+    cursor.untrusted = next;
+    cursor = next;
+  }
+  const oversized = { ...payload, untrusted: 'x'.repeat(1_100_000) };
+  const nonPlain = { ...payload, untrusted: new Date('2026-10-24T00:00:00.000Z') };
+  let proxyTrapCalls = 0;
+  const proxyHandler = {
+    get(target: object, key: PropertyKey, receiver: unknown) { proxyTrapCalls += 1; return Reflect.get(target, key, receiver); },
+    getPrototypeOf(target: object) { proxyTrapCalls += 1; return Reflect.getPrototypeOf(target); },
+    ownKeys(target: object) { proxyTrapCalls += 1; return Reflect.ownKeys(target); },
+    getOwnPropertyDescriptor(target: object, key: PropertyKey) { proxyTrapCalls += 1; return Reflect.getOwnPropertyDescriptor(target, key); },
+  };
+  const rootProxy = new Proxy(await hostObservedEnvelope(base.request), proxyHandler);
+  const nestedProxy = await hostObservedEnvelope(base.request);
+  nestedProxy.untrusted = new Proxy({ harmless: true }, proxyHandler);
+  const hostile: Array<[string, unknown]> = [
+    ['oversized valid-looking payload', oversized],
+    ['cyclic payload', cyclic],
+    ['getter-backed payload', accessorBacked],
+    ['non-plain payload', nonPlain],
+    ['excessively deep payload', deep],
+    ['root proxy payload', rootProxy],
+    ['nested proxy payload', nestedProxy],
+  ];
+
+  for (const [label, responsePayload] of hostile) {
+    const resolved = await resolveNativeTarget(base.request, base.evidence);
+    assert.equal(isResolutionError(resolved), false, label);
+    if (isResolutionError(resolved)) continue;
+    const result = await inspectResolvedNativeTarget(resolved, {
+      async inspect() { return { kind: 'response', payload: responsePayload }; },
+    });
+    assert.equal(result.ok, false, label);
+    if (!result.ok) {
+      assert.equal(NativeInspectionErrorSchema.safeParse(result.error).success, true, label);
+      assert.equal(result.error.code, 'INVALID_REQUEST', label);
+      assert.notEqual(result.error.code, 'IDENTITY_MISMATCH', label);
+      assert.equal(result.error.retryable, false, label);
+    }
+  }
+  assert.equal(getterReads, 0, 'bounded parser must reject accessors without invoking them');
+  assert.equal(proxyTrapCalls, 0, 'proxy payloads must be rejected before invoking any proxy traps');
 });
 
 test('schema-valid host-observed claims remain unauthenticated and cannot be reported as inspection success', async (t) => {
@@ -223,19 +326,25 @@ test('schema-valid host-observed claims remain unauthenticated and cannot be rep
   const resolved = await resolveNativeTarget(base.request, base.evidence);
   assert.equal(isResolutionError(resolved), false);
   if (isResolutionError(resolved)) return;
-  const envelope = JSON.parse(await readFile(new URL('./fixtures/native-inspection-synthetic.json', import.meta.url), 'utf8')) as Record<string, any>;
-  const { mode: _mode, capabilities: _capabilities, ...nativeTarget } = base.request;
-  envelope.target = nativeTarget;
-  envelope.request = base.request;
-  envelope.provenance = {
-    kind: 'host-observed', host: { status: 'measured', value: 'Adobe InDesign' },
-    version: { status: 'measured', value: '21.0' }, capabilities: ['inspect-geometry', 'inspect-stories', 'inspect-styles'],
-  };
+  const envelope = await hostObservedEnvelope(base.request);
   const result = await inspectResolvedNativeTarget(resolved, {
     async inspect() { return { kind: 'response', payload: envelope }; },
   });
   assert.equal(result.ok, false);
   if (!result.ok) assert.match(result.error.message, /authenticated local worker/i);
+
+  const mismatchedTarget = await resolveNativeTarget(base.request, base.evidence);
+  assert.equal(isResolutionError(mismatchedTarget), false);
+  if (isResolutionError(mismatchedTarget)) return;
+  const mismatchedEnvelope = await hostObservedEnvelope({ ...base.request, requestId: 'different-request' });
+  const mismatch = await inspectResolvedNativeTarget(mismatchedTarget, {
+    async inspect() { return { kind: 'response', payload: mismatchedEnvelope }; },
+  });
+  assert.equal(mismatch.ok, false);
+  if (!mismatch.ok) {
+    assert.equal(NativeInspectionErrorSchema.safeParse(mismatch.error).success, true);
+    assert.equal(mismatch.error.code, 'IDENTITY_MISMATCH');
+  }
 });
 
 test('caller-constructed target values cannot cross the resolved-target transport boundary', async () => {
