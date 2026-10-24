@@ -1,10 +1,23 @@
-# FolioWeave Studio (Faz A & A.5 — Yapısal Denetçi, DOCX Ayrıştırıcı, Sayı Planlayıcı ve Gerçek Belge Güvenilirliği)
+# FolioWeave Studio (Yerel Editoryal Üretim Çalışma Alanı)
 
-**FolioWeave Studio**, dergi tasarım ekiplerinin geçmiş InDesign (`.idml`) sayılarından yapısal mizanpaj kalıplarını incelemesini, yeni sayı için gelen Word (`.docx`) yazmalarını kayıp muhasebesiyle ayrıştırmasını ve şema doğrulamalı bir sayı planı (`VersionedIssuePlan`) hazırlamasını sağlayan editoryal üretim çalışma alanıdır.
+**FolioWeave Studio**, dergi ekiplerinin InDesign (`.idml`) sayılarını incelemesini, Word (`.docx`) yazmalarını kaynak sırasını koruyarak ayrıştırmasını ve yeni sayı planı hazırlayıp üretim paketini indirmesini sağlayan yerel editoryal çalışma alanıdır.
 
 ---
 
 ## 1. Faz A & A.5 Kapsamında Gerçekten Uygulanan Özellikler
+
+### Uçtan Uca Yerel Sayı Hazırlama
+
+- Yeni proje oluşturun veya uygulamayı yeniden açtığınızda önceki projenize dönün.
+- `.idml` düzeni ve `.docx` makaleleri yükleyin; mevcut ZIP/XML güvenlik sınırları uygulanır.
+- IDML sayfa/Story/frame yapısını ve DOCX'in sıralı içerik bloklarını inceleyin.
+- İçe aktarılan IDML spread'lerinden kaynak SHA-256 parmak izine bağlı yapısal arketip adayları ve DOCX bloklarına dayalı öneriler alın. Öneriler tasarımcı incelemesi bekler; dizgi ölçümü değildir.
+- Makaleleri sayı planına alın, sezgisel sayfa aralıklarını gözden geçirin ve etkin Story bağlantısını seçip onaylayın.
+- IDML koordinatlarından yaklaşık yapısal önizleme görün; bu çizim InDesign render'ı veya baskı provası değildir.
+- Üretim teslim ZIP paketini indirin. Paket özgün IDML/DOCX baytlarını değiştirmeden içerir; sayı planı, sıralı makale defterleri, Story/frame eşleme kaydı, uyarılar ve provenance manifesti ekler. Metin IDML Story'lerine yazılmaz; tasarımcıya inceleme ve InDesign içinde uygulama için teslim edilir.
+- Projeler, dosya kayıtları, parser raporları, planlar ve özgün kaynak baytları SHA-256 doğrulamasıyla yerel olarak kalıcı saklanır.
+
+Varsayılan veri kökü `~/.local/share/folioweave`; `FOLIOWEAVE_DATA_DIR` ile değiştirilebilir.
 
 - **Güçlendirilmiş ZIP ve XML Güvenlik Katmanı (`packages/idml-core`, `packages/docx-core`)**:
   - **Ön-Açılım (Pre-Decompression) Ham ZIP Merkezi Dizin Denetimi**: `JSZip.loadAsync` çağrılmadan önce ham ZIP Merkezi Dizin (Central Directory `0x06054b50` ve `0x02014b50`) başlıklarını tarayarak Zip-Slip yol aşımı (`..`, `.`, `/`, `\`), girdi sayısı sınırı, tekil/toplam açılmış boyut sınırı ve aşırı sıkıştırma oranı (Zip-Bomb) kontrollerini bellek tahsisi öncesinde uygular.
@@ -20,17 +33,18 @@
   - **İzlenen Değişiklikler (Track Changes `w:ins` / `w:del`)**: Silinen metinleri (`w:delText`) asla ana paragraf metnine karıştırmaz; ekleme ve silmeleri yazar/tarih bilgisiyle `segment.revisions` altında ayrı ayrı raporlar.
   - **Çift Yönlü Dipnot Bağlantısı ve Bağsız Dipnot Muhasebesi**: Gövde paragraflarında `referencedFootnoteIds`, dipnot bloklarında `footnoteId` ve `parentBlockId` bağlantılarını kurar; `word/footnotes.xml` içindeki referanssız dipnotları kaybetmeden `unlinkedFootnotesCount` ile raporlar.
   - **Paragraf vs. Run Biçimlendirme Ayrımı**: Paragraf düzeyi varsayılan biçimlendirmeyi (`<w:pPr><w:rPr>`) `paragraphFormatting` altında tutar; satır içi kısmi biçimlendirmeyle (`inlineFormatting.isPartialRunFormatting`) karıştırmaz.
-- **Örnek Veri Kirliliğinden Arındırılmış Proje Başlatma (`src/server/repository.ts`)**:
-  - Yeni oluşturulan gerçek kullanıcı projeleri (`isSampleData: false`) tamamen boş bir `DesignProfile` (`rules: []`, `archetypes: []`, `pageDimensionsMm: null`) ile başlar; sentetik örnek derginin kuralları veya arketipleri gerçek projelere asla kopyalanmaz.
+- **Kaynak Bazlı Tasarım Adayları (`src/server/repository.ts`, `packages/issue-planner`)**:
+  - Yeni kullanıcı projelerine sentetik örnek arketipleri kopyalanmaz. IDML yüklendikten sonra spread/frame/story yapısından, kaynak dosya SHA-256'sına bağlı adaylar türetilir; bu adaylar dizgi veya baskı uyumunu ölçtüğünü iddia etmez.
 
 ---
 
 ## 2. Güvenlik ve Dağıtım Sınırları (Önemli)
 
-- **Tek Kullanıcılı Yerel Geliştirme Kapsamı**: Uygulama API'sinin genel kullanıcı kimlik doğrulaması yoktur; sunucu `127.0.0.1` üzerinde dinler ve belge/proje verileri süreç belleğinde tutulur. Uygulamayı ağ arabirimlerine veya herkese açık bir ortama açmayın.
+- **Tek Kullanıcılı Yerel Geliştirme Kapsamı**: Uygulama API'sinin genel kullanıcı kimlik doğrulaması yoktur; sunucu `127.0.0.1` üzerinde dinler ve tarayıcı mutation istekleri loopback same-origin denetiminden geçer. Uygulamayı ağ arabirimlerine veya herkese açık bir ortama açmayın.
+- **Yerel Kalıcı Çalışma Alanı**: Projeler ve özgün belgeler bu bilgisayarda saklanır. Veri kökü şifrelenmiş kasa değildir; Git dışında ve yerel kullanıcı hesabı kapsamında tutulmalıdır.
 - **Sınırlı Yerel Eşleştirme**: Sunucu tarafında en az 32 karakterli `FOLIOWEAVE_LOCAL_PAIRING_SECRET` ayarlanırsa, same-origin yerel eşleştirme onay kayıtlarını etkinleştirir. Bu, paylaşılan sırrı bilen yerel operatörün kimliğini doğrular; işletim sistemi hesabı veya biyometrik kimlik kanıtı değildir. Onay kaydı tek başına yazma yetkisi sağlamaz.
 - **Yerel onay defteri**: Kayıtlar varsayılan olarak `~/.local/share/folioweave/approval-records-v1.json` altında `0600` izinleriyle atomik olarak saklanır. Konum `FOLIOWEAVE_APPROVAL_STORE_PATH` ile mutlak bir yola taşınabilir. Eşleştirme, plan/sürüm, kaynak SHA-256, belge parmak izi ve işlem özeti uyuşmazsa onay reddedilir; süre dolumu, iptal ve tek kullanımlı tüketim denetlenir.
-- **Yerel belge değişikliği kapalıdır**: Bu sürümde native/Adobe belge değişikliği uç noktası yoktur ve `nativeMutationEnabled` daima `false` döner. Onaylı işlem doğrulaması yalnızca salt okunur ön kontroldür; koruma koşulları son işlem sonrası incelenmeden `verified` sayılmaz.
+- **Native belge yazımı ve render kapalıdır**: Bu sürüm Adobe InDesign içinde Story yazımı, `.indd` veya üretilmiş PDF oluşturmaz. Üretim ZIP'i kaynak koruyan yapısal çalışma paketidir; native değişiklik uç noktası yoktur.
 - **Genel dağıtım için uygun değildir**: Bu tek süreçli yerel sürüm çok kullanıcılı veya herkese açık dağıtım, genel API kimlik doğrulaması, şifreli proje depolaması ya da eşzamanlı çok süreçli onay yazımı sağlamaz.
 - **Gizlilik ve Git Hijyeni**: Yayımlanmamış gerçek `.docx` yazmaları, ticari dergi `.indd`/`.idml` arşivleri, lisanslı fontlar ve API anahtarları asla Git geçmişine eklenmemelidir.
 

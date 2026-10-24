@@ -14,6 +14,7 @@ import {
 export interface HealthResponse {
   status: string;
   phase: string;
+  /** Describes project and artifact storage reported by the local server. */
   storageMode: string;
   aiProvider: {
     available: boolean;
@@ -38,6 +39,24 @@ export interface WorkspaceSnapshot {
   issuePlans: VersionedIssuePlan[];
   designProfile: DesignProfile;
   archetypes: LayoutArchetype[];
+}
+
+export interface GeneratedArtifactRecord {
+  kind: string;
+  fileId: string;
+  sha256: string;
+  validationStatus: string;
+  fileName?: string;
+  contentType?: string;
+}
+
+export interface ProductionJobResult {
+  jobId: string;
+  status: string;
+  artifacts: GeneratedArtifactRecord[];
+  warnings: string[];
+  job?: { jobId: string; state: string; jobVersion: number };
+  nativeMutationEnabled?: boolean;
 }
 
 export interface ValidateEditOperationResponse {
@@ -164,19 +183,25 @@ export const api = {
     issuePlanId: string;
     sourceFileId: string;
     idempotencyKey: string;
-  }): Promise<{
-    jobId: string;
-    status: string;
-    artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
-    warnings: string[];
-    job?: { jobId: string; state: string; jobVersion: number };
-    nativeMutationEnabled?: boolean;
-  }> {
+  }): Promise<ProductionJobResult> {
     return fetch('/api/render-jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }).then((r) => handleJson(r));
+    }).then((r) => handleJson<ProductionJobResult>(r));
+  },
+
+  generateProductionOutput(payload: {
+    projectId: string;
+    planId: string;
+    layoutFileId: string;
+    idempotencyKey: string;
+  }): Promise<ProductionJobResult> {
+    return fetch(`/api/issue-plans/${encodeURIComponent(payload.planId)}/production-output`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<ProductionJobResult>(r));
   },
 
   suggestArticleWithAI(payload: {

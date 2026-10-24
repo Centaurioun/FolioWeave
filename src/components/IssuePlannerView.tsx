@@ -431,6 +431,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                       {/* Optional Target IDML Story Binding */}
                       <td className="py-3 px-3 align-top">
                         {currentIdml ? (
+                          <>
                           <select
                             aria-label={`Hedef IDML öykü bağlantısı sıra ${item.position}`}
                             value={
@@ -468,6 +469,26 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                               ))
                             )}
                           </select>
+                          {item.targetIssueFileId && item.targetStoryId && (() => {
+                            const report = idmlReports[item.targetIssueFileId];
+                            const story = report?.stories.find((candidate) => candidate.storyId === item.targetStoryId);
+                            const confirmable = story?.isActive && story.storyContext === 'document-active' && story.editSafety !== 'unsupported-read-only';
+                            return (
+                              <label className="mt-2 flex items-start gap-2 text-[11px] leading-relaxed text-[#57534E]">
+                                <input
+                                  type="checkbox"
+                                  disabled={!confirmable}
+                                  checked={item.bindingStatus === 'confirmed'}
+                                  onChange={(event) => setItems((prev) => prev.map((candidate, itemIndex) => itemIndex === idx
+                                    ? { ...candidate, bindingStatus: event.target.checked ? 'confirmed' : 'inferred' }
+                                    : candidate))}
+                                  className="mt-0.5 accent-[#9A3412]"
+                                />
+                                <span>{confirmable ? 'Bu makalenin bu etkin Story bağlantısını onaylıyorum.' : 'Etkin ve desteklenen Story seçilmeden bağlantı onaylanamaz.'}</span>
+                              </label>
+                            );
+                          })()}
+                          </>
                         ) : (
                           <span className="text-[#78716C]">IDML yok</span>
                         )}
