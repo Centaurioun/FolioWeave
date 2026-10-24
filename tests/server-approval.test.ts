@@ -54,20 +54,33 @@ async function prepareTestState() {
   const snapshot = projectRepository.getWorkspaceSnapshot(project.projectId)!;
   const file = snapshot.files.find((candidate) => candidate.kind === 'idml')!;
   const report = snapshot.idmlReports[file.fileId]!;
-  const story = report.stories.find((candidate) => candidate.storyContext === 'document-active' && candidate.editSafety === 'safe-editable')!;
   const plan = snapshot.issuePlans[0]!;
+  const planArticle = plan.articles.find((candidate) =>
+    candidate.targetIssueFileId === file.fileId &&
+    candidate.targetStoryId &&
+    report.stories.some((story) => story.storyId === candidate.targetStoryId && story.isActive && story.editSafety === 'safe-editable')
+  )!;
+  const story = report.stories.find((candidate) => candidate.storyId === planArticle.targetStoryId)!;
+  const confirmedPlan = {
+    ...plan,
+    articles: plan.articles.map((article) => article.articleId === planArticle.articleId
+      ? { ...article, bindingStatus: 'confirmed' as const }
+      : article),
+  };
+  projectRepository.saveIssuePlan(confirmedPlan);
   const operation: EditOperation = {
     schemaVersion: SCHEMA_VERSION,
     operationId: 'op-server-approval-test',
     documentFingerprint: report.documentFingerprint,
     operation: 'replace_story_content',
     target: { storyId: story.storyId },
+    sourceArticleId: planArticle.articleId,
     bindingState: 'confirmed',
     preconditions: [{ field: 'document.sha256', operator: 'unchanged-hash', value: file.sha256 }],
     preserve: [],
     requiresApproval: false,
   };
-  return { file, report, plan, operation };
+  return { file, report, plan: confirmedPlan, operation };
 }
 
 test('client userApproved=true without a paired and scoped approval cannot authorize a modifying operation', async () => {
@@ -266,6 +279,100 @@ test('cross-origin pairing and stale plan versions are refused', async () => {
     assert.equal(stale.response.status, 422);
     assert.match(String(stale.body.error), /STALE_ISSUE_PLAN_VERSION/);
   } finally {
+    await stopServer(server);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('client-confirmed Story bindings must match the current versioned issue plan', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-server-approval-'));
+  const store = new LocalApprovalStore(path.join(directory, 'approval.json'));
+  const { server, baseUrl } = await startServer({ approvalStore: store, pairingSecret });
+  let originalPlan: Awaited<ReturnType<typeof prepareTestState>>['plan'] | undefined;
+  try {
+    const paired = await post(baseUrl, '/api/local-identity/pair', { pairingSecret });
+    const cookie = paired.response.headers.get('set-cookie')!.split(';', 1)[0]!;
+    const { file, report, plan } = await prepareTestState();
+    originalPlan = plan;
+    const planArticle = plan.articles.find((candidate) =>
+      candidate.targetIssueFileId === file.fileId &&
+      candidate.targetStoryId &&
+      report.stories.some((story) => story.storyId === candidate.targetStoryId && story.isActive)
+    )!;
+    const operation: EditOperation = {
+      schemaVersion: SCHEMA_VERSION,
+      operationId: 'op-forged-plan-binding',
+      documentFingerprint: report.documentFingerprint,
+      operation: 'replace_story_content',
+      target: { storyId: planArticle.targetStoryId! },
+      sourceArticleId: planArticle.articleId,
+      bindingState: 'confirmed',
+      preconditions: [],
+      preserve: [],
+      requiresApproval: false,
+    };
+    const operations: EditOperation[] = [
+      operation,
+      {
+        ...operation,
+        operation: 'assign_article_to_layout',
+        target: { ...operation.target, archetypeId: 'sample-essay-two-col' },
+      },
+    ];
+
+    const cases = [
+      {
+        label: 'inferred',
+        article: { ...planArticle, bindingStatus: 'inferred' as const },
+        expectedError: /ISSUE_PLAN_BINDING_UNCONFIRMED/,
+      },
+      {
+        label: 'unassigned',
+        article: { ...planArticle, bindingStatus: 'unassigned' as const },
+        expectedError: /ISSUE_PLAN_BINDING_UNCONFIRMED/,
+      },
+      {
+        label: 'different Story',
+        article: { ...planArticle, bindingStatus: 'confirmed' as const, targetStoryId: 'story-other' },
+        expectedError: /ISSUE_PLAN_BINDING_MISMATCH/,
+      },
+      {
+        label: 'different document',
+        article: { ...planArticle, bindingStatus: 'confirmed' as const, targetIssueFileId: 'file-other' },
+        expectedError: /ISSUE_PLAN_BINDING_MISMATCH/,
+      },
+    ];
+
+    for (const candidateOperation of operations) {
+      for (const testCase of cases) {
+        projectRepository.saveIssuePlan({
+          ...plan,
+          articles: plan.articles.map((article) => article.articleId === planArticle.articleId ? testCase.article : article),
+        });
+        const response = await post(baseUrl, '/api/operations/approvals', {
+          fileId: file.fileId,
+          operation: candidateOperation,
+          planId: plan.planId,
+          expectedVersion: plan.version,
+        }, cookie);
+        assert.equal(response.response.status, 422, `${candidateOperation.operation}: ${testCase.label} binding should be refused`);
+        assert.match(String(response.body.error), testCase.expectedError);
+        assert.equal(response.body.nativeMutationEnabled, false);
+
+        const validation = await post(baseUrl, '/api/operations/validate', {
+          fileId: file.fileId,
+          operation: candidateOperation,
+          planId: plan.planId,
+          expectedVersion: plan.version,
+          approvalId: 'approval-not-reached',
+        }, cookie);
+        assert.equal(validation.response.status, 422, `${candidateOperation.operation}: ${testCase.label} binding should fail validation`);
+        assert.match(String(validation.body.error), testCase.expectedError);
+        assert.equal(validation.body.nativeMutationEnabled, false);
+      }
+    }
+  } finally {
+    if (originalPlan) projectRepository.saveIssuePlan(originalPlan);
     await stopServer(server);
     await rm(directory, { recursive: true, force: true });
   }

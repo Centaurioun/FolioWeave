@@ -529,7 +529,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
     planId: string,
     expectedVersion: number,
     effectiveOperation: ReturnType<typeof EditOperationSchema.parse>
-  ): { scope: ApprovalScope; report: NonNullable<ReturnType<typeof projectRepository.getIdmlReport>> } => {
+  ): {
+    scope: ApprovalScope;
+    report: NonNullable<ReturnType<typeof projectRepository.getIdmlReport>>;
+    plan: VersionedIssuePlan;
+  } => {
     const file = projectRepository.getFile(fileId);
     const report = projectRepository.getIdmlReport(fileId);
     if (!file || file.kind !== 'idml' || !report) throw new Error('IDML_DOCUMENT_NOT_FOUND');
@@ -541,6 +545,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     if (!capability) throw new Error('OPERATION_CAPABILITY_UNSUPPORTED');
     return {
       report,
+      plan,
       scope: {
         projectId: file.projectId,
         documentId: file.fileId,
@@ -553,6 +558,20 @@ export async function createAppServer(options: AppServerOptions = {}) {
       },
     };
   };
+
+  function assertConfirmedIssuePlanBinding(
+    plan: VersionedIssuePlan,
+    fileId: string,
+    operation: ReturnType<typeof EditOperationSchema.parse>
+  ): void {
+    if (operation.operation !== 'replace_story_content' && operation.operation !== 'assign_article_to_layout') return;
+    if (!operation.sourceArticleId) throw new Error('ISSUE_PLAN_BINDING_UNCONFIRMED');
+    const article = plan.articles.find((candidate) => candidate.articleId === operation.sourceArticleId);
+    if (!article || article.bindingStatus !== 'confirmed') throw new Error('ISSUE_PLAN_BINDING_UNCONFIRMED');
+    if (article.targetIssueFileId !== fileId || article.targetStoryId !== operation.target.storyId) {
+      throw new Error('ISSUE_PLAN_BINDING_MISMATCH');
+    }
+  }
 
   app.post('/api/operations/approvals', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -571,7 +590,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
         return res.status(400).json({ error: 'ISSUE_PLAN_VERSION_REQUIRED' });
       }
       const effectiveOperation = { ...parsedOperation, requiresApproval: true };
-      const { scope, report } = buildApprovalScope(String(fileId || ''), planId, expectedVersion, effectiveOperation);
+      const { scope, report, plan } = buildApprovalScope(String(fileId || ''), planId, expectedVersion, effectiveOperation);
       const file = projectRepository.getFile(String(fileId));
       const snapshot = projectRepository.getWorkspaceSnapshot(file!.projectId);
       const semanticContext = getOperationContext(
@@ -582,6 +601,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       );
       // Approval recording follows a full preflight, but never executes a native mutation.
       validateStoryTarget({ ...effectiveOperation, requiresApproval: false }, semanticContext);
+      assertConfirmedIssuePlanBinding(plan, file!.fileId, effectiveOperation);
       const requestedTtl = Number(expiresInSeconds ?? 300);
       if (!Number.isInteger(requestedTtl) || requestedTtl < 1 || requestedTtl > 900) {
         return res.status(400).json({ error: 'APPROVAL_TTL_OUT_OF_RANGE' });
@@ -626,6 +646,21 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const semanticOperation = { ...parsedOp, requiresApproval: false };
       const snap = projectRepository.getWorkspaceSnapshot(file.projectId);
       let authorizationStatus: 'not-required' | 'approval-required' | 'recorded-approval-verified' = 'not-required';
+      let approval: ReturnType<typeof buildApprovalScope> | undefined;
+
+      if (requiresApproval) {
+        authorizationStatus = 'approval-required';
+        if (typeof planId !== 'string' || !Number.isSafeInteger(expectedVersion)) {
+          return res.status(422).json({
+            valid: false,
+            authorizationStatus,
+            nativeMutationEnabled: false,
+            error: 'ONAY_GEREKLI: Güncel sayı planına bağlı sunucu onayı gereklidir.',
+          });
+        }
+        const approvalOperation = { ...parsedOp, requiresApproval: true };
+        approval = buildApprovalScope(file.fileId, planId, expectedVersion, approvalOperation);
+      }
 
       // Complete the read-only semantic preflight before reporting any authorization success.
       const result = validateStoryTarget(
@@ -638,9 +673,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
         )
       );
 
+      if (requiresApproval && approval) {
+        assertConfirmedIssuePlanBinding(approval.plan, file.fileId, parsedOp);
+      }
+
       if (requiresApproval) {
-        authorizationStatus = 'approval-required';
-        if (typeof planId !== 'string' || !Number.isSafeInteger(expectedVersion) || typeof approvalId !== 'string') {
+        if (typeof approvalId !== 'string' || !approval) {
           return res.status(422).json({
             valid: false,
             authorizationStatus,
@@ -648,11 +686,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
             error: 'ONAY_GEREKLI: Güncel sayı planına bağlı sunucu onayı gereklidir.',
           });
         }
-        const approvalOperation = { ...parsedOp, requiresApproval: true };
-        const { scope } = buildApprovalScope(file.fileId, planId, expectedVersion, approvalOperation);
         const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
         const approvalVerified = identity
-          ? await approvalStore.verify(approvalId, scope, identity.actorId)
+          ? await approvalStore.verify(approvalId, approval.scope, identity.actorId)
           : false;
         if (!approvalVerified) {
           return res.status(422).json({
