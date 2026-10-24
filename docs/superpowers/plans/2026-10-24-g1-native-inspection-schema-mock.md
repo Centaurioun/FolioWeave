@@ -82,8 +82,8 @@ No agent may edit another owner's listed files. All subagents use GPT-6 Luna Med
 - [x] Run focused inspection contract, fixture and mock tests plus existing G0-policy/G0-state test files.
 - [x] Run `bun run test`, `bun run lint`, `bun run build`, `git diff --check`.
 - [x] Confirm no private/unapproved files are staged and every new test is present in the standard command.
-- [ ] Obtain independent security review; fix blocking findings and rerun affected checks.
-- [ ] Complete Six Cycle refinement in `.local/artifacts/agent-runs/g1-schema/six-cycle-refinement.md`.
+- [x] Obtain independent security review; fix blocking findings and rerun affected checks.
+- [x] Complete Six Cycle refinement in `.local/artifacts/agent-runs/g1-schema/six-cycle-refinement.md`.
 
 ### Task 5 — PR and stop gate
 
