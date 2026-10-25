@@ -65,3 +65,24 @@ test('note preparation exposes missing and ambiguous definitions instead of gues
   assert.ok(prepared.issues.some((issue) => issue.code === 'unsupported-note-content'));
   assert.equal(prepared.execution, 'preparation-only');
 });
+
+test('note references in table rows sort numerically rather than by row path text', async () => {
+  const ledger = structuredClone(await buildDocxContentLedger(await buildSyntheticDocxBuffer('fidelity-ledger')));
+  const tableBlock = ledger.blocks.find((block) => block.table);
+  assert.ok(tableBlock?.table);
+  const template = structuredClone(tableBlock.table.rows[0]);
+  const makeRow = (rowOrder: number) => {
+    const row = structuredClone(template);
+    row.sourceOrder = rowOrder;
+    row.cells[0].contents[0].paragraph.noteReferences = [{
+      kind: 'footnote', noteId: '7', startUtf16: 0, endUtf16: 0,
+      sourcePath: `${tableBlock.sourcePath}/tr[${rowOrder}]/tc[0]/p[0]`,
+    }];
+    return row;
+  };
+  tableBlock.table.rows = [makeRow(2), makeRow(10)];
+
+  const tableReferences = prepareDocxNotePlacement(ledger).references
+    .filter((reference) => reference.source.blockId === tableBlock.id);
+  assert.deepEqual(tableReferences.map((reference) => reference.source.tableCoordinates?.[0]), [2, 10]);
+});
