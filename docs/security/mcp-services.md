@@ -9,6 +9,8 @@ FolioWeave exposes its own existing project repository through an optional MCP s
 
 Both tools are read-only. They do not return manuscript body text, source filenames, source bytes, previews, or binary assets. Ownership is enforced by resolving a snapshot through its project ID and including owner IDs on child records. Inputs are strictly validated; unrecognized tool names are rejected by MCP dispatch.
 
+Results fail closed when they exceed fixed caps: at most 100 projects per list, 200 files per project overview, and 100 plans per project overview. No partial/truncated data is returned, so callers cannot mistake a partial list for a complete one.
+
 ## Trust boundary
 
 The application is currently a single-user local app without general authentication or authorization. STDIO limits access to a client process that can launch or connect to this process, but does not authenticate the client or distinguish users who share the same OS account. Use only with MCP clients trusted at the same-user process level. Do not expose this service through a network proxy or shared host. Local filesystem permissions and the operating-system account remain the security boundary for stored projects.

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { ProjectRepository } from '../repository.ts';
 
 const ProjectId = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/);
+export const MCP_OUTPUT_LIMITS = Object.freeze({ projects: 100, filesPerProject: 200, plansPerProject: 100 });
 const ProjectListOutput = z.array(z.object({
   projectId: z.string(), name: z.string(), publicationTitle: z.string(), createdAt: z.string(), isSampleData: z.boolean(),
 }).strict());
@@ -22,7 +23,9 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository): McpSer
     description: 'List projects visible to this local FolioWeave process. Returns names and project identity only.',
     inputSchema: z.object({}).strict(),
   }, async () => {
-    const projects = repository.listProjects().map(({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({
+    const records = repository.listProjects();
+    if (records.length > MCP_OUTPUT_LIMITS.projects) return { isError: true, content: [{ type: 'text', text: `Project result exceeds limit (${MCP_OUTPUT_LIMITS.projects})` }] };
+    const projects = records.map(({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({
       projectId, name, publicationTitle, createdAt, isSampleData,
     }));
     return { content: [{ type: 'text', text: JSON.stringify(ProjectListOutput.parse(projects)) }] };
@@ -35,6 +38,9 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository): McpSer
   }, async ({ projectId }) => {
     const snapshot = repository.getWorkspaceSnapshot(projectId);
     if (!snapshot) return { isError: true, content: [{ type: 'text', text: 'Project not found' }] };
+    if (snapshot.files.length > MCP_OUTPUT_LIMITS.filesPerProject || snapshot.issuePlans.length > MCP_OUTPUT_LIMITS.plansPerProject) {
+      return { isError: true, content: [{ type: 'text', text: `Project overview exceeds result limits (files ${MCP_OUTPUT_LIMITS.filesPerProject}, plans ${MCP_OUTPUT_LIMITS.plansPerProject})` }] };
+    }
     const result = {
       project: (({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({ projectId, name, publicationTitle, createdAt, isSampleData }))(snapshot.project),
       files: snapshot.files.map(({ fileId, projectId: owner, kind, sizeBytes, sha256, status, proofKind, isSampleData }) => ({
