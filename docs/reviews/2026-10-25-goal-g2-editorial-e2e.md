@@ -39,3 +39,5 @@ The suite uses synthetic fixtures and a headless Chromium engine only. It does n
 ## Independent review
 
 A read-only independent Code Reviewer checked E2E isolation, lazy loading, accessibility changes, viewport behavior, and CI. It identified a missing CI E2E step and a conditional plan-navigation assertion. Both were corrected: CI now installs the pinned browser and runs the suite, and the navigation test requires and exercises the route button.
+
+Hosted GitHub Actions evidence on commit `e2d4e30bd63a11e7494ebbe6aadf20d0003903a5`: push run `40176319332` and pull-request run `40176326682` both passed, including pinned Chromium installation and the E2E step. GitGuardian check passed.
