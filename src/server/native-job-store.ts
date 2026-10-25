@@ -4,12 +4,15 @@ import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
+  IdmlInddLineageRecordSchema,
   isAllowedNativeJobTransition,
   NativeJobEventSchema,
   NativeJobRecordSchema,
   type NativeJobRecord,
   type NativeJobState,
+  type IdmlInddLineageRecord,
 } from '../../packages/contracts/src/index.ts';
+import { evaluateIdmlInddLineage, idmlInddLineageScopeDigest } from '../../packages/native-bridge/src/idml-indd-lineage.ts';
 
 const ZERO_DIGEST = '0'.repeat(64);
 const DiskEventSchema = NativeJobEventSchema.extend({ job: NativeJobRecordSchema }).strict();
@@ -145,7 +148,7 @@ export class NativeJobStore {
     this.loaded = true;
   }
 
-  async create(input: Omit<NativeJobRecord, 'schemaVersion' | 'jobId' | 'state' | 'jobVersion' | 'createdAt' | 'updatedAt'>): Promise<NativeJobRecord> {
+  async create(input: Omit<NativeJobRecord, 'schemaVersion' | 'jobId' | 'state' | 'jobVersion' | 'createdAt' | 'updatedAt' | 'idmlInddLineage'>): Promise<NativeJobRecord> {
     return this.serialized(async () => {
       this.assertWritable();
       const key = idempotencyKey(input.projectId, input.idempotencyKey);
@@ -216,6 +219,37 @@ export class NativeJobStore {
       if (!isValidHostChannelSessionUpdate(prior, session)) throw new Error('Host channel session identity, evidence or phase transition is invalid');
       const updated = NativeJobRecordSchema.parse({ ...current, hostChannelSession: session, jobVersion: current.jobVersion + 1, updatedAt: session.updatedAt });
       await this.append('host-channel-session', updated);
+      return structuredClone(updated);
+    });
+  }
+
+  async recordIdmlInddLineage(
+    jobId: string,
+    lineageInput: IdmlInddLineageRecord,
+    currentPlan: { issuePlanId: string; issuePlanVersion: number; issuePlanDigest: string },
+  ): Promise<NativeJobRecord> {
+    return this.serialized(async () => {
+      this.assertWritable();
+      const current = this.jobs.get(jobId);
+      if (!current || current.state !== 'succeeded') throw new Error('IDML-to-INDD lineage requires a succeeded native job');
+      if (current.idmlInddLineage) throw new Error('IDML-to-INDD lineage is already attached and immutable');
+      const lineage = IdmlInddLineageRecordSchema.parse(lineageInput);
+      if (lineage.jobId !== current.jobId || lineage.scope.projectId !== current.projectId ||
+          lineage.scope.sourceArtifactId !== current.sourceArtifactId || lineage.scope.sourceSha256 !== current.sourceSha256 ||
+          lineage.scope.issuePlanId !== current.issuePlanId || lineage.scope.issuePlanVersion !== current.issuePlanVersion ||
+          lineage.scope.operationDigest !== current.operationDigest || lineage.approval.approvalId !== current.approvalId) {
+        throw new Error('IDML-to-INDD lineage does not match immutable job identity or approval');
+      }
+      const validation = evaluateIdmlInddLineage(lineage, {
+        now: this.options.now(), currentIssuePlanId: currentPlan.issuePlanId,
+        currentIssuePlanVersion: currentPlan.issuePlanVersion, currentIssuePlanDigest: currentPlan.issuePlanDigest,
+      });
+      if (validation.status !== 'valid-untrusted-lineage') throw new Error(`IDML-to-INDD lineage is invalid: ${validation.reason}`);
+      const updated = NativeJobRecordSchema.parse({
+        ...current, idmlInddLineage: lineage, jobVersion: current.jobVersion + 1,
+        updatedAt: new Date(this.options.now()).toISOString(),
+      });
+      await this.append('idml-indd-lineage', updated);
       return structuredClone(updated);
     });
   }
@@ -302,12 +336,25 @@ export class NativeJobStore {
     if (event.jobId !== event.job.jobId || event.jobVersion !== event.job.jobVersion || event.state !== event.job.state) throw this.corrupt('event summary does not match job payload');
     const prior = this.jobs.get(event.jobId);
     if (event.eventType === 'job-created') {
-      if (prior || event.job.state !== 'queued' || event.job.jobVersion !== 1) throw this.corrupt('invalid job creation event');
+      if (prior || event.job.state !== 'queued' || event.job.jobVersion !== 1 || event.job.idmlInddLineage) throw this.corrupt('invalid job creation event');
       const collision = this.idempotency.get(idempotencyKey(event.job.projectId, event.job.idempotencyKey));
       if (collision) throw this.corrupt('duplicate idempotency key in journal');
     } else {
       if (!prior || event.job.jobVersion !== prior.jobVersion + 1) throw this.corrupt('invalid transition event');
-      if (event.eventType === 'worker-lifecycle') {
+      if (event.eventType !== 'idml-indd-lineage' && canonicalJson(prior.idmlInddLineage ?? null) !== canonicalJson(event.job.idmlInddLineage ?? null)) {
+        throw this.corrupt('lineage record changed outside its immutable lineage event');
+      }
+      if (event.eventType === 'idml-indd-lineage') {
+        const lineage = event.job.idmlInddLineage;
+        if (prior.state !== 'succeeded' || prior.idmlInddLineage || !lineage ||
+            lineage.jobId !== event.jobId || lineage.scope.projectId !== prior.projectId ||
+            lineage.scope.sourceArtifactId !== prior.sourceArtifactId || lineage.scope.sourceSha256 !== prior.sourceSha256 ||
+            lineage.scope.issuePlanId !== prior.issuePlanId || lineage.scope.issuePlanVersion !== prior.issuePlanVersion ||
+            lineage.scope.operationDigest !== prior.operationDigest || lineage.approval.approvalId !== prior.approvalId ||
+            idmlInddLineageScopeDigest(lineage.scope) !== lineage.approval.scopeDigest) {
+          throw this.corrupt('invalid, duplicate or job-unbound IDML-to-INDD lineage event');
+        }
+      } else if (event.eventType === 'worker-lifecycle') {
         const before = prior.workerSession;
         const after = event.job.workerSession;
         if (!after || event.job.state !== prior.state || !isValidWorkerSessionUpdate(before, after)) {

@@ -889,6 +889,93 @@ export const NativeHostChannelSessionSchema = z.object({
 });
 export type NativeHostChannelSession = z.infer<typeof NativeHostChannelSessionSchema>;
 
+const LineageIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9._:-]+$/);
+const LineageSha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
+const LineagePathSchema = z.string().min(1).max(4096).refine((value) => value.startsWith('/') && !value.includes('\0'), 'Path must be an absolute local path.');
+const LineageFileIdentitySchema = z.object({
+  device: z.number().int().safe().nonnegative(),
+  inode: z.number().int().safe().positive(),
+  linkCount: z.literal(1),
+}).strict();
+
+/** Exact scope approved for a future IDML import / new INDD derivative operation. */
+export const IdmlInddLineageScopeSchema = z.object({
+  projectId: LineageIdSchema,
+  sourceArtifactId: LineageIdSchema,
+  sourceSha256: LineageSha256Schema,
+  sourceSizeBytes: z.number().int().safe().nonnegative().max(512 * 1024 * 1024),
+  sourcePath: LineagePathSchema,
+  sourceDevice: z.number().int().safe().nonnegative(),
+  sourceInode: z.number().int().safe().positive(),
+  derivativeArtifactId: LineageIdSchema,
+  derivativeSha256: LineageSha256Schema,
+  derivativeSizeBytes: z.number().int().safe().nonnegative().max(512 * 1024 * 1024),
+  materializationId: z.string().regex(/^mat_[a-f0-9-]{36}$/),
+  materializedPath: LineagePathSchema,
+  materializedDevice: z.number().int().safe().nonnegative(),
+  materializedInode: z.number().int().safe().positive(),
+  issuePlanId: LineageIdSchema,
+  issuePlanVersion: z.number().int().positive().max(1_000_000),
+  issuePlanDigest: LineageSha256Schema,
+  operationDigest: LineageSha256Schema,
+  outputArtifactId: LineageIdSchema,
+  outputRoot: LineagePathSchema,
+  outputPath: LineagePathSchema,
+}).strict();
+export type IdmlInddLineageScope = z.infer<typeof IdmlInddLineageScopeSchema>;
+
+export const IdmlInddLineageFileSnapshotSchema = z.object({
+  path: LineagePathSchema,
+  sha256: LineageSha256Schema,
+  sizeBytes: z.number().int().safe().nonnegative().max(512 * 1024 * 1024),
+  device: LineageFileIdentitySchema.shape.device,
+  inode: LineageFileIdentitySchema.shape.inode,
+  linkCount: z.literal(1),
+  capturedAt: z.string().datetime(),
+}).strict();
+
+export const IdmlInddLineageRecordSchema = z.object({
+  schemaVersion: z.literal(1),
+  classification: z.literal('idml-to-indd-lineage-host-reported-untrusted-v1'),
+  jobId: LineageIdSchema,
+  scope: IdmlInddLineageScopeSchema,
+  approval: z.object({
+    approvalId: LineageIdSchema,
+    actorId: LineageIdSchema,
+    scopeDigest: LineageSha256Schema,
+    approvedAt: z.string().datetime(),
+    expiresAt: z.string().datetime(),
+    consumedAt: z.string().datetime(),
+  }).strict(),
+  startedAt: z.string().datetime(),
+  hostObservation: z.object({
+    classification: z.literal('host-reported-untrusted'),
+    host: z.literal('InDesign'),
+    hostVersion: z.string().min(1).max(64),
+    hostDocumentId: z.union([LineageIdSchema, z.number().int().safe().positive()]),
+    openedPath: LineagePathSchema,
+    openedAt: z.string().datetime(),
+    savedAsPath: LineagePathSchema,
+    saveObservedAt: z.string().datetime(),
+  }).strict(),
+  integrity: z.object({
+    sourceBefore: IdmlInddLineageFileSnapshotSchema,
+    sourceAfter: IdmlInddLineageFileSnapshotSchema,
+    materializedIdmlBefore: IdmlInddLineageFileSnapshotSchema,
+    materializedIdmlAfter: IdmlInddLineageFileSnapshotSchema,
+    outputBefore: z.object({ path: LineagePathSchema, exists: z.boolean(), capturedAt: z.string().datetime() }).strict(),
+    outputAfter: IdmlInddLineageFileSnapshotSchema,
+  }).strict(),
+  output: z.object({
+    artifactId: LineageIdSchema,
+    path: LineagePathSchema,
+    format: z.literal('indd'),
+    sha256: LineageSha256Schema,
+    sizeBytes: z.number().int().safe().nonnegative().max(512 * 1024 * 1024),
+  }).strict(),
+}).strict();
+export type IdmlInddLineageRecord = z.infer<typeof IdmlInddLineageRecordSchema>;
+
 export const NativeJobRecordSchema = z.object({
   schemaVersion: z.literal(1),
   jobId: z.string().min(1).max(128),
@@ -903,6 +990,7 @@ export const NativeJobRecordSchema = z.object({
   issuePlanVersion: z.number().int().positive(),
   operationDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   approvalId: z.string().min(1).max(128).optional(),
+  idmlInddLineage: IdmlInddLineageRecordSchema.optional(),
   hostChannelSession: NativeHostChannelSessionSchema.optional(),
   workerSession: z.object({
     workerKind: z.literal('synthetic-readiness'),
@@ -932,7 +1020,7 @@ export const NativeJobEventSchema = z.object({
   schemaVersion: z.literal(1),
   sequence: z.number().int().positive(),
   eventId: z.string().min(1).max(128),
-  eventType: z.enum(['job-created', 'job-transitioned', 'job-recovered', 'worker-lifecycle', 'host-channel-session']),
+  eventType: z.enum(['job-created', 'job-transitioned', 'job-recovered', 'worker-lifecycle', 'host-channel-session', 'idml-indd-lineage']),
   jobId: z.string().min(1).max(128),
   jobVersion: z.number().int().positive(),
   state: NativeJobStateSchema,
