@@ -1,6 +1,6 @@
 # Goal A — Task 01: Synthetic IDML open compatibility
 
-**Verification disposition:** **PARTIAL.** The original and first corrected derivatives were both attempted in Adobe InDesign 2026 and both failed with the same generic dialog. Offline audit found and fixed additional demonstrated defects after the latest host attempt; that latest package revision has not been opened in InDesign. The host evidence criterion is recorded, but current fixture compatibility remains **UNVERIFIED / NOT ACCEPTED**. No conclusion is made about general or production IDML compatibility.
+**Verification disposition:** **PARTIAL.** The original derivative, the first corrected derivative, and the current builder revision (`2810f5c`) were each opened in Adobe InDesign 2026 and each failed with the same generic dialog. The tested synthetic fixture outcome for revision `2810f5c` is **FAIL**. The generic dialog does not identify a cause; this result applies only to the tested synthetic fixture and does not establish general or production IDML compatibility.
 
 ## Scope and provenance
 
@@ -62,7 +62,7 @@ The roadmap evidence criterion is met; the observed fixture open failed. InDesig
 
 ## A-01R source-level follow-up (2026-10-26)
 
-**Disposition: PARTIAL — four demonstrated fixture defects corrected offline; the first corrected revision still failed to open in InDesign, and the later offline-corrected revision has not been host-tested.** Neither failure is generalized to other IDML packages.
+**Disposition: PARTIAL — four demonstrated reference/package issues corrected offline, plus explicit modeling of the fixture's layer relationship; the original, first corrected, and current builder revision all failed their synthetic InDesign open attempts.** The optional `ItemLayer` modeling is not classified as a proven hard defect, and no failure is generalized to other IDML packages.
 
 ### Root-cause findings
 
