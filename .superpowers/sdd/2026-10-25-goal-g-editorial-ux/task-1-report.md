@@ -13,3 +13,13 @@ The PDF pane shows the uploaded source identity, `source-proof-pdf` provenance, 
 - No dependencies or external providers were used.
 
 Browser testing was not performed.
+
+## Round 1 review fixes
+
+Addressed the three review findings in `src/components/EditorialComparisonView.tsx` and `tests/editorial-comparison-ui.test.ts`:
+
+- Both comparison pane sections now have their own bounded `max-h-[80vh] overflow-y-auto` scroll region.
+- When multiple PDFs are uploaded, the comparison renders the accessible “Kaynak PDF dosyası seçin” selector and calls `onSelectPdf` with the chosen file ID.
+- The PDF object includes a viewer-unavailable fallback message and a direct download link; SSR coverage asserts both are present.
+
+TDD for the review gap: added assertions first and ran `./node_modules/.bin/tsx --test tests/editorial-comparison-ui.test.ts`; it failed as expected because only one independently bounded pane was present (5 passed, 1 failed). After the fixes the same command passed: **6 tests, 6 passed, 0 failed**. `npm run lint` passed (`tsc --noEmit`), and `git diff --check` passed.

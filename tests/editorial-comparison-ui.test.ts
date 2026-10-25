@@ -25,3 +25,24 @@ test('comparison renders the selected spread canvas while standalone modes stay 
   assert.match(pdfOnly, /Kaynak PDF: proof\.pdf/);
   assert.doesNotMatch(pdfOnly, /spread-selected/);
 });
+
+test('comparison panes scroll independently and exposes a PDF selector for multiple sources', () => {
+  const html = renderToStaticMarkup(React.createElement(EditorialComparisonView, {
+    mode: 'comparison', files: [file('idml', 'layout'), file('pdf', 'proof-a'), file('pdf', 'proof-b')],
+    report: { fileId: 'layout', sha256: 'abc123' } as IdmlInspectionReport,
+    selectedPdfFileId: 'proof-b', onSelectPdf: () => {}, children: React.createElement('div', null, 'Spread canvas'),
+  }));
+  assert.equal((html.match(/max-h-\[80vh\] overflow-y-auto/g) ?? []).length, 2, 'each comparison pane owns a bounded scroll container');
+  assert.match(html, /aria-label="Kaynak PDF dosyası seçin"/);
+  assert.match(html, /value="proof-b" selected/);
+  assert.match(html, /proof-a\.pdf/);
+  assert.match(html, /proof-b\.pdf/);
+});
+
+test('PDF embedding fallback reports viewer failure and offers download', () => {
+  const html = renderToStaticMarkup(React.createElement(EditorialComparisonView, {
+    mode: 'source-pdf', files: [file('pdf', 'proof')], selectedPdfFileId: 'proof', onSelectPdf: () => {}, children: null,
+  }));
+  assert.match(html, /PDF görüntülenemiyor/);
+  assert.match(html, /href="\/api\/files\/proof\/download"/);
+});

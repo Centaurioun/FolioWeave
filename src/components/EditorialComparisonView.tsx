@@ -18,10 +18,16 @@ export function EditorialComparisonView({ mode, files, report, selectedPdfFileId
   const idml = report && files.find((file) => file.fileId === report.fileId);
   const showIdml = mode !== 'source-pdf';
   const showPdf = mode !== 'idml-schematic';
-  const sourcePane = <section className="space-y-3 min-w-0" aria-label="Kaynak PDF provası">
+  const paneScroll = mode === 'comparison' ? 'max-h-[80vh] overflow-y-auto overscroll-contain' : '';
+  const sourcePane = <section className={`space-y-3 min-w-0 ${paneScroll}`} aria-label="Kaynak PDF provası">
     <div className="p-3 bg-[#EFF6FF] border border-[#BFDBFE] rounded text-xs text-[#1E3A8A">
       <strong>KAYNAK PDF PROVASI (source-proof-pdf)</strong> — Yüklenen özgün PDF.
     </div>
+    {pdfs.length > 1 && <label className="flex items-center gap-2 text-xs">PDF kaynağı seçin
+      <select aria-label="Kaynak PDF dosyası seçin" value={pdf?.fileId ?? ''} onChange={(event) => onSelectPdf(event.target.value)} className="px-2 py-1 bg-white border rounded">
+        {pdfs.map((source) => <option key={source.fileId} value={source.fileId}>{source.originalName}</option>)}
+      </select>
+    </label>}
     {pdf ? <>
       <p className="text-xs">{pdf.originalName} · PDF · SHA-256: <code>{pdf.sha256}</code></p>
       <div className="border rounded bg-white overflow-auto max-h-[70vh]">
@@ -32,9 +38,9 @@ export function EditorialComparisonView({ mode, files, report, selectedPdfFileId
       <a className="text-xs underline" href={`/api/files/${encodeURIComponent(pdf.fileId)}/download`}>PDF dosyasını indir</a>
     </> : <p className="p-8 text-center text-sm border border-dashed rounded">Henüz yüklenmiş bir kaynak PDF provası yok.</p>}
   </section>;
-  const idmlPane = <section className="space-y-3 min-w-0" aria-label="Yaklaşık yapısal IDML önizlemesi">
+  const idmlPane = <section className={`space-y-3 min-w-0 ${paneScroll}`} aria-label="Yaklaşık yapısal IDML önizlemesi">
     <div className="p-3 bg-[#FEF3C7] border border-[#F59E0B] rounded text-xs text-[#92400E"><strong>YAKLAŞIK YAPISAL IDML ÖNİZLEMESİ (approximate-structural-idml)</strong> — InDesign tarafından oluşturulmuş prova değildir.</div>
-    {idml ? <><p className="text-xs">{idml.originalName} · IDML · SHA-256: <code>{idml.sha256}</code></p>{children}</> : <p className="p-8 text-center text-sm border border-dashed rounded">Görüntülenecek IDML forması bulunamadı.</p>}
+    {idml ? <><p className="text-xs">{idml.originalName} · IDML · SHA-256: <code>{idml.sha256}</code></p><div className={mode === 'comparison' ? 'overflow-auto' : ''}>{children}</div></> : <p className="p-8 text-center text-sm border border-dashed rounded">Görüntülenecek IDML forması bulunamadı.</p>}
   </section>;
   return <div className={mode === 'comparison' ? 'grid grid-cols-1 xl:grid-cols-2 gap-4' : ''}>
     {mode === 'comparison' && <p className="col-span-full p-3 text-sm bg-[#F5F1E8] rounded">Sayfa eşleşmesi kullanılamıyor: doğrulanmış PDF–IDML sayfa karşılık verisi mevcut değil. Panolar bağımsız kaydırılır ve gezinir.</p>}
