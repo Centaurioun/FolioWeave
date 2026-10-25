@@ -1,0 +1,12 @@
+{
+  "manifestVersion": 5,
+  "id": "com.folioweave.goal-a.synthetic-fixture-creator-test-only",
+  "name": "FolioWeave Goal A Synthetic Fixture Creator (Test Only)",
+  "version": "0.1.0",
+  "main": "index.html",
+  "host": { "app": "ID", "minVersion": "18.5.0" },
+  "requiredPermissions": { "localFileSystem": "plugin" },
+  "entrypoints": [
+    { "type": "panel", "id": "syntheticFixtureCreatorPanel", "label": { "default": "Synthetic Fixture Creator (Test Only)" } }
+  ]
+}

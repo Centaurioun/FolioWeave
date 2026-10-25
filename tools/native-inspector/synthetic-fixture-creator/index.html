@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FolioWeave Synthetic Fixture Creator (Test Only)</title>
+  <style>
+    body { font: 13px sans-serif; margin: 16px; color: #202124; }
+    button { margin-top: 12px; min-height: 36px; }
+    textarea { box-sizing: border-box; width: 100%; min-height: 180px; }
+    #status { min-height: 2.8em; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Synthetic fixture creator — test only</h1>
+    <p>Creates a new disposable document only when no documents are open. Saves only in this plugin's temporary storage. Unload this panel before loading the separate read-only inspector.</p>
+    <button id="create" type="button">Create one synthetic fixture</button>
+    <label for="receipt">Synthetic document identity receipt</label>
+    <textarea id="receipt" readonly spellcheck="false"></textarea>
+    <p id="status" role="status" aria-live="polite">No fixture has been created.</p>
+  </main>
+  <script src="main.js"></script>
+</body>
+</html>
