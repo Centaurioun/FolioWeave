@@ -12,6 +12,7 @@ import {
 import {
   EditOperation,
   IdmlInspectionReport,
+  IdmlValidationFinding,
   SCHEMA_VERSION,
   StructuredArticle,
   UploadedFileRecord,
@@ -21,13 +22,13 @@ import {
 } from '../../packages/contracts/src/index.ts';
 import { EditableIssueComposerPanel, ComposerMapping } from './EditableIssueComposerPanel.tsx';
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
-import { StructuralGeometryInspector } from './StructuralGeometryInspector.tsx';
+import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
 
 type StructuralSpread = IdmlInspectionReport['spreads'][number];
 type StructuralImage = IdmlInspectionReport['imageFrames'][number];
 type StructuralTextFrame = IdmlInspectionReport['textFrames'][number];
 
-export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrames, selectedFrameId, onSelectFrame }: { activeSpread: StructuralSpread; spreadImages: StructuralImage[]; spreadFrames: StructuralTextFrame[]; selectedFrameId: string | null; onSelectFrame: (frameId: string, storyId?: string | null) => void }) {
+export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrames, selectedFrameId, onSelectFrame, layers = DEFAULT_GEOMETRY_LAYERS, findings = [] }: { activeSpread: StructuralSpread; spreadImages: StructuralImage[]; spreadFrames: StructuralTextFrame[]; selectedFrameId: string | null; onSelectFrame: (frameId: string, storyId?: string | null) => void; layers?: GeometryLayers; findings?: IdmlValidationFinding[] }) {
   return (<>
                   {/* Interactive SVG Spread Schematic */}
                   <svg
@@ -82,8 +83,9 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                     })}
 
                     {/* Image Frames */}
-                    {spreadImages.map((im) => {
-                      const b = (im.geometry?.geometryResolution === 'resolved' ? im.worldBounds : null) ?? im.bounds ?? { top: 200, left: 60, bottom: 700, right: 520 };
+                    {layers.image && spreadImages.filter((im) => im.spreadType !== 'master-spread' || layers.master).map((im) => {
+                      const b = layers.resolved && im.geometry?.geometryResolution === 'resolved' ? im.worldBounds : null;
+                      if (!b) return null;
                       const w = Math.max(40, b.right - b.left);
                       const h = Math.max(40, b.bottom - b.top);
                       return (
@@ -114,7 +116,7 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                             stroke="#93C5FD"
                             strokeWidth={1.5}
                           />
-                          <text
+                          {layers.identity && <text
                             x={b.left + 14}
                             y={b.top + 28}
                             fontSize="16"
@@ -123,8 +125,8 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                             fontWeight="600"
                           >
                             [Görsel Çerçevesi: {im.frameId}]
-                          </text>
-                          <text
+                          </text>}
+                          {layers.identity && <text
                             x={b.left + 14}
                             y={b.top + 50}
                             fontSize="14"
@@ -132,14 +134,18 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                             fill="#1E40AF"
                           >
                             {im.linkedResourceUri ?? 'Bağlı URI Yok'}
-                          </text>
+                          </text>}
+                          {layers.pages && <text x={b.left + 14} y={b.top + 70} fontSize="12" fontFamily="IBM Plex Mono, monospace" fill="#1E3A8A">Page: {im.geometry?.pageAssignment?.candidatePageIds.join(', ') || im.pageName || 'unassigned'}</text>}
+                          {layers.findings && <text x={b.left + 14} y={b.top + 88} fontSize="12" fontFamily="IBM Plex Mono, monospace" fill="#B45309">{im.geometry?.geometryResolution ?? 'unsupported'}</text>}
                         </g>
                       );
                     })}
 
                     {/* TextFrames */}
-                    {spreadFrames.map((tf) => {
-                      const b = (tf.geometry?.geometryResolution === 'resolved' ? tf.worldBounds : null) ?? tf.bounds ?? { top: 80, left: 60, bottom: 300, right: 520 };
+                    {layers.text && spreadFrames.filter((tf) => tf.spreadType !== 'master-spread' || layers.master).map((tf) => {
+                      const resolution = tf.geometry?.geometryResolution;
+                      const b = resolution === 'resolved' && layers.resolved ? tf.worldBounds : resolution === 'ambiguous' && layers.ambiguous && tf.geometry?.coordinateFrame === 'spread-world' ? tf.worldBounds : null;
+                      if (!b) return null;
                       const w = Math.max(40, b.right - b.left);
                       const h = Math.max(40, b.bottom - b.top);
                       const isSelected = selectedFrameId === tf.frameId;
@@ -160,7 +166,7 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                             y={b.top}
                             width={w}
                             height={h}
-                            fill={
+                            fill={resolution === 'ambiguous' ? '#FEF3C7' :
                               !tf.parentStoryResolved
                                 ? '#FEE2E2'
                                 : isSelected
@@ -182,7 +188,7 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                               strokeWidth={1.5}
                             />
                           )}
-                          <text
+                          {layers.identity && <text
                             x={b.left + 12}
                             y={b.top + 26}
                             fontSize="16"
@@ -191,8 +197,8 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                             fontWeight="600"
                           >
                             TextFrame: {tf.frameId}
-                          </text>
-                          <text
+                          </text>}
+                          {layers.identity && <text
                             x={b.left + 12}
                             y={b.top + 48}
                             fontSize="15"
@@ -201,7 +207,10 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                           >
                             ParentStory: &quot;{tf.parentStoryId ?? 'n'}&quot;{' '}
                             {tf.parentStoryResolved ? '(Aktif)' : '(KIRIK!)'}
-                          </text>
+                          </text>}
+                          {layers.pages && <text x={b.left + 12} y={b.top + 88} fontSize="12" fontFamily="IBM Plex Mono, monospace" fill="#57534E">{tf.geometry?.pageAssignment?.status === 'resolved' ? `Page ${tf.pageId ?? tf.pageName ?? ''}` : `Candidates: ${tf.geometry?.pageAssignment?.candidatePageIds.join(', ') || 'none'}`}</text>}
+                          {layers.ambiguous && resolution === 'ambiguous' && <text x={b.left + 12} y={b.top + 106} fontSize="12" fill="#92400E">Ambiguous: {tf.geometry?.pageAssignment?.reason ?? 'reason unavailable'}</text>}
+                          {layers.findings && findings.filter((finding) => finding.targetId === tf.frameId).map((finding) => <text key={finding.findingId} x={b.left + 12} y={b.bottom - 8} fontSize="11" fill="#B45309">{finding.severity}: {finding.code}</text>)}
                           {(tf.previousFrameId || tf.nextFrameId) && (
                             <text
                               x={b.left + 12}
@@ -216,6 +225,9 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                         </g>
                       );
                     })}
+                    {(layers.raw || layers.resolved) && <g aria-label="Coordinate evidence legend"><text x="16" y="862" fontSize="12" fontFamily="IBM Plex Mono, monospace" fill="#44403C">{layers.raw ? 'Raw object coordinates are listed in inspector; no cross-frame transform inferred.' : ''}{layers.raw && layers.resolved ? ' · ' : ''}{layers.resolved ? 'Resolved overlays require resolved spread-world bounds.' : ''}</text></g>}
+                    {layers.ambiguous && <g aria-label="Ambiguous geometry notice"><text x="16" y="846" fontSize="12" fontFamily="IBM Plex Mono, monospace" fill="#92400E">Ambiguous raw-object bounds remain in inspector; no spread placement inferred.</text></g>}
+                    {layers.findings && findings.filter((finding) => spreadFrames.some((frame) => frame.frameId === finding.targetId) || spreadImages.some((frame) => frame.frameId === finding.targetId)).map((finding, index) => <g key={finding.findingId} aria-label="Validation finding"><text x="16" y={828 - index * 14} fontSize="11" fontFamily="IBM Plex Mono, monospace" fill="#B45309">Finding {finding.severity}: {finding.code} · {finding.targetId ?? finding.filePath ?? ''}</text></g>)}
                   </svg>
 
 </>);
@@ -281,6 +293,8 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   const [selectedPdfFileId, setSelectedPdfFileId] = useState<string>(pdfFiles[0]?.fileId ?? '');
   const [selectedSpreadIndex, setSelectedSpreadIndex] = useState(0);
   const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
+  const [geometryLayers, setGeometryLayers] = useState<GeometryLayers>(DEFAULT_GEOMETRY_LAYERS);
+  const toggleGeometryLayer = (layer: keyof GeometryLayers) => setGeometryLayers((current) => ({ ...current, [layer]: !current[layer] }));
   const [selectedStoryId, setSelectedStoryId] = useState<string | null>(null);
   const [composerMappings, setComposerMappings] = useState<ComposerMapping[]>([]);
   const [composerConfirmed, setComposerConfirmed] = useState(false);
@@ -549,7 +563,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
         <div className="lg:col-span-5 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-4 space-y-4">
           {previewMode === 'comparison' ? (
             <EditorialComparisonView mode="comparison" files={files} report={activeReport} selectedPdfFileId={selectedPdfFileId} onSelectPdf={setSelectedPdfFileId}>
-              {activeSpread ? <div className="border border-[#D6CEBE] bg-[#EBE6DF] p-4 rounded-md"><div className="mb-2 text-xs font-mono">Forma: {activeSpread.spreadId} · Sayfalar: {activeSpread.pages.map((p) => p.name).join(" – ")}</div><StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />{activeReport && <StructuralGeometryInspector report={activeReport} spreadId={activeSpread.spreadId} selectedFrameId={selectedFrameId} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />}</div> : <p className="p-12 text-center text-sm">Görüntülenecek IDML formasını bulunamadı.</p>}
+              {activeSpread ? <div className="border border-[#D6CEBE] bg-[#EBE6DF] p-4 rounded-md"><div className="mb-2 text-xs font-mono">Forma: {activeSpread.spreadId} · Sayfalar: {activeSpread.pages.map((p) => p.name).join(" – ")}</div><StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} layers={geometryLayers} findings={activeReport?.findings} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />{activeReport && <StructuralGeometryInspector report={activeReport} spreadId={activeSpread.spreadId} selectedFrameId={selectedFrameId} layers={geometryLayers} onToggleLayer={toggleGeometryLayer} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />}</div> : <p className="p-12 text-center text-sm">Görüntülenecek IDML formasını bulunamadı.</p>}
             </EditorialComparisonView>
           ) : previewMode === 'source-pdf' ? (
             <div className="space-y-3">
@@ -626,8 +640,8 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                     </span>
                   </div>
 
-                  <StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />
-                  {activeReport && <StructuralGeometryInspector report={activeReport} spreadId={activeSpread.spreadId} selectedFrameId={selectedFrameId} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />}
+                  <StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} layers={geometryLayers} findings={activeReport?.findings} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />
+                  {activeReport && <StructuralGeometryInspector report={activeReport} spreadId={activeSpread.spreadId} selectedFrameId={selectedFrameId} layers={geometryLayers} onToggleLayer={toggleGeometryLayer} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />}
 
                   <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#57534E]">
                     <span>

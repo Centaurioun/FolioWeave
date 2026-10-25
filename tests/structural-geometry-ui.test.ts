@@ -3,6 +3,8 @@ import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { StructuralGeometryInspector } from '../src/components/StructuralGeometryInspector.tsx';
+import { StructuralSpreadCanvas } from '../src/components/LayoutWorkspaceView.tsx';
+import { DEFAULT_GEOMETRY_LAYERS } from '../src/components/StructuralGeometryInspector.tsx';
 import type { IdmlInspectionReport } from '../packages/contracts/src/index.ts';
 
 const report = {
@@ -20,7 +22,7 @@ const report = {
 } as unknown as IdmlInspectionReport;
 
 test('geometry inspector exposes reversible layer toggles and object selection controls', () => {
-  const html = renderToStaticMarkup(React.createElement(StructuralGeometryInspector, { report, spreadId: 'spread-syn-1' }));
+  const html = renderToStaticMarkup(React.createElement(StructuralGeometryInspector, { report, spreadId: 'spread-syn-1', layers: DEFAULT_GEOMETRY_LAYERS, onToggleLayer: () => {} }));
   for (const layer of ['Text frames', 'Image frames', 'Identity', 'Raw bounds', 'Resolved bounds', 'Ambiguous geometry', 'Page candidates', 'Findings', 'Master objects']) assert.match(html, new RegExp(layer));
   assert.match(html, /aria-pressed="true"/);
   assert.match(html, /tf-resolved/);
@@ -28,7 +30,7 @@ test('geometry inspector exposes reversible layer toggles and object selection c
 });
 
 test('inspector distinguishes resolved and ambiguous geometry and lists page candidates', () => {
-  const html = renderToStaticMarkup(React.createElement(StructuralGeometryInspector, { report, spreadId: 'spread-syn-1' }));
+  const html = renderToStaticMarkup(React.createElement(StructuralGeometryInspector, { report, spreadId: 'spread-syn-1', layers: DEFAULT_GEOMETRY_LAYERS, onToggleLayer: () => {} }));
   assert.match(html, /resolved/);
   assert.match(html, /ambiguous/);
   assert.match(html, /page-1, page-2/);
@@ -38,7 +40,21 @@ test('inspector distinguishes resolved and ambiguous geometry and lists page can
 });
 
 test('orphan stories are explicitly inspection-only', () => {
-  const html = renderToStaticMarkup(React.createElement(StructuralGeometryInspector, { report, spreadId: 'spread-syn-1' }));
+  const html = renderToStaticMarkup(React.createElement(StructuralGeometryInspector, { report, spreadId: 'spread-syn-1', layers: DEFAULT_GEOMETRY_LAYERS, onToggleLayer: () => {} }));
   assert.match(html, /story-orphan/);
   assert.match(html, /Yetim.*Salt okunur/);
+});
+
+test('layer settings change SVG evidence and omit raw-object geometry from the spatial canvas', () => {
+  const spread = report.spreads[0]!;
+  const base = { activeSpread: spread, spreadImages: [], spreadFrames: report.textFrames.filter((frame) => frame.spreadId === spread.spreadId), selectedFrameId: null, onSelectFrame: () => {}, findings: report.findings };
+  const full = renderToStaticMarkup(React.createElement(StructuralSpreadCanvas, { ...base, layers: DEFAULT_GEOMETRY_LAYERS }));
+  assert.match(full, /tf-resolved/);
+  assert.match(full, /Raw object coordinates are listed in inspector/);
+  assert.match(full, /warning: AMBIGUOUS_RESOLUTION/);
+  const hidden = renderToStaticMarkup(React.createElement(StructuralSpreadCanvas, { ...base, layers: { ...DEFAULT_GEOMETRY_LAYERS, text: false, identity: false, raw: false, findings: false, pages: false } }));
+  assert.doesNotMatch(hidden, /tf-resolved/);
+  assert.doesNotMatch(hidden, /warning: AMBIGUOUS_RESOLUTION/);
+  assert.doesNotMatch(hidden, /Raw object coordinates are listed in inspector/);
+  assert.match(full, /raw-object geometry from the spatial canvas|Raw object coordinates are listed/);
 });
