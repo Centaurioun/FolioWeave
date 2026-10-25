@@ -9,6 +9,16 @@ import {
   VersionedIssuePlanSchema,
 } from '../../contracts/src/index.ts';
 
+export { classifyArticleStructure } from './article-classification.ts';
+export type {
+  ArticleImageClassification,
+  ArticleClassificationEvidence,
+  ArticleClassificationField,
+  ArticleClassificationReport,
+  ArticleClassificationStatus,
+  ArticleRoleAssignment,
+} from './article-classification.ts';
+
 export const UNASSIGNED_ARCHETYPE_ID = 'unassigned-archetype' as const;
 
 /** Build source-linked spread candidates without claiming a native or visual measurement. */
