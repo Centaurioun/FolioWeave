@@ -121,4 +121,9 @@ test('activation rejects malformed host/runtime versions without echoing submitt
   assert.equal(response.status, 400);
   assert.equal(JSON.parse(response.body).error, 'NATIVE_DISCOVERY_VERSION_FORMAT_INVALID');
   assert.equal(response.body.includes('private-token'), false);
+  const rawVersionResponse = await request(`${f.base}/api/native-discovery/activation`, 'POST', {
+    Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', Cookie: cookie, 'Content-Type': 'application/json',
+  }, JSON.stringify({ expectedHostVersion: '21.6.0', expectedUxpVersion: 'uxp-9.3.0-local', confirmZeroDocumentDiscovery: true }));
+  assert.equal(rawVersionResponse.status, 201, rawVersionResponse.body);
+  assert.equal(JSON.parse(rawVersionResponse.body).ticket.expectedUxpVersion, 'uxp-9.3.0-local');
 });

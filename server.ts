@@ -44,6 +44,7 @@ import { TrustedNativeCatalog } from './src/server/trusted-native-catalog.ts';
 import { runSyntheticReadinessWorker } from './packages/native-bridge/src/synthetic-readiness-worker.ts';
 import { NativeHostChannelService, MAX_CHANNEL_REPORT_BYTES } from './src/server/native-channel-service.ts';
 import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
+import { UxpRuntimeVersionSchema } from './packages/native-bridge/src/host-discovery-protocol.ts';
 import { isLoopbackHostAndOrigin } from './src/server/strict-json-object.ts';
 import { isSafeLocalMutationRequest } from './src/server/request-origin.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
@@ -351,7 +352,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const versionPattern = /^\d+\.\d+(?:\.\d+){0,2}$/;
     if (req.body.expectedHostVersion.length < 1 || req.body.expectedHostVersion.length > 32 ||
         req.body.expectedUxpVersion.length < 1 || req.body.expectedUxpVersion.length > 32 ||
-        !versionPattern.test(req.body.expectedHostVersion) || !versionPattern.test(req.body.expectedUxpVersion)) {
+        !versionPattern.test(req.body.expectedHostVersion) || !UxpRuntimeVersionSchema.safeParse(req.body.expectedUxpVersion).success) {
       return res.status(400).json({ error: 'NATIVE_DISCOVERY_VERSION_FORMAT_INVALID', ...discoveryDisabled });
     }
     try {

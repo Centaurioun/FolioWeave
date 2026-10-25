@@ -7,7 +7,10 @@ const LIMITS = ['Host and runtime values are untrusted claims.', 'Native documen
 let panelRoot = null;
 let requestStarted = false;
 
-function status(text) { const el = panelRoot && panelRoot.getElementById('status'); if (el) el.textContent = text; }
+const HOST_VERSION = /^\d+\.\d+(?:\.\d+){0,2}$/;
+const UXP_VERSION = /^(?:\d+\.\d+(?:\.\d+){0,2}|uxp-\d+\.\d+(?:\.\d+){0,2}(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?)$/;
+function element(root, id) { return root && typeof root.querySelector === 'function' ? root.querySelector(`#${id}`) : null; }
+function status(text) { const el = element(panelRoot, 'status'); if (el) el.textContent = text; }
 function strictTicket(value) {
   const keys = ['protocolVersion','capability','sessionId','requestId','credential','issuedAt','expiresAt','expectedHostVersion','expectedUxpVersion'].sort();
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).sort().join('|') !== keys.join('|')) return false;
@@ -15,14 +18,16 @@ function strictTicket(value) {
   if (!/^[0-9a-f-]{36}$/.test(value.sessionId) || !/^[0-9a-f-]{36}$/.test(value.requestId) || !/^[A-Za-z0-9_-]{43}$/.test(value.credential)) return false;
   const issued = Date.parse(value.issuedAt); const expires = Date.parse(value.expiresAt); const now = Date.now();
   return Number.isFinite(issued) && Number.isFinite(expires) && issued <= now && expires > now && expires - issued <= 60000 &&
-    /^\d+\.\d+(?:\.\d+){0,2}$/.test(value.expectedHostVersion) && /^\d+\.\d+(?:\.\d+){0,2}$/.test(value.expectedUxpVersion);
+    HOST_VERSION.test(value.expectedHostVersion) && UXP_VERSION.test(value.expectedUxpVersion);
 }
-function boundedVersion(value) { return typeof value === 'string' && value.length > 0 && value.length <= 32 && /^\d+\.\d+(?:\.\d+){0,2}$/.test(value); }
+function boundedHostVersion(value) { return typeof value === 'string' && value.length > 0 && value.length <= 32 && HOST_VERSION.test(value); }
+function boundedUxpVersion(value) { return typeof value === 'string' && value.length > 0 && value.length <= 32 && UXP_VERSION.test(value); }
 async function discoverOnce() {
   if (requestStarted) return;
   requestStarted = true;
-  const button = panelRoot && panelRoot.getElementById('discover'); if (button) button.disabled = true;
-  const raw = panelRoot && panelRoot.getElementById('ticket') && panelRoot.getElementById('ticket').value;
+  const button = element(panelRoot, 'discover'); if (button) button.disabled = true;
+  const ticketInput = element(panelRoot, 'ticket');
+  const raw = ticketInput && ticketInput.value;
   let ticket;
   try { if (typeof raw !== 'string' || raw.length < 1 || raw.length > 8192) throw new Error(); ticket = JSON.parse(raw); }
   catch { status('Ticket unavailable or malformed. This panel will not retry.'); return; }
@@ -37,7 +42,7 @@ async function discoverOnce() {
   let hostName; let hostVersion; let uxpRuntimeVersion;
   try { hostName = host && host.name; hostVersion = host && host.version; uxpRuntimeVersion = versions && versions.uxp; }
   catch { status('Host or runtime metadata could not be read; no request was sent.'); return; }
-  if (hostName !== 'InDesign' || !boundedVersion(hostVersion) || !boundedVersion(uxpRuntimeVersion) ||
+  if (hostName !== 'InDesign' || !boundedHostVersion(hostVersion) || !boundedUxpVersion(uxpRuntimeVersion) ||
       hostVersion !== ticket.expectedHostVersion || uxpRuntimeVersion !== ticket.expectedUxpVersion) {
     status('Host or runtime claim is missing or differs from the owner-approved expectation; no request was sent.'); return;
   }
@@ -51,4 +56,4 @@ async function discoverOnce() {
     status(response && response.ok ? 'Transport observed. Host version CLAIMED. Native document inspection NOT PERFORMED. Native proof NOT AVAILABLE.' : 'Transport not observed or report refused. Reconcile this one-use request; do not retry.');
   } catch { status('Transport outcome unknown. Reconcile this one-use request; do not retry.'); }
 }
-entrypoints.setup({ panels: { hostDiscoveryPanel: { create(root) { panelRoot = root; const button = root && root.getElementById('discover'); if (button) button.addEventListener('click', discoverOnce); } } } });
+entrypoints.setup({ panels: { hostDiscoveryPanel: { create(rootNode) { panelRoot = rootNode; const button = element(rootNode, 'discover'); if (button) button.addEventListener('click', discoverOnce); } } } });
