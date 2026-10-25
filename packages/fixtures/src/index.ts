@@ -105,9 +105,9 @@ export async function buildSyntheticIdmlBuffer(
     'Resources/Fonts.xml',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Fonts xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
-  <FontFamily Self="di39" Name="Fraunces"/>
-  <FontFamily Self="di42" Name="Source Serif 4"/>
-  <FontFamily Self="di45" Name="Plus Jakarta Sans"/>
+  <FontFamily Self="di39" Name="Fraunces"><Font Self="di40" FontFamily="Fraunces" Name="Fraunces Regular" FontStyleName="Regular" Status="NotAvailable"/></FontFamily>
+  <FontFamily Self="di42" Name="Source Serif 4"><Font Self="di43" FontFamily="Source Serif 4" Name="Source Serif 4 Regular" FontStyleName="Regular" Status="NotAvailable"/></FontFamily>
+  <FontFamily Self="di45" Name="Plus Jakarta Sans"><Font Self="di46" FontFamily="Plus Jakarta Sans" Name="Plus Jakarta Sans Regular" FontStyleName="Regular" Status="NotAvailable"/></FontFamily>
 </idPkg:Fonts>`
   );
 
@@ -169,7 +169,7 @@ ${paddingComment}
     </TextFrame>
     <Rectangle Self="rect_hero_12" ContentType="GraphicType" GeometricBounds="220 56 760 540" ItemTransform="1 0 0 1 0 0">
       <Image Self="img_hero_12">
-        <Link Self="lnk_12" LinkResourceURI="file:Links/kent_hafizasi_portre.tif"/>
+        <Link Self="lnk_12" LinkResourceURI="file:/FolioWeaveSynthetic/Links/kent_hafizasi_portre.tif"/>
       </Image>
     </Rectangle>
   </Spread>

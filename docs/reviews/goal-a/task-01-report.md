@@ -1,6 +1,6 @@
 # Goal A — Task 01: Synthetic IDML open compatibility
 
-**Verification disposition:** **COMPLETE.** Roadmap #01's evidence criterion—recording the open result, warnings, and source/derivative SHA-256—is satisfied by this report. **Fixture compatibility result:** **FAIL**; InDesign 2026 did not open this derivative. This single result does not establish general IDML incompatibility or say anything about production documents.
+**Verification disposition:** **PARTIAL.** The original and first corrected derivatives were both attempted in Adobe InDesign 2026 and both failed with the same generic dialog. Offline audit found and fixed additional demonstrated defects after the latest host attempt; that latest package revision has not been opened in InDesign. The host evidence criterion is recorded, but current fixture compatibility remains **UNVERIFIED / NOT ACCEPTED**. No conclusion is made about general or production IDML compatibility.
 
 ## Scope and provenance
 
@@ -62,7 +62,7 @@ The roadmap evidence criterion is met; the observed fixture open failed. InDesig
 
 ## A-01R source-level follow-up (2026-10-26)
 
-**Disposition: PARTIAL — two generated fixture reference defects corrected offline; the corrected fixture also fails to open in InDesign.** The corrected result is recorded separately below; neither failure is generalized to other IDML packages.
+**Disposition: PARTIAL — four demonstrated fixture defects corrected offline; the first corrected revision still failed to open in InDesign, and the later offline-corrected revision has not been host-tested.** Neither failure is generalized to other IDML packages.
 
 ### Root-cause findings
 
@@ -75,13 +75,22 @@ Two concrete unresolved ID references were found in the original synthetic fixtu
 
 These are demonstrable fixture defects: a page's master and a character range's applied style must resolve to definitions in the package. They explain why the original sample was not a self-consistent synthetic InDesign document. InDesign's earlier generic dialog did not identify which defect triggered its rejection, so this report does not claim either defect was the sole host-side cause.
 
-The synthetic generator now packages a one-page `u_master_A` master and references it from `designmap.xml`. Its shared styles resource now defines the built-in no-character-style ID already used by the fixture story. No archive-security/import validation was weakened. These repairs did not suffice to make this sample open in InDesign, so other package/schema defects or unsupported assumptions remain possible.
+The synthetic generator packages a one-page `u_master_A` master and references it from `designmap.xml`. Its shared styles resource defines the built-in no-character-style ID already used by the fixture story.
+
+The broader reference audit found two further omissions in `minimal-valid`:
+
+3. `Resources/Fonts.xml` declared only three empty `FontFamily` elements, even though `Resources/Styles.xml` applies each family. Adobe's IDML specification describes a `FontFamily` as grouping `Font` face records; fonts are references rather than embedded font data. The fixture now includes a regular face record for each applied family, marked `Status="NotAvailable"` so it does not claim an installed/redistributable font. This addresses the missing face declarations; it does not prove host font resolution.
+4. `LinkResourceURI="file:Links/kent_hafizasi_portre.tif"` was relative-looking and had no corresponding ZIP entry. Adobe's IDML specification describes linked files as external to the IDML package and missing files as missing links, so the absence of a packaged `Links/` file is intentional and not treated as a package defect. The URI was changed to an absolute `file:/FolioWeaveSynthetic/Links/kent_hafizasi_portre.tif` path. The asset remains intentionally absent, so a missing-link condition is expected; this is not a host opening test.
+
+The font and link fixes were made after the recorded corrected-derivative host attempt. They have only offline regression evidence. None of the four findings is established as the cause of InDesign's generic refusal. No archive-security/import validation was weakened. Missing full-export metadata/resource parts were also reviewed; Adobe's Cookbook says IDML import is flexible about omitted defaults, so no speculative parts were added.
+
+The complete current fixture inventory contains the `mimetype`, container, designmap, Graphic/Fonts/Styles resources, one master spread, one document spread, and one story. Every `designmap.xml` `src` path resolves to a packaged part; all `Self` values are unique in this fixture; the single `ParentStory`, page `AppliedMaster`, applied paragraph/character/object styles, and applied font-family face declarations resolve. `Preferences.xml`, `XML/Tags.xml`, and `XML/BackingStory.xml` are absent and are not referenced by the designmap. No evidence from the Adobe Cookbook establishes those omitted parts as required for this minimal import fixture.
 
 ### Regression and source verification
 
-- Added `tests/idml-minimal-valid-package.test.ts` for the mimetype local-header order/method/value, the container rootfile, designmap part resolution, applied master resolution, and applied character-style resolution.
-- TDD evidence: before the generator edits, the new master-reference regression failed with `designmap should reference the master-spread part`; after adding the master part, the added character-style test failed with `AppliedCharacterStyle must resolve: CharacterStyle/$ID/[No character style]`. Both now pass after their corresponding generator changes.
-- Focused command: `./node_modules/.bin/tsx --test tests/idml-minimal-valid-package.test.ts tests/core.test.ts` — **16 passed, 0 failed**.
+- Added `tests/idml-minimal-valid-package.test.ts` for the mimetype local-header order/method/value, container rootfile, designmap part resolution, applied master, character style, font face, ParentStory, paragraph style, object style, and external-link URI references.
+- TDD evidence: the original master and character-style regressions failed before their respective fixes. The added font-face regression failed before the `Font` declarations were added. The added link-URI regression failed with the former `file:Links/...` URI before it was changed to an absolute URI. These failures and subsequent passes were observed separately.
+- Focused command before this broader audit: `./node_modules/.bin/tsx --test tests/idml-minimal-valid-package.test.ts tests/core.test.ts` — **16 passed, 0 failed**. Broader focused/full verification after the latest audit is recorded below.
 - The exact pre-fix InDesign source and derivative SHA-256 remain as recorded above: `2c2560c12ef97383d5704fcf06834ffdf00604ac386380ed39835bcf8f02ce53`.
 
 ### Corrected fixture host attempt
@@ -96,16 +105,16 @@ The synthetic generator now packages a one-page `u_master_A` master and referenc
 
 ### Host safety gate
 
-No new Adobe host action was attempted in this follow-up. The Goal A orchestrator observed an unexpected `Book 1.indb` entry in InDesign's Window menu before any synthetic fixture creation and explicitly required stopping without selecting or interacting with it. The current work therefore cannot safely establish that the corrected generated fixture is the only available document context. No document was opened, selected, modified, saved, or exported during A-01R; the earlier failed-open result is unchanged.
+The authorized host action was limited to using File > Open to select only the generated corrected derivative `a01r-corrected-derivative.idml`. InDesign's Window menu exposed `Book 1.indb`; it was not selected, activated, closed, or otherwise interacted with. The generated derivative produced the recorded generic cannot-open dialog. No repair, save, export, or document mutation was performed. This follow-up audit performed no Adobe operation. The current offline-corrected generator output has not been opened in the host, so the recorded host result applies only to the earlier corrected bytes and does not establish compatibility of the latest fixture revision.
 
 ### Six refinement cycles
 
-1. Re-read the original report and confirmed the failed-open evidence is bound to the old generated bytes and must remain a failure.
-2. Inspected ZIP local-header bytes and confirmed the `mimetype` rule was already satisfied; did not “fix” a conforming envelope.
-3. Added a failing package-reference regression for `AppliedMaster` before changing the generator.
-4. Added the missing master-spread file and `designmap.xml` reference; the master regression passed.
-5. Added a failing applied-character-style reference regression, then defined the referenced built-in style; both regressions passed.
-6. Re-ran focused fixture/core tests; then performed the bounded direct-open test on the new derivative without acting on `Book 1.indb`, recorded the same generic failure, and re-hashed the immutable source and derivative.
+1. Preserved the original failed-open report and identified the master/style corrections already present in the branch.
+2. Verified the first corrected derivative's identity and recorded the bounded InDesign direct-open failure; did not interact with `Book 1.indb`.
+3. Audited designmap parts and page/story/style references, then added a font-face regression and observed its expected failure before editing the generator.
+4. Added the three missing `Font` face records with unavailable status and confirmed the font regression passed.
+5. Audited the image link URI and confirmed it had no ZIP target; based on the Adobe format reference, retained the missing external asset but added a regression requiring an absolute file URI. The test failed against the old URI.
+6. Corrected the URI, ran the focused regression successfully, reviewed the report's host chronology and scope, and kept the later fixture revision explicitly unverified in InDesign. No additional host operation was performed.
 
 ### Remaining acceptance and limitations
 
@@ -115,8 +124,21 @@ No new Adobe host action was attempted in this follow-up. The Goal A orchestrato
 | ZIP mimetype order, storage method, and value | **PASS — source inspection and regression test** |
 | Container/root designmap and named part paths | **PASS — offline regression test** |
 | Applied master and character-style targets resolve | **PASS — offline regressions** |
-| Corrected generated derivative opened in InDesign | **ATTEMPTED; FAIL — generic “Cannot open the file” dialog** |
-| Corrected source/derivative SHA-256 and immutability | **PASS — matching hashes before and after; distinct inodes; `cmp` identical** |
+| Applied font families have face records; image link URI is absolute | **PASS — offline regressions after the host attempt** |
+| External linked image is embedded in the IDML ZIP | **NO — intentionally external; missing-link condition remains** |
+| First corrected derivative opened in InDesign | **ATTEMPTED; FAIL — generic “Cannot open the file” dialog** |
+| Latest offline-corrected fixture opened in InDesign | **NOT TESTED — requires a separately authorized host attempt** |
+| First corrected source/derivative SHA-256 and immutability | **PASS — matching hashes before and after; distinct inodes; `cmp` identical** |
 | General compatibility or production-IDML support | **NOT ESTABLISHED** |
 
-Adobe's IDML Cookbook describes `mimetype` as the first uncompressed archive entry and the designmap's file-part relationships; it is Adobe's CS6-era guide and should be read as an older format reference. Adobe currently lists IDML among InDesign's supported open formats. See [the Adobe IDML Cookbook discussion and linked Adobe guide](https://community.adobe.com/questions-671/idml-cook-book-839828) and [Adobe's current supported-file-formats page](https://helpx.adobe.com/indesign/desktop/get-started/system-and-product-info/supported-file-formats.html). These references do not substitute for opening the corrected synthetic derivative in the installed host.
+### Verification after broader offline audit
+
+- `./node_modules/.bin/tsx --test tests/idml-minimal-valid-package.test.ts tests/core.test.ts` — **18 passed, 0 failed**.
+- `npm test` — **437 passed, 0 failed**.
+- `npm run build` — **passed**.
+- `npm run lint` — **blocked by the existing dependency tree**: `@playwright/test` and `@axe-core/playwright` are missing; TypeScript then reports dependent implicit-any errors in E2E files. No dependency was installed.
+- `npm run e2e` — **blocked** because `node_modules/@playwright/test/cli.js` is missing.
+- `git diff --check` — **passed**.
+- Privacy/artifact check: `git ls-files .local` returned no tracked files; the corrected derivative remains ignored by `.gitignore:22:/.local/`. A targeted diff scan for secret-like labels returned no matches (the command's exit 1 means no matching lines).
+
+Adobe's IDML format specification defines `FontFamily`/`Font` references and external linked-file URI behavior; see [Adobe's IDML File Format specification](https://community.adobe.com/havfw69955/attachments/havfw69955/indesign/632652/1/idml-specification.pdf). Adobe's Cookbook describes the package structure and notes that IDML import accepts omitted defaults; the older guide is linked from [Adobe's IDML Cookbook discussion](https://community.adobe.com/questions-671/idml-cook-book-839828). Adobe currently lists IDML among InDesign's supported open formats on [its supported-file-formats page](https://helpx.adobe.com/indesign/desktop/get-started/system-and-product-info/supported-file-formats.html). These references do not substitute for opening the latest corrected synthetic derivative in the installed host.

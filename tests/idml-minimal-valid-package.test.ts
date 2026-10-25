@@ -68,3 +68,51 @@ test('minimal-valid synthetic IDML declares every character style applied by its
     assert.ok(declaredStyleIds.includes(styleId), `AppliedCharacterStyle must resolve: ${styleId}`);
   }
 });
+
+test('minimal-valid synthetic IDML declares a face record for every applied font family', async () => {
+  const zip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('minimal-valid'));
+  const stylesEntry = zip.file('Resources/Styles.xml');
+  const fontsEntry = zip.file('Resources/Fonts.xml');
+  assert.ok(stylesEntry);
+  assert.ok(fontsEntry);
+
+  const styles = await stylesEntry.async('string');
+  const fonts = await fontsEntry.async('string');
+  const appliedFamilies = [...styles.matchAll(/<AppliedFont\b[^>]*>([^<]+)<\/AppliedFont>/g)].map((match) => match[1]);
+  const declaredFamilies = [...fonts.matchAll(/<FontFamily\b([^>]*)>([\s\S]*?)<\/FontFamily>/g)];
+  for (const family of appliedFamilies) {
+    const familyElement = declaredFamilies.find(([_, attributes]) => attributes.includes(`Name="${family}"`));
+    assert.ok(familyElement, `Fonts.xml must declare a face record for applied family ${family}`);
+    assert.match(familyElement[2], /<Font\b/, `Fonts.xml must declare a face for applied family ${family}`);
+  }
+});
+
+test('minimal-valid synthetic IDML resolves its story, paragraph, object-style and external-link references', async () => {
+  const zip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('minimal-valid'));
+  const spreadEntry = zip.file('Spreads/Spread_u101.xml');
+  const storyEntry = zip.file('Stories/Story_u201.xml');
+  const stylesEntry = zip.file('Resources/Styles.xml');
+  assert.ok(spreadEntry);
+  assert.ok(storyEntry);
+  assert.ok(stylesEntry);
+
+  const spread = await spreadEntry.async('string');
+  const story = await storyEntry.async('string');
+  const styles = await stylesEntry.async('string');
+  const storyId = story.match(/<Story\b[^>]*\bSelf="([^"]+)"/)?.[1];
+  const parentStoryIds = [...spread.matchAll(/<TextFrame\b[^>]*\bParentStory="([^"]+)"/g)].map((match) => match[1]);
+  assert.ok(storyId);
+  assert.ok(parentStoryIds.includes(storyId), `TextFrame ParentStory must resolve: ${storyId}`);
+
+  for (const styleId of [...story.matchAll(/<ParagraphStyleRange\b[^>]*\bAppliedParagraphStyle="([^"]+)"/g)].map((match) => match[1])) {
+    assert.match(styles, new RegExp(`<ParagraphStyle\\b[^>]*\\bSelf="${styleId}"`), `AppliedParagraphStyle must resolve: ${styleId}`);
+  }
+  for (const styleId of [...spread.matchAll(/<TextFrame\b[^>]*\bAppliedObjectStyle="([^"]+)"/g)].map((match) => match[1])) {
+    assert.match(styles, new RegExp(`<ObjectStyle\\b[^>]*\\bSelf="${styleId}"`), `AppliedObjectStyle must resolve: ${styleId}`);
+  }
+
+  const linkUri = spread.match(/<Link\b[^>]*\bLinkResourceURI="([^"]+)"/)?.[1];
+  assert.ok(linkUri);
+  assert.match(linkUri, /^file:\//, 'external links must use an absolute file URI');
+  assert.equal(zip.file('Links/kent_hafizasi_portre.tif'), null, 'linked assets are external to the IDML package');
+});
