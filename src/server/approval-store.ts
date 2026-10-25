@@ -12,6 +12,8 @@ export interface ApprovalScope {
   planId: string;
   planVersion: number;
   capabilities: string[];
+  /** Optional strict binding for a future IDML-to-INDD lineage approval. */
+  idmlInddLineageScopeDigest?: string;
 }
 
 export interface ApprovalRecord {
@@ -36,6 +38,7 @@ const SCOPE_KEYS = [
   'projectId', 'documentId', 'sourceSha256', 'documentFingerprint',
   'operationDigest', 'planId', 'planVersion', 'capabilities',
 ];
+const LINEAGE_SCOPE_KEY = 'idmlInddLineageScopeDigest';
 
 function requireNonEmpty(value: unknown, name: string): asserts value is string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`INVALID_APPROVAL_${name.toUpperCase()}`);
@@ -58,7 +61,9 @@ function exactKeys(value: Record<string, unknown>, keys: string[], name: string)
 function validateScope(input: unknown): ApprovalScope {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('INVALID_APPROVAL_SCOPE');
   const value = input as Record<string, unknown>;
-  exactKeys(value, SCOPE_KEYS, 'SCOPE');
+  const keys = Object.keys(value);
+  const hasLineageDigest = keys.includes(LINEAGE_SCOPE_KEY);
+  exactKeys(value, hasLineageDigest ? [...SCOPE_KEYS, LINEAGE_SCOPE_KEY] : SCOPE_KEYS, 'SCOPE');
   for (const key of ['projectId', 'documentId', 'documentFingerprint', 'planId']) {
     requireNonEmpty(value[key], key);
   }
@@ -75,6 +80,9 @@ function validateScope(input: unknown): ApprovalScope {
       new Set(value.capabilities).size !== value.capabilities.length) {
     throw new Error('INVALID_APPROVAL_CAPABILITIES');
   }
+  if (hasLineageDigest && (typeof value[LINEAGE_SCOPE_KEY] !== 'string' || !HEX_SHA256.test(value[LINEAGE_SCOPE_KEY] as string))) {
+    throw new Error('INVALID_APPROVAL_IDML_INDD_LINEAGE_SCOPE_DIGEST');
+  }
   return {
     projectId: value.projectId as string,
     documentId: value.documentId as string,
@@ -84,6 +92,7 @@ function validateScope(input: unknown): ApprovalScope {
     planId: value.planId as string,
     planVersion: value.planVersion as number,
     capabilities: [...value.capabilities] as string[],
+    ...(hasLineageDigest ? { idmlInddLineageScopeDigest: (value[LINEAGE_SCOPE_KEY] as string).toLowerCase() } : {}),
   };
 }
 
@@ -121,7 +130,8 @@ function sameScope(a: ApprovalScope, b: ApprovalScope): boolean {
     a.sourceSha256 === b.sourceSha256 && a.documentFingerprint === b.documentFingerprint &&
     a.operationDigest === b.operationDigest && a.planId === b.planId &&
     a.planVersion === b.planVersion && a.capabilities.length === b.capabilities.length &&
-    a.capabilities.every((capability, index) => capability === b.capabilities[index]);
+    a.capabilities.every((capability, index) => capability === b.capabilities[index]) &&
+    a.idmlInddLineageScopeDigest === b.idmlInddLineageScopeDigest;
 }
 
 type PersistenceHook = (commitSnapshot: () => Promise<void>) => Promise<void>;
