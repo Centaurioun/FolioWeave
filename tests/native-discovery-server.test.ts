@@ -28,7 +28,7 @@ async function fixture(t: import('node:test').TestContext) {
 async function ownerTicket(f: Awaited<ReturnType<typeof fixture>>) {
   const pair = await fetch(`${f.base}/api/local-identity/pair`, { method: 'POST', headers: { Origin: f.base, 'Content-Type': 'application/json' }, body: JSON.stringify({ pairingSecret: SECRET }) });
   assert.equal(pair.status, 200); const cookie = pair.headers.get('set-cookie')!.split(';')[0]!;
-  const activation = await request(`${f.base}/api/native-discovery/activation`, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', Cookie: cookie, 'Content-Type': 'application/json' }, JSON.stringify({ expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0', confirmZeroDocumentDiscovery: true }));
+  const activation = await request(`${f.base}/api/native-discovery/activation`, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', Cookie: cookie, 'Content-Type': 'application/json' }, JSON.stringify({ expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0', confirmZeroDocumentDiscovery: true }));
   assert.equal(activation.status, 201, activation.body); return (JSON.parse(activation.body) as { ticket: Record<string, any> }).ticket;
 }
 function report(ticket: Record<string, any>) { return JSON.stringify({ protocolVersion: ticket.protocolVersion, capability: ticket.capability,
@@ -40,7 +40,7 @@ test('fixed endpoint accepts one synthetic zero-document claim without CORS or p
   const first = await request(endpoint, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json', Authorization: `Bearer ${ticket.credential}` }, report(ticket));
   assert.equal(first.status, 200, first.body); assert.equal(first.headers['access-control-allow-origin'], undefined);
   const result = JSON.parse(first.body); assert.equal(result.transportObserved, true); assert.equal(result.nativeInspectionAvailable, false); assert.equal(result.nativeMutationEnabled, false); assert.equal(result.nativeProofAllowed, false);
-  const replay = await request(endpoint, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Content-Type': 'application/json', Authorization: `Bearer ${ticket.credential}` }, report(ticket)); assert.equal(replay.status, 409);
+  const replay = await request(endpoint, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json', Authorization: `Bearer ${ticket.credential}` }, report(ticket)); assert.equal(replay.status, 409);
 });
 test('wrong, missing and null Origin, Host and fetch-site fail closed; OPTIONS does not negotiate CORS', async (t) => {
   const f = await fixture(t); const endpoint = `${f.base}/api/native-discovery/report`;
@@ -48,6 +48,7 @@ test('wrong, missing and null Origin, Host and fetch-site fail closed; OPTIONS d
     { Host: '127.0.0.1:3000', Origin: 'null' }, { Host: '127.0.0.1:3000' },
     { Host: 'localhost:3000', Origin: 'http://127.0.0.1:3000' },
     { Host: '127.0.0.1:3000', Origin: 'http://evil.example' },
+    { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000' },
     { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'cross-site' },
   ];
   for (const headers of rejectedOriginHeaders) {
@@ -59,18 +60,18 @@ test('wrong, missing and null Origin, Host and fetch-site fail closed; OPTIONS d
 test('duplicate JSON keys, extra proof fields, one-document claims and mismatched runtime cannot succeed', async (t) => {
   const f = await fixture(t); const endpoint = `${f.base}/api/native-discovery/report`;
   for (const raw of ['{"x":1,"x":2}']) {
-    const ticket = await ownerTicket(f); const response = await request(endpoint, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Content-Type': 'application/json', Authorization: `Bearer ${ticket.credential}` }, raw); assert.equal(response.status, 409);
+    const ticket = await ownerTicket(f); const response = await request(endpoint, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json', Authorization: `Bearer ${ticket.credential}` }, raw); assert.equal(response.status, 409);
   }
   for (const change of [(r: any) => ({ ...r, openDocumentCount: 1 }), (r: any) => ({ ...r, uxpRuntimeVersion: '9.0.0' }), (r: any) => ({ ...r, nativeProofAllowed: true })]) {
     const ticket = await ownerTicket(f); const value = change(JSON.parse(report(ticket)));
-    const response = await request(endpoint, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Content-Type': 'application/json', Authorization: `Bearer ${ticket.credential}` }, JSON.stringify(value)); assert.equal(response.status, 409);
+    const response = await request(endpoint, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json', Authorization: `Bearer ${ticket.credential}` }, JSON.stringify(value)); assert.equal(response.status, 409);
   }
 });
 test('oversized and wrong-content-type attempts burn the authenticated one-use credential', async (t) => {
   const f = await fixture(t); const endpoint = `${f.base}/api/native-discovery/report`;
   for (const mode of ['oversized', 'content-type'] as const) {
     const ticket = await ownerTicket(f);
-    const headers = { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', Authorization: `Bearer ${ticket.credential}` };
+    const headers = { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', Authorization: `Bearer ${ticket.credential}` };
     const attempted = mode === 'oversized'
       ? await request(endpoint, 'POST', { ...headers, 'Content-Type': 'application/json' }, ' '.repeat(9000))
       : await request(endpoint, 'POST', headers, '{}');

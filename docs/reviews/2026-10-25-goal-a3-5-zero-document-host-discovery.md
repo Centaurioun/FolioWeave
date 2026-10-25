@@ -31,7 +31,7 @@ Stage 0 shares no ticket schema, session manager, target identifiers, project/fi
 - The service creates a cryptographically random 256-bit bearer credential, accepts it once, enforces a maximum 60-second lifetime, compares a stored SHA-256 digest in constant time, supports owner revocation, and rate-limits activation and report attempts.
 - Durable state is kept outside the repository in the app data root with private file/directory permissions, atomic replacement, fsync, bounded journal size, and fixed lifecycle fields only. No credential or report body is journaled. Corrupt state, failed persistence, or restart with an active/dispatched session fails closed and requires reconciliation.
 - Report body limit is 8 KiB; parsing rejects duplicate keys and excess depth/nodes. A bounded work queue rejects excess concurrency. Authenticated malformed or oversized-within-parser-limit input consumes the one-use ticket.
-- Host must be exactly `127.0.0.1:3000`; Origin must be exactly `http://127.0.0.1:3000`; `Sec-Fetch-Site`, when present, must be `same-origin`. No CORS headers are emitted. OPTIONS returns 405 and no CORS negotiation.
+- Host must be exactly `127.0.0.1:3000`; Origin must be exactly `http://127.0.0.1:3000`; `Sec-Fetch-Site` must be `same-origin`. Missing or other values refuse. No CORS headers are emitted. OPTIONS returns 405 and no CORS negotiation.
 - Candidate performs one deliberate click, checks only `app.documents.length`, requires exactly zero, refuses count-access errors, reads only bounded host/runtime version values, sends at most one POST and never retries. It reads no document properties.
 
 ## Evidence-driven refinement cycles
@@ -41,7 +41,7 @@ Stage 0 shares no ticket schema, session manager, target identifiers, project/fi
 3. **Minimum data:** The first contract review identified temptation to reuse candidate/plugin digests. They were removed from the protocol; the report structurally has no plugin/document/source/hash fields, and tests reject injected plugin identity and proof fields.
 4. **One-use under hostile input:** Oversized input initially returned before credential consumption. Consumption was moved ahead of report parsing for bounded authenticated attempts; duplicate/concurrent and conflicting replays now refuse without changing terminal state.
 5. **Restart and storage uncertainty:** Volatile state would make a dispatched report ambiguous after restart. The independent journal now durably records dispatch before validation, stores only credential digests, refuses symlink/hardlink/loose-permission files and duplicate/unknown JSON fields, uses atomic private persistence, and marks active/dispatched records reconciliation-required after restart. Fault injection verifies a failed journal write does not return success. Old terminal records are retained beyond expiry for a bounded replay window; unresolved records are never pruned.
-6. **Origin, preflight and resource bounds:** Stage 1's broader same-loopback helper was not strict enough for this fixed endpoint. Stage 0 now requires exact numeric-loopback Host/Origin, rejects `null`, missing and mismatched values, does not enable CORS, refuses OPTIONS, rate-limits attempts and bounds both parser work and the pending request queue. An HTTP-level test caught and closed the case where a missing content type could otherwise be refused before the bearer was burned.
+6. **Origin, preflight and resource bounds:** Stage 1's broader same-loopback helper was not strict enough for this fixed endpoint. Stage 0 now requires exact numeric-loopback Host/Origin and affirmative same-origin Fetch Metadata, rejects missing/mismatched values, does not enable CORS, refuses OPTIONS, rate-limits attempts and bounds both parser work and the pending request queue. An HTTP-level test caught and closed the case where a missing content type could otherwise be refused before the bearer was burned.
 
 ## Synthetic negative matrix
 
@@ -58,7 +58,7 @@ Stage 0 shares no ticket schema, session manager, target identifiers, project/fi
 | Duplicate JSON keys | HTTP test refuses. |
 | Wrong/missing Origin and Host | HTTP tests refuse. |
 | `Origin: null` | HTTP test refuses. |
-| Unexpected `Sec-Fetch-Site` | Cross-site request refuses. |
+| Missing or unexpected `Sec-Fetch-Site` | Request refuses. |
 | OPTIONS/preflight | 405; no `Access-Control-Allow-Origin`. |
 | Conflicting duplicate requests | After a terminal result, conflicting replay refuses and status is unchanged; concurrent identical requests yield at most one success. |
 | Network disconnect/timeout | Mock fetch rejection shows one send and no retry. Actual UXP network timeout behavior is not measured. |

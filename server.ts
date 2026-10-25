@@ -295,7 +295,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const discoveryDisabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false } as const;
   const discoveryEndpointOrigin = 'http://127.0.0.1:3000';
   const isDiscoveryRequest = (req: express.Request): boolean => req.get('host') === '127.0.0.1:3000' &&
-    req.get('origin') === discoveryEndpointOrigin && (!req.get('sec-fetch-site') || req.get('sec-fetch-site') === 'same-origin');
+    req.get('origin') === discoveryEndpointOrigin && req.get('sec-fetch-site') === 'same-origin';
   app.options('/api/native-discovery/report', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(405).json({ error: 'NATIVE_DISCOVERY_PREFLIGHT_NOT_SUPPORTED', ...discoveryDisabled });
