@@ -16,6 +16,7 @@
     "lint": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
     "e2e": "node tests/e2e/run.mjs",
+    "native:mcp:prepare": "node tools/indesign-mcp/prepare-upstream.mjs",
     "native:mcp": "node tools/indesign-mcp/gateway.mjs"
   },
   "dependencies": {

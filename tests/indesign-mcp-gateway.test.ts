@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {UPSTREAM_COMMIT,classify,gate,labelTools,refusal} from '../tools/indesign-mcp/guard.mjs';
+import {UPSTREAM_COMMIT,classify,gate,labelTools,refusal,validateGatewayConfig} from '../tools/indesign-mcp/guard.mjs';
 
 test('pins upstream and denies arbitrary native execution',()=>{
   assert.equal(UPSTREAM_COMMIT,'26b01ad2876cfa00e2cfc88dad575a6c2ef95a78');
@@ -19,6 +19,7 @@ test('tool catalog remains complete but locked tools are visibly marked',()=>{
 test('only approved exact request may reach Adobe',()=>{
   const call=(name:string,args:unknown={})=>({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}});
   assert.equal(gate(call('document_listOpen')),'forward');
+  assert.equal(gate(call('document_listOpen'),{nativePending:true}),'refuse');
   assert.equal(gate(call('document_listOpen',{script:'x'})),'refuse');
   assert.equal(gate(call('script_run',{code:'app.documents.add()'})),'refuse');
   assert.equal(gate(call('document_save')),'refuse');
@@ -33,4 +34,17 @@ test('unknown RPC methods never pass through',()=>{
   assert.equal(gate({jsonrpc:'2.0',method:'tools/call',params:{name:'document_listOpen'}}),'drop');
   assert.equal(gate(null),'drop');
   assert.match(refusal(1).error.message,/No Adobe command dispatched/);
+});
+test('gateway configuration is restricted to numeric loopback, stdio and disabled alternate bridges',()=>{
+  const config={bridge:{host:'127.0.0.1',port:8120,maxPayload:1048576,timeout:30000},httpBridge:{enabled:false},server:{transport:'stdio'},comBridge:{enabled:false}};
+  assert.equal(validateGatewayConfig(config),true);
+  for(const invalid of [
+    {...config,bridge:{...config.bridge,host:'0.0.0.0'}},
+    {...config,bridge:{...config.bridge,port:8121}},
+    {...config,bridge:{...config.bridge,maxPayload:1048577}},
+    {...config,bridge:{...config.bridge,timeout:30001}},
+    {...config,httpBridge:{enabled:true}},
+    {...config,server:{transport:'http'}},
+    {...config,comBridge:{enabled:true}},
+  ]) assert.equal(validateGatewayConfig(invalid),false);
 });
