@@ -18,11 +18,58 @@ The current channel does not have a verified Adobe host identity at session issu
 - **Operator reconciliation:** owner status exposes durable and observed lifecycle state; an unused pairing can be explicitly revoked. Unknown/dispatched outcomes remain reconciliation-required and block reuse. There is no operator “mark complete” control that could erase uncertainty.
 - **Native writes:** none are dispatched or enabled. These offline controls are evidence of local job/session safety only, not evidence of same-Adobe-host mutual exclusion.
 
+## Proposed integration contract — pending Goal A acknowledgement
+
+The Goal I orchestrator has sent Goal A a proposed contract for a future native-write lifecycle. This is a **proposal only**: Goal A has not acknowledged it here, no native writer uses it, and it does not change the blocked acceptance status above.
+
+### Reservation identity and acquisition
+
+- Obtain the host key only from the Goal A #06 verified host identity. Never derive it from the requested version, filesystem path, client-supplied label, or an unauthenticated report.
+- Before dispatching a native write, atomically persist one exclusive reservation keyed by that host identity. Bind it to the project ID, job ID, idempotency key, and request digest. A conflicting operation for the same host fails closed; work targeting a different verified host may proceed independently.
+- The durable reservation must be visible to all FolioWeave writers on the supported machine/filesystem. If its write, sync, or read-back is uncertain, do not dispatch. An existing reservation is not reclaimed based only on age, process death, or timeout.
+- Dispatch is allowed only after the durable `reserved` record is verified. Persist `dispatched` before sending the native command. If this transition cannot be durably established, dispatch must not occur.
+
+### State transitions and release semantics
+
+```text
+unreserved -> reserved -> dispatched -> response-received -> released
+                    |          |
+                    |          +-> unknown-outcome -> reconciliation-required
+                    |                                      |
+                    +-> refused/released                   +-> reconciled -> released
+```
+
+- `reserved` may become `refused` and release only when dispatch is provably not started.
+- A response may release the reservation only after its verified host identity and operation/job identity match the reservation and it establishes a terminal host outcome.
+- Timeout, disconnect, process crash, restart, malformed/mismatched response, or persistence uncertainty after dispatch means `unknown-outcome`, then `reconciliation-required`. Keep the reservation; prohibit retry and another write to that host until resolution.
+- Release after uncertainty requires recorded, evidence-backed operator reconciliation tied to the host and operation. An operator assertion without evidence, expiry, or automatic cleanup is insufficient. Preserve the reconciliation record as durable audit evidence.
+- A terminal host response or accepted reconciliation is the only release path after dispatch. Rejected responses and failed writes remain locked/reconciliation-required.
+
+### Future synthetic acceptance matrix
+
+These are proposed offline tests, not completed evidence. They must use synthetic host identities and synthetic operation records; they cannot certify Adobe behavior.
+
+| Scenario | Required offline result |
+| --- | --- |
+| Two different jobs reserve one verified synthetic host concurrently | Exactly one durable reservation succeeds; the other is refused before dispatch. |
+| Two jobs reserve different verified synthetic hosts | Both reservations can proceed independently. |
+| Same idempotency key and same request digest retries | Existing job/reservation is returned; no second dispatch occurs. |
+| Same idempotency key with a changed digest | Conflict; no dispatch or reservation replacement. |
+| Reservation persistence or sync fails before dispatch | Fail closed; no dispatch; reservation state is inspectable and not reported as acquired. |
+| Timeout/disconnect after `dispatched` | `unknown-outcome` then `reconciliation-required`; reservation remains and retry is refused. |
+| Restart with reserved but undispatched work | Reconcile from durable dispatch evidence; never infer that dispatch occurred or automatically dispatch. |
+| Restart with dispatched work | Preserve host reservation and reconciliation-required state; no replay. |
+| Response identifies another host or operation | Refuse response; retain reservation and require reconciliation. |
+| Evidence-backed operator reconciliation | Persist evidence reference and terminal disposition before releasing reservation. |
+| Operator request without matching evidence | Refuse; retain reservation. |
+
+Only after Goal A acknowledgement and implementation may offline tests establish reservation state-machine behavior. The roadmap's “same Adobe host concurrent writes are refused” criterion still needs an authorized, supported-host test showing actual host identity binding and refusal behavior.
+
 ## Six-cycle refinement record
 
 1. Read the PR #33 roadmap entry: #59 depends on #06 and #58 and requires same-host concurrent-write refusal.
 2. Traced native job, channel-session, server route, and native dispatch boundaries; confirmed host channel remains read-only and lacks a verified host identity at issuance.
-3. Evaluated a host-lock API; rejected adding a disconnected control that no current native writer can acquire or release.
+3. Evaluated a disconnected host-lock API and did not add one; documented the proposed integration contract sent to Goal A as pending acknowledgement.
 4. Audited matching/conflicting idempotency behavior, single-use session consumption, and stale-writer rejection.
 5. Audited startup recovery, journal corruption, tail recovery, dispatch-write failure, replay, owner status, and revocation behavior.
 6. Ran the focused synthetic recovery/channel/Composer suite and recorded the native acceptance dependency as blocked rather than inferred.
