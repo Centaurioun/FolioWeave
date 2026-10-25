@@ -4,7 +4,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QualityControlView, resolveFindingWorkspaceSelection } from '../src/components/DesignDnaAndQualityViews.tsx';
 import { IssuePlannerView } from '../src/components/IssuePlannerView.tsx';
-import { LayoutWorkspaceView } from '../src/components/LayoutWorkspaceView.tsx';
+import { LayoutWorkspaceView, resolveSupportedWorkspaceArticleId } from '../src/components/LayoutWorkspaceView.tsx';
 import { DesignerContextSummary } from '../src/components/DesignerContextSummary.tsx';
 import type { IdmlInspectionReport } from '../packages/contracts/src/index.ts';
 
@@ -17,6 +17,18 @@ const report = (findingTarget: string): IdmlInspectionReport => ({
   imageFrames: [], stories: [{ storyId: 'story-syn', filePath: 'Stories/Story.xml', characterCount: 1, wordCount: 1, paragraphCount: 1, sampleExcerpt: '', appliedParagraphStyles: [], appliedCharacterStyles: [], referencedByFrameIds: ['frame-syn'], referencedOnSpreadIds: ['spread-syn'], referencedByMasterFrameIds: [], referencedOnMasterSpreadIds: [], isActive: true, storyContext: 'document-active', editSafety: 'safe-editable', unsupportedConstructs: [] }],
   findings: [{ findingId: 'finding-syn', severity: 'warning', code: 'BROKEN_THREAD_LINK', message: 'Synthetic finding', targetId: findingTarget }],
 } as unknown as IdmlInspectionReport);
+
+const linkedPlan = { articles: [{ articleId: 'article-syn', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-syn' }] } as never;
+
+test('designer article context survives navigation only while current file and Story remain plan/report linked', () => {
+  const currentReport = report('frame-syn');
+  assert.equal(resolveSupportedWorkspaceArticleId('article-syn', 'synthetic-idml', 'story-syn', linkedPlan, currentReport), 'article-syn');
+  assert.equal(resolveSupportedWorkspaceArticleId('article-syn', 'other-idml', 'story-syn', linkedPlan, currentReport), undefined, 'file changes clear unrelated article context');
+  assert.equal(resolveSupportedWorkspaceArticleId('article-syn', 'synthetic-idml', undefined, linkedPlan, currentReport), undefined, 'spread-only navigation does not retain an unproven Story association');
+  assert.equal(resolveSupportedWorkspaceArticleId('article-syn', 'synthetic-idml', 'other-story', linkedPlan, currentReport), undefined, 'frame or Story changes clear a different article association');
+  const orphan = { ...currentReport, stories: [{ ...currentReport.stories[0]!, isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only' }] } as IdmlInspectionReport;
+  assert.equal(resolveSupportedWorkspaceArticleId('article-syn', 'synthetic-idml', 'story-syn', linkedPlan, orphan), undefined, 'unsafe Story cannot support editorial association');
+});
 
 test('quality findings expose a route only when the target resolves to an existing object', () => {
   const props = { idmlReports: { 'synthetic-idml': report('frame-syn') }, articles: [], plan: null, onOpenFinding: () => {} };

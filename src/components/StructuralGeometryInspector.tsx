@@ -17,11 +17,13 @@ export function StructuralGeometryInspector({ report, spreadId, selectedFrameId,
       const story = kind === 'Text' ? report.stories.find((item) => item.storyId === frame.parentStoryId) : undefined;
       const findings = layers.findings ? report.findings.filter((finding) => finding.targetId === frame.frameId) : [];
       const geometry = frame.geometry;
+      const legacyBounds = (frame as typeof frame & { geometricBounds?: unknown }).geometricBounds;
+      const rawCoordinates = frame.rawBounds ?? frame.bounds ?? legacyBounds;
       return <li key={`${kind}:${frame.frameId}`}><button type="button" aria-label={`Nesneyi incele: ${kind === 'Text' ? 'metin çerçevesi' : 'görsel çerçeve'} ${frame.frameId}`} aria-describedby="geometry-object-help" className="[overflow-wrap:anywhere] w-full rounded border p-2 text-left text-xs" aria-pressed={selectedFrameId === frame.frameId} onClick={() => onSelectFrame?.(frame.frameId, kind === 'Text' ? frame.parentStoryId : null)}>
         {layers.identity && <strong>{kind} · {frame.frameId}</strong>}
         <div>Spread: {frame.spreadId} · Page: {'pageId' in frame ? frame.pageId ?? 'eşleşmedi' : frame.pageName ?? 'eşleşmedi'}</div>
         <div>Geometri: {geometry?.geometryResolution ?? 'unsupported'} · Koordinat: {geometry?.coordinateFrame ?? 'bilinmiyor'} · Güven: {frame.resolutionConfidence}</div>
-        {layers.raw && <div>Raw bounds: {frame.rawBounds ? JSON.stringify(frame.rawBounds) : 'yok'}</div>}
+        {layers.raw && <div>Raw bounds: {rawCoordinates !== undefined && rawCoordinates !== null ? JSON.stringify(rawCoordinates) : 'yok'}</div>}
         {layers.resolved && <div>Resolved bounds: {frame.worldBounds && geometry?.geometryResolution === 'resolved' ? JSON.stringify(frame.worldBounds) : 'çözülmüş bounds yok'}</div>}
         {layers.ambiguous && geometry?.geometryResolution === 'ambiguous' && <div>Belirsiz: {geometry.pageAssignment?.reason ?? 'neden belirtilmedi'}</div>}
         {layers.pages && <div>Sayfa adayları: {geometry?.pageAssignment?.candidatePageIds.join(', ') || 'yok'} ({geometry?.pageAssignment?.status ?? 'unsupported'})</div>}

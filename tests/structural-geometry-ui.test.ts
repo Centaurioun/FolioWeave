@@ -58,3 +58,18 @@ test('layer settings change SVG evidence and omit raw-object geometry from the s
   assert.doesNotMatch(hidden, /Raw object coordinates are listed in inspector/);
   assert.match(full, /raw-object geometry from the spatial canvas|Raw object coordinates are listed/);
 });
+
+test('legacy geometry reports explain unavailable positioning and preserve IDs and raw coordinates in the inspector', () => {
+  const legacyFrame = { ...report.textFrames[0], frameId: 'legacy-tf', bounds: { top: 11, left: 22, bottom: 333, right: 444 }, rawBounds: undefined, worldBounds: undefined, geometry: undefined };
+  const legacyImage = { frameId: 'legacy-image', spreadId: 'spread-syn-1', spreadType: 'document-spread', bounds: undefined, geometricBounds: [5, 6, 70, 80], rawBounds: undefined, worldBounds: undefined, geometry: undefined };
+  const spread = report.spreads[0]!;
+  const canvas = renderToStaticMarkup(React.createElement(StructuralSpreadCanvas, { activeSpread: spread, spreadImages: [legacyImage as never], spreadFrames: [legacyFrame as never], selectedFrameId: null, onSelectFrame: () => {} }));
+  assert.match(canvas, /2.*nesne.*konumlandırılamadı|konumlandırılamayan nesne: 2/i);
+  assert.doesNotMatch(canvas, /<rect[^>]*x="22"[^>]*y="11"/);
+  const inspector = renderToStaticMarkup(React.createElement(StructuralGeometryInspector, { report: { ...report, textFrames: [legacyFrame], imageFrames: [legacyImage] } as never, spreadId: 'spread-syn-1', layers: DEFAULT_GEOMETRY_LAYERS, onToggleLayer: () => {} }));
+  assert.match(inspector, /legacy-tf/);
+  assert.match(inspector, /legacy-image/);
+  assert.match(inspector, /11.*22.*333.*444/);
+  assert.match(inspector, /\[5,6,70,80\]/);
+  assert.match(inspector, /safe-editable/);
+});
