@@ -101,6 +101,14 @@ function collectBlockReferences(block: ContentLedgerBlock): SourceReference[] {
 
 function noteKey(kind: string, id: string): string { return `${kind}\0${id}`; }
 
+function compareTableCoordinates(left: number[] | null, right: number[] | null): number {
+  if (left === null || right === null) return left === right ? 0 : left === null ? -1 : 1;
+  for (let index = 0; index < Math.min(left.length, right.length); index += 1) {
+    if (left[index] !== right[index]) return left[index] - right[index];
+  }
+  return left.length - right.length;
+}
+
 /**
  * Maps the ledger's source references to exact note definitions and local anchors.
  * This creates preparation data only; it never inserts note text into an IDML story.
@@ -119,7 +127,7 @@ export function prepareDocxNotePlacement(ledger: DocxContentLedger): DocxNotePla
     blockId: block.id,
     blockOrder: block.sourceOrder,
   }))).sort((left, right) => left.blockOrder - right.blockOrder
-    || (left.sourcePath < right.sourcePath ? -1 : left.sourcePath > right.sourcePath ? 1 : 0)
+    || compareTableCoordinates(left.tableCoordinates, right.tableCoordinates)
     || left.startUtf16 - right.startUtf16);
 
   const referencedKeys = new Set(sourceReferences.map((reference) => noteKey(reference.kind, reference.noteId)));
