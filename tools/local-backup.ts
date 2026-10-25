@@ -12,7 +12,7 @@ async function main(): Promise<void> {
       : operation === 'create-application'
         ? await createApplicationBackup(source, destination)
         : await restoreApplicationBackup(source, destination);
-  process.stdout.write(`${JSON.stringify({ backupId: result.backupId, fileCount: result.fileCount, totalBytes: result.totalBytes, manifestPath: result.manifestPath })}\n`);
+  process.stdout.write(`${JSON.stringify({ backupId: result.backupId, fileCount: result.fileCount, totalBytes: result.totalBytes, manifestPath: result.manifestPath, applicationEncryptionAtRest: 'not-implemented' })}\n`);
 }
 
 main().catch((error: unknown) => {
