@@ -84,4 +84,4 @@ The creator was covered by `tests/native-synthetic-fixture-creator.test.ts`; its
 
 ## Commit
 
-Implementation/test commit SHA: `3dd764c7f51177a944634bc4eb8fade38e71183d`; initial closeout report SHA: `7d6bd932f8f54615a570769394486f8c66c8a88e`; prior host-blocker correction SHA: `e1b3dfb9d9621dcb4c76581a83835f59fdf59cb5`. The fixture creator, tests, and this report update remain pending commit at this revision. Task #02 remains incomplete regardless of offline test results.
+Implementation/test commit SHA: `3dd764c7f51177a944634bc4eb8fade38e71183d`; initial closeout report SHA: `7d6bd932f8f54615a570769394486f8c66c8a88e`; prior host-blocker correction SHA: `e1b3dfb9d9621dcb4c76581a83835f59fdf59cb5`; synthetic fixture creator and focused tests: `36d33446c8d57937ce6f616f58433bed3e762a16`. Task #02 remains incomplete regardless of offline test results.
