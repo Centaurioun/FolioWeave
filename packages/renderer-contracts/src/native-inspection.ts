@@ -4,6 +4,7 @@ import {
   NativeInspectionEnvelopeSchema,
   NativeInspectionErrorSchema,
   NativeInspectionRequestSchema,
+  NativeInspectionLimitsSchema,
   SCHEMA_VERSION,
   type NativeInspectionEnvelope,
   type NativeInspectionError,
@@ -33,6 +34,19 @@ export const NativeInspectionExtensionRequestSchema = NativeInspectionRequestSch
     }
   }
 });
+
+/** Future adapter-facing request shape. Limits are enforced by contract even while host access is disabled. */
+export const A4NativeInspectionRequestSchema = NativeInspectionExtensionRequestSchema.extend({
+  limits: NativeInspectionLimitsSchema.default({ maxRecords: 250, maxPayloadBytes: 256 * 1024, deadlineMs: 5_000 }),
+}).strict();
+
+export const A4NativeCapabilityDeclarationSchema = z.object({
+  capability: z.enum(NATIVE_INSPECTION_CAPABILITIES),
+  supported: z.boolean(),
+  reason: z.string().min(1).max(256),
+}).strict();
+
+/** Offline foundation status; deliberately cannot represent an enabled native runtime. */
 
 /** A value is present only when its measurement status is `measured`. */
 export const NativeInspectionObservationSchema = z.object({
@@ -215,6 +229,27 @@ export const NativeInspectionExtensionSchema = z.object({
   }
 });
 
+export const A4NativeInspectionFoundationSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  adapter: z.literal('adobe-indesign-uxp-bridge'),
+  adapterStatus: z.enum(['disabled', 'not-configured']),
+  provenance: z.literal('synthetic'),
+  hostObservation: z.literal('not-measured'),
+  capabilities: z.array(A4NativeCapabilityDeclarationSchema).length(NATIVE_INSPECTION_CAPABILITIES.length),
+  inspection: NativeInspectionExtensionSchema,
+}).strict().superRefine((foundation, ctx) => {
+  if (foundation.inspection.provenance !== 'synthetic' || foundation.inspection.baseInspection.provenance.kind !== 'mock') {
+    ctx.addIssue({ code: 'custom', path: ['inspection', 'provenance'], message: 'Offline foundation results must retain synthetic/mock provenance.' });
+  }
+  const rows = new Map(foundation.capabilities.map((row) => [row.capability, row]));
+  for (const capability of NATIVE_INSPECTION_CAPABILITIES) {
+    if (!rows.has(capability)) ctx.addIssue({ code: 'custom', path: ['capabilities'], message: `Missing capability declaration: ${capability}.` });
+    const row = rows.get(capability);
+    if (row?.supported) ctx.addIssue({ code: 'custom', path: ['capabilities'], message: 'Native host capabilities must remain disabled in this foundation.' });
+  }
+  if (rows.size !== foundation.capabilities.length) ctx.addIssue({ code: 'custom', path: ['capabilities'], message: 'Capability declarations must be unique.' });
+});
+
 export type NativeInspectionExtension = z.infer<typeof NativeInspectionExtensionSchema>;
 export type NativeInspectionExtensionRequest = z.infer<typeof NativeInspectionExtensionRequestSchema>;
 export type NativeInspectionObservation = z.infer<typeof NativeInspectionObservationSchema>;
@@ -233,6 +268,58 @@ export function safeParseNativeInspectionExtension(
     return NativeInspectionExtensionSchema.safeParse(null);
   }
   return NativeInspectionExtensionSchema.safeParse(normalized);
+}
+
+export type A4NativeInspectionResponseValidation =
+  | { readonly ok: true; readonly envelope: NativeInspectionExtension; readonly recordCount: number }
+  | { readonly ok: false; readonly reason: 'invalid-request' | 'payload-limit-exceeded' | 'invalid-response' | 'request-identity-mismatch' | 'record-limit-exceeded' | 'deadline-exceeded' };
+
+/** Validate a response against the exact request and its resource limits. This is a local contract check, not a native attestation. */
+export function safeParseA4NativeInspectionResponse(
+  input: unknown,
+  inputRequest: unknown,
+  observedDurationMs: number,
+): A4NativeInspectionResponseValidation {
+  const normalizedRequest = normalizePlainJson(inputRequest, 16 * 1024);
+  if (normalizedRequest === undefined || !Number.isFinite(observedDurationMs) || observedDurationMs < 0) {
+    return { ok: false, reason: 'invalid-request' };
+  }
+  const request = A4NativeInspectionRequestSchema.safeParse(normalizedRequest);
+  if (!request.success) return { ok: false, reason: 'invalid-request' };
+
+  const normalizedResponse = normalizePlainJson(input, request.data.limits.maxPayloadBytes);
+  if (normalizedResponse === undefined) return { ok: false, reason: 'payload-limit-exceeded' };
+  const parsed = NativeInspectionExtensionSchema.safeParse(normalizedResponse);
+  if (!parsed.success) return { ok: false, reason: 'invalid-response' };
+
+  const expectedRequest = { ...request.data } as Record<string, unknown>;
+  delete expectedRequest.capabilities;
+  delete expectedRequest.limits;
+  const actualRequest = { ...parsed.data.baseInspection.request } as Record<string, unknown>;
+  delete actualRequest.capabilities;
+  if (canonical(expectedRequest) !== canonical(actualRequest) ||
+      canonical([...parsed.data.requestedCapabilities].sort()) !== canonical([...request.data.capabilities].sort())) {
+    return { ok: false, reason: 'request-identity-mismatch' };
+  }
+
+  const recordCount = [
+    parsed.data.baseInspection.spreads.length,
+    parsed.data.baseInspection.pages.length,
+    parsed.data.baseInspection.objects.length,
+    parsed.data.baseInspection.frames.length,
+    parsed.data.baseInspection.stories.length,
+    parsed.data.baseInspection.styles.length,
+    parsed.data.baseInspection.unresolvedReferences.length,
+    parsed.data.baseInspection.fieldAvailability.length,
+    parsed.data.capabilityCoverage.length,
+    parsed.data.fieldAvailability.length,
+    parsed.data.fonts.length,
+    parsed.data.links.length,
+    parsed.data.masterOverrides.length,
+  ].reduce((total, count) => total + count, 0);
+  if (recordCount > request.data.limits.maxRecords) return { ok: false, reason: 'record-limit-exceeded' };
+  if (observedDurationMs >= request.data.limits.deadlineMs) return { ok: false, reason: 'deadline-exceeded' };
+  return { ok: true, envelope: parsed.data, recordCount };
 }
 
 export type SyntheticNativeMetadataResult =

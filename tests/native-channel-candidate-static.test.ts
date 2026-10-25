@@ -114,6 +114,9 @@ test('ambiguous or nonmatching host file values never leave the panel', async ()
     { name: 'Promise-based file properties', document: { id: 27, fullName: Promise.resolve('/derivative.idml'), filePath: Promise.resolve('/derivative.idml'), saved: true, modified: false } },
     { name: 'File objects without a usable native path', document: { id: 27, fullName: { name: 'derivative.idml', isFile: true }, filePath: { name: 'derivative.idml', isFile: true }, saved: true, modified: false } },
     { name: 'same basename at a different path', document: { id: 27, fullName: '/elsewhere/derivative.idml', filePath: '/elsewhere/derivative.idml', saved: true, modified: false } },
+    { name: 'path with trailing separator', document: { id: 27, fullName: '/derivative.idml/', filePath: '/derivative.idml/', saved: true, modified: false } },
+    { name: 'path with dot-segment alias', document: { id: 27, fullName: '/tmp/../derivative.idml', filePath: '/tmp/../derivative.idml', saved: true, modified: false } },
+    { name: 'one exact path and one different path', document: { id: 27, fullName: '/derivative.idml', filePath: '/elsewhere/derivative.idml', saved: true, modified: false } },
   ];
 
   for (const item of cases) {
@@ -126,6 +129,56 @@ test('ambiguous or nonmatching host file values never leave the panel', async ()
     assert.equal(context.calls.length, 0, `${item.name} must not dispatch a report`);
     assert.equal(context.elements.status.textContent, 'Open document identity and saved state could not be verified; no report was sent.');
   }
+});
+
+test('IDML import state remains unmeasured: Untitled, unsaved, modified, and throwing properties fail closed', async () => {
+  const base = { id: 27, fullName: '/derivative.idml', filePath: '/derivative.idml', saved: true, modified: false };
+  const cases: Array<{ name: string; document: object }> = [
+    { name: 'IDML import renamed to Untitled', document: { ...base, fullName: 'Untitled-1', filePath: 'Untitled-1', saved: false } },
+    { name: 'IDML import retains filename but reports unsaved', document: { ...base, saved: false } },
+    { name: 'IDML import retains path but reports modified', document: { ...base, modified: true } },
+    { name: 'fullName getter throws', document: Object.defineProperty({ ...base }, 'fullName', { get() { throw new Error('unavailable'); } }) },
+    { name: 'filePath getter throws', document: Object.defineProperty({ ...base }, 'filePath', { get() { throw new Error('unavailable'); } }) },
+    { name: 'saved getter throws', document: Object.defineProperty({ ...base }, 'saved', { get() { throw new Error('unavailable'); } }) },
+    { name: 'modified getter throws', document: Object.defineProperty({ ...base }, 'modified', { get() { throw new Error('unavailable'); } }) },
+  ];
+  for (const item of cases) {
+    const context = setup([item.document]);
+    context.panels.nativeHostChannelPanel.create({ getElementById(id: string) { return context.elements[id]; } });
+    context.elements.ticket.value = JSON.stringify(ticket());
+    context.elements.send.handlers.click();
+    context.elements.send.handlers.click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(context.calls.length, 0, `${item.name} must not dispatch`);
+    assert.equal(context.elements.status.textContent, 'Open document identity and saved state could not be verified; no report was sent.');
+  }
+});
+
+test('host document properties are read once and a successful IDML-shaped claim stays untrusted', async () => {
+  const reads: Record<string, number> = { id: 0, fullName: 0, filePath: 0, saved: 0, modified: 0 };
+  const observed = <K extends keyof typeof reads>(key: K, value: unknown): PropertyDescriptor => ({
+    get() { reads[key] += 1; return value; },
+    enumerable: true,
+  });
+  const document = Object.defineProperties({}, {
+    id: observed('id', 27),
+    fullName: observed('fullName', '/derivative.idml'),
+    filePath: observed('filePath', '/derivative.idml'),
+    saved: observed('saved', true),
+    modified: observed('modified', false),
+  });
+  const context = setup([document]);
+  context.panels.nativeHostChannelPanel.create({ getElementById(id: string) { return context.elements[id]; } });
+  context.elements.ticket.value = JSON.stringify(ticket());
+  context.elements.send.handlers.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(reads, { id: 1, fullName: 1, filePath: 1, saved: 1, modified: 1 });
+  assert.equal(context.calls.length, 1);
+  const report = JSON.parse((context.calls[0] as [string, any])[1].body);
+  assert.equal(report.classification, 'authenticated-transport-session-report-untrusted');
+  assert.deepEqual(report.docs, [{ id: '27', fullName: '/derivative.idml', filePath: '/derivative.idml', saved: true, modified: false }]);
+  assert.equal(report.nativeIdentityVerified, undefined);
+  assert.equal(report.nativeProofAllowed, undefined);
 });
 
 test('multiple or unexpected open documents are rejected without selecting a frontmost document', async () => {

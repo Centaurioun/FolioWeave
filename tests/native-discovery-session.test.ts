@@ -71,6 +71,7 @@ test('activation is bounded per minute and an oversized authenticated report con
 });
 test('expiry and owner revocation both refuse one-use tokens', async (t) => {
   const f = await setup(t); const expired = await f.store.activate('21.0.0', '8.0.0'); f.advance(60_001);
+  assert.equal((await f.store.status(expired.sessionId))?.state, 'expired');
   assert.equal((await f.store.accept(expired.credential, body(expired))).status, 'refused');
   const active = await f.store.activate('21.0.0', '8.0.0'); assert.equal(await f.store.revoke(active.sessionId), true);
   assert.equal((await f.store.accept(active.credential, body(active))).status, 'refused');
