@@ -163,6 +163,14 @@ test('real loopback HTTP synthetic client accepts one exact bound report as untr
   assert.equal(replay.status, 409);
   assert.equal((await replay.json() as Record<string, unknown>).nativeProofAllowed, false);
   assert.equal((await f.jobs.get(jobId))?.hostChannelSession?.phase, 'response-received');
+
+  const conflictingReplay = await sendReport(f.baseUrl, ticket, validReport(ticket, {
+    docs: [{ ...validReport(ticket).docs[0], id: 'conflicting-document-id' }],
+  }));
+  assert.equal(conflictingReplay.status, 409, 'a consumed ticket cannot replace its accepted report with a conflicting payload');
+  const afterConflictingReplay = await f.jobs.get(jobId);
+  assert.equal(afterConflictingReplay?.hostChannelSession?.phase, 'response-received');
+  assert.equal(afterConflictingReplay?.hostChannelSession?.responseDigest, jobAfter?.hostChannelSession?.responseDigest);
   assert.equal((await f.jobs.list()).length, 2, 'the route reuses the existing readiness job and does not create a second journal job');
 });
 
