@@ -15,7 +15,8 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
-    "e2e": "node tests/e2e/run.mjs"
+    "e2e": "node tests/e2e/run.mjs",
+    "native:mcp": "node tools/indesign-mcp/gateway.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
