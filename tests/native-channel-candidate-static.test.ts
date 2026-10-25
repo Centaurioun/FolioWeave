@@ -10,12 +10,15 @@ const manifest = JSON.parse(readFileSync(join(root, 'tools/native-inspector/chan
 const html = readFileSync(join(root, 'tools/native-inspector/channel-candidate/index.html'), 'utf8');
 const source = readFileSync(join(root, 'tools/native-inspector/channel-candidate/main.js'), 'utf8');
 
-function setup(documents: unknown[], host = { name: 'InDesign', version: '21.0.0' }, versions = { uxp: '8.0.0' }) {
+function setup(documents: unknown[] | Record<string, unknown> | null | undefined, host = { name: 'InDesign', version: '21.0.0' }, versions = { uxp: '8.0.0' }, documentsGetter?: () => unknown) {
   const elements: Record<string, any> = {};
   for (const id of ['ticket', 'send', 'status']) elements[id] = { value: '', textContent: '', disabled: false, handlers: {}, addEventListener(event: string, handler: Function) { this.handlers[event] = handler; } };
   let panels: Record<string, any> = {};
   const calls: unknown[] = [];
-  const app = { documents: { get length() { return documents.length; }, item(index: number) { return documents[index]; } } };
+  const collection = Array.isArray(documents)
+    ? { get length() { return documents.length; }, item(index: number) { return documents[index]; } }
+    : documents;
+  const app = { get documents() { return documentsGetter ? documentsGetter() : collection; } };
   const sandbox = {
     document: { getElementById(id: string) { return elements[id]; } },
     require(specifier: string) {
@@ -89,7 +92,7 @@ test('no request is made on load; one valid click sends one fixed authenticated 
 });
 
 test('invalid ticket and second click never cause extra requests', async () => {
-  const context = setup([]);
+  const context = setup([{ id: 27, fullName: '/derivative.idml', filePath: '/derivative.idml', saved: true, modified: false }]);
   context.panels.nativeHostChannelPanel.create({ getElementById(id: string) { return context.elements[id]; } });
   context.elements.ticket.value = '{"protocolVersion":"wrong"}';
   context.elements.send.handlers.click();
@@ -98,6 +101,126 @@ test('invalid ticket and second click never cause extra requests', async () => {
   context.elements.send.handlers.click();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(context.calls.length, 1);
+});
+
+test('ambiguous or nonmatching host file values never leave the panel', async () => {
+  const fileLike = { name: 'derivative.idml', isFile: true, toString() { return '/derivative.idml'; } };
+  const cases: Array<{ name: string; document: Record<string, unknown> }> = [
+    { name: 'IDML imported as Untitled', document: { id: 27, fullName: 'Untitled-1', filePath: 'Untitled-1', saved: false, modified: false } },
+    { name: 'unsaved document', document: { id: 27, fullName: '/derivative.idml', filePath: '/derivative.idml', saved: false, modified: false } },
+    { name: 'modified document', document: { id: 27, fullName: '/derivative.idml', filePath: '/derivative.idml', saved: true, modified: true } },
+    { name: 'null fullName and filePath', document: { id: 27, fullName: null, filePath: null, saved: true, modified: false } },
+    { name: 'UXP File objects with plausible string coercion', document: { id: 27, fullName: fileLike, filePath: fileLike, saved: true, modified: false } },
+    { name: 'Promise-based file properties', document: { id: 27, fullName: Promise.resolve('/derivative.idml'), filePath: Promise.resolve('/derivative.idml'), saved: true, modified: false } },
+    { name: 'File objects without a usable native path', document: { id: 27, fullName: { name: 'derivative.idml', isFile: true }, filePath: { name: 'derivative.idml', isFile: true }, saved: true, modified: false } },
+    { name: 'same basename at a different path', document: { id: 27, fullName: '/elsewhere/derivative.idml', filePath: '/elsewhere/derivative.idml', saved: true, modified: false } },
+  ];
+
+  for (const item of cases) {
+    const context = setup([item.document]);
+    context.panels.nativeHostChannelPanel.create({ getElementById(id: string) { return context.elements[id]; } });
+    context.elements.ticket.value = JSON.stringify(ticket());
+    context.elements.send.handlers.click();
+    context.elements.send.handlers.click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(context.calls.length, 0, `${item.name} must not dispatch a report`);
+    assert.equal(context.elements.status.textContent, 'Open document identity and saved state could not be verified; no report was sent.');
+  }
+});
+
+test('multiple or unexpected open documents are rejected without selecting a frontmost document', async () => {
+  const context = setup([
+    { id: 27, fullName: '/derivative.idml', filePath: '/derivative.idml', saved: true, modified: false },
+    { id: 28, fullName: '/unexpected.indd', filePath: '/unexpected.indd', saved: true, modified: false },
+  ]);
+  context.panels.nativeHostChannelPanel.create({ getElementById(id: string) { return context.elements[id]; } });
+  context.elements.ticket.value = JSON.stringify(ticket());
+  context.elements.send.handlers.click();
+  context.elements.send.handlers.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(context.calls.length, 0);
+  assert.equal(context.elements.status.textContent, 'Open document identity and saved state could not be verified; no report was sent.');
+  assert.doesNotMatch(source, /activeDocument|frontmost/i);
+});
+
+test('document collection access failures refuse locally without dispatch or retry', async () => {
+  const cases: Array<{ name: string; documents: unknown }> = [
+    { name: 'missing collection', documents: undefined },
+    { name: 'unavailable collection', documents: null },
+    { name: 'length getter throws', documents: Object.defineProperty({}, 'length', { get() { throw new Error('unavailable'); } }) },
+    { name: 'item retrieval throws', documents: { length: 1, item() { throw new Error('unavailable'); } } },
+  ];
+
+  for (const item of cases) {
+    const context = setup(item.documents as any);
+    context.panels.nativeHostChannelPanel.create({ getElementById(id: string) { return context.elements[id]; } });
+    context.elements.ticket.value = JSON.stringify(ticket());
+    context.elements.send.handlers.click();
+    context.elements.send.handlers.click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(context.calls.length, 0, `${item.name} must not dispatch`);
+    assert.equal(context.elements.status.textContent, 'Open document identity and saved state could not be verified; no report was sent.');
+    assert.doesNotMatch(context.elements.status.textContent, /native-app-verified/);
+  }
+  const getterContext = setup(undefined, undefined, undefined, () => { throw new Error('unavailable'); });
+  getterContext.panels.nativeHostChannelPanel.create({ getElementById(id: string) { return getterContext.elements[id]; } });
+  getterContext.elements.ticket.value = JSON.stringify(ticket());
+  getterContext.elements.send.handlers.click();
+  getterContext.elements.send.handlers.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(getterContext.calls.length, 0, 'throwing app.documents getter must not dispatch');
+  assert.equal(getterContext.elements.status.textContent, 'Open document identity and saved state could not be verified; no report was sent.');
+});
+
+test('document ID must be an actual safe nonnegative integer', async () => {
+  const cases: Array<{ name: string; id: unknown }> = [
+    { name: 'object ID', id: { value: 27 } },
+    { name: 'Promise ID', id: Promise.resolve(27) },
+    { name: 'unsafe integer ID', id: Number.MAX_SAFE_INTEGER + 1 },
+    { name: 'fractional ID', id: 27.5 },
+    { name: 'negative ID', id: -1 },
+    { name: 'nonfinite ID', id: Infinity },
+    { name: 'NaN ID', id: NaN },
+  ];
+  for (const item of cases) {
+    const context = setup([{ id: item.id, fullName: '/derivative.idml', filePath: '/derivative.idml', saved: true, modified: false }]);
+    context.panels.nativeHostChannelPanel.create({ getElementById(id: string) { return context.elements[id]; } });
+    context.elements.ticket.value = JSON.stringify(ticket());
+    context.elements.send.handlers.click();
+    context.elements.send.handlers.click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(context.calls.length, 0, `${item.name} must not dispatch`);
+    assert.equal(context.elements.status.textContent, 'Open document identity and saved state could not be verified; no report was sent.');
+    assert.doesNotMatch(context.elements.status.textContent, /native-app-verified/);
+  }
+  const getterDocument = Object.defineProperties({}, {
+    id: { get() { throw new Error('unavailable'); } },
+    fullName: { value: '/derivative.idml' },
+    filePath: { value: '/derivative.idml' },
+    saved: { value: true },
+    modified: { value: false },
+  });
+  const getterContext = setup([getterDocument]);
+  getterContext.panels.nativeHostChannelPanel.create({ getElementById(id: string) { return getterContext.elements[id]; } });
+  getterContext.elements.ticket.value = JSON.stringify(ticket());
+  getterContext.elements.send.handlers.click();
+  getterContext.elements.send.handlers.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(getterContext.calls.length, 0);
+  assert.equal(getterContext.elements.status.textContent, 'Open document identity and saved state could not be verified; no report was sent.');
+  assert.doesNotMatch(getterContext.elements.status.textContent, /native-app-verified/);
+});
+
+test('valid numeric document ID with exact path and state remains reportable', async () => {
+  const context = setup([{ id: 0, fullName: '/derivative.idml', filePath: '/derivative.idml', saved: true, modified: false }]);
+  context.panels.nativeHostChannelPanel.create({ getElementById(id: string) { return context.elements[id]; } });
+  context.elements.ticket.value = JSON.stringify(ticket());
+  context.elements.send.handlers.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(context.calls.length, 1);
+  const body = JSON.parse((context.calls[0] as [string, any])[1].body);
+  assert.deepEqual(body.docs, [{ id: '0', fullName: '/derivative.idml', filePath: '/derivative.idml', saved: true, modified: false }]);
+  assert.equal(body.classification, 'authenticated-transport-session-report-untrusted');
 });
 
 test('source contains no arbitrary host commands, file access, retry logic, or non-loopback network destination', () => {

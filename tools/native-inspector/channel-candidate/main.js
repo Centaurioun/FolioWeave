@@ -26,6 +26,10 @@ function validText(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_FIELD_CHARS;
 }
 
+function exactPathText(value, expected) {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_FIELD_CHARS && value === expected;
+}
+
 function validTicket(ticket) {
   const ticketKeys = ['protocolVersion', 'sessionId', 'requestId', 'nonce', 'targetScopeDigest', 'activationScopeDigest', 'expectedHostVersion', 'expectedUxpVersion', 'pluginSha256', 'capabilities', 'issuedAt', 'expiresAt', 'credential', 'target'];
   const targetKeys = ['projectId', 'fileId', 'sourceArtifactId', 'sourceSha256', 'derivativeArtifactId', 'derivativeSha256', 'jobId', 'issuePlanId', 'issuePlanVersion', 'issuePlanDigest', 'materializationId', 'expectedPath'];
@@ -76,18 +80,34 @@ async function sendOneReport() {
 
   requestStarted = true;
   if (button) button.disabled = true;
-  const count = app.documents.length;
-  const docs = [];
-  if (Number.isSafeInteger(count) && count === 1) {
-    const doc = app.documents.item(0);
-    docs.push({
-      id: boundedText(doc.id),
-      fullName: boundedText(doc.fullName),
-      filePath: boundedText(doc.filePath),
-      saved: typeof doc.saved === 'boolean' ? doc.saved : null,
-      modified: typeof doc.modified === 'boolean' ? doc.modified : null,
-    });
+  let documents;
+  let count;
+  let doc;
+  let documentClaim;
+  try {
+    documents = app && app.documents;
+    if (!documents) throw new Error('document-collection-unavailable');
+    count = documents.length;
+    if (!Number.isSafeInteger(count) || count !== 1) throw new Error('document-count-unverified');
+    doc = documents.item(0);
+    if (!doc || typeof doc !== 'object') throw new Error('document-unavailable');
+    const rawId = doc.id;
+    if (typeof rawId !== 'number' || !Number.isSafeInteger(rawId) || rawId < 0) throw new Error('document-id-unverified');
+    const id = boundedText(rawId);
+    const fullName = doc.fullName;
+    const filePath = doc.filePath;
+    const saved = doc.saved;
+    const modified = doc.modified;
+    if (id === null || !exactPathText(fullName, ticket.target.expectedPath) ||
+        !exactPathText(filePath, ticket.target.expectedPath) || saved !== true || modified !== false) {
+      throw new Error('document-identity-or-state-unverified');
+    }
+    documentClaim = { id, fullName, filePath, saved, modified };
+  } catch (_error) {
+    status('Open document identity and saved state could not be verified; no report was sent.');
+    return;
   }
+  const docs = [documentClaim];
   const report = {
     classification: 'authenticated-transport-session-report-untrusted',
     protocolVersion: ticket.protocolVersion,

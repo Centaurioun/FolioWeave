@@ -193,8 +193,16 @@ test('untrusted static reports, wrong target/capability and modified host state 
     { label: 'unbound static report', report: (ticket) => PilotStaticUXPReportSchema.parse({ classification: 'host-reported-unbound-untrusted', status: 'reported', host: { name: 'InDesign', version: '21.0.0', uxpVersion: '8.0.0' }, documentCount: 1, documents: [{ id: '27', fullName: ticket.target.expectedPath, filePath: ticket.target.expectedPath, saved: true, modified: false }] }) },
     { label: 'wrong derivative', report: (ticket) => validReport(ticket, { target: { ...ticket.target, derivativeArtifactId: 'art_other' } }) },
     { label: 'wrong capability', report: (ticket) => validReport(ticket, { capabilities: ['read-document-identity'] }) },
+    { label: 'IDML import represented as Untitled and unsaved', report: (ticket) => validReport(ticket, { docs: [{ ...validReport(ticket).docs[0], fullName: 'Untitled-1', filePath: 'Untitled-1', saved: false }] }) },
+    { label: 'saved false despite matching path', report: (ticket) => validReport(ticket, { docs: [{ ...validReport(ticket).docs[0], saved: false }] }) },
     { label: 'modified document', report: (ticket) => validReport(ticket, { docs: [{ ...validReport(ticket).docs[0], modified: true }] }) },
+    { label: 'null fullName and filePath', report: (ticket) => validReport(ticket, { docs: [{ ...validReport(ticket).docs[0], fullName: null, filePath: null }] }) },
+    { label: 'UXP File objects do not satisfy path string schema', report: (ticket) => validReport(ticket, { docs: [{ ...validReport(ticket).docs[0], fullName: { name: 'derivative.idml', nativePath: ticket.target.expectedPath }, filePath: { name: 'derivative.idml', nativePath: ticket.target.expectedPath } }] }) },
+    { label: 'Promise-based path values do not satisfy path string schema', report: (ticket) => validReport(ticket, { docs: [{ ...validReport(ticket).docs[0], fullName: Promise.resolve(ticket.target.expectedPath), filePath: Promise.resolve(ticket.target.expectedPath) }] }) },
+    { label: 'File values lacking native paths do not satisfy path string schema', report: (ticket) => validReport(ticket, { docs: [{ ...validReport(ticket).docs[0], fullName: { name: 'derivative.idml', isFile: true }, filePath: { name: 'derivative.idml', isFile: true } }] }) },
     { label: 'wrong exact path despite duplicate basename', report: (ticket) => validReport(ticket, { docs: [{ ...validReport(ticket).docs[0], filePath: `/elsewhere/${path.basename(ticket.target.expectedPath)}` }] }) },
+    { label: 'multiple open documents including an unexpected document', report: (ticket) => validReport(ticket, { documentCount: 2, docs: [validReport(ticket).docs[0], { ...validReport(ticket).docs[0], id: 'unexpected-frontmost-document', fullName: '/elsewhere/unexpected.indd', filePath: '/elsewhere/unexpected.indd' }] }) },
+    { label: 'missing host document ID', report: (ticket) => validReport(ticket, { docs: [{ ...validReport(ticket).docs[0], id: null }] }) },
   ];
   for (const item of cases) {
     const f = await fixture();
@@ -208,6 +216,21 @@ test('untrusted static reports, wrong target/capability and modified host state 
       assert.equal((await f.jobs.get(jobId))?.hostChannelSession?.phase, 'refused', item.label);
     } finally { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); }
   }
+});
+
+test('a changed non-null host document ID remains an untrusted claim, not source identity', async (t) => {
+  const f = await fixture();
+  t.after(async () => { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); });
+  const { ticket } = await readyAndTicket(f, await pairedCookie(f.baseUrl));
+  const response = await sendReport(f.baseUrl, ticket, validReport(ticket, {
+    docs: [{ ...validReport(ticket).docs[0], id: 'host-id-not-bound-to-folioweave-file-id' }],
+  }));
+  assert.equal(response.status, 200, 'the transport accepts a schema-valid host ID only as an untrusted claim');
+  const body = await response.json() as Record<string, unknown>;
+  assert.equal(body.classification, 'authenticated-transport-session-report-untrusted');
+  assert.equal(body.nativeInspectionAvailable, false);
+  assert.equal(body.nativeProofAllowed, false);
+  assert.equal(body.nativeCommandDispatches, 0);
 });
 
 test('duplicate JSON keys and bearer replay are refused and durably burned', async (t) => {
