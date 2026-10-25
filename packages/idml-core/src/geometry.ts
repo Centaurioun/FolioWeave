@@ -29,9 +29,35 @@ export interface PageBounds {
   bounds: Bounds2D | null;
 }
 
+export interface PolygonPage {
+  pageId: string;
+  polygon: Point2D[] | null;
+}
+
+export interface PolygonIntersection {
+  status: 'resolved' | 'unsupported';
+  reason?: 'non-convex-polygon';
+  polygon: Point2D[];
+  area: number;
+}
+
+export type TransformResolution =
+  | { status: 'resolved'; transform: AffineTransform }
+  | { status: 'ambiguous'; reason: 'missing-transform' }
+  | { status: 'unsupported'; reason: 'malformed-transform' | 'singular-transform' | 'non-finite-transform' };
+
+export type CoordinateSpace = 'item' | 'group' | 'page' | 'spread' | 'document';
+export type InvertTransformResolution =
+  | { status: 'resolved'; transform: AffineTransform }
+  | { status: 'unsupported'; reason: 'singular-transform' | 'non-finite-transform' };
+
 export type PageAssignment =
   | { status: 'resolved'; pageId: string }
   | { status: 'ambiguous'; reason: 'missing-bounds' | 'no-containing-page' | 'multiple-containing-pages'; candidatePageIds: string[] };
+
+export type PolygonPageAssignment =
+  | { status: 'resolved'; pageId: string; candidatePageIds: string[] }
+  | { status: 'ambiguous'; reason: 'missing-polygon' | 'missing-page-geometry' | 'no-page-intersection' | 'crosses-pages' | 'partial-page-overlap' | 'invalid-polygon'; candidatePageIds: string[] };
 
 function finite(...values: number[]): boolean {
   return values.every(Number.isFinite);
@@ -46,6 +72,136 @@ export function affineTransform(
 ): AffineTransform {
   if (!finite(a, b, c, d, e, f)) throw new RangeError('Affine transform values must be finite');
   return { a, b, c, d, e, f };
+}
+
+/** Parse an IDML six-number ItemTransform (a b c d tx ty); omission is not identity. */
+export function parseAffineTransform(raw: unknown): TransformResolution {
+  if (raw === undefined || raw === null || raw === '') return { status: 'ambiguous', reason: 'missing-transform' };
+  if (typeof raw !== 'string' && !Array.isArray(raw)) return { status: 'unsupported', reason: 'malformed-transform' };
+  const tokens = Array.isArray(raw) ? raw : String(raw).trim().split(/\s+/);
+  if (tokens.length !== 6) return { status: 'unsupported', reason: 'malformed-transform' };
+  if (tokens.some((token) => typeof token !== 'number' && typeof token !== 'string')) {
+    return { status: 'unsupported', reason: 'malformed-transform' };
+  }
+  if (tokens.some((token) => typeof token === 'string' && /^(?:NaN|[+-]?Infinity)$/i.test(token.trim()))) {
+    return { status: 'unsupported', reason: 'non-finite-transform' };
+  }
+  if (tokens.some((token) => typeof token === 'string' && !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(token.trim()))) {
+    return { status: 'unsupported', reason: 'malformed-transform' };
+  }
+  const values = tokens.map(Number);
+  if (values.length !== 6) return { status: 'unsupported', reason: 'malformed-transform' };
+  if (!values.every(Number.isFinite)) return { status: 'unsupported', reason: 'non-finite-transform' };
+  const [a, b, c, d, e, f] = values;
+  const determinant = a! * d! - b! * c!;
+  if (!Number.isFinite(determinant)) return { status: 'unsupported', reason: 'non-finite-transform' };
+  if (isSingular(a!, b!, c!, d!)) {
+    return { status: 'unsupported', reason: 'singular-transform' };
+  }
+  return { status: 'resolved', transform: affineTransform(a!, b!, c!, d!, e!, f!) };
+}
+
+/** Compose inner-to-outer IDML ItemTransforms, failing closed if any member is absent. */
+export function resolveTransformChain(chain: Array<AffineTransform | undefined | null>): TransformResolution {
+  if (chain.length === 0 || chain.some((transform) => transform == null)) {
+    return { status: 'ambiguous', reason: 'missing-transform' };
+  }
+  let result: AffineTransform = { ...IDENTITY_TRANSFORM };
+  for (const transform of chain) {
+    if (!transform) return { status: 'ambiguous', reason: 'missing-transform' };
+    if (!finite(transform.a, transform.b, transform.c, transform.d, transform.e, transform.f)) {
+      return { status: 'unsupported', reason: 'non-finite-transform' };
+    }
+    if (isSingular(transform.a, transform.b, transform.c, transform.d)) {
+      return { status: 'unsupported', reason: 'singular-transform' };
+    }
+    try {
+      result = composeTransforms(transform, result);
+    } catch {
+      return { status: 'unsupported', reason: 'non-finite-transform' };
+    }
+    if (isSingular(result.a, result.b, result.c, result.d)) {
+      return { status: 'unsupported', reason: 'singular-transform' };
+    }
+  }
+  return { status: 'resolved', transform: result };
+}
+
+function isSingular(a: number, b: number, c: number, d: number): boolean {
+  const ad = a * d;
+  const bc = b * c;
+  const magnitude = Math.max(Math.abs(ad), Math.abs(bc));
+  return magnitude === 0 || Math.abs(ad - bc) <= Number.EPSILON * magnitude * 8;
+}
+
+export function invertTransform(transform: AffineTransform): InvertTransformResolution {
+  if (!finite(transform.a, transform.b, transform.c, transform.d, transform.e, transform.f)) {
+    return { status: 'unsupported', reason: 'non-finite-transform' };
+  }
+  if (isSingular(transform.a, transform.b, transform.c, transform.d)) {
+    return { status: 'unsupported', reason: 'singular-transform' };
+  }
+  const determinant = transform.a * transform.d - transform.b * transform.c;
+  const a = transform.d / determinant;
+  const b = -transform.b / determinant;
+  const c = -transform.c / determinant;
+  const d = transform.a / determinant;
+  const e = -(a * transform.e + c * transform.f);
+  const f = -(b * transform.e + d * transform.f);
+  if (!finite(a, b, c, d, e, f)) return { status: 'unsupported', reason: 'non-finite-transform' };
+  return {
+    status: 'resolved',
+    transform: affineTransform(a, b, c, d, e, f),
+  };
+}
+
+/** Convert a point between named spaces using each space's world transform. */
+export function convertPointBetweenSpaces(
+  point: Point2D,
+  from: CoordinateSpace,
+  to: CoordinateSpace,
+  worldTransforms: Partial<Record<CoordinateSpace, AffineTransform>>
+): { status: 'resolved'; point: Point2D } | { status: 'unsupported'; reason: 'missing-transform' | 'singular-transform' | 'non-finite-transform' } {
+  const source = worldTransforms[from];
+  const destination = worldTransforms[to];
+  if (!source || !destination) return { status: 'unsupported', reason: 'missing-transform' };
+  if (!finite(source.a, source.b, source.c, source.d, source.e, source.f, point.x, point.y)) {
+    return { status: 'unsupported', reason: 'non-finite-transform' };
+  }
+  const inverse = invertTransform(destination);
+  if (inverse.status !== 'resolved') return { status: 'unsupported', reason: inverse.reason };
+  try {
+    return { status: 'resolved', point: transformPoint(composeTransforms(inverse.transform, source), point) };
+  } catch {
+    return { status: 'unsupported', reason: 'non-finite-transform' };
+  }
+}
+
+export function composeTransformResolutions(chain: TransformResolution[]): TransformResolution {
+  if (chain.length === 0) return { status: 'ambiguous', reason: 'missing-transform' };
+  const transforms: AffineTransform[] = [];
+  for (const resolution of chain) {
+    if (resolution.status !== 'resolved') return resolution;
+    transforms.push(resolution.transform);
+  }
+  return resolveTransformChain(transforms);
+}
+
+const POINTS_PER_UNIT: Readonly<Record<string, number>> = Object.freeze({
+  pt: 1, point: 1, points: 1,
+  pc: 12, pica: 12, picas: 12,
+  in: 72, inch: 72, inches: 72,
+  mm: 72 / 25.4, cm: 72 / 2.54,
+});
+
+export function convertLength(value: number, from: string, to: string): number {
+  const source = POINTS_PER_UNIT[from.toLowerCase()];
+  const target = POINTS_PER_UNIT[to.toLowerCase()];
+  if (!Number.isFinite(value)) throw new RangeError('Length must be finite');
+  if (!source || !target) throw new RangeError(`Unsupported length unit: ${!source ? from : to}`);
+  const converted = value * source / target;
+  if (!Number.isFinite(converted)) throw new RangeError('Converted length is non-finite');
+  return converted;
 }
 
 export function translation(tx: number, ty: number): AffineTransform {
@@ -84,10 +240,171 @@ export function composeTransforms(outer: AffineTransform, inner: AffineTransform
 }
 
 export function transformPoint(transform: AffineTransform, point: Point2D): Point2D {
-  return {
+  if (!finite(transform.a, transform.b, transform.c, transform.d, transform.e, transform.f, point.x, point.y)) {
+    throw new RangeError('Transform and point values must be finite');
+  }
+  const transformed = {
     x: transform.a * point.x + transform.c * point.y + transform.e,
     y: transform.b * point.x + transform.d * point.y + transform.f,
   };
+  if (!finite(transformed.x, transformed.y)) throw new RangeError('Transformed point is non-finite');
+  return transformed;
+}
+
+export function transformPolygon(transform: AffineTransform, polygon: Point2D[]): Point2D[] {
+  if (!polygon.every(({ x, y }) => finite(x, y))) throw new RangeError('Polygon coordinates must be finite');
+  if (!finite(transform.a, transform.b, transform.c, transform.d, transform.e, transform.f)) {
+    throw new RangeError('Affine transform values must be finite');
+  }
+  return polygon.map((point) => transformPoint(transform, point));
+}
+
+export function polygonArea(polygon: Point2D[]): number {
+  if (polygon.length < 3 || !polygon.every(({ x, y }) => finite(x, y))) return 0;
+  const origin = polygon[0]!;
+  let twiceArea = 0;
+  for (let i = 0; i < polygon.length; i++) {
+    const p = polygon[i]!;
+    const q = polygon[(i + 1) % polygon.length]!;
+    twiceArea += (p.x - origin.x) * (q.y - origin.y) - (q.x - origin.x) * (p.y - origin.y);
+  }
+  return Math.abs(twiceArea) / 2;
+}
+
+function cross(a: Point2D, b: Point2D, p: Point2D): number {
+  return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+}
+
+function lineIntersection(s: Point2D, e: Point2D, a: Point2D, b: Point2D): Point2D {
+  const dx1 = e.x - s.x;
+  const dy1 = e.y - s.y;
+  const dx2 = b.x - a.x;
+  const dy2 = b.y - a.y;
+  const denominator = dx1 * dy2 - dy1 * dx2;
+  const denominatorTolerance = Number.EPSILON * Math.max(Math.abs(dx1 * dy2), Math.abs(dy1 * dx2)) * 16;
+  if (Math.abs(denominator) <= denominatorTolerance) return { ...e };
+  const t = ((a.x - s.x) * dy2 - (a.y - s.y) * dx2) / denominator;
+  return { x: s.x + t * dx1, y: s.y + t * dy1 };
+}
+
+/** Convex polygon intersection via Sutherland–Hodgman clipping. */
+export function intersectConvexPolygons(subject: Point2D[], clip: Point2D[]): PolygonIntersection {
+  if (subject.length < 3 || clip.length < 3 ||
+    !subject.every(({ x, y }) => finite(x, y)) || !clip.every(({ x, y }) => finite(x, y))) {
+    return { status: 'resolved', polygon: [], area: 0 };
+  }
+  if (!isConvexPolygon(subject) || !isConvexPolygon(clip)) {
+    return { status: 'unsupported', reason: 'non-convex-polygon', polygon: [], area: 0 };
+  }
+  let output = subject.map((point) => ({ ...point }));
+  const orientation = signedArea(clip) >= 0 ? 1 : -1;
+  for (let i = 0; i < clip.length && output.length; i++) {
+    const a = clip[i]!;
+    const b = clip[(i + 1) % clip.length]!;
+    const input = output;
+    output = [];
+    let start = input[input.length - 1]!;
+    for (const end of input) {
+      const crossTolerance = Number.EPSILON * coordinateScale([a, b, start, end]) * Math.hypot(b.x - a.x, b.y - a.y) * 16;
+      const startInside = orientation * cross(a, b, start) >= -crossTolerance;
+      const endInside = orientation * cross(a, b, end) >= -crossTolerance;
+      if (endInside) {
+        if (!startInside) output.push(lineIntersection(start, end, a, b));
+        output.push(end);
+      } else if (startInside) {
+        output.push(lineIntersection(start, end, a, b));
+      }
+      start = end;
+    }
+  }
+  return { status: 'resolved', polygon: output, area: polygonArea(output) };
+}
+
+function isConvexPolygon(polygon: Point2D[]): boolean {
+  if (polygon.length < 3) return false;
+  let orientation = 0;
+  for (let i = 0; i < polygon.length; i++) {
+    const value = cross(polygon[i]!, polygon[(i + 1) % polygon.length]!, polygon[(i + 2) % polygon.length]!);
+    const edgeScale = Math.hypot(polygon[(i + 1) % polygon.length]!.x - polygon[i]!.x, polygon[(i + 1) % polygon.length]!.y - polygon[i]!.y);
+    const tolerance = Number.EPSILON * coordinateScale(polygon) * edgeScale * 16;
+    if (Math.abs(value) <= tolerance) continue;
+    const nextOrientation = Math.sign(value);
+    if (orientation !== 0 && orientation !== nextOrientation) return false;
+    orientation = nextOrientation;
+  }
+  return orientation !== 0;
+}
+
+function signedArea(polygon: Point2D[]): number {
+  const origin = polygon[0];
+  if (!origin) return 0;
+  let twiceArea = 0;
+  for (let i = 0; i < polygon.length; i++) {
+    const p = polygon[i]!;
+    const q = polygon[(i + 1) % polygon.length]!;
+    twiceArea += (p.x - origin.x) * (q.y - origin.y) - (q.x - origin.x) * (p.y - origin.y);
+  }
+  return twiceArea / 2;
+}
+
+function coordinateScale(points: Point2D[]): number {
+  return points.reduce((largest, point) => Math.max(largest, Math.abs(point.x), Math.abs(point.y)), 0);
+}
+
+function areaTolerance(polygon: Point2D[], area: number): number {
+  const scale = coordinateScale(polygon);
+  const xs = polygon.map(({ x }) => x);
+  const ys = polygon.map(({ y }) => y);
+  const extent = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+  return Math.max(Math.abs(area) * 1e-12, Number.EPSILON * scale * extent * polygon.length * 16);
+}
+
+/** Attribute only when the full polygon lies within exactly one known page. */
+export function resolvePolygonPage(polygon: Point2D[] | null, pages: PolygonPage[]): PolygonPageAssignment {
+  if (!polygon) return { status: 'ambiguous', reason: 'missing-polygon', candidatePageIds: [] };
+  if (polygon.length < 3 || !polygon.every(({ x, y }) => finite(x, y)) || !(polygonArea(polygon) > 0)) {
+    return { status: 'ambiguous', reason: 'invalid-polygon', candidatePageIds: [] };
+  }
+  const validPages = pages.filter(({ polygon: page }) => page && page.length >= 3 && page.every(({ x, y }) => finite(x, y)) && polygonArea(page) > 0);
+  if (validPages.length !== pages.length) {
+    return { status: 'ambiguous', reason: 'missing-page-geometry', candidatePageIds: [] };
+  }
+  const itemArea = polygonArea(polygon);
+  if (!isConvexPolygon(polygon)) return { status: 'ambiguous', reason: 'invalid-polygon', candidatePageIds: [] };
+  const intersections = validPages.map(({ pageId, polygon: page }) => {
+    const result = intersectConvexPolygons(polygon, page!);
+    return { pageId, area: result.area, status: result.status };
+  });
+  if (intersections.some(({ status }) => status === 'unsupported')) {
+    return { status: 'ambiguous', reason: 'invalid-polygon', candidatePageIds: [] };
+  }
+  const hitTolerance = areaTolerance(polygon, itemArea);
+  const hits = intersections.filter(({ area }) => area > hitTolerance)
+    .sort((a, b) => a.pageId.localeCompare(b.pageId));
+  const candidatePageIds = hits.map(({ pageId }) => pageId);
+  if (!hits.length) return { status: 'ambiguous', reason: 'no-page-intersection', candidatePageIds };
+  if (hits.length > 1) return { status: 'ambiguous', reason: 'crosses-pages', candidatePageIds };
+  if (Math.abs(hits[0]!.area - itemArea) > Math.max(itemArea * 1e-9, areaTolerance(polygon, itemArea))) {
+    return { status: 'ambiguous', reason: 'partial-page-overlap', candidatePageIds };
+  }
+  return { status: 'resolved', pageId: hits[0]!.pageId, candidatePageIds };
+}
+
+export function boundsToPolygon(bounds: Bounds2D): Point2D[] {
+  if (!finite(bounds.top, bounds.left, bounds.bottom, bounds.right)) throw new RangeError('Bounds values must be finite');
+  return [
+    { x: bounds.left, y: bounds.top }, { x: bounds.right, y: bounds.top },
+    { x: bounds.right, y: bounds.bottom }, { x: bounds.left, y: bounds.bottom },
+  ];
+}
+
+export function polygonBounds(polygon: Point2D[]): Bounds2D {
+  if (polygon.length < 3 || !polygon.every(({ x, y }) => finite(x, y))) {
+    throw new RangeError('A finite polygon with at least three points is required');
+  }
+  const xs = polygon.map(({ x }) => x);
+  const ys = polygon.map(({ y }) => y);
+  return { left: Math.min(...xs), right: Math.max(...xs), top: Math.min(...ys), bottom: Math.max(...ys) };
 }
 
 /** Transforms all four corners and returns their axis-aligned envelope. */

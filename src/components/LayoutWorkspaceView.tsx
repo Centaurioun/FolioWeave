@@ -428,7 +428,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                   >
                     {/* Pages */}
                     {activeSpread.pages.map((page, pIdx) => {
-                      const b = page.geometricBounds ?? {
+                      const b = page.worldBounds ?? page.geometricBounds ?? {
                         top: 0,
                         left: pIdx * 595.28,
                         bottom: 841.89,
@@ -473,7 +473,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
 
                     {/* Image Frames */}
                     {spreadImages.map((im) => {
-                      const b = im.bounds ?? { top: 200, left: 60, bottom: 700, right: 520 };
+                      const b = (im.geometry?.geometryResolution === 'resolved' ? im.worldBounds : null) ?? im.bounds ?? { top: 200, left: 60, bottom: 700, right: 520 };
                       const w = Math.max(40, b.right - b.left);
                       const h = Math.max(40, b.bottom - b.top);
                       return (
@@ -529,7 +529,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
 
                     {/* TextFrames */}
                     {spreadFrames.map((tf) => {
-                      const b = tf.bounds ?? { top: 80, left: 60, bottom: 300, right: 520 };
+                      const b = (tf.geometry?.geometryResolution === 'resolved' ? tf.worldBounds : null) ?? tf.bounds ?? { top: 80, left: 60, bottom: 300, right: 520 };
                       const w = Math.max(40, b.right - b.left);
                       const h = Math.max(40, b.bottom - b.top);
                       const isSelected = selectedFrameId === tf.frameId;

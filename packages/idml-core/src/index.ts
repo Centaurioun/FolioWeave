@@ -13,7 +13,18 @@ import {
   SCHEMA_VERSION,
   ZipManifestEntry,
 } from '../../contracts/src/index.ts';
-import { resolveContainingPage } from './geometry.ts';
+import {
+  boundsToPolygon,
+  composeTransformResolutions,
+  parseAffineTransform,
+  resolvePolygonPage,
+  transformBounds,
+  transformPolygon,
+  type Point2D,
+  type TransformResolution,
+} from './geometry.ts';
+export * from './geometry.ts';
+export * from './geometry/comparison.ts';
 
 export interface IdmlParseOptions {
   fileId: string;
@@ -464,6 +475,25 @@ function extractBoundsFromGeometry(node: Record<string, any>): {
   return null;
 }
 
+function resolveNodeBoundsInSpread(
+  node: Record<string, any>,
+  parentTransformChain: TransformResolution[]
+): { rawBounds: { top: number; left: number; bottom: number; right: number }; worldBounds: { top: number; left: number; bottom: number; right: number } | null; polygon: Point2D[] } | null {
+  const localBounds = extractBoundsFromGeometry(node);
+  if (!localBounds) return null;
+  const resolution = composeTransformResolutions([
+    parseAffineTransform(node['@_ItemTransform']),
+    ...parentTransformChain.slice().reverse(),
+  ]);
+  if (resolution.status !== 'resolved') return { rawBounds: localBounds, worldBounds: null, polygon: [] };
+  try {
+    const polygon = transformPolygon(resolution.transform, boundsToPolygon(localBounds));
+    return { rawBounds: localBounds, worldBounds: transformBounds(resolution.transform, localBounds), polygon };
+  } catch {
+    return null;
+  }
+}
+
 function extractTextFromContentNode(contentNode: unknown): string {
   if (contentNode === undefined || contentNode === null) return '';
   if (typeof contentNode === 'string' || typeof contentNode === 'number') {
@@ -487,6 +517,7 @@ interface DiscoveredFrameItem {
   parentGroupId: string | null;
   nestingDepth: number;
   visible: boolean;
+  transformChain: TransformResolution[];
 }
 
 function isVisibleAttribute(value: unknown): boolean {
@@ -505,7 +536,8 @@ function collectFramesRecursively(
   parentGroupId: string | null = null,
   nestingDepth = 0,
   acc: DiscoveredFrameItem[] = [],
-  ancestorsVisible = true
+  ancestorsVisible = true,
+  parentTransformChain: TransformResolution[] = []
 ): DiscoveredFrameItem[] {
   if (!container || typeof container !== 'object') return acc;
 
@@ -517,6 +549,7 @@ function collectFramesRecursively(
         parentGroupId,
         nestingDepth,
         visible: ancestorsVisible && isVisibleAttribute(tf['@_Visible']),
+        transformChain: [...parentTransformChain, parseAffineTransform(tf['@_ItemTransform'])],
       });
     }
   }
@@ -530,6 +563,7 @@ function collectFramesRecursively(
           parentGroupId,
           nestingDepth,
           visible: ancestorsVisible && isVisibleAttribute(shapeNode['@_Visible']),
+          transformChain: [...parentTransformChain, parseAffineTransform(shapeNode['@_ItemTransform'])],
         });
       }
     }
@@ -544,7 +578,8 @@ function collectFramesRecursively(
         groupId,
         nestingDepth + 1,
         acc,
-        ancestorsVisible && isVisibleAttribute(grp['@_Visible'])
+        ancestorsVisible && isVisibleAttribute(grp['@_Visible']),
+        [...parentTransformChain, parseAffineTransform(grp['@_ItemTransform'])]
       );
     }
   }
@@ -713,12 +748,29 @@ export async function inspectIdmlBuffer(
     const spreadId = String(spreadNode['@_Self'] || entry.path);
 
     const pageNodes = toArray(spreadNode.Page);
+    const pageGeometries = pageNodes.map((p: any) => {
+      const localBounds = parseBoundsAttribute(p['@_GeometricBounds']);
+      const transform = parseAffineTransform(p['@_ItemTransform']);
+      if (!localBounds || transform.status !== 'resolved') return { rawBounds: localBounds, worldBounds: null, polygon: null };
+      try {
+        const polygon = transformPolygon(transform.transform, boundsToPolygon(localBounds));
+        return { rawBounds: localBounds, worldBounds: transformBounds(transform.transform, localBounds), polygon };
+      } catch {
+        return { rawBounds: localBounds, worldBounds: null, polygon: null };
+      }
+    });
     const pages = pageNodes.map((p: any, idx: number) => ({
       pageId: String(p['@_Self'] || `${spreadId}_page_${idx + 1}`),
       name: String(p['@_Name'] || `${idx + 1}`),
       appliedMaster:
         p['@_AppliedMaster'] && p['@_AppliedMaster'] !== 'n' ? String(p['@_AppliedMaster']) : null,
-      geometricBounds: parseBoundsAttribute(p['@_GeometricBounds']),
+      // Preserve the established raw IDML attribute semantics. World coordinates
+      // are exposed separately for the structural preview and geometry consumers.
+      geometricBounds: pageGeometries[idx]!.rawBounds,
+      rawBounds: pageGeometries[idx]!.rawBounds,
+      worldBounds: pageGeometries[idx]!.worldBounds,
+      coordinateFrame: 'raw-object' as const,
+      polygon: pageGeometries[idx]!.polygon,
     }));
 
     // Collect frames at spread level, inside nested groups, and inside page nodes if any
@@ -766,15 +818,19 @@ export async function inspectIdmlBuffer(
 
         const colCountRaw = tf.TextFramePreference?.['@_TextColumnCount'];
         const columnCount = colCountRaw ? Number(colCountRaw) : undefined;
-        const bounds = extractBoundsFromGeometry(tf);
-        const pageAssignment = resolveContainingPage(bounds, pages.map((page) => ({ pageId: page.pageId, bounds: page.geometricBounds })));
+        const resolvedGeometry = resolveNodeBoundsInSpread(tf, item.transformChain.slice(0, -1));
+        const bounds = resolvedGeometry?.rawBounds ?? null;
+        const worldBounds = resolvedGeometry?.worldBounds ?? null;
+        const pageAssignment = resolvedGeometry
+          ? resolvePolygonPage(resolvedGeometry.polygon, pages.map((page) => ({ pageId: page.pageId, polygon: page.polygon })))
+          : { status: 'ambiguous' as const, reason: 'missing-polygon' as const, candidatePageIds: [] };
         const attributedPage = pageAssignment.status === 'resolved' ? pages.find((page) => page.pageId === pageAssignment.pageId) : undefined;
         const layerId = tf['@_ItemLayer'] ? String(tf['@_ItemLayer']) : undefined;
         const layerVisible = layerId ? layerVisibility.get(layerId) === true : true;
         const isVisible = item.visible && layerVisible;
 
         let resolutionConfidence: IdmlTextFrameRecord['resolutionConfidence'] = 'exact';
-        if (!bounds) {
+        if (!worldBounds) {
           resolutionConfidence = 'ambiguous';
           addFinding(
             'warning',
@@ -835,6 +891,15 @@ export async function inspectIdmlBuffer(
           resolutionConfidence,
           objectStyle: tf['@_AppliedObjectStyle'] ? String(tf['@_AppliedObjectStyle']) : undefined,
           bounds,
+          rawBounds: bounds,
+          worldBounds,
+          geometry: {
+            version: '1.0.0',
+            coordinateFrame: 'raw-object',
+            geometryResolution: worldBounds ? 'resolved' : 'ambiguous',
+            pageAssignment: { status: pageAssignment.status, candidatePageIds: pageAssignment.candidatePageIds,
+              ...(pageAssignment.status === 'ambiguous' ? { reason: pageAssignment.reason } : {}) },
+          },
           columnCount:
             Number.isFinite(columnCount) && (columnCount as number) > 0 ? columnCount : undefined,
           layerId,
@@ -875,10 +940,14 @@ export async function inspectIdmlBuffer(
           );
         }
 
-        const bounds = extractBoundsFromGeometry(rect);
-        const pageAssignment = resolveContainingPage(bounds, pages.map((page) => ({ pageId: page.pageId, bounds: page.geometricBounds })));
+        const resolvedGeometry = resolveNodeBoundsInSpread(rect, item.transformChain.slice(0, -1));
+        const bounds = resolvedGeometry?.rawBounds ?? null;
+        const worldBounds = resolvedGeometry?.worldBounds ?? null;
+        const pageAssignment = resolvedGeometry
+          ? resolvePolygonPage(resolvedGeometry.polygon, pages.map((page) => ({ pageId: page.pageId, polygon: page.polygon })))
+          : { status: 'ambiguous' as const, reason: 'missing-polygon' as const, candidatePageIds: [] };
         const attributedPage = pageAssignment.status === 'resolved' ? pages.find((page) => page.pageId === pageAssignment.pageId) : undefined;
-        const resolutionConfidence: IdmlImageFrameRecord['resolutionConfidence'] = !bounds || !attributedPage
+        const resolutionConfidence: IdmlImageFrameRecord['resolutionConfidence'] = !worldBounds || !attributedPage
           ? 'ambiguous'
           : item.nestingDepth > 0
           ? 'nested-group-approximate'
@@ -898,6 +967,15 @@ export async function inspectIdmlBuffer(
           linkedResourceUri: linkUri,
           contentType,
           bounds,
+          rawBounds: bounds,
+          worldBounds,
+          geometry: {
+            version: '1.0.0',
+            coordinateFrame: 'raw-object',
+            geometryResolution: worldBounds ? 'resolved' : 'ambiguous',
+            pageAssignment: { status: pageAssignment.status, candidatePageIds: pageAssignment.candidatePageIds,
+              ...(pageAssignment.status === 'ambiguous' ? { reason: pageAssignment.reason } : {}) },
+          },
         });
       }
     }

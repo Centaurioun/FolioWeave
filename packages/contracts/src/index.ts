@@ -148,6 +148,22 @@ export const IdmlStoryRecordSchema = z.object({
 
 export type IdmlStoryRecord = z.infer<typeof IdmlStoryRecordSchema>;
 
+const IdmlGeometryBoundsSchema = z.object({
+  top: z.number(), left: z.number(), bottom: z.number(), right: z.number(),
+});
+
+/** Additive geometry evidence. Optional so stored schema 1.0.0 reports remain readable. */
+const IdmlGeometryEvidenceSchema = z.object({
+  version: z.literal('1.0.0'),
+  coordinateFrame: z.enum(['raw-object', 'spread-world']),
+  geometryResolution: z.enum(['resolved', 'ambiguous', 'unsupported']),
+  pageAssignment: z.object({
+    status: z.enum(['resolved', 'ambiguous', 'unsupported']),
+    candidatePageIds: z.array(z.string()),
+    reason: z.string().optional(),
+  }).optional(),
+});
+
 export const IdmlTextFrameRecordSchema = z.object({
   frameId: z.string().min(1),
   spreadId: z.string().min(1),
@@ -173,6 +189,9 @@ export const IdmlTextFrameRecordSchema = z.object({
       right: z.number(),
     })
     .nullable(),
+  rawBounds: IdmlGeometryBoundsSchema.nullable().optional(),
+  worldBounds: IdmlGeometryBoundsSchema.nullable().optional(),
+  geometry: IdmlGeometryEvidenceSchema.optional(),
   columnCount: z.number().int().positive().optional(),
   layerId: z.string().optional(),
 });
@@ -200,6 +219,9 @@ export const IdmlImageFrameRecordSchema = z.object({
       right: z.number(),
     })
     .nullable(),
+  rawBounds: IdmlGeometryBoundsSchema.nullable().optional(),
+  worldBounds: IdmlGeometryBoundsSchema.nullable().optional(),
+  geometry: IdmlGeometryEvidenceSchema.optional(),
 });
 
 export type IdmlImageFrameRecord = z.infer<typeof IdmlImageFrameRecordSchema>;
@@ -222,6 +244,9 @@ export const IdmlSpreadRecordSchema = z.object({
           right: z.number(),
         })
         .nullable(),
+      rawBounds: IdmlGeometryBoundsSchema.nullable().optional(),
+      worldBounds: IdmlGeometryBoundsSchema.nullable().optional(),
+      coordinateFrame: z.enum(['raw-object', 'spread-world']).optional(),
     })
   ),
   textFrameIds: z.array(z.string()),
