@@ -4,13 +4,17 @@ import type { ProjectRepository } from '../repository.ts';
 
 const ProjectId = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/);
 export const MCP_OUTPUT_LIMITS = Object.freeze({ projects: 100, filesPerProject: 200, plansPerProject: 100 });
+const BoundedId = z.string().min(1).max(128);
+const ShortText = z.string().min(1).max(256);
+const LongText = z.string().min(1).max(512);
+const Timestamp = z.string().min(1).max(64);
 const ProjectListOutput = z.array(z.object({
-  projectId: z.string(), name: z.string(), publicationTitle: z.string(), createdAt: z.string(), isSampleData: z.boolean(),
+  projectId: BoundedId, name: ShortText, publicationTitle: LongText, createdAt: Timestamp, isSampleData: z.boolean(),
 }).strict());
 const OverviewOutput = z.object({
-  project: z.object({ projectId: z.string(), name: z.string(), publicationTitle: z.string(), createdAt: z.string(), isSampleData: z.boolean() }).strict(),
-  files: z.array(z.object({ fileId: z.string(), projectId: z.string(), kind: z.string(), sizeBytes: z.number(), sha256: z.string(), status: z.string(), proofKind: z.string(), isSampleData: z.boolean() }).strict()),
-  issuePlans: z.array(z.object({ planId: z.string(), projectId: z.string(), issueTitle: z.string(), issueNumber: z.string(), version: z.number(), status: z.string(), targetPageBudget: z.number(), nativeLayoutVerified: z.boolean(), isSampleData: z.boolean() }).strict()),
+  project: z.object({ projectId: BoundedId, name: ShortText, publicationTitle: LongText, createdAt: Timestamp, isSampleData: z.boolean() }).strict(),
+  files: z.array(z.object({ fileId: BoundedId, projectId: BoundedId, kind: z.enum(['idml', 'docx', 'pdf', 'image', 'unsupported']), sizeBytes: z.number().int().nonnegative(), sha256: z.string().regex(/^[a-f0-9]{64}$/i), status: z.enum(['importing', 'parsed', 'partially-parsed', 'unsupported', 'rejected']), proofKind: z.enum(['source-proof-pdf', 'approximate-idml-preview', 'none']), isSampleData: z.boolean() }).strict()),
+  issuePlans: z.array(z.object({ planId: BoundedId, projectId: BoundedId, issueTitle: LongText, issueNumber: z.string().min(1).max(32), version: z.number().int().nonnegative(), status: z.enum(['proposed', 'approved', 'processing', 'structurally-validated', 'native-verified', 'failed']), targetPageBudget: z.number().int().nonnegative(), nativeLayoutVerified: z.boolean(), isSampleData: z.boolean() }).strict()),
   counts: z.object({ idmlReports: z.number(), articles: z.number(), compositions: z.number() }).strict(),
 }).strict();
 

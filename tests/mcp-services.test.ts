@@ -77,3 +77,17 @@ test('overview file and plan arrays succeed at caps and fail closed above them',
   assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
   repo.getWorkspaceSnapshot = original;
 }));
+
+test('oversized and invalid repository output records fail closed', async () => withRepository(async (repo) => {
+  const { client } = await connected(repo);
+  const original = repo.listProjects.bind(repo);
+  repo.listProjects = (() => [{ projectId: 'proj-invalid', name: 'x'.repeat(513), publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false }]) as typeof repo.listProjects;
+  assert.equal((await client.callTool({ name: 'list_projects', arguments: {} })).isError, true);
+  repo.listProjects = (() => [{ projectId: 'proj-invalid', name: 'Synthetic', publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false }]) as typeof repo.listProjects;
+  const project = repo.createProject({ name: 'Safe', publicationTitle: 'Safe' });
+  const base = repo.getWorkspaceSnapshot(project.projectId)!;
+  const fakeFile = { fileId: 'file-12345678', projectId: project.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'mystery', proofKind: 'none', isSampleData: false };
+  repo.getWorkspaceSnapshot = (() => ({ ...base, files: [fakeFile] })) as unknown as typeof repo.getWorkspaceSnapshot;
+  assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
+  repo.listProjects = original;
+}));
