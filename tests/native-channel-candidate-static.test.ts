@@ -89,7 +89,7 @@ test('no request is made on load; one valid click sends one fixed authenticated 
 });
 
 test('invalid ticket and second click never cause extra requests', async () => {
-  const context = setup([]);
+  const context = setup([{ id: 27, fullName: '/derivative.idml', filePath: '/derivative.idml', saved: true, modified: false }]);
   context.panels.nativeHostChannelPanel.create({ getElementById(id: string) { return context.elements[id]; } });
   context.elements.ticket.value = '{"protocolVersion":"wrong"}';
   context.elements.send.handlers.click();
@@ -98,6 +98,42 @@ test('invalid ticket and second click never cause extra requests', async () => {
   context.elements.send.handlers.click();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(context.calls.length, 1);
+});
+
+test('ambiguous or nonmatching host file values never leave the panel', async () => {
+  const fileLike = { name: 'derivative.idml', isFile: true, toString() { return '/derivative.idml'; } };
+  const cases: Array<{ name: string; document: Record<string, unknown> }> = [
+    { name: 'IDML imported as Untitled', document: { id: 27, fullName: 'Untitled-1', filePath: 'Untitled-1', saved: false, modified: false } },
+    { name: 'unsaved document', document: { id: 27, fullName: '/derivative.idml', filePath: '/derivative.idml', saved: false, modified: false } },
+    { name: 'modified document', document: { id: 27, fullName: '/derivative.idml', filePath: '/derivative.idml', saved: true, modified: true } },
+    { name: 'null fullName and filePath', document: { id: 27, fullName: null, filePath: null, saved: true, modified: false } },
+    { name: 'UXP File objects with plausible string coercion', document: { id: 27, fullName: fileLike, filePath: fileLike, saved: true, modified: false } },
+    { name: 'Promise-based file properties', document: { id: 27, fullName: Promise.resolve('/derivative.idml'), filePath: Promise.resolve('/derivative.idml'), saved: true, modified: false } },
+    { name: 'File objects without a usable native path', document: { id: 27, fullName: { name: 'derivative.idml', isFile: true }, filePath: { name: 'derivative.idml', isFile: true }, saved: true, modified: false } },
+    { name: 'same basename at a different path', document: { id: 27, fullName: '/elsewhere/derivative.idml', filePath: '/elsewhere/derivative.idml', saved: true, modified: false } },
+  ];
+
+  for (const item of cases) {
+    const context = setup([item.document]);
+    context.panels.nativeHostChannelPanel.create({ getElementById(id: string) { return context.elements[id]; } });
+    context.elements.ticket.value = JSON.stringify(ticket());
+    context.elements.send.handlers.click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(context.calls.length, 0, `${item.name} must not dispatch a report`);
+  }
+});
+
+test('multiple or unexpected open documents are rejected without selecting a frontmost document', async () => {
+  const context = setup([
+    { id: 27, fullName: '/derivative.idml', filePath: '/derivative.idml', saved: true, modified: false },
+    { id: 28, fullName: '/unexpected.indd', filePath: '/unexpected.indd', saved: true, modified: false },
+  ]);
+  context.panels.nativeHostChannelPanel.create({ getElementById(id: string) { return context.elements[id]; } });
+  context.elements.ticket.value = JSON.stringify(ticket());
+  context.elements.send.handlers.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(context.calls.length, 0);
+  assert.doesNotMatch(source, /activeDocument|frontmost/i);
 });
 
 test('source contains no arbitrary host commands, file access, retry logic, or non-loopback network destination', () => {
