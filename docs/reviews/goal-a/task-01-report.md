@@ -109,7 +109,7 @@ The layer audit found that the earlier `minimal-valid` fixture had neither a doc
 
 ### Host safety gate
 
-The authorized host action was limited to using File > Open to select only the generated corrected derivative `a01r-corrected-derivative.idml`. InDesign's Window menu exposed `Book 1.indb`; it was not selected, activated, closed, or otherwise interacted with. The generated derivative produced the recorded generic cannot-open dialog. No repair, save, export, or document mutation was performed. This follow-up audit performed no Adobe operation. The current offline-corrected generator output has not been opened in the host, so the recorded host result applies only to the earlier corrected bytes and does not establish compatibility of the latest fixture revision.
+The authorized host action was limited to using File > Open to select only generated disposable derivatives. InDesign's Window menu previously exposed `Book 1.indb`; it was not selected, activated, closed, or otherwise interacted with. No repair, save, export, or document mutation was performed. The exact current-generator attempt is recorded below.
 
 ### Six refinement cycles
 
@@ -122,7 +122,7 @@ The authorized host action was limited to using File > Open to select only the g
 
 After the six-cycle pass and commit, a code review caught the font family's ID-reference and required-attribute gaps. The strengthened test failed first on `FontFamily` (`Fraunces` versus `di39`); the generator and report were then corrected. This reviewer correction occurred offline; the host result above still refers to the earlier package bytes.
 
-In a later offline package audit, the layer-reference test failed on the missing designmap layer; the synthetic fixture was updated to declare and reference one visible layer. This expresses the sample's intended page-item-layer invariant, while the Adobe page-item property table marks `ItemLayer` optional. No host action or claim about the earlier open failure followed.
+In a later offline package audit, the layer-reference test failed on the missing designmap layer; the synthetic fixture was updated to declare and reference one visible layer. This expresses the sample's intended page-item-layer invariant, while the Adobe page-item property table marks `ItemLayer` optional. The bounded current-revision host attempt and its outcome are documented below; no cause is inferred from it.
 
 ### Remaining acceptance and limitations
 
@@ -137,7 +137,7 @@ In a later offline package audit, the layer-reference test failed on the missing
 | Image link URI is absolute | **PASS — offline regression after the host attempt** |
 | External linked image is embedded in the IDML ZIP | **NO — intentionally external; missing-link condition remains** |
 | First corrected derivative opened in InDesign | **ATTEMPTED; FAIL — generic “Cannot open the file” dialog** |
-| Latest offline-corrected fixture opened in InDesign | **NOT TESTED — requires a separately authorized host attempt** |
+| Latest offline-corrected fixture opened in InDesign | **ATTEMPTED; FAIL — current generator revision `2810f5c` returned the generic “Cannot open” error; see final attempt evidence below** |
 | First corrected source/derivative SHA-256 and immutability | **PASS — matching hashes before and after; distinct inodes; `cmp` identical** |
 | General compatibility or production-IDML support | **NOT ESTABLISHED** |
 
@@ -152,5 +152,19 @@ In a later offline package audit, the layer-reference test failed on the missing
 - Layer evidence: the Adobe IDML specification places `Layer` elements in `designmap.xml` and its designmap/spread example includes a document layer plus `ItemLayer` on a `TextFrame`; the page-item property table marks `ItemLayer` optional. The IDML parser also treats absent layer information as visible rather than rejecting the file. The fixture test verifies the chosen explicit relationship (one designmap layer, all page items reference it) without treating omission as a proven cause of the host refusal.
 - `git diff --check` — **passed**.
 - Privacy/artifact check: `git ls-files .local` returned no tracked files; the corrected derivative remains ignored by `.gitignore:22:/.local/`. A targeted diff scan for secret-like labels returned no matches (the command's exit 1 means no matching lines).
+
+### Final current-revision host attempt (2026-10-26)
+
+- Generator revision: `2810f5cfd28265c51f7d6a20676c5dfcb12d9ecc`; generated a fresh source from `buildSyntheticIdmlBuffer('minimal-valid')` without code changes after generation.
+- Source: `.local/artifacts/goal-a/task-01/a01r-2810f5c-source.idml`.
+- Derivative: `.local/artifacts/goal-a/task-01/a01r-2810f5c-derivative.idml`, created as a byte-for-byte copy using an exclusive create so neither file was overwritten.
+- Before opening, both files had SHA-256 `e3cbbccae2417de6a728cabbc05d429ca7794695a8d0d930a3e81e46bd2b8eae`, size 8,841 bytes, and distinct inodes `190846290` (source) and `190846291` (derivative); `cmp` succeeded. The derivative was ignored by `.gitignore:22:/.local/`, and `git ls-files .local` returned no tracked artifacts.
+- Host version read from installed app bundle metadata: Adobe InDesign 2026, `CFBundleShortVersionString=21.6.0.57`, `CFBundleVersion=21600`.
+- The InDesign window showed an empty workspace and no open document. File > Open was used; only the exact generated derivative path above was selected. The source file was not selected. No other document was opened or acted on.
+- Result: **not opened**. InDesign displayed: “Cannot open the file ‘a01r-2810f5c-derivative.idml’. Adobe InDesign may not support the file format, a plug-in that supports the file format may be missing, or the file may be open in another application.” No repair/conversion prompt or additional warning was observed.
+- The attempt to dismiss the error dialog timed out in the CUA interface (`timeoutReached`); no alternate UI automation or further InDesign action was attempted. `Book 1.indb` was not selected, activated, closed, or otherwise interacted with.
+- After the attempt, both files retained the same SHA-256, sizes, and inodes; `cmp` still succeeded. No save, repair, export, or document mutation occurred.
+- This outcome binds only to the bytes generated at revision `2810f5c`. The generic dialog does not diagnose which package detail or host condition caused refusal. It is not evidence that any individual layer, font, URI, or other audited issue caused this failure, and it does not establish compatibility or incompatibility of other IDML files.
+- Post-attempt verification: `./node_modules/.bin/tsx --test tests/idml-minimal-valid-package.test.ts tests/core.test.ts` — **19 passed, 0 failed**; `git diff --check` — **passed**; derivative ignore and no-tracked-`.local` checks remained as above.
 
 Adobe's IDML File Format specification is linked [here](https://community.adobe.com/havfw69955/attachments/havfw69955/indesign/632652/1/idml-specification.pdf); its Table 120 and Example 61 disagree on the value format for `Font.FontFamily`, and a direct PDF fetch returned 404 while the search index exposed those passages. Adobe's Cookbook describes the package structure and notes that IDML import accepts omitted defaults; the older guide is linked from [Adobe's IDML Cookbook discussion](https://community.adobe.com/questions-671/idml-cook-book-839828). Adobe currently lists IDML among InDesign's supported open formats on [its supported-file-formats page](https://helpx.adobe.com/indesign/desktop/get-started/system-and-product-info/supported-file-formats.html). These references do not substitute for opening the latest corrected synthetic derivative in the installed host.
