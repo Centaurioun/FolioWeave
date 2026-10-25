@@ -82,12 +82,15 @@ test('synthetic browser file-picker upload reaches IDML inspection and DOCX libr
   await derivativeDownload.click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toMatch(/\.idml$/);
-  expect(download.failure()).toBeNull();
+  expect(await download.failure()).toBeNull();
 
   await openSection(page, /Kontrol Merkezi/);
   await chooseSyntheticFile(page, { name: 'G-synthetic-invalid.idml', buffer: Buffer.from('invalid synthetic archive') });
   await expect(page.getByRole('alert')).toContainText('Dosya Reddedildi');
   await openSection(page, /Dergi Arşivi/);
   await expect(page.getByRole('button', { name: /G-synthetic-upload\.idml/ })).toBeVisible();
-  await expect(page.getByRole('button', { name: /G-synthetic-invalid\.idml/ })).toHaveCount(0);
+  const rejectedFile = page.getByRole('button', { name: /G-synthetic-invalid\.idml/ });
+  await expect(rejectedFile).toBeVisible();
+  await rejectedFile.click();
+  await expect(page.getByRole('heading', { name: 'Yapısal IDML Raporu Mevcut Değil (rejected)' })).toBeVisible();
 });
