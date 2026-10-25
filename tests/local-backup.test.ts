@@ -64,6 +64,17 @@ test('backup refuses to overwrite an existing destination and restore refuses no
   assert.equal(await readFile(path.join(existing, 'keep.txt'), 'utf8'), 'preserve');
 });
 
+test('backup does not change permissions on the caller-owned parent directory', async (t) => {
+  const root = await tempRoot('folioweave-backup-parent-mode-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  await chmod(root, 0o755);
+  await createLocalBackup(sourceRoot, path.join(root, 'backup'));
+  assert.equal((await lstat(root)).mode & 0o777, 0o755);
+});
+
 test('restore rejects incomplete and corrupt backups before publishing a destination', async (t) => {
   const root = await tempRoot('folioweave-backup-corrupt-');
   t.after(async () => rm(root, { recursive: true, force: true }));

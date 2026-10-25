@@ -82,7 +82,13 @@ export interface LocalDataLease {
  */
 export async function acquireLocalDataLease(dataRoot: string, options: { createRoot?: boolean; adjustRootPermissions?: boolean } = {}): Promise<LocalDataLease> {
   const root = requireAbsolute(dataRoot, 'data root');
-  const parent = await realpath(dirname(root));
+  let parent: string;
+  try { parent = await realpath(dirname(root)); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || !options.createRoot) throw error;
+    await mkdir(dirname(root), { recursive: true, mode: 0o700 });
+    parent = await realpath(dirname(root));
+  }
   const canonicalRoot = join(parent, basename(root));
   let rootStat: Stats | undefined;
   try { rootStat = await lstat(canonicalRoot); }
@@ -209,7 +215,7 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
 
 export async function createLocalBackup(sourceRoot: string, destination: string, options: LocalBackupOptions = {}): Promise<LocalBackupResult> {
   const source = requireAbsolute(sourceRoot, 'source workspace');
-  const lease = await acquireLocalDataLease(dirname(source));
+  const lease = await acquireLocalDataLease(dirname(source), { adjustRootPermissions: false });
   try { return await createLocalBackupUnlocked(sourceRoot, destination, options); }
   finally { await lease.release(); }
 }
@@ -373,6 +379,12 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
     throw new Error('Application backup has inconsistent size metadata');
   }
   const payload = join(backup, 'payload');
+  await requirePrivateDirectory(payload, 'application backup payload');
+  const payloadRoots = (await readdir(payload)).sort();
+  if (payloadRoots.join('\0') !== [...APP_STORE_ROOTS].sort().join('\0')) {
+    throw new Error('Application backup payload has missing or unexpected store roots');
+  }
+  for (const storeRoot of APP_STORE_ROOTS) await requirePrivateDirectory(join(payload, storeRoot), `${storeRoot} backup store`);
   const actualFiles = await enumerateApplicationPayload(payload, maxBytes, maxFiles);
   if (actualFiles.length !== manifest.files.length || actualFiles.some(file => !seen.has(file.path))) {
     throw new Error('Application backup payload is incomplete or contains unmanifested files');
@@ -388,6 +400,7 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
   const staged = join(parent, `.${basename(target)}.restore-${randomUUID()}`);
   try {
     await mkdir(staged, { mode: 0o700 });
+    for (const storeRoot of APP_STORE_ROOTS) await mkdir(join(staged, storeRoot), { mode: 0o700 });
     for (const file of actualFiles) {
       const destinationPath = join(staged, ...file.path.split('/'));
       await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });

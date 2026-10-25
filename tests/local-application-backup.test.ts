@@ -70,6 +70,10 @@ test('application backup includes durable content and restores uncertain jobs on
   assert.equal(manifest.files.some((item) => item.path.startsWith('native-worker/')), false);
   assert.ok(manifest.stores.some((item) => item.id === 'approvals' && item.disposition === 'excluded-reauthorize'));
   assert.ok(!(await readFile(backup.manifestPath, 'utf8')).includes(ticket.credential));
+  for (const item of manifest.files) {
+    const payloadPath = path.join(bundle, 'payload', ...item.path.split('/'));
+    assert.equal((await readFile(payloadPath)).includes(Buffer.from(ticket.credential)), false, `excluded session credential must not appear in ${item.path}`);
+  }
 
   await restoreApplicationBackup(bundle, target);
   const externalApprovalPath = path.join(root, 'external-approvals.json');
@@ -169,6 +173,47 @@ test('application restore rejects corruption, incomplete manifests, traversal an
   await rm(manifestPath);
   await assert.rejects(restoreApplicationBackup(bundle, target), /manifest|incomplete|unsafe/i);
   await assert.rejects(lstat(target), { code: 'ENOENT' });
+});
+
+test('application restore refuses a payload root symlink that points outside the backup', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-payload-root-link-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const target = path.join(root, 'restored');
+  await import('node:fs/promises').then(({ mkdir }) => mkdir(dataRoot, { mode: 0o700 }));
+  const { project } = await workspace(dataRoot);
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  const source = await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('synthetic source') });
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+  await jobs.create({ projectId: project.projectId, idempotencyKey: 'payload-root-link', requestDigest: hash('a'), mode: 'inspect', documentId: 'synthetic-document', sourceArtifactId: source.artifactId, sourceSha256: source.sha256, issuePlanId: 'synthetic-plan', issuePlanVersion: 1 });
+  await createApplicationBackup(dataRoot, bundle);
+  const payload = path.join(bundle, 'payload');
+  const outside = path.join(root, 'payload-outside');
+  await import('node:fs/promises').then(({ rename }) => rename(payload, outside));
+  await symlink(outside, payload);
+  await assert.rejects(restoreApplicationBackup(bundle, target), /unsafe|symlink/i);
+  await assert.rejects(lstat(target), { code: 'ENOENT' });
+});
+
+test('application restore recreates empty mandatory stores omitted from the file manifest', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-empty-store-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const target = path.join(root, 'restored');
+  await import('node:fs/promises').then(({ mkdir }) => mkdir(dataRoot, { mode: 0o700 }));
+  await workspace(dataRoot);
+  await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
+  await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+  await createApplicationBackup(dataRoot, bundle);
+  await restoreApplicationBackup(bundle, target);
+  assert.ok((await lstat(path.join(target, 'native-jobs-v1'))).isDirectory());
+  const restoredJobs = new NativeJobStore(path.join(target, 'native-jobs-v1'));
+  await restoredJobs.load();
+  assert.deepEqual(await restoredJobs.list(), []);
 });
 
 test('restored approval marker rejects malformed state instead of falling back to configured approval path', async (t) => {

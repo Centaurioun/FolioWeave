@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm, lstat } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, lstat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createServer } from 'node:net';
 import test from 'node:test';
-import { createApplicationBackup } from '../src/server/local-backup.ts';
+import { acquireLocalDataLease, createApplicationBackup } from '../src/server/local-backup.ts';
 
 async function unusedPort(): Promise<number> {
   const server = createServer();
@@ -19,7 +19,7 @@ async function unusedPort(): Promise<number> {
 test('the server entrypoint holds the same cold-snapshot lease used by application backup', async (t) => {
   const temp = await mkdtemp(path.join(tmpdir(), 'folioweave-server-lease-'));
   t.after(() => rm(temp, { recursive: true, force: true }));
-  const dataRoot = path.join(temp, 'data');
+  const dataRoot = path.join(temp, 'new', 'nested', 'data');
   const backup = path.join(temp, 'backup');
   const port = await unusedPort();
   const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
@@ -40,7 +40,7 @@ test('the server entrypoint holds the same cold-snapshot lease used by applicati
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     if (child.exitCode === null && child.signalCode === null) await new Promise<void>(resolve => child.once('exit', () => resolve()));
   });
-  const lockPath = path.join(temp, '.data.folioweave-active.lock');
+  const lockPath = path.join(path.dirname(dataRoot), '.data.folioweave-active.lock');
   let running = false;
   for (let i = 0; i < 100; i += 1) {
     if (child.exitCode !== null || child.signalCode !== null) break;
@@ -60,4 +60,24 @@ test('the server entrypoint holds the same cold-snapshot lease used by applicati
   assert.equal(result.signal, 'SIGTERM');
   await assert.rejects(lstat(lockPath), { code: 'ENOENT' });
   await createApplicationBackup(dataRoot, backup);
+});
+
+test('server lease can initialize a fresh nested data root without changing existing parent permissions', async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'folioweave-fresh-data-root-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const existingParent = path.join(temp, 'existing-parent');
+  await mkdir(existingParent, { mode: 0o755 });
+  await chmod(existingParent, 0o755);
+  const dataRoot = path.join(existingParent, 'new', 'parent', 'data');
+  const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
+  try {
+    const root = await lstat(dataRoot);
+    assert.ok(root.isDirectory());
+    assert.equal(root.mode & 0o777, 0o700);
+    assert.equal((await lstat(existingParent)).mode & 0o777, 0o755);
+    assert.equal((await lstat(path.join(existingParent, 'new'))).mode & 0o777, 0o700);
+  } finally {
+    await lease.release();
+  }
+  await assert.rejects(lstat(lease.lockPath), { code: 'ENOENT' });
 });
