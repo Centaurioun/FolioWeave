@@ -6,6 +6,9 @@ import {
   RenderArtifact,
 } from '../../contracts/src/index.ts';
 
+export * from './native-audit.ts';
+export * from './proof-attestation.ts';
+
 /**
  * Dry-run structural validator adapter for development and Phase A verification.
  * Explicitly labelled as dry-run; never claims to produce native .indd or press PDF proofs.
