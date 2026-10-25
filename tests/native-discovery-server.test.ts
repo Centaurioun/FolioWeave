@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict';
+import { createServer, request as httpRequest, type Server } from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type { Express } from 'express';
+import test from 'node:test';
+import { createAppServer } from '../server.ts';
+
+const SECRET = 'stage-zero-discovery-local-pairing-secret-123456';
+async function listen(app: Express) {
+  const server: Server = createServer(app as unknown as import('node:http').RequestListener);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const a = server.address(); assert.ok(a && typeof a !== 'string'); return { server, base: `http://127.0.0.1:${a.port}` };
+}
+async function request(url: string, method: string, headers: Record<string,string> = {}, body?: string) {
+  const u = new URL(url); return new Promise<{ status: number; headers: import('node:http').IncomingHttpHeaders; body: string }>((resolve, reject) => {
+    const req = httpRequest({ hostname: u.hostname, port: Number(u.port), path: u.pathname, method, headers: { ...(body ? { 'Content-Length': Buffer.byteLength(body) } : {}), ...headers } }, (res) => {
+      const chunks: Buffer[] = []; res.on('data', (chunk: Buffer) => chunks.push(chunk)); res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    }); req.on('error', reject); if (body) req.write(body); req.end();
+  });
+}
+async function fixture(t: import('node:test').TestContext) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'fw-discovery-http-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  const app = await createAppServer({ dataRoot: path.join(dir, 'data'), pairingSecret: SECRET, nativeDiscoveryEnabled: true });
+  const f = await listen(app); t.after(() => new Promise<void>((resolve) => f.server.close(() => resolve()))); return f;
+}
+async function ownerTicket(f: Awaited<ReturnType<typeof fixture>>) {
+  const pair = await fetch(`${f.base}/api/local-identity/pair`, { method: 'POST', headers: { Origin: f.base, 'Content-Type': 'application/json' }, body: JSON.stringify({ pairingSecret: SECRET }) });
+  assert.equal(pair.status, 200); const cookie = pair.headers.get('set-cookie')!.split(';')[0]!;
+  const activation = await request(`${f.base}/api/native-discovery/activation`, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', Cookie: cookie, 'Content-Type': 'application/json' }, JSON.stringify({ expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0', confirmZeroDocumentDiscovery: true }));
+  assert.equal(activation.status, 201, activation.body); return (JSON.parse(activation.body) as { ticket: Record<string, any> }).ticket;
+}
+function report(ticket: Record<string, any>) { return JSON.stringify({ protocolVersion: ticket.protocolVersion, capability: ticket.capability,
+  classification: 'uxp-transport-discovery-untrusted-v1', sessionId: ticket.sessionId, requestId: ticket.requestId, capturedAt: ticket.issuedAt,
+  host: { name: 'InDesign', version: '21.0.0' }, uxpRuntimeVersion: '8.0.0', openDocumentCount: 0, transportOutcome: 'request-sent',
+  evidenceLimits: ['Host and runtime values are untrusted claims.', 'Native document inspection was not performed.', 'Native proof is not available.'] }); }
+test('fixed endpoint accepts one synthetic zero-document claim without CORS or proof promotion', async (t) => {
+  const f = await fixture(t); const ticket = await ownerTicket(f); const endpoint = `${f.base}/api/native-discovery/report`;
+  const first = await request(endpoint, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json', Authorization: `Bearer ${ticket.credential}` }, report(ticket));
+  assert.equal(first.status, 200, first.body); assert.equal(first.headers['access-control-allow-origin'], undefined);
+  const result = JSON.parse(first.body); assert.equal(result.transportObserved, true); assert.equal(result.nativeInspectionAvailable, false); assert.equal(result.nativeMutationEnabled, false); assert.equal(result.nativeProofAllowed, false);
+  const replay = await request(endpoint, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Content-Type': 'application/json', Authorization: `Bearer ${ticket.credential}` }, report(ticket)); assert.equal(replay.status, 409);
+});
+test('wrong, missing and null Origin, Host and fetch-site fail closed; OPTIONS does not negotiate CORS', async (t) => {
+  const f = await fixture(t); const endpoint = `${f.base}/api/native-discovery/report`;
+  const rejectedOriginHeaders: Record<string, string>[] = [
+    { Host: '127.0.0.1:3000', Origin: 'null' }, { Host: '127.0.0.1:3000' },
+    { Host: 'localhost:3000', Origin: 'http://127.0.0.1:3000' },
+    { Host: '127.0.0.1:3000', Origin: 'http://evil.example' },
+    { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'cross-site' },
+  ];
+  for (const headers of rejectedOriginHeaders) {
+    const response = await request(endpoint, 'POST', { ...headers, 'Content-Type': 'application/json', Authorization: `Bearer ${'a'.repeat(43)}` }, '{}'); assert.equal(response.status, 403);
+  }
+  const preflight = await request(endpoint, 'OPTIONS', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Access-Control-Request-Method': 'POST' });
+  assert.equal(preflight.status, 405); assert.equal(preflight.headers['access-control-allow-origin'], undefined);
+});
+test('duplicate JSON keys, extra proof fields, one-document claims and mismatched runtime cannot succeed', async (t) => {
+  const f = await fixture(t); const endpoint = `${f.base}/api/native-discovery/report`;
+  for (const raw of ['{"x":1,"x":2}']) {
+    const ticket = await ownerTicket(f); const response = await request(endpoint, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Content-Type': 'application/json', Authorization: `Bearer ${ticket.credential}` }, raw); assert.equal(response.status, 409);
+  }
+  for (const change of [(r: any) => ({ ...r, openDocumentCount: 1 }), (r: any) => ({ ...r, uxpRuntimeVersion: '9.0.0' }), (r: any) => ({ ...r, nativeProofAllowed: true })]) {
+    const ticket = await ownerTicket(f); const value = change(JSON.parse(report(ticket)));
+    const response = await request(endpoint, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Content-Type': 'application/json', Authorization: `Bearer ${ticket.credential}` }, JSON.stringify(value)); assert.equal(response.status, 409);
+  }
+});
+test('oversized and wrong-content-type attempts burn the authenticated one-use credential', async (t) => {
+  const f = await fixture(t); const endpoint = `${f.base}/api/native-discovery/report`;
+  for (const mode of ['oversized', 'content-type'] as const) {
+    const ticket = await ownerTicket(f);
+    const headers = { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', Authorization: `Bearer ${ticket.credential}` };
+    const attempted = mode === 'oversized'
+      ? await request(endpoint, 'POST', { ...headers, 'Content-Type': 'application/json' }, ' '.repeat(9000))
+      : await request(endpoint, 'POST', headers, '{}');
+    assert.equal(attempted.status, mode === 'oversized' ? 413 : 415);
+    const replay = await request(endpoint, 'POST', { ...headers, 'Content-Type': 'application/json' }, report(ticket));
+    assert.equal(replay.status, 409, `replay succeeded after ${mode} refusal`);
+  }
+});

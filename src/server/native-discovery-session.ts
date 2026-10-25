@@ -1,0 +1,208 @@
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, rename } from 'node:fs/promises';
+import path from 'node:path';
+import { parseUniqueJsonObject } from './strict-json-object.ts';
+import { createHostDiscoveryTicket, HostDiscoveryTicketSchema, hostDiscoveryCredentialDigest, validateHostDiscoveryReport, type HostDiscoveryTicket } from '../../packages/native-bridge/src/host-discovery-protocol.ts';
+
+type DiscoveryState = 'active' | 'request-dispatched' | 'accepted-untrusted' | 'refused' | 'revoked' | 'expired' | 'reconciliation-required';
+interface DurableRecord {
+  protocolVersion: 'folio-native-host-discovery-v1'; sessionId: string; requestId: string; credentialDigest: string;
+  issuedAt: string; expiresAt: string; expectedHostVersion: string; expectedUxpVersion: string; state: DiscoveryState;
+}
+interface Journal { version: 1; records: DurableRecord[]; }
+const MAX_RECORDS = 256;
+const MAX_REPORT_BYTES = 8 * 1024;
+const MAX_RATE_WINDOW_MS = 60_000;
+const MAX_ISSUES_PER_WINDOW = 5;
+
+export type DiscoveryAccept = { status: 'accepted-untrusted'; sessionId: string; classification: 'uxp-transport-discovery-untrusted-v1'; nativeInspectionAvailable: false; nativeMutationEnabled: false; nativeProofAllowed: false } | { status: 'refused'; reason: string; nativeInspectionAvailable: false; nativeMutationEnabled: false; nativeProofAllowed: false };
+
+/** Independent Stage 0 authority. The journal never stores bearer credentials or report bodies. */
+export class NativeDiscoverySessionStore {
+  private journal: Journal = { version: 1, records: [] };
+  private ready = false;
+  private blocked = false;
+  private queue: Promise<void> = Promise.resolve();
+  private queued = 0;
+  private readonly rate = new Map<string, { start: number; count: number }>();
+  constructor(private readonly journalPath: string, private readonly options: { now?: () => number; enabled?: boolean; fault?: (point: string) => void } = {}) {
+    if (!path.isAbsolute(journalPath)) throw new Error('Discovery journal path must be absolute');
+  }
+  get enabled(): boolean { return this.options.enabled === true && this.ready && !this.blocked; }
+  async load(): Promise<void> {
+    await this.lock(async () => {
+      if (this.ready) return;
+      try {
+        let parsed: Journal;
+        try {
+          const metadata = await lstat(this.journalPath);
+          if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.nlink !== 1 || (metadata.mode & 0o077) !== 0 ||
+              (typeof process.getuid === 'function' && metadata.uid !== process.getuid())) throw new Error('journal-permissions-invalid');
+          const handle = await open(this.journalPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+          let bytes: Buffer;
+          try {
+            const opened = await handle.stat();
+            if (!opened.isFile() || opened.nlink !== 1 || (opened.mode & 0o077) !== 0 ||
+                (typeof process.getuid === 'function' && opened.uid !== process.getuid())) throw new Error('journal-permissions-invalid');
+            bytes = await handle.readFile();
+          } finally { await handle.close(); }
+          if (bytes.length > 256 * 1024) throw new Error('journal-size-invalid');
+          const unique = parseUniqueJsonObject(bytes, { maxBytes: 256 * 1024, maxDepth: 16, maxNodes: 50_000 });
+          parsed = JSON.parse(JSON.stringify(unique)) as Journal;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          parsed = { version: 1, records: [] };
+        }
+        if (Object.keys(parsed).sort().join('|') !== 'records|version' || parsed?.version !== 1 || !Array.isArray(parsed.records) || parsed.records.length > MAX_RECORDS) throw new Error('journal-invalid');
+        const seen = new Set<string>();
+        for (const item of parsed.records) {
+          if (!this.validRecord(item) || seen.has(item.sessionId)) throw new Error('journal-invalid');
+          seen.add(item.sessionId);
+          if (item.state === 'active' || item.state === 'request-dispatched') item.state = 'reconciliation-required';
+        }
+        this.journal = parsed;
+        this.ready = true;
+        if (JSON.stringify(parsed) !== await this.readOriginalOrEmpty()) await this.persist();
+      } catch {
+        this.blocked = true;
+        this.ready = true;
+      }
+    });
+  }
+  async activate(expectedHostVersion: string, expectedUxpVersion: string): Promise<HostDiscoveryTicket> {
+    return this.lock(async () => {
+      if (!this.enabled) throw new Error('discovery-disabled-or-journal-unavailable');
+      if (!this.allowRate('activation')) throw new Error('discovery-activation-rate-limited');
+      if (this.pruneExpired()) {
+        try { await this.persist(); } catch { this.blocked = true; throw new Error('discovery-journal-write-failed'); }
+      }
+      if (this.journal.records.length >= MAX_RECORDS) throw new Error('discovery-capacity-reached');
+      const ticket = createHostDiscoveryTicket(expectedHostVersion, expectedUxpVersion, this.now());
+      const record: DurableRecord = { protocolVersion: ticket.protocolVersion, sessionId: ticket.sessionId, requestId: ticket.requestId,
+        credentialDigest: hostDiscoveryCredentialDigest(ticket.credential), issuedAt: ticket.issuedAt, expiresAt: ticket.expiresAt,
+        expectedHostVersion: ticket.expectedHostVersion, expectedUxpVersion: ticket.expectedUxpVersion, state: 'active' };
+      this.journal.records.push(record);
+      try { await this.persist(); } catch { this.journal.records.pop(); this.blocked = true; throw new Error('discovery-journal-write-failed'); }
+      return ticket;
+    });
+  }
+  async accept(credential: unknown, raw: Buffer, rateKey = 'loopback'): Promise<DiscoveryAccept> {
+    try { return await this.lock(async () => {
+      if (!this.enabled) return refused('discovery-disabled-or-reconciliation-required');
+      if (!this.allowRate(rateKey)) return refused('discovery-rate-limited');
+      if (typeof credential !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(credential)) return refused('discovery-credential-unavailable');
+      const digest = hostDiscoveryCredentialDigest(credential);
+      const record = this.journal.records.find((candidate) => constantTimeHex(candidate.credentialDigest, digest));
+      if (!record) return refused('discovery-session-unavailable');
+      if (record.state !== 'active') return refused(record.state === 'accepted-untrusted' || record.state === 'request-dispatched' || record.state === 'reconciliation-required' ? 'discovery-session-replay-or-uncertain' : 'discovery-session-unavailable');
+      if (this.now() >= Date.parse(record.expiresAt)) { record.state = 'expired'; return await this.saveRefusal('discovery-session-expired'); }
+      record.state = 'request-dispatched';
+      try { await this.persist(); } catch { record.state = 'reconciliation-required'; this.blocked = true; return refused('discovery-outcome-uncertain'); }
+      let value: unknown;
+      try {
+        if (raw.length < 1 || raw.length > MAX_REPORT_BYTES) throw new Error('discovery-report-size-invalid');
+        value = parseUniqueObject(raw);
+      } catch { record.state = 'refused'; return await this.saveRefusal('discovery-report-invalid'); }
+      const ticket: HostDiscoveryTicket = HostDiscoveryTicketSchema.parse({ protocolVersion: record.protocolVersion,
+        capability: 'discover-host-runtime', sessionId: record.sessionId, requestId: record.requestId,
+        credential, issuedAt: record.issuedAt, expiresAt: record.expiresAt,
+        expectedHostVersion: record.expectedHostVersion, expectedUxpVersion: record.expectedUxpVersion });
+      const report = validateHostDiscoveryReport(ticket, value, this.now());
+      if (!report) { record.state = 'refused'; return await this.saveRefusal('discovery-report-binding-invalid'); }
+      record.state = 'accepted-untrusted';
+      try { await this.persist(); } catch { record.state = 'reconciliation-required'; this.blocked = true; return refused('discovery-outcome-uncertain'); }
+      return { status: 'accepted-untrusted', sessionId: record.sessionId, classification: 'uxp-transport-discovery-untrusted-v1', nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
+    }); } catch { return refused('discovery-capacity-reached'); }
+  }
+  async rejectInput(credential: unknown, uncertain = false, rateKey = 'loopback'): Promise<void> {
+    try { await this.lock(async () => {
+      if (!this.enabled || !this.allowRate(rateKey) || typeof credential !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(credential)) return;
+      const digest = hostDiscoveryCredentialDigest(credential);
+      const record = this.journal.records.find((candidate) => constantTimeHex(candidate.credentialDigest, digest) && candidate.state === 'active');
+      if (!record) return;
+      if (this.now() >= Date.parse(record.expiresAt)) record.state = 'expired';
+      else record.state = 'request-dispatched';
+      try { await this.persist(); } catch { record.state = 'reconciliation-required'; this.blocked = true; return; }
+      if (record.state !== 'expired') record.state = uncertain ? 'reconciliation-required' : 'refused';
+      try { await this.persist(); } catch { record.state = 'reconciliation-required'; this.blocked = true; }
+    }); } catch { /* bounded queue refusal is safe; persistence failures poison the store above */ }
+  }
+  async revoke(sessionId: string): Promise<boolean> {
+    return this.lock(async () => {
+      if (!this.enabled) return false;
+      const record = this.journal.records.find((item) => item.sessionId === sessionId && item.state === 'active');
+      if (!record) return false;
+      record.state = 'revoked';
+      try { await this.persist(); return true; } catch { record.state = 'reconciliation-required'; this.blocked = true; return false; }
+    });
+  }
+  async status(sessionId: string): Promise<{ sessionId: string; state: DiscoveryState; expiresAt: string } | null> {
+    const record = this.journal.records.find((item) => item.sessionId === sessionId);
+    return record ? { sessionId: record.sessionId, state: record.state, expiresAt: record.expiresAt } : null;
+  }
+  private now(): number { return this.options.now?.() ?? Date.now(); }
+  private allowRate(key: string): boolean {
+    const now = this.now(); const item = this.rate.get(key);
+    if (!item || now - item.start >= MAX_RATE_WINDOW_MS) { this.rate.set(key, { start: now, count: 1 }); return true; }
+    if (item.count >= MAX_ISSUES_PER_WINDOW) return false;
+    item.count += 1; return true;
+  }
+  private pruneExpired(): boolean {
+    const before = JSON.stringify(this.journal.records);
+    const cutoff = this.now() - 60_000;
+    for (const record of this.journal.records) {
+      if ((record.state === 'active' || record.state === 'request-dispatched') && this.now() >= Date.parse(record.expiresAt)) record.state = 'expired';
+    }
+    this.journal.records = this.journal.records.filter((record) => record.state === 'reconciliation-required' || Date.parse(record.expiresAt) > cutoff);
+    return before !== JSON.stringify(this.journal.records);
+  }
+  private async saveRefusal(reason: string): Promise<DiscoveryAccept> {
+    try { await this.persist(); return refused(reason); } catch { this.blocked = true; return refused('discovery-outcome-uncertain'); }
+  }
+  private async persist(): Promise<void> {
+    const dir = path.dirname(this.journalPath); await mkdir(dir, { recursive: true, mode: 0o700 });
+    const directoryMetadata = await lstat(dir);
+    if (!directoryMetadata.isDirectory() || directoryMetadata.isSymbolicLink() || (directoryMetadata.mode & 0o077) !== 0 ||
+        (typeof process.getuid === 'function' && directoryMetadata.uid !== process.getuid())) throw new Error('journal-directory-permissions-invalid');
+    const temp = `${this.journalPath}.${randomUUID()}.tmp`;
+    const handle = await open(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+    try { await handle.writeFile(JSON.stringify(this.journal)); await handle.sync(); } finally { await handle.close(); }
+    this.options.fault?.('before-journal-rename');
+    await rename(temp, this.journalPath);
+    this.options.fault?.('after-journal-rename');
+    const directory = await open(dir, constants.O_RDONLY);
+    try { await directory.sync(); } finally { await directory.close(); }
+  }
+  private async readOriginalOrEmpty(): Promise<string> {
+    try { const handle = await open(this.journalPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)); try { return (await handle.readFile()).toString('utf8'); } finally { await handle.close(); } }
+    catch { return JSON.stringify({ version: 1, records: [] }); }
+  }
+  private validRecord(value: unknown): value is DurableRecord {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const keys = ['protocolVersion','sessionId','requestId','credentialDigest','issuedAt','expiresAt','expectedHostVersion','expectedUxpVersion','state'].sort();
+    if (Object.keys(value).sort().join('|') !== keys.join('|')) return false;
+    const r = value as DurableRecord;
+    return r.protocolVersion === 'folio-native-host-discovery-v1' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(r.sessionId) &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(r.requestId) &&
+      /^[a-f0-9]{64}$/.test(r.credentialDigest) && Number.isFinite(Date.parse(r.issuedAt)) && Number.isFinite(Date.parse(r.expiresAt)) &&
+      typeof r.expectedHostVersion === 'string' && r.expectedHostVersion.length <= 32 && /^\d+\.\d+(?:\.\d+){0,2}$/.test(r.expectedHostVersion) &&
+      typeof r.expectedUxpVersion === 'string' && r.expectedUxpVersion.length <= 32 && /^\d+\.\d+(?:\.\d+){0,2}$/.test(r.expectedUxpVersion) &&
+      ['active','request-dispatched','accepted-untrusted','refused','revoked','expired','reconciliation-required'].includes(r.state);
+  }
+  private async lock<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.queued >= 16) throw new Error('discovery request queue is full');
+    this.queued += 1;
+    const prior = this.queue; let release!: () => void; this.queue = new Promise<void>((resolve) => { release = resolve; });
+    await prior; this.queued -= 1;
+    try { return await fn(); } finally { release(); }
+  }
+}
+function constantTimeHex(a: string, b: string): boolean { return /^[a-f0-9]{64}$/.test(a) && /^[a-f0-9]{64}$/.test(b) && timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex')); }
+function refused(reason: string): DiscoveryAccept { return { status: 'refused', reason, nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false }; }
+function parseUniqueObject(raw: Buffer): unknown {
+  const source = raw.toString('utf8'); if (!Buffer.from(source, 'utf8').equals(raw)) throw new Error('invalid-utf8');
+  // The shared strict parser detects duplicate keys at every nesting level and applies byte/depth/node bounds.
+  // Keep the parser import indirect to avoid any Stage 1 type/session reuse.
+  return parseUniqueJsonObject(raw, { maxBytes: MAX_REPORT_BYTES, maxDepth: 24, maxNodes: 2048 });
+}

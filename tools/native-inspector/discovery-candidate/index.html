@@ -1,0 +1,10 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>FolioWeave Host Discovery</title></head>
+<body><main>
+  <h1>Zero-document transport discovery</h1>
+  <p>One request only. Host and runtime values are untrusted claims. No document inspection or native proof is performed.</p>
+  <label for="ticket">Owner-issued one-use discovery ticket</label>
+  <textarea id="ticket" maxlength="8192"></textarea>
+  <button id="discover" type="button">Send one discovery report</button>
+  <p id="status" role="status">Not sent. No host request has been made.</p>
+</main><script src="main.js"></script></body></html>
