@@ -23,3 +23,9 @@ Addressed the three review findings in `src/components/EditorialComparisonView.t
 - The PDF object includes a viewer-unavailable fallback message and a direct download link; SSR coverage asserts both are present.
 
 TDD for the review gap: added assertions first and ran `./node_modules/.bin/tsx --test tests/editorial-comparison-ui.test.ts`; it failed as expected because only one independently bounded pane was present (5 passed, 1 failed). After the fixes the same command passed: **6 tests, 6 passed, 0 failed**. `npm run lint` passed (`tsc --noEmit`), and `git diff --check` passed.
+
+## Round 2 review fix
+
+Added a dependency-free component interaction test in `tests/editorial-comparison-ui.test.ts`. It invokes `EditorialComparisonView`, locates the rendered PDF `<select>`, calls its `onChange` handler with `proof-b`, and asserts `onSelectPdf` receives `proof-b`.
+
+Verification: `./node_modules/.bin/tsx --test tests/editorial-comparison-ui.test.ts` output: **7 tests, 7 passed, 0 failed**. `npm run lint` completed successfully (`tsc --noEmit`). `git diff --check` passed. No dependency was added.

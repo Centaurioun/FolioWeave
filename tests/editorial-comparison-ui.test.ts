@@ -46,3 +46,26 @@ test('PDF embedding fallback reports viewer failure and offers download', () => 
   assert.match(html, /PDF görüntülenemiyor/);
   assert.match(html, /href="\/api\/files\/proof\/download"/);
 });
+
+test('PDF selector change calls onSelectPdf with the chosen file ID', () => {
+  let selectedFileId = '';
+  const tree = EditorialComparisonView({
+    mode: 'comparison', files: [file('idml', 'layout'), file('pdf', 'proof-a'), file('pdf', 'proof-b')],
+    report: { fileId: 'layout', sha256: 'abc123' } as IdmlInspectionReport,
+    selectedPdfFileId: 'proof-a', onSelectPdf: (fileId) => { selectedFileId = fileId; },
+    children: React.createElement('div', null, 'Spread canvas'),
+  });
+  const findSelect = (node: React.ReactNode): React.ReactElement<{ onChange: (event: { target: { value: string } }) => void }> | undefined => {
+    if (!React.isValidElement(node)) return undefined;
+    if (node.type === 'select') return node as React.ReactElement<{ onChange: (event: { target: { value: string } }) => void }>;
+    const children = (node.props as { children?: React.ReactNode }).children;
+    if (Array.isArray(children)) {
+      for (const child of children) { const found = findSelect(child); if (found) return found; }
+    }
+    return findSelect(children);
+  };
+  const selector = findSelect(tree);
+  assert.ok(selector, 'multiple PDFs should render a selector');
+  selector.props.onChange({ target: { value: 'proof-b' } });
+  assert.equal(selectedFileId, 'proof-b');
+});
