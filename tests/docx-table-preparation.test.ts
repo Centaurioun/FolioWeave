@@ -65,3 +65,25 @@ test('refuses same-shaped table XML whose accepted cell text differs from the le
   assert.equal(plan.classification, 'unsupported');
   assert.ok(plan.unsupportedConstructs.includes('table-cell-text-mismatch:table:r0c0'));
 });
+
+test('refuses a same-text cell whose paragraph and nested-table source order differs', () => {
+  const nested = ledgerTable([{ sourceOrder: 0, cells: [cell('inner')] }]);
+  const paragraph = { sourceOrder: 0, sourcePath: 'p-para', styleName: null, text: 'para', runs: [], hyperlinks: [], fieldReferences: [], noteReferences: [], media: [], revisions: [], unsupportedConstructs: [] };
+  const staleCell: ContentLedgerCell = {
+    sourceOrder: 0,
+    text: 'inner\npara',
+    paragraphs: [paragraph],
+    nestedTables: [nested],
+    contents: [
+      { kind: 'paragraph', sourceOrder: 0, paragraph },
+      { kind: 'table', sourceOrder: 1, table: nested },
+    ],
+  };
+  const ledger = ledgerTable([{ sourceOrder: 0, cells: [staleCell] }]);
+  const xml = '<w:tbl><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>para</w:t></w:r></w:p></w:tc></w:tr></w:tbl>';
+
+  const plan = prepareDocxTablePlacement(xml, ledger);
+
+  assert.equal(plan.classification, 'unsupported');
+  assert.ok(plan.unsupportedConstructs.includes('table-cell-content-order-mismatch:table:r0c0'));
+});

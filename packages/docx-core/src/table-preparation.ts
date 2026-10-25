@@ -178,6 +178,23 @@ function buildPreparedTable(
       }
       previousHorizontalMerge = properties.hMerge;
 
+      const rawContents = children(xmlCells[cellIndex]).filter((item) => is(item, 'p') || is(item, 'tbl'));
+      if (rawContents.length !== ledgerCell.contents.length) unsupported.push(`table-cell-content-shape-mismatch:${cellPath}`);
+      for (let contentIndex = 0; contentIndex < Math.max(rawContents.length, ledgerCell.contents.length); contentIndex++) {
+        const xmlContent = rawContents[contentIndex];
+        const ledgerContent = ledgerCell.contents[contentIndex];
+        if (!xmlContent || !ledgerContent) continue;
+        const xmlKind = is(xmlContent, 'p') ? 'paragraph' : 'table';
+        if (ledgerContent.sourceOrder !== contentIndex || ledgerContent.kind !== xmlKind) {
+          unsupported.push(`table-cell-content-order-mismatch:${cellPath}`);
+          continue;
+        }
+        if (xmlKind === 'paragraph' && ledgerContent.kind === 'paragraph'
+          && acceptedText(children(xmlContent)) !== ledgerContent.paragraph.text) {
+          unsupported.push(`table-cell-paragraph-text-mismatch:${cellPath}:content${contentIndex}`);
+        }
+      }
+
       const rawNested = children(xmlCells[cellIndex]).filter((item) => is(item, 'tbl'));
       const ledgerNested = ledgerCell.contents.filter((content) => content.kind === 'table').map((content) => content.table);
       const nestedTables = ledgerNested.length ? ledgerNested : ledgerCell.nestedTables;
@@ -186,9 +203,10 @@ function buildPreparedTable(
         const nestedLedger = nestedTables[index];
         return nestedLedger ? [buildPreparedTable(nestedNode, nestedLedger, `${cellPath}:tbl${index}`, unsupported, depth + 1)] : [];
       });
-      const contents = [...ledgerCell.contents]
-        .sort((left, right) => left.sourceOrder - right.sourceOrder)
-        .map((content) => ({ kind: content.kind, sourceOrder: content.sourceOrder }));
+      const contents = ledgerCell.contents.map((content, contentIndex) => {
+        if (content.sourceOrder !== contentIndex) unsupported.push(`table-cell-content-order-mismatch:${cellPath}`);
+        return { kind: content.kind, sourceOrder: content.sourceOrder };
+      });
       if (!contents.length && (ledgerCell.paragraphs.length || nestedTables.length)) {
         unsupported.push(`table-content-order-unavailable:${cellPath}`);
       }
