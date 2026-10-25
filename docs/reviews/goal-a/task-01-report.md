@@ -1,6 +1,6 @@
 # Goal A — Task 01: Synthetic IDML open compatibility
 
-**Verification disposition:** **PARTIAL.** The original derivative, the first corrected derivative, and the current builder revision (`2810f5c`) were each opened in Adobe InDesign 2026 and each failed with the same generic dialog. The tested synthetic fixture outcome for revision `2810f5c` is **FAIL**. The generic dialog does not identify a cause; this result applies only to the tested synthetic fixture and does not establish general or production IDML compatibility.
+**Verification disposition:** **PARTIAL.** The original derivative, the first corrected derivative, and the current builder revision (`2810f5c`) were each submitted through File > Open in Adobe InDesign 2026 and each was rejected with the same generic dialog. The tested synthetic fixture outcome for revision `2810f5c` is **FAIL**. The generic dialog does not identify a cause; this result applies only to the tested synthetic fixture and does not establish general or production IDML compatibility.
 
 ## Scope and provenance
 
