@@ -20,6 +20,7 @@ import {
   IssueCompositionRequest,
 } from '../../packages/contracts/src/index.ts';
 import { EditableIssueComposerPanel, ComposerMapping } from './EditableIssueComposerPanel.tsx';
+import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 
 type CompletedIssueCompositionRecord = IssueCompositionRecord & {
   lifecycleStatus: 'completed';
@@ -74,7 +75,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   const idmlFiles = useMemo(() => files.filter((f) => f.kind === 'idml'), [files]);
   const pdfFiles = useMemo(() => files.filter((f) => f.kind === 'pdf'), [files]);
 
-  const [previewMode, setPreviewMode] = useState<'idml-schematic' | 'source-pdf'>('idml-schematic');
+  const [previewMode, setPreviewMode] = useState<'idml-schematic' | 'source-pdf' | 'comparison'>('idml-schematic');
   const [selectedIdmlFileId, setSelectedIdmlFileId] = useState<string>(
     idmlFiles[0]?.fileId ?? ''
   );
@@ -222,6 +223,9 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
           >
             Yaklaşık Yapısal IDML Önizlemesi
           </button>
+          <button type="button" onClick={() => setPreviewMode('comparison')} className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${previewMode === 'comparison' ? 'bg-[#FBF9F5] text-[#1C1917] shadow-xs' : 'text-[#57534E] hover:text-[#1C1917]'}`}>
+            Yan Yana Karşılaştır
+          </button>
           <button
             type="button"
             onClick={() => setPreviewMode('source-pdf')}
@@ -344,7 +348,11 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
 
         {/* COLUMN 2: SAYFA / PROVA CANVAS (5 cols) */}
         <div className="lg:col-span-5 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-4 space-y-4">
-          {previewMode === 'source-pdf' ? (
+          {previewMode === 'comparison' ? (
+            <EditorialComparisonView mode="comparison" files={files} report={activeReport} selectedPdfFileId={selectedPdfFileId} onSelectPdf={setSelectedPdfFileId}>
+              <div className="p-12 text-center text-sm text-[#57534E]">IDML yapısal görünümü</div>
+            </EditorialComparisonView>
+          ) : previewMode === 'source-pdf' ? (
             <div className="space-y-3">
               <div className="p-3 bg-[#EFF6FF] border border-[#BFDBFE] rounded text-xs text-[#1E3A8A] flex items-center justify-between gap-2">
                 <div>
