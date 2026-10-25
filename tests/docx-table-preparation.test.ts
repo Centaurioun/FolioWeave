@@ -3,8 +3,12 @@ import test from 'node:test';
 import { prepareDocxTablePlacement } from '../packages/docx-core/src/table-preparation.ts';
 import type { ContentLedgerCell, ContentLedgerTable } from '../packages/docx-core/src/content-ledger.ts';
 
+function tableText(table: ContentLedgerTable): string {
+  return table.rows.map((row) => row.cells.map((item) => item.text).join('\t')).join('\n');
+}
+
 function cell(text: string, sourceOrder = 0, nestedTables: ContentLedgerTable[] = []): ContentLedgerCell {
-  return { sourceOrder, text, paragraphs: [], nestedTables,
+  return { sourceOrder, text: [text, ...nestedTables.map(tableText)].join('\n'), paragraphs: [], nestedTables,
     contents: [
       { kind: 'paragraph', sourceOrder: 0, paragraph: { sourceOrder: 0, sourcePath: `p-${sourceOrder}`, styleName: null, text, runs: [], hyperlinks: [], fieldReferences: [], noteReferences: [], media: [], revisions: [], unsupportedConstructs: [] } },
       ...nestedTables.map((table, index) => ({ kind: 'table' as const, sourceOrder: index + 1, table })),
@@ -50,4 +54,14 @@ test('rejects unsafe XML declarations and ledger/XML shape mismatches', () => {
   const ledger = ledgerTable([{ sourceOrder: 0, cells: [cell('x')] }]);
   assert.ok(prepareDocxTablePlacement('<!DOCTYPE w:tbl><w:tbl/>', ledger).unsupportedConstructs.includes('unsafe-xml-declaration'));
   assert.equal(prepareDocxTablePlacement('<w:tbl><w:tr/></w:tbl>', ledger).classification, 'unsupported');
+});
+
+test('refuses same-shaped table XML whose accepted cell text differs from the ledger', () => {
+  const ledger = ledgerTable([{ sourceOrder: 0, cells: [cell('different 🧵')] }]);
+  const xml = '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>actual 🧵</w:t></w:r></w:p></w:tc></w:tr></w:tbl>';
+
+  const plan = prepareDocxTablePlacement(xml, ledger);
+
+  assert.equal(plan.classification, 'unsupported');
+  assert.ok(plan.unsupportedConstructs.includes('table-cell-text-mismatch:table:r0c0'));
 });

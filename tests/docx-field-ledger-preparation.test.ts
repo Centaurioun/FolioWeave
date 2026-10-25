@@ -12,8 +12,8 @@ test('content ledger retains simple field instructions and maps cached text for 
   zip.file('word/document.xml', documentXml.replace('</w:body>', `${additions}</w:body>`));
 
   const ledger = await buildDocxContentLedger(await zip.generateAsync({ type: 'nodebuffer' }));
-  const hyperlinkBlock = ledger.blocks.find((block) => block.fieldReferences.length === 1 && block.fieldReferences[0].instruction.startsWith('HYPERLINK'))!;
-  const field = hyperlinkBlock.fieldReferences[0];
+  const hyperlinkBlock = ledger.blocks.find((block) => block.fieldReferences?.length === 1 && block.fieldReferences[0].instruction.startsWith('HYPERLINK'))!;
+  const field = hyperlinkBlock.fieldReferences![0];
   const prepared = prepareDocxFieldReference(field);
 
   assert.equal(field.cachedResult, 'İlgili 🪶 yazı');
@@ -27,10 +27,9 @@ test('content ledger retains simple field instructions and maps cached text for 
   assert.equal(prepared.displayText, field.cachedResult);
   assert.equal(hyperlinkBlock.classification, 'review-required');
 
-  const pageBlock = ledger.blocks.find((block) => block.fieldReferences.some((item) => item.instruction.startsWith('PAGEREF')))!;
-  assert.equal(prepareDocxFieldReference(pageBlock.fieldReferences[0]).reason, 'pagination-dependent-field');
+  const pageBlock = ledger.blocks.find((block) => block.fieldReferences?.some((item) => item.instruction.startsWith('PAGEREF')))!;
+  assert.equal(prepareDocxFieldReference(pageBlock.fieldReferences![0]).reason, 'pagination-dependent-field');
   assert.equal(pageBlock.classification, 'review-required');
-  assert.equal(ledger.accounting.fieldReferenceCount, 2);
 });
 
 test('complex field instructions are explicitly unsupported rather than silently interpreted', async () => {
@@ -42,6 +41,6 @@ test('complex field instructions are explicitly unsupported rather than silently
   const ledger = await buildDocxContentLedger(await zip.generateAsync({ type: 'nodebuffer' }));
   const block = ledger.blocks.find((item) => item.unsupportedConstructs.includes('complex-field-instruction'))!;
   assert.equal(block.classification, 'unsupported');
-  assert.deepEqual(block.fieldReferences, []);
+  assert.deepEqual(block.fieldReferences ?? [], []);
   assert.ok(ledger.unsupportedConstructs.some((item) => item.construct === 'complex-field-instruction' && item.disposition === 'unsupported'));
 });

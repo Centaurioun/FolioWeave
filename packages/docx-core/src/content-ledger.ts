@@ -60,7 +60,7 @@ export interface ContentLedgerParagraph {
   text: string;
   runs: ContentLedgerRun[];
   hyperlinks: Array<{ relationshipId: string | null; target: string | null; displayText: string; startUtf16: number; endUtf16: number; sourcePath: string }>;
-  fieldReferences: ContentLedgerFieldReference[];
+  fieldReferences?: ContentLedgerFieldReference[];
   noteReferences: Array<{ kind: 'footnote' | 'endnote'; noteId: string; startUtf16: number; endUtf16: number; sourcePath: string }>;
   media: ContentLedgerMedia[];
   revisions: ContentLedgerBlockRevision[];
@@ -102,7 +102,7 @@ export interface ContentLedgerBlock {
   text: string;
   runs: ContentLedgerRun[];
   hyperlinks: Array<{ relationshipId: string | null; target: string | null; displayText: string; startUtf16: number; endUtf16: number; sourcePath: string }>;
-  fieldReferences: ContentLedgerFieldReference[];
+  fieldReferences?: ContentLedgerFieldReference[];
   noteReferences: Array<{ kind: 'footnote' | 'endnote'; noteId: string; startUtf16: number; endUtf16: number; sourcePath: string }>;
   table: ContentLedgerTable | null;
   media: Array<{ relationshipId: string; target: string | null; sha256: string | null; byteLength: number | null; contentType: string | null; captionText: string | null }>;
@@ -118,7 +118,7 @@ export interface ContentLedgerNote {
   referencedBy: string[];
   runs: ContentLedgerRun[];
   hyperlinks: ContentLedgerParagraph['hyperlinks'];
-  fieldReferences: ContentLedgerFieldReference[];
+  fieldReferences?: ContentLedgerFieldReference[];
   noteReferences: ContentLedgerParagraph['noteReferences'];
   media: ContentLedgerMedia[];
   revisions: ContentLedgerBlockRevision[];
@@ -141,7 +141,7 @@ export interface DocxContentLedger {
   blocks: ContentLedgerBlock[];
   notes: ContentLedgerNote[];
   unsupportedConstructs: Array<{ sourcePath: string; construct: string; disposition: 'review-required' | 'unsupported'; evidenceText: string | null }>;
-  accounting: { blockCount: number; runCount: number; topLevelRunCount: number; tableRunCount: number; noteRunCount: number; hyperlinkCount: number; fieldReferenceCount: number; noteReferenceCount: number; mediaReferenceCount: number; revisionCount: number; unsupportedConstructCount: number; reviewRequiredBlocks: number; unsupportedBlocks: number };
+  accounting: { blockCount: number; runCount: number; topLevelRunCount: number; tableRunCount: number; noteRunCount: number; hyperlinkCount: number; noteReferenceCount: number; mediaReferenceCount: number; revisionCount: number; unsupportedConstructCount: number; reviewRequiredBlocks: number; unsupportedBlocks: number };
 }
 
 const parser = new XMLParser({
@@ -223,7 +223,7 @@ function resolvePartTarget(sourcePart: string, target: string): string | null {
   return result.join('/');
 }
 
-interface ParagraphResult { text: string; runs: ContentLedgerRun[]; hyperlinks: ContentLedgerBlock['hyperlinks']; fieldReferences: ContentLedgerBlock['fieldReferences']; noteReferences: ContentLedgerBlock['noteReferences']; mediaIds: string[]; revisions: Array<Omit<ContentLedgerBlockRevision, 'sourcePath'>>; unsupported: string[]; styleName: string | null }
+interface ParagraphResult { text: string; runs: ContentLedgerRun[]; hyperlinks: ContentLedgerBlock['hyperlinks']; fieldReferences: ContentLedgerFieldReference[]; noteReferences: ContentLedgerBlock['noteReferences']; mediaIds: string[]; revisions: Array<Omit<ContentLedgerBlockRevision, 'sourcePath'>>; unsupported: string[]; styleName: string | null }
 
 function parseParagraph(node: XmlNode, blockId: string, sourcePath: string, rels: RelationshipMap, unsupportedAll: ContentLedgerLedgerUnsupported): ParagraphResult {
   const out: ParagraphResult = { text: '', runs: [], hyperlinks: [], fieldReferences: [], noteReferences: [], mediaIds: [], revisions: [], unsupported: [], styleName: null };
@@ -434,7 +434,7 @@ function parseNotes(entries: ArchiveEntries, partPath: 'word/footnotes.xml' | 'w
     if (!is(note, kind)) continue;
     const id = attr(note, 'id'); if (!id || ['0', '-1'].includes(id) || attr(note, 'type')?.includes('Separator')) continue;
     const text: string[] = []; const runs: ContentLedgerRun[] = []; const hyperlinks: ContentLedgerNote['hyperlinks'] = [];
-    const fieldReferences: ContentLedgerNote['fieldReferences'] = [];
+    const fieldReferences: ContentLedgerFieldReference[] = [];
     const noteReferences: ContentLedgerNote['noteReferences'] = []; const media: ContentLedgerMedia[] = [];
     const revisions: ContentLedgerBlockRevision[] = []; const unsupportedConstructs: string[] = [];
     const rels = parseRelationships(entries, partPath);
@@ -500,7 +500,7 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
     const nestedParagraphs = table ? tableParagraphs(table) : [];
     const media = [...directMedia, ...nestedParagraphs.flatMap((paragraph) => paragraph.media)];
     const hyperlinks = [...(parsed?.hyperlinks ?? []), ...nestedParagraphs.flatMap((paragraph) => paragraph.hyperlinks)];
-    const fieldReferences = [...(parsed?.fieldReferences ?? []), ...nestedParagraphs.flatMap((paragraph) => paragraph.fieldReferences)];
+    const fieldReferences = [...(parsed?.fieldReferences ?? []), ...nestedParagraphs.flatMap((paragraph) => paragraph.fieldReferences ?? [])];
     const noteReferences = [...(parsed?.noteReferences ?? []), ...nestedParagraphs.flatMap((paragraph) => paragraph.noteReferences)];
     const revisions = [...(parsed?.revisions.map((revision) => ({ ...revision, sourcePath })) ?? []), ...nestedParagraphs.flatMap((paragraph) => paragraph.revisions)];
     const classification = table?.classification === 'unsupported' || localUnsupported.some((value) => /(?:^|:)(object|oMath|oMathPara|sdt|AlternateContent|complex-field-instruction|simple-field-instruction-missing)$/.test(value))
@@ -566,7 +566,6 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
       tableRunCount: blocks.reduce((sum, block) => sum + (block.table ? tableParagraphs(block.table).reduce((count, paragraph) => count + paragraph.runs.length, 0) : 0), 0),
       noteRunCount: notes.reduce((sum, note) => sum + note.runs.length, 0),
       hyperlinkCount: blocks.reduce((sum, block) => sum + block.hyperlinks.length, 0) + notes.reduce((sum, note) => sum + note.hyperlinks.length, 0),
-      fieldReferenceCount: blocks.reduce((sum, block) => sum + block.fieldReferences.length, 0) + notes.reduce((sum, note) => sum + note.fieldReferences.length, 0),
       noteReferenceCount: blocks.reduce((sum, block) => sum + block.noteReferences.length, 0) + notes.reduce((sum, note) => sum + note.noteReferences.length, 0),
       mediaReferenceCount: blocks.reduce((sum, block) => sum + block.media.length, 0) + notes.reduce((sum, note) => sum + note.media.length, 0),
       revisionCount: blocks.reduce((sum, block) => sum + block.revisions.length, 0) + notes.reduce((sum, note) => sum + note.revisions.length, 0),

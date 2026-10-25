@@ -56,6 +56,36 @@ function attr(node: XmlNode, localName: string): string | null {
 
 function unique(values: string[]): string[] { return [...new Set(values)]; }
 
+function acceptedText(nodes: XmlNode[]): string {
+  let text = '';
+  for (const node of nodes) {
+    if ('#text' in node) {
+      text += String(node['#text'] ?? '');
+      continue;
+    }
+    if (is(node, 'del') || is(node, 'moveFrom') || is(node, 'delText')) continue;
+    if (is(node, 't')) text += acceptedText(children(node));
+    else if (is(node, 'tab')) text += '\t';
+    else if (is(node, 'br') || is(node, 'cr')) text += '\n';
+    else text += acceptedText(children(node));
+  }
+  return text;
+}
+
+function acceptedCellText(cell: XmlNode): string {
+  return children(cell).flatMap((child) => {
+    if (is(child, 'p')) return [acceptedText(children(child))];
+    if (is(child, 'tbl')) return [acceptedTableText(child)];
+    return [];
+  }).join('\n');
+}
+
+function acceptedTableText(table: XmlNode): string {
+  return children(table).filter((row) => is(row, 'tr')).map((row) =>
+    children(row).filter((cell) => is(cell, 'tc')).map(acceptedCellText).join('\t')
+  ).join('\n');
+}
+
 function getTableNode(xml: string): XmlNode | null {
   const roots = parser.parse(xml) as XmlNode[];
   for (const root of roots) {
@@ -132,6 +162,7 @@ function buildPreparedTable(
       }
       if (ledgerCell.sourceOrder !== cellIndex) unsupported.push(`table-cell-order-mismatch:${path}:r${rowIndex}c${cellIndex}`);
       const cellPath = `${path}:r${rowIndex}c${cellIndex}`;
+      if (acceptedCellText(xmlCells[cellIndex]) !== ledgerCell.text) unsupported.push(`table-cell-text-mismatch:${cellPath}`);
       const properties = mergeProperties(xmlCells[cellIndex], cellPath, unsupported);
       if (properties.gridSpan > 1) observedMerges.add('gridSpan');
       if (properties.hMerge !== 'none') observedMerges.add('hMerge');
