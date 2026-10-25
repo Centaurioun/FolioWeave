@@ -89,7 +89,10 @@ test('Gemini request contains only disclosed structural counts and no identifyin
   process.env.GEMINI_API_KEY = 'synthetic-test-key';
   t.after(() => { if (oldKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = oldKey; });
   let sent = '';
-  const archetypes = getSampleArchetypes();
+  const identifyingSlot = 'confidential-editorial-name-cobalt-otter';
+  const archetypes = getSampleArchetypes().map((archetype, index) => index === 0
+    ? { ...archetype, expectedSlots: [...archetype.expectedSlots, identifyingSlot] }
+    : archetype);
   await suggestArticleArchetypeWithGemini(result.article, archetypes, {
     generateContent: async (request) => {
       sent = String(request.contents);
@@ -101,6 +104,7 @@ test('Gemini request contains only disclosed structural counts and no identifyin
   assert.ok(!sent.includes(result.article.sourceSha256));
   assert.ok(result.article.segments.every((segment) => !sent.includes(segment.text)));
   assert.doesNotMatch(sent, /private-filename-synthetic|sourceBlockId|"articleId"|"sourceSha256"/);
+  assert.ok(!sent.includes(identifyingSlot), 'arbitrary user-authored layout slot strings must not leave the machine');
   assert.match(sent, /segmentCount/);
   assert.match(sent, /segmentRoles/);
   assert.match(sent, /"option":1/);

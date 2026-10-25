@@ -13,7 +13,7 @@ This implements #61 conditionally: the new path fails closed unless the user con
 
 - Added an explicit purpose/provider/data-scope/retention disclosure fetched by the browser and shown with a native confirmation dialog before any grant request.
 - Added server-side default deny, consent version enforcement, two-minute grant expiry, one-use consumption, revocation, and binding to project/article/current source SHA-256.
-- Reduced the outbound prompt to aggregate structural counts, editorial role, distinct segment roles, and structural archetype fields. It excludes user-authored content, IDs, filenames, source digest, and media references. Archetypes use ordinals that are resolved back to local IDs.
+- Reduced the outbound prompt to aggregate structural counts, editorial role, distinct segment roles, typed archetype roles, and allowlisted slot tokens. Arbitrary authored slot strings are omitted. It excludes user-authored content, IDs, filenames, source digest, and media references. Archetypes use ordinals that are resolved back to local IDs.
 - Replaced provider failure details with a generic error response. No prompt or credential is logged by this path.
 - Added synthetic route/grant and injected fake-provider payload tests. No Google API call was made.
 - Updated `docs/security/local-data-protection.md` with the conditional #61 disposition and external processing limits.
@@ -25,7 +25,7 @@ This implements #61 conditionally: the new path fails closed unless the user con
 3. Added failing-by-default grant validation with source digest binding, expiry, single use, and revocation.
 4. Added a browser disclosure confirmation before grant issuance; cancel does not request a grant.
 5. Minimized provider payload and added a fake provider assertion against all source text, identifiers, and digest fields.
-6. Added replay/revocation/error tests, ran focused and full suites plus build, reviewed docs/diff, and recorded remaining uncertainty.
+6. Added replay/revocation/error tests, then independently reviewed arbitrary archetype slot strings, filtered slots against a fixed allowlist, added an identifying-slot regression, reran focused/full suites and build, reviewed docs/diff, and recorded remaining uncertainty.
 
 ## Provider retention evidence
 
@@ -39,7 +39,7 @@ FolioWeave cannot determine billing status, region, service terms for a particul
 
 ## Verification
 
-- `./node_modules/.bin/tsx --test tests/ai-privacy.test.ts` — 3 passed: grant binding/expiry/revocation/single use; API default denial and explicit consent; minimized request contents with injected fake provider.
+- `./node_modules/.bin/tsx --test tests/ai-privacy.test.ts` — 3 passed: grant binding/expiry/revocation/single use; API default denial and explicit consent; minimized request contents including distinctive arbitrary-slot exclusion with injected fake provider.
 - `npm test` — 439 passed, 0 failed.
 - `npm run build` — passed.
 - `npm run lint` — blocked by missing installed dev dependencies `@playwright/test` and `@axe-core/playwright`; ensuing implicit-any diagnostics are in existing E2E files. Dependencies were not installed.

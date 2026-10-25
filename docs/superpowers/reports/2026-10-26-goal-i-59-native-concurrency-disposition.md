@@ -1,7 +1,7 @@
 # Goal I-59: native concurrency and unknown-outcome disposition
 
-Date: 2026-10-26  
-Branch: `goal/i-local-data-protection-2026-10-26`  
+Date: 2026-10-26
+Branch: `goal/i-local-data-protection-2026-10-26`
 Status: **BLOCKED FOR NATIVE ACCEPTANCE**
 
 ## Acceptance boundary

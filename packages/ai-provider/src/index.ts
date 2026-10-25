@@ -7,6 +7,11 @@ import {
   StructuredArticle,
 } from '../../contracts/src/index.ts';
 
+const STRUCTURAL_SLOT_ALLOWLIST = new Set([
+  'headline', 'subtitle', 'byline', 'heroImage', 'lead', 'heading', 'body',
+  'pullQuote', 'table', 'footnote', 'caption',
+]);
+
 export interface AIProviderStatus {
   available: boolean;
   configuredModel: string;
@@ -70,7 +75,7 @@ export async function suggestArticleArchetypeWithGemini(
     // Send stable ordinal choices and safe structural attributes only.
     option: availableArchetypes.indexOf(a) + 1,
     contentRole: a.contentRole,
-    expectedSlots: a.expectedSlots,
+    expectedSlots: a.expectedSlots.filter((slot) => STRUCTURAL_SLOT_ALLOWLIST.has(slot)),
   }));
 
   const modelName = status.configuredModel;
