@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -24,17 +24,16 @@ import {
   VersionedIssuePlan,
 } from '../packages/contracts/src/index.ts';
 import { api, HealthResponse, WorkspaceSnapshot } from './lib/api.ts';
-import { IdmlInspectorView } from './components/IdmlInspectorView.tsx';
-import { ManuscriptLibraryView } from './components/ManuscriptLibraryView.tsx';
-import { IssuePlannerView } from './components/IssuePlannerView.tsx';
-import { LayoutWorkspaceView } from './components/LayoutWorkspaceView.tsx';
 import type { DesignerWorkspaceSelection } from './components/DesignerContextSummary.tsx';
-import {
-  DesignDnaView,
-  ExportView,
-  QualityControlView,
-  SettingsView,
-} from './components/DesignDnaAndQualityViews.tsx';
+
+const IdmlInspectorView = lazy(() => import('./components/IdmlInspectorView.tsx').then((module) => ({ default: module.IdmlInspectorView })));
+const ManuscriptLibraryView = lazy(() => import('./components/ManuscriptLibraryView.tsx').then((module) => ({ default: module.ManuscriptLibraryView })));
+const IssuePlannerView = lazy(() => import('./components/IssuePlannerView.tsx').then((module) => ({ default: module.IssuePlannerView })));
+const LayoutWorkspaceView = lazy(() => import('./components/LayoutWorkspaceView.tsx').then((module) => ({ default: module.LayoutWorkspaceView })));
+const DesignDnaView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.DesignDnaView })));
+const QualityControlView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.QualityControlView })));
+const ExportView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.ExportView })));
+const SettingsView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.SettingsView })));
 
 type NavSectionId =
   | 'kontrol-merkezi'
@@ -467,7 +466,7 @@ export default function App() {
             <div className="space-y-1.5">
               <label
                 htmlFor="active-project-select"
-                className="block text-[11px] font-semibold uppercase tracking-wider text-[#78716C]"
+                className="block text-[11px] font-semibold uppercase tracking-wider text-[#625C56]"
               >
                 Aktif Yayın Projesi
               </label>
@@ -508,7 +507,7 @@ export default function App() {
                     }`}
                   >
                     <Icon className="w-3.5 h-3.5 shrink-0" />
-                    <span className="font-mono text-[11px] opacity-70">{item.code}.</span>
+                    <span className={`font-mono text-[11px] ${isActive ? 'text-white' : 'text-[#625C56]'}`}>{item.code}.</span>
                     <span className="truncate">{item.label}</span>
                   </button>
                 );
@@ -521,7 +520,7 @@ export default function App() {
             <div>Faz: A (IDML + DOCX + Plan)</div>
             <div>
               AI Durumu:{' '}
-              <span className={health?.aiProvider.available ? 'text-[#16A34A]' : 'text-[#78716C]'}>
+              <span className={health?.aiProvider.available ? 'text-[#137A3B]' : 'text-[#625C56]'}>
                 {health?.aiProvider.available ? 'Hazır (Opt-in)' : 'Anahtar Yok'}
               </span>
             </div>
@@ -531,7 +530,7 @@ export default function App() {
         </aside>
 
         {/* Main Content Viewport */}
-        <main id="main-content" tabIndex={-1} className="flex-1 p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6">
+        <main id="main-content" tabIndex={-1} className="flex-1 min-w-0 p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6">
           {/* Prominent Sample Data Separation Banner (Rule 8) */}
           {snapshot?.project.isSampleData && (
             <div className="p-3.5 bg-[#FFFBEB] border border-[#F59E0B] rounded-md flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#92400E]">
@@ -560,7 +559,7 @@ export default function App() {
                 statusBanner.type === 'error'
                   ? 'bg-white border-[#DC2626] text-[#DC2626]'
                   : statusBanner.type === 'success'
-                  ? 'bg-white border-[#16A34A] text-[#16A34A]'
+                  ? 'bg-white border-[#16A34A] text-[#137A3B]'
                   : 'bg-white border-[#D97706] text-[#B45309]'
               }`}
             >
@@ -663,7 +662,7 @@ export default function App() {
             <div className="space-y-8">
               <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-6 border-b border-[#E7E2D8]">
                 <div>
-                  <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
+                  <p className="text-xs uppercase tracking-widest text-[#625C56] mb-1">
                     01. Editoryal Üretim Kontrol Merkezi
                   </p>
                   <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
@@ -740,7 +739,7 @@ export default function App() {
               {/* 4-Column Summary Strip */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
-                  <span className="text-xs text-[#78716C] block">İçe Aktarılan IDML Paketleri</span>
+                  <span className="text-xs text-[#625C56] block">İçe Aktarılan IDML Paketleri</span>
                   <span className="text-2xl font-mono tabular-nums font-semibold text-[#1C1917] mt-1 block">
                     {Object.keys(snapshot.idmlReports).length}
                   </span>
@@ -754,7 +753,7 @@ export default function App() {
                 </div>
 
                 <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
-                  <span className="text-xs text-[#78716C] block">Ayrıştırılan DOCX Yazmaları</span>
+                  <span className="text-xs text-[#625C56] block">Ayrıştırılan DOCX Yazmaları</span>
                   <span className="text-2xl font-mono tabular-nums font-semibold text-[#1C1917] mt-1 block">
                     {snapshot.articles.length}
                   </span>
@@ -768,7 +767,7 @@ export default function App() {
                 </div>
 
                 <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
-                  <span className="text-xs text-[#78716C] block">Sayı Planı (v{activeIssuePlan?.version ?? 1})</span>
+                  <span className="text-xs text-[#625C56] block">Sayı Planı (v{activeIssuePlan?.version ?? 1})</span>
                   <span className="text-2xl font-mono tabular-nums font-semibold text-[#1C1917] mt-1 block">
                     {activeIssuePlan?.articles.length ?? 0} makale
                   </span>
@@ -782,7 +781,7 @@ export default function App() {
                 </div>
 
                 <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
-                  <span className="text-xs text-[#78716C] block">Mizanpaj & Prova Alanı</span>
+                  <span className="text-xs text-[#625C56] block">Mizanpaj & Prova Alanı</span>
                   <span className="text-2xl font-mono tabular-nums font-semibold text-[#1C1917] mt-1 block">
                     3 Sütun
                   </span>
@@ -807,7 +806,7 @@ export default function App() {
                       Aşağıdaki düğmeler gerçek ikili (binary) <code className="font-mono">.idml</code> ve <code className="font-mono">.docx</code> ZIP paketleri oluşturup sunucu ayrıştırıcısından geçirir:
                     </p>
                   </div>
-                  <span className="text-xs font-mono text-[#78716C] whitespace-nowrap">
+                  <span className="text-xs font-mono text-[#625C56] whitespace-nowrap">
                     Bölüm 12 Kanıt Tabanlı Test Fikstürleri
                   </span>
                 </div>
@@ -841,7 +840,7 @@ export default function App() {
                   <span className="text-xs font-semibold uppercase tracking-wider text-[#57534E]">
                     Projedeki Kaynak Dosyalar ve SHA-256 Kayıtları ({snapshot.files.length})
                   </span>
-                  <span className="text-xs font-mono text-[#78716C]">Değiştirilemez Özgün Kopyalar</span>
+                  <span className="text-xs font-mono text-[#625C56]">Değiştirilemez Özgün Kopyalar</span>
                 </div>
 
                 <div className="overflow-x-auto">
@@ -885,7 +884,7 @@ export default function App() {
 
           {/* VIEW 02: DERGİ ARŞİVİ & IDML INSPECTOR */}
           {activeNav === 'dergi-arsivi' && snapshot && (
-            <IdmlInspectorView
+            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><IdmlInspectorView
               files={snapshot.files}
               idmlReports={snapshot.idmlReports}
               selectedFileId={selectedFileId}
@@ -893,17 +892,17 @@ export default function App() {
               onUploadFile={handleUploadFile}
               onLoadFixture={handleLoadFixture}
               isBusy={isBusy}
-            />
+            /></Suspense>
           )}
 
           {/* VIEW 03: TASARIM DNA'SI */}
           {activeNav === 'tasarim-dnasi' && snapshot && (
-            <DesignDnaView designProfile={snapshot.designProfile} articles={snapshot.articles} />
+            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><DesignDnaView designProfile={snapshot.designProfile} articles={snapshot.articles} /></Suspense>
           )}
 
           {/* VIEW 04: İÇERİK KÜTÜPHANESİ (DOCX) */}
           {activeNav === 'icerik-kutuphanesi' && snapshot && (
-            <ManuscriptLibraryView
+            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><ManuscriptLibraryView
               articles={snapshot.articles}
               selectedArticleId={selectedArticleId}
               onSelectArticle={setSelectedArticleId}
@@ -914,12 +913,12 @@ export default function App() {
               aiAvailable={Boolean(health?.aiProvider.available)}
               aiNotice={health?.aiProvider.notice ?? ''}
               isBusy={isBusy}
-            />
+            /></Suspense>
           )}
 
           {/* VIEW 05: SAYI PLANLAYICI */}
           {activeNav === 'sayi-planlayici' && snapshot && (
-            <IssuePlannerView
+            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><IssuePlannerView
               plan={activeIssuePlan}
               articles={snapshot.articles}
               archetypes={snapshot.archetypes}
@@ -927,12 +926,12 @@ export default function App() {
               onSavePlan={handleSaveIssuePlan}
               onOpenLayoutSelection={openDesignerSelection}
               isBusy={isBusy}
-            />
+            /></Suspense>
           )}
 
           {/* VIEW 06: MİZANPAJ ÇALIŞMA ALANI */}
           {activeNav === 'mizanpaj-calisma-alani' && snapshot && (
-            <LayoutWorkspaceView
+            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><LayoutWorkspaceView
               projectId={selectedProjectId}
               files={snapshot.files}
               idmlReports={snapshot.idmlReports}
@@ -946,22 +945,22 @@ export default function App() {
               onComposeIssue={handleComposeIssue}
               workspaceSelection={designerSelection}
               onWorkspaceSelectionChange={setDesignerSelection}
-            />
+            /></Suspense>
           )}
 
           {/* VIEW 07: KALİTE KONTROL */}
           {activeNav === 'kalite-kontrol' && snapshot && (
-            <QualityControlView
+            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><QualityControlView
               idmlReports={snapshot.idmlReports}
               articles={snapshot.articles}
               plan={activeIssuePlan}
               onOpenFinding={openDesignerSelection}
-            />
+            /></Suspense>
           )}
 
           {/* VIEW 08: DIŞA AKTARIM */}
           {activeNav === 'disa-aktarim' && snapshot && (
-            <ExportView
+            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><ExportView
               projectId={selectedProjectId}
               plan={activeIssuePlan}
               idmlReports={snapshot.idmlReports}
@@ -985,11 +984,11 @@ export default function App() {
                 });
               }}
               isBusy={isBusy}
-            />
+            /></Suspense>
           )}
 
           {/* VIEW 09: AYARLAR */}
-          {activeNav === 'ayarlar' && <SettingsView health={health} />}
+          {activeNav === 'ayarlar' && <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><SettingsView health={health} /></Suspense>}
         </main>
       </div>
     </div>

@@ -1,0 +1,59 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createServer as createViteServer } from 'vite';
+import { createAppServer } from '../../server.ts';
+import { LocalApprovalStore } from '../../src/server/approval-store.ts';
+import { ProjectRepository } from '../../src/server/repository.ts';
+import {
+  buildSampleSourceProofPdfBuffer,
+  buildSyntheticDocxBuffer,
+  buildSyntheticIdmlBuffer,
+} from '../../packages/fixtures/src/index.ts';
+
+const dataRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-g2-e2e-'));
+const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+
+async function start() {
+  const app = await createAppServer({
+    projectRepository: repository,
+    dataRoot,
+    approvalStore: new LocalApprovalStore(path.join(dataRoot, 'approvals-v1.json')),
+  });
+
+  // A clearly synthetic corpus exercises the safe Composer path without private files.
+  const project = repository.createProject({
+    name: '[G2 SYNTHETIC TEST] Editorial E2E workspace',
+    publicationTitle: '[G2 SYNTHETIC TEST] FolioWeave',
+  });
+  await repository.ingestBuffer(project.projectId, 'G2-synthetic-layout.idml', await buildSyntheticIdmlBuffer('two-stories-with-orphan'), false);
+  await repository.ingestBuffer(project.projectId, 'G2-synthetic-article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  const proof = buildSampleSourceProofPdfBuffer();
+  await repository.ingestBuffer(project.projectId, 'G2-synthetic-proof.pdf', proof, false);
+  await repository.ingestBuffer(project.projectId, 'G2-synthetic-proof-alternate.pdf', proof, false);
+
+  const legacyProject = repository.createProject({
+    name: '[G2 SYNTHETIC TEST] Legacy and ambiguous geometry',
+    publicationTitle: '[G2 SYNTHETIC TEST] Legacy fixtures',
+  });
+  await repository.ingestBuffer(legacyProject.projectId, 'G2-synthetic-legacy-layout.idml', await buildSyntheticIdmlBuffer('nested-groups-and-master'), false);
+
+  const vite = await createViteServer({ server: { middlewareMode: true, hmr: false }, appType: 'spa' });
+  app.use(vite.middlewares);
+  const port = Number(process.env.E2E_PORT);
+  const listener = app.listen(port, '127.0.0.1');
+
+  const shutdown = () => {
+    listener.close(() => {
+      void vite.close().finally(() => rmSync(dataRoot, { recursive: true, force: true }));
+    });
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+}
+
+void start().catch((error) => {
+  rmSync(dataRoot, { recursive: true, force: true });
+  console.error(error);
+  process.exitCode = 1;
+});

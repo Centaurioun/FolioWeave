@@ -39,7 +39,7 @@ test('geometry layer controls describe their scope and selection remains semanti
   assert.match(html, /id="geometry-layers-help"/);
   assert.match(html, /aria-describedby="geometry-layers-help"/);
   assert.match(html, /aria-pressed="true"/);
-  assert.match(html, /aria-label="Nesneyi incele: metin çerçevesi text-frame-long-id-/);
+  assert.match(html, /<button[^>]*aria-describedby="geometry-object-help"[^>]*>[\s\S]*<strong>Text · text-frame-long-id-/);
   assert.match(html, /overflow-wrap:anywhere|break-all/);
 });
 

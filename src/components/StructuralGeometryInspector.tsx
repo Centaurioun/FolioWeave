@@ -19,7 +19,7 @@ export function StructuralGeometryInspector({ report, spreadId, selectedFrameId,
       const geometry = frame.geometry;
       const legacyBounds = (frame as typeof frame & { geometricBounds?: unknown }).geometricBounds;
       const rawCoordinates = frame.rawBounds ?? frame.bounds ?? legacyBounds;
-      return <li key={`${kind}:${frame.frameId}`}><button type="button" aria-label={`Nesneyi incele: ${kind === 'Text' ? 'metin çerçevesi' : 'görsel çerçeve'} ${frame.frameId}`} aria-describedby="geometry-object-help" className="[overflow-wrap:anywhere] w-full rounded border p-2 text-left text-xs" aria-pressed={selectedFrameId === frame.frameId} onClick={() => onSelectFrame?.(frame.frameId, kind === 'Text' ? frame.parentStoryId : null)}>
+      return <li key={`${kind}:${frame.frameId}`}><button type="button" aria-describedby="geometry-object-help" className="[overflow-wrap:anywhere] w-full rounded border p-2 text-left text-xs" aria-pressed={selectedFrameId === frame.frameId} onClick={() => onSelectFrame?.(frame.frameId, kind === 'Text' ? frame.parentStoryId : null)}>
         {layers.identity && <strong>{kind} · {frame.frameId}</strong>}
         <div>Spread: {frame.spreadId} · Page: {'pageId' in frame ? frame.pageId ?? 'eşleşmedi' : frame.pageName ?? 'eşleşmedi'}</div>
         <div>Geometri: {geometry?.geometryResolution ?? 'unsupported'} · Koordinat: {geometry?.coordinateFrame ?? 'bilinmiyor'} · Güven: {frame.resolutionConfidence}</div>

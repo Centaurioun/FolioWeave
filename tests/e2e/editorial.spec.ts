@@ -1,0 +1,281 @@
+import AxeBuilder from '@axe-core/playwright';
+import { expect, test, type Page } from '@playwright/test';
+
+const syntheticProject = '[G2 SYNTHETIC TEST] Editorial E2E workspace';
+const projectSelect = 'Aktif Yayın Projesi';
+const sections = 'Ana Çalışma Alanı Bölümleri';
+
+async function openSyntheticProject(page: Page) {
+  await page.goto('/');
+  await expect(page.getByRole('link', { name: 'FolioWeave Studio' })).toBeVisible();
+  await page.getByLabel(projectSelect).selectOption({ label: syntheticProject });
+  await expect(page.getByRole('heading', { name: syntheticProject })).toBeVisible();
+}
+
+async function loadDashboardFixture(page: Page, key: string) {
+  const fixture = page.getByText(new RegExp(`${key.replace('.', '\\.')}(?: \\(|$)`)).locator('xpath=../..');
+  await fixture.getByRole('button', { name: 'Fikstürü Ayrıştır ve Test Et' }).click();
+  await expect(page.getByRole('status')).toContainText(key);
+}
+
+async function openSection(page: Page, name: RegExp) {
+  await page.getByRole('navigation', { name: sections }).getByRole('button', { name }).click();
+}
+
+test('launches, creates an empty project, and switches to a selected synthetic project', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: /Mizan & Bellek/ })).toBeVisible();
+  await expect(page.getByText('ÖRNEK VERİ (SAMPLE DATA):')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+  await page.getByLabel('Proje Çalışma Adı *').fill('G2 Empty E2E Project');
+  await page.getByLabel('Dergi / Yayın Adı *').fill('G2 Empty Press');
+  await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+  await expect(page.getByRole('status')).toContainText('temiz çalışma alanı');
+  await expect(page.getByRole('heading', { name: 'G2 Empty E2E Project' })).toBeVisible();
+
+  await openSection(page, /Dergi Arşivi/);
+  await expect(page.getByText(/Henüz içe aktarılmış bir IDML veya PDF dosyası yok/)).toBeVisible();
+  await page.getByLabel(projectSelect).selectOption({ label: syntheticProject });
+  await expect(page.getByLabel(projectSelect)).toHaveValue(/proj-/);
+  await expect(page.getByRole('button', { name: /G2-synthetic-layout\.idml/ })).toBeVisible();
+});
+
+test('inspects IDML and source PDF separately, compares panes, and changes the selected source PDF', async ({ page }) => {
+  await openSyntheticProject(page);
+  await openSection(page, /Dergi Arşivi/);
+  await page.getByRole('button', { name: /G2-synthetic-layout\.idml/ }).click();
+  await expect(page.getByText(/aktif öykü \/ 1 yetim öykü/)).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Yaklaşık IDML yapısal önizlemesi' })).toBeVisible();
+
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  await page.getByRole('button', { name: 'Yan Yana Karşılaştır' }).click();
+  const idmlPane = page.getByRole('region', { name: 'Yaklaşık yapısal IDML önizlemesi' });
+  const pdfPane = page.getByRole('region', { name: 'Kaynak PDF provası' });
+  await expect(idmlPane).toContainText('approximate-structural-idml');
+  await expect(idmlPane).toContainText('InDesign tarafından oluşturulmuş prova değildir');
+  await expect(pdfPane).toContainText('source-proof-pdf');
+  await expect(page.locator('[role="status"]').filter({ hasText: 'Sayfa eşleşmesi kullanılamıyor' })).toContainText('doğrulanmış PDF–IDML sayfa karşılık verisi mevcut değil');
+  await expect(pdfPane.getByText('G2-synthetic-proof.pdf · PDF')).toBeVisible();
+
+  const sourceSelector = pdfPane.getByLabel('Kaynak PDF dosyası seçin');
+  await sourceSelector.selectOption({ label: 'G2-synthetic-proof-alternate.pdf' });
+  await expect(pdfPane.getByText('G2-synthetic-proof-alternate.pdf · PDF')).toBeVisible();
+  await expect(pdfPane.locator('object')).toHaveAttribute('data', new RegExp(`/api/files/${await sourceSelector.inputValue()}/download\\?inline=1`));
+});
+
+test('selects frames and Stories, toggles real geometry layers, and rejects orphan editing', async ({ page }) => {
+  await openSyntheticProject(page);
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+
+  const textLayer = page.getByRole('button', { name: 'Text frames: Açık' });
+  await expect(textLayer).toHaveAttribute('aria-pressed', 'true');
+  await textLayer.click();
+  await expect(page.getByRole('button', { name: 'Text frames: Kapalı' })).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByRole('button', { name: /Text ·/ })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Text frames: Kapalı' }).focus();
+  await page.keyboard.press('Space');
+  await expect(page.getByRole('button', { name: 'Text frames: Açık' })).toHaveAttribute('aria-pressed', 'true');
+
+  const frame = page.getByRole('button', { name: /Text ·/ }).first();
+  await frame.click();
+  await expect(page.locator('strong.text-sm').filter({ hasText: /Story Self=/ })).toBeVisible();
+  await page.getByRole('button', { name: /Yetim Öykü \(uc29\) Reddi Test Et/ }).click();
+  await expect(page.getByText(/YETIM_OYKU_HEDEFLENDI/)).toBeVisible();
+
+  await page.getByRole('button', { name: /Story Self="uc29"/ }).click();
+  await expect(page.getByText(/Hiçbir TextFrame bu öyküyü referans almıyor/)).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: /Bağlantı durumu onaylandı/ })).toBeDisabled();
+  await expect(page.getByRole('button', { name: /Seçili Öyküyü \(uc29\) Doğrula/ })).toBeDisabled();
+});
+
+test('keeps ambiguous and legacy geometry visibly unresolved', async ({ page }) => {
+  await page.goto('/');
+  const projectsResponse = await page.request.get('/api/projects');
+  const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
+  const legacy = projects.find((project) => project.name === '[G2 SYNTHETIC TEST] Legacy and ambiguous geometry');
+  expect(legacy).toBeTruthy();
+  await page.route(`**/api/projects/${legacy!.projectId}`, async (route) => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    for (const report of Object.values(snapshot.idmlReports) as Array<Record<string, any>>) {
+      for (const frame of report.textFrames ?? []) {
+        delete frame.rawBounds;
+        delete frame.worldBounds;
+        delete frame.resolutionConfidence;
+        if (frame.frameId === 'tf_table_holder') {
+          frame.geometry = { geometryResolution: 'ambiguous', coordinateFrame: 'page-local', pageAssignment: { status: 'unresolved', reason: 'Synthetic cross-page ambiguity', candidatePageIds: [] } };
+          frame.worldBounds = null;
+        } else {
+          delete frame.geometry;
+        }
+      }
+    }
+    await route.fulfill({ response, json: snapshot });
+  });
+  await page.getByLabel(projectSelect).selectOption({ label: '[G2 SYNTHETIC TEST] Legacy and ambiguous geometry' });
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  await page.getByRole('button', { name: /Forma u600/ }).click();
+  const inspector = page.getByRole('region', { name: 'Geometry inspector' });
+  await expect(inspector).toContainText('Geometri: ambiguous');
+  await expect(inspector).toContainText('Synthetic cross-page ambiguity');
+  await expect(inspector).toContainText('Geometri: unsupported');
+  await expect(inspector).toContainText('Raw bounds:');
+  await expect(inspector).not.toContainText(/verified|native-app-verified/i);
+});
+
+test('reports a missing PDF and keeps unmatched source and structural panes distinct', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+  await page.getByLabel('Proje Çalışma Adı *').fill('G2 Missing PDF Project');
+  await page.getByLabel('Dergi / Yayın Adı *').fill('G2 Press');
+  await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+  await expect(page.getByRole('heading', { name: 'G2 Missing PDF Project' })).toBeVisible();
+
+  await loadDashboardFixture(page, 'two-stories.idml');
+
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  await page.getByRole('button', { name: 'Yan Yana Karşılaştır' }).click();
+  await expect(page.getByRole('region', { name: 'Yaklaşık yapısal IDML önizlemesi' })).toContainText('approximate-structural-idml');
+  await expect(page.getByRole('region', { name: 'Kaynak PDF provası' })).toContainText('Henüz yüklenmiş bir kaynak PDF provası yok.');
+
+});
+
+test('navigates QC findings and issue-plan targets to current layout selections', async ({ page }) => {
+  await page.goto('/');
+  await loadDashboardFixture(page, 'broken-ref.idml');
+  await openSection(page, /Kalite Kontrol/);
+  await expect(page.getByRole('heading', { name: /Yapısal Tutarlılık/ })).toBeVisible();
+  await expect(page.getByText(/DANGLING_PARENT_STORY/)).toBeVisible();
+  await expect(page.getByText(/BROKEN_THREAD_LINK/)).toBeVisible();
+  await page.getByRole('button', { name: 'Bulgunun nesnesini mizanpaj alanında aç' }).first().click();
+  await expect(page.getByRole('heading', { name: /Yapısal Forma Şeması/ })).toBeVisible();
+
+  await page.getByLabel(projectSelect).selectOption({ label: 'Mizan & Bellek — Sayı 49 Hazırlık (ÖRNEK VERİ)' });
+  await openSection(page, /Sayı Planlayıcı/);
+  await expect(page.getByRole('heading', { name: /Sayı 49/ })).toBeVisible();
+  const route = page.getByRole('button', { name: 'Makale ve Story hedefini mizanpajda aç' });
+  await expect(route.first()).toBeVisible();
+  await route.first().click();
+  await expect(page.getByRole('heading', { name: /Yapısal Forma Şeması/ })).toBeVisible();
+});
+
+test('provides native adapter unavailable messaging without claiming a render', async ({ page }) => {
+  await openSyntheticProject(page);
+  await openSection(page, /Dışa Aktarım/);
+  await expect(page.getByText('Native InDesign integration not yet connected')).toBeVisible();
+  await expect(page.getByText(/Yerel Adobe InDesign bağlantısı henüz yapılandırılmadı/)).toBeVisible();
+  await page.getByRole('button', { name: 'InDesign Adaptör Durumunu Sorgula' }).click();
+  await expect(page.getByText(/Durum \(RenderStatus\): not-configured/)).toBeVisible();
+  await expect(page.getByText(/Yok \(Yerel InDesign bağlı değil\)/)).toBeVisible();
+  await expect(page.getByText(/native-app-verified|InDesign tarafından oluşturulmuş/)).toHaveCount(0);
+});
+
+test('composes a synthetic output, reports its status, and reopens the completed record', async ({ page }) => {
+  await openSyntheticProject(page);
+  await openSection(page, /Sayı Planlayıcı/);
+  await page.getByRole('button', { name: 'Plana Ekle' }).click();
+  const storyBinding = page.getByLabel('Hedef IDML öykü bağlantısı sıra 1');
+  const bindingValue = await storyBinding.locator('option').evaluateAll((options) => options.find((option) => /Story u310/.test(option.textContent ?? ''))?.getAttribute('value'));
+  expect(bindingValue).toBeTruthy();
+  await storyBinding.selectOption(bindingValue!);
+  await page.getByLabel('Bu makalenin bu etkin Story bağlantısını onaylıyorum.').check();
+  await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
+  await expect(page.getByText(/Sayı planı doğrulandı ve v\d+ olarak kaydedildi/)).toBeVisible();
+
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  await page.getByRole('radio', { name: 'Tek makale' }).check();
+  const storyMappings = page.getByLabel('Etkin Story');
+  const styleMappings = page.getByLabel('Mevcut paragraf stili');
+  const characterMappings = page.getByLabel('Mevcut karakter stili');
+  const blockCount = await storyMappings.count();
+  expect(blockCount).toBeGreaterThan(0);
+  expect(await styleMappings.count()).toBe(blockCount);
+  for (let index = 0; index < blockCount; index += 1) {
+    const storyOption = await storyMappings.nth(index).locator('option').evaluateAll((options) => options.find((option) => /u310/.test(option.textContent ?? ''))?.getAttribute('value'));
+    expect(storyOption).toBeTruthy();
+    await storyMappings.nth(index).selectOption(storyOption!);
+    await styleMappings.nth(index).selectOption({ index: 1 });
+  }
+  for (let index = 0; index < await characterMappings.count(); index += 1) {
+    await characterMappings.nth(index).selectOption({ index: 1 });
+  }
+  await page.getByRole('checkbox', { name: /Yukarıdaki tüm kaynakları/ }).check();
+  await page.getByRole('button', { name: 'Tek makale taslağı oluştur' }).click();
+  const compositionStatus = page.getByRole('status').filter({ hasText: /Native InDesign durumu/ });
+  await expect(compositionStatus).toContainText('Native InDesign durumu: doğrulanmadı');
+  await expect(page.getByText('Native InDesign renderı: NOT TESTED.')).toBeVisible();
+
+  await openSection(page, /Kontrol Merkezi/);
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  const reopen = page.getByLabel('Tamamlanmış yapısal sayıyı yeniden aç');
+  await expect(reopen).toBeVisible();
+  await expect(reopen.locator('option')).toHaveCount(1);
+  await expect(page.getByRole('status').filter({ hasText: /Önceki tamamlanmış kayıt/ })).toBeVisible();
+});
+
+test('keeps navigation, proof panes, filenames, and focus usable at required widths', async ({ page }) => {
+  await openSyntheticProject(page);
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  await page.getByRole('button', { name: 'Yan Yana Karşılaştır' }).click();
+
+  for (const width of [375, 768, 1024, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const metrics = await page.evaluate(() => ({
+      documentWidth: document.documentElement.scrollWidth,
+      overflowing: Array.from(document.querySelectorAll("body *")).map((element) => ({ tag: element.tagName, cls: (element as HTMLElement).className, right: (element as HTMLElement).getBoundingClientRect().right })).filter((item) => item.right > document.documentElement.clientWidth + 1).slice(0, 8),
+      viewportWidth: document.documentElement.clientWidth,
+      filename: document.querySelector('[aria-label="Kaynak PDF provası"]')?.textContent ?? '',
+      nav: document.querySelector('[aria-label="Ana Çalışma Alanı Bölümleri"]')?.getBoundingClientRect(),
+      pdf: document.querySelector('[aria-label="Kaynak PDF provası"]')?.getBoundingClientRect(),
+      idml: document.querySelector('[aria-label="Yaklaşık yapısal IDML önizlemesi"]')?.getBoundingClientRect(),
+    }));
+    expect(metrics.documentWidth, `${width}px document width; overflowing=${JSON.stringify(metrics.overflowing)}`).toBeLessThanOrEqual(metrics.viewportWidth);
+    expect(metrics.filename).toContain('G2-synthetic-proof.pdf');
+    expect(metrics.nav?.width).toBeGreaterThan(0);
+    expect(metrics.pdf?.width).toBeGreaterThan(0);
+    expect(metrics.idml?.width).toBeGreaterThan(0);
+    if (width >= 1024) expect(metrics.pdf!.x).toBeGreaterThan(metrics.idml!.x);
+  }
+
+  await page.goto('/');
+  await page.setViewportSize({ width: 375, height: 900 });
+  await page.keyboard.press('Tab');
+  const skipLink = page.getByRole('link', { name: 'Ana içeriğe geç' });
+  await expect(skipLink).toBeFocused();
+  const focus = await skipLink.evaluate((element) => getComputedStyle(element).boxShadow);
+  expect(focus).not.toBe('none');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#main-content')).toBeFocused();
+});
+
+test('announces upload errors and passes axe checks on empty and comparison states', async ({ page }) => {
+  const checkA11y = async () => {
+    await page.mouse.move(0, 0);
+    await page.waitForTimeout(200);
+    return new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
+  };
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+  await page.getByLabel('Proje Çalışma Adı *').fill('G2 A11y Empty Project');
+  await page.getByLabel('Dergi / Yayın Adı *').fill('G2 Press');
+  await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+  await expect(page.getByRole('heading', { name: 'G2 A11y Empty Project' })).toBeVisible();
+  await page.getByRole('button', { name: 'Kapat' }).click();
+  let results = await checkA11y();
+  expect(results.violations, JSON.stringify(results.violations, null, 2)).toEqual([]);
+
+  await openSyntheticProject(page);
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  await page.getByRole('button', { name: 'Yan Yana Karşılaştır' }).click();
+  results = await checkA11y();
+  expect(results.violations, JSON.stringify(results.violations, null, 2)).toEqual([]);
+
+  await openSection(page, /Sayı Planlayıcı/);
+  results = await checkA11y();
+  expect(results.violations, JSON.stringify(results.violations, null, 2)).toEqual([]);
+
+  await openSection(page, /Kontrol Merkezi/);
+  await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({ name: 'synthetic-invalid.idml', mimeType: 'application/octet-stream', buffer: Buffer.from('synthetic invalid archive') });
+  await expect(page.getByRole('alert')).toContainText('Dosya Reddedildi');
+});

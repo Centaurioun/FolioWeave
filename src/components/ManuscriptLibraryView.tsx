@@ -68,7 +68,7 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
       {/* Top Section Header */}
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-6 border-b border-[#E7E2D8]">
         <div>
-          <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
+          <p className="text-xs uppercase tracking-widest text-[#625C56] mb-1">
             04. İçerik Kütüphanesi ve DOCX Kaynak Blok Denetimi
           </p>
           <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
@@ -117,7 +117,7 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
             <span className="text-xs font-semibold uppercase tracking-wider text-[#57534E]">
               İçe Aktarılan Yazmalar ({articles.length})
             </span>
-            <span className="text-xs font-mono tabular-nums text-[#78716C]">Birebir Metin</span>
+            <span className="text-xs font-mono tabular-nums text-[#625C56]">Birebir Metin</span>
           </div>
 
           {articles.length === 0 ? (
@@ -147,7 +147,7 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                         {art.lossAccounting.totalWordsExtracted} kelime
                         {art.isSampleData ? ' · ÖRNEK VERİ' : ''}
                       </p>
-                      <p className="text-xs text-[#78716C] mt-1 font-mono tabular-nums">
+                      <p className="text-xs text-[#625C56] mt-1 font-mono tabular-nums">
                         {art.lossAccounting.totalSourceBlocks} blok ({art.lossAccounting.preservedBlocks}{' '}
                         korundu · {art.lossAccounting.reviewRequiredBlocks} inceleme)
                       </p>
@@ -194,7 +194,7 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                       Yazar / Künye Adayı: {currentArticle.bylineCandidate}
                     </p>
                   )}
-                  <p className="text-xs font-mono tabular-nums text-[#78716C] mt-1.5 break-all">
+                  <p className="text-xs font-mono tabular-nums text-[#625C56] mt-1.5 break-all">
                     Kaynak SHA-256: {currentArticle.sourceSha256}
                   </p>
                 </div>
@@ -210,7 +210,7 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                     <Sparkles className="w-3.5 h-3.5 text-[#9A3412]" />
                     <span>Gemini ile Arketip Öner (İsteğe Bağlı)</span>
                   </button>
-                  <span className="text-[11px] text-[#78716C] max-w-xs text-right">
+                  <span className="text-[11px] text-[#625C56] max-w-xs text-right">
                     {aiAvailable ? 'Sunucu anahtarı hazır' : 'GEMINI_API_KEY gerekli — deterministik mod aktif'}
                   </span>
                 </div>
@@ -234,26 +234,26 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
               {/* Loss Accounting Strip */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 py-3 px-4 bg-[#F3EFE6] border border-[#E7E2D8] rounded-md text-xs">
                 <div>
-                  <span className="text-[#78716C] block">Toplam Blok / Kelime</span>
+                  <span className="text-[#625C56] block">Toplam Blok / Kelime</span>
                   <span className="text-base font-semibold font-mono tabular-nums text-[#1C1917]">
                     {currentArticle.lossAccounting.totalSourceBlocks} blok ·{' '}
                     {currentArticle.lossAccounting.totalWordsExtracted} k.
                   </span>
                 </div>
                 <div>
-                  <span className="text-[#78716C] block">Koruma Durumu</span>
-                  <span className="text-base font-semibold font-mono tabular-nums text-[#16A34A]">
+                  <span className="text-[#625C56] block">Koruma Durumu</span>
+                  <span className="text-base font-semibold font-mono tabular-nums text-[#137A3B]">
                     {currentArticle.lossAccounting.preservedBlocks} tam korundu
                   </span>
                 </div>
                 <div>
-                  <span className="text-[#78716C] block">İnceleme Gerektiren</span>
+                  <span className="text-[#625C56] block">İnceleme Gerektiren</span>
                   <span className="text-base font-semibold font-mono tabular-nums text-[#D97706]">
                     {currentArticle.lossAccounting.reviewRequiredBlocks} blok
                   </span>
                 </div>
                 <div>
-                  <span className="text-[#78716C] block">Tablo / Dipnot / Medya</span>
+                  <span className="text-[#625C56] block">Tablo / Dipnot / Medya</span>
                   <span className="text-base font-semibold font-mono tabular-nums text-[#1C1917]">
                     {currentArticle.lossAccounting.tablesDetected} tbl ·{' '}
                     {currentArticle.lossAccounting.footnotesDetected} dipnot ·{' '}
@@ -299,7 +299,7 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                 </div>
 
                 <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-[#78716C] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <Search className="w-3.5 h-3.5 text-[#625C56] absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="search"
                     value={blockSearch}
@@ -358,7 +358,7 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                         <span>{seg.wordCount} kelime</span>
                         <span aria-hidden="true">·</span>
                         {seg.preservationStatus === 'preserved' ? (
-                          <span className="text-[#16A34A] inline-flex items-center gap-1">
+                          <span className="text-[#137A3B] inline-flex items-center gap-1">
                             <CheckCircle2 className="w-3 h-3" /> Korundu
                           </span>
                         ) : (

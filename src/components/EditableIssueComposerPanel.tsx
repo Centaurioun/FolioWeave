@@ -208,7 +208,7 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
     <section className="space-y-4" aria-labelledby="editable-composer-title">
       <header className="flex flex-col gap-2 border-b border-[#E7E2D8] pb-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <p className="mb-1 text-xs uppercase tracking-widest text-[#78716C]">Düzenlenebilir sayı oluşturucu</p>
+          <p className="mb-1 text-xs uppercase tracking-widest text-[#625C56]">Düzenlenebilir sayı oluşturucu</p>
           <h2 id="editable-composer-title" className="font-serif-editorial text-xl font-semibold text-[#1C1917]">Tek kaynak IDML içinde çoklu makale eşlemesi</h2>
           <p className="mt-1 max-w-3xl text-sm text-[#57534E]">Özgün IDML ve DOCX dosyaları değişmeden kalır. Her makale ayrı etkin Story'ye atanır; tüm seçimler tek yapısal çıktı olarak doğrulanır.</p>
         </div>
@@ -224,7 +224,7 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
           <select id="composer-idml" className={inputClass} value={sourceIdmlFileId} onChange={(event) => onSourceIdmlFileIdChange(event.target.value)} disabled={busy || disabled}>
             {idmlSources.map((file) => <option key={file.fileId} value={file.fileId}>{file.originalName} · {file.sha256.slice(0, 12)}</option>)}
           </select>
-          <p className="break-all text-xs text-[#78716C]">Kaynak SHA-256: <code className="font-mono-tabular">{sourceIdml?.sha256 ?? 'kaynak seçilmedi'}</code></p>
+          <p className="break-all text-xs text-[#625C56]">Kaynak SHA-256: <code className="font-mono-tabular">{sourceIdml?.sha256 ?? 'kaynak seçilmedi'}</code></p>
           <fieldset className="space-y-2" disabled={busy || disabled}>
             <legend className="mb-2 text-xs font-semibold text-[#57534E]">Oluşturma kapsamı</legend>
             <label className="flex items-center gap-2 text-sm text-[#1C1917]"><input type="radio" name="composer-mode" checked={mode === 'single'} onChange={() => { setMode('single'); setSelectedArticleIds((ids) => ids.slice(0, 1)); }} className="accent-[#9A3412]" />Tek makale</label>
@@ -235,10 +235,10 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
             {articles.filter((article) => !article.isSampleData && plannedArticleIds.has(article.articleId)).map((article) => {
               return <label key={article.articleId} className="flex items-start gap-2 py-1 text-sm text-[#1C1917]">
                 <input type="checkbox" className="mt-1 accent-[#9A3412]" checked={selectedArticleIds.includes(article.articleId)} onChange={(event) => toggleArticle(article.articleId, event.target.checked)} />
-                <span className="min-w-0 [overflow-wrap:anywhere]">{article.title}<span className="block text-xs text-[#78716C]">{article.sourceFileName} · sayı planında</span></span>
+                <span className="min-w-0 [overflow-wrap:anywhere]">{article.title}<span className="block text-xs text-[#625C56]">{article.sourceFileName} · sayı planında</span></span>
               </label>;
             })}
-            {!articles.some((article) => !article.isSampleData && plannedArticleIds.has(article.articleId)) && <p className="text-sm text-[#78716C]">Sayı planında gerçek makale yok.</p>}
+            {!articles.some((article) => !article.isSampleData && plannedArticleIds.has(article.articleId)) && <p className="text-sm text-[#625C56]">Sayı planında gerçek makale yok.</p>}
           </fieldset>
           {!modeCountValid && <p className="text-sm text-[#9A3412]">{mode === 'issue' ? 'Sayı oluşturmak için en az iki makale seçin.' : 'Tek makale modunda bir makale seçin.'}</p>}
           {selectedArticles.length > 0 && <label className="block text-xs font-semibold text-[#57534E]" htmlFor="composer-current-article">Bloklarını incele</label>}
@@ -246,7 +246,7 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
             {selectedArticles.map((article) => <option key={article.articleId} value={article.articleId}>{article.title}</option>)}
           </select>}
           {currentArticle && <div className="space-y-2" aria-label={`${currentArticle.title} kaynak blokları`}>
-            <p className="break-all text-xs text-[#78716C]">{currentBlocks.length} sıralı blok · DOCX SHA-256 <code className="font-mono-tabular">{currentArticle.sourceSha256}</code></p>
+            <p className="break-all text-xs text-[#625C56]">{currentBlocks.length} sıralı blok · DOCX SHA-256 <code className="font-mono-tabular">{currentArticle.sourceSha256}</code></p>
             {currentBlocks.map((block) => <article key={block.sourceBlockId} className={`rounded border p-3 ${blockIsBlocked(block) ? 'border-[#F59E0B] bg-[#FFFBEB]' : 'border-[#E7E2D8] bg-white'}`}>
               <div className="flex flex-wrap justify-between gap-2"><code className="font-mono-tabular text-xs text-[#57534E]">{block.sourceBlockId} · sıralama {block.orderIndex + 1}</code><span className="text-xs font-medium text-[#57534E]">{blockIsBlocked(block) ? 'Engelli: desteklenmiyor/inceleme gerekli' : 'Kaynak korunuyor'}</span></div>
               <p className="mt-2 whitespace-pre-wrap break-words text-sm text-[#1C1917]">{block.text || '(Boş kaynak bloğu)'}</p>
@@ -285,10 +285,10 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
         <section className={`${panelClass} space-y-3 p-4`} aria-labelledby="composer-review-heading">
           <h3 id="composer-review-heading" className="flex items-center gap-2 text-sm font-semibold text-[#1C1917]"><ShieldCheck className="h-4 w-4 text-[#9A3412]" />3. Tam teklif incelemesi</h3>
           <p className="rounded border border-[#E7E2D8] bg-white p-3 text-sm leading-6 text-[#57534E]">{mode === 'single' ? 'Tek makale taslağı' : 'Sayı düzeyinde çoklu makale taslağı'} · plan sürümü {plan.version} · {selectedArticles.length} makale. Her blok aşağıda hedef Story ve mevcut stilleriyle listelenir.</p>
-          <div className="max-h-[34rem] space-y-3 overflow-y-auto" aria-label="Tüm blok ve stil eşlemeleri">
+          <div className="max-h-[34rem] space-y-3 overflow-y-auto" aria-label="Tüm blok ve stil eşlemeleri" tabIndex={0}>
             {articleReadiness.map(({ article, blocks, articleMappings, targetStoryId, ready, blockedCount: blocked }) => <article key={article.articleId} className="rounded border border-[#E7E2D8] bg-white p-3">
               <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-semibold text-[#1C1917]">{article.title}</h4><span className={`text-xs font-semibold ${ready ? 'text-[#15803D]' : 'text-[#9A3412]'}`}>{ready ? 'Eşleme hazır' : `${blocked} engelli blok / eksik eşleme`}</span></div>
-              <p className="mt-1 break-all text-xs text-[#78716C]">DOCX {article.sourceFileId} · SHA-256 {article.sourceSha256} · hedef Story <code className="font-mono-tabular">{targetStoryId || 'seçilmedi'}</code></p>
+              <p className="mt-1 break-all text-xs text-[#625C56]">DOCX {article.sourceFileId} · SHA-256 {article.sourceSha256} · hedef Story <code className="font-mono-tabular">{targetStoryId || 'seçilmedi'}</code></p>
               <ol className="mt-2 space-y-2">{blocks.map((block) => {
                 const mapping = articleMappings.find((item) => item?.sourceBlockId === block.sourceBlockId);
                 const story = activeStories.find((item) => item.storyId === mapping?.storyId);
@@ -321,7 +321,7 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
           {statusIsSuccess && structuralDownloadUrl && <a className="inline-flex items-center gap-2 rounded border border-[#D6CEBE] bg-white px-3 py-2 text-sm font-medium text-[#1C1917] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]" href={structuralDownloadUrl} download><Download className="h-4 w-4" />Tek IDML çıktısını indir</a>}
           {statusIsSuccess && qcDownloadUrl && <a className="ml-2 inline-flex items-center gap-2 rounded border border-[#D6CEBE] bg-white px-3 py-2 text-sm font-medium text-[#1C1917] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]" href={qcDownloadUrl} download>Tek QC raporunu indir</a>}
           {statusIsSuccess && nativeDownloadUrl && <a className="ml-2 inline-flex items-center gap-2 rounded border border-[#D6CEBE] bg-white px-3 py-2 text-sm font-medium text-[#1C1917] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]" href={nativeDownloadUrl} download>Native çıktı indir</a>}
-          {statusIsSuccess && !nativeDownloadUrl && <p className="text-xs text-[#78716C]">Native InDesign renderı: NOT TESTED. İndirilebilir dosya yaklaşık yapısal IDML taslağıdır.</p>}
+          {statusIsSuccess && !nativeDownloadUrl && <p className="text-xs text-[#625C56]">Native InDesign renderı: NOT TESTED. İndirilebilir dosya yaklaşık yapısal IDML taslağıdır.</p>}
         </section>
       </div>
     </section>
