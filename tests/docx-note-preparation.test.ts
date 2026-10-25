@@ -74,7 +74,10 @@ test('note references in table rows sort numerically rather than by row path tex
   const makeRow = (rowOrder: number) => {
     const row = structuredClone(template);
     row.sourceOrder = rowOrder;
-    row.cells[0].contents[0].paragraph.noteReferences = [{
+    const item = row.cells[0].contents[0];
+    assert.equal(item.kind, 'paragraph');
+    if (item.kind !== 'paragraph') throw new Error('Synthetic table row must contain a paragraph');
+    item.paragraph.noteReferences = [{
       kind: 'footnote', noteId: '7', startUtf16: 0, endUtf16: 0,
       sourcePath: `${tableBlock.sourcePath}/tr[${rowOrder}]/tc[0]/p[0]`,
     }];
