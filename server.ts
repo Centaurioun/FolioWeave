@@ -43,6 +43,7 @@ import { NativeDerivativeMaterializer } from './src/server/native-derivative-mat
 import { TrustedNativeCatalog } from './src/server/trusted-native-catalog.ts';
 import { runSyntheticReadinessWorker } from './packages/native-bridge/src/synthetic-readiness-worker.ts';
 import { NativeHostChannelService, MAX_CHANNEL_REPORT_BYTES } from './src/server/native-channel-service.ts';
+import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
 import { isLoopbackHostAndOrigin } from './src/server/strict-json-object.ts';
 import { isSafeLocalMutationRequest } from './src/server/request-origin.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
@@ -72,6 +73,7 @@ export interface AppServerOptions {
   readinessSnapshotLookup?: typeof projectRepository.getWorkspaceSnapshot;
   projectRepository?: ProjectRepository;
   now?: () => number;
+  nativeDiscoveryEnabled?: boolean;
 }
 
 function getDefaultDataRoot(): string {
@@ -206,6 +208,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
     materializationWorkspace,
     now: options.now,
   });
+  const nativeDiscovery = new NativeDiscoverySessionStore(path.join(dataRoot, 'native-discovery-v1', 'journal.json'), {
+    now: options.now,
+    enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
+  });
+  await nativeDiscovery.load();
   const issueCompositionService = new IssueCompositionService({
     repository: {
       resolve: (request) => {
@@ -285,8 +292,72 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return res.status(409).json({ error: 'NATIVE_CHANNEL_REPORT_REFUSED', reason: 'channel-session-unavailable', ...disabled });
     }
   });
+  const discoveryDisabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false } as const;
+  const discoveryEndpointOrigin = 'http://127.0.0.1:3000';
+  const isDiscoveryRequest = (req: express.Request): boolean => req.get('host') === '127.0.0.1:3000' &&
+    req.get('origin') === discoveryEndpointOrigin && req.get('sec-fetch-site') === 'same-origin';
+  app.options('/api/native-discovery/report', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(405).json({ error: 'NATIVE_DISCOVERY_PREFLIGHT_NOT_SUPPORTED', ...discoveryDisabled });
+  });
+  app.post('/api/native-discovery/report', (req, res, next) => {
+    express.raw({ type: 'application/json', limit: 8 * 1024 })(req, res, (error) => {
+      if (!error) return next();
+      if (!isDiscoveryRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_HOST_ORIGIN_REQUIRED', ...discoveryDisabled });
+      const bearer = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.get('authorization') ?? '')?.[1];
+      const code = typeof error === 'object' && error !== null ? (error as { type?: unknown }).type : undefined;
+      const uncertain = code === 'request.aborted' || code === 'request.size.invalid';
+      void nativeDiscovery.rejectInput(bearer, uncertain, req.ip || 'loopback')
+        .finally(() => res.status(code === 'entity.too.large' ? 413 : 400).json({ error: 'NATIVE_DISCOVERY_REPORT_REFUSED', reason: uncertain ? 'discovery-outcome-uncertain' : 'discovery-report-invalid', ...discoveryDisabled }));
+    });
+  }, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isDiscoveryRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_HOST_ORIGIN_REQUIRED', ...discoveryDisabled });
+    const bearer = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.get('authorization') ?? '')?.[1];
+    if (!req.is('application/json')) {
+      await nativeDiscovery.rejectInput(bearer, false, req.ip || 'loopback');
+      return res.status(415).json({ error: 'NATIVE_DISCOVERY_JSON_REQUIRED', ...discoveryDisabled });
+    }
+    const raw = Buffer.isBuffer(req.body) ? req.body as Buffer : Buffer.alloc(0);
+    const result = await nativeDiscovery.accept(bearer, raw, req.ip || 'loopback');
+    return result.status === 'accepted-untrusted' ? res.status(200).json({ ...result, transportObserved: true, hostVersionEvidence: 'CLAIMED', nativeDocumentInspection: 'NOT PERFORMED', nativeProof: 'NOT AVAILABLE' })
+      : res.status(409).json({ error: 'NATIVE_DISCOVERY_REPORT_REFUSED', reason: result.reason, ...discoveryDisabled });
+  });
   app.use(express.json({ limit: '5mb' }));
-
+  app.post('/api/native-discovery/activation', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isDiscoveryRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...discoveryDisabled });
+    if (process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY !== '1' && options.nativeDiscoveryEnabled !== true) return res.status(403).json({ error: 'NATIVE_DISCOVERY_DISABLED', ...discoveryDisabled });
+    const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
+    if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...discoveryDisabled });
+    const keys = ['expectedHostVersion', 'expectedUxpVersion', 'confirmZeroDocumentDiscovery'];
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length !== keys.length ||
+      Object.keys(req.body).some((key) => !keys.includes(key)) || typeof req.body.expectedHostVersion !== 'string' ||
+      typeof req.body.expectedUxpVersion !== 'string' || req.body.confirmZeroDocumentDiscovery !== true) {
+      return res.status(400).json({ error: 'EXPLICIT_ZERO_DOCUMENT_DISCOVERY_CONFIRMATION_REQUIRED', ...discoveryDisabled });
+    }
+    try {
+      const ticket = await nativeDiscovery.activate(req.body.expectedHostVersion, req.body.expectedUxpVersion);
+      return res.status(201).json({ ticket, classification: 'uxp-transport-discovery-untrusted-v1', transportStatus: 'not-observed',
+        hostVersionEvidence: 'CLAIMED', nativeDocumentInspection: 'NOT PERFORMED', nativeProof: 'NOT AVAILABLE', ...discoveryDisabled });
+    } catch { return res.status(409).json({ error: 'NATIVE_DISCOVERY_ACTIVATION_REFUSED', ...discoveryDisabled }); }
+  });
+  app.post('/api/native-discovery/sessions/:sessionId/revoke', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isDiscoveryRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...discoveryDisabled });
+    if (!localPairing.authenticate(getCookie(req, 'folio_local_session'))) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...discoveryDisabled });
+    const revoked = await nativeDiscovery.revoke(req.params.sessionId);
+    return revoked ? res.json({ revoked: true, ...discoveryDisabled }) : res.status(409).json({ error: 'NATIVE_DISCOVERY_SESSION_NOT_REVOCABLE', ...discoveryDisabled });
+  });
+  app.get('/api/native-discovery/sessions/:sessionId', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.get('host') !== '127.0.0.1:3000' || req.get('origin') !== discoveryEndpointOrigin) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...discoveryDisabled });
+    if (!localPairing.authenticate(getCookie(req, 'folio_local_session'))) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...discoveryDisabled });
+    const status = await nativeDiscovery.status(req.params.sessionId);
+    return status ? res.json({ session: status, transportStatus: status.state === 'accepted-untrusted' ? 'observed' : 'not-observed',
+      hostVersionEvidence: 'CLAIMED', nativeDocumentInspection: 'NOT PERFORMED', nativeProof: 'NOT AVAILABLE', ...discoveryDisabled })
+      : res.status(404).json({ error: 'NATIVE_DISCOVERY_SESSION_NOT_FOUND', ...discoveryDisabled });
+  });
   const channelIssueAttempts = new Map<string, { startedAt: number; count: number }>();
   app.post('/api/native-channel/pilot-activation', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');

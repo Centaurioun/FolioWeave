@@ -1,0 +1,10 @@
+{
+  "manifestVersion": 5,
+  "id": "com.folioweave.native-host-discovery-candidate",
+  "name": "FolioWeave Zero-Document Host Discovery Candidate",
+  "version": "0.1.0",
+  "main": "index.html",
+  "host": { "app": "ID", "minVersion": "18.5.0" },
+  "entrypoints": [{ "type": "panel", "id": "hostDiscoveryPanel", "label": { "default": "Host Transport Discovery" } }],
+  "requiredPermissions": { "network": { "domains": ["http://127.0.0.1:3000"] } }
+}
