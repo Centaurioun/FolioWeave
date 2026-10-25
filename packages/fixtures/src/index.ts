@@ -26,7 +26,8 @@ export type SyntheticDocxVariant =
   | 'plain-article'
   | 'simple-article'
   | 'complex-article'
-  | 'revisions-and-formatting';
+  | 'revisions-and-formatting'
+  | 'fidelity-ledger';
 
 export async function buildSyntheticIdmlBuffer(
   variant: SyntheticIdmlVariant
@@ -642,6 +643,37 @@ export async function buildSyntheticDocxBuffer(
   </w:body>
 </w:document>`
     );
+  } else if (variant === 'fidelity-ledger') {
+    zip.file('word/_rels/document.xml.rels', `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.test/kent" TargetMode="External"/>
+  <Relationship Id="rIdPic" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/kapak.png"/>
+</Relationships>`);
+    zip.file('word/media/kapak.png', Buffer.from('synthetic-image-bytes'));
+    zip.file('word/footnotes.xml', `<?xml version="1.0" encoding="UTF-8"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:id="7"><w:p><w:r><w:t>İstanbul dipnotu.</w:t></w:r></w:p></w:footnote>
+  <w:footnote w:id="88"><w:p><w:r><w:t>Bağlantısız dipnot.</w:t></w:r></w:p></w:footnote>
+</w:footnotes>`);
+    zip.file('word/endnotes.xml', `<?xml version="1.0" encoding="UTF-8"?>
+<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:endnote w:id="3"><w:p><w:r><w:t>Sonnot kaydı.</w:t></w:r></w:p></w:endnote>
+</w:endnotes>`);
+    zip.file('word/header1.xml', `<?xml version="1.0" encoding="UTF-8"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Üstbilgi metni</w:t></w:r><w:del w:id="8"><w:r><w:delText>silinen üstbilgi</w:delText></w:r></w:del></w:p></w:hdr>`);
+    zip.file('word/document.xml', `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t xml:space="preserve">  ŞİİR: Iğdır’da </w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>İstanbul 👋</w:t></w:r><w:r><w:tab/><w:br/><w:t>  son</w:t></w:r><w:r><w:footnoteReference w:id="7"/><w:endnoteReference w:id="3"/></w:r></w:p>
+    <w:p><w:hyperlink r:id="rIdLink"><w:r><w:rPr><w:b/></w:rPr><w:t>Bağlantı metni</w:t></w:r></w:hyperlink></w:p>
+    <w:p><w:ins w:id="1" w:author="Editör" w:date="2026-10-25T10:00:00Z"><w:r><w:t>eklendi</w:t></w:r></w:ins><w:del w:id="2" w:author="Editör"><w:r><w:delText>silindi</w:delText></w:r></w:del></w:p>
+    <w:p><w:r><w:drawing><a:blip r:embed="rIdPic"/></w:drawing><w:t>Şekil 1: Görsel altı.</w:t></w:r></w:p>
+    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Hücre A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Hücre B</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Satır 2</w:t></w:r></w:p></w:tc><w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>İç içe</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:ins w:id="4" w:author="Editör"><w:r><w:t>tablo eki</w:t></w:r></w:ins><w:r><w:footnoteReference w:id="7"/><w:drawing><a:blip r:embed="rIdPic"/></w:drawing></w:r></w:p></w:tc></w:tr></w:tbl>
+    <w:p/>
+    <w:p><w:r><w:object><w:control><w:t>Nesne içindeki kaynak metni</w:t></w:control></w:object></w:r></w:p>
+    <w:p><w:r><w:sym w:font="Wingdings" w:char="0041"/><w:softHyphen/><w:noBreakHyphen/><w:tab/></w:r></w:p>
+  </w:body>
+</w:document>`);
   } else {
     // complex-article: interview + table + footnote + embedded drawing reference
     zip.file(
