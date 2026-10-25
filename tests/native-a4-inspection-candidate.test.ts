@@ -105,3 +105,12 @@ test('wrong identity, ambiguous or modified documents, and malformed targets fai
   malformedTarget.click();
   assert.equal(malformedTarget.elements.report.value, '');
 });
+
+test('extracts the exact native path when the DOM fullName is a UXP File entry', () => {
+  const target = validTarget();
+  const context = setup([syntheticDocument({ fullName: { nativePath: target.expectedPath } })], target);
+  context.click();
+  const report = JSON.parse(context.elements.report.value);
+  assert.equal(report.document.fullName, target.expectedPath);
+  assert.equal(report.document.filePath, target.expectedPath);
+});

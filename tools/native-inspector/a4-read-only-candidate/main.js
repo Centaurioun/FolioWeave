@@ -15,6 +15,12 @@ function text(value) {
   return value.slice(0, MAX_TEXT);
 }
 
+function nativePath(value) {
+  if (typeof value === 'string') return text(value);
+  if (value && typeof value === 'object' && typeof value.nativePath === 'string') return text(value.nativePath);
+  return null;
+}
+
 function numericId(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? String(value) : null;
 }
@@ -62,7 +68,7 @@ function inspect(target) {
   if (!docs || docs.length !== 1) throw new Error('document-count-must-equal-one');
   const doc = docs.item(0);
   const id = numericId(doc && doc.id);
-  const fullName = text(doc && doc.fullName);
+  const fullName = nativePath(doc && doc.fullName);
   const filePath = text(doc && doc.filePath);
   if (id === null || id !== target.expectedNativeDocumentId || fullName !== target.expectedPath || filePath !== target.expectedPath || doc.saved !== true || doc.modified !== false) throw new Error('exact-saved-unmodified-document-identity-required');
 
