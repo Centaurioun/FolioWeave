@@ -1,0 +1,54 @@
+{
+  "schemaVersion": "1.0.0",
+  "provenance": "synthetic",
+  "requestedCapabilities": ["inspect-geometry", "inspect-stories", "inspect-styles", "inspect-fonts", "inspect-links", "inspect-master-overrides"],
+  "capabilityCoverage": [
+    { "capability": "inspect-fonts", "status": "complete", "observedCount": 2, "totalCount": 2 },
+    { "capability": "inspect-links", "status": "complete", "observedCount": 1, "totalCount": 1 },
+    { "capability": "inspect-master-overrides", "status": "complete", "observedCount": 1, "totalCount": 1 }
+  ],
+  "fieldAvailability": [
+    { "fieldId": "font.family", "recordId": "font-synthetic-001", "status": "measured" },
+    { "fieldId": "font.postScriptName", "recordId": "font-synthetic-001", "status": "measured" },
+    { "fieldId": "font.availability", "recordId": "font-synthetic-001", "status": "measured" },
+    { "fieldId": "font.family", "recordId": "font-synthetic-002", "status": "unknown", "reason": "Synthetic fixture leaves this field unmeasured." },
+    { "fieldId": "font.postScriptName", "recordId": "font-synthetic-002", "status": "not-measured", "reason": "Synthetic fixture leaves this field unmeasured." },
+    { "fieldId": "font.availability", "recordId": "font-synthetic-002", "status": "unknown", "reason": "Synthetic fixture leaves this field unmeasured." },
+    { "fieldId": "link.state", "recordId": "link-synthetic-001", "status": "measured" },
+    { "fieldId": "masterOverride.masterItemId", "recordId": "object-synthetic-002", "status": "not-measured", "reason": "Synthetic fixture does not model master-item identity." },
+    { "fieldId": "masterOverride.masterPageId", "recordId": "object-synthetic-002", "status": "not-measured", "reason": "Synthetic fixture does not model master-page identity." },
+    { "fieldId": "masterOverride.state", "recordId": "object-synthetic-002", "status": "unknown", "reason": "Synthetic fixture does not model master override state." }
+  ],
+  "fonts": [
+    {
+      "id": "font-synthetic-001",
+      "frameId": "frame-synthetic-001",
+      "family": { "status": "measured", "value": "Synthetic Serif" },
+      "postScriptName": { "status": "measured", "value": "SyntheticSerif-Regular" },
+      "availability": "available"
+    },
+    {
+      "id": "font-synthetic-002",
+      "frameId": "frame-synthetic-002",
+      "family": { "status": "unknown" },
+      "postScriptName": { "status": "not-measured" },
+      "availability": "unknown"
+    }
+  ],
+  "links": [
+    {
+      "id": "link-synthetic-001",
+      "objectId": "object-synthetic-001",
+      "resourceKind": "placed-image",
+      "state": "missing"
+    }
+  ],
+  "masterOverrides": [
+    {
+      "objectId": "object-synthetic-002",
+      "masterItemId": { "status": "not-measured" },
+      "masterPageId": { "status": "not-measured" },
+      "state": "unknown"
+    }
+  ]
+}
