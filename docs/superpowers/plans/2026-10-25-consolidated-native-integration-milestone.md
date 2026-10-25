@@ -1,6 +1,6 @@
 # Consolidated Native Integration Milestone — Implementation Plan
 
-**Status:** Offline implementation complete; final independent review and hosted checks pending.
+**Status:** Offline implementation and independent review complete; latest hosted checks are tracked against the current PR head.
 **Baseline:** `cccdfe5a0a33abebcc3d82f0aaf78021f21bccd4`.
 **Scope authority:** `/goal` objective supplied for this milestone and repository `AGENTS.md`.
 

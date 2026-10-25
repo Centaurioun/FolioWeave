@@ -44,7 +44,7 @@ Dependencies were installed only inside the isolated worktree from the frozen `b
 | Focused Stage 0/Stage 1/A4 set | **59 passed, 0 failed** before final integrated run; later full run includes all additions |
 | Independent code review | **No remaining actionable findings** after the A4 response-bound correction |
 | Codex Security diff scan | **0 reportable findings** across `packages/contracts/src/index.ts`, `packages/renderer-contracts/src/native-inspection.ts`, `server.ts`, `src/server/native-discovery-session.ts`; tests/docs and runtime behavior were outside this scanner's source inventory |
-| Hosted final-head CI and GitGuardian | Pending PR publication; report only after checks finish |
+| Hosted CI and GitGuardian | Both Actions runs and GitGuardian passed on code head `1091ec3395e954b2d56947e493d8199667266c17`; GitGuardian reported no secrets. The current PR head is authoritative after any follow-up commit. |
 | Adobe InDesign/UXP runtime, live Origin/Fetch Metadata/CORS, native measurements | **Not run / NOT MEASURED** |
 
 Git privacy checks matched `.local/`, `.venv/`, `/venv/`, `/env/`, `node_modules/` and `dist/` to ignore rules; `git ls-files .local` returned no tracked files. No private manuscripts, native documents, licensed fonts, credentials, tickets or private evidence are included in the change set.
@@ -90,4 +90,4 @@ The one-session packet deliberately excludes Stage 1 import/save and A4 inspecti
 
 ## Revision and publication
 
-The PR head is the candidate revision. Local checks in this report are separate from hosted checks. Read final-head CI and GitGuardian from the attached PR before owner review; no automatic merge is authorized or performed.
+The current PR head is the candidate revision. Local checks in this report are separate from hosted checks. Recheck the attached PR's latest Actions and GitGuardian statuses after any follow-up commit; no automatic merge is authorized or performed.

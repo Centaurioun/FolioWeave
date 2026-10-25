@@ -2,7 +2,7 @@
 
 **Status:** Ready for owner review; **does not itself authorize execution**.
 **Review baseline:** `cccdfe5a0a33abebcc3d82f0aaf78021f21bccd4`.
-**Requested offline candidate:** final PR head to be recorded after publication.
+**Requested offline candidate:** current head of the attached PR; recompute every listed source hash at session time.
 **Current disposition:** Stage 0 live transport **NO-GO pending owner approval and runtime tuple**; Stage 1 live identity **NO-GO**; A4 native metadata **NO-GO**.
 
 This packet collects the exact offline candidate, allowed action, evidence limits, operator steps, stop rules, and owner decisions needed for a later single controlled UXP transport session. It does not authorize that session. Do not start InDesign or UXP, activate a ticket, open a document, or perform any Adobe action under the offline milestone.
