@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ProjectRepository } from '../src/server/repository.ts';
-import { createLocalBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
+import { acquireLocalDataLease, createLocalBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 
 async function tempRoot(prefix: string) {
@@ -106,6 +106,36 @@ test('restore refuses symlinked backup payloads and symlinked destination roots'
   const alias = path.join(root, 'destination-alias');
   await symlink(outside, alias);
   await assert.rejects(restoreLocalBackup(backupPath, alias), /symlink|unsafe|already exist/i);
+});
+
+test('legacy restore preserves a shared parent mode and uses the configured data-root lease for projects-v1', async (t) => {
+  const root = await tempRoot('folioweave-backup-lease-parent-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const backupPath = path.join(root, 'backup');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  await createLocalBackup(sourceRoot, backupPath);
+
+  const sharedParent = path.join(root, 'shared-parent');
+  await mkdir(sharedParent);
+  await chmod(sharedParent, 0o755);
+  await restoreLocalBackup(backupPath, path.join(sharedParent, 'restored-workspace'));
+  assert.equal((await lstat(sharedParent)).mode & 0o777, 0o755);
+
+  const dataRoot = path.join(root, 'application-data');
+  await mkdir(dataRoot, { mode: 0o700 });
+  const priorDataDir = process.env.FOLIOWEAVE_DATA_DIR;
+  process.env.FOLIOWEAVE_DATA_DIR = dataRoot;
+  try {
+    const activeServerLease = await acquireLocalDataLease(dataRoot);
+    await assert.rejects(restoreLocalBackup(backupPath, path.join(dataRoot, 'projects-v1')), /lease|in use|offline/i);
+    await activeServerLease.release();
+    assert.equal((await lstat(dataRoot)).mode & 0o777, 0o700);
+  } finally {
+    if (priorDataDir === undefined) delete process.env.FOLIOWEAVE_DATA_DIR;
+    else process.env.FOLIOWEAVE_DATA_DIR = priorDataDir;
+  }
 });
 
 test('backup enforces configured byte bounds and rejects insecure source roots', async (t) => {

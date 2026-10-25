@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, unlinkSync, writeSync } from 'node:fs';
 import type { Stats } from 'node:fs';
+import { homedir } from 'node:os';
 import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
@@ -79,7 +80,7 @@ export interface LocalDataLease {
  * CLI. Existing locks are never reclaimed automatically: after an unclean exit the
  * owner must inspect the PID/process and remove the stale lock deliberately.
  */
-export async function acquireLocalDataLease(dataRoot: string, options: { createRoot?: boolean } = {}): Promise<LocalDataLease> {
+export async function acquireLocalDataLease(dataRoot: string, options: { createRoot?: boolean; adjustRootPermissions?: boolean } = {}): Promise<LocalDataLease> {
   const root = requireAbsolute(dataRoot, 'data root');
   const parent = await realpath(dirname(root));
   const canonicalRoot = join(parent, basename(root));
@@ -93,7 +94,7 @@ export async function acquireLocalDataLease(dataRoot: string, options: { createR
   if (rootStat && (!rootStat.isDirectory() || rootStat.isSymbolicLink() || !ownedByCurrentUser(rootStat.uid))) {
     throw new Error('Data root lease requires an owned, non-symlink directory');
   }
-  if (rootStat && (rootStat.mode & 0o077) !== 0) await chmod(canonicalRoot, 0o700);
+  if (options.adjustRootPermissions !== false && rootStat && (rootStat.mode & 0o077) !== 0) await chmod(canonicalRoot, 0o700);
   const lockPath = join(parent, `.${basename(canonicalRoot)}.folioweave-active.lock`);
   let fd: number;
   try { fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600); }
@@ -283,7 +284,13 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
 
 export async function restoreLocalBackup(backupRoot: string, destination: string, options: LocalBackupOptions = {}): Promise<LocalBackupResult> {
   const target = requireAbsolute(destination, 'restore destination');
-  const lease = await acquireLocalDataLease(dirname(target));
+  // A legacy workspace may be restored beneath an arbitrary user-selected parent.
+  // projects-v1 under the configured application root shares the server's lease;
+  // neither path selection ever tightens caller-owned directory permissions.
+  const configuredDataRoot = resolve(process.env.FOLIOWEAVE_DATA_DIR || join(homedir(), '.local', 'share', 'folioweave'));
+  const isConfiguredProjectsStore = basename(target) === 'projects-v1' && dirname(target) === configuredDataRoot;
+  const leaseRoot = isConfiguredProjectsStore ? configuredDataRoot : dirname(target);
+  const lease = await acquireLocalDataLease(leaseRoot, { adjustRootPermissions: false });
   try { return await restoreLocalBackupUnlocked(backupRoot, destination, options); }
   finally { await lease.release(); }
 }
