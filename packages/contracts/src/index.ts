@@ -934,6 +934,20 @@ export const IdmlInddLineageFileSnapshotSchema = z.object({
   capturedAt: z.string().datetime(),
 }).strict();
 
+export const IdmlInddLineageApprovalScopeSchema = z.object({
+  projectId: LineageIdSchema,
+  documentId: LineageIdSchema,
+  sourceSha256: LineageSha256Schema,
+  documentFingerprint: z.string().min(1).max(512),
+  operationDigest: LineageSha256Schema,
+  planId: LineageIdSchema,
+  planVersion: z.number().int().positive().max(1_000_000),
+  capabilities: z.array(z.string().min(1).max(128)).min(1).max(64)
+    .refine((values) => new Set(values).size === values.length),
+  idmlInddLineageScopeDigest: LineageSha256Schema,
+}).strict();
+export type IdmlInddLineageApprovalScope = z.infer<typeof IdmlInddLineageApprovalScopeSchema>;
+
 export const IdmlInddLineageRecordSchema = z.object({
   schemaVersion: z.literal(1),
   classification: z.literal('idml-to-indd-lineage-host-reported-untrusted-v1'),
@@ -942,6 +956,8 @@ export const IdmlInddLineageRecordSchema = z.object({
   approval: z.object({
     approvalId: LineageIdSchema,
     actorId: LineageIdSchema,
+    scope: IdmlInddLineageApprovalScopeSchema,
+    approvalScopeDigest: LineageSha256Schema,
     scopeDigest: LineageSha256Schema,
     approvedAt: z.string().datetime(),
     expiresAt: z.string().datetime(),

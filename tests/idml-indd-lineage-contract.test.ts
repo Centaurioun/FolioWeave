@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { IdmlInddLineageRecordSchema } from '../packages/contracts/src/index.ts';
-import { idmlInddLineageScopeDigest, evaluateIdmlInddLineage } from '../packages/native-bridge/src/idml-indd-lineage.ts';
+import { idmlInddLineageApprovalScopeDigest, idmlInddLineageScopeDigest, evaluateIdmlInddLineage } from '../packages/native-bridge/src/idml-indd-lineage.ts';
 
 const now = Date.parse('2026-10-25T12:00:00.000Z');
 const sha = (letter: string) => letter.repeat(64);
@@ -22,13 +22,21 @@ function snapshot(path: string, hash: string, sizeBytes: number, device: number,
   return { path, sha256: hash, sizeBytes, device, inode, linkCount: 1 as const, capturedAt };
 }
 
+const approvalScope = {
+  projectId: scope.projectId, documentId: 'document-1', sourceSha256: scope.sourceSha256,
+  documentFingerprint: 'fingerprint-1', operationDigest: scope.operationDigest,
+  planId: scope.issuePlanId, planVersion: scope.issuePlanVersion, capabilities: ['native-export'],
+  idmlInddLineageScopeDigest: idmlInddLineageScopeDigest(scope),
+};
+
 const record = {
   schemaVersion: 1 as const,
   classification: 'idml-to-indd-lineage-host-reported-untrusted-v1' as const,
   jobId: 'job-1',
   scope,
   approval: {
-    approvalId: 'approval-1', actorId: 'owner-1', scopeDigest: '',
+    approvalId: 'approval-1', actorId: 'owner-1', scope: approvalScope,
+    approvalScopeDigest: idmlInddLineageApprovalScopeDigest(approvalScope), scopeDigest: '',
     approvedAt: '2026-10-25T11:59:00.000Z', expiresAt: '2026-10-25T12:05:00.000Z', consumedAt: '2026-10-25T11:59:30.000Z',
   },
   startedAt: '2026-10-25T11:59:40.000Z',

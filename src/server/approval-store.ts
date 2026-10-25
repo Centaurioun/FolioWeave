@@ -26,6 +26,15 @@ export interface ApprovalRecord {
   consumedAt: string | null;
 }
 
+export interface ConsumedLineageApprovalExpectation {
+  approvalId: string;
+  actorId: string;
+  approvedAt: string;
+  expiresAt: string;
+  consumedAt: string;
+  scope: ApprovalScope;
+}
+
 interface ApprovalFile {
   schemaVersion: 1;
   records: ApprovalRecord[];
@@ -230,6 +239,28 @@ export class LocalApprovalStore {
       if (Date.parse(record.expiresAt) <= this.now()) return false;
       if (record.revokedAt || record.consumedAt) return false;
       return true;
+    });
+  }
+
+  /** Confirms lineage claims against the persisted, already-consumed approval event. */
+  async verifyConsumedLineageApproval(expected: ConsumedLineageApprovalExpectation): Promise<boolean> {
+    return this.serialized(async () => {
+      if (!expected || typeof expected !== 'object' || !expected.scope || typeof expected.scope !== 'object' ||
+          !Object.hasOwn(expected.scope, LINEAGE_SCOPE_KEY)) return false;
+      let expectedScope: ApprovalScope;
+      try { expectedScope = validateScope(expected.scope); } catch { return false; }
+      for (const value of [expected.approvalId, expected.actorId]) {
+        if (typeof value !== 'string' || !value.trim()) return false;
+      }
+      for (const value of [expected.approvedAt, expected.expiresAt, expected.consumedAt]) {
+        if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) return false;
+      }
+      const record = this.records.find((row) => row.approvalId === expected.approvalId);
+      if (!record || record.actorId !== expected.actorId || record.revokedAt !== null || !record.consumedAt ||
+          record.createdAt !== expected.approvedAt || record.expiresAt !== expected.expiresAt || record.consumedAt !== expected.consumedAt) return false;
+      const consumedAt = Date.parse(record.consumedAt);
+      if (consumedAt < Date.parse(record.createdAt) || consumedAt >= Date.parse(record.expiresAt) || consumedAt > this.now()) return false;
+      return sameScope(record.scope, expectedScope);
     });
   }
 

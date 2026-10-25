@@ -31,4 +31,20 @@ test('approval store preserves legacy scopes and binds optional lineage scope di
   assert.equal(await store.verify(approved.approvalId, scope, 'owner-1'), true);
   assert.equal(await store.verify(approved.approvalId, { ...scope, idmlInddLineageScopeDigest: 'd'.repeat(64) }, 'owner-1'), false);
   assert.equal(await store.verify(approved.approvalId, baseScope, 'owner-1'), false);
+
+  const expected = {
+    approvalId: approved.approvalId, actorId: 'owner-1', approvedAt: approved.createdAt,
+    expiresAt: approved.expiresAt, consumedAt: '2026-10-25T12:00:00.000Z', scope,
+  };
+  assert.equal(await store.verifyConsumedLineageApproval(expected), false, 'an unconsumed approval cannot validate lineage');
+  await store.consume(approved.approvalId, scope, 'owner-1');
+  assert.equal(await store.verifyConsumedLineageApproval(expected), true);
+  assert.equal(await store.verifyConsumedLineageApproval({ ...expected, scope: { ...scope, capabilities: ['inspect-read-only'] } }), false);
+  assert.equal(await store.verifyConsumedLineageApproval({ ...expected, actorId: 'other-owner' }), false);
+  assert.equal(await store.verifyConsumedLineageApproval({ ...expected, consumedAt: '2026-10-25T12:00:01.000Z' }), false);
+  assert.equal(await store.verifyConsumedLineageApproval({ ...expected, scope: { ...scope, idmlInddLineageScopeDigest: 'd'.repeat(64) } }), false);
+  assert.equal(await store.verifyConsumedLineageApproval({ ...expected, scope: { ...scope, documentId: 'other-document' } }), false);
+  assert.equal(await store.verifyConsumedLineageApproval({ ...expected, scope: { ...scope, operationDigest: 'f'.repeat(64) } }), false);
+  assert.equal(await store.verifyConsumedLineageApproval({ ...expected, scope: { ...scope, planVersion: 2 } }), false);
+  assert.equal(await store.verifyConsumedLineageApproval({ ...expected, approvedAt: '2026-10-25T11:59:00.000Z' }), false);
 });
