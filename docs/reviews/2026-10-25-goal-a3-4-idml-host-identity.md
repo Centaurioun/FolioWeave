@@ -6,6 +6,14 @@
 **Branch:** `goal/a3-4-idml-host-identity-2026-10-25`.
 **Scope:** offline source/documentation review and synthetic tests only. No InDesign/UXP launch, installation, loading, document opening, save, export, ticket issue, or real network request.
 
+## Follow-up robustness correction
+
+The candidate now reads `app.documents`, its `length`, and `item(0)` inside the same fail-closed observation boundary as document properties. Missing/unavailable collections, throwing getters/retrieval, invalid document IDs, and unverified document state/path all produce a local refusal status and zero fetch dispatches. The click guard remains consumed, so the candidate cannot retry or reactivate. A document ID is accepted for the bounded claim only when the value is an actual finite safe nonnegative integer; it is still an untrusted claim and does not establish document identity.
+
+**Updated candidate source identity for this follow-up:** `tools/native-inspector/channel-candidate/main.js` SHA-256 `cc6289550b4e2a2bb6461ec9e1bac68aa368918c380b41ae8eb860959ad3a57b`. This digest identifies the current reviewed source file only; it is not evidence of a packaged, installed, or loaded plugin. Any candidate digest recorded for earlier source revisions is historical and must not be used as this revision's identity.
+
+Follow-up synthetic coverage includes throwing document-count and document-retrieval access, missing/null collections, object/Promise/throwing-getter and unsafe numeric IDs, plus a valid numeric-ID control. Focused native-channel tests: **28 passed**. Full `npm test`: **365 passed**. `npm run e2e`: **10 passed**. `npm run lint`, `npm run build`, and `git diff --check`: **passed**. No backend acceptance, source evidence, ticket semantics, Origin/Host policy, proof status, or live-pilot behavior changed.
+
 ## Evidence categories and compatibility facts
 
 ### Documented by Adobe

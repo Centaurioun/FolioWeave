@@ -80,16 +80,20 @@ async function sendOneReport() {
 
   requestStarted = true;
   if (button) button.disabled = true;
-  const count = app.documents.length;
-  if (!Number.isSafeInteger(count) || count !== 1) {
-    status('Exactly one open document is required; no report was sent.');
-    return;
-  }
-  const doc = app.documents.item(0);
+  let documents;
+  let count;
+  let doc;
   let documentClaim;
   try {
+    documents = app && app.documents;
+    if (!documents) throw new Error('document-collection-unavailable');
+    count = documents.length;
+    if (!Number.isSafeInteger(count) || count !== 1) throw new Error('document-count-unverified');
+    doc = documents.item(0);
     if (!doc || typeof doc !== 'object') throw new Error('document-unavailable');
-    const id = boundedText(doc.id);
+    const rawId = doc.id;
+    if (typeof rawId !== 'number' || !Number.isSafeInteger(rawId) || rawId < 0) throw new Error('document-id-unverified');
+    const id = boundedText(rawId);
     const fullName = doc.fullName;
     const filePath = doc.filePath;
     const saved = doc.saved;
