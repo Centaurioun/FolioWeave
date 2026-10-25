@@ -73,6 +73,38 @@ test('strict proof contract distinguishes source, structural, native-produced an
   assert.equal((await evaluateProofAttestation(structural)).classification, 'structural-approximation');
 });
 
+test('derivative identity is conditional on proof classification and source/output linkage stays strict', () => {
+  const sourceOnly = proof({ classification: 'source-proof', nativeDocumentId: undefined, host: null, renderer: null,
+    derivative: undefined, output: { artifactId: 'source-proof-synthetic', sha256: sha('a'), kind: 'source-pdf' },
+    exportPreset: null, audit: null,
+    source: { artifactId: 'source-proof-synthetic', sha256: sha('a'), mediaType: 'application/pdf' },
+    job: null, humanReview: { status: 'not-required' } });
+  assert.equal(NativeProofAttestationSchema.safeParse(sourceOnly).success, true);
+
+  const structuralSourceOnly = proof({ classification: 'structural-approximation', nativeDocumentId: undefined, host: null,
+    job: null, audit: null, renderer: { rendererId: 'structural-svg-renderer', version: '1.0.0' },
+    derivative: undefined, output: { artifactId: 'structural-synthetic', sha256: sha('8'), kind: 'structural-preview' },
+    exportPreset: null, humanReview: { status: 'not-required' } });
+  assert.equal(NativeProofAttestationSchema.safeParse(structuralSourceOnly).success, true);
+
+  const nativeWithoutDerivative = proof({ derivative: undefined });
+  assert.equal(NativeProofAttestationSchema.safeParse(nativeWithoutDerivative).success, false);
+
+  assert.equal(NativeProofAttestationSchema.safeParse({ ...sourceOnly,
+    output: { ...sourceOnly.output, sha256: sha('d') } }).success, false);
+  assert.equal(NativeProofAttestationSchema.safeParse(proof({
+    output: { artifactId: 'output-synthetic', sha256: sha('a'), kind: 'pdf' },
+  })).success, false);
+
+  // Existing records with explicit derivative identity remain readable.
+  const legacySource = proof({ classification: 'source-proof', nativeDocumentId: undefined, host: null, renderer: null,
+    output: { artifactId: 'source-proof-synthetic', sha256: sha('a'), kind: 'source-pdf' }, exportPreset: null, audit: null,
+    source: { artifactId: 'source-proof-synthetic', sha256: sha('a'), mediaType: 'application/pdf' }, job: null,
+    humanReview: { status: 'not-required' } });
+  assert.equal(NativeProofAttestationSchema.safeParse(legacySource).success, true);
+  assert.equal(NativeProofAttestationSchema.safeParse(proof()).success, true);
+});
+
 test('native-produced-unreviewed promotes only with trusted host, artifact, complete audit, preset and output-bound human review', async () => {
   const candidate = proof({ humanReview: { status: 'approved', reviewerId: 'reviewer-synthetic', reviewedAt: '2026-10-25T09:00:00.000Z', reviewedOutputSha256: sha('e') } });
   const blocked = await evaluateProofAttestation(candidate);

@@ -28,7 +28,7 @@ export const NativeProofAttestationSchema = z.object({
   documentId: IdSchema,
   nativeDocumentId: IdSchema.optional(),
   source: ProofArtifactIdentitySchema,
-  derivative: ProofArtifactIdentitySchema,
+  derivative: ProofArtifactIdentitySchema.optional(),
   output: z.object({ artifactId: IdSchema, sha256: Sha256Schema, kind: z.enum(['source-pdf', 'structural-preview', 'pdf', 'indd', 'png']) }).strict(),
   job: z.object({ jobId: IdSchema, requestId: IdSchema, state: z.enum(['succeeded', 'failed', 'unknown-outcome', 'reconciliation-required']) }).strict().nullable(),
   renderer: z.object({ rendererId: IdSchema, version: IdSchema }).strict().nullable(),
@@ -43,7 +43,7 @@ export const NativeProofAttestationSchema = z.object({
     reviewedOutputSha256: Sha256Schema.optional(),
   }).strict(),
 }).strict().superRefine((record, ctx) => {
-  if (record.source.artifactId === record.derivative.artifactId || record.source.sha256 === record.derivative.sha256) {
+  if (record.derivative && (record.source.artifactId === record.derivative.artifactId || record.source.sha256 === record.derivative.sha256)) {
     ctx.addIssue({ code: 'custom', path: ['derivative'], message: 'Source and derivative identities and bytes must be distinct.' });
   }
   if (record.classification === 'source-proof') {
@@ -59,8 +59,10 @@ export const NativeProofAttestationSchema = z.object({
     }
     return;
   }
-  if (record.output.sha256 === record.source.sha256 || record.output.sha256 === record.derivative.sha256 ||
-      record.output.artifactId === record.source.artifactId || record.output.artifactId === record.derivative.artifactId) {
+  if (record.output.sha256 === record.source.sha256 ||
+      (record.derivative !== undefined && record.output.sha256 === record.derivative.sha256) ||
+      record.output.artifactId === record.source.artifactId ||
+      (record.derivative !== undefined && record.output.artifactId === record.derivative.artifactId)) {
     ctx.addIssue({ code: 'custom', path: ['output'], message: 'Generated output must be a new artifact with bytes distinct from source and derivative.' });
   }
   if (record.classification === 'structural-approximation') {
@@ -71,7 +73,7 @@ export const NativeProofAttestationSchema = z.object({
     if (record.output.kind !== 'pdf' && record.output.kind !== 'indd' && record.output.kind !== 'png') {
       ctx.addIssue({ code: 'custom', path: ['output', 'kind'], message: 'Native-produced proof must identify a native output artifact.' });
     }
-    if (record.job === null || record.renderer === null || record.host === null || record.nativeDocumentId === undefined || record.audit === null) {
+    if (record.derivative === undefined || record.job === null || record.renderer === null || record.host === null || record.nativeDocumentId === undefined || record.audit === null) {
       ctx.addIssue({ code: 'custom', path: ['host'], message: 'Native-produced proof requires job, renderer, host, document, and audit identity.' });
     } else {
       if (record.job.state !== 'succeeded') ctx.addIssue({ code: 'custom', path: ['job', 'state'], message: 'Native-produced proof requires a succeeded job; timeout or unknown outcome is not success.' });
