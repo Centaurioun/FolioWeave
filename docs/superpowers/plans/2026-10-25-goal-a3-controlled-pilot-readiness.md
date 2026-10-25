@@ -59,4 +59,4 @@
 - [x] Run the focused synthetic suite, full `npm test`, `npm run lint`, `npm run build`, and `git diff --check`.
 - [x] Inspect tracked/staged privacy scope and verify `.local` remains untracked/ignored.
 - [x] Recompute candidate file SHA-256 values without loading the plugin.
-- [ ] Commit and push the topic branch, create one PR against `main`, and stop before any real Adobe action.
+- [x] Commit and push the topic branch, create one PR against `main`, and stop before any real Adobe action.
