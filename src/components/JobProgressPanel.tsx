@@ -20,7 +20,7 @@ export function JobProgressPanel({
   failureCode?: string;
   warnings?: string[];
 }) {
-  const knownState = state in STATE_LABELS ? state as JobState : null;
+  const knownState = Object.prototype.hasOwnProperty.call(STATE_LABELS, state) ? state as JobState : null;
   const label = knownState ? STATE_LABELS[knownState] : state;
   const recoveryRequired = state === 'unknown-outcome' || state === 'reconciliation-required';
   const failed = state === 'failed';
