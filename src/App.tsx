@@ -28,6 +28,7 @@ import { IdmlInspectorView } from './components/IdmlInspectorView.tsx';
 import { ManuscriptLibraryView } from './components/ManuscriptLibraryView.tsx';
 import { IssuePlannerView } from './components/IssuePlannerView.tsx';
 import { LayoutWorkspaceView } from './components/LayoutWorkspaceView.tsx';
+import type { DesignerWorkspaceSelection } from './components/DesignerContextSummary.tsx';
 import {
   DesignDnaView,
   ExportView,
@@ -120,6 +121,7 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
+  const [designerSelection, setDesignerSelection] = useState<DesignerWorkspaceSelection | null>(null);
   const [aiProposals, setAiProposals] = useState<Record<string, AIArticleProposal>>({});
 
   // UI states
@@ -317,6 +319,26 @@ export default function App() {
     return api.validateEditOperation(payload);
   };
 
+  const openDesignerSelection = (target: DesignerWorkspaceSelection) => {
+    if (!snapshot) return;
+    const file = snapshot.files.find((candidate) => candidate.fileId === target.fileId && candidate.kind === 'idml');
+    const report = snapshot.idmlReports[target.fileId];
+    if (!file || !report) return;
+    const frame = target.frameId ? [...report.textFrames, ...report.imageFrames].find((candidate) => candidate.frameId === target.frameId) : undefined;
+    const spread = target.spreadId ? report.spreads.find((candidate) => candidate.spreadId === target.spreadId) : undefined;
+    if (target.frameId && (!frame || !report.spreads.some((candidate) => candidate.spreadId === frame.spreadId))) return;
+    if (target.spreadId && !spread && !frame) return;
+    const story = target.storyId ? report.stories.find((candidate) => candidate.storyId === target.storyId) : undefined;
+    const article = target.articleId ? snapshot.articles.find((candidate) => candidate.articleId === target.articleId) : undefined;
+    const targetStoryMatches = !frame || ('parentStoryId' in frame && frame.parentStoryId === story?.storyId);
+    const safeStoryId = targetStoryMatches && story?.isActive && story.storyContext === 'document-active' && story.editSafety === 'safe-editable' ? story.storyId : undefined;
+    const matchingSpreadId = frame?.spreadId ?? spread?.spreadId;
+    setDesignerSelection({ fileId: file.fileId, ...(matchingSpreadId ? { spreadId: matchingSpreadId } : {}), ...(frame ? { frameId: frame.frameId } : {}), ...(safeStoryId ? { storyId: safeStoryId } : {}), ...(article ? { articleId: article.articleId } : {}) });
+    if (article) setSelectedArticleId(article.articleId);
+    setSelectedFileId(file.fileId);
+    setActiveNav('mizanpaj-calisma-alani');
+  };
+
   const handleRequestAISuggestion = async (articleId: string) => {
     setIsBusy(true);
     setStatusBanner(null);
@@ -347,6 +369,12 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F7F4EE] text-[#1C1917]">
+      <a
+        href="#main-content"
+        className="absolute left-3 top-3 z-50 -translate-y-[200%] rounded-md bg-white px-3 py-2 text-sm font-medium text-[#1C1917] shadow focus:translate-y-0 focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+      >
+        Ana içeriğe geç
+      </a>
       {/* TOP BAR CONTRACT: 3 Zones separated by gap-8 */}
       <header className="flex items-center justify-between gap-8 px-6 py-3.5 border-b border-[#E7E2D8] bg-[#FBF9F5]">
         {/* Zone 1: Single text element wordmark */}
@@ -364,7 +392,7 @@ export default function App() {
         {/* Zone 2: 5 concise single-line text navigation links */}
         <nav
           aria-label="Üst Hızlı Gezinme"
-          className="hidden md:flex items-center gap-6 text-xs font-medium text-[#57534E]"
+          className="hidden 2xl:flex items-center gap-6 text-xs font-medium text-[#57534E]"
         >
           <button
             type="button"
@@ -433,8 +461,8 @@ export default function App() {
       {/* Main Editorial Workspace Shell: Left Sidebar + Main Viewport */}
       <div className="flex-1 flex flex-col lg:flex-row">
         {/* Left Sidebar (260px on desktop) */}
-        <aside className="w-full lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r border-[#E7E2D8] bg-[#FBF9F5] p-4 flex flex-col justify-between gap-6">
-          <div className="space-y-5">
+        <aside className="w-full lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r border-[#E7E2D8] bg-[#FBF9F5] p-4 flex flex-col justify-between gap-3 lg:gap-6">
+          <div className="space-y-3 lg:space-y-5">
             {/* Project Switcher */}
             <div className="space-y-1.5">
               <label
@@ -463,7 +491,7 @@ export default function App() {
             </div>
 
             {/* 9 Editorial Navigation Items */}
-            <nav aria-label="Ana Çalışma Alanı Bölümleri" className="space-y-1">
+            <nav aria-label="Ana Çalışma Alanı Bölümleri" className="-mx-4 flex gap-1.5 overflow-x-auto px-4 pb-2 lg:mx-0 lg:flex-col lg:overflow-visible lg:px-0 lg:pb-0">
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const isActive = activeNav === item.id;
@@ -472,7 +500,8 @@ export default function App() {
                     key={item.id}
                     type="button"
                     onClick={() => setActiveNav(item.id)}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    aria-current={isActive ? 'page' : undefined}
+                    className={`w-max max-w-[11rem] shrink-0 flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap lg:w-full lg:max-w-none ${
                       isActive
                         ? 'bg-[#1C1917] text-white'
                         : 'text-[#44403C] hover:bg-[#EBE6DF] hover:text-[#1C1917]'
@@ -488,7 +517,7 @@ export default function App() {
           </div>
 
           {/* Honest Environment Capabilities Footer inside Sidebar */}
-          <div className="pt-4 border-t border-[#E7E2D8] space-y-1.5 text-[11px] text-[#57534E] font-mono tabular-nums">
+          <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-3 border-t border-[#E7E2D8] text-[11px] text-[#57534E] font-mono tabular-nums lg:block lg:space-y-1.5 lg:pt-4">
             <div>Faz: A (IDML + DOCX + Plan)</div>
             <div>
               AI Durumu:{' '}
@@ -502,7 +531,7 @@ export default function App() {
         </aside>
 
         {/* Main Content Viewport */}
-        <main className="flex-1 p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6">
+        <main id="main-content" tabIndex={-1} className="flex-1 p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6">
           {/* Prominent Sample Data Separation Banner (Rule 8) */}
           {snapshot?.project.isSampleData && (
             <div className="p-3.5 bg-[#FFFBEB] border border-[#F59E0B] rounded-md flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#92400E]">
@@ -525,7 +554,8 @@ export default function App() {
           {/* Global Status / Error Notification Banner */}
           {statusBanner && (
             <div
-              role="status"
+              role={statusBanner.type === 'error' ? 'alert' : 'status'}
+              aria-live={statusBanner.type === 'error' ? 'assertive' : 'polite'}
               className={`p-3.5 rounded-md border text-xs flex items-center justify-between gap-3 ${
                 statusBanner.type === 'error'
                   ? 'bg-white border-[#DC2626] text-[#DC2626]'
@@ -895,6 +925,7 @@ export default function App() {
               archetypes={snapshot.archetypes}
               idmlReports={snapshot.idmlReports}
               onSavePlan={handleSaveIssuePlan}
+              onOpenLayoutSelection={openDesignerSelection}
               isBusy={isBusy}
             />
           )}
@@ -913,6 +944,8 @@ export default function App() {
               plan={activeIssuePlan ?? undefined}
               issueCompositions={snapshot.issueCompositions}
               onComposeIssue={handleComposeIssue}
+              workspaceSelection={designerSelection}
+              onWorkspaceSelectionChange={setDesignerSelection}
             />
           )}
 
@@ -922,6 +955,7 @@ export default function App() {
               idmlReports={snapshot.idmlReports}
               articles={snapshot.articles}
               plan={activeIssuePlan}
+              onOpenFinding={openDesignerSelection}
             />
           )}
 

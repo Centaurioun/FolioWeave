@@ -19,6 +19,31 @@ import {
 } from '../../packages/contracts/src/index.ts';
 import { HealthResponse } from '../lib/api.ts';
 import { recommendArchetypes } from '../../packages/issue-planner/src/index.ts';
+import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+
+export function resolveFindingWorkspaceSelection(report: IdmlInspectionReport, targetId?: string): DesignerWorkspaceSelection | null {
+  if (!targetId) return null;
+  const frame = report.textFrames.find((candidate) => candidate.frameId === targetId)
+    ?? report.imageFrames.find((candidate) => candidate.frameId === targetId);
+  if (frame) {
+    if (!report.spreads.some((candidate) => candidate.spreadId === frame.spreadId)) return null;
+    const story = report.stories.find((candidate) => candidate.storyId === ('parentStoryId' in frame ? frame.parentStoryId : undefined));
+    return {
+      fileId: report.fileId, spreadId: frame.spreadId, frameId: frame.frameId,
+      ...(story?.isActive && story.storyContext === 'document-active' && story.editSafety === 'safe-editable' ? { storyId: story.storyId } : {}),
+    };
+  }
+  const story = report.stories.find((candidate) => candidate.storyId === targetId);
+  if (story) {
+    const storyFrame = story.referencedByFrameIds.map((frameId) => report.textFrames.find((candidate) => candidate.frameId === frameId)).find(Boolean);
+    if (storyFrame && report.spreads.some((candidate) => candidate.spreadId === storyFrame.spreadId)) return { fileId: report.fileId, spreadId: storyFrame.spreadId, frameId: storyFrame.frameId, ...(story.isActive && story.storyContext === 'document-active' && story.editSafety === 'safe-editable' ? { storyId: story.storyId } : {}) };
+    const storySpreadId = [...story.referencedOnSpreadIds, ...story.referencedOnMasterSpreadIds].find((spreadId) => report.spreads.some((candidate) => candidate.spreadId === spreadId));
+    if (!storySpreadId) return null;
+    return { fileId: report.fileId, spreadId: storySpreadId, ...(story.isActive && story.storyContext === 'document-active' && story.editSafety === 'safe-editable' ? { storyId: story.storyId } : {}) };
+  }
+  const spread = report.spreads.find((candidate) => candidate.spreadId === targetId || candidate.pages.some((page) => page.pageId === targetId));
+  return spread ? { fileId: report.fileId, spreadId: spread.spreadId } : null;
+}
 
 // ---------------------------------------------------------------------------
 // 03. TASARIM DNA'SI VIEW
@@ -227,10 +252,11 @@ export const QualityControlView: React.FC<{
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
   plan: VersionedIssuePlan | null;
-}> = ({ idmlReports, articles, plan }) => {
+  onOpenFinding?: (selection: DesignerWorkspaceSelection) => void;
+}> = ({ idmlReports, articles, plan, onOpenFinding }) => {
   const reportList = Object.values(idmlReports);
   const allFindings = reportList.flatMap((r) =>
-    r.findings.map((f) => ({ ...f, fileName: r.fileName }))
+    r.findings.map((f) => ({ ...f, fileName: r.fileName, report: r }))
   );
   const totalOrphanStories = reportList.reduce((s, r) => s + r.counts.storiesOrphan, 0);
   const totalDocxWarnings = articles.reduce(
@@ -299,11 +325,14 @@ export const QualityControlView: React.FC<{
                     f.severity === 'error' ? 'text-[#DC2626]' : 'text-[#D97706]'
                   }`}
                 />
-                <div>
+                <div className="min-w-0">
                   <div className="font-mono font-semibold text-[#1C1917]">
                     {f.fileName} · [{f.severity.toUpperCase()}] {f.code}
                   </div>
                   <p className="text-[#44403C] mt-0.5">{f.message}</p>
+                  {onOpenFinding && resolveFindingWorkspaceSelection(f.report, f.targetId) && <button type="button" onClick={() => onOpenFinding(resolveFindingWorkspaceSelection(f.report, f.targetId)!)} className="mt-2 rounded border border-[#D6CEBE] px-2 py-1 text-[#9A3412] underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]">
+                    Bulgunun nesnesini mizanpaj alanında aç
+                  </button>}
                 </div>
               </div>
             ))}
