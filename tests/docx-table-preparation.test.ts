@@ -6,7 +6,7 @@ import type { ContentLedgerCell, ContentLedgerTable } from '../packages/docx-cor
 function cell(text: string, sourceOrder = 0, nestedTables: ContentLedgerTable[] = []): ContentLedgerCell {
   return { sourceOrder, text, paragraphs: [], nestedTables,
     contents: [
-      { kind: 'paragraph', sourceOrder: 0, paragraph: { sourceOrder: 0, sourcePath: `p-${sourceOrder}`, styleName: null, text, runs: [], hyperlinks: [], noteReferences: [], media: [], revisions: [], unsupportedConstructs: [] } },
+      { kind: 'paragraph', sourceOrder: 0, paragraph: { sourceOrder: 0, sourcePath: `p-${sourceOrder}`, styleName: null, text, runs: [], hyperlinks: [], fieldReferences: [], noteReferences: [], media: [], revisions: [], unsupportedConstructs: [] } },
       ...nestedTables.map((table, index) => ({ kind: 'table' as const, sourceOrder: index + 1, table })),
     ] };
 }
