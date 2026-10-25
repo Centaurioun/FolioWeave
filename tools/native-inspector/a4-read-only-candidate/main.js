@@ -6,6 +6,7 @@ const { entrypoints, host, versions } = require('uxp');
 const MAX_INPUT_CHARS = 16384;
 const MAX_OUTPUT_CHARS = 256 * 1024;
 const MAX_ITEMS = 5000;
+const MAX_TOTAL_ITEMS = 8000;
 const MAX_TEXT = 256;
 let root = null;
 let inspected = false;
@@ -25,12 +26,16 @@ function numericId(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? String(value) : null;
 }
 
-function collection(value, label) {
+function collection(value, label, budget) {
   if (!value || !Number.isSafeInteger(value.length) || value.length < 0 || value.length > MAX_ITEMS || typeof value.item !== 'function') {
     throw new Error(label + '-collection-unavailable-or-over-limit');
   }
   const rows = [];
-  for (let i = 0; i < value.length; i += 1) rows.push(value.item(i));
+  for (let i = 0; i < value.length; i += 1) {
+    budget.totalItems += 1;
+    if (budget.totalItems > MAX_TOTAL_ITEMS) throw new Error('aggregate-inspection-work-over-limit');
+    rows.push(value.item(i));
+  }
   return rows;
 }
 
@@ -72,12 +77,14 @@ function inspect(target) {
   const filePath = text(doc && doc.filePath);
   if (id === null || id !== target.expectedNativeDocumentId || fullName !== target.expectedPath || filePath !== target.expectedPath || doc.saved !== true || doc.modified !== false) throw new Error('exact-saved-unmodified-document-identity-required');
 
-  const spreads = collection(doc.spreads, 'spread');
-  const pages = collection(doc.pages, 'page');
-  const frames = collection(doc.textFrames, 'text-frame');
-  const stories = collection(doc.stories, 'story');
-  const paragraphStyles = collection(doc.paragraphStyles, 'paragraph-style');
-  const characterStyles = collection(doc.characterStyles, 'character-style');
+  const budget = { totalItems: 0 };
+  const spreads = collection(doc.spreads, 'spread', budget);
+  const pages = collection(doc.pages, 'page', budget);
+  const frames = collection(doc.textFrames, 'text-frame', budget);
+  const stories = collection(doc.stories, 'story', budget);
+  const paragraphStyles = collection(doc.paragraphStyles, 'paragraph-style', budget);
+  const characterStyles = collection(doc.characterStyles, 'character-style', budget);
+  const objectStyles = collection(doc.objectStyles, 'object-style', budget);
   const frameByStory = new Map();
   const frameRecords = frames.map((frame) => {
     const frameId = numericId(frame.id);
@@ -86,7 +93,7 @@ function inspect(target) {
     if (storyId !== null) frameByStory.set(storyId, (frameByStory.get(storyId) || []).concat(frameId));
     return {
       id: frameId,
-      name: text(frame.name),
+      name: null,
       storyId,
       bounds: bounds(frame.geometricBounds),
       visible: typeof frame.visible === 'boolean' ? frame.visible : null,
@@ -107,8 +114,8 @@ function inspect(target) {
       context: frameIds.length ? 'document-active' : 'orphan-or-unplaced',
       frameIds,
       overset: typeof story.overflows === 'boolean' ? story.overflows : null,
-      paragraphStyleNames: Array.from(new Set(collection(story.paragraphs, 'paragraph').map((p) => styleName(p.appliedParagraphStyle)).filter(Boolean))).sort(),
-      characterStyleNames: Array.from(new Set(collection(story.textStyleRanges, 'text-style-range').map((r) => styleName(r.appliedCharacterStyle)).filter(Boolean))).sort(),
+      paragraphStyleNames: Array.from(new Set(collection(story.paragraphs, 'paragraph', budget).map((p) => styleName(p.appliedParagraphStyle)).filter(Boolean))).sort(),
+      characterStyleNames: Array.from(new Set(collection(story.textStyleRanges, 'text-style-range', budget).map((r) => styleName(r.appliedCharacterStyle)).filter(Boolean))).sort(),
     };
   });
   const pageRecords = pages.map((page) => ({
@@ -121,13 +128,14 @@ function inspect(target) {
   const spreadRecords = spreads.map((spread) => ({
     id: numericId(spread.id),
     index: Number.isSafeInteger(spread.index) ? spread.index : null,
-    pageIds: collection(spread.pages, 'spread-page').map((page) => numericId(page.id)).filter(Boolean),
+    pageIds: collection(spread.pages, 'spread-page', budget).map((page) => numericId(page.id)).filter(Boolean),
   }));
   const styleRecords = [
     ...paragraphStyles.map((style) => ({ id: numericId(style.id), kind: 'paragraph', name: text(style.name) })),
     ...characterStyles.map((style) => ({ id: numericId(style.id), kind: 'character', name: text(style.name) })),
+    ...objectStyles.map((style) => ({ id: numericId(style.id), kind: 'object', name: text(style.name) })),
   ];
-  const linkRecords = collection(doc.links, 'link').map((link) => ({
+  const linkRecords = collection(doc.links, 'link', budget).map((link) => ({
     id: numericId(link.id),
     state: text(link.status) || 'unknown',
     resourceKind: 'other',

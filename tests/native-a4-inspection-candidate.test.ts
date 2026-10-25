@@ -43,13 +43,13 @@ function validTarget() {
 
 function syntheticDocument(overrides: Record<string, unknown> = {}) {
   const story = { id: 3, index: 0, overflows: false, paragraphs: collection([{ appliedParagraphStyle: { name: 'Body' } }]), textStyleRanges: collection([{ appliedCharacterStyle: { name: 'None' } }]) };
-  const frame = { id: 4, name: 'Synthetic frame', parentStory: story, geometricBounds: [10, 20, 100, 220], visible: true, previousTextFrame: null, nextTextFrame: null, overflows: false, overridden: false, appliedObjectStyle: { name: 'Basic' } };
+  const frame = { id: 4, name: 'Unpublished editorial sentence on this frame', parentStory: story, geometricBounds: [10, 20, 100, 220], visible: true, previousTextFrame: null, nextTextFrame: null, overflows: false, overridden: false, appliedObjectStyle: { id: 8, name: 'Basic' } };
   return {
     id: 27, fullName: '/synthetic/fixture.indd', filePath: '/synthetic/fixture.indd', saved: true, modified: false,
     spreads: collection([{ id: 1, index: 0, pages: collection([{ id: 2 }]) }]),
     pages: collection([{ id: 2, index: 0, name: '1', bounds: [0, 0, 792, 612], appliedMaster: { name: 'A-Master' } }]),
     textFrames: collection([frame]), stories: collection([story]),
-    paragraphStyles: collection([{ id: 5, name: 'Body' }]), characterStyles: collection([{ id: 6, name: 'None' }]),
+    paragraphStyles: collection([{ id: 5, name: 'Body' }]), characterStyles: collection([{ id: 6, name: 'None' }]), objectStyles: collection([{ id: 8, name: 'Basic' }]),
     links: collection([{ id: 7, status: 'NORMAL', filePath: '/private/must-not-emit.jpg' }]),
     ...overrides,
   };
@@ -77,14 +77,29 @@ test('one explicit click produces bounded identity-bound metadata without editor
   });
   assert.deepEqual(report.textFrames[0].bounds, [10, 20, 100, 220]);
   assert.equal(report.textFrames[0].storyId, '3');
+  assert.equal(report.textFrames[0].name, null);
+  assert.deepEqual(report.styles.find((style: any) => style.kind === 'object'), { id: '8', kind: 'object', name: 'Basic' });
   assert.deepEqual(report.stories[0].frameIds, ['4']);
   assert.deepEqual(report.stories[0].paragraphStyleNames, ['Body']);
   assert.equal(report.links[0].state, 'NORMAL');
   assert.equal(JSON.stringify(report).includes('must-not-emit'), false);
   assert.equal(JSON.stringify(report).includes('private/must-not-emit.jpg'), false);
+  assert.equal(JSON.stringify(report).includes('Unpublished editorial sentence on this frame'), false);
   assert.equal('contents' in report.stories[0], false);
   context.click();
   assert.equal(context.elements.report.value.length > 0, true);
+});
+
+test('aggregate record budget refuses many individually bounded Story paragraph and style-range collections', () => {
+  const manyRows = Array.from({ length: 4500 }, () => ({ appliedParagraphStyle: { name: 'Body' } }));
+  const manyRanges = Array.from({ length: 4500 }, () => ({ appliedCharacterStyle: { name: 'None' } }));
+  const source = syntheticDocument();
+  const originalStory = (source as any).stories.item(0);
+  const doc = syntheticDocument({ stories: collection([{ ...originalStory, paragraphs: collection(manyRows), textStyleRanges: collection(manyRanges) }]) });
+  const context = setup([doc]);
+  context.click();
+  assert.equal(context.elements.report.value, '');
+  assert.match(context.elements.status.textContent, /refused/);
 });
 
 test('wrong identity, ambiguous or modified documents, and malformed targets fail closed', () => {

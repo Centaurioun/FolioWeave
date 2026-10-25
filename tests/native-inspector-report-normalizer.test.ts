@@ -44,7 +44,7 @@ function panelReport(overrides: Record<string, unknown> = {}) {
     pages: [{ id: '2', index: 0, name: '1', bounds: [0, 0, 792, 612], appliedMaster: 'A-Master' }],
     textFrames: [{ id: '4', name: 'Synthetic frame', storyId: '3', bounds: [36, 36, 180, 324], visible: true, previousFrameId: null, nextFrameId: null, overset: false, overridden: false, objectStyle: 'Basic' }],
     stories: [{ id: '3', index: 0, context: 'document-active', frameIds: ['4'], overset: false, paragraphStyleNames: ['Body'], characterStyleNames: ['None'] }],
-    styles: [{ id: '5', kind: 'paragraph', name: 'Body' }, { id: '6', kind: 'character', name: 'None' }],
+    styles: [{ id: '5', kind: 'paragraph', name: 'Body' }, { id: '6', kind: 'character', name: 'None' }, { id: '8', kind: 'object', name: 'Basic' }],
     links: [],
     limitations: ['host and plugin identity are untrusted claims', 'story text and filesystem bytes are omitted'],
     ...overrides,
@@ -71,6 +71,10 @@ test('normalizes a panel-shaped report into the strict envelope while preserving
   assert.equal(result.envelope.baseInspection.target.opaqueTargetId, request.opaqueTargetId);
   assert.equal(result.envelope.baseInspection.stories[0]?.context, 'unknown');
   assert.deepEqual(result.envelope.baseInspection.stories[0]?.frameIds, { status: 'measured', value: ['4'] });
+  assert.deepEqual(result.envelope.baseInspection.frames[0]?.styleIds, { status: 'measured', value: ['8'] });
+  assert.deepEqual(result.envelope.baseInspection.styles.find((style) => style.kind === 'object'), {
+    id: '8', kind: 'object', name: { status: 'measured', value: 'Basic' }, basedOn: { status: 'unknown' },
+  });
   assert.equal(JSON.stringify(result.envelope).includes('Synthetic editorial text'), false);
 });
 

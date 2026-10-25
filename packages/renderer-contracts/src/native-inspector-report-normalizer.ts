@@ -64,7 +64,7 @@ const PanelReportSchema = z.object({
     paragraphStyleNames: z.array(z.string().min(1).max(256)).max(256),
     characterStyleNames: z.array(z.string().min(1).max(256)).max(256),
   }).strict()).max(MAX_RAW_RECORDS),
-  styles: z.array(z.object({ id: NativeIdSchema, kind: z.enum(['paragraph', 'character']), name: NullableNameSchema }).strict()).max(MAX_RAW_RECORDS),
+  styles: z.array(z.object({ id: NativeIdSchema, kind: z.enum(['paragraph', 'character', 'object']), name: NullableNameSchema }).strict()).max(MAX_RAW_RECORDS),
   links: z.array(z.object({ id: NativeIdSchema.nullable(), state: z.string().min(1).max(256), resourceKind: z.string().min(1).max(64) }).strict()).max(MAX_RAW_RECORDS),
   limitations: z.array(z.string().min(1).max(256)).max(32),
 }).strict();
@@ -143,12 +143,20 @@ function buildExtension(report: PanelReport, request: NativeInspectionExtensionR
     name: style.name === null ? unavailable() : measured(style.name),
     basedOn: unavailable(),
   }));
-  const stylesByName = new Map<string, string[]>();
-  for (const style of report.styles) if (style.name !== null) stylesByName.set(style.name, [...(stylesByName.get(style.name) ?? []), style.id]);
+  const styleIdsByKindAndName = new Map<string, string[]>();
+  for (const style of report.styles) {
+    if (style.name !== null) {
+      const key = `${style.kind}\0${style.name}`;
+      styleIdsByKindAndName.set(key, [...(styleIdsByKindAndName.get(key) ?? []), style.id]);
+    }
+  }
   const storyStyles = (story: PanelReport['stories'][number]) => {
-    const names = [...story.paragraphStyleNames, ...story.characterStyleNames];
-    const ids = [...new Set(names.flatMap((name) => stylesByName.get(name) ?? []))].sort();
-    return ids.length === names.length ? measured(ids) : unavailable();
+    const styleRefs = [
+      ...story.paragraphStyleNames.map((name) => `paragraph\0${name}`),
+      ...story.characterStyleNames.map((name) => `character\0${name}`),
+    ];
+    const ids = [...new Set(styleRefs.flatMap((key) => styleIdsByKindAndName.get(key) ?? []))].sort();
+    return ids.length === styleRefs.length ? measured(ids) : unavailable();
   };
 
   const spreads = [{
@@ -184,16 +192,19 @@ function buildExtension(report: PanelReport, request: NativeInspectionExtensionR
       groupIds: unavailable(),
     };
   });
-  const frames = report.textFrames.map((frame) => ({
-    id: frame.id,
-    objectId: frame.id,
-    spreadId: spread.id,
-    pageIds: unavailable(),
-    storyId: frame.storyId === null ? unavailable() : measured(frame.storyId),
-    styleIds: unavailable(),
-    previousFrameId: measured(frame.previousFrameId),
-    nextFrameId: measured(frame.nextFrameId),
-  }));
+  const frames = report.textFrames.map((frame) => {
+    const objectStyleIds = frame.objectStyle === null ? undefined : styleIdsByKindAndName.get(`object\0${frame.objectStyle}`);
+    return {
+      id: frame.id,
+      objectId: frame.id,
+      spreadId: spread.id,
+      pageIds: unavailable(),
+      storyId: frame.storyId === null ? unavailable() : measured(frame.storyId),
+      styleIds: objectStyleIds?.length === 1 ? measured(objectStyleIds) : unavailable(),
+      previousFrameId: measured(frame.previousFrameId),
+      nextFrameId: measured(frame.nextFrameId),
+    };
+  });
   const stories = report.stories.map((story) => ({
     id: story.id,
     context: 'unknown' as const,
