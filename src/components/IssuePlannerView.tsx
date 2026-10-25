@@ -476,8 +476,8 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                             const report = idmlReports[item.targetIssueFileId];
                             const story = report?.stories.find((candidate) => candidate.storyId === item.targetStoryId);
                             const confirmable = story?.isActive === true && story.storyContext === 'document-active' && story.editSafety === 'safe-editable';
-                            const targetFrame = story?.referencedByFrameIds.map((frameId) => report?.textFrames.find((frame) => frame.frameId === frameId)).find(Boolean);
-                            const targetSpreadId = targetFrame?.spreadId ?? story?.referencedOnSpreadIds[0];
+                            const targetFrame = story?.referencedByFrameIds.map((frameId) => report?.textFrames.find((frame) => frame.frameId === frameId)).find((frame) => Boolean(frame && report?.spreads.some((spread) => spread.spreadId === frame.spreadId)));
+                            const targetSpreadId = targetFrame?.spreadId ?? story?.referencedOnSpreadIds.find((spreadId) => report?.spreads.some((spread) => spread.spreadId === spreadId));
                             return (
                               <>
                                 <label className="mt-2 flex items-start gap-2 text-[11px] leading-relaxed text-[#57534E]">

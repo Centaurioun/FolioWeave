@@ -76,4 +76,9 @@ test('issue-plan navigation appears only for an existing Story and spread target
   unsafeReport.stories[0] = { ...unsafeReport.stories[0], isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only', referencedByFrameIds: [], referencedOnSpreadIds: [] };
   const unsupported = renderToStaticMarkup(React.createElement(IssuePlannerView, { ...props, idmlReports: { 'synthetic-idml': unsafeReport } }));
   assert.doesNotMatch(unsupported, /Makale ve Story hedefini mizanpajda aç/);
+  const staleSpreadReport = report('frame-syn');
+  staleSpreadReport.spreads = [];
+  staleSpreadReport.stories[0] = { ...staleSpreadReport.stories[0], referencedByFrameIds: [], referencedOnSpreadIds: ['spread-deleted'] };
+  const stale = renderToStaticMarkup(React.createElement(IssuePlannerView, { ...props, idmlReports: { 'synthetic-idml': staleSpreadReport } }));
+  assert.doesNotMatch(stale, /Makale ve Story hedefini mizanpajda aç/);
 });
