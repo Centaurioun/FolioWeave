@@ -79,6 +79,7 @@ export async function buildSyntheticIdmlBuffer(
     </ParagraphStyle>
   </RootParagraphStyleGroup>
   <RootCharacterStyleGroup Self="u_cstyle_root">
+    <CharacterStyle Self="CharacterStyle/$ID/[No character style]" Name="$ID/[No character style]"/>
     <CharacterStyle Self="CharacterStyle/Vurgu_Italik" Name="Vurgu_Italik" FontStyle="Italic"/>
     <CharacterStyle Self="CharacterStyle/Konusmaci_Kalin" Name="Konusmaci_Kalin" FontStyle="Bold"/>
   </RootCharacterStyleGroup>
@@ -140,9 +141,20 @@ ${paddingComment}
   <idPkg:Graphic src="Resources/Graphic.xml"/>
   <idPkg:Fonts src="Resources/Fonts.xml"/>
   <idPkg:Styles src="Resources/Styles.xml"/>
+  <idPkg:MasterSpread src="MasterSpreads/MasterSpread_u_master_A.xml"/>
   <idPkg:Spread src="Spreads/Spread_u101.xml"/>
   <idPkg:Story src="Stories/Story_u201.xml"/>
 </Document>`
+    );
+
+    zip.file(
+      'MasterSpreads/MasterSpread_u_master_A.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:MasterSpread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <MasterSpread Self="u_master_A">
+    <Page Self="u_master_A_page" Name="A-Master" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>
+  </MasterSpread>
+</idPkg:MasterSpread>`
     );
 
     zip.file(

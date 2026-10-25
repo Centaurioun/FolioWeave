@@ -1,0 +1,70 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import JSZip from 'jszip';
+import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+
+test('minimal-valid synthetic IDML resolves every page master to a packaged master spread', async () => {
+  const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
+  const zip = await JSZip.loadAsync(bytes);
+  const designmapEntry = zip.file('designmap.xml');
+  const spreadEntry = zip.file('Spreads/Spread_u101.xml');
+  assert.ok(designmapEntry);
+  assert.ok(spreadEntry);
+
+  const designmap = await designmapEntry.async('string');
+  const spread = await spreadEntry.async('string');
+  const containerEntry = zip.file('META-INF/container.xml');
+  assert.ok(containerEntry);
+  const container = await containerEntry.async('string');
+  assert.match(container, /<rootfile\b[^>]*full-path="designmap\.xml"/);
+
+  const partReferences = [...designmap.matchAll(/<idPkg:[^>]+\bsrc="([^"]+)"/g)].map((match) => match[1]);
+  assert.ok(partReferences.length > 0, 'designmap should reference document parts');
+  for (const sourcePath of partReferences) {
+    assert.ok(zip.file(sourcePath), `designmap part reference must resolve: ${sourcePath}`);
+  }
+
+  const appliedMasterIds = [...spread.matchAll(/<Page\b[^>]*\bAppliedMaster="([^"]+)"/g)].map((match) => match[1]);
+  const masterReferences = [...designmap.matchAll(/<idPkg:MasterSpread\b[^>]*\bsrc="([^"]+)"/g)].map((match) => match[1]);
+
+  assert.ok(appliedMasterIds.length > 0, 'fixture should exercise a page/master relationship');
+  assert.ok(masterReferences.length > 0, 'designmap should reference the master-spread part');
+  for (const sourcePath of masterReferences) {
+    assert.ok(zip.file(sourcePath), `designmap master reference must resolve: ${sourcePath}`);
+  }
+  const masterParts = await Promise.all(masterReferences.map(async (sourcePath) => zip.file(sourcePath)!.async('string')));
+  const packagedMasterIds = masterParts.flatMap((xml) => [...xml.matchAll(/<MasterSpread\b[^>]*\bSelf="([^"]+)"/g)].map((match) => match[1]));
+  for (const appliedMasterId of appliedMasterIds) {
+    assert.ok(packagedMasterIds.includes(appliedMasterId), `page AppliedMaster must resolve: ${appliedMasterId}`);
+  }
+});
+
+test('minimal-valid synthetic IDML places an uncompressed mimetype entry first', async () => {
+  const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
+  assert.equal(bytes.readUInt32LE(0), 0x04034b50, 'archive must begin with a ZIP local-file header');
+  const compressionMethod = bytes.readUInt16LE(8);
+  const fileNameLength = bytes.readUInt16LE(26);
+  const extraFieldLength = bytes.readUInt16LE(28);
+  const fileNameOffset = 30;
+  const contentOffset = fileNameOffset + fileNameLength + extraFieldLength;
+  const uncompressedSize = bytes.readUInt32LE(22);
+  assert.equal(bytes.toString('utf8', fileNameOffset, fileNameOffset + fileNameLength), 'mimetype');
+  assert.equal(compressionMethod, 0, 'mimetype must use ZIP STORE compression');
+  assert.equal(bytes.toString('utf8', contentOffset, contentOffset + uncompressedSize), 'application/vnd.adobe.indesign-idml-package');
+});
+
+test('minimal-valid synthetic IDML declares every character style applied by its story', async () => {
+  const zip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('minimal-valid'));
+  const storyEntry = zip.file('Stories/Story_u201.xml');
+  const stylesEntry = zip.file('Resources/Styles.xml');
+  assert.ok(storyEntry);
+  assert.ok(stylesEntry);
+
+  const story = await storyEntry.async('string');
+  const styles = await stylesEntry.async('string');
+  const appliedStyleIds = [...story.matchAll(/\bAppliedCharacterStyle="([^"]+)"/g)].map((match) => match[1]);
+  const declaredStyleIds = [...styles.matchAll(/<CharacterStyle\b[^>]*\bSelf="([^"]+)"/g)].map((match) => match[1]);
+  for (const styleId of appliedStyleIds) {
+    assert.ok(declaredStyleIds.includes(styleId), `AppliedCharacterStyle must resolve: ${styleId}`);
+  }
+});
