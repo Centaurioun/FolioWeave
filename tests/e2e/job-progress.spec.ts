@@ -11,8 +11,8 @@ test('reports completed structural jobs accessibly and keeps native proof unavai
   const progress = page.getByRole('region', { name: 'İş ilerlemesi ve kurtarma' });
   await expect(progress).toBeVisible();
   await expect(progress.getByRole('status')).toContainText('Tamamlandı');
-  await expect(progress).toContainText('native-app-verified');
-  await expect(progress).toContainText('mevcut değil');
+  await expect(progress).toContainText('Native InDesign doğrulanmış provası mevcut değil');
+  await expect(progress).not.toContainText('native-app-verified');
 });
 
 test('flags uncertain job outcomes for operator reconciliation without retry or cancel controls', async ({ page }) => {

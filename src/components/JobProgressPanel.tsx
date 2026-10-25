@@ -33,6 +33,6 @@ export function JobProgressPanel({
     {failureCode && <p role="alert">Hata kodu: {failureCode}</p>}
     {recoveryRequired && <p>Otomatik yeniden deneme veya iptal kullanılamıyor. İş kaydını ve çıktıları operatör olarak uzlaştırın.</p>}
     {warnings.map((warning, index) => <p key={`${index}-${warning}`} className="text-xs text-[#57534E]">Uyarı: {warning}</p>)}
-    <p className="text-xs text-[#625C56]">Native InDesign doğrulanmış provası (<code>native-app-verified</code>) mevcut değil.</p>
+    <p className="text-xs text-[#625C56]">Native InDesign doğrulanmış provası mevcut değil.</p>
   </section>;
 }
