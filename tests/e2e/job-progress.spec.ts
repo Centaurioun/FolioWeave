@@ -1,3 +1,4 @@
+import AxeBuilder from '@axe-core/playwright';
 import { expect, test } from '@playwright/test';
 
 const syntheticProject = '[G2 SYNTHETIC TEST] Editorial E2E workspace';
@@ -62,6 +63,22 @@ test('shows recovered job history after reload with read-only reconciliation gui
   await expect(record).toContainText('worker-outcome-uncertain');
   await expect(history).toContainText('İptal, otomatik yeniden deneme veya sonucu operatörce değiştirme desteklenmiyor');
   await expect(record.getByRole('button', { name: /yeniden dene|iptal|uzlaştır/i })).toHaveCount(0);
+
+  const refresh = history.getByRole('button', { name: 'İş geçmişini yenile' });
+  await refresh.focus();
+  await expect(refresh).toBeFocused();
+  const refreshRequest = page.waitForRequest((request) => request.url().includes('/api/render-jobs?projectId='));
+  await page.keyboard.press('Space');
+  await refreshRequest;
+
+  await page.setViewportSize({ width: 375, height: 900 });
+  const widths = await page.evaluate(() => ({
+    document: document.documentElement.scrollWidth,
+    viewport: document.documentElement.clientWidth,
+  }));
+  expect(widths.document).toBeLessThanOrEqual(widths.viewport);
+  const accessibility = await new AxeBuilder({ page }).include('[aria-labelledby="job-history-heading"]').analyze();
+  expect(accessibility.violations).toEqual([]);
 
   await page.reload();
   await page.getByLabel('Aktif Yayın Projesi').selectOption({ label: syntheticProject });
