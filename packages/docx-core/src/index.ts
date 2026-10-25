@@ -15,6 +15,20 @@ import {
   ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 
+export { buildDocxContentLedger } from './content-ledger.ts';
+export type {
+  ContentLedgerBlock,
+  ContentLedgerCell,
+  ContentLedgerParagraph,
+  ContentLedgerMedia,
+  ContentLedgerBlockRevision,
+  ContentLedgerNote,
+  ContentLedgerRun,
+  ContentLedgerTable,
+  ContentLedgerOptions,
+  DocxContentLedger,
+} from './content-ledger.ts';
+
 export interface DocxParseOptions {
   articleId: string;
   sourceFileId: string;
