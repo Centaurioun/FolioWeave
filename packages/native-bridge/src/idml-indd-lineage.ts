@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import {
   IdmlInddLineageRecordSchema,
+  IdmlInddLineageApprovalScopeSchema,
   IdmlInddLineageScopeSchema,
   type IdmlInddLineageRecord,
   type IdmlInddLineageScope,
@@ -35,6 +36,12 @@ export type IdmlInddLineageValidation =
 /** Stable digest of the complete, strict approval scope; this is a binding, not a signature. */
 export function idmlInddLineageScopeDigest(input: unknown): string {
   const scope = IdmlInddLineageScopeSchema.parse(input);
+  return createHash('sha256').update(canonicalJson(scope)).digest('hex');
+}
+
+/** Digest of the full persisted approval scope copied into a lineage event. */
+export function idmlInddLineageApprovalScopeDigest(input: unknown): string {
+  const scope = IdmlInddLineageApprovalScopeSchema.parse(input);
   return createHash('sha256').update(canonicalJson(scope)).digest('hex');
 }
 

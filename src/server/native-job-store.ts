@@ -12,7 +12,8 @@ import {
   type NativeJobState,
   type IdmlInddLineageRecord,
 } from '../../packages/contracts/src/index.ts';
-import { evaluateIdmlInddLineage, idmlInddLineageScopeDigest } from '../../packages/native-bridge/src/idml-indd-lineage.ts';
+import { evaluateIdmlInddLineage, idmlInddLineageApprovalScopeDigest, idmlInddLineageScopeDigest } from '../../packages/native-bridge/src/idml-indd-lineage.ts';
+import type { LocalApprovalStore } from './approval-store.ts';
 
 const ZERO_DIGEST = '0'.repeat(64);
 const DiskEventSchema = NativeJobEventSchema.extend({ job: NativeJobRecordSchema }).strict();
@@ -227,6 +228,7 @@ export class NativeJobStore {
     jobId: string,
     lineageInput: IdmlInddLineageRecord,
     currentPlan: { issuePlanId: string; issuePlanVersion: number; issuePlanDigest: string },
+    approvalStore?: LocalApprovalStore,
   ): Promise<NativeJobRecord> {
     return this.serialized(async () => {
       this.assertWritable();
@@ -239,6 +241,28 @@ export class NativeJobStore {
           lineage.scope.issuePlanId !== current.issuePlanId || lineage.scope.issuePlanVersion !== current.issuePlanVersion ||
           lineage.scope.operationDigest !== current.operationDigest || lineage.approval.approvalId !== current.approvalId) {
         throw new Error('IDML-to-INDD lineage does not match immutable job identity or approval');
+      }
+      const approvalScope = lineage.approval.scope;
+      const lineageScopeDigest = idmlInddLineageScopeDigest(lineage.scope);
+      if (lineage.approval.approvalScopeDigest !== idmlInddLineageApprovalScopeDigest(approvalScope)) {
+        throw new Error('IDML-to-INDD lineage approval scope digest mismatch');
+      }
+      if (approvalScope.projectId !== current.projectId || approvalScope.documentId !== current.documentId ||
+          approvalScope.sourceSha256 !== current.sourceSha256 || approvalScope.operationDigest !== current.operationDigest ||
+          approvalScope.planId !== current.issuePlanId || approvalScope.planVersion !== current.issuePlanVersion ||
+          approvalScope.idmlInddLineageScopeDigest !== lineageScopeDigest || lineage.approval.scopeDigest !== lineageScopeDigest) {
+        throw new Error('IDML-to-INDD lineage approval scope does not match the immutable job and lineage');
+      }
+      if (!approvalStore || !current.approvalId || !current.operationDigest ||
+          !await approvalStore.verifyConsumedLineageApproval({
+            approvalId: lineage.approval.approvalId,
+            actorId: lineage.approval.actorId,
+            approvedAt: lineage.approval.approvedAt,
+            expiresAt: lineage.approval.expiresAt,
+            consumedAt: lineage.approval.consumedAt,
+            scope: approvalScope,
+          })) {
+        throw new Error('Persisted consumed lineage approval is missing or does not match the job and lineage scope');
       }
       const validation = evaluateIdmlInddLineage(lineage, {
         now: this.options.now(), currentIssuePlanId: currentPlan.issuePlanId,
@@ -351,6 +375,12 @@ export class NativeJobStore {
             lineage.scope.sourceArtifactId !== prior.sourceArtifactId || lineage.scope.sourceSha256 !== prior.sourceSha256 ||
             lineage.scope.issuePlanId !== prior.issuePlanId || lineage.scope.issuePlanVersion !== prior.issuePlanVersion ||
             lineage.scope.operationDigest !== prior.operationDigest || lineage.approval.approvalId !== prior.approvalId ||
+            lineage.approval.scope.projectId !== prior.projectId || lineage.approval.scope.documentId !== prior.documentId ||
+            lineage.approval.scope.sourceSha256 !== prior.sourceSha256 ||
+            lineage.approval.scope.operationDigest !== prior.operationDigest ||
+            lineage.approval.scope.planId !== prior.issuePlanId || lineage.approval.scope.planVersion !== prior.issuePlanVersion ||
+            lineage.approval.approvalScopeDigest !== idmlInddLineageApprovalScopeDigest(lineage.approval.scope) ||
+            lineage.approval.scope.idmlInddLineageScopeDigest !== idmlInddLineageScopeDigest(lineage.scope) ||
             idmlInddLineageScopeDigest(lineage.scope) !== lineage.approval.scopeDigest) {
           throw this.corrupt('invalid, duplicate or job-unbound IDML-to-INDD lineage event');
         }
