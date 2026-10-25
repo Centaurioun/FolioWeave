@@ -2,7 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import { mkdir, lstat } from 'node:fs/promises';
+import { mkdir, lstat, readFile } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
@@ -269,6 +269,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   const app = express();
   app.use((req, res, next) => {
+    if (req.path === '/api' || req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
     if ((req.path === '/api' || req.path.startsWith('/api/')) && !isSafeLocalMutationRequest({
       method: req.method,
       host: req.get('host'),
@@ -309,6 +310,36 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const isDiscoveryStatusReadRequest = (req: express.Request): boolean => req.get('host') === discoveryHost &&
     req.get('sec-fetch-site') === 'same-origin' &&
     (req.get('origin') === undefined || req.get('origin') === discoveryEndpointOrigin);
+  const operatorCapabilities = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false } as const;
+  app.get('/api/native-discovery/operator-status', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isDiscoveryStatusReadRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...operatorCapabilities });
+    const candidateRoot = path.resolve(process.cwd(), 'tools/native-inspector/discovery-candidate');
+    const reviewedHashes = { manifest: 'a7114aa1aa64229e214883555d9b110370d4666527524728f63730371852abf7',
+      index: '6bca57f677183bf40dfef52b0b9cdf96b156c3847af4862ef0ec706b5129e19a',
+      mainJs: '8991a59a9938845d32bf7fdf304207e40030aa5a9aac586d0a813f21d6409f54' };
+    let candidateInventoryMatches = false;
+    try {
+      const [manifest, index, mainJs] = await Promise.all(['manifest.json', 'index.html', 'main.js'].map((file) => readFile(path.join(candidateRoot, file))));
+      const current = { manifest: crypto.createHash('sha256').update(manifest).digest('hex'), index: crypto.createHash('sha256').update(index).digest('hex'),
+        mainJs: crypto.createHash('sha256').update(mainJs).digest('hex') };
+      candidateInventoryMatches = Object.keys(reviewedHashes).every((key) => current[key as keyof typeof current] === reviewedHashes[key as keyof typeof reviewedHashes]);
+    } catch { candidateInventoryMatches = false; }
+    return res.json({ serverReady: true, discoveryEnabled: nativeDiscovery.enabled, activationReady: await nativeDiscovery.activationReady(),
+      endpoint: `${discoveryEndpointOrigin}/api/native-discovery/report`,
+      expectedHostVersion: '21.6.0', expectedUxpVersion: 'uxp-9.3.0-local',
+      candidateId: 'com.folioweave.native-host-discovery-candidate',
+      reviewedCandidateRevision: '2e311e722dece1fb4006279a03986bb22c1c4772',
+      candidateSha256: reviewedHashes, candidateInventoryMatches,
+      hostValuesAreExpectedClaims: true, nativeCapabilities: operatorCapabilities, ...operatorCapabilities });
+  });
+  app.get('/api/native-discovery/sessions', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isDiscoveryStatusReadRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...operatorCapabilities });
+    if (!localPairing.authenticate(getCookie(req, 'folio_local_session'))) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...operatorCapabilities });
+    try { return res.json({ sessions: await nativeDiscovery.list(), ...operatorCapabilities }); }
+    catch { return res.status(503).json({ error: 'NATIVE_DISCOVERY_STATUS_UNAVAILABLE', reason: 'discovery-queue-or-store-unavailable', ...operatorCapabilities }); }
+  });
   app.options('/api/native-discovery/report', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(405).json({ error: 'NATIVE_DISCOVERY_PREFLIGHT_NOT_SUPPORTED', ...discoveryDisabled });
@@ -360,7 +391,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return res.status(201).json({ ticket, classification: 'uxp-transport-discovery-untrusted-v1', transportStatus: 'not-observed',
         hostVersionEvidence: 'CLAIMED', nativeDocumentInspection: 'NOT PERFORMED', nativeProof: 'NOT AVAILABLE', ...discoveryDisabled });
     } catch (error) {
-      const safeReasons = new Set(['discovery-disabled-or-journal-unavailable', 'discovery-activation-rate-limited', 'discovery-journal-write-failed', 'discovery-capacity-reached']);
+      const safeReasons = new Set(['discovery-disabled-or-journal-unavailable', 'discovery-activation-rate-limited', 'discovery-journal-write-failed', 'discovery-capacity-reached', 'discovery-session-unresolved', 'discovery-journal-unavailable', 'discovery-activation-lock-unavailable']);
       const reason = error instanceof Error && safeReasons.has(error.message) ? error.message : 'discovery-activation-failed';
       return res.status(409).json({ error: 'NATIVE_DISCOVERY_ACTIVATION_REFUSED', reason, ...discoveryDisabled });
     }
@@ -1037,6 +1068,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
 
   // Local pairing authenticates possession of a configured workstation secret, not an OS account.
+  app.get('/api/local-identity/status', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.get('host') !== discoveryHost || req.get('sec-fetch-site') !== 'same-origin' ||
+        (req.get('origin') !== undefined && req.get('origin') !== discoveryEndpointOrigin)) {
+      return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
+    }
+    const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
+    return res.json({ pairingConfigured: localPairing.enabled, paired: Boolean(identity), expiresAt: identity?.expiresAt ?? null });
+  });
   app.post('/api/local-identity/pair', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!hasSameOriginLoopbackRequest(req)) {
@@ -1385,6 +1425,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
     }
   });
 
+  app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (req.path !== '/api' && !req.path.startsWith('/api/')) return next(error);
+    res.setHeader('Cache-Control', 'no-store');
+    const statusCode = typeof error === 'object' && error !== null && 'status' in error && (error as { status?: unknown }).status === 413 ? 413 : 400;
+    return res.status(statusCode).json({ error: statusCode === 413 ? 'API_REQUEST_TOO_LARGE' : 'API_REQUEST_INVALID' });
+  });
   return app;
 }
 

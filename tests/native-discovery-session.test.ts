@@ -30,6 +30,7 @@ test('restart converts an active credential to reconciliation-required', async (
   const f = await setup(t); const ticket = await f.store.activate('21.0.0', '8.0.0');
   const restarted = new NativeDiscoverySessionStore(f.file, { enabled: true }); await restarted.load();
   assert.equal((await restarted.status(ticket.sessionId))?.state, 'reconciliation-required');
+  await assert.rejects(restarted.activate('21.0.0', '8.0.0'), /unresolved/i);
   assert.equal((await restarted.accept(ticket.credential, body(ticket))).status, 'refused');
 });
 test('restart preserves the exact raw UXP runtime claim in a durable discovery record', async (t) => {
@@ -71,11 +72,60 @@ test('racing duplicate requests produce one accepted result and one replay refus
   assert.deepEqual(results.map((result) => result.status).sort(), ['accepted-untrusted', 'refused']);
 });
 test('activation is bounded per minute and an oversized authenticated report consumes the ticket', async (t) => {
-  const f = await setup(t); const tickets = [];
-  for (let index = 0; index < 5; index += 1) tickets.push(await f.store.activate('21.0.0', '8.0.0'));
+  const f = await setup(t); const ticket = await f.store.activate('21.0.0', '8.0.0');
+  await assert.rejects(f.store.activate('21.0.0', '8.0.0'), /unresolved/i);
+  const result = await f.store.accept(ticket.credential, Buffer.alloc(8193)); assert.equal(result.status, 'refused');
+  assert.equal((await f.store.status(ticket.sessionId))?.state, 'refused');
+  for (let index = 0; index < 4; index += 1) {
+    const next = await f.store.activate('21.0.0', '8.0.0');
+    await f.store.revoke(next.sessionId);
+  }
   await assert.rejects(f.store.activate('21.0.0', '8.0.0'), /rate-limited/i);
-  const result = await f.store.accept(tickets[0]!.credential, Buffer.alloc(8193)); assert.equal(result.status, 'refused');
-  assert.equal((await f.store.status(tickets[0]!.sessionId))?.state, 'refused');
+});
+
+test('activation is single-flight and owner listing never returns bearer material', async (t) => {
+  const f = await setup(t);
+  const outcomes = await Promise.allSettled([
+    f.store.activate('21.0.0', '8.0.0'),
+    f.store.activate('21.0.0', '8.0.0'),
+  ]);
+  assert.equal(outcomes.filter((item) => item.status === 'fulfilled').length, 1);
+  const ticket = outcomes.find((item): item is PromiseFulfilledResult<Awaited<ReturnType<typeof f.store.activate>>> => item.status === 'fulfilled')!.value;
+  const sessions = await f.store.list();
+  assert.deepEqual(sessions, [{ sessionId: ticket.sessionId, state: 'active', expiresAt: ticket.expiresAt }]);
+  assert.equal(JSON.stringify(sessions).includes(ticket.credential), false);
+  await assert.rejects(f.store.activate('21.0.0', '8.0.0'), /unresolved/i);
+});
+
+test('separate store instances sharing one journal cannot issue concurrent active tickets', async (t) => {
+  const f = await setup(t);
+  const second = new NativeDiscoverySessionStore(f.file, { enabled: true, now: f.now }); await second.load();
+  const outcomes = await Promise.allSettled([f.store.activate('21.0.0', '8.0.0'), second.activate('21.0.0', '8.0.0')]);
+  assert.equal(outcomes.filter((item) => item.status === 'fulfilled').length, 1);
+  const ticket = outcomes.find((item): item is PromiseFulfilledResult<Awaited<ReturnType<typeof f.store.activate>>> => item.status === 'fulfilled')!.value;
+  assert.equal((await f.store.list()).length, 1);
+  assert.equal((await second.list()).length, 1, 'the other store must refresh its view from the durable journal');
+  await assert.rejects(second.activate('21.0.0', '8.0.0'), /unresolved/i);
+  assert.equal((await f.store.status(ticket.sessionId))?.state, 'active');
+});
+
+test('pre-existing activation lock fails closed and is never unlinked automatically', async (t) => {
+  const f = await setup(t);
+  const lockPath = `${f.file}.activation-lock`;
+  const { writeFile, stat } = await import('node:fs/promises');
+  await writeFile(lockPath, JSON.stringify({ pid: 2_147_483_647, nonce: 'a'.repeat(32) }), { mode: 0o600 });
+  assert.equal(await f.store.activationReady(), false);
+  await assert.rejects(f.store.activate('21.0.0', '8.0.0'), /activation-lock-unavailable/i);
+  assert.equal((await stat(lockPath).then(() => true, () => false)), true);
+  assert.equal((await f.store.list()).length, 0);
+});
+
+test('request-dispatched session remains unresolved after expiry and blocks a second ticket', async (t) => {
+  const f = await setup(t); const ticket = await f.store.activate('21.0.0', '8.0.0');
+  await f.store.rejectInput(ticket.credential, true);
+  f.advance(120_000);
+  assert.equal((await f.store.status(ticket.sessionId))?.state, 'reconciliation-required');
+  await assert.rejects(f.store.activate('21.0.0', '8.0.0'), /unresolved/i);
 });
 test('expiry and owner revocation both refuse one-use tokens', async (t) => {
   const f = await setup(t); const expired = await f.store.activate('21.0.0', '8.0.0'); f.advance(60_001);

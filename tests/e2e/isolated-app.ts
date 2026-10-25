@@ -21,6 +21,7 @@ async function start() {
     dataRoot,
     nativeDiscoveryEndpointOrigin: `http://127.0.0.1:${port}`,
     pairingSecret: 'e2e-only-synthetic-local-pairing-secret-123456',
+    nativeDiscoveryEnabled: true,
     approvalStore: new LocalApprovalStore(path.join(dataRoot, 'approvals-v1.json')),
   });
 

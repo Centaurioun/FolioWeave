@@ -109,6 +109,59 @@ test('owner status requires exact same-origin fetch metadata and exposes only bo
     'unexpected Origin remains refused');
 });
 
+test('operator readiness, pairing status, and session recovery are owner-safe and non-secret', async (t) => {
+  const f = await fixture(t); const cookie = await ownerCookie(f);
+  const headers = { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', Cookie: cookie };
+  const readiness = await request(`${f.base}/api/native-discovery/operator-status`, 'GET', headers);
+  assert.equal(readiness.status, 200);
+  assert.equal(readiness.headers['cache-control'], 'no-store');
+  const safe = JSON.parse(readiness.body);
+  assert.equal(safe.discoveryEnabled, true);
+  assert.equal(safe.activationReady, true);
+  assert.equal(safe.candidateInventoryMatches, true);
+  assert.equal(safe.endpoint, 'http://127.0.0.1:3000/api/native-discovery/report');
+  assert.equal(safe.nativeInspectionAvailable, false);
+  assert.equal(safe.nativeMutationEnabled, false);
+  assert.equal(safe.nativeProofAllowed, false);
+  assert.equal((await request(`${f.base}/api/local-identity/status`, 'GET', headers)).status, 200);
+  const ticket = await ownerTicket(f, cookie);
+  const sessions = await request(`${f.base}/api/native-discovery/sessions`, 'GET', headers);
+  assert.equal(sessions.status, 200);
+  assert.equal(sessions.headers['cache-control'], 'no-store');
+  assert.deepEqual(JSON.parse(sessions.body).sessions.map((s: { sessionId: string; state: string }) => ({sessionId:s.sessionId,state:s.state})), [{sessionId:ticket.sessionId,state:'active'}]);
+  assert.equal(sessions.body.includes(ticket.credential), false);
+  assert.equal(sessions.body.includes('credentialDigest'), false);
+  assert.equal((await request(`${f.base}/api/native-discovery/sessions`, 'GET', { ...headers, Cookie: '' })).status, 401);
+  assert.equal((await request(`${f.base}/api/native-discovery/sessions`, 'GET', { ...headers, 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+});
+
+test('operator console discovery endpoints prevent an unresolved second activation', async (t) => {
+  const f = await fixture(t); const cookie = await ownerCookie(f);
+  const headers = { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', Cookie: cookie, 'Content-Type': 'application/json' };
+  const body = JSON.stringify({ expectedHostVersion: '21.6.0', expectedUxpVersion: 'uxp-9.3.0-local', confirmZeroDocumentDiscovery: true });
+  const first = await request(`${f.base}/api/native-discovery/activation`, 'POST', headers, body);
+  const second = await request(`${f.base}/api/native-discovery/activation`, 'POST', headers, body);
+  assert.equal(first.status, 201);
+  assert.equal(second.status, 409);
+  assert.equal(JSON.parse(second.body).reason, 'discovery-session-unresolved');
+  assert.equal(second.body.includes(JSON.parse(first.body).ticket.credential), false);
+});
+
+test('all API parser and origin failure responses are explicitly non-cacheable', async (t) => {
+  const f = await fixture(t);
+  const marker = 'SYNTHETIC_SECRET_MARKER_NOT_FOR_LOGS';
+  const malformed = await request(`${f.base}/api/local-identity/pair`, 'POST', {
+    Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json',
+  }, `{"pairingSecret":"${marker}",`);
+  assert.equal(malformed.headers['cache-control'], 'no-store');
+  assert.equal(malformed.body.includes(marker), false);
+  const wrongOrigin = await request(`${f.base}/api/native-discovery/sessions`, 'GET', {
+    Host: '127.0.0.1:3000', Origin: 'http://evil.example', 'Sec-Fetch-Site': 'same-origin',
+  });
+  assert.equal(wrongOrigin.status, 403);
+  assert.equal(wrongOrigin.headers['cache-control'], 'no-store');
+});
+
 test('activation rejects malformed host/runtime versions without echoing submitted values', async (t) => {
   const f = await fixture(t); const cookie = await ownerCookie(f);
   const originlessActivation = await request(`${f.base}/api/native-discovery/activation`, 'POST', {
@@ -126,4 +179,24 @@ test('activation rejects malformed host/runtime versions without echoing submitt
   }, JSON.stringify({ expectedHostVersion: '21.6.0', expectedUxpVersion: 'uxp-9.3.0-local', confirmZeroDocumentDiscovery: true }));
   assert.equal(rawVersionResponse.status, 201, rawVersionResponse.body);
   assert.equal(JSON.parse(rawVersionResponse.body).ticket.expectedUxpVersion, 'uxp-9.3.0-local');
+});
+
+test('activation refuses unpaired and wrong Host, Origin, or Fetch Metadata requests', async (t) => {
+  const f = await fixture(t);
+  const endpoint = `${f.base}/api/native-discovery/activation`;
+  const body = JSON.stringify({ expectedHostVersion: '21.6.0', expectedUxpVersion: 'uxp-9.3.0-local', confirmZeroDocumentDiscovery: true });
+  const common = { 'Content-Type': 'application/json' };
+  const unpaired = await request(endpoint, 'POST', { ...common, Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin' }, body);
+  assert.equal(unpaired.status, 401);
+  assert.equal(unpaired.headers['cache-control'], 'no-store');
+  const cookie = await ownerCookie(f);
+  for (const headers of [
+    { Host: 'localhost:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin' },
+    { Host: '127.0.0.1:3000', Origin: 'http://evil.example', 'Sec-Fetch-Site': 'same-origin' },
+    { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'cross-site' },
+  ]) {
+    const refused = await request(endpoint, 'POST', { ...common, ...headers, Cookie: cookie }, body);
+    assert.equal(refused.status, 403);
+    assert.equal(refused.headers['cache-control'], 'no-store');
+  }
 });
