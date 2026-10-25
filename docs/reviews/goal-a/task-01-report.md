@@ -84,13 +84,16 @@ The broader reference audit found two further omissions in `minimal-valid`:
 
 The font and link fixes were made after the recorded corrected-derivative host attempt. They have only offline regression evidence. None of the four findings is established as the cause of InDesign's generic refusal. No archive-security/import validation was weakened. Missing full-export metadata/resource parts were also reviewed; Adobe's Cookbook says IDML import is flexible about omitted defaults, so no speculative parts were added.
 
-The complete current fixture inventory contains the `mimetype`, container, designmap, Graphic/Fonts/Styles resources, one master spread, one document spread, and one story. Every `designmap.xml` `src` path resolves to a packaged part; all `Self` values are unique in this fixture; the single `ParentStory`, page `AppliedMaster`, applied paragraph/character/object styles, and applied font-family face declarations resolve offline. `Preferences.xml`, `XML/Tags.xml`, and `XML/BackingStory.xml` are absent and are not referenced by the designmap. No evidence from the Adobe Cookbook establishes those omitted parts as required for this minimal import fixture.
+The complete current fixture inventory contains the `mimetype`, container, designmap, one inline document layer, Graphic/Fonts/Styles resources, one master spread, one document spread, and one story. Every `designmap.xml` `src` path resolves to a packaged part; all `Self` values are unique in this fixture; the single `ParentStory`, page `AppliedMaster`, applied paragraph/character/object styles, font-family face declarations, and page-item layer references resolve offline. `Preferences.xml`, `XML/Tags.xml`, and `XML/BackingStory.xml` are absent and are not referenced by the designmap. No evidence from the Adobe Cookbook establishes those omitted parts as required for this minimal import fixture.
+
+The layer audit found that the earlier `minimal-valid` fixture had neither a document `<Layer>` in `designmap.xml` nor `ItemLayer` on its `TextFrame` and `Rectangle`. Adobe's IDML specification places document `Layer` definitions in `designmap.xml`; its spread/item example assigns a layer to the `TextFrame`. The spec's page-item attribute table marks `ItemLayer` optional, so its omission alone is not established as a hard package-invalidity. The current synthetic fixture now declares one visible layer and references its `Self` from each page item, making the intended layer-membership invariant explicit. The importer currently treats missing/unknown item-layer information as visible by default and does not reject it; no parser behavior was changed. This layer correction, like the font/link corrections, occurred after the recorded host attempt and is not evidence about the generic host refusal.
 
 ### Regression and source verification
 
-- Added `tests/idml-minimal-valid-package.test.ts` for the mimetype local-header order/method/value, container rootfile, designmap part resolution, applied master, character style, font face, ParentStory, paragraph style, object style, and external-link URI references.
+- Added `tests/idml-minimal-valid-package.test.ts` for the mimetype local-header order/method/value, container rootfile, designmap part resolution, applied master, character style, font face, ParentStory, paragraph style, object style, external-link URI, and page-item layer references.
 - TDD evidence: the original master and character-style regressions failed before their respective fixes. The added font-face regression failed before the `Font` declarations were added. The added link-URI regression failed with the former `file:Links/...` URI before it was changed to an absolute URI. These failures and subsequent passes were observed separately.
 - Reviewer correction: the test initially passed with `Font.FontFamily` set to the family display name, then failed after adding the explicit parent-`Self` assertion (`'Fraunces' !== 'di39'`). Generator records were corrected to use the family `Self` IDs and include every field Table 120 marks required. Table 120/schema and Example 61 conflict about the `FontFamily` value; the implementation/test follow the table/schema provisionally, pending host acceptance or clearer specification evidence.
+- Layer audit TDD: the new page-item layer regression failed before the generator change because `designmap.xml` had no `Layer`; after adding `u_layer_main` and `ItemLayer="u_layer_main"` to the fixture's `TextFrame` and `Rectangle`, it passed.
 - Focused command before this broader audit: `./node_modules/.bin/tsx --test tests/idml-minimal-valid-package.test.ts tests/core.test.ts` — **16 passed, 0 failed**. Broader focused/full verification after the latest audit is recorded below.
 - The exact pre-fix InDesign source and derivative SHA-256 remain as recorded above: `2c2560c12ef97383d5704fcf06834ffdf00604ac386380ed39835bcf8f02ce53`.
 
@@ -119,6 +122,8 @@ The authorized host action was limited to using File > Open to select only the g
 
 After the six-cycle pass and commit, a code review caught the font family's ID-reference and required-attribute gaps. The strengthened test failed first on `FontFamily` (`Fraunces` versus `di39`); the generator and report were then corrected. This reviewer correction occurred offline; the host result above still refers to the earlier package bytes.
 
+In a later offline package audit, the layer-reference test failed on the missing designmap layer; the synthetic fixture was updated to declare and reference one visible layer. This expresses the sample's intended page-item-layer invariant, while the Adobe page-item property table marks `ItemLayer` optional. No host action or claim about the earlier open failure followed.
+
 ### Remaining acceptance and limitations
 
 | Check | Result |
@@ -128,6 +133,7 @@ After the six-cycle pass and commit, a code review caught the font family's ID-r
 | Container/root designmap and named part paths | **PASS — offline regression test** |
 | Applied master and character-style targets resolve | **PASS — offline regressions** |
 | Font face references point to parent family `Self` IDs and contain fields Table 120 marks required | **PASS — offline regression; Table 120/schema conflicts with Example 61 on the reference value; InDesign behavior unverified** |
+| Designmap layer and page-item `ItemLayer` references resolve | **PASS — offline regression; `ItemLayer` is optional in the spec schema, and the fixture now explicitly models the relationship** |
 | Image link URI is absolute | **PASS — offline regression after the host attempt** |
 | External linked image is embedded in the IDML ZIP | **NO — intentionally external; missing-link condition remains** |
 | First corrected derivative opened in InDesign | **ATTEMPTED; FAIL — generic “Cannot open the file” dialog** |
@@ -137,12 +143,13 @@ After the six-cycle pass and commit, a code review caught the font family's ID-r
 
 ### Verification after broader offline audit
 
-- `./node_modules/.bin/tsx --test tests/idml-minimal-valid-package.test.ts tests/core.test.ts` — **18 passed, 0 failed**.
-- `npm test` — **437 passed, 0 failed**.
+- `./node_modules/.bin/tsx --test tests/idml-minimal-valid-package.test.ts tests/core.test.ts` — **19 passed, 0 failed**.
+- `npm test` — **438 passed, 0 failed**.
 - `npm run build` — **passed**.
 - `npm run lint` — **blocked by the existing dependency tree**: `@playwright/test` and `@axe-core/playwright` are missing; TypeScript then reports dependent implicit-any errors in E2E files. No dependency was installed.
 - `npm run e2e` — **blocked** because `node_modules/@playwright/test/cli.js` is missing.
 - Font schema evidence and uncertainty: Adobe IDML File Format specification Table 120 lists `FontFamily`, `FontStyleName`, `FontStyleNameNative`, `FontType`, `FullName`, `FullNameNative`, `Name`, `PlatformName`, `PostScriptName`, `Status`, `Version`, and `WritingScript` as required; the `Font` element's `Self` is also required. Table 120 defines `Font.FontFamily` as a reference to the containing `FontFamily`'s unique `Self`, while Example 61 uses the display name (`Myriad Pro`). The fixture/test follow Table 120/schema for now. The direct PDF fetch returned 404 during this review; the search index exposed the Table 120 and Example 61 text. Host acceptance is still unverified.
+- Layer evidence: the Adobe IDML specification places `Layer` elements in `designmap.xml` and its designmap/spread example includes a document layer plus `ItemLayer` on a `TextFrame`; the page-item property table marks `ItemLayer` optional. The IDML parser also treats absent layer information as visible rather than rejecting the file. The fixture test verifies the chosen explicit relationship (one designmap layer, all page items reference it) without treating omission as a proven cause of the host refusal.
 - `git diff --check` — **passed**.
 - Privacy/artifact check: `git ls-files .local` returned no tracked files; the corrected derivative remains ignored by `.gitignore:22:/.local/`. A targeted diff scan for secret-like labels returned no matches (the command's exit 1 means no matching lines).
 

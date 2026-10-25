@@ -128,3 +128,23 @@ test('minimal-valid synthetic IDML resolves its story, paragraph, object-style a
   assert.match(linkUri, /^file:\//, 'external links must use an absolute file URI');
   assert.equal(zip.file('Links/kent_hafizasi_portre.tif'), null, 'linked assets are external to the IDML package');
 });
+
+test('minimal-valid synthetic IDML resolves each page item layer to a designmap layer', async () => {
+  const zip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('minimal-valid'));
+  const designmapEntry = zip.file('designmap.xml');
+  const spreadEntry = zip.file('Spreads/Spread_u101.xml');
+  assert.ok(designmapEntry);
+  assert.ok(spreadEntry);
+
+  const designmap = await designmapEntry.async('string');
+  const spread = await spreadEntry.async('string');
+  const layerIds = [...designmap.matchAll(/<Layer\b[^>]*\bSelf="([^"]+)"/g)].map((match) => match[1]);
+  const pageItems = [...spread.matchAll(/<(?:TextFrame|Rectangle|Oval|Polygon|GraphicLine|Group)\b([^>]*)>/g)];
+  assert.ok(layerIds.length > 0, 'designmap must declare a document layer');
+  assert.ok(pageItems.length > 0, 'spread must exercise page-item layer references');
+  for (const [, attributes] of pageItems) {
+    const itemLayer = attributes.match(/\bItemLayer="([^"]+)"/)?.[1];
+    assert.ok(itemLayer, 'every page item in the fixture must name its layer');
+    assert.ok(layerIds.includes(itemLayer), `page item ItemLayer must resolve to a designmap Layer Self: ${itemLayer}`);
+  }
+});

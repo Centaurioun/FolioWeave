@@ -138,6 +138,7 @@ ${paddingComment}
       'designmap.xml',
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0" Self="d">
+  <Layer Self="u_layer_main" Name="FolioWeave Synthetic" Visible="true" Locked="false" Printable="true"/>
   <idPkg:Graphic src="Resources/Graphic.xml"/>
   <idPkg:Fonts src="Resources/Fonts.xml"/>
   <idPkg:Styles src="Resources/Styles.xml"/>
@@ -164,10 +165,10 @@ ${paddingComment}
   <Spread Self="u101">
     <Page Self="p12" Name="12" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>
     <Page Self="p13" Name="13" AppliedMaster="u_master_A" GeometricBounds="0 595.28 841.89 1190.55" ItemTransform="1 0 0 1 0 0"/>
-    <TextFrame Self="tf_headline_12" ParentStory="u201" PreviousTextFrame="n" NextTextFrame="n" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" GeometricBounds="72 56 196 540" ItemTransform="1 0 0 1 0 0">
+    <TextFrame Self="tf_headline_12" ParentStory="u201" PreviousTextFrame="n" NextTextFrame="n" ItemLayer="u_layer_main" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" GeometricBounds="72 56 196 540" ItemTransform="1 0 0 1 0 0">
       <TextFramePreference TextColumnCount="1"/>
     </TextFrame>
-    <Rectangle Self="rect_hero_12" ContentType="GraphicType" GeometricBounds="220 56 760 540" ItemTransform="1 0 0 1 0 0">
+    <Rectangle Self="rect_hero_12" ContentType="GraphicType" ItemLayer="u_layer_main" GeometricBounds="220 56 760 540" ItemTransform="1 0 0 1 0 0">
       <Image Self="img_hero_12">
         <Link Self="lnk_12" LinkResourceURI="file:/FolioWeaveSynthetic/Links/kent_hafizasi_portre.tif"/>
       </Image>
