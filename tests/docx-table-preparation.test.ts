@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import JSZip from 'jszip';
+import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
 import { prepareDocxTablePlacement } from '../packages/docx-core/src/table-preparation.ts';
 import type { ContentLedgerCell, ContentLedgerTable } from '../packages/docx-core/src/content-ledger.ts';
 
@@ -86,4 +89,58 @@ test('refuses a same-text cell whose paragraph and nested-table source order dif
 
   assert.equal(plan.classification, 'unsupported');
   assert.ok(plan.unsupportedConstructs.includes('table-cell-content-order-mismatch:table:r0c0'));
+});
+
+test('keeps unknown table cell child text as unsupported evidence and refuses preparation', async () => {
+  const zip = await JSZip.loadAsync(await buildSyntheticDocxBuffer('fidelity-ledger'));
+  const documentXml = await zip.file('word/document.xml')!.async('string');
+  const replaced = documentXml.replace(
+    '<w:p><w:r><w:t>Hücre A</w:t></w:r></w:p>',
+    '<w:p><w:r><w:t>Hücre A</w:t></w:r></w:p><w:sdt><w:sdtContent><w:p><w:r><w:t>Gizli tablo metni</w:t></w:r></w:p></w:sdtContent></w:sdt>',
+  );
+  assert.notEqual(replaced, documentXml);
+  zip.file('word/document.xml', replaced);
+  const source = await zip.generateAsync({ type: 'nodebuffer' });
+  const ledger = await buildDocxContentLedger(source);
+  const tableBlock = ledger.blocks.find((block) => block.table)!;
+  const finding = ledger.unsupportedConstructs.find((item) => item.construct === 'table-cell-child-unsupported:w:sdt');
+  const tableXml = replaced.match(/<w:tbl>[\s\S]*?<\/w:tbl>/)?.[0];
+
+  assert.equal(finding?.evidenceText, 'Gizli tablo metni');
+  assert.ok(tableBlock.table?.unsupportedConstructs.includes('table-cell-child-unsupported:w:sdt'));
+  assert.ok(tableXml);
+  assert.equal(prepareDocxTablePlacement(tableXml!, tableBlock.table!).classification, 'unsupported');
+});
+
+test('refuses over-depth nested table text walks without overflowing', () => {
+  let nestedXml = '<w:p/>';
+  let nestedLedger = ledgerTable([{ sourceOrder: 0, cells: [cell('')] }]);
+  for (let depth = 0; depth < 20; depth++) {
+    nestedXml = `<w:tbl><w:tr><w:tc><w:p/>${nestedXml}</w:tc></w:tr></w:tbl>`;
+    nestedLedger = ledgerTable([{ sourceOrder: 0, cells: [cell('', 0, [nestedLedger])] }]);
+  }
+  const xml = `<w:tbl><w:tr><w:tc><w:p/>${nestedXml}</w:tc></w:tr></w:tbl>`;
+  const ledger = ledgerTable([{ sourceOrder: 0, cells: [cell('', 0, [nestedLedger])] }]);
+
+  const plan = prepareDocxTablePlacement(xml, ledger);
+
+  assert.equal(plan.classification, 'unsupported');
+  assert.ok(plan.unsupportedConstructs.some((finding) => finding.startsWith('table-text-nesting-depth-exceeded:')));
+});
+
+test('prepares valid horizontal merge spans and refuses an orphan continuation', () => {
+  const ledger = ledgerTable([{ sourceOrder: 0, cells: [cell('Bir'), cell('leşik', 1)] }], [
+    'merged-or-spanned-table-cell:w:hMerge',
+  ]);
+  const validXml = '<w:tbl><w:tr><w:tc><w:tcPr><w:hMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Bir</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:hMerge/></w:tcPr><w:p><w:r><w:t>leşik</w:t></w:r></w:p></w:tc></w:tr></w:tbl>';
+  const valid = prepareDocxTablePlacement(validXml, ledger);
+  assert.equal(valid.classification, 'preparation-ready', JSON.stringify(valid));
+  assert.equal(valid.rows[0].cells[0].horizontalMerge, 'restart');
+  assert.equal(valid.rows[0].cells[1].horizontalMerge, 'continue');
+
+  const orphanLedger = ledgerTable([{ sourceOrder: 0, cells: [cell('leşik')] }]);
+  const orphanXml = '<w:tbl><w:tr><w:tc><w:tcPr><w:hMerge/></w:tcPr><w:p><w:r><w:t>leşik</w:t></w:r></w:p></w:tc></w:tr></w:tbl>';
+  const orphan = prepareDocxTablePlacement(orphanXml, orphanLedger);
+  assert.equal(orphan.classification, 'unsupported');
+  assert.ok(orphan.unsupportedConstructs.includes('invalid-horizontal-merge-continuation:r0c0'));
 });

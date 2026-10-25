@@ -3,6 +3,7 @@ import type { ContentLedgerCell, ContentLedgerTable } from './content-ledger.ts'
 
 type XmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
 type MergeState = 'none' | 'restart' | 'continue';
+const MAX_TABLE_NESTING_DEPTH = 16;
 
 export interface PreparedDocxTableCell {
   sourceOrder: number;
@@ -72,17 +73,30 @@ function acceptedText(nodes: XmlNode[]): string {
   return text;
 }
 
-function acceptedCellText(cell: XmlNode): string {
-  return children(cell).flatMap((child) => {
-    if (is(child, 'p')) return [acceptedText(children(child))];
-    if (is(child, 'tbl')) return [acceptedTableText(child)];
-    return [];
-  }).join('\n');
+function acceptedCellText(cell: XmlNode, path: string, unsupported: string[], depth: number): string {
+  if (depth > MAX_TABLE_NESTING_DEPTH) {
+    unsupported.push(`table-text-nesting-depth-exceeded:${path}`);
+    return '';
+  }
+  const parts: string[] = [];
+  let nestedIndex = 0;
+  for (const child of children(cell)) {
+    if (is(child, 'p')) parts.push(acceptedText(children(child)));
+    else if (is(child, 'tbl')) parts.push(acceptedTableText(child, `${path}:tbl${nestedIndex++}`, unsupported, depth + 1));
+    else if (!is(child, 'tcPr')) unsupported.push(`table-cell-child-unsupported:${nodeTag(child) ?? 'unknown'}`);
+  }
+  return parts.join('\n');
 }
 
-function acceptedTableText(table: XmlNode): string {
-  return children(table).filter((row) => is(row, 'tr')).map((row) =>
-    children(row).filter((cell) => is(cell, 'tc')).map(acceptedCellText).join('\t')
+function acceptedTableText(table: XmlNode, path: string, unsupported: string[], depth: number): string {
+  if (depth > MAX_TABLE_NESTING_DEPTH) {
+    unsupported.push(`table-text-nesting-depth-exceeded:${path}`);
+    return '';
+  }
+  return children(table).filter((row) => is(row, 'tr')).map((row, rowIndex) =>
+    children(row).filter((cell) => is(cell, 'tc')).map((cell, cellIndex) =>
+      acceptedCellText(cell, `${path}:r${rowIndex}c${cellIndex}`, unsupported, depth)
+    ).join('\t')
   ).join('\n');
 }
 
@@ -129,7 +143,7 @@ function buildPreparedTable(
   unsupported: string[],
   depth: number,
 ): PreparedDocxTable {
-  if (depth > 64) {
+  if (depth > MAX_TABLE_NESTING_DEPTH) {
     unsupported.push(`table-nesting-depth-exceeded:${path}`);
     return { classification: 'unsupported', nativePlacement: 'blocked-goal-a', rows: [], unsupportedConstructs: [`table-nesting-depth-exceeded:${path}`] };
   }
@@ -162,7 +176,7 @@ function buildPreparedTable(
       }
       if (ledgerCell.sourceOrder !== cellIndex) unsupported.push(`table-cell-order-mismatch:${path}:r${rowIndex}c${cellIndex}`);
       const cellPath = `${path}:r${rowIndex}c${cellIndex}`;
-      if (acceptedCellText(xmlCells[cellIndex]) !== ledgerCell.text) unsupported.push(`table-cell-text-mismatch:${cellPath}`);
+      if (acceptedCellText(xmlCells[cellIndex], cellPath, unsupported, depth) !== ledgerCell.text) unsupported.push(`table-cell-text-mismatch:${cellPath}`);
       const properties = mergeProperties(xmlCells[cellIndex], cellPath, unsupported);
       if (properties.gridSpan > 1) observedMerges.add('gridSpan');
       if (properties.hMerge !== 'none') observedMerges.add('hMerge');
@@ -179,6 +193,11 @@ function buildPreparedTable(
       previousHorizontalMerge = properties.hMerge;
 
       const rawContents = children(xmlCells[cellIndex]).filter((item) => is(item, 'p') || is(item, 'tbl'));
+      for (const child of children(xmlCells[cellIndex])) {
+        if (!is(child, 'p') && !is(child, 'tbl') && !is(child, 'tcPr')) {
+          unsupported.push(`table-cell-child-unsupported:${nodeTag(child) ?? 'unknown'}`);
+        }
+      }
       if (rawContents.length !== ledgerCell.contents.length) unsupported.push(`table-cell-content-shape-mismatch:${cellPath}`);
       for (let contentIndex = 0; contentIndex < Math.max(rawContents.length, ledgerCell.contents.length); contentIndex++) {
         const xmlContent = rawContents[contentIndex];

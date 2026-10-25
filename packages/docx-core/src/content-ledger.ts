@@ -395,7 +395,10 @@ function parseTable(node: XmlNode, prefix: string, rels: RelationshipMap, entrie
       const paragraphs: ContentLedgerCell['paragraphs'] = []; const nestedTables: ContentLedgerTable[] = [];
       const contents: ContentLedgerCell['contents'] = [];
       for (const item of children(cell)) {
-        if (is(item, 'p')) {
+        if ('#text' in item) {
+          const directText = String(item['#text'] ?? '');
+          if (directText.trim()) mark(`${prefix}/tr[${rowIndex}]/tc[${cellIndex}]`, 'table-cell-child-unsupported:#text', 'unsupported', unsupported, localUnsupported, directText);
+        } else if (is(item, 'p')) {
           const pPath = `${prefix}/tr[${rowIndex}]/tc[${cellIndex}]/p[${paragraphs.length}]`;
           const pId = `cell-${digest(pPath).slice(0, 12)}`;
           const p = parseParagraph(item, pId, pPath, rels, unsupported);
@@ -413,9 +416,20 @@ function parseTable(node: XmlNode, prefix: string, rels: RelationshipMap, entrie
           const nested = parseTable(item, `${prefix}/tr[${rowIndex}]/tc[${cellIndex}]/tbl[${nestedTables.length}]`, rels, entries, unsupported);
           nestedTables.push(nested); contents.push({ kind: 'table', sourceOrder: contents.length, table: nested });
           localUnsupported.push(...nested.unsupportedConstructs);
-        } else if (is(item, 'tcPr')) for (const property of children(item)) if (is(property, 'gridSpan') || is(property, 'vMerge') || is(property, 'hMerge')) {
-          const construct = `merged-or-spanned-table-cell:${tag(property)}`;
-          mark(`${prefix}/tr[${rowIndex}]/tc[${cellIndex}]`, construct, 'unsupported', unsupported, localUnsupported);
+        } else if (is(item, 'tcPr')) {
+          for (const property of children(item)) {
+            const propertyPath = `${prefix}/tr[${rowIndex}]/tc[${cellIndex}]`;
+            if (is(property, 'gridSpan') || is(property, 'vMerge') || is(property, 'hMerge')) {
+              const construct = `merged-or-spanned-table-cell:${tag(property)}`;
+              mark(propertyPath, construct, 'unsupported', unsupported, localUnsupported);
+            } else if (!('#text' in property) && tag(property)) {
+              mark(propertyPath, `table-cell-property-review:${tag(property)}`, 'review-required', unsupported, localUnsupported);
+            }
+          }
+        } else {
+          const childTag = tag(item) ?? 'unknown';
+          const childPath = `${prefix}/tr[${rowIndex}]/tc[${cellIndex}]`;
+          mark(childPath, `table-cell-child-unsupported:${childTag}`, 'unsupported', unsupported, localUnsupported, collectText(children(item)) || null);
         }
       }
       const cellText = contents.map((content) => content.kind === 'paragraph' ? content.paragraph.text : getTableText(content.table)).join('\n');
@@ -424,7 +438,7 @@ function parseTable(node: XmlNode, prefix: string, rels: RelationshipMap, entrie
     rows.push({ sourceOrder: rowIndex++, cells });
   }
   const uniqueUnsupported = [...new Set(localUnsupported)];
-  return { rows, classification: uniqueUnsupported.some((construct) => /(?:^|:)(object|oMath|oMathPara|sdt|AlternateContent|complex-field-instruction|simple-field-instruction-missing)$/.test(construct) || construct.startsWith('merged-or-spanned-table-cell:')) ? 'unsupported' : 'review-required', unsupportedConstructs: uniqueUnsupported };
+  return { rows, classification: uniqueUnsupported.some((construct) => /(?:^|:)(object|oMath|oMathPara|sdt|AlternateContent|complex-field-instruction|simple-field-instruction-missing)$/.test(construct) || construct.startsWith('merged-or-spanned-table-cell:') || construct.startsWith('table-cell-child-unsupported:')) ? 'unsupported' : 'review-required', unsupportedConstructs: uniqueUnsupported };
 }
 
 function parseNotes(entries: ArchiveEntries, partPath: 'word/footnotes.xml' | 'word/endnotes.xml', kind: 'footnote' | 'endnote', unsupported: ContentLedgerLedgerUnsupported): DocxContentLedger['notes'] {
