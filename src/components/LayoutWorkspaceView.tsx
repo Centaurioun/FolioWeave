@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -23,6 +23,7 @@ import {
 import { EditableIssueComposerPanel, ComposerMapping } from './EditableIssueComposerPanel.tsx';
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
+import { DesignerContextSummary, DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
 
 type StructuralSpread = IdmlInspectionReport['spreads'][number];
 type StructuralImage = IdmlInspectionReport['imageFrames'][number];
@@ -268,6 +269,8 @@ interface LayoutWorkspaceViewProps {
   plan?: VersionedIssuePlan;
   issueCompositions?: IssueCompositionRecord[];
   onComposeIssue?: (request: IssueCompositionRequest) => Promise<{ composition: IssueCompositionRecord; idmlDownloadUrl: string; qcDownloadUrl: string }>;
+  workspaceSelection?: DesignerWorkspaceSelection | null;
+  onWorkspaceSelectionChange?: (selection: DesignerWorkspaceSelection | null) => void;
 }
 
 export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
@@ -282,6 +285,8 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   plan,
   issueCompositions = [],
   onComposeIssue,
+  workspaceSelection,
+  onWorkspaceSelectionChange,
 }) => {
   const idmlFiles = useMemo(() => files.filter((f) => f.kind === 'idml'), [files]);
   const pdfFiles = useMemo(() => files.filter((f) => f.kind === 'pdf'), [files]);
@@ -320,6 +325,20 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     return activeReport.spreads[selectedSpreadIndex] ?? activeReport.spreads[0] ?? null;
   }, [activeReport, selectedSpreadIndex]);
 
+  useEffect(() => {
+    if (!workspaceSelection) return;
+    const targetFile = idmlFiles.find((file) => file.fileId === workspaceSelection.fileId);
+    const report = targetFile ? idmlReports[targetFile.fileId] : undefined;
+    if (!report) return;
+    setSelectedIdmlFileId(report.fileId);
+    const spreadIndex = workspaceSelection.spreadId ? report.spreads.findIndex((spread) => spread.spreadId === workspaceSelection.spreadId) : -1;
+    if (spreadIndex >= 0) setSelectedSpreadIndex(spreadIndex);
+    const frame = workspaceSelection.frameId ? [...report.textFrames, ...report.imageFrames].find((item) => item.frameId === workspaceSelection.frameId) : undefined;
+    setSelectedFrameId(frame?.frameId ?? null);
+    const requestedStory = workspaceSelection.storyId ? report.stories.find((story) => story.storyId === workspaceSelection.storyId) : undefined;
+    setSelectedStoryId(requestedStory?.storyId ?? null);
+  }, [idmlFiles, idmlReports, workspaceSelection]);
+
   const spreadFrames = useMemo(() => {
     if (!activeReport || !activeSpread) return [];
     return activeReport.textFrames.filter((tf) => tf.spreadId === activeSpread.spreadId);
@@ -340,9 +359,20 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
       if (tf?.parentStoryId) {
         return activeReport.stories.find((s) => s.storyId === tf.parentStoryId) ?? null;
       }
+      return null;
     }
     return activeReport.stories[0] ?? null;
   }, [activeReport, selectedFrameId, selectedStoryId]);
+  const currentStorySafe = currentStory?.isActive === true && currentStory.storyContext === 'document-active' && currentStory.editSafety === 'safe-editable';
+
+  const handleSelectFrame = (frameId: string, storyId?: string | null) => {
+    setSelectedFrameId(frameId);
+    const story = storyId ? activeReport?.stories.find((item) => item.storyId === storyId) : undefined;
+    const safeStoryId = story?.isActive && story.storyContext === 'document-active' && story.editSafety === 'safe-editable' ? story.storyId : undefined;
+    setSelectedStoryId(safeStoryId ?? null);
+    setValidationResult(null);
+    if (activeReport) onWorkspaceSelectionChange?.({ fileId: activeReport.fileId, ...(activeSpread ? { spreadId: activeSpread.spreadId } : {}), frameId, ...(safeStoryId ? { storyId: safeStoryId } : {}), ...(workspaceSelection?.articleId ? { articleId: workspaceSelection.articleId } : {}) });
+  };
 
   const handleTestOperation = async (targetStoryId: string) => {
     if (!activeReport) return;
@@ -453,6 +483,17 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
         </div>
       </div>
 
+      <DesignerContextSummary
+        fileName={idmlFiles.find((file) => file.fileId === activeReport?.fileId)?.originalName}
+        spreadId={activeSpread?.spreadId}
+        frameId={selectedFrameId ?? undefined}
+        storyId={currentStory?.storyId}
+        storyContext={currentStory?.storyContext}
+        storyEditSafety={currentStory?.editSafety}
+        articleId={workspaceSelection?.articleId}
+        articleTitle={articles.find((article) => article.articleId === workspaceSelection?.articleId)?.title}
+      />
+
       {/* THREE-COLUMN WORKSPACE (Spec Section 8) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* COLUMN 1: SAYFALAR / SPREADS / STORIES TREE (3 cols) */}
@@ -469,6 +510,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                 setSelectedSpreadIndex(0);
                 setSelectedFrameId(null);
                 setSelectedStoryId(null);
+                onWorkspaceSelectionChange?.({ fileId: e.target.value, ...(workspaceSelection?.articleId ? { articleId: workspaceSelection.articleId } : {}) });
                 setValidationResult(null);
                 setComposerMappings([]);
                 setComposerConfirmed(false);
@@ -501,6 +543,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                       onClick={() => {
                         setSelectedSpreadIndex(idx);
                         setPreviewMode('idml-schematic');
+                        onWorkspaceSelectionChange?.({ fileId: activeReport.fileId, spreadId: sp.spreadId, ...(workspaceSelection?.articleId ? { articleId: workspaceSelection.articleId } : {}) });
                       }}
                       className={`w-full text-left px-2.5 py-1.5 rounded text-xs font-mono tabular-nums transition-colors ${
                         selectedSpreadIndex === idx
@@ -531,6 +574,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                         onClick={() => {
                           setSelectedStoryId(st.storyId);
                           setValidationResult(null);
+                          onWorkspaceSelectionChange?.({ fileId: activeReport.fileId, ...(st.referencedOnSpreadIds[0] ? { spreadId: st.referencedOnSpreadIds[0] } : {}), storyId: st.storyId, ...(workspaceSelection?.articleId ? { articleId: workspaceSelection.articleId } : {}) });
                         }}
                         className={`w-full text-left p-2.5 rounded border text-xs transition-colors ${
                           isSelected
@@ -563,7 +607,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
         <div className="lg:col-span-5 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-4 space-y-4">
           {previewMode === 'comparison' ? (
             <EditorialComparisonView mode="comparison" files={files} report={activeReport} selectedPdfFileId={selectedPdfFileId} onSelectPdf={setSelectedPdfFileId}>
-              {activeSpread ? <div className="border border-[#D6CEBE] bg-[#EBE6DF] p-4 rounded-md"><div className="mb-2 text-xs font-mono">Forma: {activeSpread.spreadId} · Sayfalar: {activeSpread.pages.map((p) => p.name).join(" – ")}</div><StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} layers={geometryLayers} findings={activeReport?.findings} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />{activeReport && <StructuralGeometryInspector report={activeReport} spreadId={activeSpread.spreadId} selectedFrameId={selectedFrameId} layers={geometryLayers} onToggleLayer={toggleGeometryLayer} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />}</div> : <p className="p-12 text-center text-sm">Görüntülenecek IDML formasını bulunamadı.</p>}
+              {activeSpread ? <div className="border border-[#D6CEBE] bg-[#EBE6DF] p-4 rounded-md"><div className="mb-2 text-xs font-mono">Forma: {activeSpread.spreadId} · Sayfalar: {activeSpread.pages.map((p) => p.name).join(" – ")}</div><StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} layers={geometryLayers} findings={activeReport?.findings} onSelectFrame={handleSelectFrame} />{activeReport && <StructuralGeometryInspector report={activeReport} spreadId={activeSpread.spreadId} selectedFrameId={selectedFrameId} layers={geometryLayers} onToggleLayer={toggleGeometryLayer} onSelectFrame={handleSelectFrame} />}</div> : <p className="p-12 text-center text-sm">Görüntülenecek IDML formasını bulunamadı.</p>}
             </EditorialComparisonView>
           ) : previewMode === 'source-pdf' ? (
             <div className="space-y-3">
@@ -640,8 +684,8 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                     </span>
                   </div>
 
-                  <StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} layers={geometryLayers} findings={activeReport?.findings} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />
-                  {activeReport && <StructuralGeometryInspector report={activeReport} spreadId={activeSpread.spreadId} selectedFrameId={selectedFrameId} layers={geometryLayers} onToggleLayer={toggleGeometryLayer} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />}
+                  <StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} layers={geometryLayers} findings={activeReport?.findings} onSelectFrame={handleSelectFrame} />
+                  {activeReport && <StructuralGeometryInspector report={activeReport} spreadId={activeSpread.spreadId} selectedFrameId={selectedFrameId} layers={geometryLayers} onToggleLayer={toggleGeometryLayer} onSelectFrame={handleSelectFrame} />}
 
                   <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#57534E]">
                     <span>
@@ -721,6 +765,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                     <input
                       type="checkbox"
                       checked={bindingConfirmedCheckbox}
+                      disabled={!currentStorySafe}
                       onChange={(e) => setBindingConfirmedCheckbox(e.target.checked)}
                     />
                     <span>Bağlantı durumu onaylandı (bindingState: &quot;confirmed&quot;)</span>
@@ -730,7 +775,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                 <div className="flex flex-wrap gap-2 pt-1">
                   <button
                     type="button"
-                    disabled={isBusy}
+                    disabled={isBusy || !currentStorySafe}
                     onClick={() => void handleTestOperation(currentStory.storyId)}
                     className="px-3 py-1.5 text-xs font-medium text-white bg-[#1C1917] hover:bg-[#292524] rounded transition-colors whitespace-nowrap shrink-0"
                   >

@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { QualityControlView, resolveFindingWorkspaceSelection } from '../src/components/DesignDnaAndQualityViews.tsx';
+import { IssuePlannerView } from '../src/components/IssuePlannerView.tsx';
+import { LayoutWorkspaceView } from '../src/components/LayoutWorkspaceView.tsx';
+import { DesignerContextSummary } from '../src/components/DesignerContextSummary.tsx';
+import type { IdmlInspectionReport } from '../packages/contracts/src/index.ts';
+
+const report = (findingTarget: string): IdmlInspectionReport => ({
+  fileId: 'synthetic-idml', fileName: 'synthetic.idml', sha256: 'f'.repeat(64), documentFingerprint: 'fingerprint',
+  inspectedAt: '2026-10-25T00:00:00Z', idmlVersion: null, status: 'parsed', previewMode: 'approximate-structural-idml',
+  counts: { zipEntries: 1, totalUncompressedBytes: 1, spreads: 1, masterSpreads: 0, stories: 1, storiesActive: 1, storiesOrphan: 0, textFrames: 1, imageFrames: 0, styles: 0, links: 0, securityWarnings: 0 },
+  spreads: [{ spreadId: 'spread-syn', filePath: 'Spreads/Spread.xml', spreadType: 'document-spread', pages: [], textFrameIds: ['frame-syn'], imageFrameIds: [] }],
+  textFrames: [{ frameId: 'frame-syn', spreadId: 'spread-syn', spreadType: 'document-spread', isVisible: true, pageId: null, parentStoryId: 'story-syn', parentStoryResolved: true, previousFrameId: null, nextFrameId: null, bounds: null, rawBounds: null, worldBounds: null, geometry: undefined }],
+  imageFrames: [], stories: [{ storyId: 'story-syn', filePath: 'Stories/Story.xml', characterCount: 1, wordCount: 1, paragraphCount: 1, sampleExcerpt: '', appliedParagraphStyles: [], appliedCharacterStyles: [], referencedByFrameIds: ['frame-syn'], referencedOnSpreadIds: ['spread-syn'], referencedByMasterFrameIds: [], referencedOnMasterSpreadIds: [], isActive: true, storyContext: 'document-active', editSafety: 'safe-editable', unsupportedConstructs: [] }],
+  findings: [{ findingId: 'finding-syn', severity: 'warning', code: 'BROKEN_THREAD_LINK', message: 'Synthetic finding', targetId: findingTarget }],
+} as unknown as IdmlInspectionReport);
+
+test('quality findings expose a route only when the target resolves to an existing object', () => {
+  const props = { idmlReports: { 'synthetic-idml': report('frame-syn') }, articles: [], plan: null, onOpenFinding: () => {} };
+  const supported = renderToStaticMarkup(React.createElement(QualityControlView, props));
+  assert.match(supported, /Bulgunun nesnesini mizanpaj alanında aç/);
+  const unsupported = renderToStaticMarkup(React.createElement(QualityControlView, { ...props, idmlReports: { 'synthetic-idml': report('missing-target') } }));
+  assert.doesNotMatch(unsupported, /Bulgunun nesnesini mizanpaj alanında aç/);
+  assert.match(unsupported, /Synthetic finding/);
+});
+
+test('designer context keeps unsafe Story visible as read-only and never labels it editable', () => {
+  const html = renderToStaticMarkup(React.createElement(DesignerContextSummary, {
+    fileName: 'very-long-synthetic-source.idml', spreadId: 'spread-syn', frameId: 'frame-syn',
+    storyId: 'orphan-story', storyContext: 'orphan', articleId: 'article-syn', articleTitle: 'Sentetik makale',
+  }));
+  assert.match(html, /orphan-story/);
+  assert.match(html, /Salt okunur/);
+  assert.match(html, /Sentetik makale/);
+  assert.doesNotMatch(html, /düzenlenebilir hedef/);
+});
+
+test('finding selection keeps an orphan frame inspectable without promoting its Story', () => {
+  const unsafe = report('frame-syn');
+  unsafe.stories[0] = { ...unsafe.stories[0], isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only', referencedByFrameIds: [], referencedOnSpreadIds: [] };
+  const selection = resolveFindingWorkspaceSelection(unsafe, 'frame-syn');
+  assert.deepEqual(selection, { fileId: 'synthetic-idml', spreadId: 'spread-syn', frameId: 'frame-syn' });
+});
+
+test('unsafe Story context is readable but its semantic validation action is disabled', () => {
+  const unsafe = report('frame-syn');
+  unsafe.stories[0] = { ...unsafe.stories[0], isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only', referencedByFrameIds: [], referencedOnSpreadIds: [] };
+  const html = renderToStaticMarkup(React.createElement(LayoutWorkspaceView, {
+    projectId: 'project-syn', files: [{ fileId: 'synthetic-idml', originalName: 'synthetic.idml', kind: 'idml', isSampleData: true }],
+    idmlReports: { 'synthetic-idml': unsafe }, articles: [], onValidateOperation: async () => ({ valid: false }), onRequestAISuggestion: async () => {}, aiAvailable: false, isBusy: false,
+  } as never));
+  assert.match(html, /Yetim|ORPHAN/);
+  assert.match(html, /<button type="button" disabled=""[^>]*>Seçili Öyküyü \(story-syn\) Doğrula<\/button>/);
+});
+
+test('issue-plan navigation appears only for an existing Story and spread target', () => {
+  const plan = { schemaVersion: '1.0.0', planId: 'plan-syn', projectId: 'project-syn', publicationId: 'pub-syn', issueTitle: 'Sentetik', issueNumber: '1', version: 1, updatedAt: '2026-10-25T00:00:00Z', status: 'proposed', targetPageBudget: 8, articles: [{ articleId: 'article-syn', position: 1, sectionLabel: 'Bölüm', archetypeCandidates: ['arch-syn'], estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' }, targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-syn', bindingStatus: 'inferred', locked: false, reviewRequired: false }], createdBy: 'sample-seed', nativeLayoutVerified: false, isSampleData: true } as never;
+  const props = { plan, articles: [], archetypes: [], idmlReports: { 'synthetic-idml': report('frame-syn') }, onSavePlan: async () => ({ warnings: [] }), onOpenLayoutSelection: () => {}, isBusy: false };
+  const mapped = renderToStaticMarkup(React.createElement(IssuePlannerView, props));
+  assert.match(mapped, /Makale ve Story hedefini mizanpajda aç/);
+  const unsafeReport = report('frame-syn');
+  unsafeReport.stories[0] = { ...unsafeReport.stories[0], isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only', referencedByFrameIds: [], referencedOnSpreadIds: [] };
+  const unsupported = renderToStaticMarkup(React.createElement(IssuePlannerView, { ...props, idmlReports: { 'synthetic-idml': unsafeReport } }));
+  assert.doesNotMatch(unsupported, /Makale ve Story hedefini mizanpajda aç/);
+});

@@ -22,6 +22,7 @@ import {
   estimateHeuristicPageRange,
   UNASSIGNED_ARCHETYPE_ID,
 } from '../../packages/issue-planner/src/index.ts';
+import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
 
 interface IssuePlannerViewProps {
   plan: VersionedIssuePlan | null;
@@ -40,6 +41,7 @@ interface IssuePlannerViewProps {
     }
   ) => Promise<{ warnings: string[] }>;
   isBusy: boolean;
+  onOpenLayoutSelection?: (selection: DesignerWorkspaceSelection) => void;
 }
 
 export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
@@ -49,6 +51,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   idmlReports,
   onSavePlan,
   isBusy,
+  onOpenLayoutSelection,
 }) => {
   const [issueTitle, setIssueTitle] = useState(plan?.issueTitle ?? '');
   const [issueNumber, setIssueNumber] = useState(plan?.issueNumber ?? '1');
@@ -472,20 +475,17 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                           {item.targetIssueFileId && item.targetStoryId && (() => {
                             const report = idmlReports[item.targetIssueFileId];
                             const story = report?.stories.find((candidate) => candidate.storyId === item.targetStoryId);
-                            const confirmable = story?.isActive && story.storyContext === 'document-active' && story.editSafety !== 'unsupported-read-only';
+                            const confirmable = story?.isActive === true && story.storyContext === 'document-active' && story.editSafety === 'safe-editable';
+                            const targetFrame = story?.referencedByFrameIds.map((frameId) => report?.textFrames.find((frame) => frame.frameId === frameId)).find(Boolean);
+                            const targetSpreadId = targetFrame?.spreadId ?? story?.referencedOnSpreadIds[0];
                             return (
-                              <label className="mt-2 flex items-start gap-2 text-[11px] leading-relaxed text-[#57534E]">
-                                <input
-                                  type="checkbox"
-                                  disabled={!confirmable}
-                                  checked={item.bindingStatus === 'confirmed'}
-                                  onChange={(event) => setItems((prev) => prev.map((candidate, itemIndex) => itemIndex === idx
-                                    ? { ...candidate, bindingStatus: event.target.checked ? 'confirmed' : 'inferred' }
-                                    : candidate))}
-                                  className="mt-0.5 accent-[#9A3412]"
-                                />
-                                <span>{confirmable ? 'Bu makalenin bu etkin Story bağlantısını onaylıyorum.' : 'Etkin ve desteklenen Story seçilmeden bağlantı onaylanamaz.'}</span>
-                              </label>
+                              <>
+                                <label className="mt-2 flex items-start gap-2 text-[11px] leading-relaxed text-[#57534E]">
+                                  <input type="checkbox" disabled={!confirmable} checked={item.bindingStatus === 'confirmed'} onChange={(event) => setItems((prev) => prev.map((candidate, itemIndex) => itemIndex === idx ? { ...candidate, bindingStatus: event.target.checked ? 'confirmed' : 'inferred' } : candidate))} className="mt-0.5 accent-[#9A3412]" />
+                                  <span>{confirmable ? 'Bu makalenin bu etkin Story bağlantısını onaylıyorum.' : 'Etkin ve desteklenen Story seçilmeden bağlantı onaylanamaz.'}</span>
+                                </label>
+                                {onOpenLayoutSelection && report && story && targetSpreadId && <button type="button" onClick={() => onOpenLayoutSelection({ fileId: report.fileId, spreadId: targetSpreadId, ...(targetFrame ? { frameId: targetFrame.frameId } : {}), ...(confirmable ? { storyId: story.storyId } : {}), articleId: item.articleId })} className="mt-2 rounded border border-[#D6CEBE] px-2 py-1 text-[11px] text-[#9A3412] underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]">Makale ve Story hedefini mizanpajda aç</button>}
+                              </>
                             );
                           })()}
                           </>

@@ -28,6 +28,7 @@ import { IdmlInspectorView } from './components/IdmlInspectorView.tsx';
 import { ManuscriptLibraryView } from './components/ManuscriptLibraryView.tsx';
 import { IssuePlannerView } from './components/IssuePlannerView.tsx';
 import { LayoutWorkspaceView } from './components/LayoutWorkspaceView.tsx';
+import type { DesignerWorkspaceSelection } from './components/DesignerContextSummary.tsx';
 import {
   DesignDnaView,
   ExportView,
@@ -120,6 +121,7 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
+  const [designerSelection, setDesignerSelection] = useState<DesignerWorkspaceSelection | null>(null);
   const [aiProposals, setAiProposals] = useState<Record<string, AIArticleProposal>>({});
 
   // UI states
@@ -315,6 +317,24 @@ export default function App() {
     operation: EditOperation;
   }) => {
     return api.validateEditOperation(payload);
+  };
+
+  const openDesignerSelection = (target: DesignerWorkspaceSelection) => {
+    if (!snapshot) return;
+    const file = snapshot.files.find((candidate) => candidate.fileId === target.fileId && candidate.kind === 'idml');
+    const report = snapshot.idmlReports[target.fileId];
+    if (!file || !report) return;
+    const frame = target.frameId ? [...report.textFrames, ...report.imageFrames].find((candidate) => candidate.frameId === target.frameId) : undefined;
+    const spread = target.spreadId ? report.spreads.find((candidate) => candidate.spreadId === target.spreadId) : undefined;
+    const story = target.storyId ? report.stories.find((candidate) => candidate.storyId === target.storyId) : undefined;
+    const article = target.articleId ? snapshot.articles.find((candidate) => candidate.articleId === target.articleId) : undefined;
+    const targetStoryMatches = !frame || ('parentStoryId' in frame && frame.parentStoryId === story?.storyId);
+    const safeStoryId = targetStoryMatches && story?.isActive && story.storyContext === 'document-active' && story.editSafety === 'safe-editable' ? story.storyId : undefined;
+    const matchingSpreadId = frame?.spreadId ?? spread?.spreadId;
+    setDesignerSelection({ fileId: file.fileId, ...(matchingSpreadId ? { spreadId: matchingSpreadId } : {}), ...(frame ? { frameId: frame.frameId } : {}), ...(safeStoryId ? { storyId: safeStoryId } : {}), ...(article ? { articleId: article.articleId } : {}) });
+    if (article) setSelectedArticleId(article.articleId);
+    setSelectedFileId(file.fileId);
+    setActiveNav('mizanpaj-calisma-alani');
   };
 
   const handleRequestAISuggestion = async (articleId: string) => {
@@ -895,6 +915,7 @@ export default function App() {
               archetypes={snapshot.archetypes}
               idmlReports={snapshot.idmlReports}
               onSavePlan={handleSaveIssuePlan}
+              onOpenLayoutSelection={openDesignerSelection}
               isBusy={isBusy}
             />
           )}
@@ -913,6 +934,8 @@ export default function App() {
               plan={activeIssuePlan ?? undefined}
               issueCompositions={snapshot.issueCompositions}
               onComposeIssue={handleComposeIssue}
+              workspaceSelection={designerSelection}
+              onWorkspaceSelectionChange={setDesignerSelection}
             />
           )}
 
@@ -922,6 +945,7 @@ export default function App() {
               idmlReports={snapshot.idmlReports}
               articles={snapshot.articles}
               plan={activeIssuePlan}
+              onOpenFinding={openDesignerSelection}
             />
           )}
 
