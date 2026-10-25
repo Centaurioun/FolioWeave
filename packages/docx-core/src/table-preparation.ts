@@ -273,7 +273,12 @@ export function prepareDocxTablePlacement(tableXml: string, ledger: ContentLedge
   if (XMLValidator.validate(tableXml) !== true) {
     return { classification: 'unsupported', nativePlacement: 'blocked-goal-a', rows: [], unsupportedConstructs: ['malformed-table-xml'] };
   }
-  const tableNode = getTableNode(tableXml);
+  let tableNode: XmlNode | null;
+  try {
+    tableNode = getTableNode(tableXml);
+  } catch {
+    return { classification: 'unsupported', nativePlacement: 'blocked-goal-a', rows: [], unsupportedConstructs: ['table-xml-parser-refused'] };
+  }
   if (!tableNode) {
     return { classification: 'unsupported', nativePlacement: 'blocked-goal-a', rows: [], unsupportedConstructs: ['table-xml-root-missing'] };
   }

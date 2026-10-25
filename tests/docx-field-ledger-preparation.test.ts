@@ -14,7 +14,7 @@ test('content ledger retains simple field instructions and maps cached text for 
   const ledger = await buildDocxContentLedger(await zip.generateAsync({ type: 'nodebuffer' }));
   const hyperlinkBlock = ledger.blocks.find((block) => block.fieldReferences?.length === 1 && block.fieldReferences[0].instruction.startsWith('HYPERLINK'))!;
   const field = hyperlinkBlock.fieldReferences![0];
-  const prepared = prepareDocxFieldReference(field);
+  const prepared = prepareDocxFieldReference(field, hyperlinkBlock.text);
 
   assert.equal(field.cachedResult, 'İlgili 🪶 yazı');
   assert.equal(field.startUtf16, 0);
@@ -28,7 +28,7 @@ test('content ledger retains simple field instructions and maps cached text for 
   assert.equal(hyperlinkBlock.classification, 'review-required');
 
   const pageBlock = ledger.blocks.find((block) => block.fieldReferences?.some((item) => item.instruction.startsWith('PAGEREF')))!;
-  assert.equal(prepareDocxFieldReference(pageBlock.fieldReferences![0]).reason, 'pagination-dependent-field');
+  assert.equal(prepareDocxFieldReference(pageBlock.fieldReferences![0], pageBlock.text).reason, 'pagination-dependent-field');
   assert.equal(pageBlock.classification, 'review-required');
 });
 

@@ -71,3 +71,16 @@ test('media rights evidence must be explicit and cannot be inferred from a capti
     rightsBySha256: { [sha256]: { status: 'cleared', rightsHolder: ' ', evidence: '' } },
   }), /rights holder and evidence/);
 });
+
+test('media occurrences with one hash but conflicting byte metadata are blocked', async () => {
+  const ledger = structuredClone(await buildDocxContentLedger(await buildSyntheticDocxBuffer('fidelity-ledger')));
+  const tableMedia = ledger.blocks[4].media[0];
+  tableMedia.byteLength = (tableMedia.byteLength ?? 0) + 1;
+  tableMedia.contentType = 'image/jpeg';
+
+  const library = buildDocxMediaLibrary(ledger);
+
+  assert.equal(library.assets.length, 1);
+  assert.ok(library.assets[0].blockedReasons.includes('asset-metadata-conflict'));
+  assert.throws(() => assertDocxMediaPreparationReady(library), /asset-metadata-conflict/);
+});

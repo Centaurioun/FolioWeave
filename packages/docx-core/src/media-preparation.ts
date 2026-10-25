@@ -144,6 +144,10 @@ export function buildDocxMediaLibrary(ledger: DocxContentLedger, options: DocxMe
     const blockedReasons = new Set<string>();
     const targets = [...new Set(group.occurrences.map(({ media }) => media.target).filter((target): target is string => Boolean(target)))].sort();
     if (group.occurrences.some(({ media }) => !safePackageTarget(media.target))) blockedReasons.add('relationship-unresolved');
+    if (group.occurrences.some(({ media }) => media.sha256 !== group.first.sha256
+      || media.byteLength !== group.first.byteLength || media.contentType !== group.first.contentType)) {
+      blockedReasons.add('asset-metadata-conflict');
+    }
     if (!sha256) blockedReasons.add('content-hash-unavailable');
     if (!Number.isSafeInteger(group.first.byteLength) || (group.first.byteLength ?? 0) <= 0) blockedReasons.add('asset-byte-length-invalid');
     if (!group.first.contentType || !SUPPORTED_IMAGE_TYPES.has(group.first.contentType)) blockedReasons.add('image-content-type-unsupported');

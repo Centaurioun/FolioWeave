@@ -65,7 +65,7 @@ function supported(
  * supplies and verifies a document bookmark map. PAGEREF and other fields are
  * explicitly refused for automatic placement.
  */
-export function prepareDocxFieldReference(input: DocxFieldReferenceInput): DocxFieldReferencePreparation {
+export function prepareDocxFieldReference(input: DocxFieldReferenceInput, sourceText: string): DocxFieldReferencePreparation {
   if (!isValidOffset(input.startUtf16) || !isValidOffset(input.startCodePoint)) {
     return unsupported(input, 'unknown', 'invalid-source-range');
   }
@@ -73,6 +73,19 @@ export function prepareDocxFieldReference(input: DocxFieldReferenceInput): DocxF
   if (!isValidOffset(input.startUtf16 + input.cachedResult.length)
     || !isValidOffset(input.startCodePoint + Array.from(input.cachedResult).length)) {
     return unsupported(input, 'unknown', 'invalid-source-range');
+  }
+  const endUtf16 = input.startUtf16 + input.cachedResult.length;
+  const endCodePoint = input.startCodePoint + Array.from(input.cachedResult).length;
+  if (endUtf16 > sourceText.length || input.startUtf16 > sourceText.length
+    || Array.from(sourceText.slice(0, input.startUtf16)).length !== input.startCodePoint
+    || Array.from(sourceText.slice(0, endUtf16)).length !== endCodePoint
+    || (input.startUtf16 > 0 && input.startUtf16 < sourceText.length
+      && sourceText.charCodeAt(input.startUtf16 - 1) >= 0xD800 && sourceText.charCodeAt(input.startUtf16 - 1) <= 0xDBFF
+      && sourceText.charCodeAt(input.startUtf16) >= 0xDC00 && sourceText.charCodeAt(input.startUtf16) <= 0xDFFF)) {
+    return unsupported(input, 'unknown', 'invalid-source-range');
+  }
+  if (sourceText.slice(input.startUtf16, endUtf16) !== input.cachedResult) {
+    return unsupported(input, 'unknown', 'cached-result-source-mismatch');
   }
 
   const instruction = input.instruction.trim();

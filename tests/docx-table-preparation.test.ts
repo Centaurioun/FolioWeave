@@ -128,6 +128,20 @@ test('refuses over-depth nested table text walks without overflowing', () => {
   assert.ok(plan.unsupportedConstructs.some((finding) => finding.startsWith('table-text-nesting-depth-exceeded:')));
 });
 
+test('returns structured refusal when XML parser rejects extreme table nesting', () => {
+  let nested = '<w:p/>';
+  for (let depth = 0; depth < 80; depth++) nested = `<w:tbl><w:tr><w:tc>${nested}</w:tc></w:tr></w:tbl>`;
+  const xml = `<w:tbl><w:tr><w:tc>${nested}</w:tc></w:tr></w:tbl>`;
+  const ledger = ledgerTable([{ sourceOrder: 0, cells: [cell('')] }]);
+
+  const first = prepareDocxTablePlacement(xml, ledger);
+  const second = prepareDocxTablePlacement(xml, ledger);
+
+  assert.equal(first.classification, 'unsupported');
+  assert.ok(first.unsupportedConstructs.includes('table-xml-parser-refused'));
+  assert.deepEqual(second, first);
+});
+
 test('prepares valid horizontal merge spans and refuses an orphan continuation', () => {
   const ledger = ledgerTable([{ sourceOrder: 0, cells: [cell('Bir'), cell('leşik', 1)] }], [
     'merged-or-spanned-table-cell:w:hMerge',
