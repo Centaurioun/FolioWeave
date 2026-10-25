@@ -19,15 +19,39 @@ test('IDML inspection assigns the transformed page and refuses missing ItemTrans
   const report = await inspectIdmlBuffer(await zip.generateAsync({ type: 'nodebuffer' }), { fileId: 'geometry-shift', fileName: 'synthetic.idml' });
   const frame = report.textFrames.find(({ frameId }) => frameId === 'tf_opener_24');
   assert.equal(frame?.pageId, 'p25');
-  assert.equal(frame?.bounds?.left, 648);
+  assert.equal(frame?.bounds?.left, 48, 'legacy bounds remain raw GeometricBounds');
+  assert.equal(frame?.rawBounds?.left, 48);
+  assert.equal(frame?.worldBounds?.left, 648);
+  assert.equal(frame?.geometry?.version, '1.0.0');
+  assert.equal(frame?.geometry?.coordinateFrame, 'raw-object');
+  assert.equal(frame?.geometry?.pageAssignment?.status, 'resolved');
 
   const missingTransform = moved.replace(' ItemTransform="1 0 0 1 600 0"', '');
   zip.file('Spreads/Spread_u300.xml', missingTransform);
   const unresolved = await inspectIdmlBuffer(await zip.generateAsync({ type: 'nodebuffer' }), { fileId: 'geometry-missing', fileName: 'synthetic.idml' });
   const missingFrame = unresolved.textFrames.find(({ frameId }) => frameId === 'tf_opener_24');
   assert.equal(missingFrame?.pageId, undefined);
-  assert.equal(missingFrame?.bounds, null);
+  assert.equal(missingFrame?.bounds?.left, 48);
+  assert.equal(missingFrame?.rawBounds?.left, 48);
+  assert.equal(missingFrame?.worldBounds, null);
+  assert.equal(missingFrame?.geometry?.geometryResolution, 'ambiguous');
   assert.equal(missingFrame?.resolutionConfidence, 'ambiguous');
+});
+
+test('legacy stored inspection reports parse unchanged without additive geometry evidence', async () => {
+  const source = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const report = await inspectIdmlBuffer(source, { fileId: 'legacy-readable', fileName: 'synthetic.idml' });
+  const legacyShape = {
+    ...report,
+    textFrames: report.textFrames.map(({ rawBounds, worldBounds, geometry, ...frame }) => frame),
+    imageFrames: report.imageFrames.map(({ rawBounds, worldBounds, geometry, ...frame }) => frame),
+    spreads: report.spreads.map(({ pages, ...spread }) => ({
+      ...spread,
+      pages: pages.map(({ rawBounds, worldBounds, coordinateFrame, ...page }) => page),
+    })),
+  };
+  const { IdmlInspectionReportSchema } = await import('../packages/contracts/src/index.ts');
+  assert.equal(IdmlInspectionReportSchema.safeParse(legacyShape).success, true);
 });
 
 test('IDML facing-page geometry crossing the gutter remains unattributed', async () => {
@@ -62,7 +86,8 @@ test('IDML inspection composes frame and nested group ItemTransforms inner-to-ou
   zip.file('Spreads/Spread_u600.xml', transformed);
   const report = await inspectIdmlBuffer(await zip.generateAsync({ type: 'nodebuffer' }), { fileId: 'geometry-nested', fileName: 'synthetic.idml' });
   const frame = report.textFrames.find(({ frameId }) => frameId === 'tf_nested_caption');
-  assert.equal(frame?.bounds?.left, 82.5);
+  assert.equal(frame?.bounds?.left, 60, 'legacy bounds remain raw GeometricBounds');
+  assert.equal(frame?.worldBounds?.left, 82.5);
   assert.equal(frame?.pageId, 'p40');
   assert.equal(frame?.resolutionConfidence, 'nested-group-approximate');
 });

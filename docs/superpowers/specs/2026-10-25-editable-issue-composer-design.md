@@ -21,7 +21,7 @@ Add an authoring flow to FolioWeave Studio that takes an immutable IDML layout a
 
 ## Composition and content policy
 
-The first complete vertical slice supports ordered DOCX paragraphs and safe plain text plus paragraph boundaries, tabs, and forced line breaks where represented and mapped to existing IDML paragraph/character styles. A versioned fidelity ledger retains run boundaries and unsupported constructs so the composer can refuse rather than silently flatten unsupported formatting, revisions, tables, footnotes, links, or images. Style references must exist in the selected IDML. A single article maps to one confirmed, active, editable Story; duplicate target/source-block use and stale/foreign identities are rejected. The operation replaces the target Story's supported content while preserving Story identity, frame binding and threading.
+The first complete vertical slice supports ordered DOCX paragraphs and safe plain text plus paragraph boundaries, tabs, and forced line breaks where represented and mapped to existing IDML paragraph/character styles. The current structured article projection does not expose run boundaries; the versioned fidelity ledger records that run evidence is unavailable and marks unsupported constructs so the composer can refuse rather than silently flatten unsupported formatting, revisions, tables, footnotes, links, or images. Style references must exist in the selected IDML. A single article maps to one confirmed, active, editable Story; duplicate target/source-block use and stale/foreign identities are rejected. The operation replaces the target Story's supported content while preserving Story identity, frame binding and threading.
 
 ## Application and persistence
 

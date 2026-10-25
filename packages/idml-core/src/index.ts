@@ -478,17 +478,17 @@ function extractBoundsFromGeometry(node: Record<string, any>): {
 function resolveNodeBoundsInSpread(
   node: Record<string, any>,
   parentTransformChain: TransformResolution[]
-): { bounds: { top: number; left: number; bottom: number; right: number }; polygon: Point2D[] } | null {
+): { rawBounds: { top: number; left: number; bottom: number; right: number }; worldBounds: { top: number; left: number; bottom: number; right: number } | null; polygon: Point2D[] } | null {
   const localBounds = extractBoundsFromGeometry(node);
   if (!localBounds) return null;
   const resolution = composeTransformResolutions([
     parseAffineTransform(node['@_ItemTransform']),
     ...parentTransformChain.slice().reverse(),
   ]);
-  if (resolution.status !== 'resolved') return null;
+  if (resolution.status !== 'resolved') return { rawBounds: localBounds, worldBounds: null, polygon: [] };
   try {
     const polygon = transformPolygon(resolution.transform, boundsToPolygon(localBounds));
-    return { bounds: transformBounds(resolution.transform, localBounds), polygon };
+    return { rawBounds: localBounds, worldBounds: transformBounds(resolution.transform, localBounds), polygon };
   } catch {
     return null;
   }
@@ -751,12 +751,12 @@ export async function inspectIdmlBuffer(
     const pageGeometries = pageNodes.map((p: any) => {
       const localBounds = parseBoundsAttribute(p['@_GeometricBounds']);
       const transform = parseAffineTransform(p['@_ItemTransform']);
-      if (!localBounds || transform.status !== 'resolved') return { bounds: null, polygon: null };
+      if (!localBounds || transform.status !== 'resolved') return { rawBounds: localBounds, worldBounds: null, polygon: null };
       try {
         const polygon = transformPolygon(transform.transform, boundsToPolygon(localBounds));
-        return { bounds: transformBounds(transform.transform, localBounds), polygon };
+        return { rawBounds: localBounds, worldBounds: transformBounds(transform.transform, localBounds), polygon };
       } catch {
-        return { bounds: null, polygon: null };
+        return { rawBounds: localBounds, worldBounds: null, polygon: null };
       }
     });
     const pages = pageNodes.map((p: any, idx: number) => ({
@@ -764,7 +764,12 @@ export async function inspectIdmlBuffer(
       name: String(p['@_Name'] || `${idx + 1}`),
       appliedMaster:
         p['@_AppliedMaster'] && p['@_AppliedMaster'] !== 'n' ? String(p['@_AppliedMaster']) : null,
-      geometricBounds: pageGeometries[idx]!.bounds,
+      // Preserve the established raw IDML attribute semantics. World coordinates
+      // are exposed separately for the structural preview and geometry consumers.
+      geometricBounds: pageGeometries[idx]!.rawBounds,
+      rawBounds: pageGeometries[idx]!.rawBounds,
+      worldBounds: pageGeometries[idx]!.worldBounds,
+      coordinateFrame: 'raw-object' as const,
       polygon: pageGeometries[idx]!.polygon,
     }));
 
@@ -814,7 +819,8 @@ export async function inspectIdmlBuffer(
         const colCountRaw = tf.TextFramePreference?.['@_TextColumnCount'];
         const columnCount = colCountRaw ? Number(colCountRaw) : undefined;
         const resolvedGeometry = resolveNodeBoundsInSpread(tf, item.transformChain.slice(0, -1));
-        const bounds = resolvedGeometry?.bounds ?? null;
+        const bounds = resolvedGeometry?.rawBounds ?? null;
+        const worldBounds = resolvedGeometry?.worldBounds ?? null;
         const pageAssignment = resolvedGeometry
           ? resolvePolygonPage(resolvedGeometry.polygon, pages.map((page) => ({ pageId: page.pageId, polygon: page.polygon })))
           : { status: 'ambiguous' as const, reason: 'missing-polygon' as const, candidatePageIds: [] };
@@ -824,7 +830,7 @@ export async function inspectIdmlBuffer(
         const isVisible = item.visible && layerVisible;
 
         let resolutionConfidence: IdmlTextFrameRecord['resolutionConfidence'] = 'exact';
-        if (!bounds) {
+        if (!worldBounds) {
           resolutionConfidence = 'ambiguous';
           addFinding(
             'warning',
@@ -885,6 +891,15 @@ export async function inspectIdmlBuffer(
           resolutionConfidence,
           objectStyle: tf['@_AppliedObjectStyle'] ? String(tf['@_AppliedObjectStyle']) : undefined,
           bounds,
+          rawBounds: bounds,
+          worldBounds,
+          geometry: {
+            version: '1.0.0',
+            coordinateFrame: 'raw-object',
+            geometryResolution: worldBounds ? 'resolved' : 'ambiguous',
+            pageAssignment: { status: pageAssignment.status, candidatePageIds: pageAssignment.candidatePageIds,
+              ...(pageAssignment.status === 'ambiguous' ? { reason: pageAssignment.reason } : {}) },
+          },
           columnCount:
             Number.isFinite(columnCount) && (columnCount as number) > 0 ? columnCount : undefined,
           layerId,
@@ -926,12 +941,13 @@ export async function inspectIdmlBuffer(
         }
 
         const resolvedGeometry = resolveNodeBoundsInSpread(rect, item.transformChain.slice(0, -1));
-        const bounds = resolvedGeometry?.bounds ?? null;
+        const bounds = resolvedGeometry?.rawBounds ?? null;
+        const worldBounds = resolvedGeometry?.worldBounds ?? null;
         const pageAssignment = resolvedGeometry
           ? resolvePolygonPage(resolvedGeometry.polygon, pages.map((page) => ({ pageId: page.pageId, polygon: page.polygon })))
           : { status: 'ambiguous' as const, reason: 'missing-polygon' as const, candidatePageIds: [] };
         const attributedPage = pageAssignment.status === 'resolved' ? pages.find((page) => page.pageId === pageAssignment.pageId) : undefined;
-        const resolutionConfidence: IdmlImageFrameRecord['resolutionConfidence'] = !bounds || !attributedPage
+        const resolutionConfidence: IdmlImageFrameRecord['resolutionConfidence'] = !worldBounds || !attributedPage
           ? 'ambiguous'
           : item.nestingDepth > 0
           ? 'nested-group-approximate'
@@ -951,6 +967,15 @@ export async function inspectIdmlBuffer(
           linkedResourceUri: linkUri,
           contentType,
           bounds,
+          rawBounds: bounds,
+          worldBounds,
+          geometry: {
+            version: '1.0.0',
+            coordinateFrame: 'raw-object',
+            geometryResolution: worldBounds ? 'resolved' : 'ambiguous',
+            pageAssignment: { status: pageAssignment.status, candidatePageIds: pageAssignment.candidatePageIds,
+              ...(pageAssignment.status === 'ambiguous' ? { reason: pageAssignment.reason } : {}) },
+          },
         });
       }
     }
