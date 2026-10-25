@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, open, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { parseUniqueJsonObject } from './strict-json-object.ts';
-import { createHostDiscoveryTicket, HostDiscoveryTicketSchema, hostDiscoveryCredentialDigest, validateHostDiscoveryReport, type HostDiscoveryTicket } from '../../packages/native-bridge/src/host-discovery-protocol.ts';
+import { createHostDiscoveryTicket, HostDiscoveryTicketSchema, hostDiscoveryCredentialDigest, UxpRuntimeVersionSchema, validateHostDiscoveryReport, type HostDiscoveryTicket } from '../../packages/native-bridge/src/host-discovery-protocol.ts';
 
 type DiscoveryState = 'active' | 'request-dispatched' | 'accepted-untrusted' | 'refused' | 'revoked' | 'expired' | 'reconciliation-required';
 interface DurableRecord {
@@ -194,7 +194,7 @@ export class NativeDiscoverySessionStore {
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(r.requestId) &&
       /^[a-f0-9]{64}$/.test(r.credentialDigest) && Number.isFinite(Date.parse(r.issuedAt)) && Number.isFinite(Date.parse(r.expiresAt)) &&
       typeof r.expectedHostVersion === 'string' && r.expectedHostVersion.length <= 32 && /^\d+\.\d+(?:\.\d+){0,2}$/.test(r.expectedHostVersion) &&
-      typeof r.expectedUxpVersion === 'string' && r.expectedUxpVersion.length <= 32 && /^\d+\.\d+(?:\.\d+){0,2}$/.test(r.expectedUxpVersion) &&
+      UxpRuntimeVersionSchema.safeParse(r.expectedUxpVersion).success &&
       ['active','request-dispatched','accepted-untrusted','refused','revoked','expired','reconciliation-required'].includes(r.state);
   }
   private async lock<T>(fn: () => Promise<T>): Promise<T> {

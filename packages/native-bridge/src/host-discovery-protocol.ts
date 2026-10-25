@@ -5,14 +5,17 @@ export const HOST_DISCOVERY_PROTOCOL_VERSION = 'folio-native-host-discovery-v1' 
 export const HOST_DISCOVERY_CAPABILITY = 'discover-host-runtime' as const;
 export const HOST_DISCOVERY_CLASSIFICATION = 'uxp-transport-discovery-untrusted-v1' as const;
 const Id = z.string().uuid();
-const Version = z.string().min(1).max(32).regex(/^\d+\.\d+(?:\.\d+){0,2}$/);
+const HostVersion = z.string().min(1).max(32).regex(/^\d+\.\d+(?:\.\d+){0,2}$/);
+/** Preserve the raw UXP value (including Adobe's `uxp-` prefix and bounded build suffix). */
+export const UxpRuntimeVersionSchema = z.string().min(1).max(32)
+  .regex(/^(?:\d+\.\d+(?:\.\d+){0,2}|uxp-\d+\.\d+(?:\.\d+){0,2}(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?)$/);
 const DateTime = z.string().datetime();
 const Credential = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 
 export const HostDiscoveryTicketSchema = z.object({
   protocolVersion: z.literal(HOST_DISCOVERY_PROTOCOL_VERSION), capability: z.literal(HOST_DISCOVERY_CAPABILITY),
   sessionId: Id, requestId: Id, credential: Credential, issuedAt: DateTime, expiresAt: DateTime,
-  expectedHostVersion: Version, expectedUxpVersion: Version,
+  expectedHostVersion: HostVersion, expectedUxpVersion: UxpRuntimeVersionSchema,
 }).strict().superRefine((ticket, ctx) => {
   const lifetime = Date.parse(ticket.expiresAt) - Date.parse(ticket.issuedAt);
   if (lifetime <= 0 || lifetime > 60_000) ctx.addIssue({ code: 'custom', path: ['expiresAt'], message: 'Discovery ticket lifetime must be at most 60 seconds.' });
@@ -22,8 +25,8 @@ export type HostDiscoveryTicket = z.infer<typeof HostDiscoveryTicketSchema>;
 export const HostDiscoveryReportSchema = z.object({
   protocolVersion: z.literal(HOST_DISCOVERY_PROTOCOL_VERSION), capability: z.literal(HOST_DISCOVERY_CAPABILITY),
   classification: z.literal(HOST_DISCOVERY_CLASSIFICATION), sessionId: Id, requestId: Id,
-  capturedAt: DateTime, host: z.object({ name: z.literal('InDesign'), version: Version }).strict(),
-  uxpRuntimeVersion: Version, openDocumentCount: z.literal(0), transportOutcome: z.literal('request-sent'),
+  capturedAt: DateTime, host: z.object({ name: z.literal('InDesign'), version: HostVersion }).strict(),
+  uxpRuntimeVersion: UxpRuntimeVersionSchema, openDocumentCount: z.literal(0), transportOutcome: z.literal('request-sent'),
   evidenceLimits: z.tuple([
     z.literal('Host and runtime values are untrusted claims.'),
     z.literal('Native document inspection was not performed.'),

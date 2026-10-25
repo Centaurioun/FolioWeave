@@ -44,6 +44,7 @@ import { TrustedNativeCatalog } from './src/server/trusted-native-catalog.ts';
 import { runSyntheticReadinessWorker } from './packages/native-bridge/src/synthetic-readiness-worker.ts';
 import { NativeHostChannelService, MAX_CHANNEL_REPORT_BYTES } from './src/server/native-channel-service.ts';
 import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
+import { UxpRuntimeVersionSchema } from './packages/native-bridge/src/host-discovery-protocol.ts';
 import { isLoopbackHostAndOrigin } from './src/server/strict-json-object.ts';
 import { isSafeLocalMutationRequest } from './src/server/request-origin.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
@@ -74,6 +75,8 @@ export interface AppServerOptions {
   projectRepository?: ProjectRepository;
   now?: () => number;
   nativeDiscoveryEnabled?: boolean;
+  /** Test-only origin override; production discovery remains fixed to 127.0.0.1:3000. */
+  nativeDiscoveryEndpointOrigin?: string;
 }
 
 function getDefaultDataRoot(): string {
@@ -293,9 +296,19 @@ export async function createAppServer(options: AppServerOptions = {}) {
     }
   });
   const discoveryDisabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false } as const;
-  const discoveryEndpointOrigin = 'http://127.0.0.1:3000';
-  const isDiscoveryRequest = (req: express.Request): boolean => req.get('host') === '127.0.0.1:3000' &&
+  const discoveryEndpointOrigin = options.nativeDiscoveryEndpointOrigin ?? 'http://127.0.0.1:3000';
+  const discoveryEndpoint = new URL(discoveryEndpointOrigin);
+  if (discoveryEndpoint.protocol !== 'http:' || discoveryEndpoint.hostname !== '127.0.0.1' ||
+      discoveryEndpoint.username || discoveryEndpoint.password || discoveryEndpoint.pathname !== '/' ||
+      discoveryEndpoint.search || discoveryEndpoint.hash || !discoveryEndpoint.port) {
+    throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
+  }
+  const discoveryHost = discoveryEndpoint.host;
+  const isDiscoveryRequest = (req: express.Request): boolean => req.get('host') === discoveryHost &&
     req.get('origin') === discoveryEndpointOrigin && req.get('sec-fetch-site') === 'same-origin';
+  const isDiscoveryStatusReadRequest = (req: express.Request): boolean => req.get('host') === discoveryHost &&
+    req.get('sec-fetch-site') === 'same-origin' &&
+    (req.get('origin') === undefined || req.get('origin') === discoveryEndpointOrigin);
   app.options('/api/native-discovery/report', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(405).json({ error: 'NATIVE_DISCOVERY_PREFLIGHT_NOT_SUPPORTED', ...discoveryDisabled });
@@ -339,7 +352,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const versionPattern = /^\d+\.\d+(?:\.\d+){0,2}$/;
     if (req.body.expectedHostVersion.length < 1 || req.body.expectedHostVersion.length > 32 ||
         req.body.expectedUxpVersion.length < 1 || req.body.expectedUxpVersion.length > 32 ||
-        !versionPattern.test(req.body.expectedHostVersion) || !versionPattern.test(req.body.expectedUxpVersion)) {
+        !versionPattern.test(req.body.expectedHostVersion) || !UxpRuntimeVersionSchema.safeParse(req.body.expectedUxpVersion).success) {
       return res.status(400).json({ error: 'NATIVE_DISCOVERY_VERSION_FORMAT_INVALID', ...discoveryDisabled });
     }
     try {
@@ -365,7 +378,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
   app.get('/api/native-discovery/sessions/:sessionId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!isDiscoveryRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...discoveryDisabled });
+    if (!isDiscoveryStatusReadRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...discoveryDisabled });
     if (!localPairing.authenticate(getCookie(req, 'folio_local_session'))) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...discoveryDisabled });
     try {
       const status = await nativeDiscovery.status(req.params.sessionId);

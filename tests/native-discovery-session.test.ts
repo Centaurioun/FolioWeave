@@ -32,6 +32,14 @@ test('restart converts an active credential to reconciliation-required', async (
   assert.equal((await restarted.status(ticket.sessionId))?.state, 'reconciliation-required');
   assert.equal((await restarted.accept(ticket.credential, body(ticket))).status, 'refused');
 });
+test('restart preserves the exact raw UXP runtime claim in a durable discovery record', async (t) => {
+  const f = await setup(t); const rawVersion = 'uxp-9.3.0-local';
+  const ticket = await f.store.activate('21.6.0', rawVersion);
+  const durable = JSON.parse(await readFile(f.file, 'utf8')) as { records: Array<{ expectedUxpVersion: string }> };
+  assert.equal(durable.records[0]?.expectedUxpVersion, rawVersion);
+  const restarted = new NativeDiscoverySessionStore(f.file, { enabled: true }); await restarted.load();
+  assert.equal((await restarted.status(ticket.sessionId))?.state, 'reconciliation-required');
+});
 test('disabled or corrupt journal cannot activate or accept', async (t) => {
   const f = await setup(t); const disabled = new NativeDiscoverySessionStore(path.join(path.dirname(f.file), 'off.json'));
   await disabled.load(); await assert.rejects(disabled.activate('21.0.0', '8.0.0'), /disabled/i);

@@ -41,6 +41,40 @@ test('launches, creates an empty project, and switches to a selected synthetic p
   await expect(page.getByRole('button', { name: /G2-synthetic-layout\.idml/ })).toBeVisible();
 });
 
+test('same-origin browser status GET allows omitted Origin only behind pairing authentication', async ({ page }) => {
+  await page.goto('/local-pairing');
+  await page.getByLabel('Local pairing secret').fill('e2e-only-synthetic-local-pairing-secret-123456');
+  const pairPromise = page.waitForResponse((response) => response.url().endsWith('/api/local-identity/pair'));
+  await page.getByRole('button', { name: 'Pair this browser' }).click();
+  expect((await pairPromise).status()).toBe(200);
+  await page.goto('/');
+  const requestPromise = page.waitForRequest((request) => request.url().includes('/api/native-discovery/sessions/browser-header-probe'));
+  const statusPromise = page.evaluate(async () => (await fetch('/api/native-discovery/sessions/browser-header-probe', { cache: 'no-store' })).status);
+  const [request, status] = await Promise.all([requestPromise, statusPromise]);
+  const headers = await request.allHeaders();
+  expect(status).toBe(404);
+  expect(headers['sec-fetch-site']).toBe('same-origin');
+  expect(headers.host).toBe(new URL(page.url()).host);
+  expect(headers.origin).toBeUndefined();
+});
+
+test('local pairing page submits through natural same-origin browser headers and receives an HttpOnly cookie', async ({ page, context }) => {
+  await page.goto('/local-pairing');
+  const requestPromise = page.waitForRequest((request) => request.url().endsWith('/api/local-identity/pair'));
+  await page.getByLabel('Local pairing secret').fill('e2e-only-synthetic-local-pairing-secret-123456');
+  const responsePromise = page.waitForResponse((response) => response.url().endsWith('/api/local-identity/pair'));
+  await page.getByRole('button', { name: 'Pair this browser' }).click();
+  const [response, request] = await Promise.all([responsePromise, requestPromise]);
+  const headers = await request.allHeaders();
+  expect(response.status()).toBe(200);
+  expect(headers.origin).toBe(new URL(page.url()).origin);
+  expect(headers['sec-fetch-site']).toBe('same-origin');
+  expect(await page.getByRole('status').textContent()).toBe('Local owner session established.');
+  const cookie = (await context.cookies()).find((item) => item.name === 'folio_local_session');
+  expect(cookie?.httpOnly).toBe(true);
+  expect(cookie?.sameSite).toBe('Strict');
+});
+
 test('inspects IDML and source PDF separately, compares panes, and changes the selected source PDF', async ({ page }) => {
   await openSyntheticProject(page);
   await openSection(page, /Dergi Arşivi/);

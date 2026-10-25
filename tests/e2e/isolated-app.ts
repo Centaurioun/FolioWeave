@@ -13,11 +13,14 @@ import {
 
 const dataRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-g2-e2e-'));
 const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+const port = Number(process.env.E2E_PORT);
 
 async function start() {
   const app = await createAppServer({
     projectRepository: repository,
     dataRoot,
+    nativeDiscoveryEndpointOrigin: `http://127.0.0.1:${port}`,
+    pairingSecret: 'e2e-only-synthetic-local-pairing-secret-123456',
     approvalStore: new LocalApprovalStore(path.join(dataRoot, 'approvals-v1.json')),
   });
 
@@ -40,7 +43,6 @@ async function start() {
 
   const vite = await createViteServer({ server: { middlewareMode: true, hmr: false }, appType: 'spa' });
   app.use(vite.middlewares);
-  const port = Number(process.env.E2E_PORT);
   const listener = app.listen(port, '127.0.0.1');
 
   const shutdown = () => {
