@@ -45,6 +45,17 @@ test('finding selection keeps an orphan frame inspectable without promoting its 
   assert.deepEqual(selection, { fileId: 'synthetic-idml', spreadId: 'spread-syn', frameId: 'frame-syn' });
 });
 
+test('orphan Story finding without any spread or frame stays plain text', () => {
+  const unsafe = report('story-syn');
+  unsafe.stories[0] = { ...unsafe.stories[0], isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only', referencedByFrameIds: [], referencedOnSpreadIds: [], referencedOnMasterSpreadIds: [] };
+  assert.equal(resolveFindingWorkspaceSelection(unsafe, 'story-syn'), null);
+  const html = renderToStaticMarkup(React.createElement(QualityControlView, {
+    idmlReports: { 'synthetic-idml': unsafe }, articles: [], plan: null, onOpenFinding: () => {},
+  }));
+  assert.match(html, /Synthetic finding/);
+  assert.doesNotMatch(html, /Bulgunun nesnesini mizanpaj alanında aç/);
+});
+
 test('unsafe Story context is readable but its semantic validation action is disabled', () => {
   const unsafe = report('frame-syn');
   unsafe.stories[0] = { ...unsafe.stories[0], isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only', referencedByFrameIds: [], referencedOnSpreadIds: [] };
