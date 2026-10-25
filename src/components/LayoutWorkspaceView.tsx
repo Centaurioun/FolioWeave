@@ -21,6 +21,7 @@ import {
 } from '../../packages/contracts/src/index.ts';
 import { EditableIssueComposerPanel, ComposerMapping } from './EditableIssueComposerPanel.tsx';
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
+import { StructuralGeometryInspector } from './StructuralGeometryInspector.tsx';
 
 type StructuralSpread = IdmlInspectionReport['spreads'][number];
 type StructuralImage = IdmlInspectionReport['imageFrames'][number];
@@ -548,7 +549,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
         <div className="lg:col-span-5 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-4 space-y-4">
           {previewMode === 'comparison' ? (
             <EditorialComparisonView mode="comparison" files={files} report={activeReport} selectedPdfFileId={selectedPdfFileId} onSelectPdf={setSelectedPdfFileId}>
-              {activeSpread ? <div className="border border-[#D6CEBE] bg-[#EBE6DF] p-4 rounded-md"><div className="mb-2 text-xs font-mono">Forma: {activeSpread.spreadId} · Sayfalar: {activeSpread.pages.map((p) => p.name).join(" – ")}</div><StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} /></div> : <p className="p-12 text-center text-sm">Görüntülenecek IDML forması bulunamadı.</p>}
+              {activeSpread ? <div className="border border-[#D6CEBE] bg-[#EBE6DF] p-4 rounded-md"><div className="mb-2 text-xs font-mono">Forma: {activeSpread.spreadId} · Sayfalar: {activeSpread.pages.map((p) => p.name).join(" – ")}</div><StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />{activeReport && <StructuralGeometryInspector report={activeReport} spreadId={activeSpread.spreadId} selectedFrameId={selectedFrameId} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />}</div> : <p className="p-12 text-center text-sm">Görüntülenecek IDML formasını bulunamadı.</p>}
             </EditorialComparisonView>
           ) : previewMode === 'source-pdf' ? (
             <div className="space-y-3">
@@ -626,6 +627,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                   </div>
 
                   <StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />
+                  {activeReport && <StructuralGeometryInspector report={activeReport} spreadId={activeSpread.spreadId} selectedFrameId={selectedFrameId} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />}
 
                   <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#57534E]">
                     <span>

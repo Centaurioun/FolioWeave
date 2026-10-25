@@ -1,0 +1,44 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { StructuralGeometryInspector } from '../src/components/StructuralGeometryInspector.tsx';
+import type { IdmlInspectionReport } from '../packages/contracts/src/index.ts';
+
+const report = {
+  fileId: 'synthetic-file',
+  spreads: [{ spreadId: 'spread-syn-1', filePath: 'Spreads/Spread_1.xml', spreadType: 'document-spread', pages: [{ pageId: 'page-1', name: '1', appliedMaster: null, geometricBounds: null, rawBounds: null, worldBounds: { top: 0, left: 0, bottom: 800, right: 600 } }, { pageId: 'page-2', name: '2', appliedMaster: null, geometricBounds: null, rawBounds: null, worldBounds: { top: 0, left: 600, bottom: 800, right: 1200 } }] }],
+  textFrames: [
+    { frameId: 'tf-resolved', spreadId: 'spread-syn-1', spreadType: 'document-spread', isVisible: true, pageId: 'page-1', parentStoryId: 'story-active', parentStoryResolved: true, previousFrameId: null, nextFrameId: null, bounds: { top: 10, left: 20, bottom: 200, right: 300 }, rawBounds: { top: 9, left: 19, bottom: 201, right: 301 }, worldBounds: { top: 10, left: 20, bottom: 200, right: 300 }, geometry: { version: '1.0.0', coordinateFrame: 'spread-world', geometryResolution: 'resolved', pageAssignment: { status: 'resolved', candidatePageIds: ['page-1'] } } },
+    { frameId: 'tf-ambiguous', spreadId: 'spread-syn-1', spreadType: 'document-spread', isVisible: true, pageId: undefined, parentStoryId: 'story-orphan', parentStoryResolved: false, previousFrameId: null, nextFrameId: null, bounds: null, rawBounds: { top: 4, left: 8, bottom: 100, right: 140 }, worldBounds: null, geometry: { version: '1.0.0', coordinateFrame: 'raw-object', geometryResolution: 'ambiguous', pageAssignment: { status: 'ambiguous', candidatePageIds: ['page-1', 'page-2'], reason: 'crosses-gutter' } } },
+  ], imageFrames: [],
+  stories: [
+    { storyId: 'story-active', filePath: 'Stories/active.xml', characterCount: 1, wordCount: 1, paragraphCount: 1, sampleExcerpt: '', appliedParagraphStyles: [], appliedCharacterStyles: [], referencedByFrameIds: ['tf-resolved'], referencedOnSpreadIds: ['spread-syn-1'], referencedByMasterFrameIds: [], referencedOnMasterSpreadIds: [], isActive: true, storyContext: 'document-active', editSafety: 'safe-editable', unsupportedConstructs: [] },
+    { storyId: 'story-orphan', filePath: 'Stories/orphan.xml', characterCount: 1, wordCount: 1, paragraphCount: 1, sampleExcerpt: '', appliedParagraphStyles: [], appliedCharacterStyles: [], referencedByFrameIds: [], referencedOnSpreadIds: [], referencedByMasterFrameIds: [], referencedOnMasterSpreadIds: [], isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only', unsupportedConstructs: [] },
+  ],
+  findings: [{ findingId: 'finding-1', severity: 'warning', code: 'AMBIGUOUS_RESOLUTION', message: 'Uncertain geometry', targetId: 'tf-ambiguous', filePath: 'Spreads/Spread_1.xml' }],
+} as unknown as IdmlInspectionReport;
+
+test('geometry inspector exposes reversible layer toggles and object selection controls', () => {
+  const html = renderToStaticMarkup(React.createElement(StructuralGeometryInspector, { report, spreadId: 'spread-syn-1' }));
+  for (const layer of ['Text frames', 'Image frames', 'Identity', 'Raw bounds', 'Resolved bounds', 'Ambiguous geometry', 'Page candidates', 'Findings', 'Master objects']) assert.match(html, new RegExp(layer));
+  assert.match(html, /aria-pressed="true"/);
+  assert.match(html, /tf-resolved/);
+  assert.match(html, /tf-ambiguous/);
+});
+
+test('inspector distinguishes resolved and ambiguous geometry and lists page candidates', () => {
+  const html = renderToStaticMarkup(React.createElement(StructuralGeometryInspector, { report, spreadId: 'spread-syn-1' }));
+  assert.match(html, /resolved/);
+  assert.match(html, /ambiguous/);
+  assert.match(html, /page-1, page-2/);
+  assert.match(html, /crosses-gutter/);
+  assert.match(html, /raw-object/);
+  assert.match(html, /spread-world/);
+});
+
+test('orphan stories are explicitly inspection-only', () => {
+  const html = renderToStaticMarkup(React.createElement(StructuralGeometryInspector, { report, spreadId: 'spread-syn-1' }));
+  assert.match(html, /story-orphan/);
+  assert.match(html, /Yetim.*Salt okunur/);
+});
