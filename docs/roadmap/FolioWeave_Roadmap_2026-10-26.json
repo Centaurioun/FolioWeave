@@ -1,7 +1,7 @@
 {
   "project": "FolioWeave Studio",
   "date": "2026-10-25",
-  "referenceMainSha": "ab1cde5c8a04a6f3031b06d4a31882d434ed946a",
+  "referenceMainSha": "1ab5b96abd8ce565210e3386410977fe9badfeae",
   "groups": [
     {
       "id": "A",
@@ -203,8 +203,15 @@
       "dependsOn": [],
       "authorization": false,
       "conditional": false,
-      "status": "partial",
-      "acceptance": "Çapraz gutter, rotasyon ve master için deterministik testler."
+      "status": "verified",
+      "acceptance": "Çapraz gutter, rotasyon ve master için deterministik testler.",
+      "evidence": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/18"
+        ],
+        "reviewNote": "Affine/grup koordinat zinciri, rotasyon/shear, transformed polygon, gutter crossing, synthetic nested groups/master testleri mevcut. Yalnızca sentetik geometri kapanışı; native doğruluk #11 kapsamında açık."
+      }
     },
     {
       "id": 11,
@@ -438,8 +445,15 @@
       "dependsOn": [],
       "authorization": false,
       "conditional": false,
-      "status": "partial",
-      "acceptance": "Revizyonlar sessizce ana metne karışmıyor."
+      "status": "verified",
+      "acceptance": "Revizyonlar sessizce ana metne karışmıyor.",
+      "evidence": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/20"
+        ],
+        "reviewNote": "DOCX ledger accepted-view politikası: eklemeler accepted text'te ve revizyon kaydında; silmeler sadece revizyon kanıtında. Karmaşık içerik Composer'da review-required."
+      }
     },
     {
       "id": 28,
@@ -877,8 +891,15 @@
       "dependsOn": [],
       "authorization": false,
       "conditional": false,
-      "status": "partial",
-      "acceptance": "Her yazma sınırı için restart/replay/corruption negatif testi."
+      "status": "verified",
+      "acceptance": "Her yazma sınırı için restart/replay/corruption negatif testi.",
+      "evidence": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/19"
+        ],
+        "reviewNote": "Mevcut Composer için 14 gerçek store restart/fault boundary testi; duplicate/replay, corruption ve kaynak değişmezliği. Native yazma kilidi ayrı #59 görevidir."
+      }
     },
     {
       "id": 59,
@@ -928,8 +949,16 @@
       "dependsOn": [],
       "authorization": false,
       "conditional": false,
-      "status": "partial",
-      "acceptance": "Mevcut uyarılar belgelenmiş ve güvenli düzeltme ölçülmüş."
+      "status": "verified",
+      "acceptance": "Mevcut uyarılar belgelenmiş ve güvenli düzeltme ölçülmüş.",
+      "evidence": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/19",
+          "https://github.com/Centaurioun/FolioWeave/pull/24"
+        ],
+        "reviewNote": "PR #19 Vite ESM __dirname uyarısını düzeltti; PR #24 chunk'ı 521.02 kB→255.72 kB ölçerek küçülttü ve E2E doğruladı."
+      }
     },
     {
       "id": 63,
@@ -940,8 +969,15 @@
       "dependsOn": [],
       "authorization": false,
       "conditional": false,
-      "status": "not-tested",
-      "acceptance": "Yapısal IDML üretimiyle eski “metin yazılmaz” beyanı uyumlu."
+      "status": "verified",
+      "acceptance": "Yapısal IDML üretimiyle eski “metin yazılmaz” beyanı uyumlu.",
+      "evidence": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/19"
+        ],
+        "reviewNote": "README ve Composer tasarım belgeleri PR #15'teki çoklu makale/IDML türevi, yapısal QC, native sınırlarıyla uyumlu hale getirildi."
+      }
     },
     {
       "id": 64,
@@ -1266,5 +1302,67 @@
     }
   ],
   "originalTreePreserved": true,
-  "notes": "A–J / #01–#68 görev kimlikleri ve bağımlılıkları aynen korunur. Alt MCP checkbox'ları ana görev kapanışı değildir. Kanıt olmadan [x] atanmaz."
+  "notes": "A–J / #01–#68 görev kimlikleri ve bağımlılıkları aynen korunur. Alt MCP checkbox'ları ana görev kapanışı değildir. Kanıt olmadan [x] atanmaz.",
+  "statusAudit": {
+    "asOf": "2026-10-26",
+    "baselineSha": "ab1cde5c8a04a6f3031b06d4a31882d434ed946a",
+    "referenceMainSha": "1ab5b96abd8ce565210e3386410977fe9badfeae",
+    "parallelPrs": [
+      {
+        "group": "A",
+        "pr": 17,
+        "merged": true,
+        "scope": "Synthetic G1 native inspection extensions; live document oracle not delivered"
+      },
+      {
+        "group": "B",
+        "pr": 18,
+        "merged": true,
+        "scope": "Deterministic affine and group geometry"
+      },
+      {
+        "group": "D",
+        "pr": 20,
+        "merged": true,
+        "scope": "DOCX content ledger and declared tracked-change policy"
+      },
+      {
+        "group": "I",
+        "pr": 19,
+        "merged": true,
+        "scope": "Composer cross-store recovery, docs and Vite config"
+      }
+    ],
+    "additionalMergedPrs": [
+      21,
+      22,
+      24
+    ],
+    "verifiedTaskIds": [
+      10,
+      27,
+      58,
+      62,
+      63
+    ],
+    "statusCounts": {
+      "A": {
+        "done": 0,
+        "total": 9
+      },
+      "B": {
+        "done": 1,
+        "total": 5
+      },
+      "D": {
+        "done": 1,
+        "total": 8
+      },
+      "I": {
+        "done": 3,
+        "total": 6
+      }
+    },
+    "caution": "Goal-labelled PR completion does not imply all tasks within that broad roadmap group are closed. Native document writing and PDF remain unmeasured."
+  }
 }

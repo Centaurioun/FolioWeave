@@ -6,6 +6,8 @@ Bu klasör, 25 Ekim 2026'da hazırlanmış aynı **A–J, #01–#68** numaralı,
 - [Etkileşimli HTML](FolioWeave_Roadmap_Interactive_2026-10-26.html) — yerel ilerleme, filtreleme, bağımlılıklar, veri dışa aktarma; GitHub dosya görüntüleyicisi bunu uygulama olarak çalıştırmaz, yerel tarayıcıda açın
 - [Tam JSON veri modeli](FolioWeave_Roadmap_2026-10-26.json) — A–J #01–#68, kullanıcı checkbox'larından bağımsız kanıtlı MCP alt listesi
 
+**26 Ekim kanıt denetimi:** A (#17), B (#18), D (#20), I (#19) paralel PR'ları merge edilmiştir. Ana görev listesinde #10, #27, #58, #62, #63 kapanmıştır (5/68). A'nın native host/dergi kabulü hâlâ açık; PR teslimi ≠ 68 ana görev kabulü. [Ayrıntılar](FolioWeave_Roadmap_2026-10-26.md).
+
 **İşaretleme kuralı:** [x] yalnızca kapanış kabul ölçütü doğrulandığında; [ ] kısmi, bekleyen veya sahada sonuç vermeyen görev. P=paralel uygun, S=seri, D:#=bağımlılık, A=ayrı gerçek host/özel veri yetkisi, C=koşullu. MCP-01–MCP-09 alt adımları ana 68 görevi kapatmaz.
 
 **Şu andaki temel kanıt:** [PR #33](https://github.com/Centaurioun/FolioWeave/pull/33) pinli Nutria 197 katalog, gerçek `document_listOpen` başarı, `font_list` canlı hata ve yetki kontrolleri; 2 allowlisted / 193 pending / 2 refused. Yetkili native belge mutasyonu kanıtlanmamıştır.
