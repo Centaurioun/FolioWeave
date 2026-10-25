@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
+import test from 'node:test';
+
+const root = process.cwd();
+const source = readFileSync(join(root, 'tools/native-inspector/a4-read-only-candidate/main.js'), 'utf8');
+const manifest = JSON.parse(readFileSync(join(root, 'tools/native-inspector/a4-read-only-candidate/manifest.json'), 'utf8')) as Record<string, any>;
+
+function collection(rows: object[]) {
+  return { length: rows.length, item(index: number) { return rows[index]; } };
+}
+
+function setup(documents: object[], target = validTarget()) {
+  const elements: Record<string, any> = Object.fromEntries(['target', 'report', 'inspect', 'status'].map((id) => [id, {
+    value: id === 'target' ? JSON.stringify(target) : '', textContent: '', handlers: {} as Record<string, Function>,
+    addEventListener(event: string, handler: Function) { this.handlers[event] = handler; },
+  }]));
+  let panels: Record<string, any> = {};
+  const app = { documents: collection(documents) };
+  const sandbox = {
+    require(specifier: string) {
+      if (specifier === 'indesign') return { app };
+      if (specifier === 'uxp') return { entrypoints: { setup(config: any) { panels = config.panels; } }, host: { name: 'InDesign', version: '21.6.0.57' }, versions: { uxp: '8.0.0' } };
+      throw new Error(`Unapproved module: ${specifier}`);
+    },
+    JSON, String, Number, Object, Array, Map, Date, Math, Set, RegExp, Error,
+  };
+  runInNewContext(source, sandbox, { timeout: 1000 });
+  panels.a4InspectionPanel.create({ getElementById(id: string) { return elements[id]; } });
+  return { elements, click() { elements.inspect.handlers.click(); } };
+}
+
+function validTarget() {
+  return {
+    projectId: 'project-synthetic', sourceArtifactId: 'source-synthetic', sourceSha256: 'a'.repeat(64),
+    derivativeArtifactId: 'derivative-synthetic', derivativeSha256: 'b'.repeat(64),
+    issuePlanId: 'plan-synthetic', issuePlanVersion: 1, requestId: 'request-synthetic',
+    expectedPath: '/synthetic/fixture.indd', expectedNativeDocumentId: '27',
+  };
+}
+
+function syntheticDocument(overrides: Record<string, unknown> = {}) {
+  const story = { id: 3, index: 0, overflows: false, paragraphs: collection([{ appliedParagraphStyle: { name: 'Body' } }]), textStyleRanges: collection([{ appliedCharacterStyle: { name: 'None' } }]) };
+  const frame = { id: 4, name: 'Synthetic frame', parentStory: story, geometricBounds: [10, 20, 100, 220], visible: true, previousTextFrame: null, nextTextFrame: null, overflows: false, overridden: false, appliedObjectStyle: { name: 'Basic' } };
+  return {
+    id: 27, fullName: '/synthetic/fixture.indd', filePath: '/synthetic/fixture.indd', saved: true, modified: false,
+    spreads: collection([{ id: 1, index: 0, pages: collection([{ id: 2 }]) }]),
+    pages: collection([{ id: 2, index: 0, name: '1', bounds: [0, 0, 792, 612], appliedMaster: { name: 'A-Master' } }]),
+    textFrames: collection([frame]), stories: collection([story]),
+    paragraphStyles: collection([{ id: 5, name: 'Body' }]), characterStyles: collection([{ id: 6, name: 'None' }]),
+    links: collection([{ id: 7, status: 'NORMAL', filePath: '/private/must-not-emit.jpg' }]),
+    ...overrides,
+  };
+}
+
+test('A4 panel is an InDesign-only panel with no network, filesystem, or broad permissions', () => {
+  assert.deepEqual(manifest.host, { app: 'ID', minVersion: '18.5.0' });
+  assert.deepEqual(manifest.entrypoints, [{ type: 'panel', id: 'a4InspectionPanel', label: { default: 'A4 Read-only Inspection' } }]);
+  assert.equal('requiredPermissions' in manifest, false);
+  assert.doesNotMatch(source, /\bfetch\s*\(|XMLHttpRequest|require\(['"](?:fs|node:fs|child_process|node:child_process|crypto|node:crypto)['"]\)|\beval\s*\(|\bFunction\s*\(/);
+  assert.doesNotMatch(source, /\.save(?:\w*)?\s*\(|\.export(?:\w*)?\s*\(|\.place\s*\(|\.remove\s*\(|\.delete\s*\(/i);
+});
+
+test('one explicit click produces bounded identity-bound metadata without editorial text or local link paths', () => {
+  const target = validTarget();
+  const context = setup([syntheticDocument()], target);
+  assert.equal(context.elements.report.value, '');
+  context.click();
+  const report = JSON.parse(context.elements.report.value);
+  assert.equal(report.classification, 'native-host-reported-untrusted');
+  assert.deepEqual(report.target, target);
+  assert.deepEqual(report.document, {
+    id: '27', fullName: target.expectedPath, filePath: target.expectedPath,
+    saved: true, modified: false, pageCount: 1, spreadCount: 1, storyCount: 1,
+  });
+  assert.deepEqual(report.textFrames[0].bounds, [10, 20, 100, 220]);
+  assert.equal(report.textFrames[0].storyId, '3');
+  assert.deepEqual(report.stories[0].frameIds, ['4']);
+  assert.deepEqual(report.stories[0].paragraphStyleNames, ['Body']);
+  assert.equal(report.links[0].state, 'NORMAL');
+  assert.equal(JSON.stringify(report).includes('must-not-emit'), false);
+  assert.equal(JSON.stringify(report).includes('private/must-not-emit.jpg'), false);
+  assert.equal('contents' in report.stories[0], false);
+  context.click();
+  assert.equal(context.elements.report.value.length > 0, true);
+});
+
+test('wrong identity, ambiguous or modified documents, and malformed targets fail closed', () => {
+  const wrongId = setup([syntheticDocument({ id: 99 })]);
+  wrongId.click();
+  assert.equal(wrongId.elements.report.value, '');
+  assert.match(wrongId.elements.status.textContent, /refused/);
+
+  const twoDocs = setup([syntheticDocument(), syntheticDocument()]);
+  twoDocs.click();
+  assert.equal(twoDocs.elements.report.value, '');
+
+  const modified = setup([syntheticDocument({ modified: true })]);
+  modified.click();
+  assert.equal(modified.elements.report.value, '');
+
+  const malformedTarget = setup([syntheticDocument()], { ...validTarget(), derivativeSha256: 'not-a-hash' });
+  malformedTarget.click();
+  assert.equal(malformedTarget.elements.report.value, '');
+});

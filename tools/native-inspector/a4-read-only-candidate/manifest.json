@@ -1,0 +1,11 @@
+{
+  "manifestVersion": 5,
+  "id": "com.folioweave.a4-read-only-inspection-candidate",
+  "name": "FolioWeave A4 Read-only Inspection Candidate",
+  "version": "0.1.0",
+  "main": "index.html",
+  "host": { "app": "ID", "minVersion": "18.5.0" },
+  "entrypoints": [
+    { "type": "panel", "id": "a4InspectionPanel", "label": { "default": "A4 Read-only Inspection" } }
+  ]
+}
