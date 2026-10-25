@@ -99,10 +99,22 @@ test('owner status requires exact same-origin fetch metadata and exposes only bo
   assert.equal(body.nativeMutationEnabled, false);
   assert.equal(body.nativeProofAllowed, false);
   assert.equal(response.body.includes(ticket.credential), false);
+  const browserGetWithoutOrigin = await request(endpoint, 'GET', {
+    Host: '127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', Cookie: cookie,
+  });
+  assert.equal(browserGetWithoutOrigin.status, 200, 'authenticated same-origin status GET may omit Origin');
+  assert.equal((await request(endpoint, 'GET', { Host: '127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin' })).status, 401,
+    'Origin-less status GET still requires pairing authentication');
+  assert.equal((await request(endpoint, 'GET', { ...base, Origin: 'http://evil.example', 'Sec-Fetch-Site': 'same-origin', Cookie: cookie })).status, 403,
+    'unexpected Origin remains refused');
 });
 
 test('activation rejects malformed host/runtime versions without echoing submitted values', async (t) => {
   const f = await fixture(t); const cookie = await ownerCookie(f);
+  const originlessActivation = await request(`${f.base}/api/native-discovery/activation`, 'POST', {
+    Host: '127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', Cookie: cookie, 'Content-Type': 'application/json',
+  }, JSON.stringify({ expectedHostVersion: '21.0.0', expectedUxpVersion: '9.3.0', confirmZeroDocumentDiscovery: true }));
+  assert.equal(originlessActivation.status, 403, 'activation POST must retain the mandatory exact Origin');
   const response = await request(`${f.base}/api/native-discovery/activation`, 'POST', {
     Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', Cookie: cookie, 'Content-Type': 'application/json',
   }, JSON.stringify({ expectedHostVersion: 'not-a-version private-token', expectedUxpVersion: '8.0.0', confirmZeroDocumentDiscovery: true }));
