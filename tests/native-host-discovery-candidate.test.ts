@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -38,4 +39,16 @@ test('candidate does not retry after an uncertain network outcome', async () => 
 test('manifest pins the sole network permission to numeric loopback port 3000', async () => {
   const manifest = JSON.parse(await readFile(path.join(dir, 'manifest.json'), 'utf8'));
   assert.deepEqual(manifest.requiredPermissions.network.domains, ['http://127.0.0.1:3000']);
+});
+
+test('reviewed operator-console inventory matches the complete discovery candidate bytes', async () => {
+  const expected = {
+    'manifest.json': 'a7114aa1aa64229e214883555d9b110370d4666527524728f63730371852abf7',
+    'index.html': '6bca57f677183bf40dfef52b0b9cdf96b156c3847af4862ef0ec706b5129e19a',
+    'main.js': '8991a59a9938845d32bf7fdf304207e40030aa5a9aac586d0a813f21d6409f54',
+  };
+  for (const [file, hash] of Object.entries(expected)) {
+    const bytes = await readFile(path.join(dir, file));
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), hash, `${file} changed from reviewed operator inventory`);
+  }
 });
