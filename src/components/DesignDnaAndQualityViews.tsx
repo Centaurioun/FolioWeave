@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { JobProgressPanel } from './JobProgressPanel.tsx';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -404,12 +405,14 @@ export const ExportView: React.FC<{
   onRunRenderJob: (adapterId: string, sourceFileId: string, idempotencyKey: string) => Promise<{
     jobId: string;
     status: string;
+    job?: { jobId: string; state: string; jobVersion: number };
     artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
     warnings: string[];
   }>;
   onGenerateProductionOutput: (sourceFileId: string, idempotencyKey: string) => Promise<{
     jobId: string;
     status: string;
+    job?: { jobId: string; state: string; jobVersion: number };
     artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string; fileName?: string }>;
     warnings: string[];
   }>;
@@ -418,12 +421,14 @@ export const ExportView: React.FC<{
   const [renderResult, setRenderResult] = useState<{
     jobId: string;
     status: string;
+    job?: { jobId: string; state: string; jobVersion: number };
     artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
     warnings: string[];
   } | null>(null);
   const [productionResult, setProductionResult] = useState<{
     jobId: string;
     status: string;
+    job?: { jobId: string; state: string; jobVersion: number };
     artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string; fileName?: string }>;
     warnings: string[];
   } | null>(null);
@@ -485,7 +490,7 @@ export const ExportView: React.FC<{
         <button type="button" disabled={isBusy || isGeneratingProduction || !plan || !sourceFileId} onClick={() => void handleGenerateProductionOutput()} className="px-4 py-2 text-xs font-medium text-white bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 rounded-md">{isGeneratingProduction ? 'Teslim paketi hazırlanıyor…' : 'Yeni Sayı Teslim Paketi Oluştur'}</button>
         {productionError && <p role="alert" className="text-xs text-[#DC2626]">{productionError}</p>}
         {productionResult && <div className="space-y-2 p-3 bg-white border border-[#D6CEBE] rounded-md text-xs">
-          <p>İş {productionResult.jobId} · {productionResult.status}</p>
+          <JobProgressPanel jobId={productionResult.job?.jobId ?? productionResult.jobId} state={productionResult.job?.state ?? (productionResult.status === 'completed' ? 'succeeded' : productionResult.status)} jobVersion={productionResult.job?.jobVersion} warnings={productionResult.warnings} />
           {productionResult.artifacts.map((artifact) => <div key={artifact.fileId} className="flex flex-wrap items-center gap-3">
             <a className="underline text-[#9A3412]" href={`/api/artifacts/${encodeURIComponent(artifact.fileId)}/download`}>{artifact.fileName ?? 'Üretim paketini indir'}</a>
             <code>{artifact.sha256}</code><span>{artifact.validationStatus}</span>
@@ -606,6 +611,7 @@ export const ExportView: React.FC<{
 
         {renderResult && (
           <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
+            <JobProgressPanel jobId={renderResult.job?.jobId ?? renderResult.jobId} state={renderResult.job?.state ?? (renderResult.status === 'structurally-validated' || renderResult.status === 'visually-verified' ? 'succeeded' : renderResult.status)} jobVersion={renderResult.job?.jobVersion} warnings={renderResult.warnings} />
             <div>
               <strong>İş Kimliği (jobId):</strong> {renderResult.jobId} ·{' '}
               <strong>Durum (RenderStatus):</strong>{' '}
