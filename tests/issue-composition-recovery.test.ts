@@ -29,14 +29,38 @@ async function uniqueDocx(index: number): Promise<Buffer> {
   return zip.generateAsync({ type: 'nodebuffer' });
 }
 
-test('real composer and stores recover derivative-before-QC publication without changing its hash', async (t) => {
+const recoveryFaultCases = [
+  { name: 'job-created-after-journal-append', jobFault: 'job-create-after-append', expectedDerivativeCount: 0, expectedQcCount: 0, expectedJobBeforeRestart: 'queued', expectedRecordBeforeRestart: null, composeCallsBeforeFailure: 0, composeCallsAfterRestart: 1 },
+  { name: 'service-after-derivative', serviceFault: 'after-derivative', expectedQcCount: 0 },
+  { name: 'artifact-visible-file-before-manifest', artifactFault: 'artifact-rename', expectedQcCount: 0, retryFailsClosed: true },
+  { name: 'artifact-manifest-after-rename', artifactFault: 'manifest-after-rename', expectedQcCount: 0 },
+  { name: 'service-after-qc', serviceFault: 'after-qc', expectedQcCount: 1 },
+  { name: 'service-before-pending-record', serviceFault: 'before-pending-record', expectedQcCount: 1 },
+  { name: 'service-after-pending-record', serviceFault: 'after-pending-record', expectedQcCount: 1 },
+  { name: 'service-before-job-succeeded', serviceFault: 'before-job-succeeded', expectedQcCount: 1 },
+  { name: 'job-succeeded-before-append', jobFault: 'job-transition-succeeded-before-append', expectedQcCount: 1 },
+  { name: 'job-succeeded-after-append', jobFault: 'job-transition-succeeded-after-append', expectedQcCount: 1 },
+  { name: 'service-after-job-succeeded', serviceFault: 'after-job-succeeded', expectedQcCount: 1 },
+  { name: 'service-before-completed-record', serviceFault: 'before-completed-record', expectedQcCount: 1, expectedRecordBeforeRestart: 'artifacts-published' },
+  { name: 'service-after-completed-record', serviceFault: 'after-completed-record', expectedQcCount: 1, expectedRecordBeforeRestart: 'completed' },
+  { name: 'repository-completed-record-directory-sync', repositoryFault: 'manifest-directory-fsync', armAt: 'before-completed-record', expectedQcCount: 1, expectedRecordBeforeRestart: 'artifacts-published', completedAfterRestart: true },
+] as const;
+
+for (const scenario of recoveryFaultCases) test(`real composer and durable stores reconcile ${scenario.name}`, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-deterministic-recovery-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
   const projectRoot = path.join(root, 'projects');
   const artifactRoot = path.join(root, 'artifacts');
   const jobRoot = path.join(root, 'jobs');
 
-  const repository = new ProjectRepository(projectRoot);
+  let repositoryFaultArmed = false;
+  let failureInjected = false;
+  const repository = new ProjectRepository(projectRoot, (point) => {
+    if (!failureInjected && repositoryFaultArmed && 'repositoryFault' in scenario && point === scenario.repositoryFault) {
+      failureInjected = true;
+      throw new Error(`INJECTED_${scenario.name}`);
+    }
+  });
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Recovery fixture', publicationTitle: 'Synthetic' });
   const sourceIdml = await buildSyntheticIdmlBuffer('three-active-stories');
@@ -84,11 +108,10 @@ test('real composer and stores recover derivative-before-QC publication without 
     schemaVersion: SCHEMA_VERSION, projectId: project.projectId,
     idmlSourceFileId: sourceLayout.file.fileId, idmlSourceSha256: sourceLayout.file.sha256,
     planId: plan.planId, planVersion: plan.version, mode: 'issue' as const, articles,
-    idempotencyKey: 'derivative-before-qc-0001',
+    idempotencyKey: `recovery-${scenario.name}-0001`,
   };
   const request = { ...unsignedRequest, proposalDigest: await digestIssueCompositionProposal(unsignedRequest) } as IssueCompositionRequest;
 
-  let failAfterDerivative = true;
   let composeCalls = 0;
   const outputHashes: string[] = [];
   const expectedReplacements = () => imported.map((item, index) => {
@@ -108,7 +131,6 @@ test('real composer and stores recover derivative-before-QC publication without 
     activeRepository: ProjectRepository,
     jobs: NativeJobStore,
     artifactsStore: LocalArtifactStore,
-    injectFailure: boolean,
   ): Promise<IssueCompositionServiceDependencies> => ({
     repository: {
       resolve: (value) => {
@@ -154,38 +176,63 @@ test('real composer and stores recover derivative-before-QC publication without 
       };
     },
     fault: async (point) => {
-      if (injectFailure && point === 'after-derivative' && failAfterDerivative) {
-        failAfterDerivative = false;
-        throw new Error('INJECTED_AFTER_DERIVATIVE_BEFORE_QC');
+      if (!failureInjected && 'serviceFault' in scenario && point === scenario.serviceFault) {
+        failureInjected = true;
+        throw new Error(`INJECTED_${scenario.name}`);
       }
+      if (!failureInjected && 'armAt' in scenario && point === scenario.armAt) repositoryFaultArmed = true;
     },
   });
 
-  const firstJobs = new NativeJobStore(jobRoot);
+  const firstJobs = new NativeJobStore(jobRoot, {
+    fault: (point) => {
+      if (!failureInjected && 'jobFault' in scenario && point === scenario.jobFault) {
+        failureInjected = true;
+        throw new Error(`INJECTED_${scenario.name}`);
+      }
+    },
+  });
   await firstJobs.load();
-  const firstArtifacts = new LocalArtifactStore(artifactRoot, { jobStateLookup: async (jobId) => (await firstJobs.get(jobId))?.state ?? null });
+  let artifactFaultArmed = false;
+  const firstArtifacts = new LocalArtifactStore(artifactRoot, {
+    jobStateLookup: async (jobId) => (await firstJobs.get(jobId))?.state ?? null,
+    fault: (point) => {
+      if (!failureInjected && artifactFaultArmed && 'artifactFault' in scenario && point === scenario.artifactFault) {
+        failureInjected = true;
+        throw new Error(`INJECTED_${scenario.name}`);
+      }
+    },
+  });
   await firstArtifacts.load();
-  const firstService = new IssueCompositionService(await makeDependencies(repository, firstJobs, firstArtifacts, true));
-  await assert.rejects(firstService.compose(request), /INJECTED_AFTER_DERIVATIVE_BEFORE_QC/);
-  assert.equal(composeCalls, 1);
-  assert.equal(outputHashes.length, 1);
+  await firstArtifacts.putSource({ projectId: project.projectId, bytes: sourceIdml });
+  artifactFaultArmed = true;
+  const firstService = new IssueCompositionService(await makeDependencies(repository, firstJobs, firstArtifacts));
+  await assert.rejects(firstService.compose(request), new RegExp(`INJECTED_${scenario.name}`));
+  assert.equal(failureInjected, true, 'the configured durable boundary was reached');
+  assert.equal(composeCalls, 'composeCallsBeforeFailure' in scenario ? scenario.composeCallsBeforeFailure : 1);
+  assert.equal(outputHashes.length, composeCalls);
   const interruptedArtifacts = await firstArtifacts.list();
   const interruptedDerivatives = interruptedArtifacts.filter((artifact) => artifact.kind === 'derivative');
-  assert.equal(interruptedDerivatives.length, 1);
-  assert.equal(interruptedArtifacts.filter((artifact) => artifact.kind === 'report').length, 0);
+  assert.equal(interruptedDerivatives.length, 'expectedDerivativeCount' in scenario ? scenario.expectedDerivativeCount : 'retryFailsClosed' in scenario ? 0 : 1);
+  assert.equal(interruptedArtifacts.filter((artifact) => artifact.kind === 'report').length, scenario.expectedQcCount);
   const interruptedJob = await firstJobs.findIdempotent(project.projectId, request.idempotencyKey);
   assert.ok(interruptedJob);
-  assert.equal(interruptedJob.state, 'reconciliation-required');
+  const expectedJobState = 'expectedJobBeforeRestart' in scenario ? scenario.expectedJobBeforeRestart :
+    scenario.name.includes('succeeded-after-append') || scenario.name === 'service-after-job-succeeded' || scenario.name.includes('completed-record')
+      ? 'succeeded' : 'reconciliation-required';
+  assert.equal(interruptedJob.state, expectedJobState);
   const interruptedRecord = repository.findCompositionByJobId(interruptedJob.jobId);
-  assert.equal(interruptedRecord?.lifecycleStatus, 'reconciliation-required');
-  assert.equal(interruptedRecord?.derivativeArtifactId, interruptedDerivatives[0]!.artifactId);
-  assert.equal(interruptedRecord?.qcArtifactId, undefined);
-  const publishedDerivativeBytes = await firstArtifacts.read(interruptedDerivatives[0]!.artifactId);
-  assert.equal(hash(publishedDerivativeBytes), outputHashes[0]);
+  const expectedRecordStatus = 'expectedRecordBeforeRestart' in scenario ? scenario.expectedRecordBeforeRestart : 'reconciliation-required';
+  assert.equal(interruptedRecord?.lifecycleStatus ?? null, expectedRecordStatus);
+  assert.equal(interruptedRecord?.derivativeArtifactId, interruptedDerivatives[0]?.artifactId);
+  assert.equal(Boolean(interruptedRecord?.qcArtifactId), scenario.expectedQcCount === 1);
+  if (interruptedDerivatives[0]) {
+    const publishedDerivativeBytes = await firstArtifacts.read(interruptedDerivatives[0].artifactId);
+    assert.equal(hash(publishedDerivativeBytes), outputHashes[0]);
+  }
 
-  // A genuinely later writer process starts from persisted repositories/journals, not
-  // in-memory test doubles. Recovery recomposes the same bytes before it can trust QC.
-  await new Promise((resolve) => setTimeout(resolve, 2_100));
+  // A later process starts from persisted repositories/journals, not in-memory doubles.
+  if (scenario.expectedQcCount === 0) await new Promise((resolve) => setTimeout(resolve, 2_100));
   const reopenedRepository = new ProjectRepository(projectRoot);
   await reopenedRepository.ensureInitialized();
   const reopenedJobs = new NativeJobStore(jobRoot);
@@ -193,14 +240,36 @@ test('real composer and stores recover derivative-before-QC publication without 
   await reopenedJobs.recover();
   const reopenedArtifacts = new LocalArtifactStore(artifactRoot, { jobStateLookup: async (jobId) => (await reopenedJobs.get(jobId))?.state ?? null });
   await reopenedArtifacts.load();
-  const reopenedService = new IssueCompositionService(await makeDependencies(reopenedRepository, reopenedJobs, reopenedArtifacts, false));
+  const reopenedService = new IssueCompositionService(await makeDependencies(reopenedRepository, reopenedJobs, reopenedArtifacts));
+  if ('completedAfterRestart' in scenario && scenario.completedAfterRestart) {
+    assert.equal(reopenedRepository.findCompositionByJobId(interruptedJob.jobId)?.lifecycleStatus, 'completed',
+      'the completion manifest was committed before the directory-sync error and loads as completed after restart');
+  }
+  if ('retryFailsClosed' in scenario && scenario.retryFailsClosed) {
+    await assert.rejects(reopenedService.compose(request), /COMPOSITION_RECONCILIATION_REQUIRED_NO_VISIBLE_ARTIFACTS/);
+    const audit = await reopenedArtifacts.audit();
+    assert.equal(audit.orphanFileIds.length, 1, 'the atomically published but unmanifested file remains visible to store audit');
+    assert.deepEqual(audit.missingArtifactIds, []);
+    assert.deepEqual(audit.corruptArtifactIds, []);
+    assert.equal((await reopenedArtifacts.list()).filter((artifact) => artifact.kind === 'derivative' || artifact.kind === 'report').length, 0,
+      'retry does not publish a second visible artifact when the first outcome has no manifest record');
+    assert.equal((await reopenedJobs.findIdempotent(project.projectId, request.idempotencyKey))?.state, 'reconciliation-required');
+    assert.equal(reopenedRepository.findCompositionByJobId(interruptedJob.jobId)?.lifecycleStatus, 'reconciliation-required');
+    assert.deepEqual(reopenedRepository.getFileBuffer(sourceLayout.file.fileId), sourceIdml);
+    for (let index = 0; index < imported.length; index++) {
+      assert.deepEqual(reopenedRepository.getFileBuffer(imported[index]!.file.fileId), sourceDocxBytes[index]);
+    }
+    return;
+  }
   const recovered = await reopenedService.compose(request);
 
   assert.equal(recovered.lifecycleStatus, 'completed');
-  assert.equal(composeCalls, 2, 'the recovered operation invokes the real composer again');
-  assert.equal(outputHashes.length, 2);
-  assert.equal(outputHashes[1], outputHashes[0], 'same source and approved request regenerate the exact ZIP hash after a delay');
-  assert.equal(recovered.derivativeArtifactId, interruptedDerivatives[0]!.artifactId);
+  const expectedComposeCalls = 'composeCallsAfterRestart' in scenario ? scenario.composeCallsAfterRestart : scenario.expectedQcCount === 0 ? 2 : 1;
+  assert.equal(composeCalls, expectedComposeCalls, scenario.expectedQcCount === 0
+    ? 'recovery recomposes only when QC was not published' : 'recovery trusts and verifies already published derivative and QC');
+  assert.equal(outputHashes.length, expectedComposeCalls);
+  if (expectedComposeCalls === 2) assert.equal(outputHashes[1], outputHashes[0], 'same source and approved request regenerate the exact ZIP hash after a delay');
+  if (interruptedDerivatives[0]) assert.equal(recovered.derivativeArtifactId, interruptedDerivatives[0].artifactId);
   const finalArtifacts = await reopenedArtifacts.list();
   assert.equal(finalArtifacts.filter((artifact) => artifact.kind === 'derivative' && artifact.jobId === recovered.jobId).length, 1);
   assert.equal(finalArtifacts.filter((artifact) => artifact.kind === 'report' && artifact.jobId === recovered.jobId).length, 1);
@@ -213,8 +282,18 @@ test('real composer and stores recover derivative-before-QC publication without 
   assert.equal(qc.structuralValidationReport.status, 'passed');
   assert.equal(qc.structuralValidationReport.outputSha256, outputHashes[0]);
   assert.deepEqual(qc.structuralValidationReport.verifiedStories, request.articles.map((article) => article.targetStoryId));
-  assert.deepEqual(await validateIssueCompositionOutput(sourceIdml, publishedDerivativeBytes, expectedReplacements()), qc.structuralValidationReport);
+  assert.deepEqual(await validateIssueCompositionOutput(sourceIdml, await reopenedArtifacts.read(recovered.derivativeArtifactId!), expectedReplacements()), qc.structuralValidationReport);
   await inspectIdmlBuffer(await reopenedArtifacts.read(recovered.derivativeArtifactId!), { fileId: 'recovered-derivative', fileName: 'recovered.idml' });
+
+  const repeated = await reopenedService.compose(request);
+  assert.equal(repeated.compositionId, recovered.compositionId);
+  const conflicting = structuredClone(request);
+  conflicting.articles[0]!.targetStoryId = 'conflicting-story';
+  const { proposalDigest: _oldDigest, ...unsignedConflict } = conflicting;
+  conflicting.proposalDigest = await digestIssueCompositionProposal(unsignedConflict);
+  await assert.rejects(reopenedService.compose(conflicting), /idempotency/i);
+  assert.equal((await reopenedArtifacts.list()).filter((artifact) => artifact.jobId === recovered.jobId && artifact.kind === 'derivative').length, 1,
+    'same-key replay reuses one derivative; conflicting-key replay publishes nothing');
 
   assert.deepEqual(reopenedRepository.getFileBuffer(sourceLayout.file.fileId), sourceIdml, 'source IDML remains byte-identical');
   for (let index = 0; index < imported.length; index++) {
