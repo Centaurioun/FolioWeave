@@ -32,6 +32,18 @@
 
 **Açık kritik yol:** font_list tanısı → handler'ların kaynak düzeyinde denetimi → typed yetki/target policy → bağımsız onaylı sentetik türev testi. Hiçbirini mevcut başarıya dayanarak otomatik tamamlanmış sayma.
 
+## 26.10.2026 — Goal D beş paralel alt ajanın teslimi ([PR #39](https://github.com/Centaurioun/FolioWeave/pull/39))
+
+**Doğrulama:** [PR #39](https://github.com/Centaurioun/FolioWeave/pull/39) açık, merge edilmedi; son commit `1dfc1c4e5f16df65ddc082d47542ecf56aae3b21` ve son-head GitHub CI/GitGuardian başarılı. Beş ayrı hazırlık modülü + testleri, önceki DOCX Content Ledger'ı yeniden yazmadan entegre edildi. PR raporu 446 yerel test, lint/build başarısı ve altı Builder–Critic döngüsü sonunda 91/100 READY **yalnızca offline hazırlık** kapsamını bildiriyor.
+
+- [ ] **#23 — Ana görev kısmi:** run-fidelity.ts: exact UTF-16/code-point range and source coverage mapping; no native round-trip. Hazırlık tamam, native kabul/round-trip henüz yapılmadı.
+- [ ] **#24 — Ana görev kısmi:** table-preparation.ts: nested table and merge preparation with deterministic order checks; no native placement. Hazırlık tamam, native kabul/round-trip henüz yapılmadı.
+- [ ] **#25 — Ana görev kısmi:** note-preparation.ts: footnote/endnote resolution and ambiguous/orphan reporting; no native placement. Hazırlık tamam, native kabul/round-trip henüz yapılmadı.
+- [ ] **#26 — Ana görev kısmi:** reference-preparation.ts: restricted hyperlink and field-reference mapping; no native round-trip. Hazırlık tamam, native kabul/round-trip henüz yapılmadı.
+- [ ] **#28 — Ana görev kısmi:** media-preparation.ts: embedded media references, SHA-256, caption candidates and rights evidence; no native image placement. Hazırlık tamam, native kabul/round-trip henüz yapılmadı.
+
+**Açık kritik bağımlılık:** Goal A'nın güvenli native belge/Story yerleştirmesi ve gerçek türev üzerinde ölçülen doğrulama. PR #39'un başarılı olması bu kanıtın yerine geçmez. PR #39 ayrıca gözden geçirilip merge edilmedikçe `main` geliştirme tabanı değişmemiş sayılır.
+
 ## 26.10.2026 — Paralel A/B/D/I teslim ve görev kapanışı denetimi
 
 **Doğrulanan gerçek:** A (#17), B (#18), D (#20), I (#19) paralel geliştirme PR'ları `main`e **merge edildi**. A için bu *sentetik native sözleşme ve test* teslimidir; gerçek belge açma/metadata/prova testlerinin tamamı değildir. Ayrıca F (#21), G (#22) ve tarayıcı E2E (#24) PR'ları da merge edilmiştir.
@@ -122,17 +134,22 @@
 
 - [ ] **#23 · P1 · P** — Kısmi bold/italik/underline Word run biçimlendirmesi  
   - Kapanış kanıtı: Karakter aralıkları ve stiller kayıpsız round-trip. (Şimdiki durum: kısmi)
+  - **Hazırlık kanıtı:** [PR #39](https://github.com/Centaurioun/FolioWeave/pull/39): run-fidelity.ts: exact UTF-16/code-point range and source coverage mapping; no native round-trip. Durum kısmi; gerçek InDesign yerleştirme ve round-trip henüz ölçülmedi.
 - [ ] **#24 · P1 · P** — DOCX tablo hücre/satır yapısının yerleştirilmesi  
   - Kapanış kanıtı: Hücre sırası ve metni native çıktıda doğrulanmış. (Şimdiki durum: kısmi)
+  - **Hazırlık kanıtı:** [PR #39](https://github.com/Centaurioun/FolioWeave/pull/39): table-preparation.ts: nested table and merge preparation with deterministic order checks; no native placement. Durum kısmi; gerçek InDesign yerleştirme ve round-trip henüz ölçülmedi.
 - [ ] **#25 · P1 · P** — Dipnot/sonnotları bağlantılarıyla yerleştir  
   - Kapanış kanıtı: Gövde-dipnot bağları ve metin kaybı denetlenmiş. (Şimdiki durum: kısmi)
+  - **Hazırlık kanıtı:** [PR #39](https://github.com/Centaurioun/FolioWeave/pull/39): note-preparation.ts: footnote/endnote resolution and ambiguous/orphan reporting; no native placement. Durum kısmi; gerçek InDesign yerleştirme ve round-trip henüz ölçülmedi.
 - [ ] **#26 · P2 · P** — Köprü, referans ve karmaşık karakter stilleri  
   - Kapanış kanıtı: Desteklenen alt küme izlenebilir, kalanlar açık red. (Şimdiki durum: kısmi)
+  - **Hazırlık kanıtı:** [PR #39](https://github.com/Centaurioun/FolioWeave/pull/39): reference-preparation.ts: restricted hyperlink and field-reference mapping; no native round-trip. Durum kısmi; gerçek InDesign yerleştirme ve round-trip henüz ölçülmedi.
 - [x] **#27 · P1 · P** — Tracked Changes için açık kabul/red politikası  
   - Kapanış kanıtı: Revizyonlar sessizce ana metne karışmıyor. (Şimdiki durum: kısmi)
   - **Doğrulandı (26.10.2026):** DOCX ledger accepted-view politikası: eklemeler accepted text'te ve revizyon kaydında; silmeler sadece revizyon kanıtında. Karmaşık içerik Composer'da review-required. Kanıt: [PR #20](https://github.com/Centaurioun/FolioWeave/pull/20).
 - [ ] **#28 · P1 · P** — Görsel, caption, hak ve provenance varlık kütüphanesi  
   - Kapanış kanıtı: İzin, boyut, caption ve içerik ilişkileri izleniyor. (Şimdiki durum: kısmi)
+  - **Hazırlık kanıtı:** [PR #39](https://github.com/Centaurioun/FolioWeave/pull/39): media-preparation.ts: embedded media references, SHA-256, caption candidates and rights evidence; no native image placement. Durum kısmi; gerçek InDesign yerleştirme ve round-trip henüz ölçülmedi.
 - [ ] **#29 · P2 · S D:#6,#28 A** — Görsel kırpma, yerleşim ve çerçeve oranı politikası  
   - Kapanış kanıtı: Yerleşim, efekt DPI ve izinli kırpma sonucu kanıtlı. (Şimdiki durum: yapılmadı/kanıtlanmadı)
 - [ ] **#30 · P1 · S D:#2,#23 A** — DOCX kaynak ledger ile native Story metin/stil karşılaştırması  

@@ -398,7 +398,16 @@
       "authorization": false,
       "conditional": false,
       "status": "partial",
-      "acceptance": "Karakter aralıkları ve stiller kayıpsız round-trip."
+      "acceptance": "Karakter aralıkları ve stiller kayıpsız round-trip.",
+      "implementationPr": {
+        "number": 39,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/39",
+        "head": "1dfc1c4e5f16df65ddc082d47542ecf56aae3b21",
+        "state": "open-unmerged",
+        "scope": "offline-preparation-only",
+        "note": "run-fidelity.ts: exact UTF-16/code-point range and source coverage mapping; no native round-trip",
+        "verifiedOn": "2026-10-26"
+      }
     },
     {
       "id": 24,
@@ -410,7 +419,16 @@
       "authorization": false,
       "conditional": false,
       "status": "partial",
-      "acceptance": "Hücre sırası ve metni native çıktıda doğrulanmış."
+      "acceptance": "Hücre sırası ve metni native çıktıda doğrulanmış.",
+      "implementationPr": {
+        "number": 39,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/39",
+        "head": "1dfc1c4e5f16df65ddc082d47542ecf56aae3b21",
+        "state": "open-unmerged",
+        "scope": "offline-preparation-only",
+        "note": "table-preparation.ts: nested table and merge preparation with deterministic order checks; no native placement",
+        "verifiedOn": "2026-10-26"
+      }
     },
     {
       "id": 25,
@@ -422,7 +440,16 @@
       "authorization": false,
       "conditional": false,
       "status": "partial",
-      "acceptance": "Gövde-dipnot bağları ve metin kaybı denetlenmiş."
+      "acceptance": "Gövde-dipnot bağları ve metin kaybı denetlenmiş.",
+      "implementationPr": {
+        "number": 39,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/39",
+        "head": "1dfc1c4e5f16df65ddc082d47542ecf56aae3b21",
+        "state": "open-unmerged",
+        "scope": "offline-preparation-only",
+        "note": "note-preparation.ts: footnote/endnote resolution and ambiguous/orphan reporting; no native placement",
+        "verifiedOn": "2026-10-26"
+      }
     },
     {
       "id": 26,
@@ -434,7 +461,16 @@
       "authorization": false,
       "conditional": false,
       "status": "partial",
-      "acceptance": "Desteklenen alt küme izlenebilir, kalanlar açık red."
+      "acceptance": "Desteklenen alt küme izlenebilir, kalanlar açık red.",
+      "implementationPr": {
+        "number": 39,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/39",
+        "head": "1dfc1c4e5f16df65ddc082d47542ecf56aae3b21",
+        "state": "open-unmerged",
+        "scope": "offline-preparation-only",
+        "note": "reference-preparation.ts: restricted hyperlink and field-reference mapping; no native round-trip",
+        "verifiedOn": "2026-10-26"
+      }
     },
     {
       "id": 27,
@@ -465,7 +501,16 @@
       "authorization": false,
       "conditional": false,
       "status": "partial",
-      "acceptance": "İzin, boyut, caption ve içerik ilişkileri izleniyor."
+      "acceptance": "İzin, boyut, caption ve içerik ilişkileri izleniyor.",
+      "implementationPr": {
+        "number": 39,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/39",
+        "head": "1dfc1c4e5f16df65ddc082d47542ecf56aae3b21",
+        "state": "open-unmerged",
+        "scope": "offline-preparation-only",
+        "note": "media-preparation.ts: embedded media references, SHA-256, caption candidates and rights evidence; no native image placement",
+        "verifiedOn": "2026-10-26"
+      }
     },
     {
       "id": 29,
@@ -1364,5 +1409,27 @@
       }
     },
     "caution": "Goal-labelled PR completion does not imply all tasks within that broad roadmap group are closed. Native document writing and PDF remain unmeasured."
+  },
+  "goalDParallelHandoff": {
+    "date": "2026-10-26",
+    "pr": 39,
+    "prUrl": "https://github.com/Centaurioun/FolioWeave/pull/39",
+    "head": "1dfc1c4e5f16df65ddc082d47542ecf56aae3b21",
+    "state": "open-unmerged",
+    "ci": "success",
+    "gitguardian": "success",
+    "unitTestsReported": 446,
+    "claimedSubagentCount": 5,
+    "scope": "five independently testable DOCX preparation workstreams, no native round-trip",
+    "reviewReport": "docs/reviews/2026-10-26-goal-d-docx-media-six-cycle-review.md",
+    "scoreClaim": "91/100 READY (preparation review only)",
+    "taskIds": [
+      23,
+      24,
+      25,
+      26,
+      28
+    ],
+    "nextGate": "Goal A native placement, exact-target and immutable-source attestation on separately authorized synthetic derivative"
   }
 }
