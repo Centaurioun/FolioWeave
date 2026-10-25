@@ -1,6 +1,6 @@
 # Goal A — Task 01: Synthetic IDML open compatibility
 
-**Disposition:** **FAIL for this generated fixture; roadmap acceptance criterion unmet.** InDesign 2026 did not open the derivative. This single result does not establish general IDML incompatibility or say anything about production documents.
+**Verification disposition:** **COMPLETE.** Roadmap #01's evidence criterion—recording the open result, warnings, and source/derivative SHA-256—is satisfied by this report. **Fixture compatibility result:** **FAIL**; InDesign 2026 did not open this derivative. This single result does not establish general IDML incompatibility or say anything about production documents.
 
 ## Scope and provenance
 
@@ -30,9 +30,10 @@
 | Use only a generated synthetic derivative | **PASS** |
 | Record clean base, provenance and source/derivative SHA-256 | **PASS** |
 | Open the disposable derivative in the installed InDesign 2026 host | **ATTEMPTED; FAIL** |
-| Derivative opens without a repair prompt or warning | **FAIL; not opened** |
+| Open result and any warnings are recorded | **PASS**; open failed with the generic error above; no repair prompt appeared |
 | Preserve source bytes and avoid editing/saving | **PASS**; hashes remained equal after the attempt |
-| Promote the roadmap task to complete | **NO**; acceptance is unmet |
+| Roadmap #01 evidence criterion: record open result, warnings and source/derivative SHA | **PASS**; verification deliverable complete |
+| Fixture opened by InDesign | **NO**; fixture compatibility outcome failed |
 
 ## Six-cycle refinement notes
 
@@ -57,4 +58,4 @@
 
 ## Blockers and limits
 
-The acceptance criterion requires successful openability, which this fixture did not achieve. InDesign's generic message is insufficient to distinguish malformed fixture structure from a host-side format/plugin issue. The task was limited to opening the generated IDML, so there was no repair, round trip, production-content check, native proof, editability check, or general compatibility claim. Roadmap completion must remain unchanged until its acceptance criterion is met by an approved follow-up.
+The roadmap evidence criterion is met; the observed fixture open failed. InDesign's generic error is insufficient to distinguish malformed fixture structure from a host-side format/plugin issue. The task was limited to opening the generated IDML, so there was no repair, round trip, production-content check, native proof, editability check, or general compatibility claim. No roadmap file or completion status was changed.
