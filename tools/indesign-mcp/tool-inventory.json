@@ -6,10 +6,10 @@
     "packageVersion": "1.6.1"
   },
   "catalogCount": 197,
-  "discoverySha256": "49d18945b33314dd8d954e6a6bbea4a419b0db3432ce2a11837fe4190fafcb59",
-  "enabledCount": 1,
+  "discoverySha256": "dd8aa1ca03d73a7a172fa7d1d6a069e36fbc480ff4a6fdf1830f2ba16bcf7616",
+  "enabledCount": 2,
   "refusedCount": 2,
-  "pendingApprovalCount": 194,
+  "pendingApprovalCount": 193,
   "classificationLimit": "This inventory is deterministic discovery metadata, not an audited authorization decision. Only the gateway allowlist is executable.",
   "tools": [
     {
@@ -158,6 +158,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -207,6 +212,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -257,6 +267,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -302,6 +317,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -338,6 +358,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -374,8 +399,16 @@
       "outputPathFields": [],
       "authorization": "enabled-read-only-no-arguments",
       "approvalPolicy": "single-no-argument-read-only-capability",
+      "semanticReview": {
+        "status": "source-reviewed",
+        "operationClass": "read",
+        "source": "src/handlers/DocumentHandler.ts",
+        "rationale": "Enumerates every open document name and path; currently permitted only with a same-call zero-document guard.",
+        "targetMode": "no-target-zero-document-only"
+      },
+      "targetMode": "no-target-zero-document-only",
       "dispatchTestStatus": "controlled-read-only-macOS-smoke-only",
-      "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
+      "classificationBasis": "reviewed against pinned upstream handler source"
     },
     {
       "name": "document_getState",
@@ -410,6 +443,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -454,6 +492,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -498,6 +541,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -549,6 +597,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -592,6 +645,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -635,6 +693,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -683,6 +746,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -726,6 +794,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -762,6 +835,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -810,6 +888,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -883,6 +966,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -937,6 +1025,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -998,6 +1091,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1052,6 +1150,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1110,6 +1213,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1165,6 +1273,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1220,6 +1333,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1256,6 +1374,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1292,6 +1415,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1328,6 +1456,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1402,6 +1535,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1464,6 +1602,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1519,6 +1662,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1570,6 +1718,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1614,6 +1767,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1650,6 +1808,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1745,6 +1908,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1789,6 +1957,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1833,6 +2006,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1882,6 +2060,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -1941,6 +2124,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-output-bound-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2001,6 +2189,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-output-bound-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2046,6 +2239,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2082,6 +2280,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2118,6 +2321,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2154,6 +2362,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2195,6 +2408,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2231,6 +2449,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2275,6 +2498,11 @@
       "outputPathFields": [],
       "authorization": "refused",
       "approvalPolicy": "refuse-arbitrary-script",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2330,6 +2558,11 @@
       "outputPathFields": [],
       "authorization": "refused",
       "approvalPolicy": "refuse-arbitrary-script",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2380,6 +2613,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2428,6 +2666,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2477,6 +2720,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2520,6 +2768,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2556,6 +2809,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2599,6 +2857,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2678,6 +2941,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2719,6 +2987,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2772,6 +3045,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2825,6 +3103,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2879,6 +3162,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2933,6 +3221,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -2996,6 +3289,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3045,6 +3343,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3114,6 +3417,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3181,6 +3489,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "blocked-unclassified",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3249,6 +3562,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3330,6 +3648,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3409,6 +3732,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3486,6 +3814,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3549,6 +3882,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3625,6 +3963,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3661,6 +4004,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3711,6 +4059,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3747,6 +4100,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3790,6 +4148,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3840,6 +4203,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3883,6 +4251,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3919,6 +4292,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -3964,6 +4342,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4007,6 +4390,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4050,6 +4438,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4086,6 +4479,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4145,6 +4543,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4188,6 +4591,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4224,6 +4632,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4260,6 +4673,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4296,6 +4714,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4339,6 +4762,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4382,6 +4810,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4436,6 +4869,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4481,6 +4919,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-output-bound-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4526,6 +4969,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4601,6 +5049,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4681,6 +5134,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "blocked-unclassified",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4717,6 +5175,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4764,6 +5227,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4838,6 +5306,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4879,6 +5352,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -4945,6 +5423,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "blocked-unclassified",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5004,6 +5487,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5073,6 +5561,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5149,6 +5642,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "blocked-unclassified",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5185,6 +5683,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5230,6 +5733,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5290,6 +5798,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5345,6 +5858,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5423,6 +5941,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5496,6 +6019,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5558,6 +6086,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5608,6 +6141,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5669,6 +6207,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5744,6 +6287,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5814,6 +6362,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5895,6 +6448,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -5965,6 +6523,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -6039,6 +6602,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -6099,6 +6667,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -6167,6 +6740,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -6221,6 +6799,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -6312,6 +6895,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -6403,6 +6991,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -6493,6 +7086,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -6566,6 +7164,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -6620,6 +7223,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -6683,6 +7291,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -6754,6 +7367,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -6814,6 +7432,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -6881,6 +7504,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -6944,6 +7572,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -6980,6 +7613,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -7027,6 +7665,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -7111,6 +7754,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -7185,6 +7833,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -7266,6 +7919,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -7361,6 +8019,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -7435,6 +8098,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -7511,6 +8179,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -7569,6 +8242,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -7634,6 +8312,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -7691,6 +8374,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "blocked-unclassified",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -7769,6 +8457,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -7805,6 +8498,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -7879,6 +8577,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -7915,6 +8618,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -7986,6 +8694,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8022,6 +8735,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8081,6 +8799,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8124,6 +8847,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8226,6 +8954,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8262,6 +8995,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8304,6 +9042,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8378,6 +9121,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8430,6 +9178,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8466,12 +9219,17 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
     {
       "name": "font_list",
-      "description": "[FolioWeave: pending-approval] List all available fonts",
+      "description": "[FolioWeave: read-only] List all available fonts",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -8500,10 +9258,18 @@
         "document_id"
       ],
       "outputPathFields": [],
-      "authorization": "pending-approval",
-      "approvalPolicy": "pending-read-scope-review",
-      "dispatchTestStatus": "not-native-dispatched",
-      "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
+      "authorization": "enabled-read-only-no-arguments",
+      "approvalPolicy": "single-no-argument-read-only-capability",
+      "semanticReview": {
+        "status": "source-reviewed",
+        "operationClass": "read",
+        "source": "src/handlers/FontHandler.ts",
+        "rationale": "Reads app.fonts family/style/postscript/type values and does not resolve or inspect a document.",
+        "targetMode": "application-global-no-document-target"
+      },
+      "targetMode": "application-global-no-document-target",
+      "dispatchTestStatus": "controlled-native-smoke-returned-error-detail-not-retained",
+      "classificationBasis": "reviewed against pinned upstream handler source"
     },
     {
       "name": "font_find",
@@ -8544,6 +9310,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8593,6 +9364,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "blocked-unclassified",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8639,6 +9415,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8675,6 +9456,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8741,6 +9527,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8800,6 +9591,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8860,6 +9656,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "blocked-unclassified",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8915,6 +9716,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "blocked-unclassified",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -8964,6 +9770,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9021,6 +9832,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9057,6 +9873,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9106,6 +9927,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9159,6 +9985,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9203,6 +10034,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9280,6 +10116,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9353,6 +10194,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9432,6 +10278,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9500,6 +10351,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9577,6 +10433,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "blocked-unclassified",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9626,6 +10487,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9662,6 +10528,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9698,6 +10569,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9734,6 +10610,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9770,6 +10651,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9806,6 +10692,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9911,6 +10802,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -9992,6 +10888,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10041,6 +10942,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10090,6 +10996,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10144,6 +11055,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10199,6 +11115,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10264,6 +11185,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10312,6 +11238,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10367,6 +11298,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10403,6 +11339,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10454,7 +11395,7 @@
       "execution": {
         "taskSupport": "forbidden"
       },
-      "operationClass": "read",
+      "operationClass": "write",
       "targetFields": [
         "document_id",
         "frameIndex",
@@ -10462,9 +11403,17 @@
       ],
       "outputPathFields": [],
       "authorization": "pending-approval",
-      "approvalPolicy": "pending-read-scope-review",
+      "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "source-reviewed",
+        "operationClass": "write",
+        "source": "src/handlers/ListHandler.ts",
+        "rationale": "Sets paragraph.numberingRestart and paragraph.numberingStartAt.",
+        "targetMode": "document-target-required-upstream-defaults-front-document"
+      },
+      "targetMode": "document-target-required-upstream-defaults-front-document",
       "dispatchTestStatus": "not-native-dispatched",
-      "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
+      "classificationBasis": "reviewed against pinned upstream handler source"
     },
     {
       "name": "dataMerge_selectDataSource",
@@ -10507,6 +11456,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10543,6 +11497,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10597,6 +11556,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10650,6 +11614,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10686,6 +11655,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-derivative-and-exact-target-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10738,7 +11712,7 @@
       "execution": {
         "taskSupport": "forbidden"
       },
-      "operationClass": "read",
+      "operationClass": "export",
       "targetFields": [
         "documentIndex",
         "document_id",
@@ -10746,9 +11720,17 @@
       ],
       "outputPathFields": [],
       "authorization": "pending-approval",
-      "approvalPolicy": "pending-read-scope-review",
+      "approvalPolicy": "pending-output-bound-review",
+      "semanticReview": {
+        "status": "source-reviewed",
+        "operationClass": "export",
+        "source": "src/handlers/PreviewHandler.ts",
+        "rationale": "Exports a page image to a generated temporary filesystem path and returns the bytes.",
+        "targetMode": "document-target-required-upstream-defaults-front-document"
+      },
+      "targetMode": "document-target-required-upstream-defaults-front-document",
       "dispatchTestStatus": "not-native-dispatched",
-      "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
+      "classificationBasis": "reviewed against pinned upstream handler source"
     },
     {
       "name": "recipe_flowTextStory",
@@ -10820,6 +11802,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "blocked-unclassified",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10884,6 +11871,11 @@
       ],
       "authorization": "pending-approval",
       "approvalPolicy": "blocked-unclassified",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     },
@@ -10923,6 +11915,11 @@
       "outputPathFields": [],
       "authorization": "pending-approval",
       "approvalPolicy": "pending-read-scope-review",
+      "semanticReview": {
+        "status": "unreviewed",
+        "rationale": "Heuristic classification is not handler authorization."
+      },
+      "targetMode": "declared-target-requires-strict-resolution",
       "dispatchTestStatus": "not-native-dispatched",
       "classificationBasis": "heuristic from tool name, description, and declared schema; handler semantics require review"
     }

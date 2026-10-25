@@ -2,7 +2,7 @@
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { UPSTREAM_LIST_OPEN_WRAPPED_SHA256 } from './guard.mjs';
+import { UPSTREAM_READ_ONLY_SCRIPT_SHA256S } from './guard.mjs';
 import { addZeroDocumentGuard, verifyNativeScriptHash } from './native-script-policy.mjs';
 
 const root = process.env.FOLIOWEAVE_NUTRIA_ROOT;
@@ -41,7 +41,7 @@ const rawRunner = createJxaRunner({
 });
 const runner = {
   run(code) {
-    verifyNativeScriptHash(code, UPSTREAM_LIST_OPEN_WRAPPED_SHA256);
+    verifyNativeScriptHash(code, UPSTREAM_READ_ONLY_SCRIPT_SHA256S);
     return rawRunner.run(addZeroDocumentGuard(code));
   },
 };

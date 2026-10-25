@@ -5,7 +5,7 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { EXPECTED_INDESIGN_BUNDLE_VERSION, UPSTREAM_BRIDGE_PATCHED_SHA256, UPSTREAM_COMMIT, UPSTREAM_LIST_OPEN_COMPONENTS, UPSTREAM_LIST_OPEN_WRAPPED_SHA256, UPSTREAM_VERSION, gate, refusal, labelTools, validateGatewayConfig } from './guard.mjs';
+import { EXPECTED_INDESIGN_BUNDLE_VERSION, UPSTREAM_BRIDGE_PATCHED_SHA256, UPSTREAM_COMMIT, UPSTREAM_FONT_LIST_HANDLER_SHA256, UPSTREAM_FONT_LIST_WRAPPED_SHA256, UPSTREAM_LIST_OPEN_COMPONENTS, UPSTREAM_LIST_OPEN_WRAPPED_SHA256, UPSTREAM_VERSION, gate, refusal, labelTools, validateGatewayConfig } from './guard.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE_TOKEN_ENV = 'FOLIOWEAVE_NUTRIA_BRIDGE_TOKEN';
@@ -34,6 +34,9 @@ function checkedUpstream() {
       manifest.patchedBridgeSha256 !== UPSTREAM_BRIDGE_PATCHED_SHA256 ||
       manifest.patchedBridgeSha256 !== sha256(readFileSync(bridge)) ||
       manifest.listOpenScriptSha256 !== UPSTREAM_LIST_OPEN_WRAPPED_SHA256 ||
+      manifest.fontListScriptSha256 !== UPSTREAM_FONT_LIST_WRAPPED_SHA256 ||
+      manifest.fontListHandlerSha256 !== UPSTREAM_FONT_LIST_HANDLER_SHA256 ||
+      sha256(readFileSync(path.join(root,'dist/handlers/FontHandler.js'))) !== UPSTREAM_FONT_LIST_HANDLER_SHA256 ||
       !readFileSync(bridge,'utf8').includes(BRIDGE_MARKER) || !validateGatewayConfig(config)) {
     throw Error('Prepared authenticated upstream build is missing or changed');
   }

@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { buildToolInventory } from '../tools/indesign-mcp/tool-inventory.mjs';
-import { classify } from '../tools/indesign-mcp/guard.mjs';
+import { classify, UPSTREAM_FONT_LIST_WRAPPED_SHA256, UPSTREAM_READ_ONLY_SCRIPT_SHA256S } from '../tools/indesign-mcp/guard.mjs';
 
 test('inventory preserves each actual tool schema and defaults every tool to a policy state', () => {
   const tools = [
@@ -16,6 +16,9 @@ test('inventory preserves each actual tool schema and defaults every tool to a p
     { name: 'export_getSwatches', inputSchema: { type: 'object', properties: {} } },
     { name: 'export_document', inputSchema: { type: 'object', properties: {} } },
     { name: 'mystery_operation', inputSchema: { type: 'object', properties: {} } },
+    { name: 'font_list', inputSchema: { type: 'object', properties: {} } },
+    { name: 'list_restartNumbering', inputSchema: { type: 'object', properties: { pageIndex: { type: 'integer' } } } },
+    { name: 'preview_document', inputSchema: { type: 'object', properties: { pageIndex: { type: 'integer' } } } },
   ];
   const inventory = buildToolInventory(tools, { expectedCount: tools.length });
   assert.deepEqual(inventory.tools.map(tool => tool.name), tools.map(tool => tool.name));
@@ -33,20 +36,31 @@ test('inventory preserves each actual tool schema and defaults every tool to a p
   assert.equal(inventory.tools[7].operationClass, 'export');
   assert.equal(inventory.tools[8].operationClass, 'unknown');
   assert.equal(inventory.tools[8].authorization, 'pending-approval');
+  assert.equal(inventory.tools.find(tool => tool.name === 'font_list')?.authorization, 'enabled-read-only-no-arguments');
+  assert.equal(inventory.tools.find(tool => tool.name === 'font_list')?.dispatchTestStatus, 'controlled-native-smoke-returned-error-detail-not-retained');
+  assert.equal(inventory.tools.find(tool => tool.name === 'list_restartNumbering')?.operationClass, 'write');
+  assert.equal(inventory.tools.find(tool => tool.name === 'preview_document')?.operationClass, 'export');
+  assert.equal(inventory.tools.find(tool => tool.name === 'preview_document')?.semanticReview?.status, 'source-reviewed');
   assert.match(inventory.tools[2].classificationBasis, /heuristic/);
 });
 
 test('checked-in inventory deterministically matches the pinned 197-tool discovery and gateway allowlist', () => {
+  type InventoryTool = { name: string; authorization: string; operationClass: string; dispatchTestStatus: string };
+  type Inventory = { catalogCount: number; enabledCount: number; pendingApprovalCount: number; refusedCount: number; tools: InventoryTool[] };
   const inventoryPath = path.join(process.cwd(), 'tools/indesign-mcp/tool-inventory.json');
-  const inventory = JSON.parse(readFileSync(inventoryPath, 'utf8'));
+  const inventory = JSON.parse(readFileSync(inventoryPath, 'utf8')) as Inventory;
   assert.equal(inventory.catalogCount, 197);
   assert.deepEqual(buildToolInventory(inventory.tools), inventory);
-  assert.equal(inventory.enabledCount, 1);
-  assert.equal(inventory.pendingApprovalCount, 194);
+  assert.equal(inventory.enabledCount, 2);
+  assert.equal(inventory.pendingApprovalCount, 193);
+  assert.equal(inventory.tools.find(tool => tool.name === 'font_list')?.authorization, 'enabled-read-only-no-arguments');
+  assert.equal(inventory.tools.find(tool => tool.name === 'list_restartNumbering')?.operationClass, 'write');
+  assert.equal(inventory.tools.find(tool => tool.name === 'preview_document')?.operationClass, 'export');
   assert.equal(inventory.refusedCount, 2);
+  assert.ok(UPSTREAM_READ_ONLY_SCRIPT_SHA256S.includes(UPSTREAM_FONT_LIST_WRAPPED_SHA256));
   for (const tool of inventory.tools) {
-    assert.equal(classify(tool.name) === 'read-only', tool.name === 'document_listOpen');
-    if (tool.name !== 'document_listOpen') assert.notEqual(tool.authorization, 'enabled-read-only-no-arguments');
+    assert.equal(classify(tool.name) === 'read-only', ['document_listOpen', 'font_list'].includes(tool.name));
+    if (!['document_listOpen', 'font_list'].includes(tool.name)) assert.notEqual(tool.authorization, 'enabled-read-only-no-arguments');
   }
 });
 

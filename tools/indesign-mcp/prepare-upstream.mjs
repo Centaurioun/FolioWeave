@@ -5,7 +5,8 @@ import { chmodSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { applyBridgeAuthenticationPatch, BRIDGE_AUTH_MARKER } from './bridge-auth-patch.mjs';
-import { UPSTREAM_BRIDGE_BUILD_SHA256, UPSTREAM_BRIDGE_PATCHED_SHA256, UPSTREAM_COMMIT, UPSTREAM_ENTRY_SHA256, UPSTREAM_LIST_OPEN_COMPONENTS, UPSTREAM_LIST_OPEN_WRAPPED_SHA256, UPSTREAM_VERSION } from './guard.mjs';
+import { extractUpstreamReadOnlyScript } from './native-script-policy.mjs';
+import { UPSTREAM_BRIDGE_BUILD_SHA256, UPSTREAM_BRIDGE_PATCHED_SHA256, UPSTREAM_COMMIT, UPSTREAM_ENTRY_SHA256, UPSTREAM_FONT_LIST_HANDLER_SHA256, UPSTREAM_FONT_LIST_WRAPPED_SHA256, UPSTREAM_LIST_OPEN_COMPONENTS, UPSTREAM_LIST_OPEN_WRAPPED_SHA256, UPSTREAM_VERSION } from './guard.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -32,11 +33,21 @@ export async function prepareUpstream(rootArg = process.env.FOLIOWEAVE_NUTRIA_RO
     componentSha256[relative] = actual;
   }
   const handlerSource = readFileSync(path.join(root, 'dist/handlers/DocumentHandler.js'), 'utf8');
-  const handlerMatch = handlerSource.match(/async listOpen\(_args, _extra\) \{\s*const code = `([\s\S]*?)`;\s*const response = await this\.executor\.execute\(code\);/);
-  if (!handlerMatch) fail('Pinned read-only handler shape mismatch');
+  let listOpenCode;
+  try { listOpenCode = extractUpstreamReadOnlyScript(handlerSource, 'listOpen'); }
+  catch { fail('Pinned read-only handler shape mismatch'); }
   const { wrapExtendScript } = await import(pathToFileURL(path.join(root, 'dist/bridge/wrapExtendScript.js')).href);
-  const listOpenHash = sha256(wrapExtendScript(handlerMatch[1], { targetDocument: null }));
+  const listOpenHash = sha256(wrapExtendScript(listOpenCode, { targetDocument: null }));
   if (listOpenHash !== UPSTREAM_LIST_OPEN_WRAPPED_SHA256) fail('Pinned read-only script identity mismatch');
+  const fontHandlerPath = path.join(root, 'dist/handlers/FontHandler.js');
+  const fontHandler = readFileSync(fontHandlerPath, 'utf8');
+  const fontHandlerHash = sha256(fontHandler);
+  if (fontHandlerHash !== UPSTREAM_FONT_LIST_HANDLER_SHA256) fail('Pinned font-list handler identity mismatch');
+  let fontListCode;
+  try { fontListCode = extractUpstreamReadOnlyScript(fontHandler, 'listFonts'); }
+  catch { fail('Pinned font-list handler shape mismatch'); }
+  const fontListHash = sha256(wrapExtendScript(fontListCode, { targetDocument: null }));
+  if (fontListHash !== UPSTREAM_FONT_LIST_WRAPPED_SHA256) fail('Pinned font-list script identity mismatch');
   const existingManifestPath = path.join(root, 'dist/.folioweave-nutria-bridge-auth.json');
   if (originalBridge.includes(BRIDGE_AUTH_MARKER)) {
     const previous = JSON.parse(readFileSync(existingManifestPath, 'utf8'));
@@ -45,12 +56,15 @@ export async function prepareUpstream(rootArg = process.env.FOLIOWEAVE_NUTRIA_RO
         previous.entrySha256 !== UPSTREAM_ENTRY_SHA256 ||
         previous.patchedBridgeSha256 !== UPSTREAM_BRIDGE_PATCHED_SHA256 ||
         previous.patchedBridgeSha256 !== sha256(originalBridge) ||
+        (previous.fontListScriptSha256 && previous.fontListScriptSha256 !== UPSTREAM_FONT_LIST_WRAPPED_SHA256) ||
+        (previous.fontListHandlerSha256 && previous.fontListHandlerSha256 !== UPSTREAM_FONT_LIST_HANDLER_SHA256) ||
         (previous.listOpenScriptSha256 && previous.listOpenScriptSha256 !== UPSTREAM_LIST_OPEN_WRAPPED_SHA256) ||
         (previous.listOpenComponents && JSON.stringify(previous.listOpenComponents) !== JSON.stringify(componentSha256))) {
       fail('Existing authenticated build manifest does not match compiled artifacts');
     }
-    const upgraded = { ...previous, listOpenScriptSha256: listOpenHash, listOpenComponents: componentSha256 };
-    if (!previous.listOpenScriptSha256 || !previous.listOpenComponents) {
+    const upgraded = { ...previous, listOpenScriptSha256: listOpenHash, listOpenComponents: componentSha256,
+      fontListScriptSha256: fontListHash, fontListHandlerSha256: fontHandlerHash };
+    if (!previous.listOpenScriptSha256 || !previous.listOpenComponents || !previous.fontListScriptSha256 || !previous.fontListHandlerSha256) {
       const manifestTemp = `${existingManifestPath}.${randomBytes(8).toString('hex')}.tmp`;
       writeFileSync(manifestTemp, `${JSON.stringify(upgraded, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
       chmodSync(manifestTemp, 0o600);
@@ -76,6 +90,8 @@ export async function prepareUpstream(rootArg = process.env.FOLIOWEAVE_NUTRIA_RO
     patchedBridgeSha256: sha256(readFileSync(bridgePath)),
     listOpenScriptSha256: listOpenHash,
     listOpenComponents: componentSha256,
+    fontListScriptSha256: fontListHash,
+    fontListHandlerSha256: fontHandlerHash,
     marker: BRIDGE_AUTH_MARKER,
     generatedBy: 'FolioWeave prepare-upstream.mjs',
   };

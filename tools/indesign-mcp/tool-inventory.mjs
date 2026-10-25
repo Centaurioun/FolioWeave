@@ -5,11 +5,34 @@ const EXPORT_FAMILY = /(?:^|[_-])(?:export|render|pdf|publish|package)(?:$|[_-])
 const WRITE_VERBS = new Set('create open close save write set update delete remove add insert replace move duplicate apply format convert import place resize reorder rename link unlink group ungroup define select adjust rotate scale align distribute synchronize merge release embed tag toggle undo redo'.split(' '));
 const READ_VERBS = new Set('get list read find search query inspect check validate analyze compare count status info metadata structure extract detect missing preview preflight'.split(' '));
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const SEMANTIC_REVIEW = Object.freeze({
+  document_listOpen: {
+    operationClass: 'read', source: 'src/handlers/DocumentHandler.ts',
+    rationale: 'Enumerates every open document name and path; currently permitted only with a same-call zero-document guard.',
+    targetMode: 'no-target-zero-document-only',
+  },
+  font_list: {
+    operationClass: 'read', source: 'src/handlers/FontHandler.ts',
+    rationale: 'Reads app.fonts family/style/postscript/type values and does not resolve or inspect a document.',
+    targetMode: 'application-global-no-document-target',
+  },
+  list_restartNumbering: {
+    operationClass: 'write', source: 'src/handlers/ListHandler.ts',
+    rationale: 'Sets paragraph.numberingRestart and paragraph.numberingStartAt.',
+    targetMode: 'document-target-required-upstream-defaults-front-document',
+  },
+  preview_document: {
+    operationClass: 'export', source: 'src/handlers/PreviewHandler.ts',
+    rationale: 'Exports a page image to a generated temporary filesystem path and returns the bytes.',
+    targetMode: 'document-target-required-upstream-defaults-front-document',
+  },
+});
 
 function nameWords(name) {
   return name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[^A-Za-z0-9]+/).filter(Boolean).map(word => word.toLowerCase());
 }
 function classifyOperation(tool) {
+  if (SEMANTIC_REVIEW[tool.name]) return SEMANTIC_REVIEW[tool.name].operationClass;
   if (tool.name === 'document_listOpen') return 'read';
   if (SCRIPT.test(tool.name) || /execute arbitrary (?:javascript|script)/i.test(tool.description ?? '')) return 'script';
   const words = nameWords(tool.name);
@@ -22,6 +45,16 @@ function classifyOperation(tool) {
 function propertyNames(schema) {
   if (!isObject(schema) || !isObject(schema.properties)) return [];
   return Object.keys(schema.properties).sort();
+}
+
+function policyDescription(tool, authorization) {
+  const description = String(tool.description ?? '').replace(/^\[FolioWeave: [^\]]+\] /, '');
+  const label = authorization === 'enabled-read-only-no-arguments' ? 'read-only' : authorization === 'refused' ? 'refused' : 'pending-approval';
+  return `[FolioWeave: ${label}] ${description}`;
+}
+
+function sourceDescription(tool) {
+  return String(tool.description ?? '').replace(/^\[FolioWeave: [^\]]+\] /, '');
 }
 
 export function buildToolInventory(tools, { expectedCount = 197 } = {}) {
@@ -41,7 +74,7 @@ export function buildToolInventory(tools, { expectedCount = 197 } = {}) {
     const outputPathFields = props.filter(name => /(?:output|destination|export|file|path)/i.test(name));
     const authorization = operationClass === 'script'
       ? 'refused'
-      : tool.name === 'document_listOpen' && operationClass === 'read'
+      : ['document_listOpen', 'font_list'].includes(tool.name) && operationClass === 'read'
         ? 'enabled-read-only-no-arguments'
         : 'pending-approval';
     const approvalPolicy = authorization === 'refused'
@@ -57,7 +90,7 @@ export function buildToolInventory(tools, { expectedCount = 197 } = {}) {
               : 'blocked-unclassified';
     return {
       name: tool.name,
-      description: String(tool.description ?? ''),
+      description: policyDescription(tool, authorization),
       inputSchema: tool.inputSchema,
       execution: tool.execution ?? null,
       operationClass,
@@ -65,10 +98,14 @@ export function buildToolInventory(tools, { expectedCount = 197 } = {}) {
       outputPathFields,
       authorization,
       approvalPolicy,
+      ...(SEMANTIC_REVIEW[tool.name] ? { semanticReview: { status: 'source-reviewed', ...SEMANTIC_REVIEW[tool.name] } } : { semanticReview: { status: 'unreviewed', rationale: 'Heuristic classification is not handler authorization.' } }),
+      targetMode: SEMANTIC_REVIEW[tool.name]?.targetMode ?? (targetFields.length ? 'declared-target-requires-strict-resolution' : operationClass === 'read' ? 'handler-specific-or-front-document-review-required' : 'not-applicable'),
       dispatchTestStatus: tool.name === 'document_listOpen'
         ? 'controlled-read-only-macOS-smoke-only'
+        : tool.name === 'font_list'
+          ? 'controlled-native-smoke-returned-error-detail-not-retained'
         : 'not-native-dispatched',
-      classificationBasis: 'heuristic from tool name, description, and declared schema; handler semantics require review',
+      classificationBasis: SEMANTIC_REVIEW[tool.name] ? 'reviewed against pinned upstream handler source' : 'heuristic from tool name, description, and declared schema; handler semantics require review',
     };
   });
   return {
@@ -77,7 +114,7 @@ export function buildToolInventory(tools, { expectedCount = 197 } = {}) {
     catalogCount: inventory.length,
     discoverySha256: createHash('sha256').update(JSON.stringify(tools.map(tool => ({
       name: tool.name,
-      description: String(tool.description ?? ''),
+      description: sourceDescription(tool),
       inputSchema: tool.inputSchema,
       execution: tool.execution ?? null,
     })))).digest('hex'),

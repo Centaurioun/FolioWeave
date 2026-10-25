@@ -5,6 +5,12 @@ export const UPSTREAM_ENTRY_SHA256 = '08e34fa0c907e8595cceadf50b6689d76a873d3c8f
 export const UPSTREAM_BRIDGE_BUILD_SHA256 = 'd763206aedab0c4dc4a4d89eb8507a8aa353b10f5b405affff5ab7b5033cb5ff';
 export const UPSTREAM_BRIDGE_PATCHED_SHA256 = 'b55473e650828b245bcdd3022f0b81516302807ce7c4d38180e413de7fb59237';
 export const UPSTREAM_LIST_OPEN_WRAPPED_SHA256 = '88e9c4ec5fa057d75c6618f33632b55cd2e61e27d8df3ca615a133ec47602d00';
+export const UPSTREAM_FONT_LIST_WRAPPED_SHA256 = 'ab27149afdeda1405c72e2e06fdc633b9fa6c29235d65bd5b30de8253ac52697';
+export const UPSTREAM_FONT_LIST_HANDLER_SHA256 = '7e6ef22bae904e3006938cdec818c51696bf7d4f091304b299d5834eb5a30813';
+export const UPSTREAM_READ_ONLY_SCRIPT_SHA256S = Object.freeze([
+  UPSTREAM_LIST_OPEN_WRAPPED_SHA256,
+  UPSTREAM_FONT_LIST_WRAPPED_SHA256,
+]);
 export const UPSTREAM_LIST_OPEN_COMPONENTS = Object.freeze({
   'dist/handlers/DocumentHandler.js': '18eb35d09310fa2b39ad6695f9ee867850d82ed1361bfb0a266fe8f6080eb25a',
   'dist/bridge/wrapExtendScript.js': '72770abd7625c6cd000ec846692cf5f1e5d9d5940039d8114c2db8a72cf01218',
@@ -22,7 +28,7 @@ export function validateGatewayConfig(config) {
     config.server?.transport === 'stdio' &&
     config.comBridge?.enabled === false;
 }
-const ALLOWED_READ = new Set(['document_listOpen']);
+const ALLOWED_READ = new Set(['document_listOpen', 'font_list']);
 const dangerous = /(?:^script_run$|^export_executeScript$|(?:^|_)(?:runScript|executeScript|rawScript|evalScript)(?:$|_))/i;
 function obj(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
 export function classify(name) {
