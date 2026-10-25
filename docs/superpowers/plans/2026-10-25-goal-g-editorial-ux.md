@@ -40,10 +40,10 @@
 - Inputs: existing `UploadedFileRecord[]`, `IdmlInspectionReport`, selected spread, and `/api/files/{fileId}/download?inline=1` source URL.
 - Output: mode controls for separate IDML, separate PDF, and side-by-side comparison; independent pane scrolling; no page synchronization without correspondence evidence.
 
-- [ ] Add rendering tests for no IDML, no PDF, one source PDF, and comparison mode labels and correspondence-unavailable copy.
-- [ ] Run the focused test and verify the new expectations fail against the existing view.
-- [ ] Implement split comparison with source identity/hash/type label, download fallback, structural proof labels, independent navigation, and empty/error states.
-- [ ] Verify the focused tests and typecheck.
+- [x] Add rendering tests for no IDML, no PDF, one source PDF, and comparison mode labels and correspondence-unavailable copy.
+- [x] Run the focused test and verify the new expectations fail against the existing view.
+- [x] Implement split comparison with source identity/hash/type label, download fallback, structural proof labels, independent navigation, and empty/error states.
+- [x] Verify the focused tests and typecheck.
 
 ### Task 2: Geometry layers and object inspector
 
@@ -56,10 +56,10 @@
 - Inputs: selected spread text/image frames, stories, and findings from `IdmlInspectionReport`.
 - Output: selectable object identity, type, layer visibility, coordinates, page assignment candidates, confidence, Story edit-safety, and related findings.
 
-- [ ] Test layer controls, resolved vs ambiguous geometry, page candidates, and orphan/master-only Story read-only labels.
-- [ ] Run tests and verify expected failures.
-- [ ] Implement independently toggleable text/image/identity/raw/resolved/ambiguous/page/finding/master layers where supported, with keyboard-operable selection and reversible state.
-- [ ] Verify focused tests and typecheck.
+- [x] Test layer controls, resolved vs ambiguous geometry, page candidates, and orphan/master-only Story read-only labels.
+- [x] Run tests and verify expected failures.
+- [x] Implement independently toggleable text/image/identity/raw/resolved/ambiguous/page/finding/master layers where supported, with keyboard-operable selection and reversible state.
+- [x] Verify focused tests and typecheck.
 
 ### Task 3: Cross-view findings and designer context
 
@@ -68,13 +68,13 @@
 - Create: `tests/editorial-review-navigation.test.ts`
 
 **Interfaces:**
-- App-level workspace selection: `{ fileId: string; spreadId?: string; frameId?: string; storyId?: string } | null`.
+- App-level workspace selection: `{ fileId: string; spreadId?: string; frameId?: string; storyId?: string; articleId?: string } | null`.
 - Finding and issue-plan route callbacks: open layout workspace and record only an existing file/spread/frame/story/article target; unsupported findings remain plain text.
 - Output: selected article/Story/file context and route from findings; existing Composer records remain reopenable.
 
-- [ ] Test finding labels/route affordance and selected object context in server-rendered UI; verify unsupported target stays noninteractive.
-- [ ] Implement App-held context and callbacks, warning/error text distinctions, and contextual links without approval persistence.
-- [ ] Verify targeted tests and ensure existing navigation and Composer reopening markup remains available.
+- [x] Test finding labels/route affordance and selected object context in server-rendered UI; verify unsupported target stays noninteractive.
+- [x] Implement App-held context and callbacks, warning/error text distinctions, and contextual links without approval persistence.
+- [x] Verify targeted tests and ensure existing navigation and Composer reopening markup remains available.
 
 ### Task 4: Accessibility, responsive behavior, browser evidence, and documentation
 
@@ -83,8 +83,8 @@
 - Create: `tests/editorial-accessibility-ui.test.ts`
 - Create: `docs/reviews/2026-10-25-goal-g-editorial-ux/README.md`
 
-- [ ] Add accessible names/descriptions, state announcements, focus-visible behavior, keyboard controls, and long-content wrapping; add SSR assertions for semantic labels.
-- [ ] Run all requested repository verification commands from the existing toolchain.
-- [ ] Inspect installed browser tooling. Use the available browser to cover synthetic empty and populated flows and representative widths; record exact executed coverage or explain unavailable tooling.
-- [ ] Record eight refinement cycles with observed issue, adjustment, and actual verification evidence; record limitations, screenshots when available, and Goal F integration dependencies.
+- [x] Add accessible names/descriptions, state announcements, focus-visible behavior, keyboard controls, and long-content wrapping; add SSR assertions for semantic labels.
+- [x] Run all requested repository verification commands from the existing toolchain.
+- [x] Inspect installed browser tooling. Use the available browser to cover synthetic empty and populated flows and representative widths; record exact executed coverage or explain unavailable tooling.
+- [x] Record eight refinement cycles with observed issue, adjustment, and actual verification evidence; record limitations, screenshots when available, and Goal F integration dependencies.
 

@@ -22,7 +22,7 @@ The desktop layout gives comparison mode nine of twelve columns at wide sizes, w
 ## Verification
 
 - Focused accessibility UI tests: `./node_modules/.bin/tsx --test tests/editorial-accessibility-ui.test.ts` — **4 passed**, including the skip-link target regression.
-- Complete repository suite: `npm test` — **337 passed, 0 failed**.
+- Complete repository suite: `npm test` — **338 passed, 0 failed** (includes the final skip-link regression).
 - TypeScript: `npm run lint` — passed.
 - Production bundle: `npm run build` — passed. Vite emitted the existing warning that the minified JavaScript chunk exceeds 500 kB; it produced the bundle successfully.
 - Whitespace and conflict-marker hygiene: `git diff --check` — passed.
