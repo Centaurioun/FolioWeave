@@ -2,6 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { StructuredArticle } from '../packages/contracts/src/index.ts';
 import { buildDocxFidelityLedger } from '../packages/docx-core/src/fidelity.ts';
+import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
+import JSZip from 'jszip';
+import crypto from 'node:crypto';
 
 function articleWith(segments: StructuredArticle['segments']): StructuredArticle {
   return {
@@ -50,4 +54,127 @@ test('aggregate flags never invent run boundaries and unsupported constructs req
   assert.equal(ledger.entries[1].classification, 'unsupported');
   assert.deepEqual(ledger.accounting, { sourceBlocks: 2, preservedTextBlocks: 0,
     reviewRequiredBlocks: 1, unsupportedBlocks: 1, runBoundariesAvailable: false });
+});
+
+test('raw DOCX content ledger preserves source order, whitespace, runs and dual Unicode offsets', async () => {
+  const buffer = await buildSyntheticDocxBuffer('fidelity-ledger');
+  const originalBytesSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+  const ledger = await buildDocxContentLedger(buffer, { articleId: 'article-1', sourceFileId: 'docx-1', fileName: 'fidelity.docx' });
+  const first = ledger.blocks[0];
+  assert.equal(first.kind, 'paragraph');
+  assert.equal(first.text, '  ŞİİR: Iğdır’da İstanbul 👋\t\n  son');
+  assert.equal(first.runs[0].text, '  ŞİİR: Iğdır’da ');
+  assert.equal(first.runs[1].formatting.italic, true);
+  assert.equal(first.runs.length, 3, 'each source w:r remains one span even when it contains tabs, breaks and multiple text tokens');
+  assert.equal(first.runs[2].text, '\t\n  son');
+  assert.equal(first.runs[1].startUtf16, first.text.indexOf('İstanbul'));
+  assert.equal(first.runs[1].startCodePoint, Array.from(first.text.slice(0, first.runs[1].startUtf16)).length);
+  assert.deepEqual(ledger.blocks.map((block) => block.sourceOrder), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.equal(ledger.normalization.unicode, 'none');
+  assert.equal(ledger.normalization.offsetUnit, 'utf16-code-units-and-unicode-code-points');
+  assert.equal(ledger.fingerprints.sourceBytesSha256, ledger.source.sha256);
+  assert.deepEqual([ledger.source.articleId, ledger.source.fileId, ledger.source.fileName], ['article-1', 'docx-1', 'fidelity.docx']);
+  assert.equal(crypto.createHash('sha256').update(buffer).digest('hex'), originalBytesSha256);
+  assert.match(ledger.fingerprints.sourceTextSha256, /^[0-9a-f]{64}$/);
+  assert.match(ledger.fingerprints.representationSha256, /^[0-9a-f]{64}$/);
+});
+
+test('ledger records hyperlink targets, table cells, note links, revisions, image provenance and unsupported content', async () => {
+  const ledger = await buildDocxContentLedger(await buildSyntheticDocxBuffer('fidelity-ledger'));
+  const linkBlock = ledger.blocks[1];
+  assert.equal(linkBlock.text, 'Bağlantı metni');
+  assert.deepEqual(linkBlock.hyperlinks.map((link) => [link.displayText, link.target]), [['Bağlantı metni', 'https://example.test/kent']]);
+  const revisedBlock = ledger.blocks[2];
+  assert.deepEqual(revisedBlock.revisions.map((revision) => [revision.kind, revision.text]), [['insertion', 'eklendi'], ['deletion', 'silindi']]);
+  const mediaBlock = ledger.blocks[3];
+  assert.equal(mediaBlock.media[0].relationshipId, 'rIdPic');
+  assert.equal(mediaBlock.media[0].target, 'word/media/kapak.png');
+  assert.ok(mediaBlock.media[0].sha256 && /^[0-9a-f]{64}$/.test(mediaBlock.media[0].sha256));
+  assert.equal(mediaBlock.media[0].captionText, 'Şekil 1: Görsel altı.');
+  assert.equal(ledger.blocks[4].table?.rows[0].cells[1].text, 'Hücre B');
+  assert.equal(ledger.blocks[4].table?.rows[1].cells[1].nestedTables[0].rows[0].cells[0].text, 'İç içe');
+  assert.match(ledger.blocks[4].text, /İç içe/);
+  assert.match(ledger.blocks[4].text, /tablo eki/);
+  assert.equal(ledger.blocks[4].classification, 'review-required');
+  assert.ok(ledger.blocks[4].revisions.some((revision) => revision.text === 'tablo eki'));
+  assert.ok(ledger.blocks[4].media.some((media) => media.relationshipId === 'rIdPic'));
+  assert.ok(ledger.blocks[4].noteReferences.some((reference) => reference.noteId === '7'));
+  assert.ok(ledger.accounting.tableRunCount > 0);
+  assert.equal(ledger.accounting.runCount, ledger.accounting.topLevelRunCount + ledger.accounting.tableRunCount + ledger.accounting.noteRunCount);
+  assert.deepEqual(ledger.blocks[0].noteReferences.map((note) => [note.kind, note.noteId]), [['footnote', '7'], ['endnote', '3']]);
+  assert.equal(ledger.notes.find((note) => note.id === '7')?.referencedBy[0], ledger.blocks[0].id);
+  assert.equal(ledger.notes.find((note) => note.id === '3')?.referencedBy[0], ledger.blocks[0].id);
+  assert.deepEqual(ledger.notes.find((note) => note.id === '88')?.referencedBy, []);
+  assert.ok(ledger.notes.find((note) => note.id === '88')?.unsupportedConstructs.includes('unlinked-note'));
+  assert.ok(ledger.unsupportedConstructs.some((item) => item.construct === 'w:object'));
+  assert.equal(ledger.blocks[5].text, '');
+  assert.equal(ledger.blocks[6].classification, 'unsupported');
+  assert.equal(ledger.blocks[6].text, 'Nesne içindeki kaynak metni');
+  assert.equal(ledger.blocks[7].text, 'A\u00ad\u2011\t');
+  assert.equal(ledger.blocks[7].classification, 'review-required');
+  assert.ok(ledger.blocks[7].unsupportedConstructs.includes('symbol-font-dependent-character'));
+  assert.equal(ledger.blocks[8].sourcePart, 'word/header1.xml');
+  assert.equal(ledger.blocks[8].text, 'Üstbilgi metnisilinen üstbilgi');
+  assert.equal(ledger.blocks[8].classification, 'unsupported');
+});
+
+test('ledger applies the shared ZIP and XML entity defenses to DOCX input', async () => {
+  const buffer = await buildSyntheticDocxBuffer('fidelity-ledger');
+  const zip = await JSZip.loadAsync(buffer);
+  const xml = await zip.file('word/document.xml')!.async('string');
+  zip.file('word/document.xml', `<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]>${xml}`);
+  const maliciousBuffer = await zip.generateAsync({ type: 'nodebuffer' });
+  await assert.rejects(() => buildDocxContentLedger(maliciousBuffer), /DOCTYPE|ENTITY|XML/i);
+});
+
+test('ambiguous relationships and escaping media targets are declared unresolved', async () => {
+  const buffer = await buildSyntheticDocxBuffer('fidelity-ledger');
+  const zip = await JSZip.loadAsync(buffer);
+  const rels = await zip.file('word/_rels/document.xml.rels')!.async('string');
+  zip.file('word/_rels/document.xml.rels', rels.replace('</Relationships>', '<Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://other.example/path" TargetMode="External"/></Relationships>'));
+  zip.file('word/_rels/document.xml.rels', (await zip.file('word/_rels/document.xml.rels')!.async('string')).replace('Target="media/kapak.png"', 'Target="../../../../outside.png"'));
+  const ledger = await buildDocxContentLedger(await zip.generateAsync({ type: 'nodebuffer' }));
+  assert.equal(ledger.blocks[1].hyperlinks[0].target, null);
+  assert.ok(ledger.blocks[1].unsupportedConstructs.includes('hyperlink-relationship-ambiguous'));
+  assert.ok(ledger.blocks[3].media[0].target === null);
+  assert.ok(ledger.blocks[3].unsupportedConstructs.some((construct) => construct.startsWith('media-target-unresolved:')));
+});
+
+test('relationship target kind must match the declared hyperlink or image relationship type', async () => {
+  const buffer = await buildSyntheticDocxBuffer('fidelity-ledger');
+  const zip = await JSZip.loadAsync(buffer);
+  const relPath = 'word/_rels/document.xml.rels';
+  const rels = await zip.file(relPath)!.async('string');
+  zip.file(relPath, rels.replace('relationships/hyperlink"', 'relationships/image"').replace('relationships/image" Target="media/kapak.png"', 'relationships/hyperlink" Target="media/kapak.png"'));
+  const ledger = await buildDocxContentLedger(await zip.generateAsync({ type: 'nodebuffer' }));
+  assert.equal(ledger.blocks[1].hyperlinks[0].target, null);
+  assert.ok(ledger.blocks[1].unsupportedConstructs.includes('hyperlink-relationship-type-mismatch'));
+  assert.equal(ledger.blocks[3].media[0].target, null);
+  assert.ok(ledger.blocks[3].unsupportedConstructs.some((construct) => construct.startsWith('media-target-unresolved:')));
+});
+
+test('repeated parsing is deterministic and formatting-only changes keep source-text identity distinct from byte identity', async () => {
+  const firstBuffer = await buildSyntheticDocxBuffer('fidelity-ledger');
+  const first = await buildDocxContentLedger(firstBuffer);
+  const repeated = await buildDocxContentLedger(firstBuffer);
+  assert.deepEqual(repeated, first);
+
+  const zip = await JSZip.loadAsync(firstBuffer);
+  const xml = await zip.file('word/document.xml')!.async('string');
+  zip.file('word/document.xml', xml.replace('<w:i/>', '<w:b/>'));
+  const reformattedBuffer = await zip.generateAsync({ type: 'nodebuffer' });
+  const reformatted = await buildDocxContentLedger(reformattedBuffer);
+  assert.notEqual(reformatted.fingerprints.sourceBytesSha256, first.fingerprints.sourceBytesSha256);
+  assert.equal(reformatted.fingerprints.sourceTextSha256, first.fingerprints.sourceTextSha256);
+  assert.notEqual(reformatted.fingerprints.representationSha256, first.fingerprints.representationSha256);
+  assert.deepEqual(reformatted.blocks.map((block) => block.id), first.blocks.map((block) => block.id));
+  assert.deepEqual(reformatted.blocks[0].runs.map((run) => run.id), first.blocks[0].runs.map((run) => run.id));
+
+  const revisionZip = await JSZip.loadAsync(firstBuffer);
+  const header = await revisionZip.file('word/header1.xml')!.async('string');
+  revisionZip.file('word/header1.xml', header.replace('silinen üstbilgi', 'başka silinmiş üstbilgi'));
+  const changedDeletion = await buildDocxContentLedger(await revisionZip.generateAsync({ type: 'nodebuffer' }));
+  assert.match(changedDeletion.blocks[8].text, /başka silinmiş üstbilgi/);
+  assert.equal(changedDeletion.fingerprints.sourceTextSha256, first.fingerprints.sourceTextSha256);
+  assert.notEqual(changedDeletion.fingerprints.representationSha256, first.fingerprints.representationSha256);
 });
