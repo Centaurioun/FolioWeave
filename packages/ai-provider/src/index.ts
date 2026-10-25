@@ -29,7 +29,8 @@ export function getAIProviderStatus(): AIProviderStatus {
 
 export async function suggestArticleArchetypeWithGemini(
   article: StructuredArticle,
-  availableArchetypes: ReadonlyArray<LayoutArchetype>
+  availableArchetypes: ReadonlyArray<LayoutArchetype>,
+  options: { generateContent?: (request: Parameters<GoogleGenAI['models']['generateContent']>[0]) => Promise<{ text?: string }> } = {},
 ): Promise<AIArticleProposal> {
   const status = getAIProviderStatus();
   if (!status.available) {
@@ -52,27 +53,22 @@ export async function suggestArticleArchetypeWithGemini(
     throw new Error('ARKETIP_LISTESI_BOS: Öneri yapılacak kayıtlı mizanpaj arketipi bulunamadı.');
   }
 
-  // Send only bounded structural metadata and short excerpts — never rewrite manuscript text
+  // Send only coarse structural metadata. Names, text, file/article identifiers,
+  // image references, and source digests remain local.
   const boundedSummary = {
-    articleId: article.articleId,
-    title: article.title,
-    bylineCandidate: article.bylineCandidate,
-    subtitleCandidate: article.subtitleCandidate,
     deterministicRole: article.editorialType,
     totalWords: article.lossAccounting.totalWordsExtracted,
     segmentCount: article.segments.length,
     tablesCount: article.lossAccounting.tablesDetected,
     footnotesCount: article.lossAccounting.footnotesDetected,
     imagesCount: article.images.length,
-    sampleHeadings: article.segments
-      .filter((s) => s.role === 'headline' || s.role === 'heading' || s.role === 'pullQuote')
-      .slice(0, 6)
-      .map((s) => ({ id: s.sourceBlockId, role: s.role, text: s.text.slice(0, 140) })),
+    segmentRoles: [...new Set(article.segments.map((s) => s.role))].sort(),
   };
 
   const archetypeCatalog = availableArchetypes.map((a) => ({
-    archetypeId: a.archetypeId,
-    label: a.label,
+    // IDs and user-authored labels may identify a publication or contain names.
+    // Send stable ordinal choices and safe structural attributes only.
+    option: availableArchetypes.indexOf(a) + 1,
     contentRole: a.contentRole,
     expectedSlots: a.expectedSlots,
   }));
@@ -80,7 +76,7 @@ export async function suggestArticleArchetypeWithGemini(
   const modelName = status.configuredModel;
   const isGemini3Or4 = modelName.includes('gemini-3') || modelName.includes('gemini-4');
 
-  const response = await ai.models.generateContent({
+  const request = {
     model: modelName,
     contents: `Sen profesyonel bir dergi sanat yönetmeni yardımcısısın. Kaynak metni asla değiştirme.
 Verilen makale yapısal özetini incele ve yalnızca mevcut arketip listesinden uygun mizanpaj arketiplerini sırala.
@@ -98,7 +94,7 @@ Kayıtlı Arketipler: ${JSON.stringify(archetypeCatalog)}`,
           },
           recommendedArchetypeIds: {
             type: Type.ARRAY,
-            items: { type: Type.STRING },
+            items: { type: Type.NUMBER },
           },
           rationale: {
             type: Type.STRING,
@@ -120,7 +116,8 @@ Kayıtlı Arketipler: ${JSON.stringify(archetypeCatalog)}`,
         ],
       },
     },
-  });
+  } as Parameters<GoogleGenAI['models']['generateContent']>[0];
+  const response = await (options.generateContent ?? ((payload) => ai.models.generateContent(payload)))(request);
 
   const rawText = response.text;
   if (!rawText) {
@@ -132,7 +129,8 @@ Kayıtlı Arketipler: ${JSON.stringify(archetypeCatalog)}`,
   // Semantic check: filter recommendedArchetypeIds to known IDs only
   const knownSet = new Set(validArchetypeIds);
   const filteredIds = Array.isArray(parsedJson.recommendedArchetypeIds)
-    ? parsedJson.recommendedArchetypeIds.filter((id: unknown) => typeof id === 'string' && knownSet.has(id))
+    ? parsedJson.recommendedArchetypeIds.map((option: unknown) => Number.isInteger(option) && Number(option) >= 1 && Number(option) <= availableArchetypes.length ? validArchetypeIds[Number(option) - 1] : option)
+      .filter((id: unknown) => typeof id === 'string' && knownSet.has(id))
     : [];
 
   if (filteredIds.length === 0) {
