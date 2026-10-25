@@ -105,9 +105,9 @@ export async function buildSyntheticIdmlBuffer(
     'Resources/Fonts.xml',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Fonts xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
-  <FontFamily Self="di39" Name="Fraunces"><Font Self="di40" FontFamily="Fraunces" Name="Fraunces Regular" FontStyleName="Regular" Status="NotAvailable"/></FontFamily>
-  <FontFamily Self="di42" Name="Source Serif 4"><Font Self="di43" FontFamily="Source Serif 4" Name="Source Serif 4 Regular" FontStyleName="Regular" Status="NotAvailable"/></FontFamily>
-  <FontFamily Self="di45" Name="Plus Jakarta Sans"><Font Self="di46" FontFamily="Plus Jakarta Sans" Name="Plus Jakarta Sans Regular" FontStyleName="Regular" Status="NotAvailable"/></FontFamily>
+  <FontFamily Self="di39" Name="Fraunces"><Font Self="di40" FontFamily="di39" Name="Fraunces Regular" PostScriptName="FolioWeaveSynthetic-Fraunces-Regular" Status="NotAvailable" FontStyleName="Regular" FontStyleNameNative="Regular" FontType="Unknown" FullName="Fraunces Regular" FullNameNative="Fraunces Regular" PlatformName="FolioWeaveSynthetic" Version="Unknown" WritingScript="0"/></FontFamily>
+  <FontFamily Self="di42" Name="Source Serif 4"><Font Self="di43" FontFamily="di42" Name="Source Serif 4 Regular" PostScriptName="FolioWeaveSynthetic-SourceSerif4-Regular" Status="NotAvailable" FontStyleName="Regular" FontStyleNameNative="Regular" FontType="Unknown" FullName="Source Serif 4 Regular" FullNameNative="Source Serif 4 Regular" PlatformName="FolioWeaveSynthetic" Version="Unknown" WritingScript="0"/></FontFamily>
+  <FontFamily Self="di45" Name="Plus Jakarta Sans"><Font Self="di46" FontFamily="di45" Name="Plus Jakarta Sans Regular" PostScriptName="FolioWeaveSynthetic-PlusJakartaSans-Regular" Status="NotAvailable" FontStyleName="Regular" FontStyleNameNative="Regular" FontType="Unknown" FullName="Plus Jakarta Sans Regular" FullNameNative="Plus Jakarta Sans Regular" PlatformName="FolioWeaveSynthetic" Version="Unknown" WritingScript="0"/></FontFamily>
 </idPkg:Fonts>`
   );
 

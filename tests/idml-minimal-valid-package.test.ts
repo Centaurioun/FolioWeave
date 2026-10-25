@@ -83,7 +83,19 @@ test('minimal-valid synthetic IDML declares a face record for every applied font
   for (const family of appliedFamilies) {
     const familyElement = declaredFamilies.find(([_, attributes]) => attributes.includes(`Name="${family}"`));
     assert.ok(familyElement, `Fonts.xml must declare a face record for applied family ${family}`);
-    assert.match(familyElement[2], /<Font\b/, `Fonts.xml must declare a face for applied family ${family}`);
+    const familySelf = familyElement[1].match(/\bSelf="([^"]+)"/)?.[1];
+    const fontTags = [...familyElement[2].matchAll(/<Font\b([^>]*)\/?\s*>/g)];
+    assert.ok(fontTags.length > 0, `Fonts.xml must declare a face for applied family ${family}`);
+    for (const [, attributes] of fontTags) {
+      const fontFamilyReference = attributes.match(/\bFontFamily="([^"]+)"/)?.[1];
+      assert.equal(fontFamilyReference, familySelf, `Font.FontFamily must reference containing FontFamily Self for ${family}`);
+      for (const required of ['Self', 'FontFamily', 'FontStyleName', 'FontStyleNameNative', 'FontType', 'FullName', 'FullNameNative', 'Name', 'PlatformName', 'PostScriptName', 'Status', 'Version', 'WritingScript']) {
+        assert.match(attributes, new RegExp(`\\b${required}="[^"]+"`), `Font must include required ${required} for ${family}`);
+      }
+      assert.match(attributes, /\bFontType="(?:Type1|TrueType|CID|ATC|Bitmap|OCF|OpenTypeCFF|OpenTypeCID|OpenTypeTT|Unknown)"/);
+      assert.match(attributes, /\bStatus="(?:Installed|NotAvailable|Fauxed|Substituted|Unknown)"/);
+      assert.match(attributes, /\bWritingScript="\d+"/);
+    }
   }
 });
 

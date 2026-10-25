@@ -79,17 +79,18 @@ The synthetic generator packages a one-page `u_master_A` master and references i
 
 The broader reference audit found two further omissions in `minimal-valid`:
 
-3. `Resources/Fonts.xml` declared only three empty `FontFamily` elements, even though `Resources/Styles.xml` applies each family. Adobe's IDML specification describes a `FontFamily` as grouping `Font` face records; fonts are references rather than embedded font data. The fixture now includes a regular face record for each applied family, marked `Status="NotAvailable"` so it does not claim an installed/redistributable font. This addresses the missing face declarations; it does not prove host font resolution.
+3. `Resources/Fonts.xml` declared only three empty `FontFamily` elements, even though `Resources/Styles.xml` applies each family. Adobe's IDML specification describes a `FontFamily` as grouping `Font` face records, and `Font.FontFamily` must reference that parent family's `Self` ID. The fixture now includes a regular face record per applied family, with that ID reference and the specification's required attributes. Synthetic `Unknown` type/version/platform values and `Status="NotAvailable"` avoid claiming real installed font metadata or embedded font data; they remain unverified in InDesign.
 4. `LinkResourceURI="file:Links/kent_hafizasi_portre.tif"` was relative-looking and had no corresponding ZIP entry. Adobe's IDML specification describes linked files as external to the IDML package and missing files as missing links, so the absence of a packaged `Links/` file is intentional and not treated as a package defect. The URI was changed to an absolute `file:/FolioWeaveSynthetic/Links/kent_hafizasi_portre.tif` path. The asset remains intentionally absent, so a missing-link condition is expected; this is not a host opening test.
 
 The font and link fixes were made after the recorded corrected-derivative host attempt. They have only offline regression evidence. None of the four findings is established as the cause of InDesign's generic refusal. No archive-security/import validation was weakened. Missing full-export metadata/resource parts were also reviewed; Adobe's Cookbook says IDML import is flexible about omitted defaults, so no speculative parts were added.
 
-The complete current fixture inventory contains the `mimetype`, container, designmap, Graphic/Fonts/Styles resources, one master spread, one document spread, and one story. Every `designmap.xml` `src` path resolves to a packaged part; all `Self` values are unique in this fixture; the single `ParentStory`, page `AppliedMaster`, applied paragraph/character/object styles, and applied font-family face declarations resolve. `Preferences.xml`, `XML/Tags.xml`, and `XML/BackingStory.xml` are absent and are not referenced by the designmap. No evidence from the Adobe Cookbook establishes those omitted parts as required for this minimal import fixture.
+The complete current fixture inventory contains the `mimetype`, container, designmap, Graphic/Fonts/Styles resources, one master spread, one document spread, and one story. Every `designmap.xml` `src` path resolves to a packaged part; all `Self` values are unique in this fixture; the single `ParentStory`, page `AppliedMaster`, applied paragraph/character/object styles, and applied font-family face declarations resolve offline. `Preferences.xml`, `XML/Tags.xml`, and `XML/BackingStory.xml` are absent and are not referenced by the designmap. No evidence from the Adobe Cookbook establishes those omitted parts as required for this minimal import fixture.
 
 ### Regression and source verification
 
 - Added `tests/idml-minimal-valid-package.test.ts` for the mimetype local-header order/method/value, container rootfile, designmap part resolution, applied master, character style, font face, ParentStory, paragraph style, object style, and external-link URI references.
 - TDD evidence: the original master and character-style regressions failed before their respective fixes. The added font-face regression failed before the `Font` declarations were added. The added link-URI regression failed with the former `file:Links/...` URI before it was changed to an absolute URI. These failures and subsequent passes were observed separately.
+- Reviewer correction: the test initially passed with `Font.FontFamily` set to the family display name, then failed after adding the explicit parent-`Self` assertion (`'Fraunces' !== 'di39'`). Generator records were corrected to use the family `Self` IDs and now require every attribute Adobe's format table marks mandatory, with enumerated type/status values constrained by that table.
 - Focused command before this broader audit: `./node_modules/.bin/tsx --test tests/idml-minimal-valid-package.test.ts tests/core.test.ts` — **16 passed, 0 failed**. Broader focused/full verification after the latest audit is recorded below.
 - The exact pre-fix InDesign source and derivative SHA-256 remain as recorded above: `2c2560c12ef97383d5704fcf06834ffdf00604ac386380ed39835bcf8f02ce53`.
 
@@ -116,6 +117,8 @@ The authorized host action was limited to using File > Open to select only the g
 5. Audited the image link URI and confirmed it had no ZIP target; based on the Adobe format reference, retained the missing external asset but added a regression requiring an absolute file URI. The test failed against the old URI.
 6. Corrected the URI, ran the focused regression successfully, reviewed the report's host chronology and scope, and kept the later fixture revision explicitly unverified in InDesign. No additional host operation was performed.
 
+After the six-cycle pass and commit, a code review caught the font family's ID-reference and required-attribute gaps. The strengthened test failed first on `FontFamily` (`Fraunces` versus `di39`); the generator and report were then corrected. This reviewer correction occurred offline; the host result above still refers to the earlier package bytes.
+
 ### Remaining acceptance and limitations
 
 | Check | Result |
@@ -124,7 +127,8 @@ The authorized host action was limited to using File > Open to select only the g
 | ZIP mimetype order, storage method, and value | **PASS — source inspection and regression test** |
 | Container/root designmap and named part paths | **PASS — offline regression test** |
 | Applied master and character-style targets resolve | **PASS — offline regressions** |
-| Applied font families have face records; image link URI is absolute | **PASS — offline regressions after the host attempt** |
+| Font face references point to parent family `Self` IDs and contain Adobe-spec required fields | **PASS — offline regression; InDesign behavior unverified** |
+| Image link URI is absolute | **PASS — offline regression after the host attempt** |
 | External linked image is embedded in the IDML ZIP | **NO — intentionally external; missing-link condition remains** |
 | First corrected derivative opened in InDesign | **ATTEMPTED; FAIL — generic “Cannot open the file” dialog** |
 | Latest offline-corrected fixture opened in InDesign | **NOT TESTED — requires a separately authorized host attempt** |
@@ -138,6 +142,7 @@ The authorized host action was limited to using File > Open to select only the g
 - `npm run build` — **passed**.
 - `npm run lint` — **blocked by the existing dependency tree**: `@playwright/test` and `@axe-core/playwright` are missing; TypeScript then reports dependent implicit-any errors in E2E files. No dependency was installed.
 - `npm run e2e` — **blocked** because `node_modules/@playwright/test/cli.js` is missing.
+- Font schema evidence: Adobe IDML File Format specification, Table 120, lists `FontFamily`, `FontStyleName`, `FontStyleNameNative`, `FontType`, `FullName`, `FullNameNative`, `Name`, `PlatformName`, `PostScriptName`, `Status`, `Version`, and `WritingScript` as required; the `Font` element's `Self` is also required. `Font.FontFamily` is defined as a reference to the containing `FontFamily`'s unique `Self` value. The fixture's constrained values are synthetic and do not establish that InDesign accepts the current package.
 - `git diff --check` — **passed**.
 - Privacy/artifact check: `git ls-files .local` returned no tracked files; the corrected derivative remains ignored by `.gitignore:22:/.local/`. A targeted diff scan for secret-like labels returned no matches (the command's exit 1 means no matching lines).
 
