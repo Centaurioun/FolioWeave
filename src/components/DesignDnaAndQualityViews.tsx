@@ -60,7 +60,7 @@ export const DesignDnaView: React.FC<{
   return (
     <div className="space-y-8">
       <div className="pb-6 border-b border-[#E7E2D8]">
-        <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
+        <p className="text-xs uppercase tracking-widest text-[#625C56] mb-1">
           03. Tasarım DNA&apos;sı ve Mizanpaj Arketip Kütüphanesi
         </p>
         <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
@@ -111,7 +111,7 @@ export const DesignDnaView: React.FC<{
                 </div>
                 <p className="text-[#57534E]">{option.rationale}</p>
                 <p className="text-[#57534E]">{option.evidence.join(' · ')}</p>
-                <p className="font-mono text-[11px] text-[#78716C]">
+                <p className="font-mono text-[11px] text-[#625C56]">
                   Kaynak: {option.sourceEvidence.map((ref) => `${ref.issueId}, s.${ref.pageIndex} (${ref.sourceFileHash.slice(0, 12)}…)`).join(' · ')}
                 </p>
               </div>
@@ -123,7 +123,7 @@ export const DesignDnaView: React.FC<{
       {/* Global Style Tokens */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4 p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs">
         <div>
-          <span className="text-[#78716C] block">Sayfa Boyutu (mm)</span>
+          <span className="text-[#625C56] block">Sayfa Boyutu (mm)</span>
           <span className="text-base font-mono tabular-nums font-semibold text-[#1C1917]">
             {designProfile.pageDimensionsMm
               ? `${designProfile.pageDimensionsMm.width} × ${designProfile.pageDimensionsMm.height} mm`
@@ -131,7 +131,7 @@ export const DesignDnaView: React.FC<{
           </span>
         </div>
         <div>
-          <span className="text-[#78716C] block">Ana Gövde Puntosu / Satır Aralığı</span>
+          <span className="text-[#625C56] block">Ana Gövde Puntosu / Satır Aralığı</span>
           <span className="text-base font-mono tabular-nums font-semibold text-[#1C1917]">
             {designProfile.globalTokens.primaryBodySizePt !== null &&
             designProfile.globalTokens.primaryLeadingPt !== null
@@ -140,7 +140,7 @@ export const DesignDnaView: React.FC<{
           </span>
         </div>
         <div>
-          <span className="text-[#78716C] block">Yazı Tipi Aileleri</span>
+          <span className="text-[#625C56] block">Yazı Tipi Aileleri</span>
           <span className="font-semibold text-[#1C1917]">
             {designProfile.globalTokens.fontFamilies.length > 0
               ? designProfile.globalTokens.fontFamilies.join(' · ')
@@ -148,7 +148,7 @@ export const DesignDnaView: React.FC<{
           </span>
         </div>
         <div>
-          <span className="text-[#78716C] block">Izgara ve Marj Sistemi</span>
+          <span className="text-[#625C56] block">Izgara ve Marj Sistemi</span>
           <span className="font-mono text-[#1C1917]">{designProfile.globalTokens.columnGrid}</span>
         </div>
       </div>
@@ -185,7 +185,7 @@ export const DesignDnaView: React.FC<{
                 </div>
                 <h3 className="text-sm font-semibold text-[#1C1917]">{rule.title}</h3>
                 <p className="text-[#44403C] leading-relaxed">{rule.rationale}</p>
-                <div className="pt-1 text-[11px] font-mono text-[#78716C]">
+                <div className="pt-1 text-[11px] font-mono text-[#625C56]">
                   Kaynak Kanıtı: {rule.sourceReferences.join(' · ')} (Destek: {rule.supportCount})
                 </div>
               </div>
@@ -226,7 +226,7 @@ export const DesignDnaView: React.FC<{
                 <div className="text-[#57534E] font-mono">
                   Katı Kısıtlar: {arch.hardConstraints.join(' · ')}
                 </div>
-                <div className="pt-1 border-t border-[#E7E2D8] text-[11px] font-mono text-[#78716C]">
+                <div className="pt-1 border-t border-[#E7E2D8] text-[11px] font-mono text-[#625C56]">
                   Kaynak Kanıtı:{' '}
                   {arch.sourceEvidence
                     .map(
@@ -267,7 +267,7 @@ export const QualityControlView: React.FC<{
   return (
     <div className="space-y-8">
       <div className="pb-6 border-b border-[#E7E2D8]">
-        <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
+        <p className="text-xs uppercase tracking-widest text-[#625C56] mb-1">
           07. Kalite Kontrol ve Kaynak Bütünlüğü Denetimi
         </p>
         <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
@@ -278,26 +278,26 @@ export const QualityControlView: React.FC<{
       {/* Summary Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs">
         <div>
-          <span className="text-[#78716C] block">IDML Yapısal Bulgular</span>
+          <span className="text-[#625C56] block">IDML Yapısal Bulgular</span>
           <span className="text-base font-mono tabular-nums font-semibold text-[#1C1917]">
             {allFindings.length} bulgu ({totalOrphanStories} yetim öykü)
           </span>
         </div>
         <div>
-          <span className="text-[#78716C] block">DOCX Metin Hesap Verebilirliği</span>
-          <span className="text-base font-mono tabular-nums font-semibold text-[#16A34A]">
+          <span className="text-[#625C56] block">DOCX Metin Hesap Verebilirliği</span>
+          <span className="text-base font-mono tabular-nums font-semibold text-[#137A3B]">
             %100 (Sessiz silme yok)
           </span>
         </div>
         <div>
-          <span className="text-[#78716C] block">DOCX İnceleme Uyarıları</span>
+          <span className="text-[#625C56] block">DOCX İnceleme Uyarıları</span>
           <span className="text-base font-mono tabular-nums font-semibold text-[#D97706]">
             {totalDocxWarnings} uyarı
           </span>
         </div>
         <div>
-          <span className="text-[#78716C] block">Yerel InDesign Preflight</span>
-          <span className="text-base font-mono tabular-nums font-semibold text-[#78716C]">
+          <span className="text-[#625C56] block">Yerel InDesign Preflight</span>
+          <span className="text-base font-mono tabular-nums font-semibold text-[#625C56]">
             Bağlı Değil (Faz D)
           </span>
         </div>
@@ -309,7 +309,7 @@ export const QualityControlView: React.FC<{
           1. IDML Yapısal ve Referans Bulguları ({allFindings.length})
         </h2>
         {allFindings.length === 0 ? (
-          <p className="text-xs text-[#16A34A] flex items-center gap-1.5">
+          <p className="text-xs text-[#137A3B] flex items-center gap-1.5">
             <CheckCircle2 className="w-4 h-4" />
             Tüm IDML paketleri hatasız doğrulandı.
           </p>
@@ -366,7 +366,7 @@ export const QualityControlView: React.FC<{
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right">
                     {a.lossAccounting.totalSourceBlocks}
                   </td>
-                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#16A34A]">
+                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#137A3B]">
                     {a.lossAccounting.preservedBlocks}
                   </td>
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#D97706]">
@@ -465,7 +465,7 @@ export const ExportView: React.FC<{
   return (
     <div className="space-y-8">
       <div className="pb-6 border-b border-[#E7E2D8]">
-        <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
+        <p className="text-xs uppercase tracking-widest text-[#625C56] mb-1">
           08. Dışa Aktarım ve Üretim Adaptörü Durumu
         </p>
         <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
@@ -500,7 +500,7 @@ export const ExportView: React.FC<{
             <h2 className="text-base font-semibold text-[#1C1917]">
               1. Şema Doğrulamalı Sayı Planı JSON (Aktif)
             </h2>
-            <span className="text-xs font-mono text-[#16A34A] font-semibold">Destekleniyor</span>
+            <span className="text-xs font-mono text-[#137A3B] font-semibold">Destekleniyor</span>
           </div>
           <p className="text-xs text-[#57534E]">
             Makale sıralaması, arketip adayları, sezgisel sayfa bütçesi ve SHA-256 doğrulama özetini içeren sürüm kontrollü JSON çıktısı.
@@ -514,7 +514,7 @@ export const ExportView: React.FC<{
               <span>Sayı Planını İndir ({plan.planId} · v{plan.version})</span>
             </a>
           ) : (
-            <p className="text-xs text-[#78716C]">Aktif sayı planı bulunamadı.</p>
+            <p className="text-xs text-[#625C56]">Aktif sayı planı bulunamadı.</p>
           )}
         </div>
 
@@ -523,7 +523,7 @@ export const ExportView: React.FC<{
             <h2 className="text-base font-semibold text-[#1C1917]">
               2. IDML Yapısal Denetim Manifestoları (Aktif)
             </h2>
-            <span className="text-xs font-mono text-[#16A34A] font-semibold">Destekleniyor</span>
+            <span className="text-xs font-mono text-[#137A3B] font-semibold">Destekleniyor</span>
           </div>
           <p className="text-xs text-[#57534E]">
             Her IDML arşivi için çıkarılan Story/TextFrame grafiği, stil kimlikleri ve doğrulama bulgularını içeren tam JSON raporu.
@@ -612,7 +612,7 @@ export const ExportView: React.FC<{
               <span
                 className={
                   renderResult.status === 'structurally-validated'
-                    ? 'text-[#16A34A] font-semibold'
+                    ? 'text-[#137A3B] font-semibold'
                     : 'text-[#B45309] font-semibold'
                 }
               >
@@ -649,7 +649,7 @@ export const SettingsView: React.FC<{
   return (
     <div className="space-y-8">
       <div className="pb-6 border-b border-[#E7E2D8]">
-        <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
+        <p className="text-xs uppercase tracking-widest text-[#625C56] mb-1">
           09. Sistem Ayarları, Sunucu Gizliliği ve MCP Mimarisi
         </p>
         <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
@@ -667,7 +667,7 @@ export const SettingsView: React.FC<{
           <div className="font-mono tabular-nums text-[#44403C] space-y-1">
             <div>
               Durum:{' '}
-              <strong className={health?.aiProvider.available ? 'text-[#16A34A]' : 'text-[#B45309]'}>
+              <strong className={health?.aiProvider.available ? 'text-[#137A3B]' : 'text-[#B45309]'}>
                 {health?.aiProvider.available
                   ? 'AI Hazır (Server Key Mevcut)'
                   : 'AI Devre Dışı (Anahtar Tanımlı Değil)'}

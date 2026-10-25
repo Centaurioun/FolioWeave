@@ -211,7 +211,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
       {/* Section Header */}
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-6 border-b border-[#E7E2D8]">
         <div>
-          <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
+          <p className="text-xs uppercase tracking-widest text-[#625C56] mb-1">
             05. Sayı Planlayıcı ve Şema Doğrulamalı İçindekiler Akışı
           </p>
           <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
@@ -253,7 +253,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
 
       {/* Feedback Banner */}
       {saveMessage && (
-        <div className="p-3.5 bg-white border border-[#16A34A] rounded-md text-xs text-[#16A34A] flex items-center gap-2">
+        <div className="p-3.5 bg-white border border-[#16A34A] rounded-md text-xs text-[#137A3B] flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 shrink-0" />
           <span>{saveMessage}</span>
         </div>
@@ -317,11 +317,11 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
           />
         </div>
         <div className="flex flex-col justify-center pl-2 border-l border-[#E7E2D8]">
-          <span className="text-xs text-[#78716C]">Sezgisel Sayfa Tahmini (Ölçülmemiş)</span>
+          <span className="text-xs text-[#625C56]">Sezgisel Sayfa Tahmini (Ölçülmemiş)</span>
           <span className="text-base font-mono tabular-nums font-semibold text-[#1C1917]">
             {totalEstimatedPages.min} – {totalEstimatedPages.max} sayfa / {targetPageBudget} s.
           </span>
-          <span className="text-[11px] text-[#78716C] font-mono">
+          <span className="text-[11px] text-[#625C56] font-mono">
             Sürüm: v{plan.version} · Native Doğrulama: Hayır
           </span>
         </div>
@@ -356,7 +356,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
           <span className="text-xs font-semibold uppercase tracking-wider text-[#57534E]">
             Sayı Akışı ({items.length} Makale)
           </span>
-          <span className="text-xs text-[#78716C]">
+          <span className="text-xs text-[#625C56]">
             Sıralamayı değiştirmek için ok düğmelerini kullanın; kilitli satırlar taşınamaz.
           </span>
         </div>
@@ -407,7 +407,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                         <div className="font-semibold text-[#1C1917] text-sm">
                           {art?.title ?? item.articleId}
                         </div>
-                        <div className="text-[11px] text-[#78716C] font-mono tabular-nums mt-0.5">
+                        <div className="text-[11px] text-[#625C56] font-mono tabular-nums mt-0.5">
                           ID: {item.articleId} · {art?.lossAccounting.totalWordsExtracted ?? 0} kelime
                         </div>
                       </td>
@@ -490,7 +490,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                           })()}
                           </>
                         ) : (
-                          <span className="text-[#78716C]">IDML yok</span>
+                          <span className="text-[#625C56]">IDML yok</span>
                         )}
                       </td>
 
@@ -499,7 +499,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                         <div className="font-semibold text-[#1C1917]">
                           {item.estimatedPages.min} – {item.estimatedPages.max} sayfa
                         </div>
-                        <div className="text-[11px] text-[#78716C]">{item.estimatedPages.source}</div>
+                        <div className="text-[11px] text-[#625C56]">{item.estimatedPages.source}</div>
                       </td>
 
                       {/* Reorder / Lock / Delete Actions */}
@@ -561,13 +561,13 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[#57534E]">
             Plana Eklenebilecek Yazmalar ({unscheduledArticles.length})
           </h3>
-          <span className="text-xs text-[#78716C]">
+          <span className="text-xs text-[#625C56]">
             İçerik Kütüphanesindeki ayrıştırılmış DOCX makaleleri
           </span>
         </div>
 
         {unscheduledArticles.length === 0 ? (
-          <p className="text-xs text-[#78716C]">
+          <p className="text-xs text-[#625C56]">
             Kütüphanedeki tüm makaleler şu anda sayı planına eklenmiş durumda. Yeni bir DOCX yükleyerek plana dahil edebilirsiniz.
           </p>
         ) : (
@@ -579,7 +579,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
               >
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-[#1C1917] truncate">{art.title}</div>
-                  <div className="text-[11px] text-[#78716C] font-mono tabular-nums">
+                  <div className="text-[11px] text-[#625C56] font-mono tabular-nums">
                     {art.editorialType} · {art.lossAccounting.totalWordsExtracted} kelime
                   </div>
                 </div>

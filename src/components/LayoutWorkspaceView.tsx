@@ -472,7 +472,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
       {/* Workspace Header & Mode Bar */}
       <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4 pb-5 border-b border-[#E7E2D8]">
         <div>
-          <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
+          <p className="text-xs uppercase tracking-widest text-[#625C56] mb-1">
             06. Üç Sütunlu Mizanpaj Çalışma Alanı (Sayfalar · Prova · İnceleme)
           </p>
           <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
@@ -592,7 +592,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
               <div className="p-3.5 space-y-2">
                 <div className="text-xs font-semibold text-[#57534E] flex items-center justify-between">
                   <span>Arşivdeki Öyküler ({activeReport.stories.length})</span>
-                  <span className="font-mono text-[11px] text-[#78716C]">Self ID</span>
+                  <span className="font-mono text-[11px] text-[#625C56]">Self ID</span>
                 </div>
                 <div className="space-y-1.5">
                   {activeReport.stories.map((st) => {
@@ -616,14 +616,14 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                       >
                         <div className="flex items-center justify-between font-mono tabular-nums">
                           <strong className="text-[#1C1917]">Story Self=&quot;{st.storyId}&quot;</strong>
-                          <span className={st.isActive ? 'text-[#16A34A]' : 'text-[#B45309] font-semibold'}>
+                          <span className={st.isActive ? 'text-[#137A3B]' : 'text-[#B45309] font-semibold'}>
                             {st.isActive ? 'Aktif' : st.storyContext === 'hidden-only' ? 'Gizli çerçeve' : st.storyContext === 'master-spread-only' ? 'MasterSpread' : 'Yetim (Orphan)'}
                           </span>
                         </div>
                         <div className="text-[11px] text-[#57534E] truncate mt-0.5">
                           {st.storyTitle || st.sampleExcerpt || '(İçerik yok)'}
                         </div>
-                        <div className="text-[11px] font-mono text-[#78716C] mt-0.5">
+                        <div className="text-[11px] font-mono text-[#625C56] mt-0.5">
                           Çerçeveler: {st.referencedByFrameIds.join(', ') || 'Yok'}
                         </div>
                       </button>
@@ -757,7 +757,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                     Story Self=&quot;{currentStory.storyId}&quot;
                   </strong>
                   {currentStory.isActive ? (
-                    <span className="text-[#16A34A] font-semibold">AKTİF ÖYKÜ</span>
+                    <span className="text-[#137A3B] font-semibold">AKTİF ÖYKÜ</span>
                   ) : (
                     <span className="text-[#B45309] font-semibold">YETİM ÖYKÜ (ORPHAN)</span>
                   )}
@@ -831,7 +831,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                   <div
                     className={`p-3 rounded border font-mono text-xs ${
                       validationResult.valid
-                        ? 'bg-white border-[#16A34A] text-[#16A34A]'
+                        ? 'bg-white border-[#16A34A] text-[#137A3B]'
                         : 'bg-white border-[#DC2626] text-[#DC2626]'
                     }`}
                   >
@@ -847,7 +847,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                     <Sparkles className="w-3.5 h-3.5 text-[#9A3412]" />
                     <span>Yapay Zekâ Mizanpaj Eşleştirme</span>
                   </span>
-                  <span className="font-mono text-[11px] text-[#78716C]">
+                  <span className="font-mono text-[11px] text-[#625C56]">
                     {aiAvailable ? 'AI Hazır' : 'Anahtar Yok'}
                   </span>
                 </div>
@@ -872,7 +872,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
       {activeReport && onComposeIssue && plan && <section className="rounded-md border border-[#E7E2D8] bg-white p-4" aria-label="Düzenlenebilir sayı oluşturucu">
         {completedCompositions.length > 0 && <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center">
           <label htmlFor="reopen-composition" className="text-xs font-semibold text-[#57534E]">Tamamlanmış yapısal sayıyı yeniden aç</label>
-          <select id="reopen-composition" className="rounded border border-[#D6CEBE] bg-white px-2.5 py-2 text-sm text-[#1C1917] focus:outline-none focus:ring-2 focus:ring-[#9A3412]" value={selectedCompositionId || completedCompositions[0]!.compositionId} onChange={(event) => { setSelectedCompositionId(event.target.value); setComposedRecord(null); setComposerStatus('idle'); }}>
+          <select id="reopen-composition" className="w-full min-w-0 max-w-full rounded border border-[#D6CEBE] bg-white px-2.5 py-2 text-sm text-[#1C1917] focus:outline-none focus:ring-2 focus:ring-[#9A3412]" value={selectedCompositionId || completedCompositions[0]!.compositionId} onChange={(event) => { setSelectedCompositionId(event.target.value); setComposedRecord(null); setComposerStatus('idle'); }}>
             {completedCompositions.map((record) => <option key={record.compositionId} value={record.compositionId}>{record.compositionId} · {record.articles.length} makale · {new Date(record.createdAt).toLocaleString('tr-TR')}</option>)}
           </select>
         </div>}

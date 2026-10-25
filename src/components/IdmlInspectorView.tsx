@@ -98,7 +98,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
       {/* Header & Upload Bar */}
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-6 border-b border-[#E7E2D8]">
         <div>
-          <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
+          <p className="text-xs uppercase tracking-widest text-[#625C56] mb-1">
             02. Dergi Arşivi ve Yapısal IDML Denetçisi
           </p>
           <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
@@ -147,7 +147,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
             <span className="text-xs font-semibold uppercase tracking-wider text-[#57534E]">
               Arşiv Dosyaları ({archiveFiles.length})
             </span>
-            <span className="text-xs text-[#78716C] font-mono tabular-nums">SHA-256 Korumalı</span>
+            <span className="text-xs text-[#625C56] font-mono tabular-nums">SHA-256 Korumalı</span>
           </div>
 
           {archiveFiles.length === 0 ? (
@@ -269,7 +269,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                   <h2 className="text-xl font-serif-editorial font-semibold text-[#1C1917] mt-1">
                     {currentReport.fileName}
                   </h2>
-                  <p className="text-xs font-mono tabular-nums text-[#78716C] mt-1 break-all">
+                  <p className="text-xs font-mono tabular-nums text-[#625C56] mt-1 break-all">
                     SHA-256: {currentReport.sha256}
                   </p>
                 </div>
@@ -289,13 +289,13 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
               {/* Metrics Strip */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 py-3 px-4 bg-[#F3EFE6] border border-[#E7E2D8] rounded-md text-xs">
                 <div>
-                  <span className="text-[#78716C] block">Forma / Sayfa</span>
+                  <span className="text-[#625C56] block">Forma / Sayfa</span>
                   <span className="text-sm font-semibold font-mono tabular-nums text-[#1C1917]">
                     {currentReport.counts.spreads} forma · {currentReport.counts.pages} s.
                   </span>
                 </div>
                 <div>
-                  <span className="text-[#78716C] block">Aktif / Yetim Öykü</span>
+                  <span className="text-[#625C56] block">Aktif / Yetim Öykü</span>
                   <span className="text-sm font-semibold font-mono tabular-nums text-[#1C1917]">
                     {currentReport.counts.storiesActive} aktif ·{' '}
                     <span className={currentReport.counts.storiesOrphan > 0 ? 'text-[#B45309]' : ''}>
@@ -304,13 +304,13 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                   </span>
                 </div>
                 <div>
-                  <span className="text-[#78716C] block">Çerçeveler</span>
+                  <span className="text-[#625C56] block">Çerçeveler</span>
                   <span className="text-sm font-semibold font-mono tabular-nums text-[#1C1917]">
                     {currentReport.counts.textFrames} metin · {currentReport.counts.imageFrames} görsel
                   </span>
                 </div>
                 <div>
-                  <span className="text-[#78716C] block">Stil & Renk</span>
+                  <span className="text-[#625C56] block">Stil & Renk</span>
                   <span className="text-sm font-semibold font-mono tabular-nums text-[#1C1917]">
                     {currentReport.counts.paragraphStyles} P · {currentReport.counts.characterStyles} K ·{' '}
                     {currentReport.counts.swatches} renk
@@ -348,7 +348,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
 
                 {(activeTab === 'stories' || activeTab === 'frames') && (
                   <div className="relative shrink-0">
-                    <Search className="w-3.5 h-3.5 text-[#78716C] absolute left-3 top-1/2 -translate-y-1/2" />
+                    <Search className="w-3.5 h-3.5 text-[#625C56] absolute left-3 top-1/2 -translate-y-1/2" />
                     <input
                       type="search"
                       value={searchQuery}
@@ -372,7 +372,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div>
                         <h3 className="text-sm font-semibold text-[#1C1917]">Forma yerleşim iskeleti</h3>
-                        <p className="mt-1 text-xs text-[#78716C]">{currentReport.fileName} · {currentReport.sha256.slice(0, 16)}… · yaklaşık yapısal IDML önizlemesi</p>
+                        <p className="mt-1 text-xs text-[#625C56]">{currentReport.fileName} · {currentReport.sha256.slice(0, 16)}… · yaklaşık yapısal IDML önizlemesi</p>
                       </div>
                       {documentSpreads.length > 1 && (
                         <label className="text-xs text-[#57534E] flex items-center gap-2">
@@ -470,12 +470,12 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                           <tr key={story.storyId} className="hover:bg-[#FBF9F5]">
                             <td className="py-2.5 px-2.5 font-mono tabular-nums font-semibold text-[#1C1917] align-top whitespace-nowrap">
                               {story.storyId}
-                              <div className="text-[11px] font-normal text-[#78716C]">{story.filePath}</div>
+                              <div className="text-[11px] font-normal text-[#625C56]">{story.filePath}</div>
                             </td>
                             <td className="py-2.5 px-2.5 align-top whitespace-nowrap">
                               {story.isActive ? (
                                 <div className="space-y-0.5">
-                                  <span className="inline-flex items-center gap-1 text-[#16A34A] font-medium">
+                                  <span className="inline-flex items-center gap-1 text-[#137A3B] font-medium">
                                     <CheckCircle2 className="w-3.5 h-3.5" />
                                     Aktif
                                   </span>
@@ -489,7 +489,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                                     <AlertTriangle className="w-3.5 h-3.5" />
                                     MasterSpread (Kalıp)
                                   </span>
-                                  <div className="text-[11px] font-mono text-[#78716C]">
+                                  <div className="text-[11px] font-mono text-[#625C56]">
                                     {story.editSafety}
                                   </div>
                                 </div>
@@ -499,7 +499,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                                     <AlertTriangle className="w-3.5 h-3.5" />
                                     Gizli çerçeve
                                   </span>
-                                  <div className="text-[11px] font-mono text-[#78716C]">
+                                  <div className="text-[11px] font-mono text-[#625C56]">
                                     {story.editSafety}
                                   </div>
                                 </div>
@@ -509,7 +509,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                                     <AlertTriangle className="w-3.5 h-3.5" />
                                     Yetim (Orphan)
                                   </span>
-                                  <div className="text-[11px] font-mono text-[#78716C]">
+                                  <div className="text-[11px] font-mono text-[#625C56]">
                                     {story.editSafety}
                                   </div>
                                 </div>
@@ -529,7 +529,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                               <p className="line-clamp-2 text-xs text-[#292524]">
                                 {story.sampleExcerpt || '(Boş öykü)'}
                               </p>
-                              <div className="mt-1 text-[11px] text-[#78716C] font-mono break-all">
+                              <div className="mt-1 text-[11px] text-[#625C56] font-mono break-all">
                                 Stiller: {story.appliedParagraphStyles.join(', ') || 'Yok'}
                               </div>
                             </td>
@@ -571,7 +571,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                           <td className="py-2.5 px-3 font-mono tabular-nums">
                             {tf.parentStoryId ? (
                               tf.parentStoryResolved ? (
-                                <span className="text-[#16A34A] font-medium">
+                                <span className="text-[#137A3B] font-medium">
                                   {tf.parentStoryId} (Doğrulandı)
                                 </span>
                               ) : (
@@ -580,7 +580,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                                 </span>
                               )
                             ) : (
-                              <span className="text-[#78716C]">Boş Çerçeve</span>
+                              <span className="text-[#625C56]">Boş Çerçeve</span>
                             )}
                           </td>
                           <td className="py-2.5 px-3 font-mono tabular-nums text-[#57534E]">
@@ -665,7 +665,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
               {activeTab === 'findings' && (
                 <div className="space-y-3">
                   {currentReport.findings.length === 0 ? (
-                    <div className="p-4 bg-white border border-[#E7E2D8] rounded-md text-xs text-[#16A34A] flex items-center gap-2">
+                    <div className="p-4 bg-white border border-[#E7E2D8] rounded-md text-xs text-[#137A3B] flex items-center gap-2">
                       <CheckCircle2 className="w-4 h-4" />
                       <span>Bu IDML arşivinde kırık referans veya yetim öykü tespit edilmedi.</span>
                     </div>
