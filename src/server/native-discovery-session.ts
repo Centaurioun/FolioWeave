@@ -138,8 +138,15 @@ export class NativeDiscoverySessionStore {
     });
   }
   async status(sessionId: string): Promise<{ sessionId: string; state: DiscoveryState; expiresAt: string } | null> {
-    const record = this.journal.records.find((item) => item.sessionId === sessionId);
-    return record ? { sessionId: record.sessionId, state: record.state, expiresAt: record.expiresAt } : null;
+    return this.lock(async () => {
+      const record = this.journal.records.find((item) => item.sessionId === sessionId);
+      if (!record) return null;
+      if (record.state === 'active' && this.now() >= Date.parse(record.expiresAt)) {
+        record.state = 'expired';
+        try { await this.persist(); } catch { record.state = 'reconciliation-required'; this.blocked = true; }
+      }
+      return { sessionId: record.sessionId, state: record.state, expiresAt: record.expiresAt };
+    });
   }
   private now(): number { return this.options.now?.() ?? Date.now(); }
   private allowRate(key: string): boolean {

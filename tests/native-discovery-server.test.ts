@@ -25,10 +25,14 @@ async function fixture(t: import('node:test').TestContext) {
   const app = await createAppServer({ dataRoot: path.join(dir, 'data'), pairingSecret: SECRET, nativeDiscoveryEnabled: true });
   const f = await listen(app); t.after(() => new Promise<void>((resolve) => f.server.close(() => resolve()))); return f;
 }
-async function ownerTicket(f: Awaited<ReturnType<typeof fixture>>) {
+async function ownerCookie(f: Awaited<ReturnType<typeof fixture>>) {
   const pair = await fetch(`${f.base}/api/local-identity/pair`, { method: 'POST', headers: { Origin: f.base, 'Content-Type': 'application/json' }, body: JSON.stringify({ pairingSecret: SECRET }) });
   assert.equal(pair.status, 200); const cookie = pair.headers.get('set-cookie')!.split(';')[0]!;
-  const activation = await request(`${f.base}/api/native-discovery/activation`, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', Cookie: cookie, 'Content-Type': 'application/json' }, JSON.stringify({ expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0', confirmZeroDocumentDiscovery: true }));
+  return cookie;
+}
+async function ownerTicket(f: Awaited<ReturnType<typeof fixture>>, cookie?: string) {
+  const sessionCookie = cookie ?? await ownerCookie(f);
+  const activation = await request(`${f.base}/api/native-discovery/activation`, 'POST', { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', Cookie: sessionCookie, 'Content-Type': 'application/json' }, JSON.stringify({ expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0', confirmZeroDocumentDiscovery: true }));
   assert.equal(activation.status, 201, activation.body); return (JSON.parse(activation.body) as { ticket: Record<string, any> }).ticket;
 }
 function report(ticket: Record<string, any>) { return JSON.stringify({ protocolVersion: ticket.protocolVersion, capability: ticket.capability,
@@ -79,4 +83,30 @@ test('oversized and wrong-content-type attempts burn the authenticated one-use c
     const replay = await request(endpoint, 'POST', { ...headers, 'Content-Type': 'application/json' }, report(ticket));
     assert.equal(replay.status, 409, `replay succeeded after ${mode} refusal`);
   }
+});
+
+test('owner status requires exact same-origin fetch metadata and exposes only bounded lifecycle state', async (t) => {
+  const f = await fixture(t); const cookie = await ownerCookie(f); const ticket = await ownerTicket(f, cookie);
+  const endpoint = `${f.base}/api/native-discovery/sessions/${ticket.sessionId}`;
+  const base = { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', Cookie: cookie };
+  assert.equal((await request(endpoint, 'GET', base)).status, 403, 'missing Fetch Metadata must refuse');
+  assert.equal((await request(endpoint, 'GET', { ...base, 'Sec-Fetch-Site': 'cross-site' })).status, 403, 'cross-site Fetch Metadata must refuse');
+  const response = await request(endpoint, 'GET', { ...base, 'Sec-Fetch-Site': 'same-origin' });
+  assert.equal(response.status, 200);
+  const body = JSON.parse(response.body);
+  assert.equal(body.session.state, 'active');
+  assert.equal(body.nativeInspectionAvailable, false);
+  assert.equal(body.nativeMutationEnabled, false);
+  assert.equal(body.nativeProofAllowed, false);
+  assert.equal(response.body.includes(ticket.credential), false);
+});
+
+test('activation rejects malformed host/runtime versions without echoing submitted values', async (t) => {
+  const f = await fixture(t); const cookie = await ownerCookie(f);
+  const response = await request(`${f.base}/api/native-discovery/activation`, 'POST', {
+    Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', Cookie: cookie, 'Content-Type': 'application/json',
+  }, JSON.stringify({ expectedHostVersion: 'not-a-version private-token', expectedUxpVersion: '8.0.0', confirmZeroDocumentDiscovery: true }));
+  assert.equal(response.status, 400);
+  assert.equal(JSON.parse(response.body).error, 'NATIVE_DISCOVERY_VERSION_FORMAT_INVALID');
+  assert.equal(response.body.includes('private-token'), false);
 });

@@ -1043,6 +1043,20 @@ export const NativeInspectionRequestSchema = NativeTargetSchema.extend({
 }).strict();
 export type NativeInspectionRequest = z.infer<typeof NativeInspectionRequestSchema>;
 
+/** Explicitly bounded page size for future paged native reads. */
+export const NativeInspectionLimitsSchema = z.object({
+  maxRecords: z.number().int().min(1).max(1000).default(250),
+  maxPayloadBytes: z.number().int().min(1024).max(1024 * 1024).default(256 * 1024),
+  deadlineMs: z.number().int().min(100).max(30_000).default(5_000),
+}).strict();
+export type NativeInspectionLimits = z.infer<typeof NativeInspectionLimitsSchema>;
+
+/** Additive A4 request contract; this declaration does not enable a host adapter. */
+export const NativeInspectionBoundedRequestSchema = NativeInspectionRequestSchema.extend({
+  limits: NativeInspectionLimitsSchema.default({ maxRecords: 250, maxPayloadBytes: 256 * 1024, deadlineMs: 5_000 }),
+}).strict();
+export type NativeInspectionBoundedRequest = z.infer<typeof NativeInspectionBoundedRequestSchema>;
+
 export const NativeFieldValueSchema = z.object({
   status: z.enum(['measured', 'unknown', 'unsupported', 'not-measured']),
   value: z.union([
