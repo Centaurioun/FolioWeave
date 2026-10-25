@@ -235,7 +235,7 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
             {articles.filter((article) => !article.isSampleData && plannedArticleIds.has(article.articleId)).map((article) => {
               return <label key={article.articleId} className="flex items-start gap-2 py-1 text-sm text-[#1C1917]">
                 <input type="checkbox" className="mt-1 accent-[#9A3412]" checked={selectedArticleIds.includes(article.articleId)} onChange={(event) => toggleArticle(article.articleId, event.target.checked)} />
-                <span>{article.title}<span className="block text-xs text-[#78716C]">{article.sourceFileName} · sayı planında</span></span>
+                <span className="min-w-0 [overflow-wrap:anywhere]">{article.title}<span className="block text-xs text-[#78716C]">{article.sourceFileName} · sayı planında</span></span>
               </label>;
             })}
             {!articles.some((article) => !article.isSampleData && plannedArticleIds.has(article.articleId)) && <p className="text-sm text-[#78716C]">Sayı planında gerçek makale yok.</p>}
@@ -312,7 +312,7 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
           <button type="button" onClick={() => void buildProposal()} disabled={!canCompose} className="flex w-full items-center justify-center gap-2 rounded bg-[#1C1917] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#292524] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] disabled:cursor-not-allowed disabled:opacity-50">
             {busy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Layers className="h-4 w-4" aria-hidden="true" />}{busy ? 'Tek yapısal çıktı hazırlanıyor…' : mode === 'single' ? 'Tek makale taslağı oluştur' : 'Tek sayı çıktısı oluştur'}
           </button>
-          <div role="status" aria-live="polite" className="min-h-6 text-sm">
+          <div role="status" aria-live="polite" aria-busy={busy} className="min-h-6 text-sm [overflow-wrap:anywhere]">
             {status === 'loading' && <span className="text-[#57534E]">Tek işlem ve tek yapısal çıktı hazırlanıyor.</span>}
             {status === 'refused' && <span className="flex gap-2 text-[#9A3412]"><AlertTriangle className="h-4 w-4 shrink-0" />İşlem reddedildi{statusMessage ? `: ${statusMessage}` : '.'}</span>}
             {status === 'error' && <span className="flex gap-2 text-[#9A3412]"><AlertTriangle className="h-4 w-4 shrink-0" />Oluşturma başarısız{statusMessage ? `: ${statusMessage}` : '.'}</span>}

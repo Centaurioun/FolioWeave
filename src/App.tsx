@@ -386,7 +386,7 @@ export default function App() {
         {/* Zone 2: 5 concise single-line text navigation links */}
         <nav
           aria-label="Üst Hızlı Gezinme"
-          className="hidden md:flex items-center gap-6 text-xs font-medium text-[#57534E]"
+          className="hidden 2xl:flex items-center gap-6 text-xs font-medium text-[#57534E]"
         >
           <button
             type="button"
@@ -455,8 +455,8 @@ export default function App() {
       {/* Main Editorial Workspace Shell: Left Sidebar + Main Viewport */}
       <div className="flex-1 flex flex-col lg:flex-row">
         {/* Left Sidebar (260px on desktop) */}
-        <aside className="w-full lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r border-[#E7E2D8] bg-[#FBF9F5] p-4 flex flex-col justify-between gap-6">
-          <div className="space-y-5">
+        <aside className="w-full lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r border-[#E7E2D8] bg-[#FBF9F5] p-4 flex flex-col justify-between gap-3 lg:gap-6">
+          <div className="space-y-3 lg:space-y-5">
             {/* Project Switcher */}
             <div className="space-y-1.5">
               <label
@@ -485,7 +485,7 @@ export default function App() {
             </div>
 
             {/* 9 Editorial Navigation Items */}
-            <nav aria-label="Ana Çalışma Alanı Bölümleri" className="space-y-1">
+            <nav aria-label="Ana Çalışma Alanı Bölümleri" className="-mx-4 flex gap-1.5 overflow-x-auto px-4 pb-2 lg:mx-0 lg:flex-col lg:overflow-visible lg:px-0 lg:pb-0">
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const isActive = activeNav === item.id;
@@ -494,7 +494,8 @@ export default function App() {
                     key={item.id}
                     type="button"
                     onClick={() => setActiveNav(item.id)}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    aria-current={isActive ? 'page' : undefined}
+                    className={`w-max max-w-[11rem] shrink-0 flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap lg:w-full lg:max-w-none ${
                       isActive
                         ? 'bg-[#1C1917] text-white'
                         : 'text-[#44403C] hover:bg-[#EBE6DF] hover:text-[#1C1917]'
@@ -510,7 +511,7 @@ export default function App() {
           </div>
 
           {/* Honest Environment Capabilities Footer inside Sidebar */}
-          <div className="pt-4 border-t border-[#E7E2D8] space-y-1.5 text-[11px] text-[#57534E] font-mono tabular-nums">
+          <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-3 border-t border-[#E7E2D8] text-[11px] text-[#57534E] font-mono tabular-nums lg:block lg:space-y-1.5 lg:pt-4">
             <div>Faz: A (IDML + DOCX + Plan)</div>
             <div>
               AI Durumu:{' '}
@@ -547,7 +548,8 @@ export default function App() {
           {/* Global Status / Error Notification Banner */}
           {statusBanner && (
             <div
-              role="status"
+              role={statusBanner.type === 'error' ? 'alert' : 'status'}
+              aria-live={statusBanner.type === 'error' ? 'assertive' : 'polite'}
               className={`p-3.5 rounded-md border text-xs flex items-center justify-between gap-3 ${
                 statusBanner.type === 'error'
                   ? 'bg-white border-[#DC2626] text-[#DC2626]'

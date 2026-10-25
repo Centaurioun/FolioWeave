@@ -33,6 +33,7 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
   return (<>
                   {/* Interactive SVG Spread Schematic */}
                   <svg
+                    id="structural-spread-canvas"
                     viewBox="-20 -20 1240 890"
                     className="w-full h-auto bg-[#E2DDD3] border border-[#D6CEBE] rounded"
                     role="img"
@@ -444,7 +445,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Workspace Header & Mode Bar */}
-      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-5 border-b border-[#E7E2D8]">
+      <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4 pb-5 border-b border-[#E7E2D8]">
         <div>
           <p className="text-xs uppercase tracking-widest text-[#78716C] mb-1">
             06. Üç Sütunlu Mizanpaj Çalışma Alanı (Sayfalar · Prova · İnceleme)
@@ -454,9 +455,10 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
           </h1>
         </div>
 
-        <div className="flex items-center gap-1 p-1 bg-[#EBE6DF] rounded-md shrink-0">
+        <div role="group" aria-label="Önizleme türünü seçin" className="flex flex-wrap items-center gap-1 p-1 bg-[#EBE6DF] rounded-md shrink-0">
           <button
             type="button"
+            aria-pressed={previewMode === 'idml-schematic'}
             onClick={() => setPreviewMode('idml-schematic')}
             className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
               previewMode === 'idml-schematic'
@@ -466,11 +468,12 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
           >
             Yaklaşık Yapısal IDML Önizlemesi
           </button>
-          <button type="button" onClick={() => setPreviewMode('comparison')} className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${previewMode === 'comparison' ? 'bg-[#FBF9F5] text-[#1C1917] shadow-xs' : 'text-[#57534E] hover:text-[#1C1917]'}`}>
+          <button type="button" aria-pressed={previewMode === 'comparison'} onClick={() => setPreviewMode('comparison')} className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${previewMode === 'comparison' ? 'bg-[#FBF9F5] text-[#1C1917] shadow-xs' : 'text-[#57534E] hover:text-[#1C1917]'}`}>
             Yan Yana Karşılaştır
           </button>
           <button
             type="button"
+            aria-pressed={previewMode === 'source-pdf'}
             onClick={() => setPreviewMode('source-pdf')}
             className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
               previewMode === 'source-pdf'
@@ -495,9 +498,9 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
       />
 
       {/* THREE-COLUMN WORKSPACE (Spec Section 8) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* COLUMN 1: SAYFALAR / SPREADS / STORIES TREE (3 cols) */}
-        <div className="lg:col-span-3 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md divide-y divide-[#E7E2D8]">
+        <div className="xl:col-span-3 min-w-0 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md divide-y divide-[#E7E2D8]">
           <div className="p-3.5 space-y-2">
             <label htmlFor="workspace-idml-select" className="block text-xs font-semibold uppercase tracking-wider text-[#57534E]">
               1. SAYFALAR VE ÖYKÜLER
@@ -604,7 +607,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
         </div>
 
         {/* COLUMN 2: SAYFA / PROVA CANVAS (5 cols) */}
-        <div className="lg:col-span-5 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-4 space-y-4">
+        <div className={`${previewMode === 'comparison' ? 'xl:col-span-9' : 'xl:col-span-5'} min-w-0 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-4 space-y-4`}>
           {previewMode === 'comparison' ? (
             <EditorialComparisonView mode="comparison" files={files} report={activeReport} selectedPdfFileId={selectedPdfFileId} onSelectPdf={setSelectedPdfFileId}>
               {activeSpread ? <div className="border border-[#D6CEBE] bg-[#EBE6DF] p-4 rounded-md"><div className="mb-2 text-xs font-mono">Forma: {activeSpread.spreadId} · Sayfalar: {activeSpread.pages.map((p) => p.name).join(" – ")}</div><StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} layers={geometryLayers} findings={activeReport?.findings} onSelectFrame={handleSelectFrame} />{activeReport && <StructuralGeometryInspector report={activeReport} spreadId={activeSpread.spreadId} selectedFrameId={selectedFrameId} layers={geometryLayers} onToggleLayer={toggleGeometryLayer} onSelectFrame={handleSelectFrame} />}</div> : <p className="p-12 text-center text-sm">Görüntülenecek IDML formasını bulunamadı.</p>}
@@ -702,7 +705,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
         </div>
 
         {/* COLUMN 3: İNCELEME & SEMANTİK DOĞRULAMA (4 cols) */}
-        <div className="lg:col-span-4 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-4 space-y-5">
+        <div className="xl:col-span-4 min-w-0 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-4 space-y-5">
           <div className="border-b border-[#E7E2D8] pb-3">
             <span className="text-xs font-semibold uppercase tracking-wider text-[#57534E] block">
               3. İNCELEME, DOĞRULAMA VE ÖNERİLER
@@ -827,7 +830,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                     type="button"
                     disabled={isBusy}
                     onClick={() => void onRequestAISuggestion(articles[0].articleId)}
-                    className="w-full px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded transition-colors whitespace-nowrap"
+                    className="min-w-0 w-full px-3 py-1.5 text-left text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded transition-colors whitespace-normal break-words"
                   >
                     &quot;{articles[0].title.slice(0, 32)}...&quot; İçin AI Önerisi İste
                   </button>
