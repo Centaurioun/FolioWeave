@@ -133,9 +133,10 @@ Performed in the isolated worktree on the exact requested base:
 - `npm run lint`: **passed**.
 - `npm run build`: **passed**. Vite emitted its existing warning that one minified chunk exceeds 500 kB.
 - `git diff --check`: **passed**.
+- PR #23 GitHub checks on branch revision `a275b631047bbb44966f9177107bc48a2c6ae3a9`: **Typecheck, Unit/Contract Tests & Production Build passed twice** (two workflow runs); **GitGuardian Security Checks passed**.
 - Candidate manifest/HTML/JS SHA-256 values: recomputed from source files and listed above. No packaged `.ccx` was present.
 - Privacy check: `.local/` matched the root ignore rule and `git ls-files .local` returned no tracked entries. The PR contains no local absolute paths, secrets, ticket values, derivative evidence or user documents.
 - Dependency setup: the repository-pinned Bun `1.4.0` was invoked transiently from npm cache; project dependencies were installed using the frozen `bun.lock` with lifecycle scripts disabled. No lockfile or dependency manifest changed.
-- Actual InDesign/UXP runtime tests, live requests, document access, private-corpus tests, CI results and Adobe proof verification: **not performed**. CI status will be reported after PR creation; it cannot establish the blocked Adobe runtime behavior.
+- Actual InDesign/UXP runtime tests, live requests, document access, private-corpus tests and Adobe proof verification: **not performed**. Passing CI validates repository code only; it does not establish the blocked Adobe runtime behavior.
 
 Independent read-only code review found no actionable issue. Peak agent concurrency was **2** (lead plus one reviewer); no implementation work was delegated. `.local/` remained untracked and ignored in the delivery worktree.
