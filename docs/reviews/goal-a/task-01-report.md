@@ -62,7 +62,7 @@ The roadmap evidence criterion is met; the observed fixture open failed. InDesig
 
 ## A-01R source-level follow-up (2026-10-26)
 
-**Disposition: PARTIAL — two generated fixture reference defects corrected offline; post-fix InDesign open remains unverified.** The earlier host failure above applies to the original bytes and is not being reclassified as a pass.
+**Disposition: PARTIAL — two generated fixture reference defects corrected offline; the corrected fixture also fails to open in InDesign.** The corrected result is recorded separately below; neither failure is generalized to other IDML packages.
 
 ### Root-cause findings
 
@@ -75,14 +75,24 @@ Two concrete unresolved ID references were found in the original synthetic fixtu
 
 These are demonstrable fixture defects: a page's master and a character range's applied style must resolve to definitions in the package. They explain why the original sample was not a self-consistent synthetic InDesign document. InDesign's earlier generic dialog did not identify which defect triggered its rejection, so this report does not claim either defect was the sole host-side cause.
 
-The synthetic generator now packages a one-page `u_master_A` master and references it from `designmap.xml`. Its shared styles resource now defines the built-in no-character-style ID already used by the fixture story. No archive-security/import validation was weakened. The post-fix fixture remains a parser/invariant sample, not a generally validated IDML writer.
+The synthetic generator now packages a one-page `u_master_A` master and references it from `designmap.xml`. Its shared styles resource now defines the built-in no-character-style ID already used by the fixture story. No archive-security/import validation was weakened. These repairs did not suffice to make this sample open in InDesign, so other package/schema defects or unsupported assumptions remain possible.
 
 ### Regression and source verification
 
 - Added `tests/idml-minimal-valid-package.test.ts` for the mimetype local-header order/method/value, the container rootfile, designmap part resolution, applied master resolution, and applied character-style resolution.
 - TDD evidence: before the generator edits, the new master-reference regression failed with `designmap should reference the master-spread part`; after adding the master part, the added character-style test failed with `AppliedCharacterStyle must resolve: CharacterStyle/$ID/[No character style]`. Both now pass after their corresponding generator changes.
 - Focused command: `./node_modules/.bin/tsx --test tests/idml-minimal-valid-package.test.ts tests/core.test.ts` — **16 passed, 0 failed**.
-- The exact pre-fix InDesign source and derivative SHA-256 remain as recorded above: `2c2560c12ef97383d5704fcf06834ffdf00604ac386380ed39835bcf8f02ce53`. The corrected generator bytes were not opened or saved in InDesign, so no post-fix host derivative/hash outcome is claimed.
+- The exact pre-fix InDesign source and derivative SHA-256 remain as recorded above: `2c2560c12ef97383d5704fcf06834ffdf00604ac386380ed39835bcf8f02ce53`.
+
+### Corrected fixture host attempt
+
+- Host: Adobe InDesign 2026, installed build `21.6.0.57` (same installed app recorded above).
+- Generated a fresh corrected source from `buildSyntheticIdmlBuffer('minimal-valid')` at `.local/artifacts/goal-a/task-01/a01r-corrected-source.idml`, then byte-copied it to the distinct `.local/artifacts/goal-a/task-01/a01r-corrected-derivative.idml` path before opening.
+- Before host use, source SHA-256 and derivative SHA-256 both equaled `fc8d910e16c11e6044224760a89157347e5197b00b1c6c270e25bc77f9cf5fa5`; both were 7,543 bytes with separate inodes `190800811` and `190800812`. `cmp` confirmed identical bytes. The derivative was ignored by `.gitignore:22:/.local/`; `git ls-files .local` returned no tracked files.
+- The InDesign Window menu exposed `Book 1.indb`; it was not selected, activated, closed, or otherwise interacted with. The Open dialog was used directly and showed the exact generated derivative path. Only `a01r-corrected-derivative.idml` was selected and opened; the source path was not selected.
+- Result: **not opened**. InDesign displayed: “Cannot open the file ‘a01r-corrected-derivative.idml’. Adobe InDesign may not support the file format, a plug-in that supports the file format may be missing, or the file may be open in another application.” No repair or conversion prompt appeared.
+- No repair, save, export, or document mutation was performed. After dismissing the error, source and derivative hashes remained `fc8d910e16c11e6044224760a89157347e5197b00b1c6c270e25bc77f9cf5fa5`; sizes and inodes were unchanged and `cmp` still succeeded.
+- Thus the old and corrected generated fixtures both failed the installed-host open attempt, with different bytes and separate recorded hashes. The two offline reference defects were real and are fixed, but the generic host diagnostic does not establish that they were the only cause of failure.
 
 ### Host safety gate
 
@@ -95,7 +105,7 @@ No new Adobe host action was attempted in this follow-up. The Goal A orchestrato
 3. Added a failing package-reference regression for `AppliedMaster` before changing the generator.
 4. Added the missing master-spread file and `designmap.xml` reference; the master regression passed.
 5. Added a failing applied-character-style reference regression, then defined the referenced built-in style; both regressions passed.
-6. Re-ran focused fixture/core tests and retained the host safety gate because an unexpected existing Book entry prevents a synthetic-only host run.
+6. Re-ran focused fixture/core tests; then performed the bounded direct-open test on the new derivative without acting on `Book 1.indb`, recorded the same generic failure, and re-hashed the immutable source and derivative.
 
 ### Remaining acceptance and limitations
 
@@ -105,8 +115,8 @@ No new Adobe host action was attempted in this follow-up. The Goal A orchestrato
 | ZIP mimetype order, storage method, and value | **PASS — source inspection and regression test** |
 | Container/root designmap and named part paths | **PASS — offline regression test** |
 | Applied master and character-style targets resolve | **PASS — offline regressions** |
-| Corrected generated derivative opened in InDesign | **BLOCKED — unexpected existing `Book 1.indb` context; no selection permitted** |
-| Exact post-fix Adobe diagnostic and source/derivative hash | **NOT OBSERVED** |
+| Corrected generated derivative opened in InDesign | **ATTEMPTED; FAIL — generic “Cannot open the file” dialog** |
+| Corrected source/derivative SHA-256 and immutability | **PASS — matching hashes before and after; distinct inodes; `cmp` identical** |
 | General compatibility or production-IDML support | **NOT ESTABLISHED** |
 
 Adobe's IDML Cookbook describes `mimetype` as the first uncompressed archive entry and the designmap's file-part relationships; it is Adobe's CS6-era guide and should be read as an older format reference. Adobe currently lists IDML among InDesign's supported open formats. See [the Adobe IDML Cookbook discussion and linked Adobe guide](https://community.adobe.com/questions-671/idml-cook-book-839828) and [Adobe's current supported-file-formats page](https://helpx.adobe.com/indesign/desktop/get-started/system-and-product-info/supported-file-formats.html). These references do not substitute for opening the corrected synthetic derivative in the installed host.
