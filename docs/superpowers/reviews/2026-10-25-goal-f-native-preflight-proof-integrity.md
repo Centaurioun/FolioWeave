@@ -26,6 +26,7 @@ See the eight evidence-driven cycles in `docs/superpowers/plans/2026-10-25-goal-
 - `npm run lint` — PASS (`tsc --noEmit`).
 - `npm run build` — PASS. Vite reports the built JavaScript chunk is above 500 kB; no bundle-size configuration was changed.
 - `git diff --check` — PASS.
+- GitHub CI for implementation commit `3d12b4249a84aec8deff5b3d2f5afeb73ba41b9f`: two `Typecheck, Unit/Contract Tests & Production Build` runs passed (55s and 1m5s); `GitGuardian Security Checks` passed. Both action runs reported on PR #21.
 - Scope review confirmed no edits to shared contracts, UI, server/repository, CI, IDML or DOCX modules. The original dirty checkout remains separate from this branch/worktree.
 
 ## Independent work and review
@@ -46,4 +47,6 @@ See the eight evidence-driven cycles in `docs/superpowers/plans/2026-10-25-goal-
 
 - Branch: `goal/f-native-preflight-2026-10-25`.
 - Base: `3aba9c8879aad912f2b52ed92e3cf72fe3dd6d15`.
-- Commit and pull request: pending final commit/push/open; no merge is authorized.
+- Implementation commit: `3d12b4249a84aec8deff5b3d2f5afeb73ba41b9f`.
+- Pull request: [#21](https://github.com/Centaurioun/FolioWeave/pull/21), open against `main`; no merge is authorized.
+- A documentation-only follow-up commit records final delivery and CI evidence.

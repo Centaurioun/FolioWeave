@@ -53,7 +53,7 @@
 - [x] Record each actual cycle's evidence, correction, and retest result; no planned cycle counts as complete.
 - [x] Request independent code review of the isolated diff; resolve blockers and re-review fixes.
 - [x] Run focused tests, full tests, typecheck, build, diff checks, and privacy/ownership checks.
-- [ ] Commit and push the scoped branch; open one PR against main; never merge.
+- [x] Commit and push the scoped branch; open one PR against main; never merge.
 
 ## Evidence-driven refinement cycles
 
