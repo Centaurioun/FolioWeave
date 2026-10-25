@@ -18,7 +18,7 @@ Added a separate project-owned UXP panel at `tools/native-inspector/a4-read-only
 - The manifest declares only the InDesign panel entrypoint and no network or filesystem permission.
 - It requires an explicit user click and accepts a bounded target binding with project/source/derivative IDs and hashes, plan identity/version, request ID, exact path, and expected native document ID.
 - Before inspection it requires exactly one open document and exact document ID/path plus `saved === true` and `modified === false`. It does not choose the active/frontmost document.
-- The report contains bounded document, spread, page, TextFrame, Story, paragraph/character/object-style, and link-state metadata. It omits editorial text, source bytes, frame names, link paths, and font data. Story active/unplaced context is derived from inspected frame membership; the output explicitly labels the report as `native-host-reported-untrusted`.
+- The report contains bounded document, spread, page, TextFrame, Story, paragraph/character/object-style ID, and link-state metadata. It omits editorial text, source bytes, frame and page names, applied-master and style display names, story style-name lists, link paths, and font data. Story active/unplaced context is derived from inspected frame membership; the output explicitly labels the report as `native-host-reported-untrusted`.
 - The panel is one-shot per loaded instance, caps each collection at 5,000 records, caps aggregate collection traversal at 8,000 items, and caps serialized output at 256 KiB. It emits no report on target mismatch, unsupported collection access, or budget overflow.
 - Master-item override relationships are explicitly listed as not measured. The panel reports supplied source/derivative fingerprints but does **not** hash document bytes inside UXP or authenticate the loaded plugin/host. Its custom JSON is converted by the offline normalizer into the shared strict `NativeInspectionExtension` shape; only panel-shaped test data has passed this validation, not an actual host response.
 
@@ -80,7 +80,18 @@ An independent code review identified that TextFrame names could contain user-au
 - `npm run lint` remains blocked by missing `@playwright/test` and `@axe-core/playwright` in the existing dependency tree; the reported diagnostics are unresolved imports and consequent implicit-`any` errors in existing E2E files. No dependencies were installed. E2E tests were not run in this batch; the existing report records the missing Playwright CLI blocker.
 - These changes establish offline candidate behavior only. The UXP host report, saved synthetic INDD, file hash, and actual metadata-schema validation remain unavailable; Task #02 remains blocked and incomplete.
 
-The UXP fields used for page/spread/frame/story and style collection reads were checked against Adobe's official [InDesign UXP DOM references for Spread](https://developer.adobe.com/indesign/uxp/dom/api/s/spread/), [TextFrame](https://developer.adobe.com/indesign/uxp/dom/api/t/text-frame/), [Document](https://developer.adobe.com/indesign/uxp/dom/api/d/document/), and [Story](https://developer.adobe.com/indesign/uxp/dom/api/s/story/). This source review does not establish runtime compatibility for every property.
+## A-02 display-name privacy refinement (offline only)
+
+A second independent review identified that page names, applied-master names, style names, and per-Story style-name lists are document-controlled text. The panel and strict normalizer were revised to emit native IDs and style kinds while omitting those display strings:
+
+- Page names are emitted as `null`; the Page's applied MasterSpread ID is retained as `appliedMasterId`, while its display name is omitted.
+- Paragraph, character, and object style records retain ID and kind but set `name: null`. Stories carry paragraph/character style ID lists, and TextFrames carry `objectStyleId`; normalized Story/Frame style IDs are checked against the corresponding style kind.
+- Native page records optionally carry page-name, applied-master-ID, and applied-master-name availability fields. The normalizer marks omitted page and master display names `not-measured`, retains a reported master ID as a measured host-reported field, and records each status in strict `fieldAvailability`. Style display names and `style.name` coverage are also `not-measured`.
+- A synthetic runtime fixture supplies prose-like frame, page, master, paragraph, character, and object-style names. Regression checks assert none enter the panel report or normalized envelope; additional cases reject old name-bearing report shapes.
+- TDD evidence: the expanded regression tests failed against the previous name-bearing schema/output before the panel, normalizer, and shared page-record availability contract were changed. The focused group then passed (**11/11**).
+- These changes remain offline-only. They do not change the InDesign host timeout or produce an actual host report, synthetic INDD, file hash, or native schema validation; Task #02 remains incomplete.
+
+The UXP fields used for page/spread/frame/story and style collection reads were checked against Adobe's official [InDesign UXP DOM references for Spread](https://developer.adobe.com/indesign/uxp/dom/api/s/spread/), [Page](https://developer.adobe.com/indesign/uxp/dom/api/p/page/), [TextFrame](https://developer.adobe.com/indesign/uxp/dom/api/t/text-frame/), [ObjectStyle](https://developer.adobe.com/indesign/uxp/dom/api/o/object-style/), [Document](https://developer.adobe.com/indesign/uxp/dom/api/d/document/), and [Story](https://developer.adobe.com/indesign/uxp/dom/api/s/story/). This source review does not establish runtime compatibility for every property.
 
 ## Separate synthetic fixture setup candidate
 

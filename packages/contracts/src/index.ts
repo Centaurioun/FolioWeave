@@ -1240,6 +1240,9 @@ export const NativePageRecordSchema = z.object({
   index: z.number().int().nonnegative().max(1000),
   type: z.enum(['document-page', 'master-page']),
   bounds: NativeMeasuredBoundsSchema,
+  name: NativeOptionalStringFieldSchema.optional(),
+  appliedMasterId: NativeOptionalStringFieldSchema.optional(),
+  appliedMasterName: NativeOptionalStringFieldSchema.optional(),
 }).strict();
 export type NativePageRecord = z.infer<typeof NativePageRecordSchema>;
 
@@ -1345,7 +1348,7 @@ const NativeInspectionEnvelopeBaseSchema = z.object({
   stories: z.array(NativeStoryRecordSchema).max(10000),
   styles: z.array(NativeStyleRecordSchema).max(10000),
   fieldAvailability: z.array(z.object({
-    fieldId: z.enum(['coordinates.units', 'coordinates.origin', 'coordinates.referenceFrame', 'coordinates.xAxisDirection', 'coordinates.yAxisDirection', 'coordinates.transform', 'spread.bounds', 'page.bounds', 'object.pageIds', 'object.rawBounds', 'object.transform', 'object.visible', 'object.hidden', 'object.masterContext', 'object.groupIds', 'story.name', 'story.context', 'story.overset', 'story.frameIds', 'story.styleIds', 'style.name', 'style.basedOn', 'frame.pageIds', 'frame.storyId', 'frame.styleIds', 'frame.previousFrameId', 'frame.nextFrameId']),
+    fieldId: z.enum(['coordinates.units', 'coordinates.origin', 'coordinates.referenceFrame', 'coordinates.xAxisDirection', 'coordinates.yAxisDirection', 'coordinates.transform', 'spread.bounds', 'page.bounds', 'page.name', 'page.appliedMasterId', 'page.appliedMasterName', 'object.pageIds', 'object.rawBounds', 'object.transform', 'object.visible', 'object.hidden', 'object.masterContext', 'object.groupIds', 'story.name', 'story.context', 'story.overset', 'story.frameIds', 'story.styleIds', 'style.name', 'style.basedOn', 'frame.pageIds', 'frame.storyId', 'frame.styleIds', 'frame.previousFrameId', 'frame.nextFrameId']),
     status: z.enum(['measured', 'unknown', 'unsupported', 'not-measured']),
     recordId: NativeIdSchema.optional(),
     reason: z.string().min(1).max(256).optional(),
@@ -1570,7 +1573,12 @@ function validateNativeInspectionEnvelope(envelope: z.infer<typeof NativeInspect
   const addCoverage = (fieldId: string, recordId: string | undefined, status: NativeFieldValue['status']) => coverageStatuses.set(`${fieldId}:${recordId ?? ''}`, status);
   for (const fieldId of ['units', 'origin', 'referenceFrame', 'xAxisDirection', 'yAxisDirection', 'transform'] as const) addCoverage(`coordinates.${fieldId}`, undefined, envelope.coordinates[fieldId].status);
   for (const row of envelope.spreads) addCoverage('spread.bounds', row.id, row.bounds.status);
-  for (const row of envelope.pages) addCoverage('page.bounds', row.id, row.bounds.status);
+  for (const row of envelope.pages) {
+    addCoverage('page.bounds', row.id, row.bounds.status);
+    if (row.name !== undefined) addCoverage('page.name', row.id, row.name.status);
+    if (row.appliedMasterId !== undefined) addCoverage('page.appliedMasterId', row.id, row.appliedMasterId.status);
+    if (row.appliedMasterName !== undefined) addCoverage('page.appliedMasterName', row.id, row.appliedMasterName.status);
+  }
   for (const row of envelope.objects) for (const fieldId of ['pageIds', 'rawBounds', 'transform', 'visible', 'hidden', 'masterContext', 'groupIds'] as const) addCoverage(`object.${fieldId}`, row.id, row[fieldId].status);
   for (const row of envelope.frames) for (const fieldId of ['pageIds', 'storyId', 'styleIds', 'previousFrameId', 'nextFrameId'] as const) addCoverage(`frame.${fieldId}`, row.id, row[fieldId].status);
   for (const row of envelope.stories) {

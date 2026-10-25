@@ -41,10 +41,10 @@ function panelReport(overrides: Record<string, unknown> = {}) {
     },
     document: { id: '42', fullName: expectedPath, filePath: expectedPath, saved: true, modified: false, pageCount: 1, spreadCount: 1, storyCount: 1 },
     spreads: [{ id: '1', index: 0, pageIds: ['2'] }],
-    pages: [{ id: '2', index: 0, name: '1', bounds: [0, 0, 792, 612], appliedMaster: 'A-Master' }],
-    textFrames: [{ id: '4', name: 'Synthetic frame', storyId: '3', bounds: [36, 36, 180, 324], visible: true, previousFrameId: null, nextFrameId: null, overset: false, overridden: false, objectStyle: 'Basic' }],
-    stories: [{ id: '3', index: 0, context: 'document-active', frameIds: ['4'], overset: false, paragraphStyleNames: ['Body'], characterStyleNames: ['None'] }],
-    styles: [{ id: '5', kind: 'paragraph', name: 'Body' }, { id: '6', kind: 'character', name: 'None' }, { id: '8', kind: 'object', name: 'Basic' }],
+    pages: [{ id: '2', index: 0, name: null, bounds: [0, 0, 792, 612], appliedMasterId: '19' }],
+    textFrames: [{ id: '4', name: null, storyId: '3', bounds: [36, 36, 180, 324], visible: true, previousFrameId: null, nextFrameId: null, overset: false, overridden: false, objectStyleId: '8' }],
+    stories: [{ id: '3', index: 0, context: 'document-active', frameIds: ['4'], overset: false, paragraphStyleIds: ['5'], characterStyleIds: ['6'] }],
+    styles: [{ id: '5', kind: 'paragraph', name: null }, { id: '6', kind: 'character', name: null }, { id: '8', kind: 'object', name: null }],
     links: [],
     limitations: ['host and plugin identity are untrusted claims', 'story text and filesystem bytes are omitted'],
     ...overrides,
@@ -72,10 +72,22 @@ test('normalizes a panel-shaped report into the strict envelope while preserving
   assert.equal(result.envelope.baseInspection.stories[0]?.context, 'unknown');
   assert.deepEqual(result.envelope.baseInspection.stories[0]?.frameIds, { status: 'measured', value: ['4'] });
   assert.deepEqual(result.envelope.baseInspection.frames[0]?.styleIds, { status: 'measured', value: ['8'] });
+  assert.deepEqual(result.envelope.baseInspection.stories[0]?.styleIds, { status: 'measured', value: ['5', '6'] });
+  assert.deepEqual(result.envelope.baseInspection.pages[0]?.name, { status: 'not-measured' });
+  assert.deepEqual(result.envelope.baseInspection.pages[0]?.appliedMasterName, { status: 'not-measured' });
+  assert.deepEqual(result.envelope.baseInspection.pages[0]?.appliedMasterId, { status: 'measured', value: '19' });
+  assert.equal(result.envelope.baseInspection.fieldAvailability.find((row) => row.fieldId === 'page.name')?.status, 'not-measured');
+  assert.equal(result.envelope.baseInspection.fieldAvailability.find((row) => row.fieldId === 'page.appliedMasterName')?.status, 'not-measured');
   assert.deepEqual(result.envelope.baseInspection.styles.find((style) => style.kind === 'object'), {
-    id: '8', kind: 'object', name: { status: 'measured', value: 'Basic' }, basedOn: { status: 'unknown' },
+    id: '8', kind: 'object', name: { status: 'not-measured' }, basedOn: { status: 'unknown' },
   });
-  assert.equal(JSON.stringify(result.envelope).includes('Synthetic editorial text'), false);
+  assert.equal(result.envelope.baseInspection.fieldAvailability.find((row) => row.fieldId === 'style.name' && row.recordId === '8')?.status, 'not-measured');
+  const serializedEnvelope = JSON.stringify(result.envelope);
+  for (const displayName of [
+    'Page prose must not leave the host', 'Master prose must not leave the host',
+    'Paragraph prose must not leave the host', 'Character prose must not leave the host', 'Object prose must not leave the host',
+    'Synthetic editorial text',
+  ]) assert.equal(serializedEnvelope.includes(displayName), false, `normalized envelope leaked ${displayName}`);
 });
 
 test('rejects oversized, malformed, and schema-invalid serialized reports', () => {
@@ -85,6 +97,11 @@ test('rejects oversized, malformed, and schema-invalid serialized reports', () =
   const withStoryText = panelReport({ stories: [{ ...panelReport().stories[0], contents: 'Synthetic editorial text' }] });
   assert.equal(rejectionReason(withStoryText), 'invalid-response');
   assert.equal(rejectionReason(panelReport({ host: { name: null, version: '21.6.0.57', uxpVersion: '8.0.0' } })), 'invalid-response');
+  assert.equal(rejectionReason(panelReport({ pages: [{ ...panelReport().pages[0], name: 'Page prose must not leave the host' }] })), 'invalid-response');
+  assert.equal(rejectionReason(panelReport({ textFrames: [{ ...panelReport().textFrames[0], objectStyle: 'Object prose must not leave the host' }] })), 'invalid-response');
+  assert.equal(rejectionReason(panelReport({ stories: [{ ...panelReport().stories[0], paragraphStyleNames: ['Paragraph prose must not leave the host'] }] })), 'invalid-response');
+  assert.equal(rejectionReason(panelReport({ stories: [{ ...panelReport().stories[0], characterStyleNames: ['Character prose must not leave the host'] }] })), 'invalid-response');
+  assert.equal(rejectionReason(panelReport({ styles: [{ id: '5', kind: 'paragraph', name: 'Paragraph prose must not leave the host' }] })), 'invalid-response');
   const malformedReport = normalizeNativeInspectorReport('{bad-json', JSON.stringify(request), expectedPath);
   assert.equal(malformedReport.ok ? 'unexpected-success' : malformedReport.reason, 'invalid-response');
   assert.equal(rejectionReason(undefined, { requestJson: '{not-json' }), 'invalid-request');

@@ -42,10 +42,10 @@ const PanelReportSchema = z.object({
     storyCount: z.number().int().nonnegative().max(MAX_RAW_RECORDS),
   }).strict(),
   spreads: z.array(z.object({ id: NativeIdSchema, index: z.number().int().nonnegative().max(MAX_RAW_RECORDS), pageIds: z.array(NativeIdSchema).max(MAX_RAW_RECORDS) }).strict()).max(MAX_RAW_RECORDS),
-  pages: z.array(z.object({ id: NativeIdSchema, index: z.number().int().nonnegative().max(MAX_RAW_RECORDS), name: NullableNameSchema, bounds: BoundsArraySchema, appliedMaster: NullableNameSchema }).strict()).max(MAX_RAW_RECORDS),
+  pages: z.array(z.object({ id: NativeIdSchema, index: z.number().int().nonnegative().max(MAX_RAW_RECORDS), name: z.null(), bounds: BoundsArraySchema, appliedMasterId: NativeIdSchema.nullable() }).strict()).max(MAX_RAW_RECORDS),
   textFrames: z.array(z.object({
     id: NativeIdSchema,
-    name: NullableNameSchema,
+    name: z.null(),
     storyId: NativeIdSchema.nullable(),
     bounds: BoundsArraySchema,
     visible: z.boolean().nullable(),
@@ -53,7 +53,7 @@ const PanelReportSchema = z.object({
     nextFrameId: NativeIdSchema.nullable(),
     overset: z.boolean().nullable(),
     overridden: z.boolean().nullable(),
-    objectStyle: NullableNameSchema,
+    objectStyleId: NativeIdSchema.nullable(),
   }).strict()).max(MAX_RAW_RECORDS),
   stories: z.array(z.object({
     id: NativeIdSchema,
@@ -61,10 +61,10 @@ const PanelReportSchema = z.object({
     context: z.enum(['document-active', 'orphan-or-unplaced']),
     frameIds: z.array(NativeIdSchema).max(MAX_RAW_RECORDS),
     overset: z.boolean().nullable(),
-    paragraphStyleNames: z.array(z.string().min(1).max(256)).max(256),
-    characterStyleNames: z.array(z.string().min(1).max(256)).max(256),
+    paragraphStyleIds: z.array(NativeIdSchema).max(256),
+    characterStyleIds: z.array(NativeIdSchema).max(256),
   }).strict()).max(MAX_RAW_RECORDS),
-  styles: z.array(z.object({ id: NativeIdSchema, kind: z.enum(['paragraph', 'character', 'object']), name: NullableNameSchema }).strict()).max(MAX_RAW_RECORDS),
+  styles: z.array(z.object({ id: NativeIdSchema, kind: z.enum(['paragraph', 'character', 'object']), name: z.null() }).strict()).max(MAX_RAW_RECORDS),
   links: z.array(z.object({ id: NativeIdSchema.nullable(), state: z.string().min(1).max(256), resourceKind: z.string().min(1).max(64) }).strict()).max(MAX_RAW_RECORDS),
   limitations: z.array(z.string().min(1).max(256)).max(32),
 }).strict();
@@ -140,23 +140,23 @@ function buildExtension(report: PanelReport, request: NativeInspectionExtensionR
   const styles = report.styles.map((style) => ({
     id: style.id,
     kind: style.kind,
-    name: style.name === null ? unavailable() : measured(style.name),
+    name: unavailable('not-measured'),
     basedOn: unavailable(),
   }));
-  const styleIdsByKindAndName = new Map<string, string[]>();
+  const styleKindsById = new Map<string, PanelReport['styles'][number]['kind']>();
   for (const style of report.styles) {
-    if (style.name !== null) {
-      const key = `${style.kind}\0${style.name}`;
-      styleIdsByKindAndName.set(key, [...(styleIdsByKindAndName.get(key) ?? []), style.id]);
-    }
+    if (styleKindsById.has(style.id)) return undefined;
+    styleKindsById.set(style.id, style.kind);
   }
+  const storyStyleReferencesValid = (story: PanelReport['stories'][number]): boolean =>
+    new Set(story.paragraphStyleIds).size === story.paragraphStyleIds.length &&
+    new Set(story.characterStyleIds).size === story.characterStyleIds.length &&
+    story.paragraphStyleIds.every((id) => styleKindsById.get(id) === 'paragraph') &&
+    story.characterStyleIds.every((id) => styleKindsById.get(id) === 'character');
+  if (report.textFrames.some((frame) => frame.objectStyleId !== null && styleKindsById.get(frame.objectStyleId) !== 'object') ||
+      report.stories.some((story) => !storyStyleReferencesValid(story))) return undefined;
   const storyStyles = (story: PanelReport['stories'][number]) => {
-    const styleRefs = [
-      ...story.paragraphStyleNames.map((name) => `paragraph\0${name}`),
-      ...story.characterStyleNames.map((name) => `character\0${name}`),
-    ];
-    const ids = [...new Set(styleRefs.flatMap((key) => styleIdsByKindAndName.get(key) ?? []))].sort();
-    return ids.length === styleRefs.length ? measured(ids) : unavailable();
+    return measured([...new Set([...story.paragraphStyleIds, ...story.characterStyleIds])].sort());
   };
 
   const spreads = [{
@@ -174,6 +174,9 @@ function buildExtension(report: PanelReport, request: NativeInspectionExtensionR
       index: page.index,
       type: 'document-page' as const,
       bounds: bounds === null ? unavailable() : measured(bounds),
+      name: unavailable('not-measured'),
+      appliedMasterId: page.appliedMasterId === null ? unavailable() : measured(page.appliedMasterId),
+      appliedMasterName: unavailable('not-measured'),
     };
   });
   const objects = report.textFrames.map((frame) => {
@@ -193,14 +196,13 @@ function buildExtension(report: PanelReport, request: NativeInspectionExtensionR
     };
   });
   const frames = report.textFrames.map((frame) => {
-    const objectStyleIds = frame.objectStyle === null ? undefined : styleIdsByKindAndName.get(`object\0${frame.objectStyle}`);
     return {
       id: frame.id,
       objectId: frame.id,
       spreadId: spread.id,
       pageIds: unavailable(),
       storyId: frame.storyId === null ? unavailable() : measured(frame.storyId),
-      styleIds: objectStyleIds?.length === 1 ? measured(objectStyleIds) : unavailable(),
+      styleIds: frame.objectStyleId === null ? unavailable() : measured([frame.objectStyleId]),
       previousFrameId: measured(frame.previousFrameId),
       nextFrameId: measured(frame.nextFrameId),
     };
@@ -227,7 +229,12 @@ function buildExtension(report: PanelReport, request: NativeInspectionExtensionR
   };
   for (const key of ['units', 'origin', 'referenceFrame', 'xAxisDirection', 'yAxisDirection', 'transform'] as const) addField(`coordinates.${key}`, coordinates[key].status);
   for (const row of spreads) addField('spread.bounds', row.bounds.status, row.id);
-  for (const row of pages) addField('page.bounds', row.bounds.status, row.id);
+  for (const row of pages) {
+    addField('page.bounds', row.bounds.status, row.id);
+    addField('page.name', row.name.status, row.id);
+    addField('page.appliedMasterId', row.appliedMasterId.status, row.id);
+    addField('page.appliedMasterName', row.appliedMasterName.status, row.id);
+  }
   for (const row of objects) for (const key of ['pageIds', 'rawBounds', 'transform', 'visible', 'hidden', 'masterContext', 'groupIds'] as const) addField(`object.${key}`, row[key].status, row.id);
   for (const row of frames) for (const key of ['pageIds', 'storyId', 'styleIds', 'previousFrameId', 'nextFrameId'] as const) addField(`frame.${key}`, row[key].status, row.id);
   for (const row of stories) {

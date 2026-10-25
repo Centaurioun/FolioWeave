@@ -42,14 +42,14 @@ function validTarget() {
 }
 
 function syntheticDocument(overrides: Record<string, unknown> = {}) {
-  const story = { id: 3, index: 0, overflows: false, paragraphs: collection([{ appliedParagraphStyle: { name: 'Body' } }]), textStyleRanges: collection([{ appliedCharacterStyle: { name: 'None' } }]) };
-  const frame = { id: 4, name: 'Unpublished editorial sentence on this frame', parentStory: story, geometricBounds: [10, 20, 100, 220], visible: true, previousTextFrame: null, nextTextFrame: null, overflows: false, overridden: false, appliedObjectStyle: { id: 8, name: 'Basic' } };
+  const story = { id: 3, index: 0, overflows: false, paragraphs: collection([{ appliedParagraphStyle: { id: 5, name: 'Paragraph prose must not leave the host' } }]), textStyleRanges: collection([{ appliedCharacterStyle: { id: 6, name: 'Character prose must not leave the host' } }]) };
+  const frame = { id: 4, name: 'Unpublished editorial sentence on this frame', parentStory: story, geometricBounds: [10, 20, 100, 220], visible: true, previousTextFrame: null, nextTextFrame: null, overflows: false, overridden: false, appliedObjectStyle: { id: 8, name: 'Object prose must not leave the host' } };
   return {
     id: 27, fullName: '/synthetic/fixture.indd', filePath: '/synthetic/fixture.indd', saved: true, modified: false,
     spreads: collection([{ id: 1, index: 0, pages: collection([{ id: 2 }]) }]),
-    pages: collection([{ id: 2, index: 0, name: '1', bounds: [0, 0, 792, 612], appliedMaster: { name: 'A-Master' } }]),
+    pages: collection([{ id: 2, index: 0, name: 'Page prose must not leave the host', bounds: [0, 0, 792, 612], appliedMaster: { id: 19, name: 'Master prose must not leave the host' } }]),
     textFrames: collection([frame]), stories: collection([story]),
-    paragraphStyles: collection([{ id: 5, name: 'Body' }]), characterStyles: collection([{ id: 6, name: 'None' }]), objectStyles: collection([{ id: 8, name: 'Basic' }]),
+    paragraphStyles: collection([{ id: 5, name: 'Paragraph prose must not leave the host' }]), characterStyles: collection([{ id: 6, name: 'Character prose must not leave the host' }]), objectStyles: collection([{ id: 8, name: 'Object prose must not leave the host' }]),
     links: collection([{ id: 7, status: 'NORMAL', filePath: '/private/must-not-emit.jpg' }]),
     ...overrides,
   };
@@ -78,13 +78,20 @@ test('one explicit click produces bounded identity-bound metadata without editor
   assert.deepEqual(report.textFrames[0].bounds, [10, 20, 100, 220]);
   assert.equal(report.textFrames[0].storyId, '3');
   assert.equal(report.textFrames[0].name, null);
-  assert.deepEqual(report.styles.find((style: any) => style.kind === 'object'), { id: '8', kind: 'object', name: 'Basic' });
+  assert.equal(report.textFrames[0].objectStyleId, '8');
+  assert.equal(report.pages[0].name, null);
+  assert.equal(report.pages[0].appliedMasterId, '19');
+  assert.deepEqual(report.styles.find((style: any) => style.kind === 'object'), { id: '8', kind: 'object', name: null });
   assert.deepEqual(report.stories[0].frameIds, ['4']);
-  assert.deepEqual(report.stories[0].paragraphStyleNames, ['Body']);
+  assert.deepEqual(report.stories[0].paragraphStyleIds, ['5']);
+  assert.deepEqual(report.stories[0].characterStyleIds, ['6']);
   assert.equal(report.links[0].state, 'NORMAL');
   assert.equal(JSON.stringify(report).includes('must-not-emit'), false);
   assert.equal(JSON.stringify(report).includes('private/must-not-emit.jpg'), false);
-  assert.equal(JSON.stringify(report).includes('Unpublished editorial sentence on this frame'), false);
+  for (const privateLabel of [
+    'Unpublished editorial sentence on this frame', 'Page prose must not leave the host', 'Master prose must not leave the host',
+    'Paragraph prose must not leave the host', 'Character prose must not leave the host', 'Object prose must not leave the host',
+  ]) assert.equal(JSON.stringify(report).includes(privateLabel), false, `report leaked ${privateLabel}`);
   assert.equal('contents' in report.stories[0], false);
   context.click();
   assert.equal(context.elements.report.value.length > 0, true);
