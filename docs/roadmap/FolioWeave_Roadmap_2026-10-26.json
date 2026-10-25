@@ -964,9 +964,10 @@
         "verifiedOn": "2026-10-26",
         "source": [
           "https://github.com/Centaurioun/FolioWeave/pull/35",
-          "docs/superpowers/reports/2026-10-26-goal-i-59-native-concurrency-disposition.md"
+          "docs/superpowers/reports/2026-10-26-goal-i-59-native-concurrency-disposition.md",
+          "https://github.com/Centaurioun/FolioWeave/pull/38"
         ],
-        "reviewNote": "Offline job/session protections independently reverified (45/45): matching idempotent retries converge; conflicting digests and stale writers refuse; restart moves uncertain work to reconciliation-required without retry. Native acceptance is BLOCKED: the host channel is read-only and no verified Adobe host identity or native write lifecycle exists. Goal A #06 host evidence and authorized write contract are required before same-host write exclusion can be accepted."
+        "reviewNote": "Offline job/session protections independently reverified (45/45): matching idempotent retries converge; conflicting digests and stale writers refuse; restart moves uncertain work to reconciliation-required without retry. Native acceptance is BLOCKED: the host channel is read-only and no verified Adobe host identity or native write lifecycle exists. Goal A #06 host evidence and authorized write contract are required before same-host write exclusion can be accepted. A documented fail-closed host reservation/state-machine contract has been sent to Goal A for acknowledgement and remains a proposal; Goal A PR #38 still reports #02 incomplete and #06 not dispatched."
       }
     },
     {

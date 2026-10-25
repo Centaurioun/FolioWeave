@@ -9,7 +9,7 @@ Branch: `goal/i-local-data-protection-2026-10-26`
 | Task | Status | Evidence |
 | --- | --- | --- |
 | #58 — Composer cross-store recovery | **COMPLETED** (pre-existing) | PR #19 evidence retained; final `npm test` and focused recovery tests pass. |
-| #59 — Native concurrency and unknown outcomes | **BLOCKED FOR NATIVE ACCEPTANCE** | Offline idempotency, stale-writer refusal, restart reconciliation, and no-retry behavior independently pass 45 focused tests. Goal A #06 host evidence is missing; the host channel remains read-only with no verified Adobe host identity or native write lifecycle. No host lock or same-host write exclusion is claimed. |
+| #59 — Native concurrency and unknown outcomes | **BLOCKED FOR NATIVE ACCEPTANCE** | Offline idempotency, stale-writer refusal, restart reconciliation, and no-retry behavior independently pass 45 focused tests. Goal A #06 host evidence is missing; the host channel remains read-only with no verified Adobe host identity or native write lifecycle. A fail-closed reservation/state-machine contract and future synthetic acceptance matrix were sent to Goal A for acknowledgement; they remain a proposal. Goal A PR #38 still reports #02 incomplete and #06 not dispatched. No host lock or same-host write exclusion is claimed. |
 | #60 — Local backup, restore, access, encryption policy | **COMPLETED** | Application-wide backup/restore, adversarial tests, SHA-256, bounds, path/link protections and owner-only payload permissions are implemented and tested. Encryption status and limits are stated below. |
 | #61 — External AI consent and privacy | **COMPLETED CONDITIONALLY** | Gemini use is default-deny until the user confirms purpose, provider, data scope, and tier-dependent retention. The grant is short-lived, one-use, revocable and source-digest-bound; outbound fields are minimized and tested. No provider call was made. |
 | #62 — Vite and bundle improvements | **COMPLETED** (pre-existing) | PR #19/#24 evidence retained. |
@@ -60,7 +60,7 @@ No private magazine archive, production store, secret, or real provider was acce
 
 ## Remaining risks
 
-- Goal #59 native acceptance requires Goal A #06 accepted host identity and authorized native-write contract, then a host-scoped lock held through response or manual reconciliation. No native operation was dispatched here.
+- Goal #59 native acceptance requires Goal A #06 accepted host identity and authorized native-write contract, then a host-scoped lock held through response or manual reconciliation. The proposed reservation contract and synthetic acceptance matrix are in the I-59 disposition report, pending Goal A acknowledgement. No native operation was dispatched here.
 - FolioWeave's application backup is not encrypted; destination-volume encryption is an operator responsibility and cannot be verified by the application.
 - Consented Gemini requests leave the machine. Google retention depends on billing status, region, service terms, and project settings; FolioWeave cannot inspect those values. Structural metadata may still be identifying in small or distinctive corpora.
 - The cold snapshot lease coordinates FolioWeave's configured `dataRoot` and cooperating entrypoints only; external/custom stores, network writers, and processes that ignore the lease remain outside its consistency guarantee.
