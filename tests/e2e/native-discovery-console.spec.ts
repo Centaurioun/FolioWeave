@@ -65,9 +65,28 @@ test('one deliberate activation is transient, clipboard-controlled, recoverable 
   expect(await page.evaluate(() => indexedDB.databases())).toEqual([]);
 
   await page.getByRole('button', { name: 'Copy ticket JSON to clipboard' }).click();
-  await expect(page.getByText(/OS clipboard temporarily contains a sensitive bearer ticket/)).toBeVisible();
-  const copied = JSON.parse(await page.evaluate(() => navigator.clipboard.readText())) as { credential: string };
-  expect(copied.credential).toBe(ticket.credential);
+  const copyStatus = page.locator('section[aria-labelledby="ticket-heading"] [role="status"]');
+  const copyError = page.locator('section[aria-labelledby="ticket-heading"] [role="alert"]');
+  await expect.poll(async () => (await copyStatus.count()) + (await copyError.count())).toBe(1);
+  const copyWasVerified = await copyStatus.isVisible();
+  if (copyWasVerified) {
+    const copied = JSON.parse(await page.evaluate(() => navigator.clipboard.readText())) as { credential: string };
+    expect(copied.credential).toBe(ticket.credential);
+  } else {
+    await expect(copyError).toContainText('could not verify the Mac clipboard');
+  }
+
+  await page.getByRole('button', { name: 'Show ticket JSON for manual copy' }).click();
+  const visibleTicket = page.getByLabel(/Ticket text \(click inside, press/);
+  await expect(visibleTicket).toBeVisible();
+  expect(JSON.parse(await visibleTicket.inputValue()).credential).toBe(ticket.credential);
+  await visibleTicket.click();
+  const selection = await visibleTicket.evaluate((element) => {
+    const textarea = element as HTMLTextAreaElement;
+    return { start: textarea.selectionStart, end: textarea.selectionEnd, length: textarea.value.length };
+  });
+  expect(selection).toEqual({ start: 0, end: selection.length, length: selection.length });
+  await expect(page.getByText(/click inside, press ⌘A then ⌘C; in InDesign click the ticket box and press ⌘V/)).toBeVisible();
 
   await page.reload();
   await expect(page.getByText('Owner browser session established')).toBeVisible();
@@ -149,6 +168,8 @@ test('ticket expiry clears page state and moves focus to durable session reconci
   await expect(page.getByRole('heading', { name: 'Ephemeral ticket handoff' })).toBeVisible();
   const copyButton = page.getByRole('button', { name: 'Copy ticket JSON to clipboard' });
   await copyButton.click();
+  await expect.poll(async () => (await page.locator('section[aria-labelledby="ticket-heading"] [role="status"]').count()) +
+    (await page.locator('section[aria-labelledby="ticket-heading"] [role="alert"]').count())).toBe(1);
   await copyButton.focus();
   await page.clock.fastForward(61_000);
   await expect(page.getByRole('heading', { name: 'Ephemeral ticket handoff' })).toHaveCount(0);

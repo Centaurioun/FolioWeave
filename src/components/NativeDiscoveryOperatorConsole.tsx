@@ -29,6 +29,7 @@ export function NativeDiscoveryOperatorConsole() {
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [clipboardWarning, setClipboardWarning] = useState(false);
+  const [ticketTextVisible, setTicketTextVisible] = useState(false);
   const activationLock = useRef(false);
   const ticketRegionRef = useRef<HTMLElement | null>(null);
   const sessionsHeadingRef = useRef<HTMLHeadingElement | null>(null);
@@ -36,13 +37,13 @@ export function NativeDiscoveryOperatorConsole() {
   async function refreshSessions(): Promise<DiscoverySession[]> {
     setSessionsReconciled(false);
     const response = await jsonFetch('/api/native-discovery/sessions');
-    if (response.status === 401) { setPaired(false); setSessions([]); setTicket(null); throw new Error('Owner session expired; pair again and reconcile before any new ticket.'); }
+    if (response.status === 401) { setPaired(false); setSessions([]); setTicket(null); setTicketTextVisible(false); setClipboardWarning(false); throw new Error('Owner session expired; pair again and reconcile before any new ticket.'); }
     if (!response.ok) throw new Error('Session reconciliation is unavailable. Do not issue another ticket.');
     const body = await response.json() as { sessions: DiscoverySession[] };
     setSessions(body.sessions);
     setSessionsReconciled(true);
     const current = ticket && body.sessions.find((item) => item.sessionId === ticket.sessionId);
-    if (current && current.state !== 'active') setTicket(null);
+    if (current && current.state !== 'active') { setTicket(null); setTicketTextVisible(false); setClipboardWarning(false); }
     return body.sessions;
   }
 
@@ -70,7 +71,7 @@ export function NativeDiscoveryOperatorConsole() {
     const delay = Math.max(0, Date.parse(ticket.expiresAt) - Date.now());
     const timer = window.setTimeout(() => {
       const focusWillBeRemoved = Boolean(ticketRegionRef.current?.contains(document.activeElement));
-      setTicket(null); setClipboardWarning(false);
+      setTicket(null); setClipboardWarning(false); setTicketTextVisible(false);
       setMessage('Ticket expired in this page state; no replacement was created. Reconcile the durable session before further action.');
       if (focusWillBeRemoved) requestAnimationFrame(() => sessionsHeadingRef.current?.focus());
       void refreshSessions();
@@ -95,6 +96,7 @@ export function NativeDiscoveryOperatorConsole() {
       if (!response.ok || !body.ticket) throw new Error(body.reason ?? 'Activation was refused. Reconcile sessions before any further action.');
       setTicket(body.ticket);
       setClipboardWarning(false);
+      setTicketTextVisible(false);
       setScopeAuthorized(false);
       setMessage('One ticket was issued. No discovery report has been sent; transfer the ticket to the reviewed UXP panel and use its one deliberate send action.');
       await refreshSessions();
@@ -109,10 +111,17 @@ export function NativeDiscoveryOperatorConsole() {
   async function copyTicket() {
     if (!ticket || Date.now() >= Date.parse(ticket.expiresAt)) return;
     try {
-      await navigator.clipboard.writeText(JSON.stringify(ticket));
+      const ticketJson = JSON.stringify(ticket);
+      await navigator.clipboard.writeText(ticketJson);
+      // Some embedded browsers resolve writeText without updating the Mac's shared clipboard.
+      // Verify only the value we just wrote; never surface unrelated clipboard contents.
+      if (await navigator.clipboard.readText() !== ticketJson) throw new Error('clipboard-write-not-confirmed');
       setClipboardWarning(true);
-      setMessage('Ticket JSON copied. The OS clipboard now contains a sensitive bearer ticket; paste it only into the reviewed local UXP panel.');
-    } catch { setError('Clipboard access was unavailable. Ticket remains in this page memory until expiry.'); }
+      setMessage('Copy verified. Click the ticket field in InDesign and press ⌘V.');
+    } catch {
+      setClipboardWarning(false);
+      setError('The browser could not verify the Mac clipboard. Use “Show ticket JSON” below, then select and copy it manually.');
+    }
   }
 
   async function reconcile(sessionId?: string) {
@@ -123,7 +132,7 @@ export function NativeDiscoveryOperatorConsole() {
         if (!response.ok) throw new Error('Session status could not be reconciled.');
         const body = await response.json() as { session: DiscoverySession };
         setSessions((old) => [body.session, ...old.filter((item) => item.sessionId !== body.session.sessionId)]);
-        if (body.session.state !== 'active' && ticket?.sessionId === body.session.sessionId) setTicket(null);
+        if (body.session.state !== 'active' && ticket?.sessionId === body.session.sessionId) { setTicket(null); setTicketTextVisible(false); setClipboardWarning(false); }
         setMessage(`Durable session state refreshed: ${body.session.state}. Only accepted-untrusted means transport was observed.`);
       } else {
         const current = await refreshSessions();
@@ -138,7 +147,7 @@ export function NativeDiscoveryOperatorConsole() {
     try {
       const response = await jsonFetch(`/api/native-discovery/sessions/${encodeURIComponent(sessionId)}/revoke`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       if (!response.ok) throw new Error('Ticket was not revoked; reconcile its durable state.');
-      setTicket(null); setClipboardWarning(false); await reconcile(sessionId);
+      setTicket(null); setClipboardWarning(false); setTicketTextVisible(false); await reconcile(sessionId);
     } catch (caught) { setError(caught instanceof Error ? caught.message : 'Revocation outcome is uncertain.'); }
     finally { setBusy(false); }
   }
@@ -180,9 +189,17 @@ export function NativeDiscoveryOperatorConsole() {
 
     {ticket && <section ref={ticketRegionRef} aria-labelledby="ticket-heading" style={panelStyle}>
       <h2 id="ticket-heading">Ephemeral ticket handoff</h2>
-      <p>Ticket is held only in this page’s memory and is never shown in the page. Expires: <time dateTime={ticket.expiresAt}>{new Date(ticket.expiresAt).toLocaleString()}</time>.</p>
+      <p>This is the one-use text the InDesign panel needs. You do not need to read or edit it. It stays in this page’s memory and expires: <time dateTime={ticket.expiresAt}>{new Date(ticket.expiresAt).toLocaleString()}</time>.</p>
       <button type="button" onClick={() => void copyTicket()}>Copy ticket JSON to clipboard</button>
-      {clipboardWarning && <p role="alert">The OS clipboard temporarily contains a sensitive bearer ticket. Paste only into the reviewed local UXP panel.</p>}
+      {clipboardWarning && <p role="status">Copy verified. In InDesign, click the empty ticket box and press <kbd>⌘V</kbd>. The clipboard temporarily contains a sensitive one-use ticket.</p>}
+      <button type="button" onClick={() => { setTicketTextVisible((visible) => !visible); setError(''); }} aria-expanded={ticketTextVisible} aria-controls={ticketTextVisible ? 'ticket-json-fallback' : undefined}>
+        {ticketTextVisible ? 'Hide ticket JSON' : 'Show ticket JSON for manual copy'}
+      </button>
+      {ticketTextVisible && <>
+        <label htmlFor="ticket-json-fallback">Ticket text (click inside, press ⌘A then ⌘C; in InDesign click the ticket box and press ⌘V)</label>
+        <textarea id="ticket-json-fallback" readOnly value={JSON.stringify(ticket)} onClick={(event) => event.currentTarget.select()} rows={6} style={{ display: 'block', width: '100%', margin: '0.75rem 0', fontFamily: 'monospace' }} />
+        <p role="note">This text is a temporary bearer ticket. Keep it on this Mac, paste it only into the reviewed FolioWeave InDesign panel, and do not send or screenshot it.</p>
+      </>}
       <p>After transfer, you must deliberately click the UXP panel’s “Send one discovery report” action. This page does not dispatch it.</p>
     </section>}
 
