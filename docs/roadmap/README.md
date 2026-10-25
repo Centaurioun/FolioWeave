@@ -1,0 +1,13 @@
+# FolioWeave — tek gelişim ağacı
+
+Bu klasör, 25 Ekim 2026'da hazırlanmış aynı **A–J, #01–#68** numaralı, sekiz çevrimli değerlendirmeden geçmiş geliştirme ağacını saklar. İkinci veya bağımsız bir yol haritası değildir.
+
+- [Checkbox'lı Markdown (26 Ekim kanıt güncellemesi)](FolioWeave_Roadmap_2026-10-26.md)
+- [Etkileşimli HTML](FolioWeave_Roadmap_Interactive_2026-10-26.html) — yerel ilerleme, filtreleme, bağımlılıklar, veri dışa aktarma; GitHub dosya görüntüleyicisi bunu uygulama olarak çalıştırmaz, yerel tarayıcıda açın
+- [Tam JSON veri modeli](FolioWeave_Roadmap_2026-10-26.json) — A–J #01–#68, kullanıcı checkbox'larından bağımsız kanıtlı MCP alt listesi
+
+**İşaretleme kuralı:** [x] yalnızca kapanış kabul ölçütü doğrulandığında; [ ] kısmi, bekleyen veya sahada sonuç vermeyen görev. P=paralel uygun, S=seri, D:#=bağımlılık, A=ayrı gerçek host/özel veri yetkisi, C=koşullu. MCP-01–MCP-09 alt adımları ana 68 görevi kapatmaz.
+
+**Şu andaki temel kanıt:** [PR #33](https://github.com/Centaurioun/FolioWeave/pull/33) pinli Nutria 197 katalog, gerçek `document_listOpen` başarı, `font_list` canlı hata ve yetki kontrolleri; 2 allowlisted / 193 pending / 2 refused. Yetkili native belge mutasyonu kanıtlanmamıştır.
+
+**Açık engeller:** `font_list` hata tanısı, kalan 193 pending araç için source-level semantik inceleme, her araç ailesinin typed native hedef/onay politikası, sadece ayrı yetkilendirilmiş sentetik test belgelerinde yazma/export pilotu ve 22 npm audit bulgusunun risk değerlendirmesi. Etiket ve PR başarıları gerçek belge kanıtı yerine geçmez.

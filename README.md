@@ -4,6 +4,10 @@
 
 ---
 
+## Geliştirme ağacı ve ilerleme takibi
+
+Orijinal A–J / #01–#68 görev ağacı, checkbox'lar, ön koşullar, kapanış kanıtları ve PR #33 MCP alt adımları için [geliştirme yol haritası](docs/roadmap/FolioWeave_Roadmap_2026-10-26.md) ve [etkileşimli HTML sürümü](docs/roadmap/FolioWeave_Roadmap_Interactive_2026-10-26.html) kullanılır. `main` üzerindeki ürün özellikleri ile taslak PR ilerlemesi birbirine karıştırılmaz; yalnızca kanıtı bulunan alt adımlar `[x]` olarak işaretlenir.
+
 ## 1. Faz A & A.5 Kapsamında Gerçekten Uygulanan Özellikler
 
 ### Uçtan Uca Yerel Sayı Hazırlama
