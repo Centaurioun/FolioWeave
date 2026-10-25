@@ -22,6 +22,204 @@ import {
 import { EditableIssueComposerPanel, ComposerMapping } from './EditableIssueComposerPanel.tsx';
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 
+type StructuralSpread = IdmlInspectionReport['spreads'][number];
+type StructuralImage = IdmlInspectionReport['imageFrames'][number];
+type StructuralTextFrame = IdmlInspectionReport['textFrames'][number];
+
+export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrames, selectedFrameId, onSelectFrame }: { activeSpread: StructuralSpread; spreadImages: StructuralImage[]; spreadFrames: StructuralTextFrame[]; selectedFrameId: string | null; onSelectFrame: (frameId: string, storyId?: string | null) => void }) {
+  return (<>
+                  {/* Interactive SVG Spread Schematic */}
+                  <svg
+                    viewBox="-20 -20 1240 890"
+                    className="w-full h-auto bg-[#E2DDD3] border border-[#D6CEBE] rounded"
+                    role="img"
+                    aria-label={`Forma ${activeSpread.spreadId} yaklaşık yapısal IDML şeması`}
+                  >
+                    {/* Pages */}
+                    {activeSpread.pages.map((page, pIdx) => {
+                      const b = page.worldBounds ?? page.geometricBounds ?? {
+                        top: 0,
+                        left: pIdx * 595.28,
+                        bottom: 841.89,
+                        right: (pIdx + 1) * 595.28,
+                      };
+                      const w = Math.max(100, b.right - b.left);
+                      const h = Math.max(100, b.bottom - b.top);
+                      return (
+                        <g key={page.pageId}>
+                          <rect
+                            x={b.left}
+                            y={b.top}
+                            width={w}
+                            height={h}
+                            fill="#FBF9F5"
+                            stroke="#A8A29E"
+                            strokeWidth={2}
+                          />
+                          {/* Margin Guide */}
+                          <rect
+                            x={b.left + 48}
+                            y={b.top + 60}
+                            width={Math.max(20, w - 96)}
+                            height={Math.max(20, h - 120)}
+                            fill="none"
+                            stroke="#E7E2D8"
+                            strokeDasharray="6 4"
+                            strokeWidth={1.5}
+                          />
+                          <text
+                            x={b.left + 24}
+                            y={b.bottom - 20}
+                            fontSize="18"
+                            fontFamily="IBM Plex Mono, monospace"
+                            fill="#57534E"
+                          >
+                            Sayfa {page.name} ({page.pageId})
+                          </text>
+                        </g>
+                      );
+                    })}
+
+                    {/* Image Frames */}
+                    {spreadImages.map((im) => {
+                      const b = (im.geometry?.geometryResolution === 'resolved' ? im.worldBounds : null) ?? im.bounds ?? { top: 200, left: 60, bottom: 700, right: 520 };
+                      const w = Math.max(40, b.right - b.left);
+                      const h = Math.max(40, b.bottom - b.top);
+                      return (
+                        <g key={im.frameId}>
+                          <rect
+                            x={b.left}
+                            y={b.top}
+                            width={w}
+                            height={h}
+                            fill="#DBEAFE"
+                            fillOpacity={0.65}
+                            stroke="#1E3A8A"
+                            strokeWidth={2}
+                          />
+                          <line
+                            x1={b.left}
+                            y1={b.top}
+                            x2={b.right}
+                            y2={b.bottom}
+                            stroke="#93C5FD"
+                            strokeWidth={1.5}
+                          />
+                          <line
+                            x1={b.right}
+                            y1={b.top}
+                            x2={b.left}
+                            y2={b.bottom}
+                            stroke="#93C5FD"
+                            strokeWidth={1.5}
+                          />
+                          <text
+                            x={b.left + 14}
+                            y={b.top + 28}
+                            fontSize="16"
+                            fontFamily="IBM Plex Mono, monospace"
+                            fill="#1E3A8A"
+                            fontWeight="600"
+                          >
+                            [Görsel Çerçevesi: {im.frameId}]
+                          </text>
+                          <text
+                            x={b.left + 14}
+                            y={b.top + 50}
+                            fontSize="14"
+                            fontFamily="IBM Plex Mono, monospace"
+                            fill="#1E40AF"
+                          >
+                            {im.linkedResourceUri ?? 'Bağlı URI Yok'}
+                          </text>
+                        </g>
+                      );
+                    })}
+
+                    {/* TextFrames */}
+                    {spreadFrames.map((tf) => {
+                      const b = (tf.geometry?.geometryResolution === 'resolved' ? tf.worldBounds : null) ?? tf.bounds ?? { top: 80, left: 60, bottom: 300, right: 520 };
+                      const w = Math.max(40, b.right - b.left);
+                      const h = Math.max(40, b.bottom - b.top);
+                      const isSelected = selectedFrameId === tf.frameId;
+                      const strokeColor = !tf.parentStoryResolved
+                        ? '#DC2626'
+                        : isSelected
+                        ? '#9A3412'
+                        : '#15803D';
+
+                      return (
+                        <g
+                          key={tf.frameId}
+                          onClick={() => onSelectFrame(tf.frameId, tf.parentStoryId)}
+                          className="cursor-pointer"
+                        >
+                          <rect
+                            x={b.left}
+                            y={b.top}
+                            width={w}
+                            height={h}
+                            fill={
+                              !tf.parentStoryResolved
+                                ? '#FEE2E2'
+                                : isSelected
+                                ? '#FFEDD5'
+                                : '#DCFCE7'
+                            }
+                            fillOpacity={0.65}
+                            stroke={strokeColor}
+                            strokeWidth={isSelected ? 4 : 2}
+                          />
+                          {tf.columnCount === 2 && (
+                            <line
+                              x1={b.left + w / 2}
+                              y1={b.top}
+                              x2={b.left + w / 2}
+                              y2={b.bottom}
+                              stroke={strokeColor}
+                              strokeDasharray="5 5"
+                              strokeWidth={1.5}
+                            />
+                          )}
+                          <text
+                            x={b.left + 12}
+                            y={b.top + 26}
+                            fontSize="16"
+                            fontFamily="IBM Plex Mono, monospace"
+                            fill="#1C1917"
+                            fontWeight="600"
+                          >
+                            TextFrame: {tf.frameId}
+                          </text>
+                          <text
+                            x={b.left + 12}
+                            y={b.top + 48}
+                            fontSize="15"
+                            fontFamily="IBM Plex Mono, monospace"
+                            fill={!tf.parentStoryResolved ? '#DC2626' : '#15803D'}
+                          >
+                            ParentStory: &quot;{tf.parentStoryId ?? 'n'}&quot;{' '}
+                            {tf.parentStoryResolved ? '(Aktif)' : '(KIRIK!)'}
+                          </text>
+                          {(tf.previousFrameId || tf.nextFrameId) && (
+                            <text
+                              x={b.left + 12}
+                              y={b.top + 70}
+                              fontSize="13"
+                              fontFamily="IBM Plex Mono, monospace"
+                              fill="#57534E"
+                            >
+                              Zincir: {tf.previousFrameId ?? 'baş'} → {tf.nextFrameId ?? 'son'}
+                            </text>
+                          )}
+                        </g>
+                      );
+                    })}
+                  </svg>
+
+</>);
+}
+
 type CompletedIssueCompositionRecord = IssueCompositionRecord & {
   lifecycleStatus: 'completed';
   derivativeArtifactId: string;
@@ -350,7 +548,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
         <div className="lg:col-span-5 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-4 space-y-4">
           {previewMode === 'comparison' ? (
             <EditorialComparisonView mode="comparison" files={files} report={activeReport} selectedPdfFileId={selectedPdfFileId} onSelectPdf={setSelectedPdfFileId}>
-              <div className="p-12 text-center text-sm text-[#57534E]">IDML yapısal görünümü</div>
+              {activeSpread ? <div className="border border-[#D6CEBE] bg-[#EBE6DF] p-4 rounded-md"><div className="mb-2 text-xs font-mono">Forma: {activeSpread.spreadId} · Sayfalar: {activeSpread.pages.map((p) => p.name).join(" – ")}</div><StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} /></div> : <p className="p-12 text-center text-sm">Görüntülenecek IDML forması bulunamadı.</p>}
             </EditorialComparisonView>
           ) : previewMode === 'source-pdf' ? (
             <div className="space-y-3">
@@ -427,198 +625,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                     </span>
                   </div>
 
-                  {/* Interactive SVG Spread Schematic */}
-                  <svg
-                    viewBox="-20 -20 1240 890"
-                    className="w-full h-auto bg-[#E2DDD3] border border-[#D6CEBE] rounded"
-                    role="img"
-                    aria-label={`Forma ${activeSpread.spreadId} yaklaşık yapısal IDML şeması`}
-                  >
-                    {/* Pages */}
-                    {activeSpread.pages.map((page, pIdx) => {
-                      const b = page.worldBounds ?? page.geometricBounds ?? {
-                        top: 0,
-                        left: pIdx * 595.28,
-                        bottom: 841.89,
-                        right: (pIdx + 1) * 595.28,
-                      };
-                      const w = Math.max(100, b.right - b.left);
-                      const h = Math.max(100, b.bottom - b.top);
-                      return (
-                        <g key={page.pageId}>
-                          <rect
-                            x={b.left}
-                            y={b.top}
-                            width={w}
-                            height={h}
-                            fill="#FBF9F5"
-                            stroke="#A8A29E"
-                            strokeWidth={2}
-                          />
-                          {/* Margin Guide */}
-                          <rect
-                            x={b.left + 48}
-                            y={b.top + 60}
-                            width={Math.max(20, w - 96)}
-                            height={Math.max(20, h - 120)}
-                            fill="none"
-                            stroke="#E7E2D8"
-                            strokeDasharray="6 4"
-                            strokeWidth={1.5}
-                          />
-                          <text
-                            x={b.left + 24}
-                            y={b.bottom - 20}
-                            fontSize="18"
-                            fontFamily="IBM Plex Mono, monospace"
-                            fill="#57534E"
-                          >
-                            Sayfa {page.name} ({page.pageId})
-                          </text>
-                        </g>
-                      );
-                    })}
-
-                    {/* Image Frames */}
-                    {spreadImages.map((im) => {
-                      const b = (im.geometry?.geometryResolution === 'resolved' ? im.worldBounds : null) ?? im.bounds ?? { top: 200, left: 60, bottom: 700, right: 520 };
-                      const w = Math.max(40, b.right - b.left);
-                      const h = Math.max(40, b.bottom - b.top);
-                      return (
-                        <g key={im.frameId}>
-                          <rect
-                            x={b.left}
-                            y={b.top}
-                            width={w}
-                            height={h}
-                            fill="#DBEAFE"
-                            fillOpacity={0.65}
-                            stroke="#1E3A8A"
-                            strokeWidth={2}
-                          />
-                          <line
-                            x1={b.left}
-                            y1={b.top}
-                            x2={b.right}
-                            y2={b.bottom}
-                            stroke="#93C5FD"
-                            strokeWidth={1.5}
-                          />
-                          <line
-                            x1={b.right}
-                            y1={b.top}
-                            x2={b.left}
-                            y2={b.bottom}
-                            stroke="#93C5FD"
-                            strokeWidth={1.5}
-                          />
-                          <text
-                            x={b.left + 14}
-                            y={b.top + 28}
-                            fontSize="16"
-                            fontFamily="IBM Plex Mono, monospace"
-                            fill="#1E3A8A"
-                            fontWeight="600"
-                          >
-                            [Görsel Çerçevesi: {im.frameId}]
-                          </text>
-                          <text
-                            x={b.left + 14}
-                            y={b.top + 50}
-                            fontSize="14"
-                            fontFamily="IBM Plex Mono, monospace"
-                            fill="#1E40AF"
-                          >
-                            {im.linkedResourceUri ?? 'Bağlı URI Yok'}
-                          </text>
-                        </g>
-                      );
-                    })}
-
-                    {/* TextFrames */}
-                    {spreadFrames.map((tf) => {
-                      const b = (tf.geometry?.geometryResolution === 'resolved' ? tf.worldBounds : null) ?? tf.bounds ?? { top: 80, left: 60, bottom: 300, right: 520 };
-                      const w = Math.max(40, b.right - b.left);
-                      const h = Math.max(40, b.bottom - b.top);
-                      const isSelected = selectedFrameId === tf.frameId;
-                      const strokeColor = !tf.parentStoryResolved
-                        ? '#DC2626'
-                        : isSelected
-                        ? '#9A3412'
-                        : '#15803D';
-
-                      return (
-                        <g
-                          key={tf.frameId}
-                          onClick={() => {
-                            setSelectedFrameId(tf.frameId);
-                            if (tf.parentStoryId) setSelectedStoryId(tf.parentStoryId);
-                            setValidationResult(null);
-                          }}
-                          className="cursor-pointer"
-                        >
-                          <rect
-                            x={b.left}
-                            y={b.top}
-                            width={w}
-                            height={h}
-                            fill={
-                              !tf.parentStoryResolved
-                                ? '#FEE2E2'
-                                : isSelected
-                                ? '#FFEDD5'
-                                : '#DCFCE7'
-                            }
-                            fillOpacity={0.65}
-                            stroke={strokeColor}
-                            strokeWidth={isSelected ? 4 : 2}
-                          />
-                          {tf.columnCount === 2 && (
-                            <line
-                              x1={b.left + w / 2}
-                              y1={b.top}
-                              x2={b.left + w / 2}
-                              y2={b.bottom}
-                              stroke={strokeColor}
-                              strokeDasharray="5 5"
-                              strokeWidth={1.5}
-                            />
-                          )}
-                          <text
-                            x={b.left + 12}
-                            y={b.top + 26}
-                            fontSize="16"
-                            fontFamily="IBM Plex Mono, monospace"
-                            fill="#1C1917"
-                            fontWeight="600"
-                          >
-                            TextFrame: {tf.frameId}
-                          </text>
-                          <text
-                            x={b.left + 12}
-                            y={b.top + 48}
-                            fontSize="15"
-                            fontFamily="IBM Plex Mono, monospace"
-                            fill={!tf.parentStoryResolved ? '#DC2626' : '#15803D'}
-                          >
-                            ParentStory: &quot;{tf.parentStoryId ?? 'n'}&quot;{' '}
-                            {tf.parentStoryResolved ? '(Aktif)' : '(KIRIK!)'}
-                          </text>
-                          {(tf.previousFrameId || tf.nextFrameId) && (
-                            <text
-                              x={b.left + 12}
-                              y={b.top + 70}
-                              fontSize="13"
-                              fontFamily="IBM Plex Mono, monospace"
-                              fill="#57534E"
-                            >
-                              Zincir: {tf.previousFrameId ?? 'baş'} → {tf.nextFrameId ?? 'son'}
-                            </text>
-                          )}
-                        </g>
-                      );
-                    })}
-                  </svg>
+                  <StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} onSelectFrame={(frameId, storyId) => { setSelectedFrameId(frameId); if (storyId) setSelectedStoryId(storyId); setValidationResult(null); }} />
 
                   <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#57534E]">
                     <span>

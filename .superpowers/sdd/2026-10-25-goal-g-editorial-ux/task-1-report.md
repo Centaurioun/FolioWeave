@@ -1,9 +1,15 @@
 # Goal G Task 1 report
 
-Implemented a third “Yan Yana Karşılaştır” mode while preserving the existing standalone IDML and PDF modes. Added `EditorialComparisonView` with separate scrollable panes, PDF identity/hash/type and download fallback, provenance labels, empty states, and explicit copy that correspondence is unavailable because the API exposes no verified mapping. No page synchronization was added.
+Implemented a third “Yan Yana Karşılaştır” mode while preserving the standalone IDML and PDF modes. The comparison uses the existing selected IDML spread and now renders its actual structural SVG through the reusable `StructuralSpreadCanvas` component. Existing spread selection remains available in the left workspace column; selecting another spread updates the structural pane while the PDF pane remains independently scrollable and navigable.
 
-The focused renderer test covers missing IDML/PDF, one source PDF, and comparison labels/correspondence copy. Verification: `./node_modules/.bin/tsx --test tests/editorial-comparison-ui.test.ts` passed (3/3); `npm run lint` passed. No dependencies or providers were used.
+The PDF pane shows the uploaded source identity, `source-proof-pdf` provenance, SHA-256, inline view, and a download fallback. The structural pane retains the `approximate-structural-idml` label. Comparison copy explicitly says page correspondence is unavailable because no verified PDF–IDML mapping API exists; no synchronization was added.
 
-## Limitation
+## Verification
 
-The comparison's IDML pane currently displays a placeholder text block rather than reusing the existing selected-spread SVG. The existing SVG is embedded deeply in the three-column workspace, so this bounded task does not yet pass the actual structural canvas into the comparison component. The view correctly identifies missing inspection data and keeps the PDF independent; follow-up should lift/reuse the existing canvas before claiming full split-view inspection.
+- TDD RED: ran the new selected-spread SSR assertion against the pre-fix `LayoutWorkspaceView.tsx`; the test failed because `StructuralSpreadCanvas` was unavailable and the production comparison still used a placeholder.
+- TDD GREEN: `./node_modules/.bin/tsx --test tests/editorial-comparison-ui.test.ts` passed (4/4), including empty IDML/PDF states, PDF identity/provenance/download, comparison labels/correspondence warning, actual selected-spread SVG rendering, and standalone mode separation.
+- `npm run lint` passed.
+- `git diff --check` passed.
+- No dependencies or external providers were used.
+
+Browser testing was not performed.
