@@ -2,6 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
+import { lstatSync, readFileSync } from 'node:fs';
 import { mkdir, lstat, readFile } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
@@ -37,6 +38,7 @@ import { ProjectRepository, projectRepository } from './src/server/repository.ts
 import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore } from './src/server/artifact-store.ts';
+import { acquireLocalDataLease } from './src/server/local-backup.ts';
 import { IdempotencyConflictError, NativeJobStore } from './src/server/native-job-store.ts';
 import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
@@ -175,9 +177,37 @@ function hasSameOriginLoopbackRequest(req: express.Request): boolean {
   }
 }
 
-function getDefaultApprovalStorePath(): string {
-  const configured = process.env.FOLIOWEAVE_APPROVAL_STORE_PATH;
-  return path.resolve(configured || path.join(os.homedir(), '.local', 'share', 'folioweave', 'approval-records-v1.json'));
+const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
+
+export function resolveApprovalStorePath(dataRoot: string, configuredPath?: string): string {
+  const root = path.resolve(dataRoot);
+  const restoreMarker = path.join(root, APPLICATION_RESTORE_STATE);
+  try {
+    const metadata = lstatSync(restoreMarker);
+    if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.nlink !== 1 || (metadata.mode & 0o077) !== 0 ||
+        (typeof process.getuid === 'function' && metadata.uid !== process.getuid())) throw new Error('Restored application authorization marker is unsafe');
+    let marker: unknown;
+    try { marker = JSON.parse(readFileSync(restoreMarker, 'utf8')); }
+    catch { throw new Error('Restored application authorization marker is corrupt'); }
+    if (!marker || typeof marker !== 'object' || Array.isArray(marker)) throw new Error('Restored application authorization marker is invalid');
+    const value = marker as Record<string, unknown>;
+    const keys = Object.keys(value).sort();
+    if (keys.join('|') !== 'approvalStoreId|authorizationResetRequired|format|schemaVersion' || value.schemaVersion !== 1 ||
+        value.format !== 'folioweave-restore-state-v1' || value.authorizationResetRequired !== true ||
+        typeof value.approvalStoreId !== 'string' || !/^[a-f0-9-]{36}$/.test(value.approvalStoreId)) {
+      throw new Error('Restored application authorization marker is invalid');
+    }
+    // This persistent marker intentionally overrides external paths until an operator
+    // explicitly clears it after choosing a fresh, reviewed approval store.
+    return path.join(root, `approval-records-restored-${value.approvalStoreId}.json`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  return path.resolve(configuredPath || path.join(root, 'approval-records-v1.json'));
+}
+
+function getDefaultApprovalStorePath(dataRoot = getDefaultDataRoot()): string {
+  return resolveApprovalStorePath(dataRoot, process.env.FOLIOWEAVE_APPROVAL_STORE_PATH);
 }
 
 export async function createAppServer(options: AppServerOptions = {}) {
@@ -192,7 +222,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
   await Promise.all([artifactStore.load(), jobStore.load()]);
   await jobStore.recover();
-  const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(), {
+  const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(dataRoot), {
     now: options.now,
   });
   await approvalStore.load();
@@ -1435,26 +1465,46 @@ export async function createAppServer(options: AppServerOptions = {}) {
 }
 
 async function startServer() {
-  const app = await createAppServer();
-  const port = Number(process.env.PORT) || 3000;
+  const dataRoot = getDefaultDataRoot();
+  const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
+  try {
+    const app = await createAppServer({ dataRoot });
+    const port = Number(process.env.PORT) || 3000;
 
-  if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    if (process.env.NODE_ENV !== 'production') {
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distPath = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
+
+    const listener = app.listen(port, '127.0.0.1', () => {
+      console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+    const shutdown = (signal: NodeJS.Signals) => {
+      listener.close(() => {
+        lease.releaseSync();
+        process.removeListener(signal, handleSignal);
+        process.kill(process.pid, signal);
+      });
+    };
+    const handleSignal = () => shutdown('SIGTERM');
+    const handleInterrupt = () => shutdown('SIGINT');
+    process.once('SIGTERM', handleSignal);
+    process.once('SIGINT', handleInterrupt);
+    listener.once('close', lease.releaseSync);
+    process.once('exit', lease.releaseSync);
+  } catch (error) {
+    lease.releaseSync();
+    throw error;
   }
-
-  app.listen(port, '127.0.0.1', () => {
-    console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
-  });
 }
 
 // Only start HTTP listener when executed as entry point

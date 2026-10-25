@@ -1,80 +1,40 @@
-# Local data protection and recovery
+# Local data backup and recovery
 
-## Storage boundaries
+FolioWeave stores durable project state locally. The application backup command creates a cold, versioned snapshot of the supported authoritative stores and restore verifies the complete manifest before publishing a new data root.
 
-FolioWeave is a local application. The project workspace defaults to
-`~/.local/share/folioweave/projects-v1` (or `$FOLIOWEAVE_DATA_DIR/projects-v1`).
-The server also keeps native job state, artifacts, and discovery state under
-`$FOLIOWEAVE_DATA_DIR` (default `~/.local/share/folioweave`); approval records
-default to `~/.local/share/folioweave/approval-records-v1.json` and can be
-redirected with `FOLIOWEAVE_APPROVAL_STORE`. These stores are separate durable
-stores with their own validation and recovery behavior. The new backup format
-covers the project workspace store only; it does not claim a whole-application
-backup or capture active jobs, approvals, native discovery records, or artifacts.
+## Commands
 
-Project workspace roots and source-byte directories are owner-only (`0700`),
-and workspace manifests and immutable source blobs are owner-only (`0600`).
-Project startup checks source size and SHA-256 against the workspace metadata.
-The backup and restore operations enforce the same modes, owner identity,
-single-link regular files, non-symlink roots and leaves, bounded sizes and
-generated source IDs. Backup paths are constrained to the workspace manifest
-and `source-bytes/file-XXXXXXXX.blob`; restore paths never come from arbitrary
-manifest strings. Restore writes a private staging directory, validates it
-through the normal repository loader, and publishes only to a destination that
-does not already exist.
-
-## Create and restore
-
-Use an existing initialized workspace and a new destination on a filesystem
-with enough free space. The parent directory of each destination must already
-exist. These commands do not overwrite existing backups or restore targets:
+Use a new destination path for each backup and restore. Existing destinations are refused and are never overwritten.
 
 ```sh
-./node_modules/.bin/tsx tools/local-backup.ts create \
-  "$HOME/.local/share/folioweave/projects-v1" \
-  "/path/to/new-backup"
-
-./node_modules/.bin/tsx tools/local-backup.ts restore \
-  "/path/to/backup" \
-  "/path/to/new-projects-v1"
+./node_modules/.bin/tsx tools/local-backup.ts create-application "$FOLIOWEAVE_DATA_DIR" "/secure/location/folio-backup-20261026"
+./node_modules/.bin/tsx tools/local-backup.ts restore-application "/secure/location/folio-backup-20261026" "/new/private/folio-data"
 ```
 
-The format is directory-based and versioned. `backup-manifest-v1.json` records
-the backup ID, creation time, payload paths, byte lengths and SHA-256 digest for
-each payload. It is written last as the completion marker. An interrupted
-backup without that manifest is incomplete and restore rejects it. A failed
-restore leaves no published destination. The utility never rotates or removes
-existing backups. Default bounds are 20,000 payload files and 1 GiB total;
-workspace manifests are limited to 64 MiB.
+The legacy `create` and `restore` operations continue to handle one `ProjectRepository` workspace. The application operations are bounded to 1 GiB and 20,000 files by default. Payload and manifest files are SHA-256 checked; files and directories are created with owner-only permissions. Symlinks, hard links, traversal paths, unmanifested content, incomplete backups, corrupt hashes and existing destinations are refused. Restore builds a private staging tree and publishes it atomically.
 
-Source originals are copied byte-for-byte. Creation validates each source
-against its workspace SHA-256 metadata. Restore validates backup payload
-digests and then reopens the staged workspace, which checks source hashes and
-all supported manifest references again. These hashes detect accidental or
-partial corruption; they do not authenticate a backup against an attacker who
-can modify both the manifest and every payload.
+## Consistency boundary
 
-## Encryption and key handling
+The running server holds an exclusive process-level lease for its configured data root. Backup and restore acquire that same lease and fail while the server is active. An existing lease is never reclaimed automatically after a crash; an operator must inspect the process and lock before removing a stale lock. This makes the supported workflow intentionally offline-only. The lease is local-filesystem coordination, not a distributed lock for network filesystems or external writers.
 
-**Encryption at rest is not implemented by FolioWeave.** Workspace and backup
-files are plaintext protected by local filesystem ownership and permissions.
-Users should store both workspace and backup on an encrypted volume protected
-by their operating system. This code does not create, store, rotate or escrow
-encryption keys. If application-level encryption is added later, keys must be
-obtained from an OS credential store or an explicitly managed external key
-service; they must not be placed in the repository, workspace, or backup.
+## Durable-store policy
 
-## Remaining limits
+| Store | Backup behavior | Reason / restore handling |
+| --- | --- | --- |
+| `projects-v1` | Included and validated | Workspace metadata and immutable source blobs; project references and source hashes are checked. |
+| `artifacts-v1` | Included and validated | Artifact manifest and source, derivative and report objects; content hashes and job/project references are checked. Materialization inode/path references are removed because the copies are excluded and can be regenerated. |
+| `native-jobs-v1` | Included and recovered without replay | Snapshot, hash-chained journal and recovery-tail sidecars preserve audit/reconciliation evidence. No native operation is replayed. Queued work becomes failed with a restore-required reason; running/unknown outcomes require reconciliation. A writer lock makes backup refuse. |
+| Approval records | Excluded; reauthorization required | Persisted grants must not reactivate after restore. A private restore marker selects a new empty approval file on every restart and overrides `FOLIOWEAVE_APPROVAL_STORE_PATH` while the marker remains. The external file is not read, copied, or modified. |
+| Native discovery/session journal | Excluded; recreate empty | Credentials and one-use session state are not portable recovery state. |
+| `native-materializations` | Excluded; regenerate | Derived copies are rebuildable from included source/artifact evidence. |
+| `native-worker` locks | Excluded as ephemeral | Runtime locks must not be carried into a new process. |
+| Configured stores outside `dataRoot` | Excluded | The bundle does not follow arbitrary path configuration or copy external files. |
+| Unclassified data-root entries | Excluded | Only the three explicit store roots above are copied. Existing application data remains untouched. |
 
-- The backup API is scoped to `projects-v1`, not the other independent durable
-  stores. A full recovery plan must separately preserve/reconcile those stores.
-- Owner-only modes and UID checks depend on filesystem and operating-system
-  semantics. ACLs, network mounts, snapshots, backups outside the process, and
-  same-user hostile processes can change the effective boundary.
-- Portable Node file APIs narrow symlink and race risks but cannot guarantee
-  safety against another process running as the same UID changing paths between
-  checks and operations.
-- The backup manifest is not signed or encrypted. SHA-256 protects consistency
-  relative to the manifest, not provenance or confidentiality.
-- Backup storage availability, offline copies, retention, and recovery-key
-  custody are operator responsibilities. No backup is made automatically.
+After restore, review interrupted jobs and reauthorize any action through the normal approval flow. The restore marker intentionally remains until an operator has reviewed the authorization boundary. The marker is schema-validated; malformed or unsafe markers fail closed rather than falling back to an old configured approval file.
+
+## Encryption and operational limits
+
+Encryption-at-rest is **not implemented by this backup format**. Filesystem/device encryption or an encrypted destination must be configured and independently verified by the operator. No key is stored in this repository or generated by the backup tool. A local backup on the same device does not protect against device loss; copy backups only to an authorized protected destination and manage retention outside this tool. The tool never rotates or deletes backups.
+
+Only the application's configured `dataRoot` is coordinated by the lease. External/custom project repositories, approval stores, network filesystem writers, and other processes that ignore the lease are outside the consistency guarantee. Back up while the server is stopped and ensure no external writer is mutating these stores. Owner-only mode bits do not protect against the same OS account, privileged users, filesystem snapshots, malware, or hardware failure.

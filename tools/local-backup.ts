@@ -1,13 +1,17 @@
-import { createLocalBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
+import { createApplicationBackup, createLocalBackup, restoreApplicationBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
 
 async function main(): Promise<void> {
   const [operation, source, destination, ...extra] = process.argv.slice(2);
-  if (extra.length || !source || !destination || (operation !== 'create' && operation !== 'restore')) {
-    throw new Error('Usage: tsx tools/local-backup.ts create <workspace-dir> <new-backup-dir> | restore <backup-dir> <new-workspace-dir>');
+  if (extra.length || !source || !destination || !['create', 'restore', 'create-application', 'restore-application'].includes(operation ?? '')) {
+    throw new Error('Usage: tsx tools/local-backup.ts create <workspace-dir> <new-backup-dir> | restore <backup-dir> <new-workspace-dir> | create-application <data-root> <new-backup-dir> | restore-application <backup-dir> <new-data-root>');
   }
   const result = operation === 'create'
     ? await createLocalBackup(source, destination)
-    : await restoreLocalBackup(source, destination);
+    : operation === 'restore'
+      ? await restoreLocalBackup(source, destination)
+      : operation === 'create-application'
+        ? await createApplicationBackup(source, destination)
+        : await restoreApplicationBackup(source, destination);
   process.stdout.write(`${JSON.stringify({ backupId: result.backupId, fileCount: result.fileCount, totalBytes: result.totalBytes, manifestPath: result.manifestPath })}\n`);
 }
 
