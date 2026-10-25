@@ -1,10 +1,10 @@
 # G-50 UI refinement review
 
-1. **Scope fit:** Reused returned job state in existing export actions; did not add a second native discovery console.
-2. **Honest progress:** The API returns terminal results, not a polling stream. The panel labels returned state and does not invent percentage progress.
-3. **Recovery safety:** No cancel/retry action is exposed because this surface has no acknowledgement or idempotent retry contract. Unknown outcomes explicitly require operator reconciliation.
-4. **Proof semantics:** The panel states `native-app-verified` is unavailable; structural validation is not described as a native render.
-5. **Accessibility:** Status uses polite live announcements; failure and uncertain outcomes use alerts. Job ID and version remain readable.
-6. **Verification boundary:** The worktree has no Playwright or axe packages; shared dependencies provide TypeScript only. E2E and whole-suite execution are blocked until the integration environment supplies E2E dependencies.
+1. **Scope fit:** Keep one job history in Export; project scoping prevents mixing another publication's jobs.
+2. **Privacy:** Return only identifiers, state/version/timestamps, failure code and artifact IDs; omit worker/host session details. The recovery test seeds worker lifecycle data and asserts the response's exact public shape.
+3. **Crash behavior:** On application startup, the durable store maps interrupted running jobs to `reconciliation-required`; history reads the post-recovery state after a reload.
+4. **Recovery safety:** History is read-only. No cancel, retry or operator state-transition action exists; the current renderer route cannot confirm termination or safely resolve a possibly dispatched operation.
+5. **Feedback and accessibility:** Refresh and empty/error states are explicit. Terminal states use live status; failure and uncertain outcomes use alerts; unknown states preserve their server-provided value.
+6. **Proof and outputs:** Native verified proof remains unavailable. Artifact links use only IDs included in the job projection; no output ID means no download action.
 
-7. **Fresh verification:** `npm run build` passed and `npm test` passed (418/418). E2E execution and `npm run lint` are blocked because the shared dependency tree lacks `@playwright/test` and `@axe-core/playwright`; no packages or lockfiles were added.
+Fresh checks for this revision: `tests/native-job-server.test.ts` (4/4), `tests/e2e/job-progress.spec.ts` (3/3), `npm run lint`, `npm run build`, and the full unit suite (418/418) passed.

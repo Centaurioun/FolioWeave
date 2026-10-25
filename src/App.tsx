@@ -983,6 +983,7 @@ export default function App() {
                   idempotencyKey,
                 });
               }}
+              onLoadJobHistory={async (projectId) => (await api.listRenderJobs(projectId)).jobs}
               isBusy={isBusy}
             /></Suspense>
           )}

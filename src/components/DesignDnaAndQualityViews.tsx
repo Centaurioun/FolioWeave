@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { JobProgressPanel } from './JobProgressPanel.tsx';
+import type { NativeJobSummary } from '../lib/api.ts';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -416,8 +417,9 @@ export const ExportView: React.FC<{
     artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string; fileName?: string }>;
     warnings: string[];
   }>;
+  onLoadJobHistory: (projectId: string) => Promise<NativeJobSummary[]>;
   isBusy: boolean;
-}> = ({ plan, idmlReports, files, onRunRenderJob, onGenerateProductionOutput, isBusy }) => {
+}> = ({ projectId, plan, idmlReports, files, onRunRenderJob, onGenerateProductionOutput, onLoadJobHistory, isBusy }) => {
   const [renderResult, setRenderResult] = useState<{
     jobId: string;
     status: string;
@@ -434,6 +436,30 @@ export const ExportView: React.FC<{
   } | null>(null);
   const [productionError, setProductionError] = useState<string | null>(null);
   const [isGeneratingProduction, setIsGeneratingProduction] = useState(false);
+  const [jobHistory, setJobHistory] = useState<NativeJobSummary[]>([]);
+  const [isLoadingJobHistory, setIsLoadingJobHistory] = useState(false);
+  const [jobHistoryError, setJobHistoryError] = useState<string | null>(null);
+  const jobHistoryRequestId = useRef(0);
+
+  const refreshJobHistory = async () => {
+    const requestId = ++jobHistoryRequestId.current;
+    setIsLoadingJobHistory(true);
+    setJobHistoryError(null);
+    try {
+      const jobs = await onLoadJobHistory(projectId);
+      if (requestId === jobHistoryRequestId.current) setJobHistory(jobs);
+    } catch (error) {
+      if (requestId === jobHistoryRequestId.current) setJobHistoryError((error as Error).message);
+    } finally {
+      if (requestId === jobHistoryRequestId.current) setIsLoadingJobHistory(false);
+    }
+  };
+
+  useEffect(() => {
+    setJobHistory([]);
+    void refreshJobHistory();
+    return () => { jobHistoryRequestId.current += 1; };
+  }, [projectId]);
 
   const reportList = Object.values(idmlReports);
   const sourceFileId = plan?.articles.find((article) => article.targetIssueFileId)?.targetIssueFileId ??
@@ -444,6 +470,7 @@ export const ExportView: React.FC<{
     setIsGeneratingProduction(true);
     try {
       setProductionResult(await onGenerateProductionOutput(sourceFileId, globalThis.crypto.randomUUID()));
+      await refreshJobHistory();
     } catch (error) {
       setProductionError((error as Error).message);
     } finally {
@@ -452,7 +479,10 @@ export const ExportView: React.FC<{
   };
   const runDurableInspection = (adapterId: string) => {
     if (!sourceFileId) return Promise.reject(new Error('IDML kaynak dosyası bulunamadı.'));
-    return onRunRenderJob(adapterId, sourceFileId, globalThis.crypto.randomUUID());
+    return onRunRenderJob(adapterId, sourceFileId, globalThis.crypto.randomUUID()).then(async (result) => {
+      await refreshJobHistory();
+      return result;
+    });
   };
 
   const handleDownloadReport = (rep: IdmlInspectionReport) => {
@@ -497,6 +527,28 @@ export const ExportView: React.FC<{
           </div>)}
           {productionResult.warnings.map((warning, index) => <p key={index} className="text-[#92400E]">Uyarı: {warning}</p>)}
         </div>}
+      </section>
+
+      <section className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-4" aria-labelledby="job-history-heading">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h2 id="job-history-heading" className="text-base font-semibold text-[#1C1917]">Kalıcı iş geçmişi</h2>
+            <p className="text-xs text-[#57534E]">Kurtarılan işler ve belirsiz sonuçlar bu listede sayfa yenilemesinden sonra da görünür.</p>
+          </div>
+          <button type="button" onClick={() => void refreshJobHistory()} disabled={isLoadingJobHistory} className="rounded border border-[#D6CEBE] px-3 py-2 text-xs disabled:opacity-50">
+            {isLoadingJobHistory ? 'Geçmiş yenileniyor…' : 'İş geçmişini yenile'}
+          </button>
+        </div>
+        {jobHistoryError && <p role="alert">İş geçmişi yüklenemedi: {jobHistoryError}</p>}
+        {!jobHistoryError && !isLoadingJobHistory && jobHistory.length === 0 && <p role="status">Bu projede kalıcı iş kaydı yok.</p>}
+        <p className="text-xs text-[#625C56]">İş geçmişi salt okunurdur. İptal, otomatik yeniden deneme veya sonucu operatörce değiştirme desteklenmiyor; belirsiz sonuçlarda kayıt ve mevcut çıktıları inceleyin.</p>
+        <div className="space-y-3">
+          {jobHistory.map((job) => <article key={job.jobId} className="rounded border border-[#D6CEBE] bg-white p-3 space-y-2">
+            <JobProgressPanel jobId={job.jobId} state={job.state} jobVersion={job.jobVersion} failureCode={job.failureCode} />
+            <p className="text-xs text-[#57534E]">Oluşturuldu: {new Date(job.createdAt).toLocaleString()} · Güncellendi: {new Date(job.updatedAt).toLocaleString()}</p>
+            {job.resultArtifactIds.length > 0 ? <ul className="list-disc pl-5 text-xs">{job.resultArtifactIds.map((artifactId) => <li key={artifactId}><a className="underline text-[#9A3412]" href={`/api/artifacts/${encodeURIComponent(artifactId)}/download`}>İş çıktısını indir · {artifactId}</a></li>)}</ul> : <p className="text-xs text-[#625C56]">Bu iş kaydında indirilebilir çıktı kimliği yok.</p>}
+          </article>)}
+        </div>
       </section>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
