@@ -55,7 +55,7 @@ These are eight successive evidence-led review passes. The cycles are not claime
 
 **Evidence:** README now describes one or more DOCX articles placed into a new editable IDML derivative, the bounded text/formatting subset, structural QC and provenance, retry/idempotency behavior, and the native compatibility/export boundary. The Composer design doc was corrected to say that run boundaries are unavailable in the current article projection rather than claiming the fidelity ledger retains them. A read-only final code review by GPT-6 Luna Medium found no actionable issues. `npm test` passed **294/294**; the expanded real-store recovery file passed **14/14**; focused security tests passed **61/61**; `npm run lint -- --pretty false`, `npm run build`, and `git diff --check` passed. The build now emits only the large-chunk warning.
 
-**Decision:** Complete staged-path/privacy review and final-head hosted CI before reporting a delivery result. No merge is authorized.
+**Decision:** The staged-path/privacy review is complete. PR #19 is open against `main` and remains unmerged. No merge is authorized.
 
 ## Recovery matrix exercised
 
@@ -66,4 +66,7 @@ The 14 real-store cases cover durable job creation; derivative and QC publicatio
 - An object linked to disk before its artifact manifest is published is visible only as an orphan to artifact audit, with no manifest lineage to the composition job. The job is left reconciliation-required and same-key retry refuses to publish again; operator inspection of the audited orphan is required.
 - The production JS chunk remains 501.09 kB minified (141.06 kB gzip), slightly above the default warning threshold. It is reported rather than suppressed or split without a measured, low-risk plan.
 - Adobe InDesign compatibility, live typography, overset, and native PDF/INDD export remain **NOT TESTED / UNAVAILABLE**.
-- Hosted CI for the final pushed Goal I commit and PR state are to be appended after publication.
+
+## Hosted CI at initial publication
+
+For commit `5ca3f69a569cb845f406fb242296b2c3dcdfd894`, both the push run [40144928012](https://github.com/Centaurioun/FolioWeave/actions/runs/40144928012) and pull-request run [40144936907](https://github.com/Centaurioun/FolioWeave/actions/runs/40144936907) passed typecheck, deterministic unit/contract tests, and production build. GitHub attached non-failing runner annotations: the pinned checkout/setup-node actions target Node.js 20 while the runner forces Node.js 24, and `ubuntu-latest` is scheduled to migrate to Ubuntu 26.
