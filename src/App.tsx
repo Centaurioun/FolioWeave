@@ -326,6 +326,8 @@ export default function App() {
     if (!file || !report) return;
     const frame = target.frameId ? [...report.textFrames, ...report.imageFrames].find((candidate) => candidate.frameId === target.frameId) : undefined;
     const spread = target.spreadId ? report.spreads.find((candidate) => candidate.spreadId === target.spreadId) : undefined;
+    if (target.frameId && (!frame || !report.spreads.some((candidate) => candidate.spreadId === frame.spreadId))) return;
+    if (target.spreadId && !spread && !frame) return;
     const story = target.storyId ? report.stories.find((candidate) => candidate.storyId === target.storyId) : undefined;
     const article = target.articleId ? snapshot.articles.find((candidate) => candidate.articleId === target.articleId) : undefined;
     const targetStoryMatches = !frame || ('parentStoryId' in frame && frame.parentStoryId === story?.storyId);

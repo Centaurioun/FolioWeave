@@ -26,6 +26,7 @@ export function resolveFindingWorkspaceSelection(report: IdmlInspectionReport, t
   const frame = report.textFrames.find((candidate) => candidate.frameId === targetId)
     ?? report.imageFrames.find((candidate) => candidate.frameId === targetId);
   if (frame) {
+    if (!report.spreads.some((candidate) => candidate.spreadId === frame.spreadId)) return null;
     const story = report.stories.find((candidate) => candidate.storyId === ('parentStoryId' in frame ? frame.parentStoryId : undefined));
     return {
       fileId: report.fileId, spreadId: frame.spreadId, frameId: frame.frameId,
