@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { EditorialComparisonView } from '../src/components/EditorialComparisonView.tsx';
 import { DEFAULT_GEOMETRY_LAYERS, StructuralGeometryInspector } from '../src/components/StructuralGeometryInspector.tsx';
+import App from '../src/App.tsx';
 import type { IdmlInspectionReport, UploadedFileRecord } from '../packages/contracts/src/index.ts';
 
 const pdf: UploadedFileRecord = {
@@ -47,4 +48,10 @@ test('global keyboard focus indicator is defined in the shared base styles', () 
   assert.match(css, /:focus-visible\s*\{/);
   assert.match(css, /outline:\s*2px solid #9A3412/);
   assert.match(css, /outline-offset:\s*2px/);
+});
+
+test('first keyboard bypass link targets a focusable main workspace', () => {
+  const html = renderToStaticMarkup(React.createElement(App));
+  assert.match(html, /^<div[^>]*><a[^>]*href="#main-content"[^>]*focus:translate-y-0[^>]*>Ana içeriğe geç<\/a>/);
+  assert.match(html, /<main[^>]*id="main-content"[^>]*tabindex="-1"/);
 });
