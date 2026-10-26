@@ -18,8 +18,20 @@ function text(value) {
 }
 
 function nativePath(value) {
-  const path = typeof value === 'string' ? value : value && typeof value === 'object' ? value.nativePath : null;
+  const path = typeof value === 'string' ? value : value && typeof value === 'object' ? (value.nativePath || value.fsName) : null;
   return typeof path === 'string' && path.length > 0 && path.length <= MAX_PATH_CHARS ? path : null;
+}
+
+function resolveDocumentFilePath(doc, fullName) {
+  const raw = nativePath(doc && doc.filePath);
+  if (!raw) return null;
+  if (fullName && raw === fullName) return raw;
+  const docName = doc && typeof doc.name === 'string' && doc.name.length > 0 ? doc.name : null;
+  if (docName) {
+    const candidate = raw.replace(/\/+$/, '') + '/' + docName;
+    return candidate.length <= MAX_PATH_CHARS ? candidate : null;
+  }
+  return raw;
 }
 
 function numericId(value) {
@@ -70,7 +82,7 @@ function inspect(target) {
   const doc = docs.item(0);
   const id = numericId(doc && doc.id);
   const fullName = nativePath(doc && doc.fullName);
-  const filePath = nativePath(doc && doc.filePath);
+  const filePath = resolveDocumentFilePath(doc, fullName);
   if (id === null || id !== target.expectedNativeDocumentId || fullName !== target.expectedPath || filePath !== target.expectedPath || doc.saved !== true || doc.modified !== false) throw new Error('exact-saved-unmodified-document-identity-required');
 
   const budget = { totalItems: 0 };

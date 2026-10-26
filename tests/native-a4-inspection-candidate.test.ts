@@ -128,13 +128,23 @@ test('wrong identity, ambiguous or modified documents, and malformed targets fai
   assert.equal(malformedTarget.elements.report.value, '');
 });
 
-test('extracts the exact native path when the DOM fullName is a UXP File entry', () => {
+test('extracts the exact native path when the DOM fullName is a UXP File entry or filePath is a parent Folder entry', () => {
   const target = validTarget();
   const context = setup([syntheticDocument({ fullName: { nativePath: target.expectedPath } })], target);
   context.click();
   const report = JSON.parse(context.elements.report.value);
   assert.equal(report.document.fullName, target.expectedPath);
   assert.equal(report.document.filePath, target.expectedPath);
+
+  const folderContext = setup([syntheticDocument({
+    name: 'fixture.indd',
+    fullName: { fsName: target.expectedPath },
+    filePath: { fsName: '/synthetic' },
+  })], target);
+  folderContext.click();
+  const folderReport = JSON.parse(folderContext.elements.report.value);
+  assert.equal(folderReport.document.fullName, target.expectedPath);
+  assert.equal(folderReport.document.filePath, target.expectedPath);
 });
 
 test('refuses a native path whose suffix differs after the 256-character inspection boundary', () => {
