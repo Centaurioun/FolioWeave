@@ -199,7 +199,10 @@ export async function executeNativePublishingPipeline(
   return await withDurableHostLock(
     request.jobId,
     async (lock) => {
-      await recoveryStore.recordTransition(request.jobId, 'ACQUIRED', { runId });
+      await recoveryStore.recordTransition(request.jobId, 'ACQUIRED', {
+        runId,
+        hostLockId: lock.payload.lockId,
+      });
 
       // Step A: Host Preflight (verify idle, responsive, modalState === false, documentCount === 0)
       const startPreflight = performance.now();

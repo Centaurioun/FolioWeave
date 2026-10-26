@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { mkdir, open, readdir, readFile, rename } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import {
   DEFAULT_WORKSPACE_ROOT,
@@ -8,6 +8,11 @@ import {
   type AppleEventScriptRunner,
 } from './appleevent-runner.ts';
 import { safeCloseTargetDocument } from './cleanup.ts';
+import {
+  isProcessRunning,
+  resolveMachineWideLockFilePath,
+  type HostLockPayload,
+} from './durable-host-lock.ts';
 
 export type DurableJobState =
   | 'PENDING'
@@ -34,6 +39,7 @@ export interface DurableJobRecord {
   readonly docxSha256: string;
   readonly expectedVersion: number;
   readonly runDir: string;
+  readonly hostLockId?: string;
   readonly nativeDocId?: number;
   readonly workingInddPath?: string;
   readonly destinationInddPath?: string;
@@ -54,6 +60,8 @@ export interface ReconciliationOptions {
   readonly runner?: AppleEventScriptRunner;
   readonly recoveryStore?: DurableRecoveryStore;
   readonly runDir?: string;
+  /** Test/operator override. Production uses the configured machine-wide path. */
+  readonly lockFilePath?: string;
 }
 
 export interface ReconciliationOutcome {
@@ -109,6 +117,7 @@ export class DurableRecoveryStore {
         docxSha256: metadata?.docxSha256 ?? '',
         expectedVersion: metadata?.expectedVersion ?? 1,
         runDir: metadata?.runDir ?? '',
+        hostLockId: metadata?.hostLockId,
         nativeDocId: metadata?.nativeDocId,
         workingInddPath: metadata?.workingInddPath,
         destinationInddPath: metadata?.destinationInddPath,
@@ -120,6 +129,9 @@ export class DurableRecoveryStore {
           ? String(metadata?.details?.error ?? 'Operation timed out, crashed, or had ambiguous outcome')
           : undefined,
         transitions: [transition],
+        reconciliationOutcome: isReconciled && metadata?.details?.outcome
+          ? { outcome: metadata.details.outcome as 'success-confirmed' | 'failure-cleaned' | 'manual-intervention-required', reconciledAt: now, details: metadata.details }
+          : undefined,
       };
     } else {
       record = {
@@ -127,6 +139,9 @@ export class DurableRecoveryStore {
         ...metadata,
         state,
         updatedAt: now,
+        reconciliationOutcome: isReconciled && metadata?.details?.outcome
+          ? { outcome: metadata.details.outcome as 'success-confirmed' | 'failure-cleaned' | 'manual-intervention-required', reconciledAt: now, details: metadata.details }
+          : record.reconciliationOutcome,
         barrierActive: isBarrier ? true : isReconciled ? false : record.barrierActive,
         barrierReason: isBarrier
           ? String(metadata?.details?.error ?? 'Operation timed out, crashed, or had ambiguous outcome')
@@ -200,6 +215,14 @@ export async function reconcileJob(
 ): Promise<ReconciliationOutcome> {
   const store = options?.recoveryStore ?? new DurableRecoveryStore();
   const jobRecord = await store.getJobRecord(jobId);
+  if (!jobRecord?.barrierActive || !jobRecord.hostLockId) {
+    return {
+      jobId,
+      status: 'reconciliation-blocked',
+      canReclaimLock: false,
+      details: { reason: 'No active durable barrier bound to an original host lock identity exists.' },
+    };
+  }
 
   // 1. Inspect on-disk artifacts
   let inddValid = false;
@@ -245,6 +268,7 @@ export async function reconcileJob(
   // 2. Inspect InDesign host state if runner provided
   let hostClean = false;
   let foreignDocsPresent = false;
+  let hostObservation: Record<string, unknown> | undefined;
   if (options?.runner) {
     try {
       const preflight = await options.runner({
@@ -257,14 +281,16 @@ export async function reconcileJob(
       if (preflight.parsedResult?.ok !== true || !preflight.parsedResult?.host) {
         throw new Error('Host preflight response is missing or ambiguous');
       }
-      const host = preflight.parsedResult.host as { documentCount?: number };
-      if (!Number.isInteger(host.documentCount) || host.documentCount! < 0) {
-        throw new Error('Host document count is missing or invalid');
+      const host = preflight.parsedResult.host as { documentCount?: number; modalState?: boolean; name?: string; version?: string };
+      if (!Number.isInteger(host.documentCount) || host.documentCount! < 0 || host.modalState !== false ||
+          typeof host.name !== 'string' || !host.name || typeof host.version !== 'string' || !host.version) {
+        throw new Error('Host identity, modal state, or document count is missing or invalid');
       }
       const count = host.documentCount!;
 
       if (count === 0) {
         hostClean = true;
+        hostObservation = { name: host.name, version: host.version, modalState: false, initialDocumentCount: 0, finalDocumentCount: 0, clean: true };
       } else if (jobRecord?.nativeDocId && count === 1) {
         // Exactly one document open: attempt safe close if it matches our target
         try {
@@ -275,6 +301,11 @@ export async function reconcileJob(
             expectedPath: jobRecord.workingInddPath,
           });
           hostClean = closeReceipt.remainingDocumentCount === 0;
+          hostObservation = {
+            name: host.name, version: host.version, modalState: false,
+            initialDocumentCount: count, finalDocumentCount: closeReceipt.remainingDocumentCount,
+            clean: hostClean,
+          };
           artifactDetails.closedJobDocument = true;
         } catch {
           foreignDocsPresent = true;
@@ -318,11 +349,14 @@ export async function reconcileJob(
   const successConfirmed = inddValid && pdfValid && manifestValid && hostClean;
 
   if (successConfirmed) {
+    const reconciliationEvidence = {
+      outcome: 'success-confirmed',
+      lockId: jobRecord.hostLockId,
+      hostObservation,
+      artifactDetails,
+    };
     await store.recordTransition(jobId, 'RECONCILED', {
-      details: {
-        outcome: 'success-confirmed',
-        artifactDetails,
-      },
+      details: reconciliationEvidence,
     });
 
     return {
@@ -331,6 +365,8 @@ export async function reconcileJob(
       canReclaimLock: true,
       details: {
         outcome: 'success-confirmed',
+        lockId: jobRecord.hostLockId,
+        hostObservation,
         artifactDetails,
       },
     };
@@ -345,4 +381,114 @@ export async function reconcileJob(
       artifactDetails,
     },
   };
+}
+
+export interface ReconciledLockReleaseOptions {
+  readonly workspaceRoot?: string;
+  readonly recoveryStore?: DurableRecoveryStore;
+  readonly runner?: AppleEventScriptRunner;
+  /** Test-only path override; production resolves the configured machine-wide lock. */
+  readonly lockFilePath?: string;
+}
+
+/** Explicit operator step: re-read durable reconciliation evidence, transition the exact original lock, then unlink it. */
+export async function releaseReconciledHostLock(
+  jobId: string,
+  expectedLockId: string,
+  options?: ReconciledLockReleaseOptions,
+): Promise<{ readonly jobId: string; readonly lockId: string; readonly released: true }> {
+  if (!jobId || !expectedLockId) throw new Error('HOST_LOCK_IDENTITY_MISMATCH: job and lock identities are required');
+  const store = options?.recoveryStore ?? new DurableRecoveryStore(options?.workspaceRoot);
+  const record = await store.getJobRecord(jobId);
+  const proof = record?.reconciliationOutcome;
+  const details = proof?.details as Record<string, any> | undefined;
+  const artifactDetails = details?.artifactDetails as Record<string, unknown> | undefined;
+  const hostObservation = details?.hostObservation as Record<string, unknown> | undefined;
+  const proofTime = Date.parse(proof?.reconciledAt ?? '');
+  const hasPersistedProof = record?.jobId === jobId && record.state === 'RECONCILED' && !record.barrierActive &&
+    record.hostLockId === expectedLockId && proof?.outcome === 'success-confirmed' &&
+    details?.lockId === expectedLockId && hostObservation?.clean === true &&
+    hostObservation.modalState === false && hostObservation.finalDocumentCount === 0 &&
+    artifactDetails?.manifestStatus === 'native-publishing-complete' &&
+    artifactDetails.inddSha256 === record.expectedInddSha256 &&
+    artifactDetails.pdfSha256 === record.expectedPdfSha256 &&
+    record.transitions.at(-1)?.state === 'RECONCILED' &&
+    record.transitions.at(-1)?.timestamp === proof?.reconciledAt &&
+    Number.isFinite(proofTime) && proofTime <= Date.now() && Date.now() - proofTime <= 5 * 60_000;
+  if (!hasPersistedProof) throw new Error('RECONCILIATION_PROOF_MISMATCH: no current verified terminal proof matches this job and lock identity');
+
+  if (!options?.runner) throw new Error('HOST_EVIDENCE_REQUIRED: operator release requires a fresh live InDesign preflight');
+  const hostCheck = await options.runner({
+    runDir: record.runDir,
+    stepName: 'operator-release-preflight',
+    params: { operation: 'preflight-host' },
+    timeoutMs: 10_000,
+  });
+  const currentHost = hostCheck.parsedResult?.host as { name?: string; version?: string; modalState?: boolean; documentCount?: number } | undefined;
+  if (hostCheck.parsedResult?.ok !== true || !currentHost || currentHost.modalState !== false ||
+      currentHost.documentCount !== 0 || currentHost.name !== hostObservation?.name ||
+      currentHost.version !== hostObservation?.version) {
+    throw new Error('HOST_EVIDENCE_MISMATCH: InDesign is unreachable, dirty, modal, or differs from reconciled host identity');
+  }
+
+  const currentIndd = record.destinationInddPath
+    ? await verifyAndHashRegularFile(record.destinationInddPath).catch(() => null)
+    : null;
+  const currentPdf = record.destinationPdfPath
+    ? await verifyAndHashRegularFile(record.destinationPdfPath).catch(() => null)
+    : null;
+  const manifestRaw = record.runDir ? await readFile(path.join(record.runDir, 'manifest.json'), 'utf8').catch(() => '') : '';
+  let currentManifestStatus = '';
+  try { currentManifestStatus = JSON.parse(manifestRaw)?.status ?? ''; } catch { /* fail closed below */ }
+  if (!currentIndd || !currentPdf || currentIndd.sha256 !== record.expectedInddSha256 ||
+      currentPdf.sha256 !== record.expectedPdfSha256 || currentIndd.sha256 !== artifactDetails.inddSha256 ||
+      currentPdf.sha256 !== artifactDetails.pdfSha256 || currentManifestStatus !== 'native-publishing-complete') {
+    throw new Error('ARTIFACT_EVIDENCE_MISMATCH: artifact bytes or completion manifest changed after reconciliation');
+  }
+
+  const lockFilePath = options?.lockFilePath ?? resolveMachineWideLockFilePath();
+  const before = await lstat(lockFilePath).catch(() => null);
+  if (!before?.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
+    throw new Error('HOST_LOCK_IDENTITY_MISMATCH: expected regular single-link host lock is missing or unsafe');
+  }
+  const file = await open(lockFilePath, fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = await file.stat();
+    if (opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== 1) {
+      throw new Error('HOST_LOCK_IDENTITY_MISMATCH: lock file identity changed during reconciliation release');
+    }
+    const payload = JSON.parse(await file.readFile('utf8')) as HostLockPayload;
+    if (!Number.isSafeInteger(payload.pid) || payload.pid <= 0 || !Number.isFinite(Date.parse(payload.acquiredAt)) ||
+        !Number.isFinite(Date.parse(payload.heartbeatAt)) || payload.jobId !== jobId || payload.lockId !== expectedLockId ||
+        !['dispatched', 'unknown-outcome', 'reconciliation-required', 'reconciled', 'released'].includes(payload.state)) {
+      throw new Error('HOST_LOCK_IDENTITY_MISMATCH: on-disk host lock does not match reconciled job and lock identity');
+    }
+    if (isProcessRunning(payload.pid)) {
+      throw new Error('HOST_LOCK_OWNER_STILL_RUNNING: stop the original lock owner before operator release');
+    }
+
+    const writeState = async (state: HostLockPayload['state']) => {
+      const updated: HostLockPayload = {
+        ...payload,
+        state,
+        heartbeatAt: new Date().toISOString(),
+        details: { ...payload.details, reconciliationJobId: jobId, reconciliationLockId: expectedLockId },
+      };
+      const serialized = `${JSON.stringify(updated, null, 2)}\n`;
+      await file.truncate(0);
+      await file.write(serialized, 0, 'utf8');
+      await file.sync();
+    };
+    if (payload.state !== 'reconciled' && payload.state !== 'released') await writeState('reconciled');
+    if (payload.state !== 'released') await writeState('released');
+
+    const current = await lstat(lockFilePath).catch(() => null);
+    if (!current || current.dev !== opened.dev || current.ino !== opened.ino || current.nlink !== 1) {
+      throw new Error('HOST_LOCK_IDENTITY_MISMATCH: lock path was replaced before release');
+    }
+    await unlink(lockFilePath);
+    return { jobId, lockId: expectedLockId, released: true };
+  } finally {
+    await file.close();
+  }
 }

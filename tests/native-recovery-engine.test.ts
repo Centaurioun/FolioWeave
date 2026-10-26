@@ -14,6 +14,7 @@ import {
   HostLockConflictError,
   NativeHostLock,
 } from '../packages/native-bridge/src/host-lock.ts';
+import { acquireDurableHostLock } from '../packages/native-bridge/src/durable-host-lock.ts';
 import {
   InddDerivativeError,
   produceEditableInddDerivative,
@@ -26,6 +27,7 @@ import {
 import {
   DurableRecoveryStore,
   reconcileJob,
+  releaseReconciledHostLock,
 } from '../packages/native-bridge/src/recovery-engine.ts';
 import {
   DocxPlacementError,
@@ -268,6 +270,16 @@ test('Native Recovery: reconcileJob reconciles crashed job to success when artif
 
   try {
     const store = new DurableRecoveryStore(tempDir);
+    const lockFilePath = path.join(tempDir, 'machine-wide.lock');
+    const uncertainLock = await acquireDurableHostLock('job-crashed-01', { lockFilePath, heartbeatIntervalMs: 0 });
+    await uncertainLock.transitionState('dispatched');
+    await uncertainLock.transitionState('unknown-outcome');
+    await uncertainLock.transitionState('reconciliation-required');
+    const hostLockId = uncertainLock.payload.lockId;
+    const persistedLock = JSON.parse(await readFile(lockFilePath, 'utf8'));
+    persistedLock.pid = 99999999; // Synthetic crash: original owner is no longer running.
+    persistedLock.heartbeatAt = new Date(Date.now() - 3_600_000).toISOString();
+    await writeFile(lockFilePath, JSON.stringify(persistedLock));
 
     const inddPath = path.join(runDir, 'derivative.indd');
     const pdfPath = path.join(runDir, 'proof.pdf');
@@ -280,6 +292,7 @@ test('Native Recovery: reconcileJob reconciles crashed job to success when artif
     await store.recordTransition('job-crashed-01', 'UNKNOWN_RECOVERY_BARRIER', {
       runId: 'run-1',
       runDir,
+      hostLockId,
       destinationInddPath: inddPath,
       destinationPdfPath: pdfPath,
       expectedInddSha256: createHash('sha256').update('SYNTHETIC-INDD-CONTENT').digest('hex'),
@@ -299,6 +312,29 @@ test('Native Recovery: reconcileJob reconciles crashed job to success when artif
     const reconciledRecord = await store.getJobRecord('job-crashed-01');
     assert.equal(reconciledRecord?.state, 'RECONCILED');
     assert.equal(reconciledRecord?.barrierActive, false);
+    assert.equal(reconciledRecord?.reconciliationOutcome?.details.lockId, hostLockId);
+
+    await assert.rejects(releaseReconciledHostLock('job-crashed-01', 'wrong-lock-identity', {
+      recoveryStore: store, lockFilePath, runner: host.runDispatch,
+    }), /RECONCILIATION_PROOF_MISMATCH/);
+    await writeFile(inddPath, 'tampered-after-reconciliation');
+    await assert.rejects(releaseReconciledHostLock('job-crashed-01', hostLockId, {
+      recoveryStore: store, lockFilePath, runner: host.runDispatch,
+    }), /ARTIFACT_EVIDENCE_MISMATCH/);
+    await writeFile(inddPath, 'SYNTHETIC-INDD-CONTENT');
+    const released = await releaseReconciledHostLock('job-crashed-01', hostLockId, {
+      recoveryStore: store, lockFilePath, runner: host.runDispatch,
+    });
+    assert.equal(released.released, true);
+    assert.equal(released.lockId, hostLockId);
+    assert.equal(await readFile(lockFilePath, 'utf8').catch(() => null), null);
+    await assert.rejects(releaseReconciledHostLock('job-crashed-01', hostLockId, {
+      recoveryStore: store, lockFilePath, runner: host.runDispatch,
+    }), /HOST_LOCK_IDENTITY_MISMATCH/);
+
+    const nextLock = await acquireDurableHostLock('job-after-recovery', { lockFilePath, heartbeatIntervalMs: 0 });
+    assert.equal(nextLock.payload.jobId, 'job-after-recovery');
+    await nextLock.release();
   } finally {
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -323,6 +359,7 @@ test('Native Recovery: hash mismatch blocks even with a clean live host', async 
   const host = createMockExtendScriptHost([]);
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-reconcile-hash-')));
   const runDir = path.join(tempDir, 'run');
+  const lockFilePath = path.join(tempDir, 'machine-wide.lock');
   await mkdir(runDir, { recursive: true });
   try {
     const inddPath = path.join(runDir, 'derivative.indd');
@@ -331,7 +368,12 @@ test('Native Recovery: hash mismatch blocks even with a clean live host', async 
     await writeFile(pdfPath, 'actual-pdf');
     await writeFile(path.join(runDir, 'manifest.json'), JSON.stringify({ status: 'native-publishing-complete' }));
     const store = new DurableRecoveryStore(tempDir);
+    const uncertainLock = await acquireDurableHostLock('hash-job', { lockFilePath, heartbeatIntervalMs: 0 });
+    await uncertainLock.transitionState('dispatched');
+    await uncertainLock.transitionState('unknown-outcome');
+    await uncertainLock.transitionState('reconciliation-required');
     await store.recordTransition('hash-job', 'UNKNOWN_RECOVERY_BARRIER', {
+      hostLockId: uncertainLock.payload.lockId,
       runDir, destinationInddPath: inddPath, destinationPdfPath: pdfPath,
       expectedInddSha256: '0'.repeat(64), expectedPdfSha256: createHash('sha256').update('actual-pdf').digest('hex'),
     });
@@ -339,6 +381,12 @@ test('Native Recovery: hash mismatch blocks even with a clean live host', async 
     assert.equal(outcome.status, 'reconciliation-blocked');
     assert.equal(outcome.canReclaimLock, false);
     assert.equal((await store.getJobRecord('hash-job'))?.barrierActive, true);
+    await assert.rejects(releaseReconciledHostLock('hash-job', uncertainLock.payload.lockId, {
+      recoveryStore: store, lockFilePath,
+    }), /RECONCILIATION_PROOF_MISMATCH/);
+    await assert.rejects(acquireDurableHostLock('must-remain-blocked', {
+      lockFilePath, heartbeatIntervalMs: 0,
+    }), HostLockConflictError);
   } finally {
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -359,6 +407,7 @@ test('Native Recovery: reconcileJob blocks reclamation if unrelated user documen
 
     await store.recordTransition('job-crashed-02', 'UNKNOWN_RECOVERY_BARRIER', {
       runId: 'run-2',
+      hostLockId: 'synthetic-foreign-lock',
       runDir,
       nativeDocId: 99999,
       details: { error: 'Crashed worker process' },
