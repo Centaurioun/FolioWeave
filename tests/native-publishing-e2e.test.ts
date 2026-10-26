@@ -1,0 +1,241 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import type { SemanticDocumentContext } from '../packages/contracts/src/index.ts';
+import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import {
+  executeNativePublishingPipeline,
+} from '../packages/native-bridge/src/native-publishing-engine.ts';
+import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
+
+test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+
+  try {
+    // 1. Prepare synthetic DOCX
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const originalDocxContent = await readFile(sourceDocxPath);
+
+    // 2. Define semantic context
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-issue-2026',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(['uc29']),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+
+    // 3. Execute integrated pipeline
+    const receipt = await executeNativePublishingPipeline({
+      jobId: 'job-e2e-001',
+      docxPath: sourceDocxPath,
+      targetStoryId: '401',
+      semanticContext,
+      expectedVersion: 1,
+      currentPlanVersion: 1,
+      options: {
+        workspaceRoot: tempDir,
+        outputDir: path.join(tempDir, 'output-artifacts'),
+        runner: host.runDispatch,
+        pdfExportPreset: '[High Quality Print]',
+        durableLockOptions: {
+          lockFilePath: path.join(tempDir, 'e2e-host.lock'),
+        },
+      },
+    });
+
+    // 4. Assert end-to-end receipt
+    assert.equal(receipt.ok, true);
+    assert.equal(receipt.jobId, 'job-e2e-001');
+
+    // Host assertions
+    assert.equal(receipt.host.preflightDocumentCount, 0);
+    assert.equal(receipt.host.postCloseDocumentCount, 0);
+
+    // Story placement assertions (Task #06)
+    assert.equal(receipt.placement.targetStoryId, '401');
+    assert.equal(receipt.placement.textMatchVerified, true);
+    assert(receipt.placement.placedBlockCount > 0);
+    assert(receipt.placement.placedCharacterCount > 0);
+
+    // Editable INDD derivative assertions (Task #07)
+    assert(receipt.derivativeIndd.path.endsWith('.indd'));
+    assert(receipt.derivativeIndd.sha256.length === 64);
+    assert(receipt.derivativeIndd.sizeBytes > 0);
+    assert.equal(receipt.derivativeIndd.saved, true);
+
+    // Native PDF proof assertions (Task #08)
+    assert(receipt.pdfProof.path.endsWith('.pdf'));
+    assert(receipt.pdfProof.sha256.length === 64);
+    assert(receipt.pdfProof.sizeBytes > 0);
+    assert.equal(receipt.pdfProof.classification, 'native-produced-unreviewed');
+    assert.equal(receipt.pdfProof.exportPreset, '[High Quality Print]');
+    assert.equal(receipt.pdfProof.preflightSummary.hasOverset, false);
+
+    // Provenance digest
+    assert(receipt.provenanceDigest.length === 64);
+
+    // Source immutability check
+    const docxContentAfter = await readFile(sourceDocxPath);
+    assert.deepEqual(docxContentAfter, originalDocxContent);
+
+    // Lock file cleaned up
+    const lockExists = await readFile(path.join(tempDir, 'e2e-host.lock')).catch(() => null);
+    assert.equal(lockExists, null);
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Native Publishing Engine E2E: refuses execution if host has open user documents', async () => {
+  // Pre-seed host with an existing open document
+  const fakeUserDoc = { id: 999, name: 'SecretUnsavedUserWork.indd', saved: false, modified: true };
+  const host = createMockExtendScriptHost([fakeUserDoc]);
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-issue-2026',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(['uc29']),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+
+    await assert.rejects(
+      async () => {
+        await executeNativePublishingPipeline({
+          jobId: 'job-refusal-docs',
+          docxPath: sourceDocxPath,
+          targetStoryId: '401',
+          semanticContext,
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          options: {
+            workspaceRoot: tempDir,
+            runner: host.runDispatch,
+            durableLockOptions: {
+              lockFilePath: path.join(tempDir, 'e2e-host.lock'),
+            },
+          },
+        });
+      },
+      (err: any) => {
+        assert(err.message.includes('Refusing publish: Adobe InDesign host has 1 open document(s)'));
+        return true;
+      },
+    );
+
+    // Verify user document was not touched or closed
+    assert.equal(host.documents.length, 1);
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Native Publishing Engine E2E: refuses execution if host is in modal state', async () => {
+  const host = createMockExtendScriptHost([], true); // modalState = true
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-issue-2026',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(['uc29']),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+
+    await assert.rejects(
+      async () => {
+        await executeNativePublishingPipeline({
+          jobId: 'job-refusal-modal',
+          docxPath: sourceDocxPath,
+          targetStoryId: '401',
+          semanticContext,
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          options: {
+            workspaceRoot: tempDir,
+            runner: host.runDispatch,
+            durableLockOptions: {
+              lockFilePath: path.join(tempDir, 'e2e-host.lock'),
+            },
+          },
+        });
+      },
+      (err: any) => {
+        assert(err.message.includes('Adobe InDesign host is currently in a modal state'));
+        return true;
+      },
+    );
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Native Publishing Engine E2E: rejects orphan story (uc29) fail-closed', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-issue-2026',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(['uc29']), // uc29 is orphan!
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+
+    await assert.rejects(
+      async () => {
+        await executeNativePublishingPipeline({
+          jobId: 'job-orphan-reject',
+          docxPath: sourceDocxPath,
+          targetStoryId: 'uc29', // Target orphan!
+          semanticContext,
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          options: {
+            workspaceRoot: tempDir,
+            runner: host.runDispatch,
+            durableLockOptions: {
+              lockFilePath: path.join(tempDir, 'e2e-host.lock'),
+            },
+          },
+        });
+      },
+      (err: any) => {
+        assert(err.message.includes('YETIM_OYKU_HEDEFLENDI'));
+        return true;
+      },
+    );
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});

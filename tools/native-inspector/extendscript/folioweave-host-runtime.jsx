@@ -6,8 +6,8 @@
 // - FolioWeave Goal A PR #38 (synthetic fixture creator & A4 read-only inspector bounds and privacy rules)
 
 (function () {
-  var MAX_INPUT_CHARS = 16384;
-  var MAX_OUTPUT_CHARS = 262144;
+  var MAX_INPUT_CHARS = 524288;
+  var MAX_OUTPUT_CHARS = 524288;
   var MAX_ITEMS = 5000;
   var MAX_TOTAL_ITEMS = 8000;
   var MAX_TEXT = 256;
@@ -821,6 +821,273 @@
     };
   }
 
+  function handlePlaceDocxTargetStory(params, heartbeatPath) {
+    if (!params || typeof params !== "object") throw new Error("missing-place-docx-params");
+    if (getModalState()) throw new Error("host-in-modal-state");
+
+    var docs = app && app.documents;
+    if (!docs || docs.length === 0) throw new Error("no-documents-open");
+
+    var targetStoryId = params.targetStoryId;
+    if (!targetStoryId) throw new Error("missing-target-story-id");
+
+    var doc = docs.item(0);
+    if (params.expectedNativeDocumentId) {
+      if (numericId(doc.id) !== String(params.expectedNativeDocumentId)) {
+        throw new Error("document-id-mismatch");
+      }
+    }
+
+    var story = null;
+    var numericStoryId = Number(targetStoryId);
+    try {
+      if (isSafeInt(numericStoryId)) {
+        story = doc.stories.itemByID(numericStoryId);
+      }
+    } catch (_eStory) {}
+
+    if (!story || !story.isValid) {
+      for (var s = 0; s < doc.stories.length; s++) {
+        var stItem = doc.stories.item(s);
+        if (String(numericId(stItem.id)) === String(targetStoryId) || String(stItem.id) === String(targetStoryId)) {
+          story = stItem;
+          break;
+        }
+      }
+    }
+
+    if (!story || !story.isValid) {
+      throw new Error("target-story-not-found:" + targetStoryId);
+    }
+
+    var textContainers = story.textContainers;
+    if (!textContainers || textContainers.length === 0) {
+      throw new Error("target-story-is-orphan-or-unplaced:" + targetStoryId);
+    }
+
+    var blocks = params.blocks;
+    if (!isArray(blocks) || blocks.length === 0) {
+      throw new Error("missing-or-empty-blocks");
+    }
+
+    writeHeartbeat(heartbeatPath, "placing-docx-story", { targetStoryId: targetStoryId, blockCount: blocks.length });
+
+    withLiteralText(doc, function () {
+      story.contents = "";
+      for (var b = 0; b < blocks.length; b++) {
+        var block = blocks[b];
+        var blockText = typeof block.text === "string" ? block.text : "";
+        var insertionPoint = story.insertionPoints.item(-1);
+        if (b > 0) {
+          insertionPoint.contents = "\r" + blockText;
+        } else {
+          insertionPoint.contents = blockText;
+        }
+
+        if (block.styleName) {
+          try {
+            var pStyle = doc.paragraphStyles.itemByName(block.styleName);
+            if (pStyle && pStyle.isValid) {
+              story.paragraphs.item(-1).appliedParagraphStyle = pStyle;
+            }
+          } catch (_eStyle) {}
+        }
+      }
+    });
+
+    var readBackText = story.contents;
+    var overflows = Boolean(story.overflows === true);
+
+    return {
+      ok: true,
+      operation: "place-docx-target-story",
+      capturedAt: isoNow(),
+      documentId: numericId(doc.id),
+      targetStoryId: numericId(story.id),
+      characterCount: story.characters.length,
+      paragraphCount: story.paragraphs.length,
+      placedBlockCount: blocks.length,
+      overflows: overflows,
+      documentModified: doc.modified,
+      storyContents: readBackText
+    };
+  }
+
+  function handleSaveInddDerivative(params, heartbeatPath) {
+    if (!params || typeof params !== "object") throw new Error("missing-save-params");
+    var expectedOutputDir = params.expectedOutputDir || params.allowedFolder;
+    var expectedOutputPath = params.destinationPath || params.expectedOutputPath;
+
+    if (!expectedOutputPath || !expectedOutputDir) {
+      throw new Error("missing-output-path-or-dir");
+    }
+    if (!isWithinFolder(expectedOutputPath, expectedOutputDir)) {
+      throw new Error("output-path-outside-allowed-derivative-folder");
+    }
+
+    var docs = app && app.documents;
+    if (!docs || docs.length === 0) throw new Error("no-documents-open");
+    var doc = docs.item(0);
+
+    if (params.expectedNativeDocumentId) {
+      if (numericId(doc.id) !== String(params.expectedNativeDocumentId)) {
+        throw new Error("document-id-mismatch");
+      }
+    }
+
+    writeHeartbeat(heartbeatPath, "saving-indd-derivative", { path: expectedOutputPath });
+
+    var outFile = new File(expectedOutputPath);
+    doc.save(outFile);
+
+    if (doc.saved !== true || doc.modified !== false) {
+      throw new Error("derivative-save-failed-state-dirty");
+    }
+
+    var resolvedPaths = resolveDocumentFilePaths(doc);
+    return {
+      ok: true,
+      operation: "save-indd-derivative",
+      capturedAt: isoNow(),
+      documentId: numericId(doc.id),
+      savedPath: resolvedPaths.fullName || expectedOutputPath,
+      saved: doc.saved,
+      modified: doc.modified
+    };
+  }
+
+  function handleExportPdfProof(params, heartbeatPath) {
+    if (!params || typeof params !== "object") throw new Error("missing-export-pdf-params");
+    var expectedOutputDir = params.expectedOutputDir || params.allowedFolder;
+    var expectedOutputPath = params.destinationPath || params.expectedOutputPath;
+    var presetName = params.pdfExportPreset || "[High Quality Print]";
+
+    if (!expectedOutputPath || !expectedOutputDir) {
+      throw new Error("missing-pdf-path-or-dir");
+    }
+    if (!isWithinFolder(expectedOutputPath, expectedOutputDir)) {
+      throw new Error("pdf-output-path-outside-allowed-folder");
+    }
+
+    var docs = app && app.documents;
+    if (!docs || docs.length === 0) throw new Error("no-documents-open");
+    var doc = docs.item(0);
+
+    if (params.expectedNativeDocumentId) {
+      if (numericId(doc.id) !== String(params.expectedNativeDocumentId)) {
+        throw new Error("document-id-mismatch");
+      }
+    }
+
+    var preset = null;
+    try {
+      preset = app.pdfExportPresets.itemByName(presetName);
+    } catch (_ePreset) {}
+
+    if (!preset || !preset.isValid) {
+      if (app.pdfExportPresets && app.pdfExportPresets.length > 0) {
+        preset = app.pdfExportPresets.item(0);
+        presetName = preset.name;
+      } else {
+        throw new Error("pdf-export-preset-not-found:" + presetName);
+      }
+    }
+
+    writeHeartbeat(heartbeatPath, "exporting-pdf-proof", { preset: presetName, path: expectedOutputPath });
+
+    var pdfFile = new File(expectedOutputPath);
+    var format = (typeof ExportFormat !== "undefined" && ExportFormat.PDF_TYPE) ? ExportFormat.PDF_TYPE : 1952412773;
+    doc.exportFile(format, pdfFile, false, preset);
+
+    var oversetStories = [];
+    try {
+      for (var s = 0; s < doc.stories.length; s++) {
+        var st = doc.stories.item(s);
+        if (st.overflows === true) {
+          oversetStories.push(numericId(st.id));
+        }
+      }
+    } catch (_eSt) {}
+
+    var missingFonts = [];
+    var installedStatus = (typeof FontStatus !== "undefined" && FontStatus.INSTALLED) ? FontStatus.INSTALLED : 1718841198;
+    try {
+      for (var f = 0; f < doc.fonts.length; f++) {
+        var fnt = doc.fonts.item(f);
+        if (fnt.status !== installedStatus) {
+          missingFonts.push(boundedText(fnt.name));
+        }
+      }
+    } catch (_eFnt) {}
+
+    return {
+      ok: true,
+      operation: "export-pdf-proof",
+      capturedAt: isoNow(),
+      documentId: numericId(doc.id),
+      outputPath: fsPathOf(pdfFile) || expectedOutputPath,
+      pdfExportPreset: presetName,
+      preflightSummary: {
+        hasOverset: oversetStories.length > 0,
+        oversetStoryIds: oversetStories,
+        hasMissingFonts: missingFonts.length > 0,
+        missingFonts: missingFonts
+      }
+    };
+  }
+
+  function handleOpenTargetDocument(params) {
+    if (!params || typeof params !== "object") throw new Error("missing-open-params");
+    var filePath = params.filePath;
+    var allowedFolder = params.allowedFolder || params.expectedOutputDir;
+    if (allowedFolder && !isWithinFolder(filePath, allowedFolder)) {
+      throw new Error("open-refused-outside-allowed-folder");
+    }
+    var f = new File(filePath);
+    if (!f.exists) {
+      throw new Error("file-to-open-not-found:" + filePath);
+    }
+    var doc = app.open(f);
+    var paths = resolveDocumentFilePaths(doc);
+    return {
+      ok: true,
+      operation: "open-target-document",
+      capturedAt: isoNow(),
+      documentId: numericId(doc.id),
+      filePath: paths.fullName || paths.filePath
+    };
+  }
+
+  function handleCloseTargetDocument(params) {
+    if (!params || typeof params !== "object") throw new Error("missing-close-params");
+    var docs = app && app.documents;
+    if (!docs || docs.length === 0) {
+      return {
+        ok: true,
+        operation: "close-target-document",
+        capturedAt: isoNow(),
+        closedDocumentId: null,
+        remainingDocumentCount: 0
+      };
+    }
+    var doc = docs.item(0);
+    var id = numericId(doc && doc.id);
+    if (params.expectedNativeDocumentId) {
+      if (id !== String(params.expectedNativeDocumentId)) {
+        throw new Error("close-refused-document-id-mismatch");
+      }
+    }
+    var saveNo = (typeof SaveOptions !== "undefined" && SaveOptions.NO) ? SaveOptions.NO : 1852776494;
+    doc.close(saveNo);
+    return {
+      ok: true,
+      operation: "close-target-document",
+      capturedAt: isoNow(),
+      closedDocumentId: id,
+      remainingDocumentCount: app.documents.length
+    };
+  }
+
   function main() {
     if (typeof __FW_PARAMS_PATH !== "string" || typeof __FW_RESULT_PATH !== "string") {
       throw new Error("missing-ipc-file-globals");
@@ -839,6 +1106,11 @@
         if (op === "create-synthetic-fixture") return handleCreateSyntheticFixture(params, heartbeatPath);
         if (op === "inspect-target-document") return handleInspectTargetDocument(params);
         if (op === "close-synthetic-fixture") return handleCloseSyntheticFixture(params);
+        if (op === "place-docx-target-story") return handlePlaceDocxTargetStory(params, heartbeatPath);
+        if (op === "save-indd-derivative") return handleSaveInddDerivative(params, heartbeatPath);
+        if (op === "export-pdf-proof") return handleExportPdfProof(params, heartbeatPath);
+        if (op === "open-target-document") return handleOpenTargetDocument(params);
+        if (op === "close-target-document") return handleCloseTargetDocument(params);
         throw new Error("unsupported-operation:" + op);
       });
 

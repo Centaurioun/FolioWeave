@@ -1,0 +1,222 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  acquireDurableHostLock,
+  HostLockConflictError,
+  HostLockStateError,
+  isProcessRunning,
+  withDurableHostLock,
+  type HostLockPayload,
+} from '../packages/native-bridge/src/durable-host-lock.ts';
+
+test('Durable Host Lock: basic acquire, heartbeat, and release', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-test-'));
+  const lockFilePath = path.join(tempDir, 'test-host.lock');
+
+  try {
+    const handle = await acquireDurableHostLock('job-test-1', {
+      lockFilePath,
+      heartbeatIntervalMs: 0,
+    });
+
+    assert.equal(handle.state, 'reserved');
+    assert.equal(handle.payload.jobId, 'job-test-1');
+    assert.equal(handle.payload.pid, process.pid);
+
+    const onDiskRaw = await readFile(lockFilePath, 'utf8');
+    const onDisk = JSON.parse(onDiskRaw) as HostLockPayload;
+    assert.equal(onDisk.state, 'reserved');
+    assert.equal(onDisk.jobId, 'job-test-1');
+
+    await handle.heartbeat({ progress: 'step-1' });
+    const updatedRaw = await readFile(lockFilePath, 'utf8');
+    const updated = JSON.parse(updatedRaw) as HostLockPayload;
+    assert.equal((updated.details as any)?.progress, 'step-1');
+
+    await handle.release();
+    assert.equal(handle.isReleased, true);
+
+    const existsAfterRelease = await readFile(lockFilePath, 'utf8').catch(() => null);
+    assert.equal(existsAfterRelease, null);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: concurrent acquisition throws HostLockConflictError', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-test-'));
+  const lockFilePath = path.join(tempDir, 'test-host.lock');
+
+  try {
+    const handle1 = await acquireDurableHostLock('job-owner-1', {
+      lockFilePath,
+      heartbeatIntervalMs: 0,
+    });
+
+    await assert.rejects(
+      async () => {
+        await acquireDurableHostLock('job-competitor-2', {
+          lockFilePath,
+          heartbeatIntervalMs: 0,
+        });
+      },
+      (err: unknown) => {
+        assert(err instanceof HostLockConflictError);
+        assert.equal(err.existingLock.jobId, 'job-owner-1');
+        return true;
+      },
+    );
+
+    await handle1.release();
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: state machine transition validation', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-test-'));
+  const lockFilePath = path.join(tempDir, 'test-host.lock');
+
+  try {
+    const handle = await acquireDurableHostLock('job-state-test', {
+      lockFilePath,
+      heartbeatIntervalMs: 0,
+    });
+
+    // Valid: reserved -> dispatched
+    await handle.transitionState('dispatched');
+    assert.equal(handle.state, 'dispatched');
+
+    // Invalid: dispatched -> released is not allowed directly
+    await assert.rejects(
+      async () => {
+        await handle.transitionState('released');
+      },
+      (err: unknown) => {
+        assert(err instanceof HostLockStateError);
+        return true;
+      },
+    );
+
+    // Valid: dispatched -> response-received
+    await handle.transitionState('response-received');
+    assert.equal(handle.state, 'response-received');
+
+    // Valid: response-received -> released
+    await handle.release();
+    assert.equal(handle.isReleased, true);
+
+    // Invalid: cannot transition after release
+    await assert.rejects(
+      async () => {
+        await handle.transitionState('dispatched');
+      },
+      (err: unknown) => {
+        assert(err instanceof HostLockStateError);
+        return true;
+      },
+    );
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: unknown-outcome and reconciliation cycle', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-test-'));
+  const lockFilePath = path.join(tempDir, 'test-host.lock');
+
+  try {
+    const handle = await acquireDurableHostLock('job-fail-test', {
+      lockFilePath,
+      heartbeatIntervalMs: 0,
+    });
+
+    await handle.transitionState('dispatched');
+    await handle.transitionState('unknown-outcome', { reason: 'appleevent-timeout' });
+    assert.equal(handle.state, 'unknown-outcome');
+
+    await handle.transitionState('reconciliation-required');
+    assert.equal(handle.state, 'reconciliation-required');
+
+    await handle.transitionState('reconciled', { hostDocumentCount: 0 });
+    assert.equal(handle.state, 'reconciled');
+
+    await handle.release('reconciliation-clean');
+    assert.equal(handle.isReleased, true);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: stale lock reconciliation handler permits reclamation', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-test-'));
+  const lockFilePath = path.join(tempDir, 'test-host.lock');
+
+  try {
+    // Write a fake stale lock from a non-existent PID
+    const deadPid = 99999999;
+    const stalePayload: HostLockPayload = {
+      lockId: 'stale-lock-uuid',
+      pid: deadPid,
+      hostIdentity: 'Adobe InDesign 2026',
+      jobId: 'old-dead-job',
+      acquiredAt: new Date(Date.now() - 3600_000).toISOString(),
+      heartbeatAt: new Date(Date.now() - 3600_000).toISOString(),
+      state: 'reserved',
+    };
+    await writeFile(lockFilePath, JSON.stringify(stalePayload));
+
+    let reconcilerCalled = false;
+    const newHandle = await acquireDurableHostLock('new-job-reclaimed', {
+      lockFilePath,
+      heartbeatIntervalMs: 0,
+      reconcileStaleLock: async (existing) => {
+        reconcilerCalled = true;
+        assert.equal(existing.jobId, 'old-dead-job');
+        return true; // Host verified clean
+      },
+    });
+
+    assert.equal(reconcilerCalled, true);
+    assert.equal(newHandle.payload.jobId, 'new-job-reclaimed');
+    assert.equal(newHandle.payload.pid, process.pid);
+
+    await newHandle.release();
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: withDurableHostLock helper cleans up on success', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-test-'));
+  const lockFilePath = path.join(tempDir, 'test-host.lock');
+
+  try {
+    const result = await withDurableHostLock(
+      'job-wrapped',
+      async (lock) => {
+        assert.equal(lock.state, 'reserved');
+        await lock.transitionState('dispatched');
+        await lock.transitionState('response-received');
+        return 'success-value';
+      },
+      { lockFilePath, heartbeatIntervalMs: 0 },
+    );
+
+    assert.equal(result, 'success-value');
+    const lockExists = await readFile(lockFilePath, 'utf8').catch(() => null);
+    assert.equal(lockExists, null);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: isProcessRunning checks valid and dead PIDs', () => {
+  assert.equal(isProcessRunning(process.pid), true);
+  assert.equal(isProcessRunning(-1), false);
+  assert.equal(isProcessRunning(0), false);
+  assert.equal(isProcessRunning(99999999), false);
+});
