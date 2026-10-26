@@ -7,7 +7,7 @@
 
 ## 26.10.2026 — Güncel tikli ağaç: PR #38 merge sonrası (önceki tarihli özetlerin yerine geçer)
 
-**Ana görev sayısı:** **6/68 doğrulandı**, **62/68 açık** (31 kısmi, 31 yapılmadı/kanıtlanmadı).
+**Ana görev sayısı:** **6/68 doğrulandı**, **62/68 açık** (32 kısmi, 30 yapılmadı/kanıtlanmadı).
 Bu özet, aşağıdaki önceki **5/68** ve eski native **NOT VERIFIED** ifadelerini tarihî durum olarak günceller; eski raporlar silinmemiştir.
 
 - [x] **#02 — Salt okunur native Story/TextFrame/sayfa/stil denetçisi:** [PR #38](https://github.com/Centaurioun/FolioWeave/pull/38) squash-merged (`main@bcd9e90`); InDesign 2026 ile **iki gerçek sentetik INDD** oluşturma/kaydetme/metadata doğrulama, 66 kayıt, bağımsız ön/son hash, strict kontrat PASS. Kapanış **yalnızca sentetik fixture** kapsamındadır.
@@ -97,7 +97,7 @@ Bu özet, aşağıdaki önceki **5/68** ve eski native **NOT VERIFIED** ifadeler
 > Gerçek native bağlantı, belge kimliği ve düzenlenebilir çıktı
 
 - [ ] **#01 · P0 · S A** — Üretilen IDML türevini gerçek InDesign’da açıp uyumluluğunu doğrula  
-  - Kapanış kanıtı: Açılış sonucu, uyarılar ve kaynak/türev SHA kayıtlı. (Şimdiki durum: yapılmadı/kanıtlanmadı)
+  - Kapanış kanıtı: Açılış sonucu, uyarılar ve kaynak/türev SHA kayıtlı. (Şimdiki durum: kısmi — tek-değişkenli sentetik IDML türevi açıldı, üretilmiş ZIP ve gerçek sayı uyumluluğu kanıtlanmadı)
 - [x] **#02 · P0 · S D:#1 A** — Salt okunur native Story, TextFrame, sayfa ve stil denetçisi  
   - Kapanış kanıtı: Belge kimliği doğrulanmış native metadata JSON çıktısı. (Şimdiki durum: doğrulandı — sentetik INDD kapsamı; gerçek dergi akışı ayrıca açık)
 - [ ] **#03 · P0 · S D:#1,#2 A** — Kapsamı sınırlandırılmış UXP/ExtendScript köprüsünün gerçek host testi  
@@ -238,7 +238,7 @@ Bu özet, aşağıdaki önceki **5/68** ve eski native **NOT VERIFIED** ifadeler
 - [ ] **#53 · P2 · P D:#52,#19 C** — AI arketip puanlarını tasarımcı kararıyla kıyasla  
   - Kapanış kanıtı: Model vs deterministik baseline karşılaştırması. (Şimdiki durum: yapılmadı/kanıtlanmadı)
 - [ ] **#54 · P2 · P** — MCP sunucusuyla mevcut servisleri araç olarak sun  
-  - Kapanış kanıtı: Resmi SDK, şemalı araçlar ve doğrulanmış local istemci. (Şimdiki durum: yapılmadı/kanıtlanmadı)
+  - Kapanış kanıtı: Resmi SDK, şemalı araçlar ve doğrulanmış local istemci. (Şimdiki durum: kısmi — PR #37 STDIO read-only SDK testi var; PR henüz merge edilmedi)
 - [ ] **#55 · P2 · S D:#54** — Codex/Claude/Antigravity ile yerel MCP iş akışı  
   - Kapanış kanıtı: İstemci proje inceler, plan önerir, onay ister. (Şimdiki durum: yapılmadı/kanıtlanmadı)
 - [ ] **#56 · P2 · S D:#54** — MCP capability allowlist ve onaylı export kapıları  
