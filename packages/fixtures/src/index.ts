@@ -137,6 +137,7 @@ ${paddingComment}
     zip.file(
       'designmap.xml',
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<?aid style="50" type="document" readerVersion="6.0" featureSet="257"?>
 <Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0" Self="d">
   <Layer Self="u_layer_main" Name="FolioWeave Synthetic" Visible="true" Locked="false" Printable="true"/>
   <idPkg:Graphic src="Resources/Graphic.xml"/>

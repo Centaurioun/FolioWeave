@@ -53,6 +53,18 @@ test('minimal-valid synthetic IDML places an uncompressed mimetype entry first',
   assert.equal(bytes.toString('utf8', contentOffset, contentOffset + uncompressedSize), 'application/vnd.adobe.indesign-idml-package');
 });
 
+test('minimal-valid synthetic IDML includes the Adobe IDML package aid processing instruction', async () => {
+  const zip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('minimal-valid'));
+  const designmapEntry = zip.file('designmap.xml');
+  assert.ok(designmapEntry);
+
+  const designmap = await designmapEntry.async('string');
+  assert.ok(
+    designmap.startsWith('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<?aid style="50" type="document" readerVersion="6.0" featureSet="257"?>\n'),
+    'designmap must place the exact Adobe aid processing instruction after the XML declaration',
+  );
+});
+
 test('minimal-valid synthetic IDML declares every character style applied by its story', async () => {
   const zip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('minimal-valid'));
   const storyEntry = zip.file('Stories/Story_u201.xml');
