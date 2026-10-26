@@ -2,8 +2,29 @@
 
 > 25.10.2026 · Referans: `main@ab1cde5c8a04a6f3031b06d4a31882d434ed946a` · PR #15 squash merge sonrası.
 
-> Not: `[x]` yalnızca mevcut görevin kapanış kabul ölçütüne göre doğrulanan işleri ifade eder. Bu güncellemede 68 ana görevden 5'i kanıtlı tamamlanmıştır (gerisi açık/kısmi). **P:** paralel uygun; **S:** seri; **D:#** ön koşul; **A:** ayrı kullanıcı yetkisi; **C:** kanıt/ürün gereksinimi varsa.
+> Not: `[x]` yalnızca mevcut görevin kapanış kabul ölçütüne göre doğrulanan işleri ifade eder. **26.10.2026 güncel durum: 68 ana görevden 6'sı kanıtlı tamamlandı (62 açık/kısmi); #02 yalnızca sentetik fixture kapsamında kapanmıştır.** **P:** paralel uygun; **S:** seri; **D:#** ön koşul; **A:** ayrı kullanıcı yetkisi; **C:** kanıt/ürün gereksinimi varsa.
 
+
+## 26.10.2026 — Güncel tikli ağaç: PR #38 merge sonrası (önceki tarihli özetlerin yerine geçer)
+
+**Ana görev sayısı:** **6/68 doğrulandı**, **62/68 açık** (31 kısmi, 31 yapılmadı/kanıtlanmadı).
+Bu özet, aşağıdaki önceki **5/68** ve eski native **NOT VERIFIED** ifadelerini tarihî durum olarak günceller; eski raporlar silinmemiştir.
+
+- [x] **#02 — Salt okunur native Story/TextFrame/sayfa/stil denetçisi:** [PR #38](https://github.com/Centaurioun/FolioWeave/pull/38) squash-merged (`main@bcd9e90`); InDesign 2026 ile **iki gerçek sentetik INDD** oluşturma/kaydetme/metadata doğrulama, 66 kayıt, bağımsız ön/son hash, strict kontrat PASS. Kapanış **yalnızca sentetik fixture** kapsamındadır.
+- [ ] **#01 — Üretilmiş IDML uyumluluğu:** sentetik tek-değişkenli türev InDesign'da açıldı; tam üretilen ZIP baytlarının ayrı açılması ve gerçek dergi uyumluluğu **kısmi**.
+- [ ] **#03 — Native host köprüsü:** panelsiz AppleEvent/ExtendScript gerçek hostta çalıştı; canlı çoklu belge/wrong-target ve geniş native mutasyon kapsamı hâlâ **kısmi**.
+- [ ] **#04–#05 — Hibrit Nutria/Zach/Audit seçimi:** bağımsız kod araştırmaları yapıldı; ortak host koşullarında eş ölçümlü pilot ve kabul edilmiş backend ADR **açık**. Argon'un hibrit görüşü kabul edilmiş uygulama sayılmıyor.
+- [ ] **#06–#09 — DOCX yerleştirme, editlenebilir gerçek sayı INDD, PDF prova, native kurtarma:** gerçek yayın akışında **açık**. #09 kısmen hazır.
+- [ ] **#23–#26/#28 — DOCX karmaşık içerik hazırlığı:** [PR #39](https://github.com/Centaurioun/FolioWeave/pull/39) kodu hazır fakat **açık/merge edilmemiş** ve native round-trip yapılmadı.
+- [ ] **#31 — Makale sınıflandırması:** [PR #34](https://github.com/Centaurioun/FolioWeave/pull/34) açık, **kısmi**.
+- [ ] **#50/#51 — Recovery UI ve tarayıcı E2E:** [PR #36](https://github.com/Centaurioun/FolioWeave/pull/36) açık; ana görev kabulü **kısmi**.
+- [ ] **#54 — FolioWeave servislerini MCP olarak sunma:** [PR #37](https://github.com/Centaurioun/FolioWeave/pull/37) açılmış, iki read-only STDIO araç doğrulanmış; merge edilmedi, **kısmi**.
+- [ ] **#56 — MCP yetki katmanı:** [PR #33](https://github.com/Centaurioun/FolioWeave/pull/33) Draft, native salt-okunur alt küme; tam katalog politikası tamamlanmadı.
+- [ ] **#59–#61 — Native eşzamanlılık, yedekleme ve AI gizliliği:** [PR #35](https://github.com/Centaurioun/FolioWeave/pull/35) açık, testli altyapı var; ana görevler **kısmi**; native host-lock acceptance ve platform encryption/retention sınırları açık.
+- [x] **Önceden kapanan ana görevler:** #10 [PR #18](https://github.com/Centaurioun/FolioWeave/pull/18), #27 [PR #20](https://github.com/Centaurioun/FolioWeave/pull/20), #58/#62/#63 [PR #19](https://github.com/Centaurioun/FolioWeave/pull/19) ve [PR #24](https://github.com/Centaurioun/FolioWeave/pull/24).
+- **Diğer açık PR:** [#10](https://github.com/Centaurioun/FolioWeave/pull/10) eski Story-binding onay değişikliği; mevcut `main` ile çakışmalı, görev kapanışı sayılmıyor.
+
+**Kanıt sınırı:** Başarılı CI, sentetik test veya PR'ın açılmış olması native dergi yerleştirme/baskı kabulü değildir. PR #33 üzerindeki bu dosyalar henüz `main` dalında değildir. Güncel kaynak `main@bcd9e90`, çalışma ağacı `integration/nutria-mcp-gateway-2026-10-25` dalında tutulur.
 
 ## PR #33 — 26.10.2026 kanıtlı MCP ara durum
 
@@ -70,15 +91,15 @@
 - [x] **BASE-3** Tek issue için çoklu Story IDML kompozisyonu — PR #15
 - [x] **BASE-4** Yapısal QC, deterministik ZIP ve crash-recovery — PR #15, 281/281 test
 
-## Geliştirme ağacı (68 ana görev — 5 tamamlandı, 63 açık/kısmi)
+## Geliştirme ağacı (68 ana görev — 6 tamamlandı, 62 açık/kısmi)
 
 ### A. Adobe InDesign entegrasyonu (9 görev)
 > Gerçek native bağlantı, belge kimliği ve düzenlenebilir çıktı
 
 - [ ] **#01 · P0 · S A** — Üretilen IDML türevini gerçek InDesign’da açıp uyumluluğunu doğrula  
   - Kapanış kanıtı: Açılış sonucu, uyarılar ve kaynak/türev SHA kayıtlı. (Şimdiki durum: yapılmadı/kanıtlanmadı)
-- [ ] **#02 · P0 · S D:#1 A** — Salt okunur native Story, TextFrame, sayfa ve stil denetçisi  
-  - Kapanış kanıtı: Belge kimliği doğrulanmış native metadata JSON çıktısı. (Şimdiki durum: kısmi)
+- [x] **#02 · P0 · S D:#1 A** — Salt okunur native Story, TextFrame, sayfa ve stil denetçisi  
+  - Kapanış kanıtı: Belge kimliği doğrulanmış native metadata JSON çıktısı. (Şimdiki durum: doğrulandı — sentetik INDD kapsamı; gerçek dergi akışı ayrıca açık)
 - [ ] **#03 · P0 · S D:#1,#2 A** — Kapsamı sınırlandırılmış UXP/ExtendScript köprüsünün gerçek host testi  
   - Kapanış kanıtı: Yanlış hedef reddi ve kaynak değişmezliği gösterilmiş. (Şimdiki durum: kısmi)
 - [ ] **#04 · P1 · S D:#2,#3 A** — Nutria, Zach ve özel adapter için eş koşullu native pilot  
