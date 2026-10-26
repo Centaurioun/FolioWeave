@@ -53,6 +53,27 @@ test('Durable Host Lock: workspace roots still resolve to one machine-wide path'
   assert.equal(resolveDefaultLockFilePath('/tmp/worktree-two'), resolveMachineWideLockFilePath());
 });
 
+test('Durable Host Lock: configured environment path is canonical across workspaces and acquisition', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-configured-'));
+  const configuredPath = path.join(tempDir, 'canonical-machine.lock');
+  const previous = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = configuredPath;
+  try {
+    assert.equal(resolveMachineWideLockFilePath(), configuredPath);
+    assert.equal(resolveDefaultLockFilePath('/tmp/worktree-one'), configuredPath);
+    assert.equal(resolveDefaultLockFilePath('/tmp/worktree-two'), configuredPath);
+    const handle = await acquireDurableHostLock('configured-path-job', {
+      workspaceRoot: '/tmp/worktree-one', heartbeatIntervalMs: 0,
+    });
+    assert.equal(handle.lockFilePath, configuredPath);
+    await handle.release();
+  } finally {
+    if (previous === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = previous;
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
 test('Durable Host Lock: uncertain dispatched outcome cannot be released', async () => {
   const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-uncertain-'));
   const lockFilePath = path.join(tempDir, 'host.lock');
@@ -207,6 +228,35 @@ test('Durable Host Lock: stale lock reconciliation handler permits reclamation',
     assert.equal(newHandle.payload.pid, process.pid);
 
     await newHandle.release();
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: stale callback cannot erase uncertain durable barriers', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-callback-barrier-'));
+  try {
+    for (const state of ['dispatched', 'unknown-outcome', 'reconciliation-required'] as const) {
+      const lockFilePath = path.join(tempDir, `${state}.lock`);
+      const payload: HostLockPayload = {
+        lockId: `stale-${state}`, pid: 99999999, worktreePath: tempDir,
+        sessionId: `session-${state}`, hostIdentity: 'Adobe InDesign 2026',
+        jobId: `job-${state}`, acquiredAt: new Date(Date.now() - 3_600_000).toISOString(),
+        heartbeatAt: new Date(Date.now() - 3_600_000).toISOString(), state,
+      };
+      await writeFile(lockFilePath, JSON.stringify(payload));
+      let callbackCalled = false;
+      await assert.rejects(acquireDurableHostLock('new-job', {
+        lockFilePath, heartbeatIntervalMs: 0,
+        reconcileStaleLock: async () => { callbackCalled = true; return true; },
+      }), (err: unknown) => {
+        assert(err instanceof HostLockConflictError);
+        assert.equal(err.existingLock.state, state);
+        return true;
+      });
+      assert.equal(callbackCalled, false, `callback must not run for ${state}`);
+      assert.equal(JSON.parse(await readFile(lockFilePath, 'utf8')).jobId, payload.jobId);
+    }
   } finally {
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }

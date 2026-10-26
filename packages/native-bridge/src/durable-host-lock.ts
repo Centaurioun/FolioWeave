@@ -276,6 +276,17 @@ export async function acquireDurableHostLock(
       );
     }
 
+    // A callback returning true is not proof that the durable job record was
+    // independently reconciled. Never let it erase a dispatched/ambiguous
+    // reservation; recovery barriers require separate verified reconciliation.
+    if (existingPayload.state === 'dispatched' || existingPayload.state === 'unknown-outcome' ||
+        existingPayload.state === 'reconciliation-required') {
+      throw new HostLockConflictError(
+        `Stale host lock retained by durable recovery barrier (job: ${existingPayload.jobId}, state: ${existingPayload.state}); caller callbacks cannot clear uncertain outcomes, explicit reconciliation is required.`,
+        existingPayload,
+      );
+    }
+
     // Stale lock detected: requires reconciliation
     if (options?.reconcileStaleLock) {
       const reconciled = await options.reconcileStaleLock(existingPayload);
