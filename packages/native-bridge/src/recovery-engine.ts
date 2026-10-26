@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import {
   DEFAULT_WORKSPACE_ROOT,
@@ -62,6 +62,16 @@ export interface ReconciliationOptions {
   readonly runDir?: string;
   /** Test/operator override. Production uses the configured machine-wide path. */
   readonly lockFilePath?: string;
+  /** Explicit local-operator attestation that the old InDesign session was manually quit and relaunched. */
+  readonly operatorQuiescence?: {
+    readonly jobId: string;
+    readonly lockId: string;
+    readonly operatorId: string;
+    readonly method: 'manual-quit-and-relaunch';
+    readonly confirmedAt: string;
+    readonly hostName: string;
+    readonly hostVersion: string;
+  };
 }
 
 export interface ReconciliationOutcome {
@@ -69,6 +79,62 @@ export interface ReconciliationOutcome {
   readonly status: 'reconciled-success' | 'reconciled-failure-cleaned' | 'reconciliation-blocked';
   readonly canReclaimLock: boolean;
   readonly details: Record<string, unknown>;
+}
+
+interface ArtifactObservation {
+  readonly path: string;
+  readonly present: boolean;
+  readonly sha256?: string;
+  readonly sizeBytes?: number;
+}
+
+function sealReconciliationDetails(details: Record<string, unknown>): Record<string, unknown> {
+  return { ...details, evidenceDigest: createHash('sha256').update(JSON.stringify(details), 'utf8').digest('hex') };
+}
+
+function validReconciliationDigest(details: Record<string, unknown>): boolean {
+  const { evidenceDigest, ...body } = details;
+  return typeof evidenceDigest === 'string' && /^[a-f0-9]{64}$/.test(evidenceDigest) &&
+    createHash('sha256').update(JSON.stringify(body), 'utf8').digest('hex') === evidenceDigest;
+}
+
+async function observeArtifact(filePath: string): Promise<ArtifactObservation> {
+  try {
+    const digest = await verifyAndHashRegularFile(filePath);
+    return { path: digest.canonicalPath, present: true, sha256: digest.sha256, sizeBytes: digest.sizeBytes };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { path: path.resolve(filePath), present: false };
+    }
+    throw error;
+  }
+}
+
+async function readMatchingStoppedLock(lockFilePath: string, jobId: string, lockId: string): Promise<HostLockPayload> {
+  const before = await lstat(lockFilePath).catch(() => null);
+  if (!before?.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
+    throw new Error('HOST_LOCK_IDENTITY_MISMATCH: expected regular single-link host lock is missing or unsafe');
+  }
+  const handle = await open(lockFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  let payload: HostLockPayload;
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== 1) {
+      throw new Error('HOST_LOCK_IDENTITY_MISMATCH: lock file changed while being read');
+    }
+    payload = JSON.parse(await handle.readFile('utf8')) as HostLockPayload;
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error('HOST_LOCK_EVIDENCE_CORRUPT: lock payload is not valid JSON');
+    throw error;
+  } finally {
+    await handle.close();
+  }
+  if (!payload || typeof payload !== 'object' || !Number.isSafeInteger(payload.pid) || payload.pid <= 0 || payload.jobId !== jobId || payload.lockId !== lockId ||
+      !Number.isFinite(Date.parse(payload.acquiredAt)) || !Number.isFinite(Date.parse(payload.heartbeatAt))) {
+    throw new Error('HOST_LOCK_IDENTITY_MISMATCH: lock payload does not match the requested job and lock');
+  }
+  if (isProcessRunning(payload.pid)) throw new Error('HOST_LOCK_OWNER_STILL_RUNNING: original lock owner is active or its PID was reused');
+  return payload;
 }
 
 export class DurableRecoveryStore {
@@ -95,7 +161,13 @@ export class DurableRecoveryStore {
     await mkdir(this.storeDir, { recursive: true, mode: 0o700 });
     const filePath = this.getJobFilePath(jobId);
     let record: DurableJobRecord | null = await this.getJobRecord(jobId);
+    const creatingRecord = record === null;
+    if (state === 'PENDING' && record) throw new Error('NATIVE_JOB_REPLAY_REFUSED: a durable job record already exists for this job ID');
     const now = new Date().toISOString();
+    if (state === 'RECONCILED' && metadata?.details) {
+      const { evidenceDigest: _oldDigest, ...detailsWithoutDigest } = metadata.details;
+      metadata = { ...metadata, details: sealReconciliationDetails({ ...detailsWithoutDigest, reconciledAt: now }) };
+    }
 
     const transition: JobStateTransition = {
       state,
@@ -163,7 +235,22 @@ export class DurableRecoveryStore {
     } finally {
       await handle.close();
     }
-    await rename(tempPath, filePath);
+    if (creatingRecord) {
+      try {
+        await link(tempPath, filePath);
+        await unlink(tempPath);
+      } catch (error) {
+        await unlink(tempPath).catch(() => undefined);
+        if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') {
+          throw new Error('NATIVE_JOB_REPLAY_REFUSED: another durable record already claimed this job ID');
+        }
+        throw error;
+      }
+    } else {
+      await rename(tempPath, filePath);
+    }
+    const directory = await open(this.storeDir, fsConstants.O_RDONLY);
+    try { await directory.sync(); } finally { await directory.close(); }
     return record;
   }
 
@@ -215,13 +302,52 @@ export async function reconcileJob(
 ): Promise<ReconciliationOutcome> {
   const store = options?.recoveryStore ?? new DurableRecoveryStore();
   const jobRecord = await store.getJobRecord(jobId);
-  if (!jobRecord?.barrierActive || !jobRecord.hostLockId) {
+  if (!jobRecord?.hostLockId || !['PENDING', 'ACQUIRED', 'EXECUTING', 'COMPLETED', 'UNKNOWN_RECOVERY_BARRIER'].includes(jobRecord.state)) {
     return {
       jobId,
       status: 'reconciliation-blocked',
       canReclaimLock: false,
-      details: { reason: 'No active durable barrier bound to an original host lock identity exists.' },
+      details: { reason: 'No supported durable job state bound to an original host lock identity exists.' },
     };
+  }
+
+  const lockFilePath = options?.lockFilePath ?? resolveMachineWideLockFilePath();
+  let lockPayload: HostLockPayload;
+  try {
+    lockPayload = await readMatchingStoppedLock(lockFilePath, jobId, jobRecord.hostLockId);
+  } catch (error) {
+    return { jobId, status: 'reconciliation-blocked', canReclaimLock: false, details: { reason: String(error) } };
+  }
+  const dispatchStarted = jobRecord.transitions.some((transition) => transition.state === 'EXECUTING');
+  const preDispatch = !dispatchStarted && ['PENDING', 'ACQUIRED'].includes(jobRecord.state) && lockPayload.state === 'reserved';
+
+  if (preDispatch) {
+    const artifactObservations: ArtifactObservation[] = [];
+    try {
+      for (const outputPath of [jobRecord.workingInddPath, jobRecord.destinationInddPath, jobRecord.destinationPdfPath,
+        jobRecord.runDir ? path.join(jobRecord.runDir, 'manifest.json') : undefined]
+        .filter((value): value is string => !!value).filter((value, index, values) => values.indexOf(value) === index)) {
+        artifactObservations.push(await observeArtifact(outputPath));
+      }
+    } catch (error) {
+      return { jobId, status: 'reconciliation-blocked', canReclaimLock: false,
+        details: { reason: `Pre-dispatch output evidence is unsafe or unreadable: ${String(error)}` } };
+    }
+    const details = {
+      outcome: 'failure-cleaned', lockId: jobRecord.hostLockId,
+      dispatchEvidence: 'durable-state-before-EXECUTING-and-reserved-lock',
+      artifactObservations,
+    };
+    await store.recordTransition(jobId, 'RECONCILED', { details: sealReconciliationDetails(details) });
+    return { jobId, status: 'reconciled-failure-cleaned', canReclaimLock: true, details };
+  }
+
+  const allowedDispatchedLockStates = ['dispatched', 'unknown-outcome', 'reconciliation-required', 'response-received', 'reconciled', 'released'];
+  if (!dispatchStarted || !allowedDispatchedLockStates.includes(lockPayload.state) ||
+      (jobRecord.state === 'UNKNOWN_RECOVERY_BARRIER' && !jobRecord.barrierActive) ||
+      (!jobRecord.barrierActive && !['EXECUTING', 'COMPLETED'].includes(jobRecord.state))) {
+    return { jobId, status: 'reconciliation-blocked', canReclaimLock: false,
+      details: { reason: 'Dispatch or an active recovery barrier is not durably established.' } };
   }
 
   // 1. Inspect on-disk artifacts
@@ -229,11 +355,42 @@ export async function reconcileJob(
   let pdfValid = false;
   let manifestValid = false;
   const artifactDetails: Record<string, unknown> = {};
+  const effectiveRunDir = jobRecord?.runDir ?? options?.runDir;
+  const manifestPath = effectiveRunDir ? path.join(effectiveRunDir, 'manifest.json') : undefined;
+  let manifestInddSha256: string | undefined;
+  let manifestPdfSha256: string | undefined;
+  if (effectiveRunDir) {
+    try {
+      const manifestFile = await verifyAndHashRegularFile(manifestPath!);
+      const raw = await readFile(manifestFile.canonicalPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      const receipt = parsed?.receipt;
+      manifestInddSha256 = receipt?.derivativeIndd?.sha256;
+      manifestPdfSha256 = receipt?.pdfProof?.sha256;
+      manifestValid = parsed?.status === 'native-publishing-complete' && receipt?.jobId === jobRecord.jobId &&
+        receipt?.runId === jobRecord.runId && receipt?.sourceDocx?.sha256 === jobRecord.docxSha256 &&
+        /^[a-f0-9]{64}$/i.test(manifestInddSha256 ?? '') && /^[a-f0-9]{64}$/i.test(manifestPdfSha256 ?? '') &&
+        (!jobRecord.expectedInddSha256 || manifestInddSha256 === jobRecord.expectedInddSha256) &&
+        (!jobRecord.expectedPdfSha256 || manifestPdfSha256 === jobRecord.expectedPdfSha256) &&
+        /^[a-f0-9]{64}$/i.test(receipt?.provenanceDigest ?? '');
+      artifactDetails.manifestStatus = parsed?.status;
+      artifactDetails.manifestSha256 = manifestFile.sha256;
+      artifactDetails.manifestJobId = receipt?.jobId;
+      artifactDetails.manifestRunId = receipt?.runId;
+      artifactDetails.manifestSourceSha256 = receipt?.sourceDocx?.sha256;
+      artifactDetails.manifestInddSha256 = manifestInddSha256;
+      artifactDetails.manifestPdfSha256 = manifestPdfSha256;
+    } catch {
+      manifestValid = false;
+    }
+  }
 
-  if (jobRecord?.destinationInddPath) {
+  const expectedInddSha256 = jobRecord.expectedInddSha256 ?? manifestInddSha256;
+  const expectedPdfSha256 = jobRecord.expectedPdfSha256 ?? manifestPdfSha256;
+  if (jobRecord.destinationInddPath) {
     try {
       const inddStat = await verifyAndHashRegularFile(jobRecord.destinationInddPath);
-      inddValid = inddStat.sizeBytes > 0 && !!jobRecord?.expectedInddSha256 && inddStat.sha256 === jobRecord.expectedInddSha256;
+      inddValid = inddStat.sizeBytes > 0 && !!expectedInddSha256 && inddStat.sha256 === expectedInddSha256;
       artifactDetails.inddSha256 = inddStat.sha256;
       artifactDetails.inddSizeBytes = inddStat.sizeBytes;
     } catch {
@@ -241,10 +398,10 @@ export async function reconcileJob(
     }
   }
 
-  if (jobRecord?.destinationPdfPath) {
+  if (jobRecord.destinationPdfPath) {
     try {
       const pdfStat = await verifyAndHashRegularFile(jobRecord.destinationPdfPath);
-      pdfValid = pdfStat.sizeBytes > 0 && !!jobRecord?.expectedPdfSha256 && pdfStat.sha256 === jobRecord.expectedPdfSha256;
+      pdfValid = pdfStat.sizeBytes > 0 && !!expectedPdfSha256 && pdfStat.sha256 === expectedPdfSha256;
       artifactDetails.pdfSha256 = pdfStat.sha256;
       artifactDetails.pdfSizeBytes = pdfStat.sizeBytes;
     } catch {
@@ -252,23 +409,11 @@ export async function reconcileJob(
     }
   }
 
-  const effectiveRunDir = jobRecord?.runDir ?? options?.runDir;
-  if (effectiveRunDir) {
-    const manifestPath = path.join(effectiveRunDir, 'manifest.json');
-    try {
-      const raw = await readFile(manifestPath, 'utf8');
-      const parsed = JSON.parse(raw);
-      manifestValid = parsed?.status === 'native-publishing-complete';
-      artifactDetails.manifestStatus = parsed?.status;
-    } catch {
-      manifestValid = false;
-    }
-  }
-
   // 2. Inspect InDesign host state if runner provided
   let hostClean = false;
   let foreignDocsPresent = false;
   let hostObservation: Record<string, unknown> | undefined;
+  const successEvidenceAvailable = inddValid && pdfValid && manifestValid;
   if (options?.runner) {
     try {
       const preflight = await options.runner({
@@ -291,7 +436,7 @@ export async function reconcileJob(
       if (count === 0) {
         hostClean = true;
         hostObservation = { name: host.name, version: host.version, modalState: false, initialDocumentCount: 0, finalDocumentCount: 0, clean: true };
-      } else if (jobRecord?.nativeDocId && count === 1) {
+      } else if (successEvidenceAvailable && jobRecord?.nativeDocId && count === 1) {
         // Exactly one document open: attempt safe close if it matches our target
         try {
           const closeReceipt = await safeCloseTargetDocument({
@@ -331,15 +476,14 @@ export async function reconcileJob(
     };
   }
 
-  if (!options?.runner || !hostClean || !jobRecord?.expectedInddSha256 || !jobRecord.expectedPdfSha256 || !inddValid || !pdfValid) {
+  if (!options?.runner || !hostClean) {
     return {
       jobId,
       status: 'reconciliation-blocked',
       canReclaimLock: false,
       details: {
-        reason: !options?.runner ? 'InDesign host was not observed; offline assessment cannot release the recovery barrier.'
-          : !hostClean ? 'InDesign host state could not be verified cleanly.'
-            : 'Expected artifact digests are absent or do not match observed artifact bytes.',
+        reason: !options?.runner ? 'InDesign host was not observed; recovery cannot clear a post-dispatch barrier.'
+          : 'InDesign host state could not be verified cleanly.',
         artifactDetails,
       },
     };
@@ -355,21 +499,47 @@ export async function reconcileJob(
       hostObservation,
       artifactDetails,
     };
-    await store.recordTransition(jobId, 'RECONCILED', {
-      details: reconciliationEvidence,
-    });
+    const sealedEvidence = sealReconciliationDetails(reconciliationEvidence);
+    await store.recordTransition(jobId, 'RECONCILED', { details: sealedEvidence });
 
     return {
       jobId,
       status: 'reconciled-success',
       canReclaimLock: true,
-      details: {
-        outcome: 'success-confirmed',
-        lockId: jobRecord.hostLockId,
-        hostObservation,
-        artifactDetails,
-      },
+        details: sealedEvidence,
     };
+  }
+
+  const operatorProof = options?.operatorQuiescence;
+  const confirmationTime = Date.parse(operatorProof?.confirmedAt ?? '');
+  const matchingOperatorProof = !!operatorProof && operatorProof.jobId === jobId &&
+    operatorProof.lockId === jobRecord.hostLockId && typeof operatorProof.operatorId === 'string' && !!operatorProof.operatorId.trim() &&
+    operatorProof.method === 'manual-quit-and-relaunch' && typeof operatorProof.hostName === 'string' && !!operatorProof.hostName &&
+    typeof operatorProof.hostVersion === 'string' && !!operatorProof.hostVersion && Number.isFinite(confirmationTime) &&
+    confirmationTime <= Date.now() && Date.now() - confirmationTime <= 5 * 60_000;
+  const executingTransition = jobRecord.transitions.find((transition) => transition.state === 'EXECUTING');
+  const originalHost = (executingTransition?.details?.host ?? {}) as { name?: string; version?: string };
+  if (matchingOperatorProof && hostClean && hostObservation?.initialDocumentCount === 0 &&
+      !foreignDocsPresent && !successConfirmed && originalHost.name === operatorProof.hostName &&
+      originalHost.version === operatorProof.hostVersion && hostObservation.name === operatorProof.hostName &&
+      hostObservation.version === operatorProof.hostVersion) {
+    const artifactObservations: ArtifactObservation[] = [];
+    try {
+      for (const outputPath of [jobRecord.workingInddPath, jobRecord.destinationInddPath, jobRecord.destinationPdfPath, manifestPath]
+        .filter((value): value is string => !!value).filter((value, index, values) => values.indexOf(value) === index)) {
+        artifactObservations.push(await observeArtifact(outputPath));
+      }
+    } catch (error) {
+      return { jobId, status: 'reconciliation-blocked', canReclaimLock: false,
+        details: { reason: `Output evidence is unsafe or unreadable: ${String(error)}`, artifactDetails } };
+    }
+    const details = {
+      outcome: 'failure-cleaned', lockId: jobRecord.hostLockId, hostObservation,
+      operatorQuiescence: { ...operatorProof }, artifactObservations,
+      artifactDetails,
+    };
+    await store.recordTransition(jobId, 'RECONCILED', { details: sealReconciliationDetails(details) });
+    return { jobId, status: 'reconciled-failure-cleaned', canReclaimLock: true, details };
   }
 
   return {
@@ -378,6 +548,7 @@ export async function reconcileJob(
     canReclaimLock: false,
     details: {
       reason: 'Completion manifest or artifact state did not prove a safe terminal outcome.',
+      quiescenceRejected: matchingOperatorProof ? { hostObservation, originalHost } : 'operator attestation is absent, stale or mismatched',
       artifactDetails,
     },
   };
@@ -405,45 +576,68 @@ export async function releaseReconciledHostLock(
   const artifactDetails = details?.artifactDetails as Record<string, unknown> | undefined;
   const hostObservation = details?.hostObservation as Record<string, unknown> | undefined;
   const proofTime = Date.parse(proof?.reconciledAt ?? '');
-  const hasPersistedProof = record?.jobId === jobId && record.state === 'RECONCILED' && !record.barrierActive &&
-    record.hostLockId === expectedLockId && proof?.outcome === 'success-confirmed' &&
-    details?.lockId === expectedLockId && hostObservation?.clean === true &&
-    hostObservation.modalState === false && hostObservation.finalDocumentCount === 0 &&
-    artifactDetails?.manifestStatus === 'native-publishing-complete' &&
-    artifactDetails.inddSha256 === record.expectedInddSha256 &&
-    artifactDetails.pdfSha256 === record.expectedPdfSha256 &&
+  const terminalOutcome = proof?.outcome;
+  const hasCommonProof = record?.jobId === jobId && record.state === 'RECONCILED' && !record.barrierActive &&
+    record.hostLockId === expectedLockId && (terminalOutcome === 'success-confirmed' || terminalOutcome === 'failure-cleaned') &&
+    details?.outcome === terminalOutcome && details?.lockId === expectedLockId && details?.reconciledAt === proof?.reconciledAt &&
+    validReconciliationDigest(details) &&
     record.transitions.at(-1)?.state === 'RECONCILED' &&
     record.transitions.at(-1)?.timestamp === proof?.reconciledAt &&
     Number.isFinite(proofTime) && proofTime <= Date.now() && Date.now() - proofTime <= 5 * 60_000;
-  if (!hasPersistedProof) throw new Error('RECONCILIATION_PROOF_MISMATCH: no current verified terminal proof matches this job and lock identity');
-
-  if (!options?.runner) throw new Error('HOST_EVIDENCE_REQUIRED: operator release requires a fresh live InDesign preflight');
-  const hostCheck = await options.runner({
-    runDir: record.runDir,
-    stepName: 'operator-release-preflight',
-    params: { operation: 'preflight-host' },
-    timeoutMs: 10_000,
-  });
-  const currentHost = hostCheck.parsedResult?.host as { name?: string; version?: string; modalState?: boolean; documentCount?: number } | undefined;
-  if (hostCheck.parsedResult?.ok !== true || !currentHost || currentHost.modalState !== false ||
-      currentHost.documentCount !== 0 || currentHost.name !== hostObservation?.name ||
-      currentHost.version !== hostObservation?.version) {
-    throw new Error('HOST_EVIDENCE_MISMATCH: InDesign is unreachable, dirty, modal, or differs from reconciled host identity');
+  const successProofValid = terminalOutcome !== 'success-confirmed' || (hostObservation?.clean === true &&
+    hostObservation.modalState === false && hostObservation.finalDocumentCount === 0 &&
+    artifactDetails?.manifestStatus === 'native-publishing-complete' &&
+    artifactDetails.manifestJobId === jobId && artifactDetails.manifestRunId === record?.runId &&
+    artifactDetails.manifestSourceSha256 === record?.docxSha256 &&
+    artifactDetails.manifestInddSha256 === artifactDetails.inddSha256 &&
+    artifactDetails.manifestPdfSha256 === artifactDetails.pdfSha256 &&
+    (!record?.expectedInddSha256 || artifactDetails.inddSha256 === record.expectedInddSha256) &&
+    (!record?.expectedPdfSha256 || artifactDetails.pdfSha256 === record.expectedPdfSha256));
+  const failureProofValid = terminalOutcome !== 'failure-cleaned' || (
+    details?.dispatchEvidence === 'durable-state-before-EXECUTING-and-reserved-lock' ||
+    (!!details?.operatorQuiescence && hostObservation?.clean === true && hostObservation.modalState === false && hostObservation.finalDocumentCount === 0));
+  if (!hasCommonProof || !successProofValid || !failureProofValid) {
+    throw new Error('RECONCILIATION_PROOF_MISMATCH: no current verified terminal proof matches this job and lock identity');
   }
 
-  const currentIndd = record.destinationInddPath
-    ? await verifyAndHashRegularFile(record.destinationInddPath).catch(() => null)
-    : null;
-  const currentPdf = record.destinationPdfPath
-    ? await verifyAndHashRegularFile(record.destinationPdfPath).catch(() => null)
-    : null;
-  const manifestRaw = record.runDir ? await readFile(path.join(record.runDir, 'manifest.json'), 'utf8').catch(() => '') : '';
-  let currentManifestStatus = '';
-  try { currentManifestStatus = JSON.parse(manifestRaw)?.status ?? ''; } catch { /* fail closed below */ }
-  if (!currentIndd || !currentPdf || currentIndd.sha256 !== record.expectedInddSha256 ||
-      currentPdf.sha256 !== record.expectedPdfSha256 || currentIndd.sha256 !== artifactDetails.inddSha256 ||
-      currentPdf.sha256 !== artifactDetails.pdfSha256 || currentManifestStatus !== 'native-publishing-complete') {
-    throw new Error('ARTIFACT_EVIDENCE_MISMATCH: artifact bytes or completion manifest changed after reconciliation');
+  if (terminalOutcome === 'success-confirmed' || details?.operatorQuiescence) {
+    if (!options?.runner) throw new Error('HOST_EVIDENCE_REQUIRED: operator release requires a fresh live InDesign preflight');
+    const hostCheck = await options.runner({
+      runDir: record!.runDir,
+      stepName: 'operator-release-preflight',
+      params: { operation: 'preflight-host' },
+      timeoutMs: 10_000,
+    });
+    const currentHost = hostCheck.parsedResult?.host as { name?: string; version?: string; modalState?: boolean; documentCount?: number } | undefined;
+    if (hostCheck.parsedResult?.ok !== true || !currentHost || currentHost.modalState !== false ||
+        currentHost.documentCount !== 0 || currentHost.name !== hostObservation?.name ||
+        currentHost.version !== hostObservation?.version) {
+      throw new Error('HOST_EVIDENCE_MISMATCH: InDesign is unreachable, dirty, modal, or differs from reconciled host identity');
+    }
+  }
+
+  if (terminalOutcome === 'success-confirmed') {
+    const currentIndd = record!.destinationInddPath ? await verifyAndHashRegularFile(record!.destinationInddPath).catch(() => null) : null;
+    const currentPdf = record!.destinationPdfPath ? await verifyAndHashRegularFile(record!.destinationPdfPath).catch(() => null) : null;
+    const manifestRaw = record!.runDir ? await readFile(path.join(record!.runDir, 'manifest.json'), 'utf8').catch(() => '') : '';
+    const currentManifest = record!.runDir ? await verifyAndHashRegularFile(path.join(record!.runDir, 'manifest.json')).catch(() => null) : null;
+    let currentManifestStatus = '';
+    try { currentManifestStatus = JSON.parse(manifestRaw)?.status ?? ''; } catch { /* fail closed below */ }
+    if (!currentIndd || !currentPdf || currentIndd.sha256 !== artifactDetails?.inddSha256 ||
+        currentPdf.sha256 !== artifactDetails?.pdfSha256 || currentIndd.sha256 !== artifactDetails?.manifestInddSha256 ||
+        currentPdf.sha256 !== artifactDetails?.pdfSha256 || currentManifestStatus !== 'native-publishing-complete' ||
+        currentManifest?.sha256 !== artifactDetails?.manifestSha256) {
+      throw new Error('ARTIFACT_EVIDENCE_MISMATCH: artifact bytes or completion manifest changed after reconciliation');
+    }
+  } else {
+    const observations = details?.artifactObservations as ArtifactObservation[] | undefined;
+    if (!observations) throw new Error('ARTIFACT_EVIDENCE_MISMATCH: failure reconciliation has no persisted output observations');
+    for (const expected of observations) {
+      const current = await observeArtifact(expected.path).catch(() => null);
+      if (!current || current.present !== expected.present || current.sha256 !== expected.sha256 || current.sizeBytes !== expected.sizeBytes) {
+        throw new Error('ARTIFACT_EVIDENCE_MISMATCH: failed-run output changed after reconciliation');
+      }
+    }
   }
 
   const lockFilePath = options?.lockFilePath ?? resolveMachineWideLockFilePath();
@@ -458,9 +652,14 @@ export async function releaseReconciledHostLock(
       throw new Error('HOST_LOCK_IDENTITY_MISMATCH: lock file identity changed during reconciliation release');
     }
     const payload = JSON.parse(await file.readFile('utf8')) as HostLockPayload;
+    const isPreDispatchFailure = terminalOutcome === 'failure-cleaned' &&
+      details?.dispatchEvidence === 'durable-state-before-EXECUTING-and-reserved-lock' && !details?.operatorQuiescence;
+    const allowedStates = isPreDispatchFailure
+      ? ['reserved']
+      : ['dispatched', 'unknown-outcome', 'reconciliation-required', 'response-received', 'reconciled', 'released'];
     if (!Number.isSafeInteger(payload.pid) || payload.pid <= 0 || !Number.isFinite(Date.parse(payload.acquiredAt)) ||
         !Number.isFinite(Date.parse(payload.heartbeatAt)) || payload.jobId !== jobId || payload.lockId !== expectedLockId ||
-        !['dispatched', 'unknown-outcome', 'reconciliation-required', 'reconciled', 'released'].includes(payload.state)) {
+        !allowedStates.includes(payload.state)) {
       throw new Error('HOST_LOCK_IDENTITY_MISMATCH: on-disk host lock does not match reconciled job and lock identity');
     }
     if (isProcessRunning(payload.pid)) {
@@ -487,6 +686,8 @@ export async function releaseReconciledHostLock(
       throw new Error('HOST_LOCK_IDENTITY_MISMATCH: lock path was replaced before release');
     }
     await unlink(lockFilePath);
+    const lockDirectory = await open(path.dirname(lockFilePath), fsConstants.O_RDONLY);
+    try { await lockDirectory.sync(); } finally { await lockDirectory.close(); }
     return { jobId, lockId: expectedLockId, released: true };
   } finally {
     await file.close();

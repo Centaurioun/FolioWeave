@@ -242,6 +242,8 @@ export async function acquireDurableHostLock(
     } finally {
       await handle.close();
     }
+    const directory = await open(lockDir, fsConstants.O_RDONLY);
+    try { await directory.sync(); } finally { await directory.close(); }
     return new DurableHostLockHandle(initialPayload, lockFilePath, heartbeatIntervalMs);
   } catch (err: any) {
     if (err?.code !== 'EEXIST') {

@@ -271,6 +271,9 @@ test('Native Recovery: reconcileJob reconciles crashed job to success when artif
   try {
     const store = new DurableRecoveryStore(tempDir);
     const lockFilePath = path.join(tempDir, 'machine-wide.lock');
+    await store.recordTransition('job-crashed-01', 'PENDING', {
+      runId: 'run-1', runDir, targetStoryId: '401', docxSha256: 'd'.repeat(64), expectedVersion: 2,
+    });
     const uncertainLock = await acquireDurableHostLock('job-crashed-01', { lockFilePath, heartbeatIntervalMs: 0 });
     await uncertainLock.transitionState('dispatched');
     await uncertainLock.transitionState('unknown-outcome');
@@ -287,16 +290,24 @@ test('Native Recovery: reconcileJob reconciles crashed job to success when artif
 
     await writeFile(inddPath, 'SYNTHETIC-INDD-CONTENT');
     await writeFile(pdfPath, '%PDF-1.4\n%Proof\n%%EOF');
-    await writeFile(manifestPath, JSON.stringify({ status: 'native-publishing-complete' }));
+    const inddSha256 = createHash('sha256').update('SYNTHETIC-INDD-CONTENT').digest('hex');
+    const pdfSha256 = createHash('sha256').update('%PDF-1.4\n%Proof\n%%EOF').digest('hex');
+    const manifestBytes = JSON.stringify({ status: 'native-publishing-complete', receipt: {
+      jobId: 'job-crashed-01', runId: 'run-1', sourceDocx: { sha256: 'd'.repeat(64) },
+      derivativeIndd: { sha256: inddSha256 }, pdfProof: { sha256: pdfSha256 }, provenanceDigest: 'f'.repeat(64),
+    } });
+    await writeFile(manifestPath, manifestBytes);
 
+    await store.recordTransition('job-crashed-01', 'ACQUIRED', { hostLockId, destinationInddPath: inddPath, destinationPdfPath: pdfPath });
+    await store.recordTransition('job-crashed-01', 'EXECUTING', { details: { host: { name: 'Adobe InDesign', version: '21.6.0.57' } } });
     await store.recordTransition('job-crashed-01', 'UNKNOWN_RECOVERY_BARRIER', {
       runId: 'run-1',
       runDir,
       hostLockId,
       destinationInddPath: inddPath,
       destinationPdfPath: pdfPath,
-      expectedInddSha256: createHash('sha256').update('SYNTHETIC-INDD-CONTENT').digest('hex'),
-      expectedPdfSha256: createHash('sha256').update('%PDF-1.4\n%Proof\n%%EOF').digest('hex'),
+      expectedInddSha256: inddSha256,
+      expectedPdfSha256: pdfSha256,
       details: { error: 'Network blip during publish' },
     });
 
@@ -304,6 +315,7 @@ test('Native Recovery: reconcileJob reconciles crashed job to success when artif
       recoveryStore: store,
       runner: host.runDispatch,
       runDir,
+      lockFilePath,
     });
 
     assert.equal(outcome.status, 'reconciled-success', JSON.stringify(outcome.details));
@@ -322,6 +334,28 @@ test('Native Recovery: reconcileJob reconciles crashed job to success when artif
       recoveryStore: store, lockFilePath, runner: host.runDispatch,
     }), /ARTIFACT_EVIDENCE_MISMATCH/);
     await writeFile(inddPath, 'SYNTHETIC-INDD-CONTENT');
+    const recordFilePath = path.join(store.storeDirectory, 'job-job-crashed-01.json');
+    const originalRecordBytes = await readFile(recordFilePath, 'utf8');
+    const alteredRecord = JSON.parse(originalRecordBytes);
+    alteredRecord.reconciliationOutcome.details.artifactDetails.pdfSha256 = '0'.repeat(64);
+    await writeFile(recordFilePath, JSON.stringify(alteredRecord));
+    await assert.rejects(releaseReconciledHostLock('job-crashed-01', hostLockId, {
+      recoveryStore: store, lockFilePath, runner: host.runDispatch,
+    }), /RECONCILIATION_PROOF_MISMATCH/);
+    await writeFile(recordFilePath, originalRecordBytes);
+    const lockBytes = await readFile(lockFilePath, 'utf8');
+    const alteredLock = JSON.parse(lockBytes);
+    alteredLock.state = 'reserved';
+    await writeFile(lockFilePath, JSON.stringify(alteredLock));
+    await assert.rejects(releaseReconciledHostLock('job-crashed-01', hostLockId, {
+      recoveryStore: store, lockFilePath, runner: host.runDispatch,
+    }), /HOST_LOCK_IDENTITY_MISMATCH/);
+    await writeFile(lockFilePath, lockBytes);
+    await writeFile(manifestPath, JSON.stringify({ status: 'native-publishing-complete' }));
+    await assert.rejects(releaseReconciledHostLock('job-crashed-01', hostLockId, {
+      recoveryStore: store, lockFilePath, runner: host.runDispatch,
+    }), /RECONCILIATION_PROOF_MISMATCH|ARTIFACT_EVIDENCE_MISMATCH/);
+    await writeFile(manifestPath, manifestBytes);
     const released = await releaseReconciledHostLock('job-crashed-01', hostLockId, {
       recoveryStore: store, lockFilePath, runner: host.runDispatch,
     });
@@ -341,6 +375,52 @@ test('Native Recovery: reconcileJob reconciles crashed job to success when artif
   }
 });
 
+test('Native Recovery: complete manifest reconciles success after a lost response before terminal job persistence', async () => {
+  const host = createMockExtendScriptHost([]);
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-reconcile-lost-response-')));
+  const runDir = path.join(tempDir, 'run');
+  const lockFilePath = path.join(tempDir, 'machine-wide.lock');
+  await mkdir(runDir, { recursive: true });
+  try {
+    const store = new DurableRecoveryStore(tempDir);
+    const inddPath = path.join(runDir, 'derivative.indd');
+    const pdfPath = path.join(runDir, 'proof.pdf');
+    const sourceSha256 = 'd'.repeat(64);
+    await writeFile(inddPath, 'completed-indd-bytes');
+    await writeFile(pdfPath, '%PDF-1.4\ncomplete\n%%EOF');
+    const inddSha256 = createHash('sha256').update('completed-indd-bytes').digest('hex');
+    const pdfSha256 = createHash('sha256').update('%PDF-1.4\ncomplete\n%%EOF').digest('hex');
+    await writeFile(path.join(runDir, 'manifest.json'), JSON.stringify({ status: 'native-publishing-complete', receipt: {
+      jobId: 'lost-response-job', runId: 'run-lost-response', sourceDocx: { sha256: sourceSha256 },
+      derivativeIndd: { sha256: inddSha256 }, pdfProof: { sha256: pdfSha256 }, provenanceDigest: 'f'.repeat(64),
+    } }));
+
+    await store.recordTransition('lost-response-job', 'PENDING', {
+      runId: 'run-lost-response', runDir, targetStoryId: '401', docxSha256: sourceSha256, expectedVersion: 1,
+      workingInddPath: path.join(runDir, 'fixture.indd'), destinationInddPath: inddPath, destinationPdfPath: pdfPath,
+    });
+    const lock = await acquireDurableHostLock('lost-response-job', { lockFilePath, heartbeatIntervalMs: 0 });
+    await lock.transitionState('dispatched');
+    const persistedLock = JSON.parse(await readFile(lockFilePath, 'utf8'));
+    persistedLock.pid = 99999999;
+    await writeFile(lockFilePath, JSON.stringify(persistedLock));
+    await store.recordTransition('lost-response-job', 'ACQUIRED', { hostLockId: lock.payload.lockId });
+    await store.recordTransition('lost-response-job', 'EXECUTING', {
+      details: { host: { name: 'Adobe InDesign', version: '21.6.0.57' } },
+    });
+
+    const outcome = await reconcileJob('lost-response-job', { recoveryStore: store, lockFilePath, runner: host.runDispatch });
+    assert.equal(outcome.status, 'reconciled-success');
+    await releaseReconciledHostLock('lost-response-job', lock.payload.lockId, {
+      recoveryStore: store, lockFilePath, runner: host.runDispatch,
+    });
+    assert.equal(await readFile(inddPath, 'utf8'), 'completed-indd-bytes');
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
 test('Native Recovery: offline assessment never clears a recovery barrier', async () => {
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-reconcile-offline-')));
   const store = new DurableRecoveryStore(tempDir);
@@ -351,6 +431,103 @@ test('Native Recovery: offline assessment never clears a recovery barrier', asyn
     assert.equal(outcome.canReclaimLock, false);
     assert.equal((await store.getJobRecord('offline-job'))?.barrierActive, true);
   } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Native Recovery: a stale reserved job with durable pre-dispatch evidence can be cleaned without host access', async () => {
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-reconcile-pre-dispatch-')));
+  const lockFilePath = path.join(tempDir, 'machine-wide.lock');
+  try {
+    const store = new DurableRecoveryStore(tempDir);
+    const lock = await acquireDurableHostLock('pre-dispatch-job', { lockFilePath, heartbeatIntervalMs: 0 });
+    const lockId = lock.payload.lockId;
+    const persistedLock = JSON.parse(await readFile(lockFilePath, 'utf8'));
+    persistedLock.pid = 99999999;
+    await writeFile(lockFilePath, JSON.stringify(persistedLock));
+    await store.recordTransition('pre-dispatch-job', 'PENDING', { runDir: tempDir });
+    await store.recordTransition('pre-dispatch-job', 'ACQUIRED', { hostLockId: lockId });
+
+    const outcome = await reconcileJob('pre-dispatch-job', { recoveryStore: store, lockFilePath });
+    assert.equal(outcome.status, 'reconciled-failure-cleaned');
+    assert.equal(outcome.canReclaimLock, true);
+    assert.equal((await store.getJobRecord('pre-dispatch-job'))?.barrierActive, false);
+
+    const [releaseResult, acquisitionResult] = await Promise.allSettled([
+      releaseReconciledHostLock('pre-dispatch-job', lockId, { recoveryStore: store, lockFilePath }),
+      acquireDurableHostLock('next-job', { lockFilePath, heartbeatIntervalMs: 0 }),
+    ]);
+    assert.equal(releaseResult.status, 'fulfilled');
+    if (acquisitionResult.status === 'fulfilled') {
+      assert.equal(acquisitionResult.value.payload.jobId, 'next-job');
+      await acquisitionResult.value.release();
+    } else {
+      assert(acquisitionResult.reason instanceof HostLockConflictError);
+      const nextLock = await acquireDurableHostLock('next-job', { lockFilePath, heartbeatIntervalMs: 0 });
+      await nextLock.release();
+    }
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Native Recovery: ambiguous post-dispatch partial output requires operator quiescence and preserves bytes', async () => {
+  const host = createMockExtendScriptHost([]);
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-reconcile-quiescence-')));
+  const runDir = path.join(tempDir, 'run');
+  const lockFilePath = path.join(tempDir, 'machine-wide.lock');
+  await mkdir(runDir, { recursive: true });
+  try {
+    const store = new DurableRecoveryStore(tempDir);
+    const lock = await acquireDurableHostLock('ambiguous-job', { lockFilePath, heartbeatIntervalMs: 0 });
+    const lockId = lock.payload.lockId;
+    await lock.transitionState('dispatched');
+    await lock.transitionState('unknown-outcome');
+    await lock.transitionState('reconciliation-required');
+    const persistedLock = JSON.parse(await readFile(lockFilePath, 'utf8'));
+    persistedLock.pid = 99999999;
+    await writeFile(lockFilePath, JSON.stringify(persistedLock));
+
+    const partialIndd = path.join(runDir, 'partial.indd');
+    await store.recordTransition('ambiguous-job', 'ACQUIRED', { runDir, hostLockId: lockId });
+    await store.recordTransition('ambiguous-job', 'EXECUTING', { details: { host: { name: 'Adobe InDesign', version: '21.6.0.57' } } });
+    await store.recordTransition('ambiguous-job', 'UNKNOWN_RECOVERY_BARRIER', {
+      destinationInddPath: partialIndd,
+      details: { error: 'fixture response was lost' },
+    });
+
+    const blocked = await reconcileJob('ambiguous-job', { recoveryStore: store, lockFilePath, runner: host.runDispatch });
+    assert.equal(blocked.status, 'reconciliation-blocked');
+    assert.equal((await store.getJobRecord('ambiguous-job'))?.barrierActive, true);
+
+    await writeFile(partialIndd, 'synthetic partial native output');
+    const blockedPartial = await reconcileJob('ambiguous-job', { recoveryStore: store, lockFilePath, runner: host.runDispatch });
+    assert.equal(blockedPartial.status, 'reconciliation-blocked');
+
+    const operatorQuiescence = {
+      jobId: 'ambiguous-job', lockId, operatorId: 'synthetic-operator',
+      method: 'manual-quit-and-relaunch' as const, confirmedAt: new Date().toISOString(),
+      hostName: 'Adobe InDesign', hostVersion: '21.6.0.57',
+    };
+    const reconciled = await reconcileJob('ambiguous-job', {
+      recoveryStore: store, lockFilePath, runner: host.runDispatch, operatorQuiescence,
+    });
+    assert.equal(reconciled.status, 'reconciled-failure-cleaned', JSON.stringify(reconciled.details));
+    assert.equal(reconciled.canReclaimLock, true);
+    assert.equal(await readFile(partialIndd, 'utf8'), 'synthetic partial native output');
+
+    await writeFile(partialIndd, 'tampered after reconciliation');
+    await assert.rejects(releaseReconciledHostLock('ambiguous-job', lockId, {
+      recoveryStore: store, lockFilePath, runner: host.runDispatch,
+    }), /ARTIFACT_EVIDENCE_MISMATCH/);
+    await writeFile(partialIndd, 'synthetic partial native output');
+
+    await releaseReconciledHostLock('ambiguous-job', lockId, {
+      recoveryStore: store, lockFilePath, runner: host.runDispatch,
+    });
+    assert.equal(await readFile(partialIndd, 'utf8'), 'synthetic partial native output');
+  } finally {
+    host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
 });
@@ -372,12 +549,16 @@ test('Native Recovery: hash mismatch blocks even with a clean live host', async 
     await uncertainLock.transitionState('dispatched');
     await uncertainLock.transitionState('unknown-outcome');
     await uncertainLock.transitionState('reconciliation-required');
+    const deadOwnerPayload = JSON.parse(await readFile(lockFilePath, 'utf8'));
+    deadOwnerPayload.pid = 99999999;
+    await writeFile(lockFilePath, JSON.stringify(deadOwnerPayload));
+    await store.recordTransition('hash-job', 'EXECUTING', { details: { host: { name: 'Adobe InDesign', version: '21.6.0.57' } } });
     await store.recordTransition('hash-job', 'UNKNOWN_RECOVERY_BARRIER', {
       hostLockId: uncertainLock.payload.lockId,
       runDir, destinationInddPath: inddPath, destinationPdfPath: pdfPath,
       expectedInddSha256: '0'.repeat(64), expectedPdfSha256: createHash('sha256').update('actual-pdf').digest('hex'),
     });
-    const outcome = await reconcileJob('hash-job', { recoveryStore: store, runner: host.runDispatch });
+    const outcome = await reconcileJob('hash-job', { recoveryStore: store, runner: host.runDispatch, lockFilePath });
     assert.equal(outcome.status, 'reconciliation-blocked');
     assert.equal(outcome.canReclaimLock, false);
     assert.equal((await store.getJobRecord('hash-job'))?.barrierActive, true);
@@ -404,10 +585,19 @@ test('Native Recovery: reconcileJob blocks reclamation if unrelated user documen
 
   try {
     const store = new DurableRecoveryStore(tempDir);
-
+    const lockFilePath = path.join(tempDir, 'machine-wide.lock');
+    const foreignLock = await acquireDurableHostLock('job-crashed-02', { lockFilePath, heartbeatIntervalMs: 0 });
+    await foreignLock.transitionState('dispatched');
+    await foreignLock.transitionState('unknown-outcome');
+    await foreignLock.transitionState('reconciliation-required');
+    const deadOwnerPayload = JSON.parse(await readFile(lockFilePath, 'utf8'));
+    deadOwnerPayload.pid = 99999999;
+    await writeFile(lockFilePath, JSON.stringify(deadOwnerPayload));
+    await store.recordTransition('job-crashed-02', 'ACQUIRED', { hostLockId: foreignLock.payload.lockId });
+    await store.recordTransition('job-crashed-02', 'EXECUTING', { details: { host: { name: 'Adobe InDesign', version: '21.6.0.57' } } });
     await store.recordTransition('job-crashed-02', 'UNKNOWN_RECOVERY_BARRIER', {
       runId: 'run-2',
-      hostLockId: 'synthetic-foreign-lock',
+      hostLockId: foreignLock.payload.lockId,
       runDir,
       nativeDocId: 99999,
       details: { error: 'Crashed worker process' },
@@ -417,6 +607,7 @@ test('Native Recovery: reconcileJob blocks reclamation if unrelated user documen
       recoveryStore: store,
       runner: host.runDispatch,
       runDir,
+      lockFilePath,
     });
 
     assert.equal(outcome.status, 'reconciliation-blocked');

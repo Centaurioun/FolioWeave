@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -49,6 +49,11 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
 
     const opId = 'op-e2e-approved-1';
     process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+    let nativeDispatches = 0;
+    const countedRunner = async (input: Parameters<typeof host.runDispatch>[0]) => {
+      nativeDispatches += 1;
+      return host.runDispatch(input);
+    };
     const semanticContext: SemanticDocumentContext = {
       fingerprint: 'fp-issue-2026',
       activeStoryIds: new Set(['401']),
@@ -71,7 +76,7 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
       options: {
         workspaceRoot: tempDir,
         outputDir: path.join(tempDir, 'output-artifacts'),
-        runner: host.runDispatch,
+        runner: countedRunner,
         pdfExportPreset: '[High Quality Print]',
         durableLockOptions: {
           lockFilePath: path.join(tempDir, 'e2e-host.lock'),
@@ -124,6 +129,32 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
     // Lock file cleaned up
     const lockExists = await readFile(path.join(tempDir, 'e2e-host.lock')).catch(() => null);
     assert.equal(lockExists, null);
+
+    const dispatchesAfterSuccess = nativeDispatches;
+    await assert.rejects(executeNativePublishingPipeline({
+      jobId: 'job-e2e-001', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
+      expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: opId,
+      approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
+      options: { workspaceRoot: tempDir, runner: countedRunner, durableLockOptions: { lockFilePath: path.join(tempDir, 'e2e-host.lock') } },
+    }), /NATIVE_JOB_REPLAY_REFUSED/);
+    assert.equal(nativeDispatches, dispatchesAfterSuccess, 'repeated job ID must be rejected before native dispatch');
+
+    const secondWorktreeRoot = path.join(tempDir, 'second-worktree');
+    await mkdir(secondWorktreeRoot, { recursive: true });
+    const newOperationId = 'op-e2e-approved-2';
+    await assert.rejects(executeNativePublishingPipeline({
+      jobId: 'job-e2e-001', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
+      expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: newOperationId,
+      approval: approval(newOperationId, semanticContext.fingerprint, '401', 1, 1),
+      options: { workspaceRoot: secondWorktreeRoot, runner: countedRunner },
+    }), /durable job claim already exists/);
+    await assert.rejects(executeNativePublishingPipeline({
+      jobId: 'job-e2e-002', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
+      expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: opId,
+      approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
+      options: { workspaceRoot: secondWorktreeRoot, runner: countedRunner },
+    }), /durable approval claim already exists/);
+    assert.equal(nativeDispatches, dispatchesAfterSuccess, 'cross-worktree job and approval replays must stop before native dispatch');
   } finally {
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -161,6 +192,42 @@ test('Native Publishing Engine: ambiguous fixture creation records a barrier and
     assert.equal((await recoveryStore.getJobRecord('ambiguous-create'))?.barrierActive, true);
     assert.ok(await readFile(lockPath, 'utf8'));
     assert.equal(host.app.documents.length, 1);
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Native Publishing Engine: a shared job ID is claimed by only one worktree', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-cross-worktree-')));
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+  const worktreeRoots = [path.join(tempDir, 'worktree-a'), path.join(tempDir, 'worktree-b')];
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine.lock');
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+  try {
+    await Promise.all(worktreeRoots.map((root) => mkdir(root, { recursive: true })));
+    await writeFile(sourceDocxPath, await buildSyntheticDocxBuffer('simple-article'));
+    const opId = 'cross-worktree-single-use-operation';
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'cross-worktree-fingerprint', activeStoryIds: new Set(['401']), orphanStoryIds: new Set(),
+      knownFrameIds: new Set(), knownArchetypeIds: new Set(), approvedOperationIds: new Set([opId]),
+    };
+    const signedApproval = approval(opId, semanticContext.fingerprint, '401', 1, 1);
+    const nativeDispatchCounts = [0, 0];
+    const requests = worktreeRoots.map((workspaceRoot, index) => executeNativePublishingPipeline({
+      jobId: 'cross-worktree-shared-job', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
+      expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: opId, approval: signedApproval,
+      options: { workspaceRoot, runner: async (input) => {
+        nativeDispatchCounts[index] += 1;
+        return host.runDispatch(input);
+      } },
+    }));
+    const outcomes = await Promise.allSettled(requests);
+    assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+    assert.equal(outcomes.filter((outcome) => outcome.status === 'rejected').length, 1);
+    assert.equal(nativeDispatchCounts.filter((count) => count > 0).length, 1);
+    assert.equal(host.app.documents.length, 0);
   } finally {
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);

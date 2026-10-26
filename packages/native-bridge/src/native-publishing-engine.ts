@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { copyFile, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { copyFile, lstat, mkdir, open, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { SemanticDocumentContext } from '../../contracts/src/index.ts';
@@ -145,6 +146,39 @@ export interface NativePublishingEngineReceipt {
   readonly capturedAt: string;
 }
 
+async function claimDurableNativeInvocation(jobId: string, operationId: string, requestDigest: string): Promise<void> {
+  const lockDirectoryPath = path.dirname(resolveMachineWideLockFilePath());
+  await mkdir(lockDirectoryPath, { recursive: true, mode: 0o700 });
+  const claimsDirectoryPath = path.join(lockDirectoryPath, 'native-job-claims');
+  await mkdir(claimsDirectoryPath, { recursive: true, mode: 0o700 });
+  const claimsDirectory = await lstat(claimsDirectoryPath);
+  if (!claimsDirectory.isDirectory() || claimsDirectory.isSymbolicLink() || (claimsDirectory.mode & 0o077) !== 0) {
+    throw new Error('NATIVE_JOB_CLAIM_STORE_UNSAFE: claims directory must be private and non-symlink');
+  }
+
+  for (const [claimType, claimValue] of [['job', jobId], ['approval', operationId]] as const) {
+    const claimPath = path.join(claimsDirectoryPath, `${claimType}-${createHash('sha256').update(claimValue).digest('hex')}.json`);
+    let handle: Awaited<ReturnType<typeof open>>;
+    try {
+      handle = await open(claimPath,
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') {
+        throw new Error(`NATIVE_JOB_REPLAY_REFUSED: durable ${claimType} claim already exists`);
+      }
+      throw error;
+    }
+    try {
+      await handle.writeFile(`${JSON.stringify({ claimType, claimValue, requestDigest, claimedAt: new Date().toISOString() })}\n`, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    const directory = await open(claimsDirectoryPath, fsConstants.O_RDONLY);
+    try { await directory.sync(); } finally { await directory.close(); }
+  }
+}
+
 export async function ensureSafePublishingDirectory(
   workspaceRoot: string,
   outputDir?: string,
@@ -178,6 +212,9 @@ export async function executeNativePublishingPipeline(
   const workspaceRoot = await realpath(path.resolve(request.options?.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT));
   const runId = request.options?.runId ?? `pub-${Date.now().toString(16)}-${randomUUID().slice(0, 8)}`;
   const runDir = await ensureSafePublishingDirectory(workspaceRoot, request.options?.outputDir, runId);
+  const plannedWorkingInddPath = path.join(runDir, request.templateInddPath ? `template-working-${runId}.indd` : `fixture-${runId}.indd`);
+  const plannedDerivativeInddPath = path.join(runDir, `derivative-${runId}.indd`);
+  const plannedProofPdfPath = path.join(runDir, `proof-${runId}.pdf`);
 
   const hostRuntimeJsxPath = path.resolve(request.options?.hostRuntimeJsxPath ?? DEFAULT_HOST_RUNTIME_JSX_PATH);
   const runner = request.options?.runner ?? createOsascriptAppleEventRunner({ hostRuntimeJsxPath });
@@ -187,9 +224,27 @@ export async function executeNativePublishingPipeline(
   const docxBuffer = await readFile(docxStat.canonicalPath);
 
   const recoveryStore = request.options?.recoveryStore ?? new DurableRecoveryStore(workspaceRoot);
+  if (await recoveryStore.getJobRecord(request.jobId)) {
+    throw new Error('NATIVE_JOB_REPLAY_REFUSED: this job ID already has a durable recovery record');
+  }
+  const invocationDigest = createHash('sha256').update(JSON.stringify({
+    jobId: request.jobId,
+    operationId: request.approval!.operationId,
+    sourceDocxSha256: docxStat.sha256,
+    templateInddPath: request.templateInddPath ?? null,
+    targetStoryId: request.targetStoryId,
+    expectedVersion: request.expectedVersion,
+    planVersion: request.currentPlanVersion,
+    documentFingerprint: request.approval!.documentFingerprint,
+    approvalSignature: request.approval!.signature,
+  }), 'utf8').digest('hex');
+  await claimDurableNativeInvocation(request.jobId, request.approval!.operationId, invocationDigest);
   await recoveryStore.recordTransition(request.jobId, 'PENDING', {
     runId,
     runDir,
+    workingInddPath: plannedWorkingInddPath,
+    destinationInddPath: plannedDerivativeInddPath,
+    destinationPdfPath: plannedProofPdfPath,
     targetStoryId: request.targetStoryId,
     docxSha256: docxStat.sha256,
     expectedVersion: request.expectedVersion,
@@ -206,10 +261,15 @@ export async function executeNativePublishingPipeline(
 
       // Step A: Host Preflight (verify idle, responsive, modalState === false, documentCount === 0)
       const startPreflight = performance.now();
-      const hostCheck = await assertHostIdleAndClean(runner, {
-        runDir,
-        timeoutMs: 10_000,
-      });
+      let hostCheck: Awaited<ReturnType<typeof assertHostIdleAndClean>>;
+      try {
+        hostCheck = await assertHostIdleAndClean(runner, { runDir, timeoutMs: 10_000 });
+      } catch (error) {
+        await recoveryStore.recordTransition(request.jobId, 'FAILED', {
+          details: { dispatchEvidence: 'no-native-command-dispatched', step: 'host-preflight', error: String(error) },
+        });
+        throw error;
+      }
       const preflightMs = Math.round((performance.now() - startPreflight) * 100) / 100;
       const hostInfo = {
         name: hostCheck.hostName,
@@ -222,6 +282,9 @@ export async function executeNativePublishingPipeline(
       await lock.transitionState('dispatched', { runId, step: 'creating-fixture' });
       await recoveryStore.recordTransition(request.jobId, 'EXECUTING', {
         runId,
+        workingInddPath: plannedWorkingInddPath,
+        destinationInddPath: plannedDerivativeInddPath,
+        destinationPdfPath: plannedProofPdfPath,
         details: { step: 'creating-fixture', host: hostInfo },
       });
 
@@ -236,7 +299,7 @@ export async function executeNativePublishingPipeline(
       if (request.templateInddPath) {
         // Source Immutability: hash template before and copy to runDir so source template is never opened for write
         templateStatBefore = await verifyAndHashRegularFile(request.templateInddPath);
-        const templateWorkingCopy = path.join(runDir, `template-working-${runId}.indd`);
+        const templateWorkingCopy = plannedWorkingInddPath;
         await copyFile(templateStatBefore.canonicalPath, templateWorkingCopy);
 
         // Open isolated working copy
@@ -257,7 +320,7 @@ export async function executeNativePublishingPipeline(
         workingInddPath = String(openDispatch.parsedResult.filePath);
       } else {
         // Create disposable synthetic fixture
-        const fixturePath = path.join(runDir, `fixture-${runId}.indd`);
+        const fixturePath = plannedWorkingInddPath;
         const createDispatch = await runner({
           runDir,
           stepName: '02-create-fixture',
@@ -283,6 +346,9 @@ export async function executeNativePublishingPipeline(
         // Dispatch may have created/opened a document before returning an
         // error or losing its response. Persist the barrier before unwinding.
         await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
+          workingInddPath: plannedWorkingInddPath,
+          destinationInddPath: plannedDerivativeInddPath,
+          destinationPdfPath: plannedProofPdfPath,
           details: { error: String(fixtureError), step: 'fixture-dispatch-outcome-ambiguous' },
         });
         throw fixtureError;
@@ -347,7 +413,7 @@ export async function executeNativePublishingPipeline(
 
         // Step D: Roadmap Task #07 — Editable INDD derivative production
         const startDerivative = performance.now();
-        const destinationInddPath = path.join(runDir, `derivative-${runId}.indd`);
+        const destinationInddPath = plannedDerivativeInddPath;
         derivativeReceipt = await produceEditableInddDerivative({
           runDir,
           targetDocument: {
@@ -369,7 +435,7 @@ export async function executeNativePublishingPipeline(
 
         // Step E: Roadmap Task #08 — Native PDF proof export
         const startPdf = performance.now();
-        const destinationPdfPath = path.join(runDir, `proof-${runId}.pdf`);
+        const destinationPdfPath = plannedProofPdfPath;
         pdfReceipt = await exportNativePdfProof({
           runDir,
           targetDocument: {
@@ -391,8 +457,9 @@ export async function executeNativePublishingPipeline(
         pipelineThrew = true;
         // Record recovery barrier on pipeline error
         await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-          destinationInddPath: derivativeReceipt?.derivativeInddPath,
-          destinationPdfPath: pdfReceipt?.pdfPath,
+          workingInddPath: plannedWorkingInddPath,
+          destinationInddPath: derivativeReceipt?.derivativeInddPath ?? plannedDerivativeInddPath,
+          destinationPdfPath: pdfReceipt?.pdfPath ?? plannedProofPdfPath,
           details: { error: String(pipelineErr) },
         });
         throw pipelineErr;
@@ -450,18 +517,6 @@ export async function executeNativePublishingPipeline(
       if (!placementReceipt || !derivativeReceipt || !pdfReceipt) {
         throw new Error('Publishing pipeline did not complete all stages.');
       }
-
-      // Transition lock state to response-received
-      await lock.transitionState('response-received', { runId, status: 'complete' });
-
-      // Record COMPLETED in durable recovery store
-      await recoveryStore.recordTransition(request.jobId, 'COMPLETED', {
-        destinationInddPath: derivativeReceipt.derivativeInddPath,
-        destinationPdfPath: pdfReceipt.pdfPath,
-        expectedInddSha256: derivativeReceipt.derivativeSha256,
-        expectedPdfSha256: pdfReceipt.pdfSha256,
-        details: { status: 'complete', runId },
-      });
 
       const totalMs = Math.round((performance.now() - startTotalMs) * 100) / 100;
       const now = new Date().toISOString();
@@ -539,6 +594,19 @@ export async function executeNativePublishingPipeline(
         JSON.stringify({ status: 'native-publishing-complete', receipt }, null, 2),
         'utf8',
       );
+
+      // Persist terminal evidence only after the completion manifest exists.
+      // A crash before this transition leaves EXECUTING + the dispatched lock,
+      // which recovery treats as uncertain until the manifest or operator proof is checked.
+      await recoveryStore.recordTransition(request.jobId, 'COMPLETED', {
+        workingInddPath,
+        destinationInddPath: derivativeReceipt.derivativeInddPath,
+        destinationPdfPath: pdfReceipt.pdfPath,
+        expectedInddSha256: derivativeReceipt.derivativeSha256,
+        expectedPdfSha256: pdfReceipt.pdfSha256,
+        details: { status: 'complete', runId },
+      });
+      await lock.transitionState('response-received', { runId, status: 'complete' });
 
       return receipt;
     },
