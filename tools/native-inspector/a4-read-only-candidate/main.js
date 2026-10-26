@@ -8,6 +8,7 @@ const MAX_OUTPUT_CHARS = 256 * 1024;
 const MAX_ITEMS = 5000;
 const MAX_TOTAL_ITEMS = 8000;
 const MAX_TEXT = 256;
+const MAX_PATH_CHARS = 2048;
 let root = null;
 let inspected = false;
 
@@ -17,9 +18,8 @@ function text(value) {
 }
 
 function nativePath(value) {
-  if (typeof value === 'string') return text(value);
-  if (value && typeof value === 'object' && typeof value.nativePath === 'string') return text(value.nativePath);
-  return null;
+  const path = typeof value === 'string' ? value : value && typeof value === 'object' ? value.nativePath : null;
+  return typeof path === 'string' && path.length > 0 && path.length <= MAX_PATH_CHARS ? path : null;
 }
 
 function numericId(value) {
@@ -57,7 +57,8 @@ function requireTarget(raw) {
   if (!target || typeof target !== 'object' || Array.isArray(target) || Object.keys(target).length !== keys.length || keys.some((key) => !Object.prototype.hasOwnProperty.call(target, key))) throw new Error('target-fields-invalid');
   for (const key of keys) {
     if (key === 'issuePlanVersion') continue;
-    if (typeof target[key] !== 'string' || target[key].length === 0 || target[key].length > MAX_TEXT) throw new Error('target-field-invalid-' + key);
+    const maxLength = key === 'expectedPath' ? MAX_PATH_CHARS : MAX_TEXT;
+    if (typeof target[key] !== 'string' || target[key].length === 0 || target[key].length > maxLength) throw new Error('target-field-invalid-' + key);
   }
   if (!/^[a-f0-9]{64}$/.test(target.sourceSha256) || !/^[a-f0-9]{64}$/.test(target.derivativeSha256) || !Number.isSafeInteger(target.issuePlanVersion) || target.issuePlanVersion < 0) throw new Error('target-fingerprint-or-version-invalid');
   return target;
@@ -69,7 +70,7 @@ function inspect(target) {
   const doc = docs.item(0);
   const id = numericId(doc && doc.id);
   const fullName = nativePath(doc && doc.fullName);
-  const filePath = text(doc && doc.filePath);
+  const filePath = nativePath(doc && doc.filePath);
   if (id === null || id !== target.expectedNativeDocumentId || fullName !== target.expectedPath || filePath !== target.expectedPath || doc.saved !== true || doc.modified !== false) throw new Error('exact-saved-unmodified-document-identity-required');
 
   const budget = { totalItems: 0 };

@@ -136,3 +136,30 @@ test('extracts the exact native path when the DOM fullName is a UXP File entry',
   assert.equal(report.document.fullName, target.expectedPath);
   assert.equal(report.document.filePath, target.expectedPath);
 });
+
+test('refuses a native path whose suffix differs after the 256-character inspection boundary', () => {
+  const expectedPath = `/synthetic/${'a'.repeat(245)}`;
+  assert.equal(expectedPath.length, 256);
+  const actualPath = `${expectedPath}/DIFFERENT.indd`;
+  assert.ok(actualPath.length > 256);
+  const target = { ...validTarget(), expectedPath };
+  const context = setup([syntheticDocument({ fullName: actualPath, filePath: actualPath })], target);
+
+  context.click();
+
+  assert.equal(context.elements.report.value, '');
+  assert.match(context.elements.status.textContent, /refused/);
+});
+
+test('preserves a matching native document path longer than 256 characters exactly', () => {
+  const expectedPath = `/synthetic/${'a'.repeat(300)}.indd`;
+  const target = { ...validTarget(), expectedPath };
+  const context = setup([syntheticDocument({ fullName: expectedPath, filePath: expectedPath })], target);
+
+  context.click();
+
+  const report = JSON.parse(context.elements.report.value);
+  assert.equal(report.target.expectedPath, expectedPath);
+  assert.equal(report.document.fullName, expectedPath);
+  assert.equal(report.document.filePath, expectedPath);
+});
