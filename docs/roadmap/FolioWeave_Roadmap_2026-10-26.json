@@ -936,7 +936,7 @@
       "dependsOn": [],
       "authorization": false,
       "conditional": false,
-      "status": "not-tested",
+      "status": "partial",
       "acceptance": "Resmi SDK, şemalı araçlar ve doğrulanmış local istemci.",
       "implementationPr": {
         "number": 37,
