@@ -1,11 +1,14 @@
 import { createHash } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { SemanticDocumentContext } from '../../packages/contracts/src/index.ts';
 import { buildSyntheticDocxBuffer } from '../../packages/fixtures/src/index.ts';
+import type { AppleEventScriptRunner } from '../../packages/native-bridge/src/appleevent-runner.ts';
 import {
   ensureSafePublishingDirectory,
   executeNativePublishingPipeline,
+  type NativePublishingEngineReceipt,
 } from '../../packages/native-bridge/src/native-publishing-engine.ts';
 
 interface CliArgs {
@@ -60,8 +63,17 @@ function parseArgs(argv: string[]): CliArgs {
   return out as CliArgs;
 }
 
-async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
+export interface RunNativePublishingCliOptions {
+  readonly workspaceRoot?: string;
+  readonly runner?: AppleEventScriptRunner;
+  readonly printStdout?: boolean;
+}
+
+export async function runNativePublishingCli(
+  rawArgs: string[],
+  options?: RunNativePublishingCliOptions,
+): Promise<{ runDir: string; receipt: NativePublishingEngineReceipt; manifestPath: string }> {
+  const args = parseArgs(rawArgs);
   if (args.help) {
     process.stdout.write(
       'FolioWeave Native Publishing Engine CLI\n' +
@@ -76,10 +88,10 @@ async function main(): Promise<void> {
         '  --preset <name>      PDF export preset (default: "[High Quality Print]")\n' +
         '  --help, -h           Show this help message\n',
     );
-    return;
+    return { runDir: '', receipt: null as any, manifestPath: '' };
   }
 
-  const workspaceRoot = process.cwd();
+  const workspaceRoot = options?.workspaceRoot ?? process.cwd();
   const runId = args.runId ?? `publish-${Date.now().toString(16)}`;
   const runDir = await ensureSafePublishingDirectory(workspaceRoot, args.outputDir, runId);
 
@@ -112,23 +124,44 @@ async function main(): Promise<void> {
       workspaceRoot,
       outputDir: runDir,
       runId,
+      runner: options?.runner,
       pdfExportPreset: args.preset ?? '[High Quality Print]',
     },
   });
 
-  process.stdout.write(
-    `${JSON.stringify(
-      {
-        status: 'native-publishing-complete',
-        receipt,
-      },
-      null,
-      2,
-    )}\n`,
+  const manifestPath = path.join(runDir, 'manifest.json');
+  const manifestContent = JSON.stringify(
+    {
+      status: 'native-publishing-complete',
+      receipt,
+    },
+    null,
+    2,
   );
+
+  await writeFile(manifestPath, manifestContent, 'utf8');
+
+  if (options?.printStdout !== false) {
+    process.stdout.write(`${manifestContent}\n`);
+  }
+
+  return { runDir, receipt, manifestPath };
 }
 
-main().catch((err) => {
-  process.stderr.write(`Publishing pipeline execution failed: ${err.message}\n`);
-  process.exit(1);
-});
+async function main(): Promise<void> {
+  await runNativePublishingCli(process.argv.slice(2));
+}
+
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  (path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) ||
+    process.argv[1].endsWith('run-native-publishing-engine.ts'));
+
+if (isDirectRun) {
+  main().catch((err: unknown) => {
+    process.stderr.write(
+      `Publishing pipeline execution failed: ${err instanceof Error ? err.message : String(err)}\n`,
+    );
+    process.exit(1);
+  });
+}

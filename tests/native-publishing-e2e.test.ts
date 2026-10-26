@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import {
   executeNativePublishingPipeline,
 } from '../packages/native-bridge/src/native-publishing-engine.ts';
+import { runNativePublishingCli } from '../tools/native-inspector/run-native-publishing-engine.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
 test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', async () => {
@@ -80,6 +82,13 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
 
     // Provenance digest
     assert(receipt.provenanceDigest.length === 64);
+
+    // Manifest JSON file created on disk (Remediation Task 1)
+    const manifestOnDiskRaw = await readFile(path.join(receipt.runDir, 'manifest.json'), 'utf8');
+    const manifestOnDisk = JSON.parse(manifestOnDiskRaw);
+    assert.equal(manifestOnDisk.status, 'native-publishing-complete');
+    assert.equal(manifestOnDisk.receipt.jobId, 'job-e2e-001');
+    assert.equal(manifestOnDisk.receipt.provenanceDigest, receipt.provenanceDigest);
 
     // Source immutability check
     const docxContentAfter = await readFile(sourceDocxPath);
@@ -234,6 +243,117 @@ test('Native Publishing Engine E2E: rejects orphan story (uc29) fail-closed', as
         return true;
       },
     );
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Native Publishing Engine CLI: runNativePublishingCli writes manifest.json to runDir', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-cli-')));
+
+  try {
+    const runId = 'cli-test-run-001';
+    const outputDir = path.join(tempDir, 'cli-output');
+
+    const result = await runNativePublishingCli(
+      [
+        '--run-id',
+        runId,
+        '--output-dir',
+        outputDir,
+        '--preset',
+        '[High Quality Print]',
+      ],
+      {
+        workspaceRoot: tempDir,
+        runner: host.runDispatch,
+        printStdout: false,
+      },
+    );
+
+    assert.equal(result.receipt.ok, true);
+    assert.equal(result.receipt.runId, runId);
+
+    // Verify manifest.json on disk
+    const manifestPath = path.join(result.runDir, 'manifest.json');
+    assert.equal(result.manifestPath, manifestPath);
+    const manifestRaw = await readFile(manifestPath, 'utf8');
+    const manifest = JSON.parse(manifestRaw);
+    assert.equal(manifest.status, 'native-publishing-complete');
+    assert.equal(manifest.receipt.jobId, `job-${runId}`);
+    assert.equal(manifest.receipt.provenanceDigest, result.receipt.provenanceDigest);
+
+    // Verify INDD derivative and PDF proof on disk
+    const inddStat = await readFile(result.receipt.derivativeIndd.path);
+    assert(inddStat.length > 0);
+    const pdfStat = await readFile(result.receipt.pdfProof.path);
+    assert(pdfStat.length > 0);
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Native Publishing Engine: protects templateInddPath in sourceFilesToProtect from in-place mutation', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-tmpl-')));
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+  const templatePath = path.join(tempDir, 'template.indd');
+
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+
+    // Create a mock template INDD file
+    const initialTemplateBytes = Buffer.from('MOCK-TEMPLATE-INDD-CONTENT-BEFORE-RUN');
+    await writeFile(templatePath, initialTemplateBytes);
+    const templateSha256Before = createHash('sha256').update(initialTemplateBytes).digest('hex');
+
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-template-issue',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(['uc29']),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+
+    const receipt = await executeNativePublishingPipeline({
+      jobId: 'job-template-001',
+      docxPath: sourceDocxPath,
+      targetStoryId: '401',
+      semanticContext,
+      templateInddPath: templatePath,
+      expectedVersion: 1,
+      currentPlanVersion: 1,
+      options: {
+        workspaceRoot: tempDir,
+        outputDir: path.join(tempDir, 'template-output'),
+        runner: host.runDispatch,
+        durableLockOptions: {
+          lockFilePath: path.join(tempDir, 'template-host.lock'),
+        },
+      },
+    });
+
+    assert.equal(receipt.ok, true);
+
+    // Verify template INDD file bytes were preserved unchanged (Invariant 2)
+    const templateBytesAfter = await readFile(templatePath);
+    const templateSha256After = createHash('sha256').update(templateBytesAfter).digest('hex');
+    assert.equal(templateSha256After, templateSha256Before);
+    assert.deepEqual(templateBytesAfter, initialTemplateBytes);
+
+    // Verify derivative INDD is at a separate destination
+    assert.notEqual(receipt.derivativeIndd.path, templatePath);
+    assert(receipt.derivativeIndd.path.endsWith('.indd'));
+
+    // Verify manifest.json on disk
+    const manifestRaw = await readFile(path.join(receipt.runDir, 'manifest.json'), 'utf8');
+    const manifest = JSON.parse(manifestRaw);
+    assert.equal(manifest.status, 'native-publishing-complete');
   } finally {
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);

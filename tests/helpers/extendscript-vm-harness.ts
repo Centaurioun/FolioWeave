@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -25,14 +25,19 @@ export function createMockExtendScriptHost(initialDocs: any[] = [], modalState =
       this.fsName = typeof inputPath === 'string' ? inputPath : inputPath.fsName;
     }
     get exists(): boolean {
-      return files.has(this.fsName);
+      return files.has(this.fsName) || existsSync(this.fsName);
     }
     open(mode: 'r' | 'w'): boolean {
       this.mode = mode;
       return true;
     }
     read(): string {
-      return files.get(this.fsName) ?? '';
+      if (files.has(this.fsName)) return files.get(this.fsName) ?? '';
+      try {
+        return readFileSync(this.fsName, 'utf8');
+      } catch {
+        return '';
+      }
     }
     write(content: string): void {
       files.set(this.fsName, content);

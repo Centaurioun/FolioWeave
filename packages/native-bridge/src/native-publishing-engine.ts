@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, realpath } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { SemanticDocumentContext } from '../../contracts/src/index.ts';
@@ -199,6 +199,9 @@ export async function executeNativePublishingPipeline(
           },
           timeoutMs: request.options?.timeoutMs ?? 15_000,
         });
+        if (!openDispatch.parsedResult || !openDispatch.parsedResult.ok) {
+          throw new Error(`Template opening failed: ${String(openDispatch.parsedResult?.error ?? 'unknown')}`);
+        }
         nativeDocId = Number(openDispatch.parsedResult.documentId);
         workingInddPath = String(openDispatch.parsedResult.filePath);
       } else {
@@ -279,7 +282,9 @@ export async function executeNativePublishingPipeline(
           },
           destinationInddPath,
           allowedFolder: runDir,
-          sourceFilesToProtect: [docxStat.canonicalPath],
+          sourceFilesToProtect: request.templateInddPath
+            ? [docxStat.canonicalPath, request.templateInddPath]
+            : [docxStat.canonicalPath],
           runner,
           timeoutMs: request.options?.timeoutMs,
           verifyReopen: false,
@@ -358,7 +363,7 @@ export async function executeNativePublishingPipeline(
         .update(JSON.stringify(provenancePayload), 'utf8')
         .digest('hex');
 
-      return {
+      const receipt: NativePublishingEngineReceipt = {
         ok: true,
         jobId: request.jobId,
         runId,
@@ -408,6 +413,15 @@ export async function executeNativePublishingPipeline(
         },
         capturedAt: now,
       };
+
+      const manifestPath = path.join(runDir, 'manifest.json');
+      await writeFile(
+        manifestPath,
+        JSON.stringify({ status: 'native-publishing-complete', receipt }, null, 2),
+        'utf8',
+      );
+
+      return receipt;
     },
     {
       workspaceRoot,
