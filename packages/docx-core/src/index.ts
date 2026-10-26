@@ -40,6 +40,60 @@ export type { DocxFieldReferenceInput, DocxFieldReferenceKind, DocxFieldReferenc
 export { buildDocxMediaLibrary, assertDocxMediaPreparationReady } from './media-preparation.ts';
 export type { DocxMediaAsset, DocxMediaCaptionCandidate, DocxMediaLibrary, DocxMediaOccurrence, DocxMediaPreparationOptions, DocxMediaRightsDeclaration } from './media-preparation.ts';
 
+export { compileDocxFidelity } from './compiler/docx-fidelity-compiler.ts';
+export { generateDocxLossReport } from './compiler/loss-accounting.ts';
+export { generateDocxNativePlacementPlan } from './compiler/placement-planner.ts';
+export {
+  SCHEMA_VERSION as DOCX_FIDELITY_IR_SCHEMA_VERSION,
+  DocxFidelityIRSchema,
+  DocxFidelityBlockSchema,
+  DocxFidelityParagraphBlockSchema,
+  DocxFidelityTableBlockSchema,
+  DocxFidelityUnsupportedBlockSchema,
+  DocxFidelityRunSchema,
+  DocxFidelityRunFormattingSchema,
+  DocxFidelityFieldReferenceSchema,
+  DocxFidelityNotesRegistrySchema,
+  DocxFidelityMediaLibrarySchema,
+  DocxLossAccountingReportSchema,
+  DocxLossFindingSchema,
+  DocxLossSummarySchema,
+  DocxNativePlacementPlanSchema,
+  DocxPlacementBlockSchema,
+  DocxPlacementRunSchema,
+  DocxTablePlacementPlanSchema,
+  DocxNotePlacementPlanSchema,
+  DocxMediaPlacementPlanSchema,
+  DocxFidelityCompilationResultSchema,
+  DocxFidelityCompilerOptionsSchema,
+} from './compiler/ir-types.ts';
+export type {
+  DocxFidelityIR,
+  DocxFidelityBlock,
+  DocxFidelityParagraphBlock,
+  DocxFidelityTableBlock,
+  DocxFidelityUnsupportedBlock,
+  DocxFidelityRun,
+  DocxFidelityRunFormatting,
+  DocxFidelityNoteReferenceRef,
+  DocxFidelityFieldReference,
+  DocxFidelityHyperlink,
+  DocxFidelityMediaOccurrence,
+  DocxFidelityRevision,
+  DocxFidelityNotesRegistry,
+  DocxLossAccountingReport,
+  DocxLossFinding,
+  DocxLossSummary,
+  DocxNativePlacementPlan,
+  DocxPlacementBlock,
+  DocxPlacementRun,
+  DocxTablePlacementPlan,
+  DocxNotePlacementPlan,
+  DocxMediaPlacementPlan,
+  DocxFidelityCompilationResult,
+  DocxFidelityCompilerOptions,
+} from './compiler/ir-types.ts';
+
 export interface DocxParseOptions {
   articleId: string;
   sourceFileId: string;
