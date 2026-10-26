@@ -232,6 +232,25 @@
     };
   }
 
+  function findExactTargetDocument(docs, expectedNativeDocumentId, expectedPath) {
+    if (!docs || docs.length === 0) throw new Error("no-documents-open");
+    if (!expectedNativeDocumentId && !expectedPath) {
+      throw new Error("exact-document-targeting-required");
+    }
+    var expectedIdStr = expectedNativeDocumentId ? String(expectedNativeDocumentId) : null;
+    for (var i = 0; i < docs.length; i++) {
+      var candidate = docs.item(i);
+      var cid = numericId(candidate && candidate.id);
+      var paths = resolveDocumentFilePaths(candidate);
+      var idMatches = !expectedIdStr || (cid === expectedIdStr);
+      var pathMatches = !expectedPath || (paths.fullName === expectedPath || paths.filePath === expectedPath);
+      if (idMatches && pathMatches) {
+        return candidate;
+      }
+    }
+    throw new Error("exact-target-document-not-found:" + (expectedIdStr || "") + ":" + (expectedPath || ""));
+  }
+
   function isWithinFolder(pathStr, folderStr) {
     if (typeof pathStr !== "string" || typeof folderStr !== "string" || pathStr.length === 0 || folderStr.length === 0) {
       return false;
@@ -799,7 +818,7 @@
     if (!docs || docs.length !== 1) {
       throw new Error("close-refused-document-count-must-equal-one");
     }
-    var doc = docs.item(0);
+    var doc = findExactTargetDocument(docs, expectedNativeDocumentId, expectedPath);
     var id = numericId(doc && doc.id);
     var paths = resolveDocumentFilePaths(doc);
     if (
@@ -831,12 +850,7 @@
     var targetStoryId = params.targetStoryId;
     if (!targetStoryId) throw new Error("missing-target-story-id");
 
-    var doc = docs.item(0);
-    if (params.expectedNativeDocumentId) {
-      if (numericId(doc.id) !== String(params.expectedNativeDocumentId)) {
-        throw new Error("document-id-mismatch");
-      }
-    }
+    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath);
 
     var story = null;
     var numericStoryId = Number(targetStoryId);
@@ -926,13 +940,10 @@
     }
 
     var docs = app && app.documents;
-    if (!docs || docs.length === 0) throw new Error("no-documents-open");
-    var doc = docs.item(0);
-
-    if (params.expectedNativeDocumentId) {
-      if (numericId(doc.id) !== String(params.expectedNativeDocumentId)) {
-        throw new Error("document-id-mismatch");
-      }
+    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath);
+    var currentPaths = resolveDocumentFilePaths(doc);
+    if (expectedOutputPath && (expectedOutputPath === currentPaths.fullName || expectedOutputPath === currentPaths.filePath)) {
+      throw new Error("refusing-in-place-template-save");
     }
 
     writeHeartbeat(heartbeatPath, "saving-indd-derivative", { path: expectedOutputPath });
@@ -970,14 +981,7 @@
     }
 
     var docs = app && app.documents;
-    if (!docs || docs.length === 0) throw new Error("no-documents-open");
-    var doc = docs.item(0);
-
-    if (params.expectedNativeDocumentId) {
-      if (numericId(doc.id) !== String(params.expectedNativeDocumentId)) {
-        throw new Error("document-id-mismatch");
-      }
-    }
+    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath);
 
     var preset = null;
     try {
@@ -1070,13 +1074,8 @@
         remainingDocumentCount: 0
       };
     }
-    var doc = docs.item(0);
+    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath);
     var id = numericId(doc && doc.id);
-    if (params.expectedNativeDocumentId) {
-      if (id !== String(params.expectedNativeDocumentId)) {
-        throw new Error("close-refused-document-id-mismatch");
-      }
-    }
     var saveNo = (typeof SaveOptions !== "undefined" && SaveOptions.NO) ? SaveOptions.NO : 1852776494;
     doc.close(saveNo);
     return {

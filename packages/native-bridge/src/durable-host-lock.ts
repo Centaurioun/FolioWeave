@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { lstat, mkdir, open, readFile, unlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DEFAULT_INDESIGN_APP_NAME, DEFAULT_WORKSPACE_ROOT } from './appleevent-runner.ts';
 
@@ -17,11 +18,14 @@ export type ReservationState =
 export interface HostLockPayload {
   readonly lockId: string;
   readonly pid: number;
+  readonly worktreePath: string;
+  readonly sessionId: string;
   readonly hostIdentity: string;
   readonly jobId: string;
   readonly acquiredAt: string;
   readonly heartbeatAt: string;
   readonly state: ReservationState;
+  readonly barrier?: boolean;
   readonly details?: Record<string, unknown>;
 }
 
@@ -183,9 +187,19 @@ export function isProcessRunning(pid: number): boolean {
   }
 }
 
+export function resolveMachineWideLockFilePath(): string {
+  if (process.env.FOLIOWEAVE_HOST_LOCK_PATH) {
+    return path.resolve(process.env.FOLIOWEAVE_HOST_LOCK_PATH);
+  }
+  return path.join(tmpdir(), 'folioweave-host-lock', 'native-indesign-host.lock');
+}
+
 export function resolveDefaultLockFilePath(workspaceRoot?: string): string {
-  const root = path.resolve(workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
-  return path.join(root, '.local', 'locks', 'native-indesign-host.lock');
+  if (workspaceRoot) {
+    const root = path.resolve(workspaceRoot);
+    return path.join(root, '.local', 'locks', 'native-indesign-host.lock');
+  }
+  return resolveMachineWideLockFilePath();
 }
 
 export async function acquireDurableHostLock(
@@ -204,11 +218,14 @@ export async function acquireDurableHostLock(
   const initialPayload: HostLockPayload = {
     lockId: randomUUID(),
     pid: process.pid,
+    worktreePath: process.cwd(),
+    sessionId: randomUUID(),
     hostIdentity,
     jobId,
     acquiredAt: now,
     heartbeatAt: now,
     state: 'reserved',
+    barrier: false,
   };
 
   try {
@@ -265,19 +282,15 @@ export async function acquireDurableHostLock(
         return acquireDurableHostLock(jobId, options);
       }
       throw new HostLockConflictError(
-        `Stale host lock reclamation refused by reconciler (previous job: ${existingPayload.jobId}, PID: ${existingPayload.pid})`,
+        `Stale host lock reclamation refused by reconciler (previous job: ${existingPayload.jobId}, PID: ${existingPayload.pid}, state: ${existingPayload.state})`,
         existingPayload,
       );
     }
 
-    // If no custom reconciler and PID is verified dead, we can safe-reclaim if staleTimeout exceeded
-    if (!pidAlive && elapsedSinceHeartbeat > staleTimeoutMs) {
-      await unlink(lockFilePath).catch(() => undefined);
-      return acquireDurableHostLock(jobId, options);
-    }
-
+    // MANDATORY RECOVERY BARRIER:
+    // A dead PID or expired heartbeat alone NEVER authorizes lock reclamation or command replay.
     throw new HostLockConflictError(
-      `Stale host lock requires reconciliation before reclamation (PID ${existingPayload.pid} is ${pidAlive ? 'alive' : 'dead'}, heartbeat age: ${Math.round(elapsedSinceHeartbeat / 1000)}s)`,
+      `Stale host lock retained by durable recovery barrier (PID ${existingPayload.pid} is ${pidAlive ? 'alive' : 'dead'}, heartbeat age: ${Math.round(elapsedSinceHeartbeat / 1000)}s, state: ${existingPayload.state}). A dead PID or expired heartbeat alone never authorizes automatic lock reclamation; explicit reconciliation is required.`,
       existingPayload,
     );
   }

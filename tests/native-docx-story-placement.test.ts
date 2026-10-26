@@ -25,14 +25,15 @@ test('Task #06: Native DOCX placement into authorized Story (success path)', asy
     const docxBuf = await buildSyntheticDocxBuffer('simple-article');
     const docxSha256 = createHash('sha256').update(docxBuf).digest('hex');
 
-    // 3. Define semantic context with active story 401
+    // 3. Define semantic context with active story 401 and authentic approved operation
+    const opId = 'op-place-docx-401';
     const semanticContext: SemanticDocumentContext = {
       fingerprint: 'fp-target-doc-1234',
       activeStoryIds: new Set(['401']),
       orphanStoryIds: new Set(['uc29']),
       knownFrameIds: new Set(['501']),
       knownArchetypeIds: new Set(),
-      approvedOperationIds: new Set(),
+      approvedOperationIds: new Set([opId]),
     };
 
     // 4. Place DOCX into story 401
@@ -48,6 +49,7 @@ test('Task #06: Native DOCX placement into authorized Story (success path)', asy
       semanticContext,
       expectedVersion: 1,
       currentPlanVersion: 1,
+      operationId: opId,
       runner: host.runDispatch,
     });
 
@@ -269,13 +271,14 @@ test('Task #06: Post-placement text mismatch detects prose corruption', async ()
     const docxBuf = await buildSyntheticDocxBuffer('simple-article');
     const docxSha256 = createHash('sha256').update(docxBuf).digest('hex');
 
+    const opId = 'op-place-docx-corrupt';
     const semanticContext: SemanticDocumentContext = {
       fingerprint: 'fp-target-doc-1234',
       activeStoryIds: new Set(['401']),
       orphanStoryIds: new Set(['uc29']),
       knownFrameIds: new Set(['501']),
       knownArchetypeIds: new Set(),
-      approvedOperationIds: new Set(),
+      approvedOperationIds: new Set([opId]),
     };
 
     // Wrap runner with corrupted text output
@@ -304,12 +307,63 @@ test('Task #06: Post-placement text mismatch detects prose corruption', async ()
           semanticContext,
           expectedVersion: 1,
           currentPlanVersion: 1,
+          operationId: opId,
           runner: corruptingRunner,
         });
       },
       (err: any) => {
         assert(err instanceof DocxPlacementError);
         assert.equal(err.code, 'METIN_UYUSMAZLIGI');
+        return true;
+      },
+    );
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Task #06: Unapproved operation is strictly rejected with ONAY_GEREKLI', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-docx-placement-'));
+
+  try {
+    const doc = host.app.documents.add();
+    doc.save({ fsName: path.join(tempDir, 'sample-derivative.indd') });
+
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    const docxSha256 = createHash('sha256').update(docxBuf).digest('hex');
+
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-target-doc-1234',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(['uc29']),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(), // Empty! No approval!
+    };
+
+    await assert.rejects(
+      async () => {
+        await placeDocxIntoNativeStory({
+          runDir: tempDir,
+          docxBuffer: docxBuf,
+          docxSha256,
+          targetDocument: {
+            nativeDocumentId: doc.id,
+            filePath: doc.fullName.fsName,
+          },
+          targetStoryId: '401',
+          semanticContext,
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          operationId: 'unapproved-op-xyz',
+          runner: host.runDispatch,
+        });
+      },
+      (err: any) => {
+        assert(err instanceof DocxPlacementError);
+        assert.equal(err.code, 'ONAY_GEREKLI');
         return true;
       },
     );

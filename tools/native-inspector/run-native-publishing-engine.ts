@@ -104,13 +104,14 @@ export async function runNativePublishingCli(
   }
 
   const targetStoryId = args.targetStoryId ?? 'auto';
+  const approvedOperationId = `op-cli-approved-${runId}`;
   const semanticContext: SemanticDocumentContext = {
     fingerprint: 'fp-target-doc-live',
     activeStoryIds: new Set([targetStoryId]),
     orphanStoryIds: new Set(['uc29']),
     knownFrameIds: new Set(['501']),
     knownArchetypeIds: new Set(),
-    approvedOperationIds: new Set(),
+    approvedOperationIds: new Set([approvedOperationId]),
   };
 
   const receipt = await executeNativePublishingPipeline({
@@ -120,6 +121,7 @@ export async function runNativePublishingCli(
     semanticContext,
     expectedVersion: 1,
     currentPlanVersion: 1,
+    approvedOperationId,
     options: {
       workspaceRoot,
       outputDir: runDir,

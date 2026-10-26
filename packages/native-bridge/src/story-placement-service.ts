@@ -78,10 +78,17 @@ export async function placeDocxIntoNativeStory(
   }
 
   // 2. Story target authorization (validateStoryTarget)
-  // Construct EditOperation for validation
+  // Determine effective operation ID: bind to caller operationId or authentic approved ID
+  const effectiveOperationId = request.operationId ?? (
+    request.semanticContext.approvedOperationIds.size === 1
+      ? Array.from(request.semanticContext.approvedOperationIds)[0]!
+      : `op-place-docx-${Date.now()}`
+  );
+
+  // Construct EditOperation for validation with authentic approval enforcement
   const op: EditOperation = {
     schemaVersion: SCHEMA_VERSION,
-    operationId: request.operationId ?? `op-place-docx-${Date.now()}`,
+    operationId: effectiveOperationId,
     documentFingerprint: request.expectedDocumentFingerprint ?? request.semanticContext.fingerprint,
     operation: 'replace_story_content',
     target: {
@@ -90,10 +97,17 @@ export async function placeDocxIntoNativeStory(
     bindingState: 'confirmed',
     preconditions: [],
     preserve: [],
-    requiresApproval: false,
+    requiresApproval: true,
   };
 
-  validateStoryTarget(op, request.semanticContext);
+  try {
+    validateStoryTarget(op, request.semanticContext);
+  } catch (err: any) {
+    if (err?.message && String(err.message).includes('ONAY_GEREKLI')) {
+      throw new DocxPlacementError('ONAY_GEREKLI', String(err.message));
+    }
+    throw err;
+  }
 
   // 3. Parse DOCX and verify Content Ledger loss-accounting
   const structuredArticle = await parseDocxBuffer(request.docxBuffer, {
@@ -109,10 +123,15 @@ export async function placeDocxIntoNativeStory(
 
   // Verify unsupported blocks: fail closed on unhandled loss
   const unsupportedBlocks = contentLedger.blocks.filter((b) => b.classification === 'unsupported');
-  if (unsupportedBlocks.length > 0) {
+  if (
+    unsupportedBlocks.length > 0 ||
+    contentLedger.accounting.unsupportedBlocks > 0 ||
+    contentLedger.accounting.unsupportedConstructCount > 0 ||
+    contentLedger.unsupportedConstructs.length > 0
+  ) {
     throw new DocxPlacementError(
       'DESTEKLENMEYEN_ICERIK',
-      `DOCX contains ${unsupportedBlocks.length} unsupported block(s) (e.g. equations or unknown XML). Cannot place silently.`,
+      `DOCX contains unsupported block(s) or constructs. Cannot place silently without content loss.`,
     );
   }
 
@@ -141,6 +160,13 @@ export async function placeDocxIntoNativeStory(
 
   if (placementBlocks.length === 0) {
     throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
+  }
+
+  if (placementBlocks.length !== contentLedger.blocks.length) {
+    throw new DocxPlacementError(
+      'ICERIK_KAYBI',
+      `DOCX content loss detected: parsed ${contentLedger.blocks.length} block(s), but only ${placementBlocks.length} could be placed. Silent loss is forbidden.`,
+    );
   }
 
   const expectedCanonicalText = expectedTextSegments.join('\r');

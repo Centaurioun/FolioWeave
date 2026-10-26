@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { SemanticDocumentContext } from '../../contracts/src/index.ts';
@@ -9,7 +9,9 @@ import {
   DEFAULT_WORKSPACE_ROOT,
   verifyAndHashRegularFile,
   type AppleEventScriptRunner,
+  type FileDigestAndStat,
 } from './appleevent-runner.ts';
+import { safeCloseTargetDocument } from './cleanup.ts';
 import {
   acquireDurableHostLock,
   withDurableHostLock,
@@ -24,6 +26,8 @@ import {
   type HonestProofClassification,
   type NativePdfProofReceipt,
 } from './pdf-proof-service.ts';
+import { assertHostIdleAndClean } from './preflight.ts';
+import { DurableRecoveryStore } from './recovery-engine.ts';
 import {
   placeDocxIntoNativeStory,
   type NativeDocxPlacementReceipt,
@@ -38,6 +42,7 @@ export interface NativePublishingEngineOptions {
   readonly pdfExportPreset?: string;
   readonly timeoutMs?: number;
   readonly durableLockOptions?: DurableHostLockOptions;
+  readonly recoveryStore?: DurableRecoveryStore;
 }
 
 export interface NativePublishingRequest {
@@ -49,6 +54,7 @@ export interface NativePublishingRequest {
   readonly currentPlanVersion: number;
   readonly expectedDocumentFingerprint?: string;
   readonly templateInddPath?: string;
+  readonly approvedOperationId?: string;
   readonly options?: NativePublishingEngineOptions;
 }
 
@@ -146,56 +152,63 @@ export async function executeNativePublishingPipeline(
   const docxStat = await verifyAndHashRegularFile(request.docxPath);
   const docxBuffer = await readFile(docxStat.canonicalPath);
 
+  const recoveryStore = request.options?.recoveryStore ?? new DurableRecoveryStore(workspaceRoot);
+  await recoveryStore.recordTransition(request.jobId, 'PENDING', {
+    runId,
+    runDir,
+    targetStoryId: request.targetStoryId,
+    docxSha256: docxStat.sha256,
+    expectedVersion: request.expectedVersion,
+  });
+
   // 2. Wrap execution inside durable cross-process host lock
   return await withDurableHostLock(
     request.jobId,
     async (lock) => {
-      // Step A: Host Preflight (modalState === false, documentCount === 0)
+      await recoveryStore.recordTransition(request.jobId, 'ACQUIRED', { runId });
+
+      // Step A: Host Preflight (verify idle, responsive, modalState === false, documentCount === 0)
       const startPreflight = performance.now();
-      const preflightDispatch = await runner({
+      const hostCheck = await assertHostIdleAndClean(runner, {
         runDir,
-        stepName: '01-preflight',
-        params: { operation: 'preflight-host' },
         timeoutMs: 10_000,
       });
-      const preflightResult = preflightDispatch.parsedResult;
-      if (!preflightResult || !preflightResult.ok) {
-        throw new Error(`Host preflight failed: ${String(preflightResult?.error ?? 'unknown')}`);
-      }
-      const hostInfo = preflightResult.host as {
-        name: string;
-        version: string;
-        modalState: boolean;
-        documentCount: number;
-      };
-      if (hostInfo.modalState) {
-        throw new Error('Refusing publish: Adobe InDesign host is currently in a modal state.');
-      }
-      if (hostInfo.documentCount !== 0) {
-        throw new Error(
-          `Refusing publish: Adobe InDesign host has ${hostInfo.documentCount} open document(s); zero open documents required to protect user work.`,
-        );
-      }
       const preflightMs = Math.round((performance.now() - startPreflight) * 100) / 100;
+      const hostInfo = {
+        name: hostCheck.hostName,
+        version: hostCheck.hostVersion,
+        modalState: hostCheck.modalState,
+        documentCount: hostCheck.openDocCount,
+      };
 
-      // Transition lock state to dispatched
+      // Transition lock state to dispatched and record EXECUTING state
       await lock.transitionState('dispatched', { runId, step: 'creating-fixture' });
+      await recoveryStore.recordTransition(request.jobId, 'EXECUTING', {
+        runId,
+        details: { step: 'creating-fixture', host: hostInfo },
+      });
 
-      // Step B: Create isolated working fixture in runDir (or open template copy)
+      // Step B: Create isolated working fixture in runDir (or copy template and open copy)
       const startFixture = performance.now();
       let nativeDocId: number;
       let workingInddPath: string;
       let effectiveStoryId = request.targetStoryId;
+      let templateStatBefore: FileDigestAndStat | null = null;
 
       if (request.templateInddPath) {
-        // Open designated template copy
+        // Source Immutability: hash template before and copy to runDir so source template is never opened for write
+        templateStatBefore = await verifyAndHashRegularFile(request.templateInddPath);
+        const templateWorkingCopy = path.join(runDir, `template-working-${runId}.indd`);
+        await copyFile(templateStatBefore.canonicalPath, templateWorkingCopy);
+
+        // Open isolated working copy
         const openDispatch = await runner({
           runDir,
-          stepName: '02-open-template',
+          stepName: '02-open-template-copy',
           params: {
             operation: 'open-target-document',
-            filePath: request.templateInddPath,
-            allowedFolder: path.dirname(request.templateInddPath),
+            filePath: templateWorkingCopy,
+            allowedFolder: runDir,
           },
           timeoutMs: request.options?.timeoutMs ?? 15_000,
         });
@@ -230,12 +243,25 @@ export async function executeNativePublishingPipeline(
       }
       const fixtureMs = Math.round((performance.now() - startFixture) * 100) / 100;
 
-      const effectiveContext: SemanticDocumentContext = request.targetStoryId === 'auto'
-        ? {
-            ...request.semanticContext,
-            activeStoryIds: new Set([...request.semanticContext.activeStoryIds, effectiveStoryId]),
-          }
-        : request.semanticContext;
+      await recoveryStore.recordTransition(request.jobId, 'EXECUTING', {
+        nativeDocId,
+        workingInddPath,
+        details: { step: 'fixture-ready' },
+      });
+
+      const approvedSet = new Set(request.semanticContext.approvedOperationIds);
+      if (request.approvedOperationId) {
+        approvedSet.add(request.approvedOperationId);
+      }
+      const activeStories = request.targetStoryId === 'auto'
+        ? new Set([...request.semanticContext.activeStoryIds, effectiveStoryId])
+        : request.semanticContext.activeStoryIds;
+
+      const effectiveContext: SemanticDocumentContext = {
+        ...request.semanticContext,
+        activeStoryIds: activeStories,
+        approvedOperationIds: approvedSet,
+      };
 
       await lock.heartbeat({ step: 'placing-docx' });
 
@@ -248,6 +274,7 @@ export async function executeNativePublishingPipeline(
       let postCloseCount = 0;
       let closeMs = 0;
 
+      let pipelineThrew = false;
       try {
         // Step C: Roadmap Task #06 — Native DOCX placement into authorized Story
         const startPlacement = performance.now();
@@ -264,6 +291,7 @@ export async function executeNativePublishingPipeline(
           expectedVersion: request.expectedVersion,
           currentPlanVersion: request.currentPlanVersion,
           expectedDocumentFingerprint: request.expectedDocumentFingerprint,
+          operationId: request.approvedOperationId,
           runner,
           timeoutMs: request.options?.timeoutMs,
         });
@@ -313,25 +341,47 @@ export async function executeNativePublishingPipeline(
           timeoutMs: request.options?.timeoutMs,
         });
         pdfExportMs = Math.round((performance.now() - startPdf) * 100) / 100;
+      } catch (pipelineErr) {
+        pipelineThrew = true;
+        // Record recovery barrier on pipeline error
+        await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
+          destinationInddPath: derivativeReceipt?.derivativeInddPath,
+          destinationPdfPath: pdfReceipt?.pdfPath,
+          details: { error: String(pipelineErr) },
+        });
+        throw pipelineErr;
       } finally {
         await lock.heartbeat({ step: 'closing-host-document' });
-        // Step F: Clean host teardown
+        // Step F: Safe Target Document Close
         const startClose = performance.now();
+        let closeError: unknown = null;
         try {
-          const closeDispatch = await runner({
+          const currentDocPath = derivativeReceipt?.derivativeInddPath ?? workingInddPath;
+          const closeReceipt = await safeCloseTargetDocument({
             runDir,
-            stepName: '05-close-document',
-            params: {
-              operation: 'close-target-document',
-              expectedNativeDocumentId: nativeDocId,
-            },
+            runner,
+            expectedNativeDocumentId: nativeDocId,
+            expectedPath: currentDocPath,
             timeoutMs: 10_000,
           });
-          postCloseCount = Number(closeDispatch.parsedResult.remainingDocumentCount ?? 0);
-        } catch (_closeErr) {
-          // ignore close error if prior step threw
+          postCloseCount = closeReceipt.remainingDocumentCount;
+        } catch (closeErr) {
+          closeError = closeErr;
         }
         closeMs = Math.round((performance.now() - startClose) * 100) / 100;
+        if (closeError && !pipelineThrew) {
+          throw closeError;
+        }
+      }
+
+      // Verify original template bytes if template was provided
+      if (templateStatBefore && request.templateInddPath) {
+        const templateStatAfter = await verifyAndHashRegularFile(request.templateInddPath);
+        if (templateStatAfter.sha256 !== templateStatBefore.sha256) {
+          throw new Error(
+            `TEMPLATE MUTATION DETECTED: Source template ${request.templateInddPath} was modified!`,
+          );
+        }
       }
 
       if (postCloseCount !== 0) {
@@ -343,6 +393,13 @@ export async function executeNativePublishingPipeline(
 
       // Transition lock state to response-received
       await lock.transitionState('response-received', { runId, status: 'complete' });
+
+      // Record COMPLETED in durable recovery store
+      await recoveryStore.recordTransition(request.jobId, 'COMPLETED', {
+        destinationInddPath: derivativeReceipt.derivativeInddPath,
+        destinationPdfPath: pdfReceipt.pdfPath,
+        details: { status: 'complete', runId },
+      });
 
       const totalMs = Math.round((performance.now() - startTotalMs) * 100) / 100;
       const now = new Date().toISOString();

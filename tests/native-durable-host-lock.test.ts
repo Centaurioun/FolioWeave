@@ -161,6 +161,8 @@ test('Durable Host Lock: stale lock reconciliation handler permits reclamation',
     const stalePayload: HostLockPayload = {
       lockId: 'stale-lock-uuid',
       pid: deadPid,
+      worktreePath: tempDir,
+      sessionId: 'session-old-123',
       hostIdentity: 'Adobe InDesign 2026',
       jobId: 'old-dead-job',
       acquiredAt: new Date(Date.now() - 3600_000).toISOString(),
@@ -220,3 +222,50 @@ test('Durable Host Lock: isProcessRunning checks valid and dead PIDs', () => {
   assert.equal(isProcessRunning(0), false);
   assert.equal(isProcessRunning(99999999), false);
 });
+
+test('Durable Host Lock: dead PID and expired heartbeat retain barrier and block reclamation without reconciler', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-barrier-test-'));
+  const lockFilePath = path.join(tempDir, 'test-host.lock');
+
+  try {
+    const deadPid = 99999999;
+    const stalePayload: HostLockPayload = {
+      lockId: 'stale-barrier-uuid',
+      pid: deadPid,
+      worktreePath: tempDir,
+      sessionId: 'session-barrier-123',
+      hostIdentity: 'Adobe InDesign 2026',
+      jobId: 'crashed-job-with-barrier',
+      acquiredAt: new Date(Date.now() - 3600_000).toISOString(),
+      heartbeatAt: new Date(Date.now() - 3600_000).toISOString(),
+      state: 'dispatched',
+    };
+    await writeFile(lockFilePath, JSON.stringify(stalePayload));
+
+    // Without reconcileStaleLock, acquisition must FAIL CLOSED
+    await assert.rejects(
+      async () => {
+        await acquireDurableHostLock('new-job-attempt', {
+          lockFilePath,
+          heartbeatIntervalMs: 0,
+          staleTimeoutMs: 10_000,
+        });
+      },
+      (err: unknown) => {
+        assert(err instanceof HostLockConflictError);
+        assert(err.message.includes('durable recovery barrier'));
+        assert(err.message.includes('explicit reconciliation is required'));
+        assert.equal(err.existingLock.jobId, 'crashed-job-with-barrier');
+        return true;
+      },
+    );
+
+    // The lock file must still exist and must NOT be unlinked
+    const raw = await readFile(lockFilePath, 'utf8');
+    const onDisk = JSON.parse(raw);
+    assert.equal(onDisk.jobId, 'crashed-job-with-barrier');
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+

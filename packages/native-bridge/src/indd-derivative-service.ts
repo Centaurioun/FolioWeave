@@ -1,3 +1,4 @@
+import path from 'node:path';
 import {
   verifyAndHashRegularFile,
   type AppleEventScriptRunner,
@@ -44,6 +45,21 @@ export class InddDerivativeError extends Error {
 export async function produceEditableInddDerivative(
   request: InddDerivativeRequest,
 ): Promise<InddDerivativeReceipt> {
+  // Guard: Never overwrite target document or protected source files in place
+  const resolvedDest = path.resolve(request.destinationInddPath);
+  if (request.targetDocument.filePath && resolvedDest === path.resolve(request.targetDocument.filePath)) {
+    throw new InddDerivativeError(
+      'KAYNAK_UZERINE_YAZILAMAZ',
+      `Destination INDD path (${resolvedDest}) matches source document path. Overwriting source template in-place is forbidden.`,
+    );
+  }
+  if (request.sourceFilesToProtect?.some((src) => path.resolve(src) === resolvedDest)) {
+    throw new InddDerivativeError(
+      'KAYNAK_UZERINE_YAZILAMAZ',
+      `Destination INDD path (${resolvedDest}) matches a protected source file. Overwriting source files is forbidden.`,
+    );
+  }
+
   // 1. Pre-operation SHA-256 byte hashing of all protected source files
   const sourceDigestsBefore = new Map<string, FileDigestAndStat>();
   if (request.sourceFilesToProtect) {

@@ -23,14 +23,14 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
     await writeFile(sourceDocxPath, docxBuf);
     const originalDocxContent = await readFile(sourceDocxPath);
 
-    // 2. Define semantic context
+    const opId = 'op-e2e-approved-1';
     const semanticContext: SemanticDocumentContext = {
       fingerprint: 'fp-issue-2026',
       activeStoryIds: new Set(['401']),
       orphanStoryIds: new Set(['uc29']),
       knownFrameIds: new Set(['501']),
       knownArchetypeIds: new Set(),
-      approvedOperationIds: new Set(),
+      approvedOperationIds: new Set([opId]),
     };
 
     // 3. Execute integrated pipeline
@@ -41,6 +41,7 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
       semanticContext,
       expectedVersion: 1,
       currentPlanVersion: 1,
+      approvedOperationId: opId,
       options: {
         workspaceRoot: tempDir,
         outputDir: path.join(tempDir, 'output-artifacts'),
@@ -311,13 +312,14 @@ test('Native Publishing Engine: protects templateInddPath in sourceFilesToProtec
     await writeFile(templatePath, initialTemplateBytes);
     const templateSha256Before = createHash('sha256').update(initialTemplateBytes).digest('hex');
 
+    const opId = 'op-template-approved-1';
     const semanticContext: SemanticDocumentContext = {
       fingerprint: 'fp-template-issue',
       activeStoryIds: new Set(['401']),
       orphanStoryIds: new Set(['uc29']),
       knownFrameIds: new Set(['501']),
       knownArchetypeIds: new Set(),
-      approvedOperationIds: new Set(),
+      approvedOperationIds: new Set([opId]),
     };
 
     const receipt = await executeNativePublishingPipeline({
@@ -328,6 +330,7 @@ test('Native Publishing Engine: protects templateInddPath in sourceFilesToProtec
       templateInddPath: templatePath,
       expectedVersion: 1,
       currentPlanVersion: 1,
+      approvedOperationId: opId,
       options: {
         workspaceRoot: tempDir,
         outputDir: path.join(tempDir, 'template-output'),
