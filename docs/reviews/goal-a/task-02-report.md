@@ -164,3 +164,7 @@ TDD evidence from the implementer: the exact-deadline test failed before the imp
 ### Current A-02 disposition
 
 Offline inspection preparation is **PARTIAL**: the bounded candidate, strict normalizer, explicit timeout rejection, and a staged hash/host procedure are ready for controlled authorization. Native metadata acceptance remains **NOT VERIFIED**: no synthetic INDD was created in this continuation, no real host JSON exists, and no derivative file hash has been captured. A #02 must remain incomplete until exact host identity/path and required metadata are captured, independently hashed before/after, and the actual returned JSON passes strict schema validation. Native readiness remains **NO-GO**.
+
+### Read-only host state follow-up (2026-10-26)
+
+In a later read-only CUA observation, `cua.getState()` listed InDesign as running and `cua.getApp("com.adobe.InDesign")` bound the Adobe InDesign 2026 window. Its accessibility tree showed the Home tab selected, a Recent file listing, and no document canvas/window or modal in the returned tree. This observation is limited to the visible tree: it does not prove that every InDesign document collection is empty. No creator or inspector panel was loaded or invoked, and no document was created, saved, inspected, or hashed; no metadata JSON was produced. The separate, one-time creator approval is pending. The earlier timeout and `Book 1.indb` events above remain historical records and are not superseded by this observation.
