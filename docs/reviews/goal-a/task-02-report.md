@@ -127,3 +127,9 @@ Focused tests are in `tests/native-inspector-report-normalizer.test.ts`: strict-
 ## Commit
 
 Implementation/test commit SHA: `3dd764c7f51177a944634bc4eb8fade38e71183d`; initial closeout report SHA: `7d6bd932f8f54615a570769394486f8c66c8a88e`; prior host-blocker correction SHA: `e1b3dfb9d9621dcb4c76581a83835f59fdf59cb5`; synthetic fixture creator and tests: `36d33442d48ae9e8190fd69e31284c856c125d45`; bounded untrusted-report normalizer and tests: `e3b5f9aac89f6b7ea272a8f8db990801cb474dfd`. Task #02 remains incomplete regardless of offline test results.
+
+## Independent offline review follow-up: exact path binding
+
+At commit `0aef855eb649fd4466a169e876581424d340d48`, an independent review found that the panel truncated exact paths to 256 characters before comparison. The reviewer reproduced acceptance of two different paths whose first 256 characters matched but whose suffixes differed (271 characters total). The narrow fix preserves the full path for equality checks and rejects paths longer than 2,048 characters, matching the strict normalizer schema's path limit. Regression tests verify refusal of the mismatched-suffix path and acceptance of an exact matching long path. Independent code review accepted this fix.
+
+Verification recorded for that commit: focused inspection suite **13/13 passed**; full `npm test` **441/441 passed**; `npm run build` **passed**. `npm run lint` remained blocked by missing Playwright dependencies. This is offline security and test evidence only. **A-02 remains PARTIAL / native metadata NOT VERIFIED** until an authorized host output is captured and exact document identity, source/derivative hashes, and strict schema validation are evidenced.
