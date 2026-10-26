@@ -77,6 +77,32 @@ export function generateDocxLossReport(input: LossAccountingInput): DocxLossAcco
     if (block.kind === 'paragraph') {
       fieldReferenceCount += block.fieldReferences.length;
 
+      // Preserve detailed inline fidelity in the IR while explicitly recording
+      // constructs that the native placement block cannot carry.
+      for (const run of block.runs) {
+        if (run.formatting.characterStyle !== null) {
+          findings.push({
+            sourcePath: block.sourcePath,
+            blockId: block.id,
+            construct: `character-style:${run.formatting.characterStyle}`,
+            disposition: 'review-required',
+            reason: 'Character style is preserved in the fidelity IR but is not representable by the native placement contract.',
+            evidenceText: run.text || null,
+          });
+        }
+      }
+
+      for (const hyperlink of block.hyperlinks) {
+        findings.push({
+          sourcePath: hyperlink.sourcePath,
+          blockId: block.id,
+          construct: 'hyperlink',
+          disposition: 'review-required',
+          reason: 'Hyperlink target and range are preserved in the fidelity IR but are not representable by the native placement contract.',
+          evidenceText: hyperlink.displayText || null,
+        });
+      }
+
       // Check paragraph classification
       if (block.classification === 'unsupported') {
         unsupportedBlocks += 1;
@@ -127,6 +153,17 @@ export function generateDocxLossReport(input: LossAccountingInput): DocxLossAcco
             construct: `field:${field.kind}`,
             disposition: 'review-required',
             reason: field.reason ?? 'İnceleme gerektiren alan kodu (ör. yer imi başvurusu)',
+            evidenceText: field.displayText || null,
+          });
+        } else {
+          // Supported field text can be placed as plain text, but the native
+          // block cannot preserve its target or field semantics.
+          findings.push({
+            sourcePath: field.sourcePath,
+            blockId: block.id,
+            construct: `field:${field.kind}`,
+            disposition: 'review-required',
+            reason: 'Field text is preserved, but its target and field semantics are not representable by the native placement contract.',
             evidenceText: field.displayText || null,
           });
         }

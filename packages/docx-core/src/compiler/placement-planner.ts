@@ -116,6 +116,22 @@ export function generateDocxNativePlacementPlan(
     blockReasons.push('contains-field-references-requiring-review');
   }
 
+  if (lossReport.findings.some((finding) => finding.construct.startsWith('character-style:'))) {
+    blockReasons.push('contains-character-styles-not-representable-in-native-placement');
+  }
+
+  if (lossReport.findings.some((finding) => finding.construct === 'hyperlink')) {
+    blockReasons.push('contains-hyperlinks-not-representable-in-native-placement');
+  }
+
+  if (
+    lossReport.findings.some(
+      (finding) => finding.construct.startsWith('field:') && finding.disposition === 'review-required',
+    )
+  ) {
+    blockReasons.push('contains-fields-requiring-review');
+  }
+
   const hasIssues = ir.notes.issues.length > 0;
   if (hasIssues) {
     blockReasons.push('contains-note-preparation-issues');

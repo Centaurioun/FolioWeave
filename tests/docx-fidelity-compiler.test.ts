@@ -390,6 +390,53 @@ test('compiler: compiles hyperlinks, bookmark REF fields, and flags unsupported 
     ),
   );
   assert.equal(result.placementPlan.placementEligibility, 'ineligible');
+  assert.ok(result.placementPlan.blockReasons.includes('unsupported-content-present'));
+});
+
+test('compiler: requires review for character styles and hyperlink data omitted by native placement', async () => {
+  const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p><w:r><w:rPr><w:rStyle w:val="Emphasis"/></w:rPr><w:t>Styled text</w:t></w:r></w:p>
+    <w:p><w:hyperlink r:id="rIdLink"><w:r><w:t>Editorial link</w:t></w:r></w:hyperlink></w:p>
+    <w:p><w:fldSimple w:instr="HYPERLINK &quot;https://folioweave.example.com/&quot;"><w:r><w:t>Field link</w:t></w:r></w:fldSimple></w:p>
+  </w:body>
+</w:document>`;
+  const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://folioweave.example.com/editorial" TargetMode="External"/>
+</Relationships>`;
+  const result = await compileDocxFidelity(await buildCustomDocx({ documentXml: docXml, relsXml }));
+
+  const styled = result.ir.blocks[0];
+  assert.equal(styled.kind, 'paragraph');
+  if (styled.kind === 'paragraph') {
+    assert.equal(styled.runs[0].formatting.characterStyle, 'Emphasis');
+    assert.equal(styled.classification, 'review-required');
+    assert.ok(result.lossReport.findings.some((finding) => finding.construct === 'character-style:Emphasis' && finding.disposition === 'review-required'));
+  }
+
+  const directLink = result.ir.blocks[1];
+  assert.equal(directLink.kind, 'paragraph');
+  if (directLink.kind === 'paragraph') {
+    assert.equal(directLink.hyperlinks[0].target, 'https://folioweave.example.com/editorial');
+    assert.equal(directLink.classification, 'review-required');
+  }
+  assert.ok(result.lossReport.findings.some((finding) => finding.construct === 'hyperlink' && finding.disposition === 'review-required'));
+
+  const fieldLink = result.ir.blocks[2];
+  assert.equal(fieldLink.kind, 'paragraph');
+  if (fieldLink.kind === 'paragraph') {
+    assert.equal(fieldLink.fieldReferences[0].classification, 'supported-text');
+  }
+  assert.ok(result.lossReport.findings.some((finding) => finding.construct === 'field:hyperlink' && finding.disposition === 'review-required'));
+
+  assert.equal(result.lossReport.overallDisposition, 'review-required');
+  assert.equal(result.placementPlan.placementEligibility, 'requires-review');
+  assert.ok(result.placementPlan.blockReasons.includes('contains-character-styles-not-representable-in-native-placement'));
+  assert.ok(result.placementPlan.blockReasons.includes('contains-hyperlinks-not-representable-in-native-placement'));
+  assert.ok(result.placementPlan.blockReasons.includes('contains-fields-requiring-review'));
+  assert.equal('characterStyle' in result.placementPlan.placementBlocks[0].runs![0], false);
 });
 
 test('compiler: media library deduplicates by SHA-256 and enforces rights declarations', async () => {

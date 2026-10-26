@@ -152,6 +152,30 @@ export async function compileDocxFidelity(
       const unsupportedConstructs = [...block.unsupportedConstructs];
       let classification = block.classification;
 
+      // The PR #40 placement contract carries bold/italic/underline only. Keep
+      // character styles in the fidelity IR, but require review before placing
+      // them so style names are never silently dropped.
+      const unrepresentedCharacterStyles = new Set(
+        block.runs
+          .map((run) => run.formatting.characterStyle)
+          .filter((style): style is string => style !== null),
+      );
+      if (unrepresentedCharacterStyles.size > 0) {
+        if (classification === 'supported-text') classification = 'review-required';
+        unsupportedConstructs.push(
+          ...[...unrepresentedCharacterStyles].map(
+            (style) => `character-style-not-representable-in-native-placement:${style}`,
+          ),
+        );
+      }
+
+      // Hyperlink targets and ranges are represented in the IR, but not in the
+      // PR #40 placement block. Require review for every such paragraph.
+      if (block.hyperlinks.length > 0) {
+        if (classification === 'supported-text') classification = 'review-required';
+        unsupportedConstructs.push('hyperlink-not-representable-in-native-placement');
+      }
+
       let runs: DocxFidelityRun[] = [];
       if (block.runs.length > 0 || block.text.length === 0) {
         try {
