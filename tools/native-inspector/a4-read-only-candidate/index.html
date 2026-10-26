@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FolioWeave A4 Read-only Inspection</title>
+  <style>
+    body { font: 13px sans-serif; margin: 16px; color: #202124; }
+    label { display: block; margin: 12px 0 6px; font-weight: 600; }
+    textarea { box-sizing: border-box; width: 100%; min-height: 120px; resize: vertical; }
+    #report { min-height: 240px; }
+    button { margin-top: 12px; min-height: 36px; }
+    #status { min-height: 2.8em; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>A4 read-only inspection</h1>
+    <p>Paste one target binding, then inspect the one matching saved, unmodified document. Story text and filesystem contents are never read.</p>
+    <label for="target">Target binding JSON</label>
+    <textarea id="target" maxlength="16384" spellcheck="false" aria-describedby="status"></textarea>
+    <button id="inspect" type="button">Inspect matching document</button>
+    <label for="report">Untrusted native metadata JSON</label>
+    <textarea id="report" readonly spellcheck="false"></textarea>
+    <p id="status" role="status" aria-live="polite">No document has been inspected.</p>
+  </main>
+  <script src="main.js"></script>
+</body>
+</html>

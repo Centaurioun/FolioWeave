@@ -79,6 +79,7 @@ export async function buildSyntheticIdmlBuffer(
     </ParagraphStyle>
   </RootParagraphStyleGroup>
   <RootCharacterStyleGroup Self="u_cstyle_root">
+    <CharacterStyle Self="CharacterStyle/$ID/[No character style]" Name="$ID/[No character style]"/>
     <CharacterStyle Self="CharacterStyle/Vurgu_Italik" Name="Vurgu_Italik" FontStyle="Italic"/>
     <CharacterStyle Self="CharacterStyle/Konusmaci_Kalin" Name="Konusmaci_Kalin" FontStyle="Bold"/>
   </RootCharacterStyleGroup>
@@ -104,9 +105,9 @@ export async function buildSyntheticIdmlBuffer(
     'Resources/Fonts.xml',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Fonts xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
-  <FontFamily Self="di39" Name="Fraunces"/>
-  <FontFamily Self="di42" Name="Source Serif 4"/>
-  <FontFamily Self="di45" Name="Plus Jakarta Sans"/>
+  <FontFamily Self="di39" Name="Fraunces"><Font Self="di40" FontFamily="di39" Name="Fraunces Regular" PostScriptName="FolioWeaveSynthetic-Fraunces-Regular" Status="NotAvailable" FontStyleName="Regular" FontStyleNameNative="Regular" FontType="Unknown" FullName="Fraunces Regular" FullNameNative="Fraunces Regular" PlatformName="FolioWeaveSynthetic" Version="Unknown" WritingScript="0"/></FontFamily>
+  <FontFamily Self="di42" Name="Source Serif 4"><Font Self="di43" FontFamily="di42" Name="Source Serif 4 Regular" PostScriptName="FolioWeaveSynthetic-SourceSerif4-Regular" Status="NotAvailable" FontStyleName="Regular" FontStyleNameNative="Regular" FontType="Unknown" FullName="Source Serif 4 Regular" FullNameNative="Source Serif 4 Regular" PlatformName="FolioWeaveSynthetic" Version="Unknown" WritingScript="0"/></FontFamily>
+  <FontFamily Self="di45" Name="Plus Jakarta Sans"><Font Self="di46" FontFamily="di45" Name="Plus Jakarta Sans Regular" PostScriptName="FolioWeaveSynthetic-PlusJakartaSans-Regular" Status="NotAvailable" FontStyleName="Regular" FontStyleNameNative="Regular" FontType="Unknown" FullName="Plus Jakarta Sans Regular" FullNameNative="Plus Jakarta Sans Regular" PlatformName="FolioWeaveSynthetic" Version="Unknown" WritingScript="0"/></FontFamily>
 </idPkg:Fonts>`
   );
 
@@ -136,13 +137,26 @@ ${paddingComment}
     zip.file(
       'designmap.xml',
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<?aid style="50" type="document" readerVersion="6.0" featureSet="257"?>
 <Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0" Self="d">
+  <Layer Self="u_layer_main" Name="FolioWeave Synthetic" Visible="true" Locked="false" Printable="true"/>
   <idPkg:Graphic src="Resources/Graphic.xml"/>
   <idPkg:Fonts src="Resources/Fonts.xml"/>
   <idPkg:Styles src="Resources/Styles.xml"/>
+  <idPkg:MasterSpread src="MasterSpreads/MasterSpread_u_master_A.xml"/>
   <idPkg:Spread src="Spreads/Spread_u101.xml"/>
   <idPkg:Story src="Stories/Story_u201.xml"/>
 </Document>`
+    );
+
+    zip.file(
+      'MasterSpreads/MasterSpread_u_master_A.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:MasterSpread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <MasterSpread Self="u_master_A">
+    <Page Self="u_master_A_page" Name="A-Master" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>
+  </MasterSpread>
+</idPkg:MasterSpread>`
     );
 
     zip.file(
@@ -152,12 +166,12 @@ ${paddingComment}
   <Spread Self="u101">
     <Page Self="p12" Name="12" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>
     <Page Self="p13" Name="13" AppliedMaster="u_master_A" GeometricBounds="0 595.28 841.89 1190.55" ItemTransform="1 0 0 1 0 0"/>
-    <TextFrame Self="tf_headline_12" ParentStory="u201" PreviousTextFrame="n" NextTextFrame="n" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" GeometricBounds="72 56 196 540" ItemTransform="1 0 0 1 0 0">
+    <TextFrame Self="tf_headline_12" ParentStory="u201" PreviousTextFrame="n" NextTextFrame="n" ItemLayer="u_layer_main" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" GeometricBounds="72 56 196 540" ItemTransform="1 0 0 1 0 0">
       <TextFramePreference TextColumnCount="1"/>
     </TextFrame>
-    <Rectangle Self="rect_hero_12" ContentType="GraphicType" GeometricBounds="220 56 760 540" ItemTransform="1 0 0 1 0 0">
+    <Rectangle Self="rect_hero_12" ContentType="GraphicType" ItemLayer="u_layer_main" GeometricBounds="220 56 760 540" ItemTransform="1 0 0 1 0 0">
       <Image Self="img_hero_12">
-        <Link Self="lnk_12" LinkResourceURI="file:Links/kent_hafizasi_portre.tif"/>
+        <Link Self="lnk_12" LinkResourceURI="file:/FolioWeaveSynthetic/Links/kent_hafizasi_portre.tif"/>
       </Image>
     </Rectangle>
   </Spread>

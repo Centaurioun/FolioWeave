@@ -1,0 +1,347 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import {
+  createSingleFlightQueue,
+  DEFAULT_HOST_RUNTIME_JSX_PATH,
+  executeGoalATask02NativeExperiment,
+  type AppleEventDispatchInput,
+  type AppleEventDispatchOutput,
+} from '../packages/native-bridge/src/appleevent-runner.ts';
+
+const jsxSource = readFileSync(DEFAULT_HOST_RUNTIME_JSX_PATH, 'utf8');
+
+function createMockExtendScriptHost(initialDocs: any[] = [], modalState = false) {
+  const tempRoot = mkdtempSync(path.join(tmpdir(), 'fw-jsx-vm-'));
+  const files = new Map<string, string>();
+  const documents = [...initialDocs];
+
+  class MockFile {
+    readonly fsName: string;
+    encoding = 'UTF-8';
+    lineFeed = 'Unix';
+    private mode: 'r' | 'w' | null = null;
+    constructor(inputPath: string | MockFile) {
+      this.fsName = typeof inputPath === 'string' ? inputPath : inputPath.fsName;
+    }
+    get exists(): boolean {
+      return files.has(this.fsName);
+    }
+    open(mode: 'r' | 'w'): boolean {
+      this.mode = mode;
+      return true;
+    }
+    read(): string {
+      return files.get(this.fsName) ?? '';
+    }
+    write(content: string): void {
+      files.set(this.fsName, content);
+      try {
+        writeFileSync(this.fsName, content, 'utf8');
+      } catch {
+        // Ignore if directory does not exist on real disk in pure VM tests
+      }
+    }
+    close(): void {
+      this.mode = null;
+    }
+  }
+
+  function makeCollection<T>(items: T[], nextId?: number) {
+    return {
+      get length() {
+        return items.length;
+      },
+      item(index: number) {
+        return items[index];
+      },
+      ...(nextId !== undefined
+        ? {
+            add(props: { name: string }) {
+              const st = { id: nextId, name: props.name } as unknown as T;
+              items.push(st);
+              return st;
+            },
+          }
+        : {}),
+    };
+  }
+
+  const app = {
+    name: 'Adobe InDesign',
+    version: '21.6.0.57',
+    modalState,
+    scriptPreferences: {
+      userInteractionLevel: 'INTERACT_WITH_ALL',
+    },
+    documents: {
+      get length() {
+        return documents.length;
+      },
+      item(index: number) {
+        return documents[index];
+      },
+      add(_showingWindow?: boolean) {
+        const paragraphStyles: any[] = [
+          { id: 101, name: '[No Paragraph Style]' },
+          { id: 102, name: '[Basic Paragraph]' },
+        ];
+        const characterStyles: any[] = [{ id: 201, name: '[None]' }];
+        const objectStyles: any[] = [
+          { id: 301, name: '[None]' },
+          { id: 302, name: '[Normal Text Frame]' },
+        ];
+        const textFrames: any[] = [];
+        const stories: any[] = [];
+        const links: any[] = [];
+
+        const page = {
+          id: 210,
+          index: 0,
+          name: '1',
+          bounds: [0, 0, 792, 612],
+          appliedMaster: { id: 190, name: 'A-Master' },
+          textFrames: {
+            add(_layer: unknown, _at: unknown, _ref: unknown, props: Record<string, any>) {
+              const paragraph = { appliedParagraphStyle: paragraphStyles[1] };
+              const styleRange = { appliedCharacterStyle: characterStyles[0] };
+              const story = {
+                id: 401,
+                index: 0,
+                overflows: false,
+                paragraphs: makeCollection([paragraph]),
+                textStyleRanges: makeCollection([styleRange]),
+              };
+              stories.push(story);
+              const frame = {
+                id: 501,
+                name: props.name ?? null,
+                geometricBounds: props.geometricBounds ?? [36, 36, 180, 324],
+                visible: true,
+                previousTextFrame: null,
+                nextTextFrame: null,
+                overflows: false,
+                overridden: false,
+                appliedObjectStyle: objectStyles[1],
+                parentStory: story,
+                contents: '',
+              };
+              textFrames.push(frame);
+              return frame;
+            },
+          },
+        };
+
+        const spread = {
+          id: 110,
+          index: 0,
+          pages: makeCollection([page]),
+        };
+
+        const doc: any = {
+          id: 42,
+          name: 'Untitled-1',
+          fullName: null,
+          filePath: null,
+          saved: false,
+          modified: true,
+          viewPreferences: {
+            horizontalMeasurementUnits: 'POINTS',
+            verticalMeasurementUnits: 'POINTS',
+          },
+          textPreferences: {
+            typographersQuotes: true,
+          },
+          spreads: makeCollection([spread]),
+          pages: makeCollection([page]),
+          textFrames: makeCollection(textFrames),
+          stories: makeCollection(stories),
+          paragraphStyles: makeCollection(paragraphStyles, 103),
+          characterStyles: makeCollection(characterStyles, 202),
+          objectStyles: makeCollection(objectStyles, 303),
+          links: makeCollection(links),
+          save(targetFile: MockFile) {
+            this.name = path.basename(targetFile.fsName);
+            this.fullName = new MockFile(targetFile.fsName);
+            this.filePath = new MockFile(path.dirname(targetFile.fsName));
+            this.saved = true;
+            this.modified = false;
+            files.set(targetFile.fsName, 'SYNTHETIC-INDD-BINARY-BYTES-FOR-TEST');
+            writeFileSync(targetFile.fsName, 'SYNTHETIC-INDD-BINARY-BYTES-FOR-TEST', 'utf8');
+          },
+          close(_saveOptions?: string) {
+            const idx = documents.indexOf(this);
+            if (idx >= 0) documents.splice(idx, 1);
+          },
+        };
+
+        documents.push(doc);
+        return doc;
+      },
+    },
+  };
+
+  async function runDispatch(input: AppleEventDispatchInput): Promise<AppleEventDispatchOutput> {
+    const stepSlug = input.stepName.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const paramsPath = path.join(input.runDir, `${stepSlug}-params.json`);
+    const resultPath = path.join(input.runDir, `${stepSlug}-result.json`);
+    const heartbeatPath = path.join(input.runDir, `${stepSlug}-heartbeat.json`);
+    const bootstrapPath = path.join(input.runDir, `${stepSlug}-bootstrap.jsx`);
+
+    const paramsText = JSON.stringify(input.params, null, 2);
+    files.set(paramsPath, paramsText);
+    await writeFile(paramsPath, paramsText, { mode: 0o600 });
+    await writeFile(bootstrapPath, '// mock bootstrap\n', { mode: 0o600 });
+
+    const sandbox = {
+      __FW_PARAMS_PATH: paramsPath,
+      __FW_RESULT_PATH: resultPath,
+      __FW_HEARTBEAT_PATH: heartbeatPath,
+      app,
+      File: MockFile,
+      UserInteractionLevels: { NEVER_INTERACT: 'NEVER_INTERACT' },
+      MeasurementUnits: { POINTS: 'POINTS' },
+      SaveOptions: { NO: 'NO' },
+      NothingEnum: { NOTHING: Symbol('NOTHING') },
+      Date,
+      Math,
+      String,
+      Number,
+      Boolean,
+      Array,
+      Object,
+      RegExp,
+      Error,
+      isNaN,
+      isFinite,
+    };
+
+    const stdout = String(runInNewContext(jsxSource, sandbox, { timeout: 2000 }));
+    const resultJson = files.get(resultPath) ?? '';
+    const parsedResult = JSON.parse(resultJson) as Record<string, any>;
+    return {
+      stdout,
+      resultJson,
+      parsedResult,
+      durationMs: 12,
+      paramsPath,
+      resultPath,
+      bootstrapPath,
+      heartbeatPath,
+    };
+  }
+
+  return {
+    app,
+    documents,
+    runDispatch,
+    cleanup() {
+      rmSync(tempRoot, { recursive: true, force: true });
+    },
+  };
+}
+
+test('single-flight queue serializes concurrent native dispatches strictly in FIFO order', async () => {
+  const queue = createSingleFlightQueue();
+  const order: string[] = [];
+
+  const first = queue.enqueue(async () => {
+    order.push('first-start');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    order.push('first-end');
+    return 1;
+  });
+  const second = queue.enqueue(async () => {
+    order.push('second-start');
+    order.push('second-end');
+    return 2;
+  });
+
+  const [r1, r2] = await Promise.all([first, second]);
+  assert.equal(r1, 1);
+  assert.equal(r2, 2);
+  assert.deepEqual(order, ['first-start', 'first-end', 'second-start', 'second-end']);
+});
+
+test('executeGoalATask02NativeExperiment completes end-to-end against the ExtendScript runtime and validates all FolioWeave contracts', async () => {
+  const host = createMockExtendScriptHost();
+  const runId = `test-vm-${Date.now().toString(16)}`;
+  const outputDir = path.join(process.cwd(), '.local', 'artifacts', 'goal-a', 'task-02', runId);
+  try {
+    const result = await executeGoalATask02NativeExperiment({
+      runId,
+      outputDir,
+      runner: host.runDispatch,
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.host.preflightDocumentCount, 0);
+    assert.equal(result.host.postCloseDocumentCount, 0);
+    assert.equal(result.validation.targetResolverPassed, true);
+    assert.equal(result.validation.normalizerPassed, true);
+    assert.equal(result.validation.a4ResponseValidatorPassed, true);
+    assert.equal(result.validation.strictExtensionSchemaPassed, true);
+    assert.equal(result.validation.preAndPostInspectionHashMatched, true);
+    assert.equal(result.artifacts.derivativeSha256Before, result.artifacts.derivativeSha256After);
+    assert.equal(result.normalizedEnvelope.baseInspection.target.nativeDocumentId, '42');
+    assert.equal(
+      JSON.stringify(result.rawPanelReport).includes('FolioWeave synthetic inspection fixture.'),
+      false,
+      'raw panel report must never leak story prose',
+    );
+    assert.equal(
+      JSON.stringify(result.normalizedEnvelope).includes('FolioWeave synthetic inspection fixture.'),
+      false,
+      'normalized envelope must never leak story prose',
+    );
+  } finally {
+    host.cleanup();
+    await rm(outputDir, { recursive: true, force: true });
+  }
+});
+
+test('executeGoalATask02NativeExperiment refuses fail-closed when preflight detects an open user document or modal state', async () => {
+  const hostWithDoc = createMockExtendScriptHost([{ id: 9, saved: true, modified: false }]);
+  const runId1 = `test-open-doc-${Date.now().toString(16)}`;
+  const outputDir1 = path.join(process.cwd(), '.local', 'artifacts', 'goal-a', 'task-02', runId1);
+  try {
+    await assert.rejects(
+      () => executeGoalATask02NativeExperiment({ runId: runId1, outputDir: outputDir1, runner: hostWithDoc.runDispatch }),
+      /zero open documents required/,
+    );
+  } finally {
+    hostWithDoc.cleanup();
+    await rm(outputDir1, { recursive: true, force: true });
+  }
+
+  const hostModal = createMockExtendScriptHost([], true);
+  const runId2 = `test-modal-${Date.now().toString(16)}`;
+  const outputDir2 = path.join(process.cwd(), '.local', 'artifacts', 'goal-a', 'task-02', runId2);
+  try {
+    await assert.rejects(
+      () => executeGoalATask02NativeExperiment({ runId: runId2, outputDir: outputDir2, runner: hostModal.runDispatch }),
+      /modal state/,
+    );
+  } finally {
+    hostModal.cleanup();
+    await rm(outputDir2, { recursive: true, force: true });
+  }
+});
+
+test('executeGoalATask02NativeExperiment refuses output directories outside .local/artifacts/goal-a/task-02/', async () => {
+  const host = createMockExtendScriptHost();
+  const outsideDir = path.join(tmpdir(), `fw-outside-${Date.now()}`);
+  try {
+    await assert.rejects(
+      () => executeGoalATask02NativeExperiment({ outputDir: outsideDir, runner: host.runDispatch }),
+      /must be inside/,
+    );
+  } finally {
+    host.cleanup();
+    await rm(outsideDir, { recursive: true, force: true });
+  }
+});

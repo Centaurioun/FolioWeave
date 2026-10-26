@@ -1,0 +1,862 @@
+// FolioWeave Native InDesign Host Runtime (ExtendScript / ES3)
+// Reuses proven patterns from:
+// - indesign-audit-mcp (_core.jsx, inspect.jsx, geometry.jsx: UTF-8 JSON file IPC, withLiteralText, itemKind)
+// - zachshallbetter/adobe-mcp (script.js: NEVER_INTERACT try/finally envelope, stable ID addressing)
+// - nutriandrea/adobe-indesign-mcp (extendScriptHelpers.ts: explicit target document resolution, JSON polyfill)
+// - FolioWeave Goal A PR #38 (synthetic fixture creator & A4 read-only inspector bounds and privacy rules)
+
+(function () {
+  var MAX_INPUT_CHARS = 16384;
+  var MAX_OUTPUT_CHARS = 262144;
+  var MAX_ITEMS = 5000;
+  var MAX_TOTAL_ITEMS = 8000;
+  var MAX_TEXT = 256;
+  var MAX_PATH_CHARS = 2048;
+  var FIXTURE_TEXT = "FolioWeave synthetic inspection fixture.";
+
+  function pad2(n) {
+    return n < 10 ? "0" + n : String(n);
+  }
+
+  function pad3(n) {
+    if (n < 10) return "00" + n;
+    if (n < 100) return "0" + n;
+    return String(n);
+  }
+
+  function isoNow() {
+    var d = new Date();
+    return (
+      d.getUTCFullYear() +
+      "-" +
+      pad2(d.getUTCMonth() + 1) +
+      "-" +
+      pad2(d.getUTCDate()) +
+      "T" +
+      pad2(d.getUTCHours()) +
+      ":" +
+      pad2(d.getUTCMinutes()) +
+      ":" +
+      pad2(d.getUTCSeconds()) +
+      "." +
+      pad3(d.getUTCMilliseconds()) +
+      "Z"
+    );
+  }
+
+  function isFiniteNum(v) {
+    return typeof v === "number" && !isNaN(v) && isFinite(v);
+  }
+
+  function isSafeInt(v) {
+    return isFiniteNum(v) && Math.floor(v) === v && v >= -9007199254740991 && v <= 9007199254740991;
+  }
+
+  function isArray(v) {
+    if (!v || typeof v !== "object") return false;
+    if (v instanceof Array || Object.prototype.toString.call(v) === "[object Array]") return true;
+    return typeof v.length === "number" && typeof v.slice === "function" && typeof v.join === "function";
+  }
+
+  function escapeJsonString(str) {
+    var s = String(str);
+    var out = '"';
+    for (var i = 0; i < s.length; i++) {
+      var ch = s.charAt(i);
+      var code = s.charCodeAt(i);
+      if (ch === '"') out += '\\"';
+      else if (ch === "\\") out += "\\\\";
+      else if (ch === "\b") out += "\\b";
+      else if (ch === "\f") out += "\\f";
+      else if (ch === "\n") out += "\\n";
+      else if (ch === "\r") out += "\\r";
+      else if (ch === "\t") out += "\\t";
+      else if (code < 0x20 || code === 0x2028 || code === 0x2029) {
+        var hex = code.toString(16);
+        while (hex.length < 4) hex = "0" + hex;
+        out += "\\u" + hex;
+      } else {
+        out += ch;
+      }
+    }
+    return out + '"';
+  }
+
+  function jsonStringify(val) {
+    if (val === null || typeof val === "undefined") return "null";
+    if (typeof val === "boolean") return val ? "true" : "false";
+    if (typeof val === "number") return isFiniteNum(val) ? String(val) : "null";
+    if (typeof val === "string") return escapeJsonString(val);
+    if (isArray(val)) {
+      var arrParts = [];
+      for (var i = 0; i < val.length; i++) {
+        arrParts.push(jsonStringify(val[i]));
+      }
+      return "[" + arrParts.join(",") + "]";
+    }
+    if (typeof val === "object") {
+      var objParts = [];
+      for (var k in val) {
+        if (Object.prototype.hasOwnProperty.call(val, k) && typeof val[k] !== "undefined" && typeof val[k] !== "function") {
+          objParts.push(escapeJsonString(k) + ":" + jsonStringify(val[k]));
+        }
+      }
+      return "{" + objParts.join(",") + "}";
+    }
+    return "null";
+  }
+
+  function jsonParse(text) {
+    if (typeof JSON !== "undefined" && typeof JSON.parse === "function") {
+      return JSON.parse(text);
+    }
+    var trimmed = String(text).replace(/^\s+|\s+$/g, "");
+    if (!trimmed) throw new Error("empty-json-input");
+    return eval("(" + trimmed + ")");
+  }
+
+  function readUtf8File(filePath) {
+    var f = new File(filePath);
+    if (!f.exists) throw new Error("ipc-input-file-missing:" + filePath);
+    f.encoding = "UTF-8";
+    if (!f.open("r")) throw new Error("ipc-input-file-open-failed:" + filePath);
+    try {
+      return f.read();
+    } finally {
+      f.close();
+    }
+  }
+
+  function writeUtf8File(filePath, content) {
+    var f = new File(filePath);
+    f.encoding = "UTF-8";
+    f.lineFeed = "Unix";
+    if (!f.open("w")) throw new Error("ipc-output-file-open-failed:" + filePath);
+    try {
+      f.write(content);
+    } finally {
+      f.close();
+    }
+  }
+
+  function writeHeartbeat(heartbeatPath, stage, details) {
+    if (!heartbeatPath) return;
+    try {
+      writeUtf8File(
+        heartbeatPath,
+        jsonStringify({
+          timestamp: isoNow(),
+          stage: stage,
+          details: details || null
+        })
+      );
+    } catch (_e) {}
+  }
+
+  function isNothing(val) {
+    if (val === null || typeof val === "undefined") return true;
+    try {
+      if (typeof NothingEnum !== "undefined" && val === NothingEnum.NOTHING) return true;
+    } catch (_e) {}
+    return false;
+  }
+
+  function numericId(value) {
+    return isSafeInt(value) && value >= 0 ? String(value) : null;
+  }
+
+  function refId(value) {
+    if (isNothing(value) || typeof value !== "object") return null;
+    try {
+      return numericId(value.id);
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function boundedText(value) {
+    if (isNothing(value)) return null;
+    var s = String(value);
+    if (s.length === 0) return null;
+    return s.slice(0, MAX_TEXT);
+  }
+
+  function fsPathOf(fileOrFolder) {
+    if (isNothing(fileOrFolder)) return null;
+    try {
+      if (typeof fileOrFolder === "string") {
+        return fileOrFolder.length > 0 && fileOrFolder.length <= MAX_PATH_CHARS ? fileOrFolder : null;
+      }
+      if (typeof fileOrFolder.fsName === "string" && fileOrFolder.fsName.length > 0) {
+        return fileOrFolder.fsName.length <= MAX_PATH_CHARS ? fileOrFolder.fsName : null;
+      }
+      if (typeof fileOrFolder.nativePath === "string" && fileOrFolder.nativePath.length > 0) {
+        return fileOrFolder.nativePath.length <= MAX_PATH_CHARS ? fileOrFolder.nativePath : null;
+      }
+      var f = new File(fileOrFolder);
+      if (typeof f.fsName === "string" && f.fsName.length > 0 && f.fsName.length <= MAX_PATH_CHARS) {
+        return f.fsName;
+      }
+    } catch (_e) {}
+    return null;
+  }
+
+  function resolveDocumentFilePaths(doc) {
+    var fullNamePath = null;
+    var folderPath = null;
+    var derivedFilePath = null;
+    try {
+      fullNamePath = fsPathOf(doc.fullName);
+    } catch (_e1) {}
+    try {
+      var rawFilePath = doc.filePath;
+      var rawFs = fsPathOf(rawFilePath);
+      if (rawFs) {
+        folderPath = rawFs;
+        var docName = doc && typeof doc.name === "string" ? doc.name : "";
+        if (fullNamePath && rawFs === fullNamePath) {
+          derivedFilePath = rawFs;
+        } else if (docName && rawFs.slice(-docName.length - 1) === "/" + docName) {
+          derivedFilePath = rawFs;
+        } else if (docName) {
+          derivedFilePath = rawFs.replace(/\/+$/, "") + "/" + docName;
+        } else {
+          derivedFilePath = rawFs;
+        }
+      }
+    } catch (_e2) {}
+    return {
+      fullName: fullNamePath,
+      filePath: derivedFilePath,
+      folderPath: folderPath
+    };
+  }
+
+  function isWithinFolder(pathStr, folderStr) {
+    if (typeof pathStr !== "string" || typeof folderStr !== "string" || pathStr.length === 0 || folderStr.length === 0) {
+      return false;
+    }
+    var normPath = pathStr.replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+    var normFolder = folderStr.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+    if (!normFolder || normFolder === "/" || /^[a-zA-Z]:$/.test(normFolder)) return false;
+    if (normPath.charAt(0) !== "/" && !/^[a-zA-Z]:\//.test(normPath)) return false;
+    if (normFolder.charAt(0) !== "/" && !/^[a-zA-Z]:\//.test(normFolder)) return false;
+    var pathSegs = normPath.split("/");
+    for (var i = 0; i < pathSegs.length; i++) {
+      if (pathSegs[i] === "." || pathSegs[i] === "..") return false;
+    }
+    var folderSegs = normFolder.split("/");
+    for (var j = 0; j < folderSegs.length; j++) {
+      if (folderSegs[j] === "." || folderSegs[j] === "..") return false;
+    }
+    return normPath.indexOf(normFolder + "/") === 0;
+  }
+
+  function readCollection(col, label, budget) {
+    if (!col || !isSafeInt(col.length) || col.length < 0 || col.length > MAX_ITEMS) {
+      throw new Error(label + "-collection-unavailable-or-over-limit");
+    }
+    var rows = [];
+    for (var i = 0; i < col.length; i++) {
+      budget.totalItems += 1;
+      if (budget.totalItems > MAX_TOTAL_ITEMS) {
+        throw new Error("aggregate-inspection-work-over-limit");
+      }
+      var item = typeof col.item === "function" ? col.item(i) : col[i];
+      rows.push(item);
+    }
+    return rows;
+  }
+
+  function roundBounds(value) {
+    if (!isArray(value) || value.length !== 4) return null;
+    var out = [];
+    for (var i = 0; i < 4; i++) {
+      var v = Number(value[i]);
+      if (!isFiniteNum(v)) return null;
+      out.push(Math.round(v * 1000) / 1000);
+    }
+    return out;
+  }
+
+  function uniqueSortedStrings(arr) {
+    var seen = {};
+    var unique = [];
+    for (var i = 0; i < arr.length; i++) {
+      var val = arr[i];
+      if (typeof val === "string" && val.length > 0 && !Object.prototype.hasOwnProperty.call(seen, val)) {
+        seen[val] = true;
+        unique.push(val);
+      }
+    }
+    unique.sort();
+    return unique;
+  }
+
+  function withNeverInteract(fn) {
+    var prevLevel = null;
+    var hadLevel = false;
+    try {
+      if (app && app.scriptPreferences && typeof UserInteractionLevels !== "undefined") {
+        prevLevel = app.scriptPreferences.userInteractionLevel;
+        hadLevel = true;
+        app.scriptPreferences.userInteractionLevel = UserInteractionLevels.NEVER_INTERACT;
+      }
+    } catch (_e1) {}
+    try {
+      return fn();
+    } finally {
+      if (hadLevel && prevLevel !== null) {
+        try {
+          app.scriptPreferences.userInteractionLevel = prevLevel;
+        } catch (_e2) {}
+      }
+    }
+  }
+
+  function withLiteralText(doc, fn) {
+    var prevTypo = null;
+    var hadTypo = false;
+    try {
+      if (doc && doc.textPreferences) {
+        prevTypo = doc.textPreferences.typographersQuotes;
+        hadTypo = true;
+        doc.textPreferences.typographersQuotes = false;
+      }
+    } catch (_e1) {}
+    try {
+      return fn();
+    } finally {
+      if (hadTypo && prevTypo !== null) {
+        try {
+          doc.textPreferences.typographersQuotes = prevTypo;
+        } catch (_e2) {}
+      }
+    }
+  }
+
+  function getModalState() {
+    try {
+      if (app && typeof app.modalState === "boolean") return app.modalState;
+    } catch (_e) {}
+    return false;
+  }
+
+  function handlePreflightHost() {
+    var docs = app && app.documents ? app.documents : null;
+    var docCount = docs && isSafeInt(docs.length) ? docs.length : 0;
+    var openDocs = [];
+    for (var i = 0; i < docCount; i++) {
+      var d = typeof docs.item === "function" ? docs.item(i) : docs[i];
+      openDocs.push({
+        id: numericId(d && d.id),
+        saved: Boolean(d && d.saved === true),
+        modified: Boolean(d && d.modified === true)
+      });
+    }
+    return {
+      ok: true,
+      operation: "preflight-host",
+      capturedAt: isoNow(),
+      host: {
+        name: boundedText(app && app.name),
+        version: boundedText(app && app.version),
+        modalState: getModalState(),
+        documentCount: docCount,
+        openDocuments: openDocs
+      }
+    };
+  }
+
+  function handleCreateSyntheticFixture(params, heartbeatPath) {
+    if (!params || typeof params !== "object") throw new Error("missing-create-params");
+    var expectedOutputDir = params.expectedOutputDir;
+    var expectedOutputPath = params.expectedOutputPath;
+    if (!isWithinFolder(expectedOutputPath, expectedOutputDir)) {
+      throw new Error("temporary-file-location-could-not-be-confirmed");
+    }
+    if (getModalState()) {
+      throw new Error("host-in-modal-state");
+    }
+    if (!app || !app.documents || app.documents.length !== 0) {
+      throw new Error("all-documents-must-be-closed");
+    }
+    var outFile = new File(expectedOutputPath);
+    if (outFile.exists) {
+      throw new Error("target-synthetic-file-already-exists");
+    }
+
+    var doc = null;
+    var saveAttempted = false;
+    var saveCompleted = false;
+    writeHeartbeat(heartbeatPath, "creating-synthetic-document", { expectedOutputPath: expectedOutputPath });
+
+    try {
+      doc = app.documents.add(true);
+      if (!doc || !doc.pages || doc.pages.length < 1) {
+        throw new Error("synthetic-document-page-unavailable");
+      }
+
+      // Ensure document units are POINTS before creating geometry and before saving
+      // so subsequent inspection is 100% read-only and never dirties doc.modified.
+      try {
+        if (typeof MeasurementUnits !== "undefined" && doc.viewPreferences) {
+          doc.viewPreferences.horizontalMeasurementUnits = MeasurementUnits.POINTS;
+          doc.viewPreferences.verticalMeasurementUnits = MeasurementUnits.POINTS;
+        }
+      } catch (_unitErr) {}
+
+      var paragraphStyle = doc.paragraphStyles.add({ name: "FolioWeave Synthetic Body" });
+      var characterStyle = doc.characterStyles.add({ name: "FolioWeave Synthetic Emphasis" });
+      var objectStyle = doc.objectStyles.add({ name: "FolioWeave Synthetic Frame" });
+
+      var page = doc.pages.item(0);
+      var frame = page.textFrames.add(undefined, undefined, undefined, {
+        name: "FolioWeave Synthetic Fixture Frame",
+        geometricBounds: [36, 36, 180, 324]
+      });
+      if (!frame || !frame.parentStory) {
+        throw new Error("synthetic-story-unavailable");
+      }
+
+      withLiteralText(doc, function () {
+        frame.contents = FIXTURE_TEXT;
+      });
+
+      if (!frame.parentStory.paragraphs || frame.parentStory.paragraphs.length < 1) {
+        throw new Error("synthetic-story-paragraphs-unavailable");
+      }
+      frame.parentStory.paragraphs.item(0).appliedParagraphStyle = paragraphStyle;
+      if (frame.parentStory.textStyleRanges && frame.parentStory.textStyleRanges.length > 0) {
+        frame.parentStory.textStyleRanges.item(0).appliedCharacterStyle = characterStyle;
+      }
+      frame.appliedObjectStyle = objectStyle;
+
+      writeHeartbeat(heartbeatPath, "saving-synthetic-document", { expectedOutputPath: expectedOutputPath });
+      saveAttempted = true;
+      doc.save(outFile);
+      saveCompleted = true;
+
+      var resolvedPaths = resolveDocumentFilePaths(doc);
+      var savedPath = resolvedPaths.fullName;
+      var documentId = numericId(doc.id);
+      var spreadId = doc.spreads && doc.spreads.length > 0 ? numericId(doc.spreads.item(0).id) : null;
+      var pageId = numericId(page.id);
+      var storyId = numericId(frame.parentStory.id);
+      var frameId = numericId(frame.id);
+      var paragraphStyleId = numericId(paragraphStyle.id);
+      var characterStyleId = numericId(characterStyle.id);
+      var objectStyleId = numericId(objectStyle.id);
+
+      if (
+        savedPath !== expectedOutputPath ||
+        doc.saved !== true ||
+        doc.modified !== false ||
+        !documentId ||
+        !pageId ||
+        !storyId ||
+        !frameId ||
+        !paragraphStyleId
+      ) {
+        throw new Error("saved-synthetic-document-identity-unavailable");
+      }
+
+      writeHeartbeat(heartbeatPath, "saved-synthetic-document", {
+        documentId: documentId,
+        fullName: savedPath
+      });
+
+      return {
+        ok: true,
+        operation: "create-synthetic-fixture",
+        capturedAt: isoNow(),
+        receipt: {
+          kind: "synthetic-fixture-setup-only",
+          fullName: savedPath,
+          folderPath: resolvedPaths.folderPath,
+          documentId: documentId,
+          spreadId: spreadId,
+          pageId: pageId,
+          pageCount: doc.pages.length,
+          spreadCount: doc.spreads.length,
+          storyId: storyId,
+          textFrameId: frameId,
+          paragraphStyleId: paragraphStyleId,
+          characterStyleId: characterStyleId,
+          objectStyleId: objectStyleId,
+          savedInDisposableExperimentStorage: true
+        }
+      };
+    } catch (err) {
+      var errMsg = err && err.message ? String(err.message) : String(err);
+      var docIdOnErr = doc ? numericId(doc.id) : null;
+      var docSavedOnErr = Boolean(doc && doc.saved === true);
+      var docModifiedOnErr = Boolean(doc && doc.modified === true);
+      if (doc && typeof doc.close === "function") {
+        try {
+          doc.close(SaveOptions.NO);
+        } catch (_closeErr) {}
+      }
+      if (saveAttempted && !saveCompleted) {
+        return {
+          ok: false,
+          operation: "create-synthetic-fixture",
+          error: errMsg,
+          receipt: {
+            kind: "synthetic-fixture-save-outcome-unknown",
+            reason: "save-call-threw",
+            provenance: "native-host-reported-untrusted",
+            documentId: docIdOnErr,
+            saved: docSavedOnErr,
+            modified: docModifiedOnErr,
+            inspectionPermitted: false
+          }
+        };
+      }
+      if (saveCompleted) {
+        var obsPaths = doc ? resolveDocumentFilePaths(doc) : { fullName: null };
+        return {
+          ok: false,
+          operation: "create-synthetic-fixture",
+          error: errMsg,
+          receipt: {
+            kind: "synthetic-fixture-setup-failed",
+            reason: "post-save-validation-failed",
+            provenance: "native-host-reported-untrusted",
+            expectedPath: expectedOutputPath,
+            observedPath: isWithinFolder(obsPaths.fullName, expectedOutputDir) ? obsPaths.fullName : null,
+            documentId: docIdOnErr,
+            saved: docSavedOnErr,
+            modified: docModifiedOnErr,
+            inspectionPermitted: false
+          }
+        };
+      }
+      return {
+        ok: false,
+        operation: "create-synthetic-fixture",
+        error: errMsg
+      };
+    }
+  }
+
+  function requireTarget(target) {
+    var keys = [
+      "projectId",
+      "sourceArtifactId",
+      "sourceSha256",
+      "derivativeArtifactId",
+      "derivativeSha256",
+      "issuePlanId",
+      "issuePlanVersion",
+      "requestId",
+      "expectedPath",
+      "expectedNativeDocumentId"
+    ];
+    if (!target || typeof target !== "object" || isArray(target)) {
+      throw new Error("target-fields-invalid");
+    }
+    var count = 0;
+    for (var k in target) {
+      if (Object.prototype.hasOwnProperty.call(target, k)) count += 1;
+    }
+    if (count !== keys.length) throw new Error("target-fields-invalid");
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      if (!Object.prototype.hasOwnProperty.call(target, key)) throw new Error("target-fields-invalid");
+      if (key === "issuePlanVersion") continue;
+      var maxLen = key === "expectedPath" ? MAX_PATH_CHARS : MAX_TEXT;
+      if (typeof target[key] !== "string" || target[key].length === 0 || target[key].length > maxLen) {
+        throw new Error("target-field-invalid-" + key);
+      }
+    }
+    if (
+      !/^[a-f0-9]{64}$/.test(target.sourceSha256) ||
+      !/^[a-f0-9]{64}$/.test(target.derivativeSha256) ||
+      !isSafeInt(target.issuePlanVersion) ||
+      target.issuePlanVersion < 0
+    ) {
+      throw new Error("target-fingerprint-or-version-invalid");
+    }
+    return target;
+  }
+
+  function handleInspectTargetDocument(params) {
+    if (!params || typeof params !== "object") throw new Error("missing-inspect-params");
+    var target = requireTarget(params.target);
+
+    if (getModalState()) {
+      throw new Error("host-in-modal-state");
+    }
+    var docs = app && app.documents;
+    if (!docs || docs.length !== 1) {
+      throw new Error("document-count-must-equal-one");
+    }
+    var doc = docs.item(0);
+    var id = numericId(doc && doc.id);
+    var paths = resolveDocumentFilePaths(doc);
+    var fullName = paths.fullName;
+    var filePath = paths.filePath;
+    if (
+      id === null ||
+      id !== target.expectedNativeDocumentId ||
+      fullName !== target.expectedPath ||
+      filePath !== target.expectedPath ||
+      doc.saved !== true ||
+      doc.modified !== false
+    ) {
+      throw new Error("exact-saved-unmodified-document-identity-required");
+    }
+
+    var budget = { totalItems: 0 };
+    var spreads = readCollection(doc.spreads, "spread", budget);
+    var pages = readCollection(doc.pages, "page", budget);
+    var frames = readCollection(doc.textFrames, "text-frame", budget);
+    var stories = readCollection(doc.stories, "story", budget);
+    var paragraphStyles = readCollection(doc.paragraphStyles, "paragraph-style", budget);
+    var characterStyles = readCollection(doc.characterStyles, "character-style", budget);
+    var objectStyles = readCollection(doc.objectStyles, "object-style", budget);
+    var links = readCollection(doc.links, "link", budget);
+
+    var frameByStory = {};
+    var frameRecords = [];
+    for (var fi = 0; fi < frames.length; fi++) {
+      var frame = frames[fi];
+      var frameId = numericId(frame.id);
+      var storyId = refId(frame.parentStory);
+      if (frameId === null) throw new Error("text-frame-id-unavailable");
+      if (storyId !== null) {
+        if (!frameByStory[storyId]) frameByStory[storyId] = [];
+        frameByStory[storyId].push(frameId);
+      }
+      frameRecords.push({
+        id: frameId,
+        name: null,
+        storyId: storyId,
+        bounds: roundBounds(frame.geometricBounds),
+        visible: typeof frame.visible === "boolean" ? frame.visible : null,
+        previousFrameId: refId(frame.previousTextFrame),
+        nextFrameId: refId(frame.nextTextFrame),
+        overset: typeof frame.overflows === "boolean" ? frame.overflows : null,
+        overridden: typeof frame.overridden === "boolean" ? frame.overridden : null,
+        objectStyleId: refId(frame.appliedObjectStyle)
+      });
+    }
+
+    var storyRecords = [];
+    for (var si = 0; si < stories.length; si++) {
+      var story = stories[si];
+      var sId = numericId(story.id);
+      if (sId === null) throw new Error("story-id-unavailable");
+      var sFrameIds = frameByStory[sId] || [];
+      var paragraphs = readCollection(story.paragraphs, "paragraph", budget);
+      var pStyleIds = [];
+      for (var pi = 0; pi < paragraphs.length; pi++) {
+        var psId = refId(paragraphs[pi].appliedParagraphStyle);
+        if (psId) pStyleIds.push(psId);
+      }
+      var styleRanges = readCollection(story.textStyleRanges, "text-style-range", budget);
+      var cStyleIds = [];
+      for (var ri = 0; ri < styleRanges.length; ri++) {
+        var csId = refId(styleRanges[ri].appliedCharacterStyle);
+        if (csId) cStyleIds.push(csId);
+      }
+      storyRecords.push({
+        id: sId,
+        index: isSafeInt(story.index) && story.index >= 0 ? story.index : si,
+        context: sFrameIds.length > 0 ? "document-active" : "orphan-or-unplaced",
+        frameIds: sFrameIds,
+        overset: typeof story.overflows === "boolean" ? story.overflows : null,
+        paragraphStyleIds: uniqueSortedStrings(pStyleIds),
+        characterStyleIds: uniqueSortedStrings(cStyleIds)
+      });
+    }
+
+    var pageRecords = [];
+    for (var pgi = 0; pgi < pages.length; pgi++) {
+      var pg = pages[pgi];
+      pageRecords.push({
+        id: numericId(pg.id),
+        index: isSafeInt(pg.index) && pg.index >= 0 ? pg.index : pgi,
+        name: null,
+        bounds: roundBounds(pg.bounds),
+        appliedMasterId: refId(pg.appliedMaster)
+      });
+    }
+
+    var spreadRecords = [];
+    for (var spi = 0; spi < spreads.length; spi++) {
+      var sp = spreads[spi];
+      var spPages = readCollection(sp.pages, "spread-page", budget);
+      var spPageIds = [];
+      for (var sppi = 0; sppi < spPages.length; sppi++) {
+        var pid = numericId(spPages[sppi].id);
+        if (pid) spPageIds.push(pid);
+      }
+      spreadRecords.push({
+        id: numericId(sp.id),
+        index: isSafeInt(sp.index) && sp.index >= 0 ? sp.index : spi,
+        pageIds: spPageIds
+      });
+    }
+
+    var styleRecords = [];
+    for (var psi = 0; psi < paragraphStyles.length; psi++) {
+      styleRecords.push({
+        id: numericId(paragraphStyles[psi].id),
+        kind: "paragraph",
+        name: null
+      });
+    }
+    for (var csi = 0; csi < characterStyles.length; csi++) {
+      styleRecords.push({
+        id: numericId(characterStyles[csi].id),
+        kind: "character",
+        name: null
+      });
+    }
+    for (var osi = 0; osi < objectStyles.length; osi++) {
+      styleRecords.push({
+        id: numericId(objectStyles[osi].id),
+        kind: "object",
+        name: null
+      });
+    }
+
+    var linkRecords = [];
+    for (var li = 0; li < links.length; li++) {
+      var lnk = links[li];
+      linkRecords.push({
+        id: numericId(lnk.id),
+        state: boundedText(lnk.status) || "unknown",
+        resourceKind: "other"
+      });
+    }
+
+    var panelReport = {
+      schemaVersion: "1.0.0",
+      classification: "native-host-reported-untrusted",
+      capturedAt: isoNow(),
+      host: {
+        name: boundedText(app && app.name),
+        version: boundedText(app && app.version),
+        uxpVersion: null
+      },
+      target: target,
+      document: {
+        id: id,
+        fullName: fullName,
+        filePath: filePath,
+        saved: Boolean(doc.saved === true),
+        modified: Boolean(doc.modified === true),
+        pageCount: pages.length,
+        spreadCount: spreads.length,
+        storyCount: stories.length
+      },
+      spreads: spreadRecords,
+      pages: pageRecords,
+      textFrames: frameRecords,
+      stories: storyRecords,
+      styles: styleRecords,
+      links: linkRecords,
+      limitations: [
+        "host and script identity are untrusted claims",
+        "target hashes are caller-supplied and verified externally outside ExtendScript",
+        "story text, filesystem bytes and link paths are omitted",
+        "master-item override relationships are not measured"
+      ]
+    };
+
+    var serializedReport = jsonStringify(panelReport);
+    if (serializedReport.length > MAX_OUTPUT_CHARS) {
+      throw new Error("metadata-report-exceeds-size-limit");
+    }
+
+    return {
+      ok: true,
+      operation: "inspect-target-document",
+      capturedAt: panelReport.capturedAt,
+      panelReport: panelReport,
+      nativeDiagnostics: {
+        executionEngine: "indesign-extendscript-appleevent",
+        totalTraversedItems: budget.totalItems,
+        rawDocumentFolder: paths.folderPath,
+        horizontalUnits: doc.viewPreferences ? String(doc.viewPreferences.horizontalMeasurementUnits) : null,
+        verticalUnits: doc.viewPreferences ? String(doc.viewPreferences.verticalMeasurementUnits) : null
+      }
+    };
+  }
+
+  function handleCloseSyntheticFixture(params) {
+    if (!params || typeof params !== "object") throw new Error("missing-close-params");
+    var expectedOutputDir = params.expectedOutputDir;
+    var expectedPath = params.expectedPath;
+    var expectedNativeDocumentId = params.expectedNativeDocumentId;
+    if (!isWithinFolder(expectedPath, expectedOutputDir)) {
+      throw new Error("close-refused-outside-disposable-folder");
+    }
+    var docs = app && app.documents;
+    if (!docs || docs.length !== 1) {
+      throw new Error("close-refused-document-count-must-equal-one");
+    }
+    var doc = docs.item(0);
+    var id = numericId(doc && doc.id);
+    var paths = resolveDocumentFilePaths(doc);
+    if (
+      id === null ||
+      id !== expectedNativeDocumentId ||
+      paths.fullName !== expectedPath ||
+      doc.saved !== true ||
+      doc.modified !== false
+    ) {
+      throw new Error("close-refused-identity-or-state-mismatch");
+    }
+    doc.close(SaveOptions.NO);
+    return {
+      ok: true,
+      operation: "close-synthetic-fixture",
+      capturedAt: isoNow(),
+      closedDocumentId: id,
+      remainingDocumentCount: app.documents.length
+    };
+  }
+
+  function main() {
+    if (typeof __FW_PARAMS_PATH !== "string" || typeof __FW_RESULT_PATH !== "string") {
+      throw new Error("missing-ipc-file-globals");
+    }
+    var heartbeatPath = typeof __FW_HEARTBEAT_PATH === "string" ? __FW_HEARTBEAT_PATH : null;
+    try {
+      var rawParams = readUtf8File(__FW_PARAMS_PATH);
+      if (rawParams.length > MAX_INPUT_CHARS) {
+        throw new Error("ipc-params-exceed-size-limit");
+      }
+      var params = jsonParse(rawParams);
+      var op = params && typeof params.operation === "string" ? params.operation : "";
+
+      var result = withNeverInteract(function () {
+        if (op === "preflight-host") return handlePreflightHost();
+        if (op === "create-synthetic-fixture") return handleCreateSyntheticFixture(params, heartbeatPath);
+        if (op === "inspect-target-document") return handleInspectTargetDocument(params);
+        if (op === "close-synthetic-fixture") return handleCloseSyntheticFixture(params);
+        throw new Error("unsupported-operation:" + op);
+      });
+
+      writeUtf8File(__FW_RESULT_PATH, jsonStringify(result));
+      return "OK";
+    } catch (err) {
+      var errorPayload = {
+        ok: false,
+        capturedAt: isoNow(),
+        error: err && err.message ? String(err.message) : String(err),
+        line: err && typeof err.line === "number" ? err.line : null
+      };
+      try {
+        writeUtf8File(__FW_RESULT_PATH, jsonStringify(errorPayload));
+      } catch (_writeErr) {}
+      return "ERR:" + errorPayload.error;
+    }
+  }
+
+  return main();
+})();
