@@ -1,6 +1,6 @@
 # Goal A — Task 01: Synthetic IDML open compatibility
 
-**Verification disposition:** **PARTIAL.** The original derivative, the first corrected derivative, and the current builder revision (`2810f5c`) were each submitted through File > Open in Adobe InDesign 2026 and each was rejected with the same generic dialog. The tested synthetic fixture outcome for revision `2810f5c` is **FAIL**. The generic dialog does not identify a cause; this result applies only to the tested synthetic fixture and does not establish general or production IDML compatibility.
+**Verification disposition:** **ACCEPTED for the exact aid-only synthetic derivative recorded below; global/production compatibility remains unproven.** Three earlier fixture revisions, including `2810f5c`, failed with the generic “Cannot open” dialog. A one-variable derivative differing from the previously failed source only by an `<?aid?>` PI subsequently opened in InDesign 2026, with missing-link and missing-font warnings. This strongly supports the PI as the sufficient discriminator/proximate cause for the tested fixture. The later generator output matches the opened candidate's uncompressed package parts but has different ZIP bytes and was not separately opened.
 
 ## Scope and provenance
 
@@ -29,11 +29,11 @@
 |---|---|
 | Use only a generated synthetic derivative | **PASS** |
 | Record clean base, provenance and source/derivative SHA-256 | **PASS** |
-| Open the disposable derivative in the installed InDesign 2026 host | **ATTEMPTED; FAIL** |
-| Open result and any warnings are recorded | **PASS**; open failed with the generic error above; no repair prompt appeared |
-| Preserve source bytes and avoid editing/saving | **PASS**; hashes remained equal after the attempt |
-| Roadmap #01 evidence criterion: record open result, warnings and source/derivative SHA | **PASS**; verification deliverable complete |
-| Fixture opened by InDesign | **NO**; fixture compatibility outcome failed |
+| Open the exact disposable aid-only derivative in the installed InDesign 2026 host | **PASS**; it opened and showed the two warnings recorded below |
+| Open result, warnings, exact host version and source/derivative SHA | **PASS**; recorded in the controlled test entry below |
+| Preserve source bytes and avoid editing/saving | **PASS**; source and derivative hashes, sizes, and inodes were unchanged after closing with Don't Save |
+| Roadmap #01 evidence criterion for the tested derivative | **PASS**; bounded acceptance applies to this exact synthetic derivative |
+| General FolioWeave/production IDML compatibility | **NOT ESTABLISHED**; the generator output ZIP was not separately host-opened |
 
 ## Six-cycle refinement notes
 
@@ -58,11 +58,11 @@
 
 ## Blockers and limits
 
-The roadmap evidence criterion is met; the observed fixture open failed. InDesign's generic error is insufficient to distinguish malformed fixture structure from a host-side format/plugin issue. The task was limited to opening the generated IDML, so there was no repair, round trip, production-content check, native proof, editability check, or general compatibility claim. No roadmap file or completion status was changed.
+The initial roadmap evidence criterion was met with a failed open for its tested fixture. The later exact aid-only derivative opened, so #01's bounded acceptance evidence is now met for that derivative. The three earlier failures remain recorded. There was no save, repair, round trip, production-content check, native proof, editability check, or general compatibility claim; no roadmap status file was changed.
 
 ## A-01R source-level follow-up (2026-10-26)
 
-**Disposition: PARTIAL — four demonstrated reference/package issues corrected offline, plus explicit modeling of the fixture's layer relationship; the original, first corrected, and current builder revision all failed their synthetic InDesign open attempts.** The optional `ItemLayer` modeling is not classified as a proven hard defect, and no failure is generalized to other IDML packages.
+**Disposition: BOUNDED ACCEPTANCE — the aid-only synthetic derivative opened in InDesign after the three earlier fixture revisions failed.** The controlled one-variable difference strongly supports the missing `<?aid?>` processing instruction as a sufficient discriminator/proximate cause for the latest rejected fixture. The generator was narrowly updated at commit `36eb268d74a54b715f612a0d86abaad52ba8b29a`; its resulting ZIP bytes were not separately opened. Optional `ItemLayer` modeling is not classified as a proven hard defect, and no conclusion is generalized to all IDML packages or production documents.
 
 ### Root-cause findings
 
@@ -167,4 +167,29 @@ In a later offline package audit, the layer-reference test failed on the missing
 - This outcome binds only to the bytes generated at revision `2810f5c`. The generic dialog does not diagnose which package detail or host condition caused refusal. It is not evidence that any individual layer, font, URI, or other audited issue caused this failure, and it does not establish compatibility or incompatibility of other IDML files.
 - Post-attempt verification: `./node_modules/.bin/tsx --test tests/idml-minimal-valid-package.test.ts tests/core.test.ts` — **19 passed, 0 failed**; `git diff --check` — **passed**; derivative ignore and no-tracked-`.local` checks remained as above.
 
-Adobe's IDML File Format specification is linked [here](https://community.adobe.com/havfw69955/attachments/havfw69955/indesign/632652/1/idml-specification.pdf); its Table 120 and Example 61 disagree on the value format for `Font.FontFamily`, and a direct PDF fetch returned 404 while the search index exposed those passages. Adobe's Cookbook describes the package structure and notes that IDML import accepts omitted defaults; the older guide is linked from [Adobe's IDML Cookbook discussion](https://community.adobe.com/questions-671/idml-cook-book-839828). Adobe currently lists IDML among InDesign's supported open formats on [its supported-file-formats page](https://helpx.adobe.com/indesign/desktop/get-started/system-and-product-info/supported-file-formats.html). These references do not substitute for opening the latest corrected synthetic derivative in the installed host.
+## Controlled aid-only derivative host test and generator fix (2026-10-26)
+
+This later, separately authorized test supersedes the earlier statement that the aid-only candidate had not been opened. It does not supersede or erase the three historical failed-open results above.
+
+- Exact derivative: `.local/artifacts/goal-a/task-01/a01-aid-only-derivative-84e5eb0.idml`, 8,913 bytes, SHA-256 `f36bbb6db2b1fc12d47e5c4f1cdd3616e2ba09fb2fbfe64b2632b41ceeca6954`, inode `191067602`.
+- Baseline source: `.local/artifacts/goal-a/task-01/a01-aid-only-source-84e5eb0.idml`, 8,841 bytes, SHA-256 `e3cbbccae2417de6a728cabbc05d429ca7794695a8d0d930a3e81e46bd2b8eae`, inode `191067601`.
+- Both files were ignored under `.local` and absent from Git tracking. Before the host operation, their package member names/order matched and all uncompressed contents matched except for the derivative's `designmap.xml`, which inserted `<?aid style="50" type="document" readerVersion="6.0" featureSet="257"?>` immediately after the XML declaration. No metadata.xml was added.
+- Host: Adobe InDesign 2026, `CFBundleShortVersionString=21.6.0.57`, `CFBundleVersion=21600`. Preflight showed Home selected, no modal, Window arrangement commands disabled and no open-document entry; File menu Close, Save, and Save As were disabled.
+- Result: the exact derivative opened. InDesign showed the missing-link warning: “This document contains a link to a source that is missing. You can find or relink the missing link using the Links panel.” It then showed Missing Fonts for Source Serif 4 Regular and Bold as unavailable/substituted with the default font. **Skip** was selected; no font was installed or replaced. The document view title was `*a01-aid-only-derivative-84e5eb0 @ 37% [GPU Preview]`, with two pages and two preflight errors.
+- Close prompted to save; **Don't Save** was selected and InDesign returned Home. No save, export, repair, script, or source mutation occurred. Afterward, hashes, sizes, and inodes for source and derivative were unchanged.
+- This controlled success strongly supports the `aid` PI as a sufficient discriminator/proximate cause for the latest rejected fixture. It does not show that missing links or fonts were resolved, nor establish general or production compatibility.
+
+### Generator fix and evidence boundary
+
+Commit `36eb268d74a54b715f612a0d86abaad52ba8b29a` adds the PI to the synthetic generator. Its generated ZIP SHA-256 is `d58caa344226deca223908582e87b42e7327f826c4f3292e356ff2ba45c675b0`. The generated package has the same nine non-directory entry names/order and uncompressed contents as the opened candidate, but its ZIP bytes differ and it was not separately opened in InDesign. The generator test showed RED (**6 pass / 1 fail**) before the narrow change and GREEN (**7/7**) afterward; independent code review accepted the change. Recorded broader verification: `npm test` **442/442 passed**, `npm run build` **passed**, and `npm run lint` was blocked by missing Playwright dependencies. At report-preparation time, PR #38 CI was successful at prior head `45b7f3a`; commit `36eb268` had not yet been pushed/rechecked.
+
+### Six-cycle follow-up record
+
+1. **Context and scope:** retained the three prior failures as revision-specific evidence; bound this test to the exact source and derivative hashes above.
+2. **Root-cause isolation:** compared source and derivative package bytes and isolated the `designmap.xml` PI as the only uncompressed part-content difference; the derivative opened with recorded missing-link and missing-font warnings.
+3. **Architecture and safety:** used the one explicitly authorized synthetic derivative after confirming the host preconditions; skipped unavailable fonts and closed without saving; no other document or native mutation was involved.
+4. **TDD and implementation:** the focused generator regression was red at **6/7** before adding the PI, then green at **7/7** after commit `36eb268d74a54b715f612a0d86abaad52ba8b29a`.
+5. **Adversarial verification:** rechecked source/derivative hashes, sizes, inodes, ignore status, exact package delta, warning text, and close-without-save outcome. The generator ZIP matched the opened candidate's uncompressed entries but was not opened as an archive in InDesign.
+6. **Independent review and verification:** code review accepted the narrow fix; full tests and build passed, lint remained dependency-blocked, and CI/GitGuardian for the new commit remained pending because it had not been pushed/rechecked. Production compatibility is still unverified.
+
+Adobe's IDML File Format specification is linked [here](https://community.adobe.com/havfw69955/attachments/havfw69955/indesign/632652/1/idml-specification.pdf); its Table 120 and Example 61 disagree on the value format for `Font.FontFamily`, and a direct PDF fetch returned 404 while the search index exposed those passages. Adobe's Cookbook describes the package structure and notes that IDML import accepts omitted defaults; the older guide is linked from [Adobe's IDML Cookbook discussion](https://community.adobe.com/questions-671/idml-cook-book-839828). Adobe currently lists IDML among InDesign's supported open formats on [its supported-file-formats page](https://helpx.adobe.com/indesign/desktop/get-started/system-and-product-info/supported-file-formats.html). The exact aid-only derivative's successful host result is recorded above; those references and that single synthetic test do not establish general or production compatibility. The byte-distinct generator ZIP was not separately opened.
