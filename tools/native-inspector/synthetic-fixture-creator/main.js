@@ -21,6 +21,19 @@ function pathOf(value) {
   return null;
 }
 
+function isWithinFolder(path, folder) {
+  if (typeof path !== 'string' || typeof folder !== 'string' || path.length === 0 || folder.length === 0) return false;
+  const normalizeSeparators = value => value.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+  const normalizedPath = normalizeSeparators(path);
+  const normalizedFolder = normalizeSeparators(folder).replace(/\/+$/, '');
+  if (!normalizedFolder || normalizedFolder === '/' || /^[a-zA-Z]:$/.test(normalizedFolder)) return false;
+  const isAbsolute = value => value.charAt(0) === '/' || /^[a-zA-Z]:\//.test(value);
+  if (!isAbsolute(normalizedPath) || !isAbsolute(normalizedFolder)) return false;
+  const hasDotSegment = value => value.split('/').some(segment => segment === '.' || segment === '..');
+  if (hasDotSegment(normalizedPath) || hasDotSegment(normalizedFolder)) return false;
+  return normalizedPath.indexOf(normalizedFolder + '/') === 0;
+}
+
 function setStatus(message) {
   const status = root && root.getElementById('status');
   if (status) status.textContent = message;
@@ -31,6 +44,10 @@ async function createOnce() {
   running = true;
   const receiptOutput = root && root.getElementById('receipt');
   let document = null;
+  let temporaryPath = null;
+  let expectedPath = null;
+  let saveAttempted = false;
+  let saveCompleted = false;
   try {
     if (!app || !app.documents || app.documents.length !== 0) throw new Error('all-documents-must-be-closed');
 
@@ -55,13 +72,15 @@ async function createOnce() {
     const temporaryFolder = await storage.localFileSystem.getTemporaryFolder();
     const suffix = Date.now().toString(16) + '-' + Math.random().toString(16).slice(2, 10);
     const file = await temporaryFolder.createFile('folio-weave-goal-a-task-02-' + suffix + '.indd', { overwrite: false });
-    const expectedPath = pathOf(file);
-    const temporaryPath = pathOf(temporaryFolder);
-    if (!expectedPath || !temporaryPath || expectedPath.indexOf(temporaryPath + '/') !== 0) {
+    expectedPath = pathOf(file);
+    temporaryPath = pathOf(temporaryFolder);
+    if (!expectedPath || !temporaryPath || !isWithinFolder(expectedPath, temporaryPath)) {
       throw new Error('temporary-file-location-could-not-be-confirmed');
     }
 
+    saveAttempted = true;
     document.save(file);
+    saveCompleted = true;
     const savedPath = pathOf(document.fullName);
     const documentId = nativeId(document);
     const storyId = nativeId(frame.parentStory);
@@ -88,10 +107,44 @@ async function createOnce() {
     used = true;
     setStatus('One synthetic fixture was saved in plugin temporary storage. Record the exact identity, then unload this panel before inspection.');
   } catch (_error) {
+    if (saveAttempted && receiptOutput && !saveCompleted) {
+      const unknownOutcomeReceipt = {
+        kind: 'synthetic-fixture-save-outcome-unknown',
+        reason: 'save-call-threw',
+        provenance: 'native-host-reported-untrusted',
+        documentId: nativeId(document),
+        saved: !!(document && document.saved === true),
+        modified: !!(document && document.modified === true),
+        inspectionPermitted: false,
+        instructions: 'Save outcome is unknown. Do not inspect or retry; reconcile the host state before further action.',
+      };
+      const serializedUnknownOutcome = JSON.stringify(unknownOutcomeReceipt, null, 2);
+      if (serializedUnknownOutcome.length <= MAX_RECEIPT_CHARS) receiptOutput.value = serializedUnknownOutcome;
+    } else if (saveCompleted && receiptOutput && temporaryPath && expectedPath && isWithinFolder(expectedPath, temporaryPath)) {
+      const observedPath = pathOf(document && document.fullName);
+      const failureReceipt = {
+        kind: 'synthetic-fixture-setup-failed',
+        reason: 'post-save-validation-failed',
+        provenance: 'native-host-reported-untrusted',
+        expectedPath,
+        observedPath: isWithinFolder(observedPath, temporaryPath) ? observedPath : null,
+        documentId: nativeId(document),
+        saved: !!(document && document.saved === true),
+        modified: !!(document && document.modified === true),
+        inspectionPermitted: false,
+        instructions: 'Do not inspect. Reconcile or remove only the synthetic file after verifying its plugin temporary path.',
+      };
+      const serializedFailure = JSON.stringify(failureReceipt, null, 2);
+      if (serializedFailure.length <= MAX_RECEIPT_CHARS) receiptOutput.value = serializedFailure;
+    }
     if (document && typeof document.close === 'function') {
       try { document.close(SaveOptions.NO); } catch (_closeError) { /* retain the fail-closed status */ }
     }
-    setStatus('Fixture setup refused or failed. Do not retry this panel instance; inspect only a confirmed synthetic disposable document.');
+    setStatus(!saveAttempted
+      ? 'Fixture setup refused or failed. Do not retry this panel instance; inspect only a confirmed synthetic disposable document.'
+      : !saveCompleted
+        ? 'Save outcome is unknown. Do not inspect or retry; reconcile the host state before further action.'
+        : 'Fixture setup failed after save. Do not inspect or retry; use the bounded failure receipt for manual reconciliation.');
   } finally {
     running = false;
   }

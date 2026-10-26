@@ -8,7 +8,7 @@ const root = process.cwd();
 const source = readFileSync(join(root, 'tools/native-inspector/synthetic-fixture-creator/main.js'), 'utf8');
 const manifest = JSON.parse(readFileSync(join(root, 'tools/native-inspector/synthetic-fixture-creator/manifest.json'), 'utf8')) as Record<string, any>;
 
-function setup(documentCount = 0) {
+function setup(documentCount = 0, saveBehavior: 'normal' | 'mismatched-path' | 'outside-path' | 'forward-traversal' | 'backslash-traversal' | 'throws' = 'normal', temporaryRoot = '/UXP/plugin-temp') {
   let panels: Record<string, any> = {};
   const calls: string[] = [];
   const elements: Record<string, any> = Object.fromEntries(['create', 'receipt', 'status'].map((id) => [id, {
@@ -39,17 +39,28 @@ function setup(documentCount = 0) {
     id: 42,
     pages: { length: 1, item(index: number) { assert.equal(index, 0); return page; } },
     paragraphStyles: { add(properties: Record<string, unknown>) { calls.push('paragraphStyles.add'); assert.equal(properties.name, syntheticStyle.name); return syntheticStyle; } },
-    save(file: { nativePath: string }) { calls.push('document.save'); this.fullName = file.nativePath; this.filePath = file.nativePath; this.saved = true; this.modified = false; },
+    save(file: { nativePath: string }) {
+      calls.push('document.save');
+      if (saveBehavior === 'throws') throw new Error('synthetic save failure');
+      this.fullName = saveBehavior === 'mismatched-path'
+        ? file.nativePath.replace(/\.indd$/, '-mismatch.indd')
+        : saveBehavior === 'outside-path' ? '/unexpected/outside/document.indd'
+          : saveBehavior === 'forward-traversal' ? '/UXP/plugin-temp/../../private/document.indd'
+            : saveBehavior === 'backslash-traversal' ? '/UXP/plugin-temp/..\\..\\private\\document.indd' : file.nativePath;
+      this.filePath = this.fullName;
+      this.saved = true;
+      this.modified = false;
+    },
     fullName: '', filePath: '', saved: false, modified: true,
   };
   const documents = { length: documentCount, add(showingWindow: boolean) { calls.push('documents.add'); assert.equal(showingWindow, true); return doc; } };
   const tempFolder = {
-    nativePath: '/UXP/plugin-temp',
+    nativePath: temporaryRoot,
     async createFile(name: string, options: { overwrite: boolean }) {
       calls.push('temporaryFolder.createFile');
       assert.match(name, /^folio-weave-goal-a-task-02-[a-f0-9-]+\.indd$/);
       assert.equal(JSON.stringify(options), JSON.stringify({ overwrite: false }));
-      return { name, nativePath: '/UXP/plugin-temp/' + name };
+      return { name, nativePath: temporaryRoot.replace(/\/+$/, '') + '/' + name };
     },
   };
   const sandbox = {
@@ -111,4 +122,80 @@ test('existing open documents refuse setup before any temporary file or document
   assert.deepEqual(context.calls, []);
   assert.equal(context.elements.receipt.value, '');
   assert.match(context.elements.status.textContent, /refused/);
+});
+
+test('post-save identity mismatch emits a non-inspectable recovery receipt and cannot retry', async () => {
+  const context = setup(0, 'mismatched-path');
+  await context.click();
+
+  const receipt = JSON.parse(context.elements.receipt.value);
+  assert.equal(receipt.kind, 'synthetic-fixture-setup-failed');
+  assert.equal(receipt.provenance, 'native-host-reported-untrusted');
+  assert.equal(receipt.expectedPath.startsWith('/UXP/plugin-temp/'), true);
+  assert.equal(receipt.observedPath.startsWith('/UXP/plugin-temp/'), true);
+  assert.notEqual(receipt.expectedPath, receipt.observedPath);
+  assert.equal(receipt.documentId, '42');
+  assert.equal(receipt.saved, true);
+  assert.equal(receipt.modified, false);
+  assert.equal(receipt.inspectionPermitted, false);
+  assert.ok(context.elements.receipt.value.length <= 4096);
+  assert.equal(JSON.stringify(receipt).includes('FolioWeave synthetic inspection fixture.'), false);
+  assert.equal(receipt.fullName, undefined);
+  assert.match(context.elements.status.textContent, /Do not inspect/);
+
+  await context.click();
+  assert.equal(context.calls.filter((call) => call === 'documents.add').length, 1);
+});
+
+test('failure receipt never exposes an observed path outside plugin temporary storage', async () => {
+  const context = setup(0, 'outside-path');
+  await context.click();
+
+  const receipt = JSON.parse(context.elements.receipt.value);
+  assert.equal(receipt.kind, 'synthetic-fixture-setup-failed');
+  assert.equal(receipt.provenance, 'native-host-reported-untrusted');
+  assert.equal(receipt.expectedPath.startsWith('/UXP/plugin-temp/'), true);
+  assert.equal(receipt.observedPath, null);
+  assert.equal(receipt.inspectionPermitted, false);
+});
+
+test('failure receipt rejects slash and backslash dot-segment traversal paths', async () => {
+  for (const behavior of ['forward-traversal', 'backslash-traversal'] as const) {
+    const context = setup(0, behavior);
+    await context.click();
+
+    const receipt = JSON.parse(context.elements.receipt.value);
+    assert.equal(receipt.kind, 'synthetic-fixture-setup-failed');
+    assert.equal(receipt.observedPath, null);
+    assert.equal(receipt.inspectionPermitted, false);
+  }
+});
+
+test('traversal or filesystem-root temporary folder is refused before save', async () => {
+  for (const temporaryRoot of ['/UXP/plugin-temp/../plugin-temp', '/']) {
+    const context = setup(0, 'normal', temporaryRoot);
+    await context.click();
+
+    assert.equal(context.calls.includes('document.save'), false);
+    assert.equal(context.elements.receipt.value, '');
+    assert.match(context.elements.status.textContent, /refused/);
+  }
+});
+
+test('thrown save call reports unknown outcome without claiming a file path or successful artifact', async () => {
+  const context = setup(0, 'throws');
+  await context.click();
+
+  const receipt = JSON.parse(context.elements.receipt.value);
+  assert.equal(receipt.kind, 'synthetic-fixture-save-outcome-unknown');
+  assert.equal(receipt.reason, 'save-call-threw');
+  assert.equal(receipt.expectedPath, undefined);
+  assert.equal(receipt.observedPath, undefined);
+  assert.equal(receipt.fullName, undefined);
+  assert.equal(receipt.saved, false);
+  assert.equal(receipt.inspectionPermitted, false);
+  assert.match(context.elements.status.textContent, /outcome is unknown/);
+
+  await context.click();
+  assert.equal(context.calls.filter((call) => call === 'documents.add').length, 1);
 });
