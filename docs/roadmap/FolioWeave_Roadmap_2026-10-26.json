@@ -1,7 +1,7 @@
 {
   "project": "FolioWeave Studio",
-  "date": "2026-10-25",
-  "referenceMainSha": "1ab5b96abd8ce565210e3386410977fe9badfeae",
+  "date": "2026-10-26",
+  "referenceMainSha": "bcd9e90cf3646bfb7ae86533785c41195f84a3ac",
   "groups": [
     {
       "id": "A",
@@ -74,8 +74,15 @@
       "dependsOn": [],
       "authorization": true,
       "conditional": false,
-      "status": "not-tested",
-      "acceptance": "Açılış sonucu, uyarılar ve kaynak/türev SHA kayıtlı."
+      "status": "partial",
+      "acceptance": "Açılış sonucu, uyarılar ve kaynak/türev SHA kayıtlı.",
+      "evidence": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/38"
+        ],
+        "reviewNote": "Tek değişkenli sentetik IDML türevi InDesign 2026 üzerinde açıldı; aynı baytlardaki üretilmiş ZIP'in ayrıca açılması ve genel/gerçek sayı IDML uyumluluğu doğrulanmadı. Görev açık."
+      }
     },
     {
       "id": 2,
@@ -88,8 +95,16 @@
       ],
       "authorization": true,
       "conditional": false,
-      "status": "partial",
-      "acceptance": "Belge kimliği doğrulanmış native metadata JSON çıktısı."
+      "status": "verified",
+      "acceptance": "Belge kimliği doğrulanmış native metadata JSON çıktısı.",
+      "evidence": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/38",
+          "https://github.com/Centaurioun/FolioWeave/commit/bcd9e90cf3646bfb7ae86533785c41195f84a3ac"
+        ],
+        "reviewNote": "Goal A #02 sentetik belge kapsamında VERIFIED: iki gerçek InDesign 2026 çalıştırması; gerçek kaydedilmiş INDD, Document/Spread/Page/Story/TextFrame/Style kimlikleri, 66 metadata kaydı, doğrulanan native JSON kontratları ve ön/son INDD SHA eşleşmesi. Genel/gerçek dergi dosyası kapsamı değil. PR #38 squash merge edildi."
+      }
     },
     {
       "id": 3,
@@ -104,7 +119,15 @@
       "authorization": true,
       "conditional": false,
       "status": "partial",
-      "acceptance": "Yanlış hedef reddi ve kaynak değişmezliği gösterilmiş."
+      "acceptance": "Yanlış hedef reddi ve kaynak değişmezliği gösterilmiş.",
+      "evidence": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/38",
+          "https://github.com/Centaurioun/FolioWeave/pull/33"
+        ],
+        "reviewNote": "Panelsiz JXA/AppleEvent+ExtendScript gerçek host üzerinde sentetik create/inspect/close çalışıyor. Kaynak değişmezliği ve exact-target testleri var; iki açık belge ile canlı yanlış-hedef red ve tüm mutasyon yetkileri henüz kabul edilmedi. Kısmi."
+      }
     },
     {
       "id": 4,
@@ -192,7 +215,15 @@
       "authorization": true,
       "conditional": false,
       "status": "partial",
-      "acceptance": "Belirsiz sonuç sessizce tekrar yürütülmüyor."
+      "acceptance": "Belirsiz sonuç sessizce tekrar yürütülmüyor.",
+      "evidence": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/38",
+          "https://github.com/Centaurioun/FolioWeave/pull/35"
+        ],
+        "reviewNote": "Single-flight FIFO, immutable derivative ve local artifact kimliği mevcut; çok süreçli/çapraz MCP native host lock, timeout sonrası durable unknown-outcome reconciliation ve gerçek crash matrisi tamamlanmadı."
+      }
     },
     {
       "id": 10,
@@ -552,7 +583,15 @@
       "authorization": false,
       "conditional": false,
       "status": "partial",
-      "acceptance": "Kapsama oranı, belirsizlik ve kaynak blok kanıtı."
+      "acceptance": "Kapsama oranı, belirsizlik ve kaynak blok kanıtı.",
+      "implementationPr": {
+        "number": 34,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/34",
+        "state": "open-unmerged",
+        "scope": "offline-preparation-only",
+        "note": "Kaynak temelli makale sınıflandırması, belirsizlik ve blok kanıtı uygulanmış; PR açık, henüz main'de değil.",
+        "verifiedOn": "2026-10-26"
+      }
     },
     {
       "id": 32,
@@ -829,7 +868,15 @@
       "authorization": false,
       "conditional": false,
       "status": "partial",
-      "acceptance": "Belirsiz durum başarı gibi raporlanmıyor."
+      "acceptance": "Belirsiz durum başarı gibi raporlanmıyor.",
+      "implementationPr": {
+        "number": 36,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/36",
+        "state": "open-unmerged",
+        "scope": "offline-preparation-only",
+        "note": "Kalıcı job history/recovery görünümü ve tarayıcı E2E hazırlığı; PR açık. Native iptal/retry güvenli kabulü ayrı.",
+        "verifiedOn": "2026-10-26"
+      }
     },
     {
       "id": 51,
@@ -841,7 +888,15 @@
       "authorization": false,
       "conditional": false,
       "status": "partial",
-      "acceptance": "375/768/1024/1440 ve import→download akışı testli."
+      "acceptance": "375/768/1024/1440 ve import→download akışı testli.",
+      "implementationPr": {
+        "number": 36,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/36",
+        "state": "open-unmerged",
+        "scope": "offline-preparation-only",
+        "note": "Sentetik gerçek browser file-picker E2E, erişilebilirlik ve responsive regresyonları; PR açık; gerçek native üretim test edilmedi.",
+        "verifiedOn": "2026-10-26"
+      }
     },
     {
       "id": 52,
@@ -882,7 +937,15 @@
       "authorization": false,
       "conditional": false,
       "status": "not-tested",
-      "acceptance": "Resmi SDK, şemalı araçlar ve doğrulanmış local istemci."
+      "acceptance": "Resmi SDK, şemalı araçlar ve doğrulanmış local istemci.",
+      "implementationPr": {
+        "number": 37,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/37",
+        "state": "open-unmerged",
+        "scope": "read-only-service-prototype",
+        "note": "Resmi MCP SDK ile STDIO list_projects/get_project_overview ve 6 test; PR açık ve henüz main'de değil.",
+        "verifiedOn": "2026-10-26"
+      }
     },
     {
       "id": 55,
@@ -910,7 +973,15 @@
       "authorization": false,
       "conditional": false,
       "status": "partial",
-      "acceptance": "Bilinmeyen veya izinsiz komut yürütülmüyor."
+      "acceptance": "Bilinmeyen veya izinsiz komut yürütülmüyor.",
+      "implementationPr": {
+        "number": 33,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/33",
+        "state": "open-unmerged",
+        "scope": "partial-nutria-integration",
+        "note": "Nutria gateway allowlist/read-only başarı var; full capability/export kapıları henüz kabul edilmedi.",
+        "verifiedOn": "2026-10-26"
+      }
     },
     {
       "id": 57,
@@ -959,7 +1030,15 @@
       "authorization": true,
       "conditional": false,
       "status": "partial",
-      "acceptance": "Aynı Adobe hostunda eşzamanlı yazım reddediliyor."
+      "acceptance": "Aynı Adobe hostunda eşzamanlı yazım reddediliyor.",
+      "implementationPr": {
+        "number": 35,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/35",
+        "state": "open-unmerged",
+        "scope": "offline-partial",
+        "note": "Offline recovery/reconciliation ve host reservation önerisi mevcut; gerçek aynı host üzerinde çok yazıcı-kilidi kabulü eksik.",
+        "verifiedOn": "2026-10-26"
+      }
     },
     {
       "id": 60,
@@ -971,7 +1050,15 @@
       "authorization": false,
       "conditional": false,
       "status": "partial",
-      "acceptance": "Geri yükleme, bütünlük ve dosya izinleri sınanmış."
+      "acceptance": "Geri yükleme, bütünlük ve dosya izinleri sınanmış.",
+      "implementationPr": {
+        "number": 35,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/35",
+        "state": "open-unmerged",
+        "scope": "tested-unmerged",
+        "note": "Backup/restore/manifest/integrity kodu mevcut ve sentetik testli; PR açık, uygulama düzeyinde payload encryption yapılmadı.",
+        "verifiedOn": "2026-10-26"
+      }
     },
     {
       "id": 61,
@@ -983,7 +1070,15 @@
       "authorization": true,
       "conditional": true,
       "status": "partial",
-      "acceptance": "Servis kullanılacaksa ayrı belgeli kullanıcı izni var."
+      "acceptance": "Servis kullanılacaksa ayrı belgeli kullanıcı izni var.",
+      "implementationPr": {
+        "number": 35,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/35",
+        "state": "open-unmerged",
+        "scope": "tested-unmerged",
+        "note": "AI dış servis için consent/minimization kodu ve sınırlamalar mevcut; PR açık, sağlayıcı retention garanti edilmiyor.",
+        "verifiedOn": "2026-10-26"
+      }
     },
     {
       "id": 62,
@@ -1431,5 +1526,30 @@
       28
     ],
     "nextGate": "Goal A native placement, exact-target and immutable-source attestation on separately authorized synthetic derivative"
+  },
+  "statusSnapshot": {
+    "asOf": "2026-10-26",
+    "scope": "GitHub merged PRs plus explicitly unmerged partial work",
+    "verifiedCount": 6,
+    "remainingCount": 62,
+    "sourceMainCommit": "bcd9e90cf3646bfb7ae86533785c41195f84a3ac",
+    "sourcePRs": [
+      "#18",
+      "#19",
+      "#20",
+      "#24",
+      "#33",
+      "#34",
+      "#35",
+      "#36",
+      "#37",
+      "#38",
+      "#39"
+    ],
+    "notes": [
+      "#02 verified only for bounded synthetic INDD metadata workflow",
+      "#01 partial: tested IDML derivative opened but generated artifact and real issue compatibility unproven",
+      "Unmerged implementation PRs remain partial, not complete"
+    ]
   }
 }
