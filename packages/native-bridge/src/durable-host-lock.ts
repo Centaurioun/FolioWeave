@@ -60,7 +60,7 @@ const VALID_TRANSITIONS: Record<ReservationState, readonly ReservationState[]> =
   dispatched: ['response-received', 'unknown-outcome'],
   'response-received': ['dispatched', 'released'],
   'unknown-outcome': ['reconciliation-required'],
-  'reconciliation-required': ['reconciled', 'released'],
+  'reconciliation-required': ['reconciled'],
   reconciled: ['released'],
   released: [],
 };
@@ -135,6 +135,10 @@ export class DurableHostLockHandle {
 
   async release(reason?: string): Promise<void> {
     if (this._isReleased) return;
+    if (this._payload.state === 'dispatched' || this._payload.state === 'unknown-outcome' ||
+        this._payload.state === 'reconciliation-required') {
+      throw new HostLockStateError(`Cannot release host lock while outcome is uncertain (${this._payload.state})`);
+    }
     if (this._heartbeatTimer) {
       clearInterval(this._heartbeatTimer);
       this._heartbeatTimer = null;
@@ -145,8 +149,7 @@ export class DurableHostLockHandle {
         if (
           this._payload.state === 'reserved' ||
           this._payload.state === 'response-received' ||
-          this._payload.state === 'reconciled' ||
-          this._payload.state === 'reconciliation-required'
+          this._payload.state === 'reconciled'
         ) {
           this._payload = {
             ...this._payload,
@@ -195,10 +198,9 @@ export function resolveMachineWideLockFilePath(): string {
 }
 
 export function resolveDefaultLockFilePath(workspaceRoot?: string): string {
-  if (workspaceRoot) {
-    const root = path.resolve(workspaceRoot);
-    return path.join(root, '.local', 'locks', 'native-indesign-host.lock');
-  }
+  // InDesign is a machine-wide singleton. Workspace-local locks permit two
+  // worktrees to publish concurrently into the same host process.
+  void workspaceRoot;
   return resolveMachineWideLockFilePath();
 }
 

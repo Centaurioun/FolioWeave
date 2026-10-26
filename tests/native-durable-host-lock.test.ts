@@ -9,6 +9,8 @@ import {
   HostLockStateError,
   isProcessRunning,
   withDurableHostLock,
+  resolveDefaultLockFilePath,
+  resolveMachineWideLockFilePath,
   type HostLockPayload,
 } from '../packages/native-bridge/src/durable-host-lock.ts';
 
@@ -41,6 +43,24 @@ test('Durable Host Lock: basic acquire, heartbeat, and release', async () => {
 
     const existsAfterRelease = await readFile(lockFilePath, 'utf8').catch(() => null);
     assert.equal(existsAfterRelease, null);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: workspace roots still resolve to one machine-wide path', () => {
+  assert.equal(resolveDefaultLockFilePath('/tmp/worktree-one'), resolveMachineWideLockFilePath());
+  assert.equal(resolveDefaultLockFilePath('/tmp/worktree-two'), resolveMachineWideLockFilePath());
+});
+
+test('Durable Host Lock: uncertain dispatched outcome cannot be released', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-uncertain-'));
+  const lockFilePath = path.join(tempDir, 'host.lock');
+  try {
+    const handle = await acquireDurableHostLock('ambiguous-job', { lockFilePath, heartbeatIntervalMs: 0 });
+    await handle.transitionState('dispatched');
+    await assert.rejects(handle.release(), HostLockStateError);
+    assert.ok(await readFile(lockFilePath, 'utf8'));
   } finally {
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }

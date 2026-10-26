@@ -38,6 +38,8 @@ export interface DurableJobRecord {
   readonly workingInddPath?: string;
   readonly destinationInddPath?: string;
   readonly destinationPdfPath?: string;
+  readonly expectedInddSha256?: string;
+  readonly expectedPdfSha256?: string;
   readonly barrierActive: boolean;
   readonly barrierReason?: string;
   readonly transitions: readonly JobStateTransition[];
@@ -111,6 +113,8 @@ export class DurableRecoveryStore {
         workingInddPath: metadata?.workingInddPath,
         destinationInddPath: metadata?.destinationInddPath,
         destinationPdfPath: metadata?.destinationPdfPath,
+        expectedInddSha256: metadata?.expectedInddSha256,
+        expectedPdfSha256: metadata?.expectedPdfSha256,
         barrierActive: isBarrier,
         barrierReason: isBarrier
           ? String(metadata?.details?.error ?? 'Operation timed out, crashed, or had ambiguous outcome')
@@ -206,7 +210,7 @@ export async function reconcileJob(
   if (jobRecord?.destinationInddPath) {
     try {
       const inddStat = await verifyAndHashRegularFile(jobRecord.destinationInddPath);
-      inddValid = inddStat.sizeBytes > 0;
+      inddValid = inddStat.sizeBytes > 0 && !!jobRecord?.expectedInddSha256 && inddStat.sha256 === jobRecord.expectedInddSha256;
       artifactDetails.inddSha256 = inddStat.sha256;
       artifactDetails.inddSizeBytes = inddStat.sizeBytes;
     } catch {
@@ -217,7 +221,7 @@ export async function reconcileJob(
   if (jobRecord?.destinationPdfPath) {
     try {
       const pdfStat = await verifyAndHashRegularFile(jobRecord.destinationPdfPath);
-      pdfValid = pdfStat.sizeBytes > 0;
+      pdfValid = pdfStat.sizeBytes > 0 && !!jobRecord?.expectedPdfSha256 && pdfStat.sha256 === jobRecord.expectedPdfSha256;
       artifactDetails.pdfSha256 = pdfStat.sha256;
       artifactDetails.pdfSizeBytes = pdfStat.sizeBytes;
     } catch {
@@ -250,8 +254,14 @@ export async function reconcileJob(
         timeoutMs: 10_000,
       });
 
-      const host = preflight.parsedResult?.host as { documentCount?: number } | undefined;
-      const count = Number(host?.documentCount ?? 0);
+      if (preflight.parsedResult?.ok !== true || !preflight.parsedResult?.host) {
+        throw new Error('Host preflight response is missing or ambiguous');
+      }
+      const host = preflight.parsedResult.host as { documentCount?: number };
+      if (!Number.isInteger(host.documentCount) || host.documentCount! < 0) {
+        throw new Error('Host document count is missing or invalid');
+      }
+      const count = host.documentCount!;
 
       if (count === 0) {
         hostClean = true;
@@ -276,9 +286,6 @@ export async function reconcileJob(
       // Runner failed or host unreachable
       hostClean = false;
     }
-  } else {
-    // Offline reconciliation: assumes offline / host not checked
-    hostClean = true;
   }
 
   if (foreignDocsPresent) {
@@ -288,6 +295,20 @@ export async function reconcileJob(
       canReclaimLock: false,
       details: {
         reason: 'InDesign host has open documents that do not match the target document; foreign user documents cannot be touched automatically.',
+        artifactDetails,
+      },
+    };
+  }
+
+  if (!options?.runner || !hostClean || !jobRecord?.expectedInddSha256 || !jobRecord.expectedPdfSha256 || !inddValid || !pdfValid) {
+    return {
+      jobId,
+      status: 'reconciliation-blocked',
+      canReclaimLock: false,
+      details: {
+        reason: !options?.runner ? 'InDesign host was not observed; offline assessment cannot release the recovery barrier.'
+          : !hostClean ? 'InDesign host state could not be verified cleanly.'
+            : 'Expected artifact digests are absent or do not match observed artifact bytes.',
         artifactDetails,
       },
     };
@@ -315,20 +336,12 @@ export async function reconcileJob(
     };
   }
 
-  // Partial / failed execution reconciled: host is clean or offline
-  await store.recordTransition(jobId, 'RECONCILED', {
-    details: {
-      outcome: 'failure-cleaned',
-      artifactDetails,
-    },
-  });
-
   return {
     jobId,
-    status: 'reconciled-failure-cleaned',
-    canReclaimLock: true,
+    status: 'reconciliation-blocked',
+    canReclaimLock: false,
     details: {
-      outcome: 'failure-cleaned',
+      reason: 'Completion manifest or artifact state did not prove a safe terminal outcome.',
       artifactDetails,
     },
   };

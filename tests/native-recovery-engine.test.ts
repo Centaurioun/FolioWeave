@@ -282,6 +282,8 @@ test('Native Recovery: reconcileJob reconciles crashed job to success when artif
       runDir,
       destinationInddPath: inddPath,
       destinationPdfPath: pdfPath,
+      expectedInddSha256: createHash('sha256').update('SYNTHETIC-INDD-CONTENT').digest('hex'),
+      expectedPdfSha256: createHash('sha256').update('%PDF-1.4\n%Proof\n%%EOF').digest('hex'),
       details: { error: 'Network blip during publish' },
     });
 
@@ -291,12 +293,52 @@ test('Native Recovery: reconcileJob reconciles crashed job to success when artif
       runDir,
     });
 
-    assert.equal(outcome.status, 'reconciled-success');
+    assert.equal(outcome.status, 'reconciled-success', JSON.stringify(outcome.details));
     assert.equal(outcome.canReclaimLock, true);
 
     const reconciledRecord = await store.getJobRecord('job-crashed-01');
     assert.equal(reconciledRecord?.state, 'RECONCILED');
     assert.equal(reconciledRecord?.barrierActive, false);
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Native Recovery: offline assessment never clears a recovery barrier', async () => {
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-reconcile-offline-')));
+  const store = new DurableRecoveryStore(tempDir);
+  try {
+    await store.recordTransition('offline-job', 'UNKNOWN_RECOVERY_BARRIER', { runDir: tempDir });
+    const outcome = await reconcileJob('offline-job', { recoveryStore: store });
+    assert.equal(outcome.status, 'reconciliation-blocked');
+    assert.equal(outcome.canReclaimLock, false);
+    assert.equal((await store.getJobRecord('offline-job'))?.barrierActive, true);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Native Recovery: hash mismatch blocks even with a clean live host', async () => {
+  const host = createMockExtendScriptHost([]);
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-reconcile-hash-')));
+  const runDir = path.join(tempDir, 'run');
+  await mkdir(runDir, { recursive: true });
+  try {
+    const inddPath = path.join(runDir, 'derivative.indd');
+    const pdfPath = path.join(runDir, 'proof.pdf');
+    await writeFile(inddPath, 'actual-indd');
+    await writeFile(pdfPath, 'actual-pdf');
+    await writeFile(path.join(runDir, 'manifest.json'), JSON.stringify({ status: 'native-publishing-complete' }));
+    const store = new DurableRecoveryStore(tempDir);
+    await store.recordTransition('hash-job', 'UNKNOWN_RECOVERY_BARRIER', {
+      runDir, destinationInddPath: inddPath, destinationPdfPath: pdfPath,
+      expectedInddSha256: '0'.repeat(64), expectedPdfSha256: createHash('sha256').update('actual-pdf').digest('hex'),
+    });
+    const outcome = await reconcileJob('hash-job', { recoveryStore: store, runner: host.runDispatch });
+    assert.equal(outcome.status, 'reconciliation-blocked');
+    assert.equal(outcome.canReclaimLock, false);
+    assert.equal((await store.getJobRecord('hash-job'))?.barrierActive, true);
   } finally {
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);

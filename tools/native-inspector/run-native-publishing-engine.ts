@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { SemanticDocumentContext } from '../../packages/contracts/src/index.ts';
@@ -9,6 +9,7 @@ import {
   ensureSafePublishingDirectory,
   executeNativePublishingPipeline,
   type NativePublishingEngineReceipt,
+  type NativePublishingApproval,
 } from '../../packages/native-bridge/src/native-publishing-engine.ts';
 
 interface CliArgs {
@@ -18,6 +19,7 @@ interface CliArgs {
   readonly runId?: string;
   readonly preset?: string;
   readonly help?: boolean;
+  readonly approvalPath?: string;
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -58,6 +60,12 @@ function parseArgs(argv: string[]): CliArgs {
       out.preset = val;
       continue;
     }
+    if (arg === '--approval') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error('--approval requires a path to a signed approval JSON file.');
+      out.approvalPath = path.resolve(val);
+      continue;
+    }
     throw new Error(`Unknown option: ${arg}`);
   }
   return out as CliArgs;
@@ -67,6 +75,7 @@ export interface RunNativePublishingCliOptions {
   readonly workspaceRoot?: string;
   readonly runner?: AppleEventScriptRunner;
   readonly printStdout?: boolean;
+  readonly approval?: NativePublishingApproval;
 }
 
 export async function runNativePublishingCli(
@@ -86,6 +95,7 @@ export async function runNativePublishingCli(
         '  --output-dir <path>  Output directory for publication artifacts\n' +
         '  --run-id <id>        Unique publication run identifier\n' +
         '  --preset <name>      PDF export preset (default: "[High Quality Print]")\n' +
+        '  --approval <path>    Pre-existing signed approval JSON (required)\n' +
         '  --help, -h           Show this help message\n',
     );
     return { runDir: '', receipt: null as any, manifestPath: '' };
@@ -104,14 +114,18 @@ export async function runNativePublishingCli(
   }
 
   const targetStoryId = args.targetStoryId ?? 'auto';
-  const approvedOperationId = `op-cli-approved-${runId}`;
+  const approval = options?.approval ?? (args.approvalPath
+    ? JSON.parse(await readFile(args.approvalPath, 'utf8')) as NativePublishingApproval
+    : undefined);
+  if (!approval) throw new Error('ONAY_GEREKLI: pass a pre-existing signed approval with --approval <path>.');
+  const approvedOperationId = approval.operationId;
   const semanticContext: SemanticDocumentContext = {
     fingerprint: 'fp-target-doc-live',
     activeStoryIds: new Set([targetStoryId]),
     orphanStoryIds: new Set(['uc29']),
     knownFrameIds: new Set(['501']),
     knownArchetypeIds: new Set(),
-    approvedOperationIds: new Set([approvedOperationId]),
+    approvedOperationIds: new Set(),
   };
 
   const receipt = await executeNativePublishingPipeline({
@@ -122,6 +136,7 @@ export async function runNativePublishingCli(
     expectedVersion: 1,
     currentPlanVersion: 1,
     approvedOperationId,
+    approval,
     options: {
       workspaceRoot,
       outputDir: runDir,

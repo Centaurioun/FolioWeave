@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -9,12 +9,36 @@ import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import {
   executeNativePublishingPipeline,
 } from '../packages/native-bridge/src/native-publishing-engine.ts';
+import { DurableRecoveryStore } from '../packages/native-bridge/src/recovery-engine.ts';
 import { runNativePublishingCli } from '../tools/native-inspector/run-native-publishing-engine.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
+
+const approvalKey = 'synthetic-test-only-approval-key';
+function approval(operationId: string, fingerprint: string, targetStoryId: string, expectedVersion: number, planVersion: number) {
+  const scope = { operationId, documentFingerprint: fingerprint, targetStoryId, expectedVersion, planVersion,
+    approvedAt: new Date().toISOString() };
+  return { ...scope, signature: createHmac('sha256', approvalKey).update(JSON.stringify(scope)).digest('hex') };
+}
+
+test('Native Publishing Engine: client operation IDs and forged scope cannot authorize writes', async () => {
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+  const semanticContext: SemanticDocumentContext = {
+    fingerprint: 'doc-fingerprint', activeStoryIds: new Set(['401']), orphanStoryIds: new Set(),
+    knownFrameIds: new Set(), knownArchetypeIds: new Set(), approvedOperationIds: new Set(['client-claimed-id']),
+  };
+  const request = {
+    jobId: 'approval-gate', docxPath: '/does-not-need-to-exist-yet.docx', targetStoryId: '401',
+    semanticContext, expectedVersion: 2, currentPlanVersion: 2, approvedOperationId: 'client-claimed-id',
+    approval: approval('client-claimed-id', 'different-document', '401', 2, 2),
+  };
+  await assert.rejects(executeNativePublishingPipeline(request), /ONAY_GEREKLI/);
+  await assert.rejects(executeNativePublishingPipeline({ ...request, approval: undefined }), /ONAY_GEREKLI/);
+});
 
 test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', async () => {
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
@@ -24,6 +48,7 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
     const originalDocxContent = await readFile(sourceDocxPath);
 
     const opId = 'op-e2e-approved-1';
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
     const semanticContext: SemanticDocumentContext = {
       fingerprint: 'fp-issue-2026',
       activeStoryIds: new Set(['401']),
@@ -42,6 +67,7 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
       expectedVersion: 1,
       currentPlanVersion: 1,
       approvedOperationId: opId,
+      approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
       options: {
         workspaceRoot: tempDir,
         outputDir: path.join(tempDir, 'output-artifacts'),
@@ -104,16 +130,93 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
   }
 });
 
+test('Native Publishing Engine: ambiguous fixture creation records a barrier and retains the host lock', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-ambiguous-create-')));
+  const lockPath = path.join(tempDir, 'machine.lock');
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockPath;
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+  try {
+    await writeFile(sourceDocxPath, await buildSyntheticDocxBuffer('simple-article'));
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'synthetic-fingerprint', activeStoryIds: new Set(['401']), orphanStoryIds: new Set(),
+      knownFrameIds: new Set(), knownArchetypeIds: new Set(), approvedOperationIds: new Set(),
+    };
+    const recoveryStore = new DurableRecoveryStore(tempDir);
+    const runner = async (input: Parameters<typeof host.runDispatch>[0]) => {
+      const result = await host.runDispatch(input);
+      if (input.params.operation === 'create-synthetic-fixture') {
+        return { ...result, parsedResult: { ok: false, error: 'synthetic lost fixture receipt' } };
+      }
+      return result;
+    };
+    const opId = 'synthetic-create-approval';
+    await assert.rejects(executeNativePublishingPipeline({
+      jobId: 'ambiguous-create', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
+      expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: opId,
+      approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
+      options: { workspaceRoot: tempDir, runner, recoveryStore },
+    }), /Synthetic fixture creation failed/);
+    assert.equal((await recoveryStore.getJobRecord('ambiguous-create'))?.barrierActive, true);
+    assert.ok(await readFile(lockPath, 'utf8'));
+    assert.equal(host.app.documents.length, 1);
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Native Publishing Engine: interrupted target cleanup records a barrier and retains the host lock', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-interrupted-close-')));
+  const lockPath = path.join(tempDir, 'machine.lock');
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockPath;
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+  try {
+    await writeFile(sourceDocxPath, await buildSyntheticDocxBuffer('simple-article'));
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'synthetic-fingerprint', activeStoryIds: new Set(['401']), orphanStoryIds: new Set(),
+      knownFrameIds: new Set(), knownArchetypeIds: new Set(), approvedOperationIds: new Set(),
+    };
+    const recoveryStore = new DurableRecoveryStore(tempDir);
+    const runner = async (input: Parameters<typeof host.runDispatch>[0]) => {
+      if (input.params.operation === 'close-target-document') {
+        return { stdout: '', resultJson: '', parsedResult: { ok: false, error: 'synthetic interrupted close' },
+          durationMs: 0, paramsPath: '', resultPath: '', bootstrapPath: '', heartbeatPath: '' };
+      }
+      return host.runDispatch(input);
+    };
+    const opId = 'synthetic-close-approval';
+    await assert.rejects(executeNativePublishingPipeline({
+      jobId: 'interrupted-close', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
+      expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: opId,
+      approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
+      options: { workspaceRoot: tempDir, runner, recoveryStore },
+    }), /Failed to safely close target document/);
+    assert.equal((await recoveryStore.getJobRecord('interrupted-close'))?.barrierActive, true);
+    assert.ok(await readFile(lockPath, 'utf8'));
+    assert.equal(host.app.documents.length, 1);
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
 test('Native Publishing Engine E2E: refuses execution if host has open user documents', async () => {
   // Pre-seed host with an existing open document
   const fakeUserDoc = { id: 999, name: 'SecretUnsavedUserWork.indd', saved: false, modified: true };
   const host = createMockExtendScriptHost([fakeUserDoc]);
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
     const docxBuf = await buildSyntheticDocxBuffer('simple-article');
     await writeFile(sourceDocxPath, docxBuf);
+    const opId = 'op-refusal-docs';
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
     const semanticContext: SemanticDocumentContext = {
       fingerprint: 'fp-issue-2026',
@@ -133,6 +236,8 @@ test('Native Publishing Engine E2E: refuses execution if host has open user docu
           semanticContext,
           expectedVersion: 1,
           currentPlanVersion: 1,
+          approvedOperationId: opId,
+          approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
           options: {
             workspaceRoot: tempDir,
             runner: host.runDispatch,
@@ -159,11 +264,14 @@ test('Native Publishing Engine E2E: refuses execution if host has open user docu
 test('Native Publishing Engine E2E: refuses execution if host is in modal state', async () => {
   const host = createMockExtendScriptHost([], true); // modalState = true
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
     const docxBuf = await buildSyntheticDocxBuffer('simple-article');
     await writeFile(sourceDocxPath, docxBuf);
+    const opId = 'op-refusal-modal';
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
     const semanticContext: SemanticDocumentContext = {
       fingerprint: 'fp-issue-2026',
@@ -183,6 +291,8 @@ test('Native Publishing Engine E2E: refuses execution if host is in modal state'
           semanticContext,
           expectedVersion: 1,
           currentPlanVersion: 1,
+          approvedOperationId: opId,
+          approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
           options: {
             workspaceRoot: tempDir,
             runner: host.runDispatch,
@@ -206,11 +316,14 @@ test('Native Publishing Engine E2E: refuses execution if host is in modal state'
 test('Native Publishing Engine E2E: rejects orphan story (uc29) fail-closed', async () => {
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
     const docxBuf = await buildSyntheticDocxBuffer('simple-article');
     await writeFile(sourceDocxPath, docxBuf);
+    const opId = 'op-orphan-reject';
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
     const semanticContext: SemanticDocumentContext = {
       fingerprint: 'fp-issue-2026',
@@ -230,6 +343,8 @@ test('Native Publishing Engine E2E: rejects orphan story (uc29) fail-closed', as
           semanticContext,
           expectedVersion: 1,
           currentPlanVersion: 1,
+          approvedOperationId: opId,
+          approval: approval(opId, semanticContext.fingerprint, 'uc29', 1, 1),
           options: {
             workspaceRoot: tempDir,
             runner: host.runDispatch,
@@ -253,9 +368,11 @@ test('Native Publishing Engine E2E: rejects orphan story (uc29) fail-closed', as
 test('Native Publishing Engine CLI: runNativePublishingCli writes manifest.json to runDir', async () => {
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-cli-')));
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine-wide-test.lock');
 
   try {
     const runId = 'cli-test-run-001';
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
     const outputDir = path.join(tempDir, 'cli-output');
 
     const result = await runNativePublishingCli(
@@ -271,6 +388,7 @@ test('Native Publishing Engine CLI: runNativePublishingCli writes manifest.json 
         workspaceRoot: tempDir,
         runner: host.runDispatch,
         printStdout: false,
+        approval: approval('cli-approved-op', 'fp-target-doc-live', 'auto', 1, 1),
       },
     );
 
@@ -300,6 +418,7 @@ test('Native Publishing Engine CLI: runNativePublishingCli writes manifest.json 
 test('Native Publishing Engine: protects templateInddPath in sourceFilesToProtect from in-place mutation', async () => {
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-tmpl-')));
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
   const templatePath = path.join(tempDir, 'template.indd');
 
@@ -313,6 +432,7 @@ test('Native Publishing Engine: protects templateInddPath in sourceFilesToProtec
     const templateSha256Before = createHash('sha256').update(initialTemplateBytes).digest('hex');
 
     const opId = 'op-template-approved-1';
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
     const semanticContext: SemanticDocumentContext = {
       fingerprint: 'fp-template-issue',
       activeStoryIds: new Set(['401']),
@@ -331,6 +451,7 @@ test('Native Publishing Engine: protects templateInddPath in sourceFilesToProtec
       expectedVersion: 1,
       currentPlanVersion: 1,
       approvedOperationId: opId,
+      approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
       options: {
         workspaceRoot: tempDir,
         outputDir: path.join(tempDir, 'template-output'),

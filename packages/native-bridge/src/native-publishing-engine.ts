@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { copyFile, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { SemanticDocumentContext } from '../../contracts/src/index.ts';
@@ -13,7 +13,7 @@ import {
 } from './appleevent-runner.ts';
 import { safeCloseTargetDocument } from './cleanup.ts';
 import {
-  acquireDurableHostLock,
+  resolveMachineWideLockFilePath,
   withDurableHostLock,
   type DurableHostLockOptions,
 } from './durable-host-lock.ts';
@@ -55,7 +55,38 @@ export interface NativePublishingRequest {
   readonly expectedDocumentFingerprint?: string;
   readonly templateInddPath?: string;
   readonly approvedOperationId?: string;
+  readonly approval?: NativePublishingApproval;
   readonly options?: NativePublishingEngineOptions;
+}
+
+export interface NativePublishingApproval {
+  readonly operationId: string;
+  readonly documentFingerprint: string;
+  readonly targetStoryId: string;
+  readonly expectedVersion: number;
+  readonly planVersion: number;
+  readonly approvedAt: string;
+  readonly signature: string;
+}
+
+function approvalScope(approval: Omit<NativePublishingApproval, 'signature'>): string {
+  return JSON.stringify({ operationId: approval.operationId, documentFingerprint: approval.documentFingerprint,
+    targetStoryId: approval.targetStoryId, expectedVersion: approval.expectedVersion,
+    planVersion: approval.planVersion, approvedAt: approval.approvedAt });
+}
+
+function verifyNativePublishingApproval(approval: NativePublishingApproval | undefined, request: NativePublishingRequest): boolean {
+  const key = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
+  if (!key || !approval) return false;
+  const fingerprint = request.expectedDocumentFingerprint ?? request.semanticContext.fingerprint;
+  if (approval.operationId !== request.approvedOperationId || approval.documentFingerprint !== fingerprint ||
+      approval.targetStoryId !== request.targetStoryId || approval.expectedVersion !== request.expectedVersion ||
+      approval.planVersion !== request.currentPlanVersion) return false;
+  const approvedAt = Date.parse(approval.approvedAt);
+  if (!Number.isFinite(approvedAt) || approvedAt > Date.now() || Date.now() - approvedAt > 15 * 60_000) return false;
+  const expected = Buffer.from(createHmac('sha256', key).update(approvalScope(approval)).digest('hex'), 'hex');
+  const supplied = Buffer.from(approval.signature, 'hex');
+  return supplied.length === expected.length && timingSafeEqual(supplied, expected);
 }
 
 export interface NativePublishingEngineReceipt {
@@ -140,6 +171,9 @@ export async function ensureSafePublishingDirectory(
 export async function executeNativePublishingPipeline(
   request: NativePublishingRequest,
 ): Promise<NativePublishingEngineReceipt> {
+  if (!verifyNativePublishingApproval(request.approval, request)) {
+    throw new Error('ONAY_GEREKLI: missing, unverifiable, expired, or scope-mismatched native publishing approval');
+  }
   const startTotalMs = performance.now();
   const workspaceRoot = await realpath(path.resolve(request.options?.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT));
   const runId = request.options?.runId ?? `pub-${Date.now().toString(16)}-${randomUUID().slice(0, 8)}`;
@@ -195,6 +229,7 @@ export async function executeNativePublishingPipeline(
       let effectiveStoryId = request.targetStoryId;
       let templateStatBefore: FileDigestAndStat | null = null;
 
+      try {
       if (request.templateInddPath) {
         // Source Immutability: hash template before and copy to runDir so source template is never opened for write
         templateStatBefore = await verifyAndHashRegularFile(request.templateInddPath);
@@ -241,6 +276,14 @@ export async function executeNativePublishingPipeline(
           effectiveStoryId = createReceipt.storyId;
         }
       }
+      } catch (fixtureError) {
+        // Dispatch may have created/opened a document before returning an
+        // error or losing its response. Persist the barrier before unwinding.
+        await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
+          details: { error: String(fixtureError), step: 'fixture-dispatch-outcome-ambiguous' },
+        });
+        throw fixtureError;
+      }
       const fixtureMs = Math.round((performance.now() - startFixture) * 100) / 100;
 
       await recoveryStore.recordTransition(request.jobId, 'EXECUTING', {
@@ -250,9 +293,9 @@ export async function executeNativePublishingPipeline(
       });
 
       const approvedSet = new Set(request.semanticContext.approvedOperationIds);
-      if (request.approvedOperationId) {
-        approvedSet.add(request.approvedOperationId);
-      }
+      // This ID is admitted only after the signed, exact-scope approval passed
+      // verification at pipeline entry above.
+      approvedSet.add(request.approval!.operationId);
       const activeStories = request.targetStoryId === 'auto'
         ? new Set([...request.semanticContext.activeStoryIds, effectiveStoryId])
         : request.semanticContext.activeStoryIds;
@@ -369,6 +412,15 @@ export async function executeNativePublishingPipeline(
           closeError = closeErr;
         }
         closeMs = Math.round((performance.now() - startClose) * 100) / 100;
+        if (closeError) {
+          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
+            nativeDocId,
+            workingInddPath,
+            destinationInddPath: derivativeReceipt?.derivativeInddPath,
+            destinationPdfPath: pdfReceipt?.pdfPath,
+            details: { error: String(closeError), step: 'target-cleanup-outcome-ambiguous' },
+          });
+        }
         if (closeError && !pipelineThrew) {
           throw closeError;
         }
@@ -385,6 +437,11 @@ export async function executeNativePublishingPipeline(
       }
 
       if (postCloseCount !== 0) {
+        await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
+          nativeDocId,
+          workingInddPath,
+          details: { error: `${postCloseCount} document(s) remained open after close.`, step: 'target-cleanup-incomplete' },
+        });
         throw new Error(`Host cleanup failed: ${postCloseCount} document(s) remained open after close.`);
       }
       if (!placementReceipt || !derivativeReceipt || !pdfReceipt) {
@@ -398,6 +455,8 @@ export async function executeNativePublishingPipeline(
       await recoveryStore.recordTransition(request.jobId, 'COMPLETED', {
         destinationInddPath: derivativeReceipt.derivativeInddPath,
         destinationPdfPath: pdfReceipt.pdfPath,
+        expectedInddSha256: derivativeReceipt.derivativeSha256,
+        expectedPdfSha256: pdfReceipt.pdfSha256,
         details: { status: 'complete', runId },
       });
 
@@ -481,8 +540,9 @@ export async function executeNativePublishingPipeline(
       return receipt;
     },
     {
-      workspaceRoot,
       ...request.options?.durableLockOptions,
+      workspaceRoot,
+      lockFilePath: resolveMachineWideLockFilePath(),
     },
   );
 }
