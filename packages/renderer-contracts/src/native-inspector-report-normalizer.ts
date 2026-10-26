@@ -313,11 +313,15 @@ function buildExtension(report: PanelReport, request: NativeInspectionExtensionR
 /**
  * Convert a serialized A4 panel claim into the existing strict native envelope.
  * The result remains explicitly untrusted; this function is not host attestation.
+ * `observedDurationMs` is the caller-measured time from inspection dispatch until
+ * the report was captured. It rejects late results; it cannot interrupt a
+ * synchronous UXP host call that has not returned.
  */
 export function normalizeNativeInspectorReport(
   serializedReport: string,
   serializedRequest: string,
   expectedPath: string,
+  observedDurationMs: number | undefined,
   maxBytes?: number,
 ): NativeInspectorReportNormalization {
   const requestInput = parseJson(serializedRequest, MAX_REQUEST_BYTES);
@@ -325,6 +329,10 @@ export function normalizeNativeInspectorReport(
   const parsedRequest = A4NativeInspectionRequestSchema.safeParse(requestInput.value);
   if (!parsedRequest.success || parsedRequest.data.nativeDocumentId === undefined) return { ok: false, reason: 'invalid-request' };
   const request = parsedRequest.data;
+  if (typeof observedDurationMs !== 'number' || !Number.isFinite(observedDurationMs) || observedDurationMs < 0) {
+    return { ok: false, reason: 'invalid-request' };
+  }
+  if (observedDurationMs >= request.limits.deadlineMs) return { ok: false, reason: 'deadline-exceeded' };
   const byteLimit = maxBytes ?? request.limits.maxPayloadBytes;
   if (!Number.isSafeInteger(byteLimit) || byteLimit < 1 || byteLimit > request.limits.maxPayloadBytes) return { ok: false, reason: 'invalid-request' };
   const rawInput = parseJson(serializedReport, byteLimit);

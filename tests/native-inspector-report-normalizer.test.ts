@@ -51,11 +51,11 @@ function panelReport(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function normalize(report: unknown = panelReport(), options: { requestJson?: string; expectedPath?: string; maxBytes?: number } = {}) {
-  return normalizeNativeInspectorReport(JSON.stringify(report), options.requestJson ?? JSON.stringify(request), options.expectedPath ?? expectedPath, options.maxBytes);
+function normalize(report: unknown = panelReport(), options: { requestJson?: string; expectedPath?: string; maxBytes?: number; observedDurationMs?: number } = {}) {
+  return normalizeNativeInspectorReport(JSON.stringify(report), options.requestJson ?? JSON.stringify(request), options.expectedPath ?? expectedPath, options.observedDurationMs ?? 0, options.maxBytes);
 }
 
-function rejectionReason(report: unknown = panelReport(), options: { requestJson?: string; expectedPath?: string; maxBytes?: number } = {}) {
+function rejectionReason(report: unknown = panelReport(), options: { requestJson?: string; expectedPath?: string; maxBytes?: number; observedDurationMs?: number } = {}) {
   const result = normalize(report, options);
   if (result.ok) return 'unexpected-success';
   return result.reason;
@@ -102,7 +102,7 @@ test('rejects oversized, malformed, and schema-invalid serialized reports', () =
   assert.equal(rejectionReason(panelReport({ stories: [{ ...panelReport().stories[0], paragraphStyleNames: ['Paragraph prose must not leave the host'] }] })), 'invalid-response');
   assert.equal(rejectionReason(panelReport({ stories: [{ ...panelReport().stories[0], characterStyleNames: ['Character prose must not leave the host'] }] })), 'invalid-response');
   assert.equal(rejectionReason(panelReport({ styles: [{ id: '5', kind: 'paragraph', name: 'Paragraph prose must not leave the host' }] })), 'invalid-response');
-  const malformedReport = normalizeNativeInspectorReport('{bad-json', JSON.stringify(request), expectedPath);
+  const malformedReport = normalizeNativeInspectorReport('{bad-json', JSON.stringify(request), expectedPath, 0);
   assert.equal(malformedReport.ok ? 'unexpected-success' : malformedReport.reason, 'invalid-response');
   assert.equal(rejectionReason(undefined, { requestJson: '{not-json' }), 'invalid-request');
 });
@@ -133,4 +133,17 @@ test('unsupported extension capabilities remain explicit with no fabricated link
 test('enforces the request record limit on raw and normalized report records', () => {
   const limitedRequest = { ...request, limits: { ...request.limits, maxRecords: 1 } };
   assert.equal(rejectionReason(panelReport(), { requestJson: JSON.stringify(limitedRequest) }), 'record-limit-exceeded');
+});
+
+test('fails closed when the measured inspection duration is missing, invalid, at, or beyond the deadline', () => {
+  const serializedReport = JSON.stringify(panelReport());
+  const serializedRequest = JSON.stringify(request);
+  const missingDuration = normalizeNativeInspectorReport(serializedReport, serializedRequest, expectedPath, undefined);
+  assert.deepEqual(missingDuration, { ok: false, reason: 'invalid-request' });
+  assert.deepEqual(normalizeNativeInspectorReport(serializedReport, serializedRequest, expectedPath, Number.NaN), { ok: false, reason: 'invalid-request' });
+  assert.deepEqual(normalizeNativeInspectorReport(serializedReport, serializedRequest, expectedPath, Number.POSITIVE_INFINITY), { ok: false, reason: 'invalid-request' });
+  assert.deepEqual(normalizeNativeInspectorReport(serializedReport, serializedRequest, expectedPath, -1), { ok: false, reason: 'invalid-request' });
+  assert.equal(rejectionReason(panelReport(), { observedDurationMs: request.limits.deadlineMs }), 'deadline-exceeded');
+  assert.equal(rejectionReason(panelReport(), { observedDurationMs: request.limits.deadlineMs + 1 }), 'deadline-exceeded');
+  assert.equal(normalizeNativeInspectorReport(serializedReport, serializedRequest, expectedPath, request.limits.deadlineMs - 1).ok, true);
 });
