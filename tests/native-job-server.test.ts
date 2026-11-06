@@ -103,9 +103,10 @@ test('server startup recovers interrupted running jobs without retrying them', a
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-g0-state-'));
   const jobRoot = path.join(directory, 'jobs');
   const writer = new NativeJobStore(jobRoot);
+  const project = projectRepository.createProject({ name: 'G0 recovery history', publicationTitle: 'Synthetic test' });
   await writer.load();
   const created = await writer.create({
-    projectId: 'project-restart',
+    projectId: project.projectId,
     idempotencyKey: 'restart-1',
     requestDigest: 'a'.repeat(64),
     mode: 'inspect',
@@ -116,14 +117,37 @@ test('server startup recovers interrupted running jobs without retrying them', a
     issuePlanVersion: 1,
   });
   await writer.transition(created.jobId, 'running');
+  await writer.recordWorkerLifecycle(created.jobId, {
+    workerKind: 'synthetic-readiness', sessionId: '1'.repeat(32), childPid: 12345,
+    requestDigest: 'a'.repeat(64), nonceDigest: 'c'.repeat(64), phase: 'starting',
+    deadlineAt: '2026-10-26T10:00:00.000Z', updatedAt: '2026-10-26T09:59:00.000Z', hostContacted: false,
+  });
   const restarted = new NativeJobStore(jobRoot);
+  const app = await createAppServer({ jobStore: restarted, artifactStore: new LocalArtifactStore(path.join(directory, 'artifacts')), pairingSecret: '' });
+  const { server, baseUrl } = await listen(app);
   try {
-    await createAppServer({ jobStore: restarted, artifactStore: new LocalArtifactStore(path.join(directory, 'artifacts')), pairingSecret: '' });
     const job = await restarted.get(created.jobId);
     assert.equal(job?.state, 'reconciliation-required');
-    assert.equal(job?.jobVersion, 4);
+    assert.equal(job?.jobVersion, 6);
     assert.equal(restarted.getRecoveryDiagnostics().length, 0);
-  } finally { await rm(directory, { recursive: true, force: true }); }
+    const response = await fetch(`${baseUrl}/api/render-jobs?projectId=${encodeURIComponent(project.projectId)}`);
+    assert.equal(response.status, 200);
+    const body = await response.json() as { jobs: Array<Record<string, unknown>> };
+    assert.equal(body.jobs.length, 1);
+    assert.deepEqual(body.jobs[0], {
+      jobId: created.jobId,
+      state: 'reconciliation-required',
+      jobVersion: 6,
+      createdAt: job!.createdAt,
+      updatedAt: job!.updatedAt,
+      resultArtifactIds: [],
+    });
+    const otherProject = await fetch(`${baseUrl}/api/render-jobs?projectId=${encodeURIComponent(projectRepository.createProject({ name: 'G0 other project', publicationTitle: 'Synthetic test' }).projectId)}`);
+    assert.deepEqual(await otherProject.json(), { jobs: [] });
+  } finally {
+    await stop(server);
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('native adapter selection never enables native mutation or dispatches a mutation job', async () => {
