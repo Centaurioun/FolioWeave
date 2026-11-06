@@ -4,7 +4,7 @@ import { resolveFramePage, usableFrameBounds } from './geometry-evidence.ts';
 const empty=(availability:ExtractedTitlePlacementZones['availability']):ExtractedTitlePlacementZones=>({hasTitle:false,availability,titleFrameId:null,pageId:null,verticalZone:null,horizontalZone:null,normalizedCentroid:null,normalizedBounds:null});
 export function extractTitlePlacementZones(textFrames:IdmlTextFrameRecord[],pages:ExtractedPageGeometry[]):ExtractedTitlePlacementZones{
  if(!pages.length||pages.some(p=>!p.pageBounds))return empty('unknown');
- const candidates=textFrames.filter(f=>f.isVisible&&f.spreadType==='document-spread'&&f.bounds&&/title|headline|baslik/i.test(f.objectStyle??''));
+ const candidates=textFrames.filter(f=>f.isVisible&&f.spreadType==='document-spread'&&/title|headline|baslik/i.test(f.objectStyle??''));
  if(candidates.length===0)return empty('no-candidate');
  if(candidates.length!==1)return empty('unknown');
  const frame=candidates[0],b=usableFrameBounds(frame),page=resolveFramePage(frame,pages);

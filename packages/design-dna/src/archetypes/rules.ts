@@ -2,15 +2,18 @@ import {
   SynthesizedDesignRule,
   SynthesizedDesignRuleSchema,
   LayoutProvenance,
+  DesignEra,
 } from '../../../contracts/src/index.ts';
 import { ExtractedPublicationFeatures } from '../extractor/types.ts';
 
 export function synthesizeDesignRules(
   publications: ExtractedPublicationFeatures[],
-  designEraId = 'era-default'
+  designEra: Pick<DesignEra, 'eraId' | 'contributingIssueHashes'>
 ): SynthesizedDesignRule[] {
   const rules: SynthesizedDesignRule[] = [];
-  const distinct = [...new Map(publications.filter((p) => /^[0-9a-f]{64}$/i.test(p.sha256)).map((p) => [p.sha256.toLowerCase(), p])).values()];
+  const eraHashes = new Set(designEra.contributingIssueHashes.map((hash) => hash.toLowerCase()));
+  if (publications.some((publication) => !/^[0-9a-f]{64}$/i.test(publication.sha256) || !eraHashes.has(publication.sha256.toLowerCase()))) return rules;
+  const distinct = [...new Map(publications.map((p) => [p.sha256.toLowerCase(), p])).values()];
   const provenanceFor = (pub: ExtractedPublicationFeatures): LayoutProvenance | null => {
     const spread = pub.spreads.find((s) => s.pages.length > 0);
     if (!spread) return null;
@@ -24,7 +27,7 @@ export function synthesizeDesignRules(
     const first = sources[0];
     const provenance = provenanceFor(first);
     if (!provenance || distinct.length === 0) return;
-    rules.push(SynthesizedDesignRuleSchema.parse({ ruleId: `rule-${suffix}-${designEraId}`, designEraId, category, title, rationale: `Observed value ${value} ${unit} in ${sources.length} distinct source issue(s); candidate requires editorial review.`, enforcement: 'soft', predicate: { metricName, operator: 'equals', expectedValue: value, unit }, provenance, supportCount: sources.length, supportingSources: sources.map(sourceReference), confidenceAvailability: 'uncalibrated', status: 'inferred-candidate' }));
+    rules.push(SynthesizedDesignRuleSchema.parse({ ruleId: `rule-${suffix}-${designEra.eraId}`, designEraId: designEra.eraId, category, title, rationale: `Observed value ${value} ${unit} in ${sources.length} distinct source issue(s) assigned to this era; candidate requires editorial review.`, enforcement: 'soft', predicate: { metricName, operator: 'equals', expectedValue: value, unit }, provenance, supportCount: sources.length, supportingSources: sources.map(sourceReference), confidenceAvailability: 'uncalibrated', status: 'inferred-candidate' }));
   };
   const numericAgreement = (read: (p: ExtractedPublicationFeatures) => number | null): {value:number; sources:ExtractedPublicationFeatures[]}|null => {
     const observed=distinct.map((p)=>({p,value:read(p)})).filter((x):x is {p:ExtractedPublicationFeatures;value:number}=>typeof x.value==='number'&&Number.isFinite(x.value));

@@ -160,7 +160,7 @@ test('Design DNA: In-Memory Archetype Library Store and Serialization (#16)', as
   const report = await inspectIdmlBuffer(buf, { fileId: 'issue-01', fileName: 'issue-01.idml' });
   const features = extractPublicationLayoutFeatures(report);
   const archetypes = deriveLayoutArchetypes(features, 'era-2024');
-  const rules = synthesizeDesignRules([features], 'era-2024');
+  const rules = synthesizeDesignRules([features], { eraId: 'era-2024', contributingIssueHashes: [features.sha256] });
 
   for (const a of archetypes) store.registerArchetype(a);
   for (const r of rules) store.registerRule(r);
@@ -185,7 +185,7 @@ test('Design DNA: Design Rule Synthesis with Support Counts and Provenance (#16)
   const report = await inspectIdmlBuffer(buf, { fileId: 'issue-01', fileName: 'issue-01.idml' });
   const features = extractPublicationLayoutFeatures(report);
 
-  const rules = synthesizeDesignRules([features], 'era-2024');
+  const rules = synthesizeDesignRules([features], { eraId: 'era-2024', contributingIssueHashes: [features.sha256] });
   assert.ok(rules.length <= 3, 'Only source-observed, cross-issue-agreed rules are synthesized');
 
   for (const rule of rules) {

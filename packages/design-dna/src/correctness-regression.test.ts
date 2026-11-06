@@ -7,6 +7,7 @@ import { extractImageOccupancy } from './extractor/occupancy.ts';
 import { extractWhitespaceMetrics } from './extractor/whitespace.ts';
 import { extractTitlePlacementZones } from './extractor/zones.ts';
 import { deriveArchetypeFromSpread } from './archetypes/derivation.ts';
+import { toOfflinePlanningArchetype } from './planning-compat.ts';
 import { synthesizeDesignRules } from './archetypes/rules.ts';
 import type { ExtractedPublicationFeatures } from './extractor/types.ts';
 import { LayoutProvenanceSchema } from '../../contracts/src/index.ts';
@@ -104,6 +105,12 @@ test('title crossing a page boundary remains review-required, not spread-guessed
   assert.equal(extractTitlePlacementZones([title] as never,pages).availability,'unknown');
 });
 
+test('visible title-style frame without geometry is unknown rather than absent',()=>{
+  const frame={frameId:'missing-title-geometry',spreadId:'spread-1',spreadType:'document-spread',isVisible:true,bounds:null,objectStyle:'Headline'};
+  const page=extractPageGeometries({...baseSpread,pages:[{...baseSpread.pages[0],geometricBounds:{top:0,left:0,bottom:100,right:100}}]} as never,[],[]);
+  assert.equal(extractTitlePlacementZones([frame] as never,page).availability,'unknown');
+});
+
 test('right-page archetype slots use page-local coordinates with explicit space identity',()=>{
   const pages=[
     {pageId:'left',pageName:'left',pageIndex:0,widthPt:100,heightPt:100,widthMm:null,heightMm:null,aspectRatio:1,parity:'verso' as const,pageBounds:{top:5,left:20,bottom:105,right:120},marginsPt:null,marginsMm:null,liveAreaBounds:null,liveAreaPt2:null,totalAreaPt2:10000},
@@ -116,6 +123,10 @@ test('right-page archetype slots use page-local coordinates with explicit space 
   assert.equal(slot.coordinateSpace,'page');
   assert.equal(slot.relativeBounds?.left,0.1);
   assert.equal(slot.relativeBounds?.right,0.3);
+  const planningInput=toOfflinePlanningArchetype(result)!;
+  assert.equal('status' in planningInput,false);
+  assert.equal(planningInput.provenance.reviewLifecycleStatus,'inferred');
+  assert.equal(toOfflinePlanningArchetype({...result,status:'rejected'}),null,'rejection cannot be stripped while provenance disagrees');
 });
 
 test('styles without active-story application do not contribute typography', () => {
@@ -141,9 +152,10 @@ test('typography tokens include only styles explicitly applied to active visible
 
 test('rule synthesis emits no unsupported rules or fabricated source anchors', () => {
   const empty={issueId:'i1',fileName:'i1.idml',sha256:'a'.repeat(64),documentFingerprint:'i1',spreads:[],aggregateBaselineGeometry:{trimWidthMm:null,trimHeightMm:null,defaultColumns:null,defaultMarginsMm:null},aggregateBaselineTypography:{primaryBodyFontFamily:null,primaryBodySizePt:null,primaryLeadingPt:null,primaryHeadlineFontFamily:null}} as unknown as ExtractedPublicationFeatures;
-  assert.deepEqual(synthesizeDesignRules([empty]),[]);
+  const era=(...hashes:string[])=>({eraId:'era-1',contributingIssueHashes:hashes});
+  assert.deepEqual(synthesizeDesignRules([empty],era('a'.repeat(64))),[]);
   const observed={...empty,spreads:[{spreadId:'spread-real',spreadIndex:0,spreadType:'document-spread',pageCount:1,pages:[{pageId:'page-real',pageName:'x',pageIndex:0}],grid:{},whitespace:{},typography:{primaryHeadingPointSizePt:null},occupancy:{},titleZone:{},threads:[]}],aggregateBaselineGeometry:{trimWidthMm:null,trimHeightMm:null,defaultColumns:2,defaultMarginsMm:null}} as unknown as ExtractedPublicationFeatures;
-  const [rule]=synthesizeDesignRules([observed]);
+  const [rule]=synthesizeDesignRules([observed],era('a'.repeat(64)));
   assert.equal(rule.provenance.spreadId,'spread-real');
   assert.deepEqual(rule.provenance.frameIds,[]);
   assert.equal(rule.confidence,undefined);
@@ -151,10 +163,11 @@ test('rule synthesis emits no unsupported rules or fabricated source anchors', (
   assert.equal(rule.supportCount,1);
   assert.equal(rule.supportingSources?.[0].sourceFileHash,'a'.repeat(64));
   const second={...observed,issueId:'i2',sha256:'b'.repeat(64)} as ExtractedPublicationFeatures;
-  const supported=synthesizeDesignRules([observed,second]);
+  const supported=synthesizeDesignRules([observed,second],era('a'.repeat(64),'b'.repeat(64)));
   assert.ok(supported.every((item)=>item.supportCount===2&&item.supportingSources?.length===2));
   const contradictory={...second,aggregateBaselineGeometry:{...second.aggregateBaselineGeometry,defaultColumns:3}} as ExtractedPublicationFeatures;
-  assert.deepEqual(synthesizeDesignRules([observed,contradictory]),[]);
+  assert.deepEqual(synthesizeDesignRules([observed,contradictory],era('a'.repeat(64),'b'.repeat(64))),[]);
+  assert.deepEqual(synthesizeDesignRules([observed,second],era('a'.repeat(64))),[],'out-of-era source must not contribute support or be silently ignored');
 });
 
 test('schema widening remains compatible with legacy fully populated provenance',()=>{
