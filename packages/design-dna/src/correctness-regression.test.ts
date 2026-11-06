@@ -1,0 +1,133 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { extractPageGeometries } from './extractor/geometry.ts';
+import { extractTypographyHierarchy } from './extractor/typography.ts';
+import { partitionDesignEras } from './eras/change-point.ts';
+import { extractImageOccupancy } from './extractor/occupancy.ts';
+import { extractWhitespaceMetrics } from './extractor/whitespace.ts';
+import { synthesizeDesignRules } from './archetypes/rules.ts';
+import type { ExtractedPublicationFeatures } from './extractor/types.ts';
+import { LayoutProvenanceSchema } from '../../contracts/src/index.ts';
+
+const baseSpread = {
+  spreadId: 'spread-1', filePath: 'Spreads/Spread_1.xml', spreadType: 'document-spread' as const,
+  pageCount: 1, pages: [{ pageId: 'page-1', name: 'unnumbered', appliedMaster: null, geometricBounds: null }],
+  textFrameIds: [], imageFrameIds: [],
+};
+
+test('unknown page bounds stay unknown instead of becoming A4', () => {
+  const [page] = extractPageGeometries(baseSpread as never, [], []);
+  assert.equal(page.widthPt, null);
+  assert.equal(page.heightPt, null);
+  assert.equal(page.marginsPt, null);
+});
+
+test('invalid page bounds are rejected instead of clamped to one point', () => {
+  const [page] = extractPageGeometries({
+    ...baseSpread,
+    pages: [{ ...baseSpread.pages[0], geometricBounds: { top: 0, left: 20, bottom: 0, right: 10 } }],
+  } as never, [], []);
+  assert.equal(page.widthPt, null);
+  assert.equal(page.heightPt, null);
+});
+
+test('spread-world page offsets are preserved and rotated polygons are not treated as rectangular measurements',()=>{
+  const bounds={top:20,left:600,bottom:120,right:700};
+  const polygon=[{x:600,y:20},{x:700,y:20},{x:700,y:120},{x:600,y:120}];
+  const [page]=extractPageGeometries({...baseSpread,pages:[{...baseSpread.pages[0],coordinateFrame:'raw-object',worldBounds:bounds,polygon}]} as never,[],[]);
+  assert.equal(page.pageBounds?.left,600);
+  assert.equal(page.widthPt,100);
+  const rotated={frameId:'rotated',spreadId:'spread-1',spreadType:'document-spread',isVisible:true,pageName:'unnumbered',linkedResourceUri:null,bounds,worldBounds:{top:10,left:590,bottom:130,right:710},geometry:{version:'1.0.0',coordinateFrame:'raw-object',geometryResolution:'resolved',polygon:[{x:650,y:10},{x:710,y:70},{x:650,y:130},{x:590,y:70}],pageAssignment:{status:'resolved',candidatePageIds:['page-1']}}} as never;
+  assert.equal(extractImageOccupancy([rotated],[page]).imageOccupancyRatio,null);
+});
+
+test('no applied typography observations produce explicit unknowns', () => {
+  const result = extractTypographyHierarchy([], [], []);
+  assert.equal(result.primaryBodyFontFamily, null);
+  assert.equal(result.primaryBodyPointSizePt, null);
+  assert.equal(result.primaryBodyLeadingPt, null);
+  assert.equal(result.primaryHeadingPointSizePt, null);
+  assert.deepEqual(result.appliedParagraphStyles, []);
+});
+
+test('era partitioning requires explicit unique chronology', () => {
+  const pub = (issueId: string, fileName: string) => ({
+    issueId, fileName, sha256: 'a'.repeat(64), documentFingerprint: issueId, spreads: [],
+    aggregateBaselineGeometry: { trimWidthMm: null, trimHeightMm: null, defaultColumns: null, defaultMarginsMm: null },
+    aggregateBaselineTypography: { primaryBodyFontFamily: null, primaryBodySizePt: null, primaryLeadingPt: null, primaryHeadlineFontFamily: null },
+  });
+  assert.deepEqual(partitionDesignEras([pub('issue-a', '2024-anniversary.idml'), pub('issue-b', '2023-special.idml')] as never), []);
+  const measured=(issueId:string,width:number)=>({...pub(issueId,`year-202${issueId}.idml`),aggregateBaselineGeometry:{trimWidthMm:width,trimHeightMm:297,defaultColumns:2,defaultMarginsMm:{top:10,bottom:10,inside:12,outside:10}},aggregateBaselineTypography:{primaryBodyFontFamily:'Serif',primaryBodySizePt:10,primaryLeadingPt:14,primaryHeadlineFontFamily:'Sans'}});
+  const old=measured('old',210),recent=measured('recent',190);
+  const eras=partitionDesignEras([recent,old] as never,'Example',{old:1,recent:2});
+  assert.equal(eras.length,2);
+  assert.equal(eras[0].startIssueNumber,1);
+  assert.equal(eras[1].startIssueNumber,2);
+  assert.deepEqual(partitionDesignEras([recent,old] as never,'Example',{old:1,recent:1}),[]);
+});
+
+test('overlapping image frames are clipped and unioned once within their page', () => {
+  const [page] = extractPageGeometries({
+    ...baseSpread,
+    pages: [{ ...baseSpread.pages[0], geometricBounds: { top: 0, left: 0, bottom: 100, right: 100 } }],
+  } as never, [], []);
+  const frame = (frameId: string, bounds: {top:number;left:number;bottom:number;right:number}) => ({ frameId, spreadId:'spread-1', spreadType:'document-spread', isVisible:true, pageName:'unnumbered', linkedResourceUri:null, bounds });
+  const images = [frame('a',{top:0,left:0,bottom:60,right:60}),frame('b',{top:40,left:40,bottom:110,right:110})] as never;
+  const occupancy = extractImageOccupancy(images,[page]);
+  assert.equal(occupancy.totalImageAreaPt2,6800);
+  assert.equal(occupancy.imageOccupancyRatio,0.68);
+  const whitespace = extractWhitespaceMetrics([page],[],images);
+  assert.equal(whitespace.contentAreaPt2,6800);
+  assert.equal(whitespace.totalWhitespaceRatio,0.32);
+});
+
+test('styles without active-story application do not contribute typography', () => {
+  const style = {styleId:'p1',name:'Body',kind:'paragraph',basedOn:null,fontFamily:'Minion Pro',pointSize:10,leading:'14pt'};
+  const result = extractTypographyHierarchy([], [style] as never, []);
+  assert.equal(result.primaryBodyFontFamily,null);
+  assert.deepEqual(result.appliedParagraphStyles,[]);
+});
+
+test('typography tokens include only styles explicitly applied to active visible stories',()=>{
+  const styles=[
+    {styleId:'p-body',name:'Body',kind:'paragraph',basedOn:null,fontFamily:'Source Serif 4',pointSize:10,leading:'14pt'},
+    {styleId:'p-title',name:'Title',kind:'paragraph',basedOn:null,fontFamily:'Display Face',pointSize:30,leading:null},
+  ];
+  const stories=[{storyId:'story-1',filePath:'Stories/Story_1.xml',characterCount:100,wordCount:20,paragraphCount:1,sampleExcerpt:'',appliedParagraphStyles:['p-body'],appliedCharacterStyles:[],referencedByFrameIds:['frame-1'],referencedOnSpreadIds:['spread-1'],isActive:true,storyContext:'document-active',unsupportedConstructs:[]}];
+  const frames=[{frameId:'frame-1',spreadId:'spread-1',spreadType:'document-spread',isVisible:true,parentStoryId:'story-1',parentStoryResolved:true,previousFrameId:null,nextFrameId:null,bounds:{top:0,left:0,bottom:10,right:10}}];
+  const result=extractTypographyHierarchy(stories as never,styles as never,frames as never);
+  assert.equal(result.primaryBodyFontFamily,'Source Serif 4');
+  assert.equal(result.primaryBodyPointSizePt,10);
+  assert.equal(result.primaryHeadingFontFamily,null);
+  assert.deepEqual(result.appliedParagraphStyles,['Body']);
+});
+
+test('rule synthesis emits no unsupported rules or fabricated source anchors', () => {
+  const empty={issueId:'i1',fileName:'i1.idml',sha256:'a'.repeat(64),documentFingerprint:'i1',spreads:[],aggregateBaselineGeometry:{trimWidthMm:null,trimHeightMm:null,defaultColumns:null,defaultMarginsMm:null},aggregateBaselineTypography:{primaryBodyFontFamily:null,primaryBodySizePt:null,primaryLeadingPt:null,primaryHeadlineFontFamily:null}} as unknown as ExtractedPublicationFeatures;
+  assert.deepEqual(synthesizeDesignRules([empty]),[]);
+  const observed={...empty,spreads:[{spreadId:'spread-real',spreadIndex:0,spreadType:'document-spread',pageCount:1,pages:[{pageId:'page-real',pageName:'x',pageIndex:0}],grid:{},whitespace:{},typography:{primaryHeadingPointSizePt:null},occupancy:{},titleZone:{},threads:[]}],aggregateBaselineGeometry:{trimWidthMm:null,trimHeightMm:null,defaultColumns:2,defaultMarginsMm:null}} as unknown as ExtractedPublicationFeatures;
+  const [rule]=synthesizeDesignRules([observed]);
+  assert.equal(rule.provenance.spreadId,'spread-real');
+  assert.deepEqual(rule.provenance.frameIds,[]);
+  assert.equal(rule.confidence,undefined);
+  assert.equal(rule.confidenceAvailability,'uncalibrated');
+  assert.equal(rule.supportCount,1);
+  assert.equal(rule.supportingSources?.[0].sourceFileHash,'a'.repeat(64));
+  const second={...observed,issueId:'i2',sha256:'b'.repeat(64)} as ExtractedPublicationFeatures;
+  const supported=synthesizeDesignRules([observed,second]);
+  assert.ok(supported.every((item)=>item.supportCount===2&&item.supportingSources?.length===2));
+  const contradictory={...second,aggregateBaselineGeometry:{...second.aggregateBaselineGeometry,defaultColumns:3}} as ExtractedPublicationFeatures;
+  assert.deepEqual(synthesizeDesignRules([observed,contradictory]),[]);
+});
+
+test('schema widening remains compatible with legacy fully populated provenance',()=>{
+  const legacy=LayoutProvenanceSchema.parse({issueId:'issue-1',issueFileName:'issue-1.idml',sourceSha256:'a'.repeat(64),spreadId:'spread-1',pageId:'page-1',pageNumber:1,frameIds:['frame-1'],measurementConfidence:0.95,extractedAt:'2026-01-01T00:00:00.000Z',reviewLifecycleStatus:'inferred'});
+  assert.equal(legacy.pageId,'page-1');
+  assert.equal(legacy.measurementConfidence,0.95);
+});
+
+test('ambiguous or missing image page ownership does not fall back to a different page',()=>{
+  const pages=extractPageGeometries({...baseSpread,pages:[{pageId:'left',name:'same',appliedMaster:null,geometricBounds:{top:0,left:0,bottom:100,right:100}},{pageId:'right',name:'same',appliedMaster:null,geometricBounds:{top:0,left:110,bottom:100,right:210}}]} as never,[],[]);
+  const image={frameId:'unassigned',spreadId:'spread-1',spreadType:'document-spread',isVisible:true,pageName:'unknown',linkedResourceUri:null,bounds:{top:10,left:10,bottom:20,right:20}} as never;
+  assert.equal(extractImageOccupancy([image],pages).imageOccupancyRatio,null);
+});

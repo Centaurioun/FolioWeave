@@ -1,0 +1,42 @@
+import {
+  SynthesizedDesignRule,
+  SynthesizedDesignRuleSchema,
+  LayoutProvenance,
+} from '../../../contracts/src/index.ts';
+import { ExtractedPublicationFeatures } from '../extractor/types.ts';
+
+export function synthesizeDesignRules(
+  publications: ExtractedPublicationFeatures[],
+  designEraId = 'era-default'
+): SynthesizedDesignRule[] {
+  const rules: SynthesizedDesignRule[] = [];
+  const distinct = [...new Map(publications.filter((p) => /^[0-9a-f]{64}$/i.test(p.sha256)).map((p) => [p.sha256.toLowerCase(), p])).values()];
+  const provenanceFor = (pub: ExtractedPublicationFeatures): LayoutProvenance | null => {
+    const spread = pub.spreads.find((s) => s.pages.length > 0);
+    if (!spread) return null;
+    return { issueId: pub.issueId, issueFileName: pub.fileName, sourceSha256: pub.sha256, spreadId: spread.spreadId, pageId: spread.pages[0].pageId || undefined, frameIds: [], extractedAt: new Date().toISOString(), reviewLifecycleStatus: 'inferred' };
+  };
+  const sourceReference = (pub: ExtractedPublicationFeatures) => {
+    const spread = pub.spreads.find((candidate) => candidate.pages.length > 0)!;
+    return { issueId: pub.issueId, pageIndex: spread.pages[0].pageIndex, sourceFileHash: pub.sha256, spreadId: spread.spreadId };
+  };
+  const emit = (category: SynthesizedDesignRule['category'], suffix: string, title: string, metricName: string, value: number | string, unit: 'pt'|'mm'|'ratio'|'count'|'string', sources: ExtractedPublicationFeatures[]) => {
+    const first = sources[0];
+    const provenance = provenanceFor(first);
+    if (!provenance || distinct.length === 0) return;
+    rules.push(SynthesizedDesignRuleSchema.parse({ ruleId: `rule-${suffix}-${designEraId}`, designEraId, category, title, rationale: `Observed value ${value} ${unit} in ${sources.length} distinct source issue(s); candidate requires editorial review.`, enforcement: 'soft', predicate: { metricName, operator: 'equals', expectedValue: value, unit }, provenance, supportCount: sources.length, supportingSources: sources.map(sourceReference), confidenceAvailability: 'uncalibrated', status: 'inferred-candidate' }));
+  };
+  const numericAgreement = (read: (p: ExtractedPublicationFeatures) => number | null): {value:number; sources:ExtractedPublicationFeatures[]}|null => {
+    const observed=distinct.map((p)=>({p,value:read(p)})).filter((x):x is {p:ExtractedPublicationFeatures;value:number}=>typeof x.value==='number'&&Number.isFinite(x.value));
+    if(!observed.length||observed.length!==distinct.length)return null;
+    if(observed.some(x=>x.value!==observed[0].value))return null;
+    return {value:observed[0].value,sources:observed.map(x=>x.p)};
+  };
+  const bodySize=numericAgreement(p=>p.aggregateBaselineTypography.primaryBodySizePt);
+  if(bodySize) emit('typography','typo-body', 'Observed body point size','primaryBodyPointSizePt',bodySize.value,'pt',bodySize.sources);
+  const columns=numericAgreement(p=>p.aggregateBaselineGeometry.defaultColumns);
+  if(columns) emit('grid','grid-cols','Observed column count','defaultColumns',columns.value,'count',columns.sources);
+  const heading=numericAgreement(p=>p.spreads[0]?.typography.primaryHeadingPointSizePt??null);
+  if(heading) emit('hierarchy','hierarchy-head','Observed headline point size','headingPointSizePt',heading.value,'pt',heading.sources);
+  return rules;
+}
