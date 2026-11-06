@@ -235,11 +235,22 @@ export const api = {
   suggestArticleWithAI(payload: {
     projectId: string;
     articleId: string;
+    grant: string;
   }): Promise<{ proposal: AIArticleProposal }> {
     return fetch('/api/ai/suggest-article', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }).then((r) => handleJson<{ proposal: AIArticleProposal }>(r));
+  },
+
+  async consentToAISuggestion(payload: { projectId: string; articleId: string }): Promise<{ grant: string; expiresInMs: number }> {
+    const disclosure = await fetch('/api/ai/disclosure').then((r) => handleJson<{ provider: string; purpose: string; scope: string; retention: string; disclosureVersion: string }>(r));
+    const approved = window.confirm(`${disclosure.provider} — açık onay\n\nAmaç: ${disclosure.purpose}\n\nGönderilecek veri: ${disclosure.scope}\n\nSaklama ve kullanım: ${disclosure.retention}\n\nDevam ederseniz bu makale için iki dakika içinde tek kullanımlık onay verilir.`);
+    if (!approved) throw new Error('AI_CONSENT_CANCELLED');
+    return fetch('/api/ai/consent', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, confirmed: true, disclosureVersion: disclosure.disclosureVersion }),
+    }).then((r) => handleJson<{ grant: string; expiresInMs: number }>(r));
   },
 };

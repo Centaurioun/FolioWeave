@@ -2,6 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
+import { lstatSync, readFileSync } from 'node:fs';
 import { mkdir, lstat, readFile } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
@@ -37,6 +38,7 @@ import { ProjectRepository, projectRepository } from './src/server/repository.ts
 import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore } from './src/server/artifact-store.ts';
+import { acquireLocalDataLease } from './src/server/local-backup.ts';
 import { IdempotencyConflictError, NativeJobStore } from './src/server/native-job-store.ts';
 import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
@@ -52,6 +54,7 @@ import { IssueCompositionService } from './src/server/issue-composition-service.
 import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
 import { composeIdmlStories } from './packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
+import { AIConsentGrants, AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE } from './src/server/ai-consent.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -77,6 +80,8 @@ export interface AppServerOptions {
   nativeDiscoveryEnabled?: boolean;
   /** Test-only origin override; production discovery remains fixed to 127.0.0.1:3000. */
   nativeDiscoveryEndpointOrigin?: string;
+  /** Test seam; never configured by production callers. */
+  aiSuggestionProvider?: typeof suggestArticleArchetypeWithGemini;
 }
 
 function getDefaultDataRoot(): string {
@@ -175,13 +180,42 @@ function hasSameOriginLoopbackRequest(req: express.Request): boolean {
   }
 }
 
-function getDefaultApprovalStorePath(): string {
-  const configured = process.env.FOLIOWEAVE_APPROVAL_STORE_PATH;
-  return path.resolve(configured || path.join(os.homedir(), '.local', 'share', 'folioweave', 'approval-records-v1.json'));
+const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
+
+export function resolveApprovalStorePath(dataRoot: string, configuredPath?: string): string {
+  const root = path.resolve(dataRoot);
+  const restoreMarker = path.join(root, APPLICATION_RESTORE_STATE);
+  try {
+    const metadata = lstatSync(restoreMarker);
+    if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.nlink !== 1 || (metadata.mode & 0o077) !== 0 ||
+        (typeof process.getuid === 'function' && metadata.uid !== process.getuid())) throw new Error('Restored application authorization marker is unsafe');
+    let marker: unknown;
+    try { marker = JSON.parse(readFileSync(restoreMarker, 'utf8')); }
+    catch { throw new Error('Restored application authorization marker is corrupt'); }
+    if (!marker || typeof marker !== 'object' || Array.isArray(marker)) throw new Error('Restored application authorization marker is invalid');
+    const value = marker as Record<string, unknown>;
+    const keys = Object.keys(value).sort();
+    if (keys.join('|') !== 'approvalStoreId|authorizationResetRequired|format|schemaVersion' || value.schemaVersion !== 1 ||
+        value.format !== 'folioweave-restore-state-v1' || value.authorizationResetRequired !== true ||
+        typeof value.approvalStoreId !== 'string' || !/^[a-f0-9-]{36}$/.test(value.approvalStoreId)) {
+      throw new Error('Restored application authorization marker is invalid');
+    }
+    // This persistent marker intentionally overrides external paths until an operator
+    // explicitly clears it after choosing a fresh, reviewed approval store.
+    return path.join(root, `approval-records-restored-${value.approvalStoreId}.json`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  return path.resolve(configuredPath || path.join(root, 'approval-records-v1.json'));
+}
+
+function getDefaultApprovalStorePath(dataRoot = getDefaultDataRoot()): string {
+  return resolveApprovalStorePath(dataRoot, process.env.FOLIOWEAVE_APPROVAL_STORE_PATH);
 }
 
 export async function createAppServer(options: AppServerOptions = {}) {
   const repository = options.projectRepository ?? projectRepository;
+  const aiConsentGrants = new AIConsentGrants(options.now);
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
   await repository.ensureInitialized();
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
@@ -192,7 +226,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
   await Promise.all([artifactStore.load(), jobStore.load()]);
   await jobStore.recover();
-  const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(), {
+  const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(dataRoot), {
     now: options.now,
   });
   await approvalStore.load();
@@ -368,6 +402,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       : res.status(409).json({ error: 'NATIVE_DISCOVERY_REPORT_REFUSED', reason: result.reason, ...discoveryDisabled });
   });
   app.use(express.json({ limit: '5mb' }));
+  app.get('/api/ai/disclosure', (_req, res) => res.json({ provider: 'Google Gemini API', purpose: AI_CONSENT_PURPOSE, scope: AI_CONSENT_SCOPE, retention: AI_CONSENT_RETENTION, disclosureVersion: 'gemini-minimized-v1' }));
   app.post('/api/native-discovery/activation', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...discoveryDisabled });
@@ -1406,22 +1441,32 @@ export async function createAppServer(options: AppServerOptions = {}) {
     }
   });
 
-  // 16. POST /api/ai/suggest-article (Opt-in server-side Gemini reasoning)
+  // 16. Explicit, short-lived consent and single-use Gemini request.
+  app.post('/api/ai/consent', (req, res) => {
+    const { projectId, articleId, disclosureVersion, confirmed } = req.body ?? {};
+    if (confirmed !== true || disclosureVersion !== 'gemini-minimized-v1') return res.status(400).json({ error: 'AI_DISCLOSURE_CONFIRMATION_REQUIRED' });
+    const snap = repository.getWorkspaceSnapshot(String(projectId || ''));
+    const article = snap?.articles.find((candidate) => candidate.articleId === articleId);
+    if (!snap || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
+    const grant = aiConsentGrants.issue(snap.project.projectId, article.articleId, article.sourceSha256);
+    return res.status(201).json({ grant, expiresInMs: 120000 });
+  });
+  app.post('/api/ai/consent/revoke', (req, res) => {
+    const token = typeof req.body?.grant === 'string' ? req.body.grant : '';
+    return res.json({ revoked: token ? aiConsentGrants.revoke(token) : false });
+  });
   app.post('/api/ai/suggest-article', async (req, res) => {
+    const { projectId, articleId, grant } = req.body ?? {};
+    const snap = repository.getWorkspaceSnapshot(String(projectId || ''));
+    const article = snap?.articles.find((candidate) => candidate.articleId === articleId);
+    if (!snap || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
+    if (typeof grant !== 'string' || !aiConsentGrants.consume(grant, snap.project.projectId, article.articleId, article.sourceSha256)) return res.status(403).json({ error: 'AI_CONSENT_REQUIRED_OR_EXPIRED' });
     try {
-      const { projectId, articleId } = req.body ?? {};
-      const snap = repository.getWorkspaceSnapshot(String(projectId || ''));
-      if (!snap) {
-        return res.status(404).json({ error: 'Proje bulunamadı.' });
-      }
-      const article = snap.articles.find((a) => a.articleId === articleId);
-      if (!article) {
-        return res.status(404).json({ error: 'Makale bulunamadı.' });
-      }
-      const proposal = await suggestArticleArchetypeWithGemini(article, snap.archetypes);
+      const proposal = await (options.aiSuggestionProvider ?? suggestArticleArchetypeWithGemini)(article, snap.archetypes);
       return res.json({ proposal });
-    } catch (err) {
-      return res.status(422).json({ error: (err as Error).message });
+    } catch {
+      // Provider exceptions can contain request payloads, account identifiers, or credentials.
+      return res.status(502).json({ error: 'AI_PROVIDER_REQUEST_FAILED' });
     }
   });
 
@@ -1435,26 +1480,46 @@ export async function createAppServer(options: AppServerOptions = {}) {
 }
 
 async function startServer() {
-  const app = await createAppServer();
-  const port = Number(process.env.PORT) || 3000;
+  const dataRoot = getDefaultDataRoot();
+  const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
+  try {
+    const app = await createAppServer({ dataRoot });
+    const port = Number(process.env.PORT) || 3000;
 
-  if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    if (process.env.NODE_ENV !== 'production') {
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distPath = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
+
+    const listener = app.listen(port, '127.0.0.1', () => {
+      console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+    const shutdown = (signal: NodeJS.Signals) => {
+      listener.close(() => {
+        lease.releaseSync();
+        process.removeListener(signal, handleSignal);
+        process.kill(process.pid, signal);
+      });
+    };
+    const handleSignal = () => shutdown('SIGTERM');
+    const handleInterrupt = () => shutdown('SIGINT');
+    process.once('SIGTERM', handleSignal);
+    process.once('SIGINT', handleInterrupt);
+    listener.once('close', lease.releaseSync);
+    process.once('exit', lease.releaseSync);
+  } catch (error) {
+    lease.releaseSync();
+    throw error;
   }
-
-  app.listen(port, '127.0.0.1', () => {
-    console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
-  });
 }
 
 // Only start HTTP listener when executed as entry point

@@ -342,9 +342,11 @@ export default function App() {
     setIsBusy(true);
     setStatusBanner(null);
     try {
+      const { grant } = await api.consentToAISuggestion({ projectId: selectedProjectId, articleId });
       const res = await api.suggestArticleWithAI({
         projectId: selectedProjectId,
         articleId,
+        grant,
       });
       setAiProposals((prev) => ({
         ...prev,
@@ -355,6 +357,11 @@ export default function App() {
         text: `Gemini (${health?.aiProvider.configuredModel}) makale için mizanpaj arketipi önerisini üretti.`,
       });
     } catch (err) {
+      if ((err as Error).message === 'AI_CONSENT_CANCELLED') {
+        setStatusBanner({ type: 'info', text: 'Gemini isteği iptal edildi; hiçbir makale verisi gönderilmedi.' });
+        setIsBusy(false);
+        return;
+      }
       setStatusBanner({
         type: 'info',
         text: (err as Error).message,
