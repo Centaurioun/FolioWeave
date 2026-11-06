@@ -60,3 +60,36 @@ test('QC detects mutations to every non-target package entry', async () => {
   const mutated = await zip.generateAsync({ type: 'nodebuffer' });
   await assert.rejects(validateIssueCompositionOutput(source, mutated, expected), /QC_UNEXPECTED_ENTRY_CHANGE/);
 });
+
+test('QC refuses unaccounted target Story markup even when approved paragraphs still match', async () => {
+  const { source, output } = await composedFixture();
+  for (const [before, after] of [
+    ['</Story>', '<Table><Cell><Content>unapproved text</Content></Cell></Table></Story>'],
+    ['</CharacterStyleRange>', '<TextVariable>unapproved text</TextVariable></CharacterStyleRange>'],
+  ]) {
+    const zip = await JSZip.loadAsync(output);
+    const name = 'Stories/Story_batch_a.xml';
+    const xml = await zip.file(name)!.async('string');
+    zip.file(name, xml.replace(before, after));
+    await assert.rejects(
+      validateIssueCompositionOutput(source, await zip.generateAsync({ type: 'nodebuffer' }), expected),
+      /QC_UNSUPPORTED_STORY_STRUCTURE:batch_a/
+    );
+  }
+});
+
+test('QC refuses forbidden declarations in unchanged relationships entries', async () => {
+  const { source, output } = await composedFixture();
+  const declarations = '<!DOCTYPE Relationships [<!ENTITY unsafe "synthetic">]><Relationships/>';
+  const sourceZip = await JSZip.loadAsync(source);
+  const outputZip = await JSZip.loadAsync(output);
+  sourceZip.file('Resources/links.rels', declarations);
+  outputZip.file('Resources/links.rels', declarations);
+  await assert.rejects(
+    validateIssueCompositionOutput(
+      await sourceZip.generateAsync({ type: 'nodebuffer' }),
+      await outputZip.generateAsync({ type: 'nodebuffer' }), expected
+    ),
+    /GUVENLIK_IHLALI_XXE/
+  );
+});
