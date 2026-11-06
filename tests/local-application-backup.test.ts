@@ -239,3 +239,22 @@ test('application backup enforces caller-provided size and file bounds without p
   await assert.rejects(createApplicationBackup(dataRoot, bundle, { maxFiles: 1 }), /limit/i);
   await assert.rejects(restoreApplicationBackup(bundle, path.join(root, 'restore-files')), /manifest|incomplete|unsafe/i);
 });
+
+test('application backup refuses a terminal job with a missing result artifact', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-dangling-result-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  await import('node:fs/promises').then(({ mkdir }) => mkdir(dataRoot, { mode: 0o700 }));
+  const { project } = await workspace(dataRoot);
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  const source = await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('synthetic source') });
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+  const job = await jobs.create({ projectId: project.projectId, idempotencyKey: 'dangling-synthetic', requestDigest: hash('a'),
+    mode: 'inspect', documentId: 'synthetic', sourceArtifactId: source.artifactId, sourceSha256: source.sha256,
+    issuePlanId: 'synthetic-plan', issuePlanVersion: 1 });
+  await jobs.transition(job.jobId, 'running');
+  await jobs.transition(job.jobId, 'succeeded', { resultArtifactIds: ['art_00000000-0000-0000-0000-000000000000'] });
+  await assert.rejects(createApplicationBackup(dataRoot, path.join(root, 'backup')), /result artifact lineage is inconsistent/);
+});

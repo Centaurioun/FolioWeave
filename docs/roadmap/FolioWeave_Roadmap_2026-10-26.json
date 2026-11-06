@@ -1460,5 +1460,7 @@
       28
     ],
     "nextGate": "Goal A native placement, exact-target and immutable-source attestation on separately authorized synthetic derivative"
-  }
+  },
+  "assessmentScope": "Historical snapshot; use the 2026-11-07 consolidation assessment for current evidence and PR disposition.",
+  "currentAssessment": "../integration/pr-consolidation-2026-11-07.md"
 }

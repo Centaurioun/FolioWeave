@@ -109,3 +109,20 @@ test('Gemini request contains only disclosed structural counts and no identifyin
   assert.match(sent, /segmentRoles/);
   assert.match(sent, /"option":1/);
 });
+
+test('Gemini empty or invalid choices produce explicit no-match and never select the first archetype', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-no-match-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = new ProjectRepository(path.join(root, 'projects'));
+  await repository.ensureInitialized();
+  const article = repository.getWorkspaceSnapshot(repository.listProjects()[0].projectId)!.articles[0];
+  const oldKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'synthetic-test-key';
+  t.after(() => { if (oldKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = oldKey; });
+  for (const choices of [[], [0, 999, -1, 1.5], ['unknown-template']]) {
+    await assert.rejects(suggestArticleArchetypeWithGemini(article, getSampleArchetypes(), {
+      generateContent: async () => ({ text: JSON.stringify({ suggestedEditorialType: 'essay', recommendedArchetypeIds: choices,
+        rationale: 'No supported candidate', confidence: 0, unknowns: ['no-match'] }) }),
+    }), /AI_NO_MATCH/);
+  }
+});

@@ -534,7 +534,7 @@ async function normalizeAndValidateApplicationPayload(payload: string): Promise<
     if (!sourceArtifact || sourceArtifact.sha256 !== job.sourceSha256 || sourceArtifact.projectId !== job.projectId) throw new Error(`Native job backup has a missing source artifact: ${job.jobId}`);
     for (const artifactId of job.resultArtifactIds ?? []) {
       const result = artifacts.find(item => item.artifactId === artifactId);
-      if (result && (result.projectId !== job.projectId || result.jobId !== job.jobId)) throw new Error(`Native job result artifact lineage is inconsistent: ${job.jobId}`);
+      if (!result || result.projectId !== job.projectId || result.jobId !== job.jobId) throw new Error(`Native job result artifact lineage is inconsistent: ${job.jobId}`);
     }
     if (job.state === 'queued') await jobStore.transition(job.jobId, 'failed', { failureCode: 'restore_requires_new_operation' });
     const normalized = await jobStore.get(job.jobId);

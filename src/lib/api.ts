@@ -63,6 +63,16 @@ export interface ProductionJobResult {
   nativeMutationEnabled?: boolean;
 }
 
+export interface NativeJobSummary {
+  jobId: string;
+  state: string;
+  jobVersion: number;
+  createdAt: string;
+  updatedAt: string;
+  failureCode?: string;
+  resultArtifactIds: string[];
+}
+
 export interface ValidateEditOperationResponse {
   valid: boolean;
   authorizationStatus?: string;
@@ -193,6 +203,11 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }).then((r) => handleJson<ProductionJobResult>(r));
+  },
+
+  listRenderJobs(projectId: string): Promise<{ jobs: NativeJobSummary[] }> {
+    const query = new URLSearchParams({ projectId });
+    return fetch(`/api/render-jobs?${query}`, { cache: 'no-store' }).then((r) => handleJson<{ jobs: NativeJobSummary[] }>(r));
   },
 
   generateProductionOutput(payload: {

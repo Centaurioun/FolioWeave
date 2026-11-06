@@ -1,7 +1,7 @@
 # Goal I — Local data protection and recovery
 
 Date: 2026-10-26
-Worktree: `/Users/yusuf/Repos/FolioWeave-goal-i`
+Worktree: isolated Goal I development checkout (historical report)
 Branch: `goal/i-local-data-protection-2026-10-26`
 Base: `1ab5b96abd8ce565210e3386410977fe9badfeae`
 Implementation commit: `1bbddec9cd8e431f6585c3fbe172ad9669ae77c9`

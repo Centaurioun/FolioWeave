@@ -1303,6 +1303,30 @@ export async function createAppServer(options: AppServerOptions = {}) {
     }
   });
 
+  // Read-only, project-scoped projection for durable job history. Keep host/worker
+  // lifecycle material private to the local job journal.
+  app.get('/api/render-jobs', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const projectId = req.query.projectId;
+    if (typeof projectId !== 'string' || !projectId.trim()) {
+      return res.status(400).json({ error: 'PROJECT_ID_REQUIRED' });
+    }
+    if (!repository.getWorkspaceSnapshot(projectId)) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+    const jobs = (await jobStore.list())
+      .filter((job) => job.projectId === projectId)
+      .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
+      .map((job) => ({
+        jobId: job.jobId,
+        state: job.state,
+        jobVersion: job.jobVersion,
+        createdAt: job.createdAt,
+        updatedAt: job.updatedAt,
+        ...(job.failureCode ? { failureCode: job.failureCode } : {}),
+        resultArtifactIds: job.resultArtifactIds ?? [],
+      }));
+    return res.json({ jobs });
+  });
+
   // 15. POST /api/render-jobs
   app.post('/api/render-jobs', async (req, res) => {
     try {

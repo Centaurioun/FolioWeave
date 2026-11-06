@@ -139,7 +139,7 @@ Kayıtlı Arketipler: ${JSON.stringify(archetypeCatalog)}`,
     : [];
 
   if (filteredIds.length === 0) {
-    filteredIds.push(validArchetypeIds[0]);
+    throw new Error('AI_NO_MATCH');
   }
 
   const proposal: AIArticleProposal = {
