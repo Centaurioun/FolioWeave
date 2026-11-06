@@ -14,7 +14,7 @@ function unionArea(rects:Rect[]):number {
 export function extractImageOccupancy(imageFrames:IdmlImageFrameRecord[],pages:ExtractedPageGeometry[]):ExtractedImageOccupancy {
  let pageAreasDisjoint=true;for(let i=0;i<pages.length;i++)for(let j=i+1;j<pages.length;j++){const a=pages[i].pageBounds,b=pages[j].pageBounds;if(a&&b&&Math.min(a.right,b.right)>Math.max(a.left,b.left)&&Math.min(a.bottom,b.bottom)>Math.max(a.top,b.top))pageAreasDisjoint=false;}
  const frames:ExtractedImageFrameItem[]=[];const perPage=new Map<string,Rect[]>();let attributable=pageAreasDisjoint;
- for(const f of imageFrames.filter(f=>f.isVisible&&f.bounds)){
+ for(const f of imageFrames.filter(f=>f.isVisible)){
   const b=usableFrameBounds(f);if(!valid(b)){attributable=false;continue;}
   const page=resolveFramePage(f,pages);if(!page?.pageBounds){attributable=false;continue;}
   const clipped=clip(b,page.pageBounds);if(!clipped)continue;

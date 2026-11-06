@@ -28,7 +28,7 @@ function unionArea(rects: Rect[]): number {
 export function extractWhitespaceMetrics(pages: ExtractedPageGeometry[], textFrames: IdmlTextFrameRecord[], imageFrames: IdmlImageFrameRecord[]): ExtractedWhitespaceMetrics {
   if (pages.length===0 || pages.some((p)=>p.totalAreaPt2===null || !p.pageBounds)) return { totalWhitespaceRatio:null, internalLiveAreaWhitespaceRatio:null, marginWhitespaceRatio:null, contentAreaPt2:null };
   for(let i=0;i<pages.length;i++)for(let j=i+1;j<pages.length;j++){const a=pages[i].pageBounds!,b=pages[j].pageBounds!;if(Math.min(a.right,b.right)>Math.max(a.left,b.left)&&Math.min(a.bottom,b.bottom)>Math.max(a.top,b.top))return { totalWhitespaceRatio:null, internalLiveAreaWhitespaceRatio:null, marginWhitespaceRatio:null, contentAreaPt2:null };}
-  const allFrames=[...textFrames,...imageFrames].filter((f)=>f.isVisible && f.bounds);
+  const allFrames=[...textFrames,...imageFrames].filter((f)=>f.isVisible);
   const pageArea=pages.reduce((sum,p)=>sum+(p.totalAreaPt2??0),0);
   if (!(pageArea>0)) return { totalWhitespaceRatio:null, internalLiveAreaWhitespaceRatio:null, marginWhitespaceRatio:null, contentAreaPt2:null };
   const byPage=new Map<string,Rect[]>();

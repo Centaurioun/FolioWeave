@@ -12,15 +12,16 @@ export function deriveArchetypeFromSpread(spread:ExtractedSpreadFeatures,issueId
  if(!primary.pageBounds||uniqueFrameIds.length===0)return null;
  const contentRole:EditorialContentRole=spread.occupancy.imageOccupancyRatio!==null&&spread.occupancy.imageOccupancyRatio>=0.45?'photo-essay':spread.occupancy.hasHeroImage&&spread.threads.length>=2?'interview':!isSpread?'column':spread.threads.some(t=>t.estimatedWordCapacity>1500)?'dossier':'essay';
  const slots:ArchetypeSlot[]=[];
- if(spread.titleZone.availability==='observed'&&spread.titleZone.normalizedBounds){slots.push({slotId:`slot-title-${spread.spreadId}`,role:'headline',isRequired:true,relativeBounds:spread.titleZone.normalizedBounds,columnSpan:spread.grid.columnCount??undefined,targetFrameId:spread.titleZone.titleFrameId??undefined,pageId:spread.titleZone.pageId??undefined});}
+ if(spread.titleZone.availability==='observed'&&spread.titleZone.normalizedBounds){slots.push({slotId:`slot-title-${spread.spreadId}`,role:'headline',isRequired:true,relativeBounds:spread.titleZone.normalizedBounds,coordinateSpace:'page',columnSpan:spread.grid.columnCount??undefined,targetFrameId:spread.titleZone.titleFrameId??undefined,pageId:spread.titleZone.pageId??undefined});}
  const boundedPages=spread.pages.filter((page)=>page.pageBounds!==null);
  if(boundedPages.length===spread.pages.length){
-  const spreadTop=Math.min(...boundedPages.map((page)=>page.pageBounds!.top)),spreadBottom=Math.max(...boundedPages.map((page)=>page.pageBounds!.bottom));
-  const spreadLeft=Math.min(...boundedPages.map((page)=>page.pageBounds!.left)),spreadRight=Math.max(...boundedPages.map((page)=>page.pageBounds!.right));
-  const h=spreadBottom-spreadTop,w=spreadRight-spreadLeft;
-  if(h>0&&w>0)for(const image of spread.occupancy.frames){
-   const normalized={top:(image.bounds.top-spreadTop)/h,left:(image.bounds.left-spreadLeft)/w,bottom:(image.bounds.bottom-spreadTop)/h,right:(image.bounds.right-spreadLeft)/w};
-   if(Object.values(normalized).every((n)=>n>=0&&n<=1))slots.push({slotId:`slot-image-${image.frameId}`,role:image.isHero?'hero-image':'secondary-image',isRequired:image.isHero,relativeBounds:{top:Number(normalized.top.toFixed(4)),left:Number(normalized.left.toFixed(4)),bottom:Number(normalized.bottom.toFixed(4)),right:Number(normalized.right.toFixed(4))},targetFrameId:image.frameId,pageId:image.pageId});
+  for(const image of spread.occupancy.frames){
+   const page=boundedPages.find((item)=>item.pageId===image.pageId);
+   if(!page?.pageBounds)continue;
+   const {top,left,bottom,right}=page.pageBounds;const h=bottom-top,w=right-left;
+   if(h<=0||w<=0)continue;
+   const normalized={top:(image.bounds.top-top)/h,left:(image.bounds.left-left)/w,bottom:(image.bounds.bottom-top)/h,right:(image.bounds.right-left)/w};
+   if(Object.values(normalized).every((n)=>n>=0&&n<=1))slots.push({slotId:`slot-image-${image.frameId}`,role:image.isHero?'hero-image':'secondary-image',isRequired:image.isHero,relativeBounds:{top:Number(normalized.top.toFixed(4)),left:Number(normalized.left.toFixed(4)),bottom:Number(normalized.bottom.toFixed(4)),right:Number(normalized.right.toFixed(4))},coordinateSpace:'page',targetFrameId:image.frameId,pageId:image.pageId});
   }
  }
  const capacity=spread.threads.reduce((sum,t)=>sum+t.estimatedWordCapacity,0);

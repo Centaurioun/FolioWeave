@@ -5,6 +5,8 @@ import { extractTypographyHierarchy } from './extractor/typography.ts';
 import { partitionDesignEras } from './eras/change-point.ts';
 import { extractImageOccupancy } from './extractor/occupancy.ts';
 import { extractWhitespaceMetrics } from './extractor/whitespace.ts';
+import { extractTitlePlacementZones } from './extractor/zones.ts';
+import { deriveArchetypeFromSpread } from './archetypes/derivation.ts';
 import { synthesizeDesignRules } from './archetypes/rules.ts';
 import type { ExtractedPublicationFeatures } from './extractor/types.ts';
 import { LayoutProvenanceSchema } from '../../contracts/src/index.ts';
@@ -79,6 +81,41 @@ test('overlapping image frames are clipped and unioned once within their page', 
   const whitespace = extractWhitespaceMetrics([page],[],images);
   assert.equal(whitespace.contentAreaPt2,6800);
   assert.equal(whitespace.totalWhitespaceRatio,0.32);
+});
+
+test('visible image with missing geometry makes occupancy and whitespace unknown',()=>{
+  const [page]=extractPageGeometries({...baseSpread,pages:[{...baseSpread.pages[0],geometricBounds:{top:0,left:0,bottom:100,right:100}}]} as never,[],[]);
+  const frame=(frameId:string,bounds:{top:number;left:number;bottom:number;right:number}|null)=>({frameId,spreadId:'spread-1',spreadType:'document-spread',isVisible:true,pageName:'unnumbered',linkedResourceUri:null,bounds});
+  const images=[frame('measured',{top:10,left:10,bottom:30,right:30}),frame('unmeasured',null)] as never;
+  const occupancy=extractImageOccupancy(images,[page]);
+  assert.equal(occupancy.imageOccupancyRatio,null);
+  assert.equal(occupancy.totalImageAreaPt2,null);
+  const whitespace=extractWhitespaceMetrics([page],[],images);
+  assert.equal(whitespace.totalWhitespaceRatio,null);
+  assert.equal(whitespace.contentAreaPt2,null);
+});
+
+test('title crossing a page boundary remains review-required, not spread-guessed',()=>{
+  const pages=extractPageGeometries({...baseSpread,pages:[
+    {pageId:'left',name:'left',appliedMaster:null,geometricBounds:{top:5,left:20,bottom:105,right:120}},
+    {pageId:'right',name:'right',appliedMaster:null,geometricBounds:{top:15,left:140,bottom:115,right:240}},
+  ]} as never,[],[]);
+  const title={frameId:'wide-title',spreadId:'spread-1',spreadType:'document-spread',isVisible:true,parentStoryId:null,parentStoryResolved:null,previousFrameId:null,nextFrameId:null,bounds:{top:20,left:110,bottom:40,right:160},objectStyle:'Headline',geometry:{version:'1.0.0',coordinateFrame:'spread-world',geometryResolution:'resolved',pageAssignment:{status:'resolved',candidatePageIds:['right']}}};
+  assert.equal(extractTitlePlacementZones([title] as never,pages).availability,'unknown');
+});
+
+test('right-page archetype slots use page-local coordinates with explicit space identity',()=>{
+  const pages=[
+    {pageId:'left',pageName:'left',pageIndex:0,widthPt:100,heightPt:100,widthMm:null,heightMm:null,aspectRatio:1,parity:'verso' as const,pageBounds:{top:5,left:20,bottom:105,right:120},marginsPt:null,marginsMm:null,liveAreaBounds:null,liveAreaPt2:null,totalAreaPt2:10000},
+    {pageId:'right',pageName:'right',pageIndex:1,widthPt:100,heightPt:100,widthMm:null,heightMm:null,aspectRatio:1,parity:'recto' as const,pageBounds:{top:15,left:140,bottom:115,right:240},marginsPt:null,marginsMm:null,liveAreaBounds:null,liveAreaPt2:null,totalAreaPt2:10000},
+  ];
+  const spread={spreadId:'spread-1',spreadIndex:0,spreadType:'document-spread',pageCount:2,pages,grid:{columnCount:null,columnWidthPt:null,gutterWidthPt:null,baselineGridPt:null,baselineGridConformance:null,isAsymmetric:null},whitespace:{totalWhitespaceRatio:null,internalLiveAreaWhitespaceRatio:null,marginWhitespaceRatio:null,contentAreaPt2:null},typography:{primaryBodyFontFamily:null,primaryBodyPointSizePt:null,primaryBodyLeadingPt:null,primaryHeadingFontFamily:null,primaryHeadingPointSizePt:null,headlineToBodyRatio:null,bodyLeadingRatio:null,detectedRoles:[],appliedParagraphStyles:[],appliedCharacterStyles:[]},occupancy:{imageCount:1,totalImageAreaPt2:400,imageOccupancyRatio:0.004,hasHeroImage:true,frames:[{frameId:'right-image',pageId:'right',bounds:{top:25,left:150,bottom:45,right:170},widthPt:20,heightPt:20,aspectRatio:1,orientation:'square',isHero:true}]},titleZone:{hasTitle:false,availability:'no-candidate',titleFrameId:null,pageId:null,verticalZone:null,horizontalZone:null,normalizedCentroid:null,normalizedBounds:null},threads:[]};
+  const result=deriveArchetypeFromSpread(spread as never,'issue-1','issue-1.idml','a'.repeat(64),'era-1',0)!;
+  const slot=result.slots.find(item=>item.targetFrameId==='right-image')!;
+  assert.equal(slot.pageId,'right');
+  assert.equal(slot.coordinateSpace,'page');
+  assert.equal(slot.relativeBounds?.left,0.1);
+  assert.equal(slot.relativeBounds?.right,0.3);
 });
 
 test('styles without active-story application do not contribute typography', () => {

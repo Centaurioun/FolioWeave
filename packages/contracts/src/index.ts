@@ -1952,6 +1952,7 @@ export const ArchetypeSlotSchema = z.object({
     bottom: z.number().min(0).max(1),
     right: z.number().min(0).max(1),
   }).nullable(),
+  coordinateSpace: z.enum(['page', 'spread']).optional(),
   columnSpan: z.number().int().positive().optional(),
   targetFrameId: z.string().optional(),
   pageId: z.string().min(1).optional(),
