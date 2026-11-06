@@ -21,6 +21,7 @@ export type {
   ContentLedgerCell,
   ContentLedgerParagraph,
   ContentLedgerMedia,
+  ContentLedgerFieldReference,
   ContentLedgerBlockRevision,
   ContentLedgerNote,
   ContentLedgerRun,
@@ -28,6 +29,70 @@ export type {
   ContentLedgerOptions,
   DocxContentLedger,
 } from './content-ledger.ts';
+export { prepareCharacterRunMapping } from './run-fidelity.ts';
+export type { CharacterRunMapping, PreparedCharacterRun } from './run-fidelity.ts';
+export { prepareDocxTablePlacement } from './table-preparation.ts';
+export type { PreparedDocxTable, PreparedDocxTableCell } from './table-preparation.ts';
+export { prepareDocxNotePlacement } from './note-preparation.ts';
+export type { DocxNotePlacementPreparation, DocxNotePreparationIssue, PreparedDocxNoteDefinition, PreparedDocxNoteReference } from './note-preparation.ts';
+export { prepareDocxFieldReference } from './reference-preparation.ts';
+export type { DocxFieldReferenceInput, DocxFieldReferenceKind, DocxFieldReferencePreparation } from './reference-preparation.ts';
+export { buildDocxMediaLibrary, assertDocxMediaPreparationReady } from './media-preparation.ts';
+export type { DocxMediaAsset, DocxMediaCaptionCandidate, DocxMediaLibrary, DocxMediaOccurrence, DocxMediaPreparationOptions, DocxMediaRightsDeclaration } from './media-preparation.ts';
+
+export { compileDocxFidelity } from './compiler/docx-fidelity-compiler.ts';
+export { generateDocxLossReport } from './compiler/loss-accounting.ts';
+export { generateDocxNativePlacementPlan } from './compiler/placement-planner.ts';
+export {
+  SCHEMA_VERSION as DOCX_FIDELITY_IR_SCHEMA_VERSION,
+  DocxFidelityIRSchema,
+  DocxFidelityBlockSchema,
+  DocxFidelityParagraphBlockSchema,
+  DocxFidelityTableBlockSchema,
+  DocxFidelityUnsupportedBlockSchema,
+  DocxFidelityRunSchema,
+  DocxFidelityRunFormattingSchema,
+  DocxFidelityFieldReferenceSchema,
+  DocxFidelityNotesRegistrySchema,
+  DocxFidelityMediaLibrarySchema,
+  DocxLossAccountingReportSchema,
+  DocxLossFindingSchema,
+  DocxLossSummarySchema,
+  DocxNativePlacementPlanSchema,
+  DocxPlacementBlockSchema,
+  DocxPlacementRunSchema,
+  DocxTablePlacementPlanSchema,
+  DocxNotePlacementPlanSchema,
+  DocxMediaPlacementPlanSchema,
+  DocxFidelityCompilationResultSchema,
+  DocxFidelityCompilerOptionsSchema,
+} from './compiler/ir-types.ts';
+export type {
+  DocxFidelityIR,
+  DocxFidelityBlock,
+  DocxFidelityParagraphBlock,
+  DocxFidelityTableBlock,
+  DocxFidelityUnsupportedBlock,
+  DocxFidelityRun,
+  DocxFidelityRunFormatting,
+  DocxFidelityNoteReferenceRef,
+  DocxFidelityFieldReference,
+  DocxFidelityHyperlink,
+  DocxFidelityMediaOccurrence,
+  DocxFidelityRevision,
+  DocxFidelityNotesRegistry,
+  DocxLossAccountingReport,
+  DocxLossFinding,
+  DocxLossSummary,
+  DocxNativePlacementPlan,
+  DocxPlacementBlock,
+  DocxPlacementRun,
+  DocxTablePlacementPlan,
+  DocxNotePlacementPlan,
+  DocxMediaPlacementPlan,
+  DocxFidelityCompilationResult,
+  DocxFidelityCompilerOptions,
+} from './compiler/ir-types.ts';
 
 export interface DocxParseOptions {
   articleId: string;
