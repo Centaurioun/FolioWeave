@@ -1,0 +1,78 @@
+{
+  "project": "FolioWeave Studio",
+  "assessmentDate": "2026-11-07",
+  "referenceMainSha": "ab938f999c0799dce09c4cb075d7f835bc53569e",
+  "scope": "PR consolidation checkpoint; candidates are unmerged. Does not promote native acceptance.",
+  "canonicalEvidence": "../integration/pr-consolidation-2026-11-07.md",
+  "groups": [
+    {
+      "id": "A",
+      "status": "PARTIAL",
+      "evidence": "Package 1 native publishing core is merged and synthetic-tested; app adapter, authorized host and production acceptance remain blocked."
+    },
+    {
+      "id": "B",
+      "status": "PARTIAL",
+      "evidence": "Geometry math/structural analysis exists; real IDML/native golden calibration has no new evidence."
+    },
+    {
+      "id": "C",
+      "status": "NEEDS_FOCUSED_FIX",
+      "evidence": "Package 5 PR41 withheld for fabricated geometry/typography/confidence and evidence correctness; real corpus calibration BLOCKED-NOT-TESTED."
+    },
+    {
+      "id": "D",
+      "status": "PARTIAL",
+      "evidence": "Package 7 complete DOCX stack consolidated in PR50; 544 local tests and18E2E; native formatting round-trip and execution wiring unverified."
+    },
+    {
+      "id": "E",
+      "status": "PARTIAL",
+      "evidence": "Package 6 offline20article planning consolidated in PR52 with constraint/provenance fixes; native page fit unmeasured."
+    },
+    {
+      "id": "F",
+      "status": "PARTIAL",
+      "evidence": "Preflight/proof contracts remain distinct from real InDesign measurement; no native proof acceptance performed."
+    },
+    {
+      "id": "G",
+      "status": "PARTIAL",
+      "evidence": "Editorial recovery history/UX consolidated in PR53;22E2E passed; no unsupported native retry/cancel introduced."
+    },
+    {
+      "id": "H",
+      "status": "PARTIAL",
+      "evidence": "Read-only STDIO MCP in PR51 and explicit minimized AI consent in PR53; draft inbound Nutria33 blocked on authenticated host/transport."
+    },
+    {
+      "id": "I",
+      "status": "PARTIAL",
+      "evidence": "Package4 recovery core already merged; backup/restore candidate53 synthetic-tested. GoalI59 application/native acceptance remains OPEN/BLOCKED under46."
+    },
+    {
+      "id": "J",
+      "status": "BLOCKED-NOT-TESTED",
+      "evidence": "No real designer correction-time, typography calibration or product-time-saving measurement obtained."
+    }
+  ],
+  "majorRemainingPackages": [
+    {
+      "package": 2,
+      "name": "Story Flow",
+      "status": "PARTIAL",
+      "scope": "Existing foundations retained. Remaining Story Flow implementation/acceptance not started in this mission."
+    },
+    {
+      "package": 3,
+      "name": "Native MCP/Backend",
+      "status": "BLOCKED_EXTERNAL_DEPENDENCY",
+      "scope": "Authenticated inbound gateway/native host acceptance remains distinct from read-only STDIO facade; no new implementation."
+    }
+  ],
+  "goalI59": {
+    "githubIssue": 46,
+    "state": "OPEN",
+    "acceptance": "BLOCKED-NOT-TESTED"
+  }
+}
