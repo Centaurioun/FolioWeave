@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import JSZip from 'jszip';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { composeIdmlStories } from '../packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from '../src/server/issue-composition-qc.ts';
 
 const expected = ['batch_a', 'batch_b', 'batch_c'].map((storyId, index) => ({
@@ -59,4 +60,84 @@ test('QC detects mutations to every non-target package entry', async () => {
   zip.file('Stories/Story_batch_orphan.xml', '<changed/>');
   const mutated = await zip.generateAsync({ type: 'nodebuffer' });
   await assert.rejects(validateIssueCompositionOutput(source, mutated, expected), /QC_UNEXPECTED_ENTRY_CHANGE/);
+});
+
+test('QC refuses unaccounted target Story markup even when approved paragraphs still match', async () => {
+  const { source, output } = await composedFixture();
+  for (const [before, after] of [
+    ['</Story>', '<Table><Cell><Content>unapproved text</Content></Cell></Table></Story>'],
+    ['</CharacterStyleRange>', '<TextVariable>unapproved text</TextVariable></CharacterStyleRange>'],
+  ]) {
+    const zip = await JSZip.loadAsync(output);
+    const name = 'Stories/Story_batch_a.xml';
+    const xml = await zip.file(name)!.async('string');
+    zip.file(name, xml.replace(before, after));
+    await assert.rejects(
+      validateIssueCompositionOutput(source, await zip.generateAsync({ type: 'nodebuffer' }), expected),
+      /QC_UNSUPPORTED_STORY_STRUCTURE:batch_a/
+    );
+  }
+});
+
+test('QC refuses forbidden declarations in unchanged relationships entries', async () => {
+  const { source, output } = await composedFixture();
+  const declarations = '<!DOCTYPE Relationships [<!ENTITY unsafe "synthetic">]><Relationships/>';
+  const sourceZip = await JSZip.loadAsync(source);
+  const outputZip = await JSZip.loadAsync(output);
+  sourceZip.file('Resources/links.rels', declarations);
+  outputZip.file('Resources/links.rels', declarations);
+  await assert.rejects(
+    validateIssueCompositionOutput(
+      await sourceZip.generateAsync({ type: 'nodebuffer' }),
+      await outputZip.generateAsync({ type: 'nodebuffer' }), expected
+    ),
+    /GUVENLIK_IHLALI_XXE/
+  );
+});
+
+test('QC rejects an unapproved character style when the approved mapping omits it', async () => {
+  const { source, output } = await composedFixture();
+  const zip = await JSZip.loadAsync(output);
+  const name = 'Stories/Story_batch_a.xml';
+  const xml = await zip.file(name)!.async('string');
+  zip.file(name, xml.replace('<CharacterStyleRange>', '<CharacterStyleRange AppliedCharacterStyle="CharacterStyle/Vurgu_Italik">'));
+  await assert.rejects(
+    validateIssueCompositionOutput(source, await zip.generateAsync({ type: 'nodebuffer' }), expected),
+    /QC_CHARACTER_STYLE_MISMATCH:batch_a:0/
+  );
+});
+
+test('QC rejects output-added attributes on generated paragraph, run and Content elements', async () => {
+  const { source, output } = await composedFixture();
+  for (const [before, after] of [
+    ['<ParagraphStyleRange ', '<ParagraphStyleRange PointSize="99" '],
+    ['<CharacterStyleRange>', '<CharacterStyleRange AppliedFont="Unapproved font">'],
+    ['<Content>', '<Content xml:space="preserve">'],
+  ]) {
+    const zip = await JSZip.loadAsync(output);
+    const name = 'Stories/Story_batch_a.xml';
+    const xml = await zip.file(name)!.async('string');
+    zip.file(name, xml.replace(before, after));
+    await assert.rejects(
+      validateIssueCompositionOutput(source, await zip.generateAsync({ type: 'nodebuffer' }), expected),
+      /QC_UNSUPPORTED_STORY_ATTRIBUTE:batch_a/
+    );
+  }
+});
+
+test('QC accepts explicit character mapping and inherited Story metadata from the real writer', async () => {
+  const zip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('three-active-stories'));
+  const name = 'Stories/Story_batch_a.xml';
+  const xml = await zip.file(name)!.async('string');
+  zip.file(name, xml.replace('<Story Self=', '<Story xmlns:editorial="urn:synthetic:editorial" TrackChanges="false" editorial:source="synthetic" Self='));
+  const source = await zip.generateAsync({ type: 'nodebuffer' });
+  const sourceCopy = Buffer.from(source);
+  const mapped = expected.map((item) => ({ ...item, paragraphs: item.paragraphs.map((paragraph) => ({
+    ...paragraph, characterStyleId: 'CharacterStyle/Vurgu_Italik',
+  })) }));
+  const output = await composeIdmlStories({ source, replacements: mapped });
+  const outputZip = await JSZip.loadAsync(output.buffer);
+  assert.match(await outputZip.file(name)!.async('string'), /xmlns:editorial="urn:synthetic:editorial" TrackChanges="false" editorial:source="synthetic"/);
+  assert.equal((await validateIssueCompositionOutput(source, output.buffer, mapped)).status, 'passed');
+  assert.deepEqual(source, sourceCopy);
 });

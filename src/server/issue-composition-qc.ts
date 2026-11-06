@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { XMLParser } from 'fast-xml-parser';
 import {
+  assertXmlSafeNoEntities,
   inspectIdmlBuffer,
   loadAndValidateZipArchive,
   ZipSecurityLimits,
@@ -36,6 +37,22 @@ const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_
 const list = <T>(value: T | T[] | undefined): T[] => value === undefined ? [] : Array.isArray(value) ? value : [value];
 const sha = (value: Buffer) => crypto.createHash('sha256').update(value).digest('hex');
 const attr = (node: any, name: string) => node?.[`@_${name}`] ?? node?.[`@_idPkg:${name}`];
+// Match the writer's supported Story/paragraph/run subset. Unaccounted child
+// elements or direct text must not disappear behind an otherwise matching ledger.
+function assertSupportedChildren(node: unknown, allowed: readonly string[], storyId: string, allowText = false, allowedAttributes?: readonly string[]): void {
+  if (typeof node !== 'object' || node === null) return;
+  for (const [key, value] of Object.entries(node)) {
+    if (key.startsWith('@_')) {
+      if (allowedAttributes && !allowedAttributes.includes(key.slice(2))) {
+        throw new Error(`QC_UNSUPPORTED_STORY_ATTRIBUTE:${storyId}:${key.slice(2)}`);
+      }
+      continue;
+    }
+    if (allowed.includes(key)) continue;
+    if (key === '#text' && typeof value === 'string' && (allowText || value.trim() === '')) continue;
+    throw new Error(`QC_UNSUPPORTED_STORY_STRUCTURE:${storyId}:${key}`);
+  }
+}
 const decodeContents = (value: unknown): string => {
   if (value === undefined || value === null) return '';
   if (typeof value === 'string' || typeof value === 'number') return String(value);
@@ -56,6 +73,11 @@ export async function validateIssueCompositionOutput(
   const [source, output] = await Promise.all([
     loadAndValidateZipArchive(sourceBytes, LIMITS), loadAndValidateZipArchive(outputBytes, LIMITS),
   ]);
+  for (const archive of [source, output]) {
+    for (const [path, entry] of archive.entries) {
+      if (path.endsWith('.xml') || path.endsWith('.rels')) assertXmlSafeNoEntities(entry.buffer.toString('utf8'), path);
+    }
+  }
   const mapTargets = new Map<string, ExpectedStoryReplacement>();
   for (const item of replacements) {
     const path = [...source.entries.keys()].find((name) => {
@@ -84,23 +106,27 @@ export async function validateIssueCompositionOutput(
     const root = parser.parse(entry.buffer.toString('utf8'));
     const story = root.Story ?? root['idPkg:Story']?.Story;
     if (attr(story, 'Self') !== expected.storyId) throw new Error(`QC_OUTPUT_STORY_ID_MISMATCH:${expected.storyId}`);
+    assertSupportedChildren(story, ['ParagraphStyleRange'], expected.storyId);
     const ranges = list(story?.ParagraphStyleRange);
     if (ranges.length !== expected.paragraphs.length) throw new Error(`QC_PARAGRAPH_BOUNDARY_MISMATCH:${expected.storyId}`);
     for (let i = 0; i < ranges.length; i++) {
+      assertSupportedChildren(ranges[i], ['CharacterStyleRange'], expected.storyId, false, ['AppliedParagraphStyle']);
       if (attr(ranges[i], 'AppliedParagraphStyle') !== expected.paragraphs[i].paragraphStyleId) {
         throw new Error(`QC_STYLE_MISMATCH:${expected.storyId}:${i}`);
       }
       const paragraphStyleExists = outputReport.styles.some((style) => style.kind === 'paragraph' && style.styleId === expected.paragraphs[i].paragraphStyleId);
       if (!paragraphStyleExists) throw new Error(`QC_STYLE_REFERENCE_MISSING:${expected.storyId}:${i}`);
       const characterRanges = list(ranges[i].CharacterStyleRange);
+      for (const range of characterRanges) {
+        assertSupportedChildren(range, ['Content'], expected.storyId, false, ['AppliedCharacterStyle']);
+        for (const content of list(range.Content)) assertSupportedChildren(content, [], expected.storyId, true, []);
+      }
       const text = characterRanges.map((range: any) => decodeContents(range.Content)).join('');
       const expectedText = expected.paragraphs[i].text.replace(/\r\n?|\n/g, '\u2028');
       if (text !== expectedText) throw new Error(`QC_TEXT_MISMATCH:${expected.storyId}:${i}`);
-      if (expected.paragraphs[i].characterStyleId) {
-        const allMapped = characterRanges.length > 0 && characterRanges.every((range: any) => attr(range, 'AppliedCharacterStyle') === expected.paragraphs[i].characterStyleId);
-        const characterStyleExists = outputReport.styles.some((style) => style.kind === 'character' && style.styleId === expected.paragraphs[i].characterStyleId);
-        if (!allMapped || !characterStyleExists) throw new Error(`QC_CHARACTER_STYLE_MISMATCH:${expected.storyId}:${i}`);
-      }
+      const allMapped = characterRanges.length > 0 && characterRanges.every((range: any) => attr(range, 'AppliedCharacterStyle') === expected.paragraphs[i].characterStyleId);
+      const characterStyleExists = !expected.paragraphs[i].characterStyleId || outputReport.styles.some((style) => style.kind === 'character' && style.styleId === expected.paragraphs[i].characterStyleId);
+      if (!allMapped || !characterStyleExists) throw new Error(`QC_CHARACTER_STYLE_MISMATCH:${expected.storyId}:${i}`);
     }
   }
   for (const [path, oldEntry] of source.entries) {
