@@ -1,7 +1,7 @@
 # Goal D DOCX and Media Fidelity — Six-Cycle Review
 
-Date: 2026-10-26  
-Branch: `goal/d-fidelity-parallel-2026-10-26`  
+Date: 2026-10-26
+Branch: `goal/d-fidelity-parallel-2026-10-26`
 Review mode: current audit and refine; six independent Builder–Critic cycles.
 
 ## Scope and evidence boundary
