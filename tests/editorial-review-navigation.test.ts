@@ -105,14 +105,14 @@ test('issue-plan navigation appears only for an existing Story and spread target
   const plan = { schemaVersion: '1.0.0', planId: 'plan-syn', projectId: 'project-syn', publicationId: 'pub-syn', issueTitle: 'Sentetik', issueNumber: '1', version: 1, updatedAt: '2026-10-25T00:00:00Z', status: 'proposed', targetPageBudget: 8, articles: [{ articleId: 'article-syn', position: 1, sectionLabel: 'Bölüm', archetypeCandidates: ['arch-syn'], estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' }, targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-syn', bindingStatus: 'inferred', locked: false, reviewRequired: false }], createdBy: 'sample-seed', nativeLayoutVerified: false, isSampleData: true } as never;
   const props = { plan, articles: [], archetypes: [], idmlReports: { 'synthetic-idml': report('frame-syn') }, onSavePlan: async () => ({ warnings: [] }), onOpenLayoutSelection: () => {}, isBusy: false };
   const mapped = renderToStaticMarkup(React.createElement(IssuePlannerView, props));
-  assert.match(mapped, /Makale ve Story hedefini mizanpajda aç/);
+  assert.match(mapped, /Öykü akışını ve Story hedefini mizanpajda incele/);
   const unsafeReport = report('frame-syn');
   unsafeReport.stories[0] = { ...unsafeReport.stories[0], isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only', referencedByFrameIds: [], referencedOnSpreadIds: [] };
   const unsupported = renderToStaticMarkup(React.createElement(IssuePlannerView, { ...props, idmlReports: { 'synthetic-idml': unsafeReport } }));
-  assert.doesNotMatch(unsupported, /Makale ve Story hedefini mizanpajda aç/);
+  assert.doesNotMatch(unsupported, /Öykü akışını ve Story hedefini mizanpajda incele/);
   const staleSpreadReport = report('frame-syn');
   staleSpreadReport.spreads = [];
   staleSpreadReport.stories[0] = { ...staleSpreadReport.stories[0], referencedByFrameIds: [], referencedOnSpreadIds: ['spread-deleted'] };
   const stale = renderToStaticMarkup(React.createElement(IssuePlannerView, { ...props, idmlReports: { 'synthetic-idml': staleSpreadReport } }));
-  assert.doesNotMatch(stale, /Makale ve Story hedefini mizanpajda aç/);
+  assert.doesNotMatch(stale, /Öykü akışını ve Story hedefini mizanpajda incele/);
 });

@@ -24,6 +24,7 @@ import { EditableIssueComposerPanel, ComposerMapping } from './EditableIssueComp
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
 import { DesignerContextSummary, DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+import { StoryFlowReviewPanel } from './StoryFlowReviewPanel.tsx';
 
 type StructuralSpread = IdmlInspectionReport['spreads'][number];
 type StructuralImage = IdmlInspectionReport['imageFrames'][number];
@@ -781,6 +782,17 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                   {currentStory.sampleExcerpt || '(Metin içeriği boş)'}
                 </div>
               </div>
+
+              {contextStory && (
+                <StoryFlowReviewPanel
+                  projectId={projectId}
+                  plan={plan}
+                  article={articles.find((article) => article.articleId === (workspaceSelection?.articleId ?? supportedArticleId))}
+                  sourceFile={idmlFiles.find((file) => file.fileId === activeReport?.fileId)}
+                  report={activeReport}
+                  storyId={contextStory.storyId}
+                />
+              )}
 
               {/* Deterministic EditOperation Semantic Validator Tester (Spec Section 6.4 & 6.5) */}
               <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded-md space-y-3 text-xs">
