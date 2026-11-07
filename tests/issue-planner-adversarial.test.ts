@@ -522,3 +522,119 @@ test('Agent D Adversarial 6: Active vs orphan story guard (Self="uc29") and vali
   assert.equal(updated.plan.version, 2);
   assert.equal(updated.plan.nativeLayoutVerified, false);
 });
+
+test('query-only Design DNA candidates require a backing archetype and cannot invent page count or era', () => {
+  const metrics = {
+    wordCount: 600,
+    characterCount: 3600,
+    paragraphCount: 12,
+    imageCount: 0,
+    tableCount: 0,
+    footnoteCount: 0,
+    hasSubtitle: false,
+    hasByline: false,
+    pullquoteCount: 0,
+    referenceCount: 0,
+  };
+  const adapter = new LiveDesignDnaAdapter({
+    queryArchetypes: () => ({
+      status: 'matched',
+      candidates: [{
+        archetypeId: 'missing-record',
+        label: 'Unbacked candidate',
+        overallScore: 0.9,
+        provenance: { issueId: 'issue-x', reviewLifecycleStatus: 'inferred' },
+      }],
+    }),
+  });
+
+  const result = adapter.retrieveArchetypes('era-x', 'essay', metrics, { minimumAffinityThreshold: 0 });
+  assert.equal(result.status, 'no-match');
+  assert.deepEqual(result.recommendations, []);
+  assert.ok(result.diagnosticReasons.some((reason) => reason.code === 'MISSING_OR_UNSUPPORTED_ARCHETYPE'));
+});
+
+test('query-only Design DNA candidates use only the backing record and reject cross-era matches', () => {
+  const metrics = {
+    wordCount: 600,
+    characterCount: 3600,
+    paragraphCount: 12,
+    imageCount: 0,
+    tableCount: 0,
+    footnoteCount: 0,
+    hasSubtitle: false,
+    hasByline: false,
+    pullquoteCount: 0,
+    referenceCount: 0,
+  };
+  const archetype: DesignDnaArchetypeLike = {
+    archetypeId: 'recorded-arch',
+    designEraId: 'era-source',
+    label: 'Authoritative label',
+    pageCount: 5,
+    contentRole: 'essay',
+    provenance: { issueId: 'source-issue', reviewLifecycleStatus: 'inferred' },
+  };
+  const library = {
+    getArchetype: (id: string) => id === archetype.archetypeId ? archetype : undefined,
+    queryArchetypes: () => ({
+      status: 'matched' as const,
+      candidates: [{
+        archetypeId: archetype.archetypeId,
+        label: 'Untrusted query label',
+        overallScore: 0.9,
+        provenance: { issueId: 'fake-issue', reviewLifecycleStatus: 'approved' as const },
+      }],
+    }),
+  };
+
+  const sameEra = new LiveDesignDnaAdapter(library).retrieveArchetypes('era-source', 'essay', metrics);
+  assert.equal(sameEra.status, 'matched');
+  assert.equal(sameEra.recommendations[0]?.pageCount, 5);
+  assert.equal(sameEra.recommendations[0]?.label, 'Authoritative label');
+  assert.equal(sameEra.recommendations[0]?.sourceIssueId, 'source-issue');
+  assert.equal(sameEra.recommendations[0]?.reviewLifecycleStatus, 'inferred');
+
+  const wrongEra = new LiveDesignDnaAdapter(library).retrieveArchetypes('era-target', 'essay', metrics);
+  assert.equal(wrongEra.status, 'no-match');
+  assert.deepEqual(wrongEra.recommendations, []);
+  assert.ok(wrongEra.diagnosticReasons.some((reason) => reason.code === 'CROSS_ERA_CONTAMINATION_PREVENTED'));
+});
+
+test('query-only Design DNA keeps invalid candidate diagnostics and rejects malformed source page counts', () => {
+  const metrics = {
+    wordCount: 600,
+    characterCount: 3600,
+    paragraphCount: 12,
+    imageCount: 0,
+    tableCount: 0,
+    footnoteCount: 0,
+    hasSubtitle: false,
+    hasByline: false,
+    pullquoteCount: 0,
+    referenceCount: 0,
+  };
+  const valid: DesignDnaArchetypeLike = {
+    archetypeId: 'valid-arch', designEraId: 'era-x', label: 'Valid', pageCount: 3,
+    contentRole: 'essay', provenance: { issueId: 'issue-valid', reviewLifecycleStatus: 'inferred' },
+  };
+  const malformed: DesignDnaArchetypeLike = { ...valid, archetypeId: 'bad-count', pageCount: 0 };
+  const library = {
+    getArchetype: (id: string) => id === valid.archetypeId ? valid : id === malformed.archetypeId ? malformed : undefined,
+    queryArchetypes: () => ({
+      status: 'matched' as const,
+      candidates: [valid, malformed, { ...valid, archetypeId: 'missing-arch' }].map((arch) => ({
+        archetypeId: arch.archetypeId,
+        label: arch.label,
+        overallScore: 0.9,
+        provenance: arch.provenance,
+      })),
+    }),
+  };
+  const result = new LiveDesignDnaAdapter(library).retrieveArchetypes('era-x', 'essay', metrics);
+
+  assert.equal(result.status, 'matched');
+  assert.deepEqual(result.recommendations.map((item) => item.archetypeId), ['valid-arch']);
+  assert.ok(result.diagnosticReasons.some((reason) => reason.code === 'MISSING_OR_UNSUPPORTED_ARCHETYPE'));
+  assert.ok(result.diagnosticReasons.some((reason) => reason.code === 'INVALID_ARCHETYPE_MEASUREMENT'));
+});
