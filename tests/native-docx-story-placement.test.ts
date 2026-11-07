@@ -4,6 +4,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import JSZip from 'jszip';
+import { compileDocxFidelity } from '../packages/docx-core/src/index.ts';
 import type { SemanticDocumentContext } from '../packages/contracts/src/index.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import {
@@ -371,4 +373,33 @@ test('Task #06: Unapproved operation is strictly rejected with ONAY_GEREKLI', as
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
+});
+
+
+test('integrated compiler retains a table between Unicode paragraphs and native placement refuses before dispatch', async () => {
+  const zip = new JSZip();
+  zip.file('word/document.xml', `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+    <w:p><w:r><w:t>Önce 🌿</w:t></w:r></w:p>
+    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Tablo İı</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+    <w:p><w:r><w:t>Sonra 🪶</w:t></w:r></w:p>
+  </w:body></w:document>`);
+  const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+  const sourceHash = createHash('sha256').update(bytes).digest('hex');
+  const result = await compileDocxFidelity(bytes);
+  assert.deepEqual(result.ir.blocks.map((block) => block.kind), ['paragraph', 'table', 'paragraph']);
+  assert.equal(result.ir.source.sha256, sourceHash);
+  assert.notEqual(result.placementPlan.placementEligibility, 'eligible');
+  assert.equal(result.placementPlan.tablePlans.length, 1);
+  assert.deepEqual(result.placementPlan.placementBlocks.map((block) => block.text), ['Önce 🌿', 'Sonra 🪶']);
+  let dispatches = 0;
+  await assert.rejects(placeDocxIntoNativeStory({
+    runDir: tmpdir(), docxBuffer: bytes, docxSha256: sourceHash,
+    targetDocument: { nativeDocumentId: 1, filePath: path.join(tmpdir(), 'synthetic-table-refusal.indd') },
+    targetStoryId: '401', expectedVersion: 1, currentPlanVersion: 1, operationId: 'op-table-refusal',
+    semanticContext: { fingerprint: 'synthetic-target', activeStoryIds: new Set(['401']), orphanStoryIds: new Set(),
+      knownFrameIds: new Set(), knownArchetypeIds: new Set(), approvedOperationIds: new Set(['op-table-refusal']) },
+    runner: async () => { dispatches++; throw new Error('dispatch must never occur'); },
+  }), /DESTEKLENMEYEN_ICERIK|ICERIK_KAYBI/);
+  assert.equal(dispatches, 0);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), sourceHash);
 });
