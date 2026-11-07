@@ -119,3 +119,34 @@ test('section membership cannot move or disappear through an ordinary plan patch
     /SECTION_IDENTITY_REMOVAL_REQUIRES_REVIEW/
   );
 });
+
+test('removing optional numeric constraints changes the canonical plan and invalidates approval', async () => {
+  const existing = makePlan('approved');
+  const section = {
+    ...existing.sectionConstraints![0],
+    locked: false,
+    lockedStartPage: 17,
+    fixedPageCount: 4,
+    minPageBudget: 2,
+    maxPageBudget: 6,
+  };
+  existing.sectionConstraints = [section];
+  const beforeDigest = await digestIssueCompositionProposal(existing);
+  const { lockedStartPage: _lockedStartPage, fixedPageCount: _fixedPageCount, minPageBudget: _minPageBudget, maxPageBudget: _maxPageBudget, ...withoutNumericConstraints } = section;
+  assert.notEqual(await digestIssueCompositionProposal({ ...existing, sectionConstraints: [withoutNumericConstraints] }), beforeDigest);
+  const result = applyIssuePlanUpdate(existing, 1, { sectionConstraints: [withoutNumericConstraints] }, context);
+
+  assert.equal(result.plan.status, 'proposed');
+  assert.equal(result.plan.version, 2);
+  assert.equal(result.plan.nativeLayoutVerified, false);
+  assert.equal(result.plan.sectionConstraints?.[0]?.sectionId, section.sectionId);
+  assert.deepEqual(result.plan.articles.map((article) => article.sectionId), existing.articles.map((article) => article.sectionId));
+  for (const field of ['lockedStartPage', 'fixedPageCount', 'minPageBudget', 'maxPageBudget'] as const) {
+    assert.equal(Object.hasOwn(result.plan.sectionConstraints![0]!, field), false, `${field} must be absent`);
+    assert.equal(result.plan.sectionConstraints![0]![field], undefined);
+  }
+  assert.equal(result.plan.sectionConstraints?.[0]?.startPageParity, section.startPageParity);
+  assert.equal(result.plan.sectionConstraints?.[0]?.orderIndex, section.orderIndex);
+  assert.notEqual(await digestIssueCompositionProposal(result.plan), beforeDigest);
+  assert.throws(() => applyIssuePlanUpdate(result.plan, 1, {}, context), /VERSION_CONFLICT/);
+});

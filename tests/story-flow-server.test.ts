@@ -7,7 +7,7 @@ import type { Express } from 'express';
 import test from 'node:test';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { digestIssueCompositionProposal, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
-import { planWholeIssue } from '../packages/issue-planner/src/index.ts';
+import { applyIssuePlanUpdate, planWholeIssue } from '../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createAppServer } from '../server.ts';
@@ -190,6 +190,40 @@ test('continuation endpoint rejects stale plan and source preconditions', async 
   assert.equal(staleDigest.status, 409);
   const staleSource = await postContinuation(context, { expectedIdmlSha256: 'a'.repeat(64) });
   assert.equal(staleSource.status, 409);
+});
+
+test('removing an optional section constraint invalidates a prior Story Flow continuation digest', async (t) => {
+  const context = await makeContext(t);
+  const current = context.repository.getIssuePlan(context.plan.planId)!;
+  const sectionId = 'section-continuation-digest';
+  const constraint = {
+    sectionId,
+    sectionLabel: 'Features',
+    orderIndex: 0,
+    locked: false,
+    startPageParity: 'any' as const,
+    lockedStartPage: 17,
+    fixedPageCount: 4,
+    minPageBudget: 2,
+    maxPageBudget: 6,
+  };
+  const { plan: withConstraint } = applyIssuePlanUpdate(current, current.version, {
+    articles: current.articles.map((item) => ({ ...item, sectionId, sectionLabel: 'Features' })),
+    sectionConstraints: [constraint],
+  }, context.repository.getValidationContextForProject(context.project.projectId));
+  context.repository.saveIssuePlan(withConstraint);
+  const { lockedStartPage: _lockedStartPage, ...withoutLockedStart } = constraint;
+  const { fixedPageCount: _fixedPageCount, minPageBudget: _minPageBudget, maxPageBudget: _maxPageBudget, ...withoutNumericConstraints } = withoutLockedStart;
+  const { plan: removedConstraint } = applyIssuePlanUpdate(withConstraint, withConstraint.version, {
+    sectionConstraints: [withoutNumericConstraints],
+  }, context.repository.getValidationContextForProject(context.project.projectId));
+  context.repository.saveIssuePlan(removedConstraint);
+
+  const response = await postContinuation({ ...context, plan: withConstraint }, {
+    expectedPlanVersion: removedConstraint.version,
+  });
+  assert.equal(response.status, 409);
+  assert.deepEqual(await response.json(), { error: 'STORY_FLOW_PLAN_DIGEST_STALE' });
 });
 
 test('continuation endpoint exposes refusal diagnostics for an unconfirmed Story binding', async (t) => {

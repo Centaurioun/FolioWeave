@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { Express } from 'express';
 import test from 'node:test';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { digestIssueCompositionProposal } from '../packages/contracts/src/index.ts';
 import { UNASSIGNED_ARCHETYPE_ID } from '../packages/issue-planner/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createAppServer } from '../server.ts';
@@ -25,7 +26,7 @@ async function makeContext(t: test.TestContext) {
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   t.after(async () => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())));
-  return { baseUrl: `http://127.0.0.1:${address.port}`, project, repository, idml, article: docx.article };
+  return { baseUrl: `http://127.0.0.1:${address.port}`, project, repository, repositoryRoot: path.join(root, 'projects'), idml, article: docx.article };
 }
 
 async function request(baseUrl: string, method: 'POST' | 'PATCH' | 'GET', route: string, body?: unknown) {
@@ -38,8 +39,8 @@ async function request(baseUrl: string, method: 'POST' | 'PATCH' | 'GET', route:
 }
 
 test('issue-plan API persists explicit section constraints through create, partial update, GET, and export', async (t) => {
-  const { baseUrl, project, idml, article } = await makeContext(t);
-  const sectionConstraints = [{ sectionId: 'section-a', sectionLabel: 'Dosya', sectionRole: 'dossier', orderIndex: 0, locked: false, startPageParity: 'any' }];
+  const { baseUrl, project, idml, article, repositoryRoot } = await makeContext(t);
+  const sectionConstraints = [{ sectionId: 'section-a', sectionLabel: 'Dosya', sectionRole: 'dossier', orderIndex: 0, locked: false, startPageParity: 'any' as const, lockedStartPage: 17, fixedPageCount: 4, minPageBudget: 2, maxPageBudget: 6 }];
   const story = idml.idmlReport!.stories.find((candidate) => candidate.isActive)!;
   const articleItem = {
     articleId: article!.articleId,
@@ -81,6 +82,37 @@ test('issue-plan API persists explicit section constraints through create, parti
   const exported = await request(baseUrl, 'GET', '/api/issue-plans/section-plan-api/export');
   assert.equal(exported.response.status, 200);
   assert.deepEqual(exported.json.issuePlan.sectionConstraints, sectionConstraints);
+
+  const beforeRemoval = await digestIssueCompositionProposal(read.json.plan);
+  const previousVersion = read.json.plan.version as number;
+  const removed = await request(baseUrl, 'PATCH', '/api/issue-plans/section-plan-api', {
+    expectedVersion: previousVersion,
+    sectionConstraints: [{ sectionId: 'section-a', sectionLabel: 'Dosya', sectionRole: 'dossier', orderIndex: 0, locked: false, startPageParity: 'any' }],
+  });
+  assert.equal(removed.response.status, 200, JSON.stringify(removed.json));
+  assert.equal(removed.json.plan.version, previousVersion + 1);
+  assert.notEqual(await digestIssueCompositionProposal(removed.json.plan), beforeRemoval);
+  assert.deepEqual(removed.json.plan.articles[0], read.json.plan.articles[0]);
+
+  const afterRemoval = await request(baseUrl, 'GET', '/api/issue-plans/section-plan-api');
+  assert.equal(afterRemoval.response.status, 200);
+  for (const field of ['lockedStartPage', 'fixedPageCount', 'minPageBudget', 'maxPageBudget']) {
+    assert.equal(Object.hasOwn(afterRemoval.json.plan.sectionConstraints[0], field), false, `${field} must be absent in GET`);
+    assert.equal(Object.hasOwn(removed.json.plan.sectionConstraints[0], field), false, `${field} must be absent in PATCH response`);
+  }
+  const exportAfterRemoval = await request(baseUrl, 'GET', '/api/issue-plans/section-plan-api/export');
+  assert.equal(exportAfterRemoval.response.status, 200);
+  assert.equal(Object.hasOwn(exportAfterRemoval.json.issuePlan.sectionConstraints[0], 'lockedStartPage'), false);
+  assert.equal(Object.hasOwn(exportAfterRemoval.json.issuePlan.sectionConstraints[0], 'fixedPageCount'), false);
+  assert.equal(Object.hasOwn(exportAfterRemoval.json.issuePlan.sectionConstraints[0], 'minPageBudget'), false);
+  assert.equal(Object.hasOwn(exportAfterRemoval.json.issuePlan.sectionConstraints[0], 'maxPageBudget'), false);
+  const reopened = new ProjectRepository(repositoryRoot);
+  await reopened.ensureInitialized();
+  for (const field of ['lockedStartPage', 'fixedPageCount', 'minPageBudget', 'maxPageBudget']) {
+    assert.equal(Object.hasOwn(reopened.getIssuePlan('section-plan-api')!.sectionConstraints![0]!, field), false, `${field} must remain absent after repository restart`);
+  }
+  const stale = await request(baseUrl, 'PATCH', '/api/issue-plans/section-plan-api', { expectedVersion: previousVersion, issueTitle: 'Stale attempt' });
+  assert.equal(stale.response.status, 409);
 });
 
 test('issue-plan API rejects unknown fields instead of silently dropping editorial data', async (t) => {

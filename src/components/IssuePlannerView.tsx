@@ -191,6 +191,22 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     ));
   };
 
+  const updateOptionalSectionNumber = (
+    sectionId: string,
+    field: 'lockedStartPage' | 'fixedPageCount' | 'minPageBudget' | 'maxPageBudget',
+    value: string
+  ) => {
+    if (isBusy || isSaving || sectionConstraints.find((section) => section.sectionId === sectionId)?.locked) return;
+    setSectionConstraintsTouched(true);
+    setSectionConstraints((previous) => previous.map((section) => {
+      if (section.sectionId !== sectionId || section.locked) return section;
+      const next = { ...section };
+      if (value === '') delete next[field];
+      else next[field] = Number(value);
+      return next;
+    }));
+  };
+
   const handleArticleSectionChange = (index: number, sectionId: string) => {
     const destination = sectionConstraints.find((section) => section.sectionId === sectionId);
     const currentId = items[index].sectionId;
@@ -491,9 +507,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                   </label>
                   <label className="text-[11px] font-medium text-[#57534E]">Sabit başlangıç sayfası
                     <input type="number" min="1" max={targetPageBudget} value={section.lockedStartPage ?? ''} disabled={section.locked || isBusy || isSaving} onChange={(event) => {
-                      const value = event.target.value;
-                      const { lockedStartPage: _old, ...rest } = section;
-                      updateSection(section.sectionId, value ? { lockedStartPage: Number(value) } : rest);
+                      updateOptionalSectionNumber(section.sectionId, 'lockedStartPage', event.target.value);
                     }} className="mt-1 w-full rounded border border-[#D6CEBE] bg-white px-2 py-1.5 text-xs text-[#1C1917] disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]" />
                   </label>
                   <label className="text-[11px] font-medium text-[#57534E]">Başlangıç yüzü
@@ -508,9 +522,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                   ] as const).map(([field, label]) => (
                     <label key={field} className="text-[11px] font-medium text-[#57534E]">{label}
                       <input type="number" min="1" value={section[field] ?? ''} disabled={section.locked || isBusy || isSaving} onChange={(event) => {
-                        const value = event.target.value;
-                        const { [field]: _old, ...rest } = section;
-                        updateSection(section.sectionId, value ? { [field]: Number(value) } : rest);
+                        updateOptionalSectionNumber(section.sectionId, field, event.target.value);
                       }} className="mt-1 w-full rounded border border-[#D6CEBE] bg-white px-2 py-1.5 text-xs text-[#1C1917] disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]" />
                     </label>
                   ))}
