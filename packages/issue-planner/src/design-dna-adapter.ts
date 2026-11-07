@@ -242,34 +242,66 @@ export class LiveDesignDnaAdapter implements DesignDnaProvider {
         });
       }
 
-      const recommendations: DesignDnaRecommendation[] = raw.candidates
-        .filter((c) => c.provenance.reviewLifecycleStatus !== 'rejected')
-        .map((c) => {
-          const arch = this.getArchetype(c.archetypeId);
-          return {
-            archetypeId: c.archetypeId,
-            label: c.label,
-            pageCount: Math.max(1, Math.min(16, arch?.pageCount ?? 2)),
-            heuristicAffinityScore: Number(Math.max(0, Math.min(1, c.overallScore)).toFixed(3)),
-            sourceIssueId: c.provenance.issueId,
-            ...(c.provenance.sourceSha256 && /^[0-9a-f]{64}$/i.test(c.provenance.sourceSha256)
-              ? { sourceSha256: c.provenance.sourceSha256 }
-              : {}),
-            designEraId: arch?.designEraId ?? eraId,
-            reviewLifecycleStatus: c.provenance.reviewLifecycleStatus,
-            ...(arch?.supportCount !== undefined ? { supportCount: arch.supportCount } : {}),
-            factorRationales: [
-              `Sezgisel yapısal uyum skoru: ${Number(c.overallScore.toFixed(3))} (kalibre edilmiş InDesign ölçümü değildir).`,
-            ],
-          };
+      const queryDiagnostics: DesignDnaDiagnosticReason[] = [...(raw.diagnosticReasons ?? [])];
+      const recommendations: DesignDnaRecommendation[] = [];
+      for (const candidate of raw.candidates) {
+        const arch = this.getArchetype(candidate.archetypeId);
+        if (!arch) {
+          queryDiagnostics.push({
+            code: 'MISSING_OR_UNSUPPORTED_ARCHETYPE',
+            message: `"${candidate.archetypeId}" sorgu adayı için Design DNA kütüphanesinde kaynak arketip kaydı bulunamadı.`,
+            candidateArchetypeId: candidate.archetypeId,
+          });
+          continue;
+        }
+        if (arch.designEraId !== eraId) {
+          queryDiagnostics.push({
+            code: 'CROSS_ERA_CONTAMINATION_PREVENTED',
+            message: `"${candidate.archetypeId}" arketipi "${arch.designEraId}" dönemine ait; hedef "${eraId}" dönemi için kullanılamaz.`,
+            candidateArchetypeId: candidate.archetypeId,
+          });
+          continue;
+        }
+        if (
+          arch.provenance.reviewLifecycleStatus === 'rejected' ||
+          arch.status === 'rejected' ||
+          candidate.provenance.reviewLifecycleStatus === 'rejected'
+        ) {
+          continue;
+        }
+        if (!Number.isInteger(arch.pageCount) || arch.pageCount < 1 || arch.pageCount > 16) {
+          queryDiagnostics.push({
+            code: 'INVALID_ARCHETYPE_MEASUREMENT',
+            message: `"${candidate.archetypeId}" arketipinin kayıtlı sayfa sayısı geçersiz; öneri oluşturulmadı.`,
+            candidateArchetypeId: candidate.archetypeId,
+          });
+          continue;
+        }
+        recommendations.push({
+          archetypeId: arch.archetypeId,
+          label: arch.label,
+          pageCount: arch.pageCount,
+          heuristicAffinityScore: Number(Math.max(0, Math.min(1, candidate.overallScore)).toFixed(3)),
+          sourceIssueId: arch.provenance.issueId,
+          ...(arch.provenance.sourceSha256 && /^[0-9a-f]{64}$/i.test(arch.provenance.sourceSha256)
+            ? { sourceSha256: arch.provenance.sourceSha256 }
+            : {}),
+          designEraId: arch.designEraId,
+          reviewLifecycleStatus: arch.provenance.reviewLifecycleStatus,
+          ...(arch.supportCount !== undefined ? { supportCount: arch.supportCount } : {}),
+          factorRationales: [
+            `Sezgisel yapısal uyum skoru: ${Number(candidate.overallScore.toFixed(3))} (kalibre edilmiş InDesign ölçümü değildir).`,
+          ],
         });
+      }
 
       return DesignDnaRetrievalResultSchema.parse({
         status: recommendations.length > 0 ? 'matched' : 'no-match',
         targetDesignEraId: eraId,
         recommendations,
-        diagnosticReasons:
-          recommendations.length > 0
+        diagnosticReasons: queryDiagnostics.length > 0
+          ? queryDiagnostics
+          : recommendations.length > 0
             ? []
             : [{ code: 'NO_ARCHETYPES_IN_ERA', message: 'Uygun aday kalmadı.' }],
       });
