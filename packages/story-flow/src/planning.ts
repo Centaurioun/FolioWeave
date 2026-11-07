@@ -45,6 +45,120 @@ const unknownMeasurements = [
   'Font and glyph metrics', 'InDesign composition/reflow', 'Actual overset', 'Native frame capacity',
 ];
 
+function scheduleConsistencyIssues(plan: VersionedIssuePlan, result: WholeIssuePlanningResult): string[] {
+  const issues: string[] = [];
+  const plannedById = new Map<string, VersionedIssuePlan['articles'][number]>();
+  for (const planned of plan.articles) {
+    if (plannedById.has(planned.articleId)) issues.push(`Issue plan repeats article ${planned.articleId}.`);
+    plannedById.set(planned.articleId, planned);
+  }
+
+  const placementById = new Map<string, WholeIssuePlanningResult['placements'][number]>();
+  const groups = new Map<string, WholeIssuePlanningResult['placements']>();
+  for (const placement of result.placements) {
+    const planned = plannedById.get(placement.articleId);
+    if (placementById.has(placement.articleId)) issues.push(`Schedule repeats placement for ${placement.articleId}.`);
+    placementById.set(placement.articleId, placement);
+    if (!planned) {
+      issues.push(`Schedule placement ${placement.articleId} is absent from the current issue plan.`);
+      continue;
+    }
+    if (placement.position !== planned.position) issues.push(`Placement order for ${placement.articleId} differs from the current issue plan.`);
+    if (placement.sectionLabel !== planned.sectionLabel) issues.push(`Section assignment for ${placement.articleId} differs from the current issue plan.`);
+    if (placement.locked !== planned.locked) issues.push(`Lock state for ${placement.articleId} differs from the current issue plan.`);
+    if (placement.archetypeCandidates.length !== planned.archetypeCandidates.length ||
+        placement.archetypeCandidates.some((candidate, index) => candidate !== planned.archetypeCandidates[index])) {
+      issues.push(`Archetype candidates for ${placement.articleId} differ from the current issue plan.`);
+    }
+    const range = (value: { min: number; max: number; source: string }) => `${value.min}:${value.max}:${value.source}`;
+    if (range(placement.estimatedPages) !== range(planned.estimatedPages)) {
+      issues.push(`Scheduled heuristic page range for ${placement.articleId} differs between plan and placement.`);
+    }
+    // pageFitRecord is the content-fit estimate; the scheduled range can legitimately
+    // be replaced by an explicit fixedPageCount constraint in the existing optimizer.
+    if (placement.endPageMin - placement.startPageMin + 1 !== placement.estimatedPages.min ||
+        placement.endPageMax - placement.startPageMax + 1 !== placement.estimatedPages.max ||
+        placement.startPageMax < placement.startPageMin || placement.endPageMax < placement.endPageMin) {
+      issues.push(`Scheduled page intervals for ${placement.articleId} disagree with its heuristic range.`);
+    }
+    const sectionPlacements = groups.get(placement.sectionId) ?? [];
+    sectionPlacements.push(placement);
+    groups.set(placement.sectionId, sectionPlacements);
+  }
+  for (const planned of plan.articles) {
+    if (!placementById.has(planned.articleId)) issues.push(`Current issue-plan article ${planned.articleId} has no scheduled placement.`);
+  }
+  if (result.placements.length !== plan.articles.length) issues.push('Schedule placement count differs from the current issue plan.');
+  for (let index = 1; index < result.placements.length; index++) {
+    const previous = result.placements[index - 1];
+    const current = result.placements[index];
+    if (current.startPageMin <= previous.endPageMin || current.startPageMax <= previous.endPageMax) {
+      issues.push(`Schedule page intervals overlap or reverse between ${previous.articleId} and ${current.articleId}.`);
+    }
+  }
+
+  const sectionsById = new Map<string, WholeIssuePlanningResult['sections'][number]>();
+  for (const section of result.sections) {
+    if (sectionsById.has(section.sectionId)) issues.push(`Section summary repeats ${section.sectionId}.`);
+    sectionsById.set(section.sectionId, section);
+  }
+  if (sectionsById.size !== groups.size) issues.push('Section summaries do not cover exactly the scheduled section groups.');
+  const sectionOrder = [...groups.keys()];
+  if (result.sections.length !== sectionOrder.length || result.sections.some((section, index) => section.sectionId !== sectionOrder[index])) {
+    issues.push('Section summary order differs from the first-occurrence order in scheduled placements.');
+  }
+  for (const [sectionId, placements] of groups) {
+    const section = sectionsById.get(sectionId);
+    if (!section) {
+      issues.push(`Section ${sectionId} has placements but no summary.`);
+      continue;
+    }
+    const first = placements[0];
+    const last = placements[placements.length - 1];
+    const minPages = placements.reduce((sum, placement) => sum + placement.estimatedPages.min, 0);
+    const maxPages = placements.reduce((sum, placement) => sum + placement.estimatedPages.max, 0);
+    const effectiveMin = Math.max(minPages, section.fixedPageCount ?? 0);
+    const effectiveMax = Math.max(maxPages, section.fixedPageCount ?? 0);
+    const expectedEndMin = first.startPageMin + effectiveMin - 1;
+    const expectedEndMax = Math.max(last.endPageMax, first.startPageMax + effectiveMax - 1);
+    if (section.sectionLabel !== first.sectionLabel || section.sectionRole !== first.sectionRole ||
+        placements.some((placement) => placement.sectionLabel !== section.sectionLabel || placement.sectionRole !== section.sectionRole)) {
+      issues.push(`Section ${sectionId} identity conflicts with its placements.`);
+    }
+    if (section.articleIds.length !== placements.length || section.articleIds.some((articleId, index) => articleId !== placements[index].articleId)) {
+      issues.push(`Section ${sectionId} article membership/order conflicts with its placements.`);
+    }
+    if (section.startPageMin !== first.startPageMin || section.startPageMax !== first.startPageMax ||
+        section.endPageMin !== expectedEndMin || section.endPageMax !== expectedEndMax ||
+        section.estimatedMinPages !== effectiveMin || section.estimatedMaxPages !== effectiveMax ||
+        section.parityPaddingPages !== placements.reduce((sum, placement) => sum + placement.parityPaddingBeforeMin, 0)) {
+      issues.push(`Section ${sectionId} page summary conflicts with its placements.`);
+    }
+    if ((section.minPageBudget !== undefined && section.estimatedMinPages < section.minPageBudget) ||
+        (section.maxPageBudget !== undefined && section.estimatedMaxPages > section.maxPageBudget) ||
+        (section.minPageBudget !== undefined && section.maxPageBudget !== undefined && section.minPageBudget > section.maxPageBudget)) {
+      issues.push(`Section ${sectionId} page range conflicts with its reported page-budget constraints.`);
+    }
+    if ((section.lockedStartPage !== undefined && section.lockedStartPage !== first.startPageMin) ||
+        (section.startPageParity === 'recto' && first.startPageMin % 2 !== 1) ||
+        (section.startPageParity === 'verso' && first.startPageMin % 2 !== 0)) {
+      issues.push(`Section ${sectionId} start-page lock/parity conflicts with its first placement.`);
+    }
+  }
+
+  const totalMinPages = result.sections.reduce((maximum, section) => Math.max(maximum, section.endPageMin), 0);
+  const totalMaxPages = result.sections.reduce((maximum, section) => Math.max(maximum, section.endPageMax), 0);
+  const totalParityPadding = result.placements.reduce((sum, placement) => sum + placement.parityPaddingBeforeMin, 0);
+  const budget = result.budgetReport;
+  if (budget.targetPageBudget !== plan.targetPageBudget || budget.totalMinPages !== totalMinPages ||
+      budget.totalMaxPages !== totalMaxPages || budget.totalParityPaddingPages !== totalParityPadding ||
+      budget.remainingMinBudgetPages !== plan.targetPageBudget - totalMinPages ||
+      budget.remainingMaxBudgetPages !== plan.targetPageBudget - totalMaxPages) {
+    issues.push('Whole-issue budget totals do not reconcile with the validated placement and section schedule.');
+  }
+  return issues;
+}
+
 function mergeSectionConstraints(
   existing: IssueSectionConstraint,
   incoming: IssueSectionConstraint,
@@ -107,6 +221,8 @@ export async function planStoryContinuation(input: StoryContinuationPlanningInpu
       ...(summary.lockedStartPage !== undefined ? { lockedStartPage: summary.lockedStartPage } : {}),
       startPageParity: summary.startPageParity,
       ...(summary.fixedPageCount !== undefined ? { fixedPageCount: summary.fixedPageCount } : {}),
+      ...(summary.minPageBudget !== undefined ? { minPageBudget: summary.minPageBudget } : {}),
+      ...(summary.maxPageBudget !== undefined ? { maxPageBudget: summary.maxPageBudget } : {}),
     });
   }
   for (const constraint of suppliedSectionConstraints) {
@@ -139,6 +255,18 @@ export async function planStoryContinuation(input: StoryContinuationPlanningInpu
   if (input.expectedPlanDigest !== sourcePlanDigest) fail('plan-digest-mismatch', 'The current issue-plan content differs from the expected proposal source.');
   if (wholeIssueResult && (wholeIssueResult.plan.planId !== plan.planId || wholeIssueResult.plan.version !== plan.version)) {
     fail('stale-plan-version', 'The whole-issue schedule does not match the supplied issue plan identity/version.');
+  }
+  if (wholeIssueResult) {
+    const scheduledPlanDigest = await digestIssueCompositionProposal(wholeIssueResult.plan);
+    if (scheduledPlanDigest !== sourcePlanDigest) {
+      fail('whole-issue-schedule-mismatch', 'The embedded schedule plan content differs from the current issue plan. Recompute the whole-issue schedule.');
+    }
+    for (const issue of scheduleConsistencyIssues(plan, wholeIssueResult)) {
+      fail('whole-issue-schedule-mismatch', `${issue} Recompute the whole-issue schedule.`);
+    }
+    if (!wholeIssueResult.budgetReport.valid || !wholeIssueResult.budgetReport.feasible) {
+      fail('optimizer-infeasible', 'The supplied whole-issue schedule is already invalid or infeasible; resolve its constraints before proposing continuation.');
+    }
   }
   if (!/^[a-f0-9]{64}$/i.test(report.sha256) || input.expectedSourceIdmlSha256 !== report.sha256) fail('source-hash-mismatch', 'The current IDML SHA-256 is invalid or differs from the proposal source identity.');
   if (!/^[a-f0-9]{64}$/i.test(article.sourceSha256) || input.expectedArticleSha256 !== article.sourceSha256) fail('article-hash-mismatch', 'The current article source SHA-256 is invalid or differs from the proposal identity.');

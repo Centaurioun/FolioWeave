@@ -2579,6 +2579,8 @@ export const PlannedSectionSummarySchema = z.object({
   locked: z.boolean(),
   lockedStartPage: z.number().int().positive().optional(),
   fixedPageCount: z.number().int().positive().optional(),
+  minPageBudget: z.number().int().positive().optional(),
+  maxPageBudget: z.number().int().positive().optional(),
   startPageParity: SectionStartPageParitySchema,
 });
 export type PlannedSectionSummary = z.infer<typeof PlannedSectionSummarySchema>;
@@ -2723,7 +2725,7 @@ export const StoryContinuationDiagnosticSchema = z.object({
     'stale-plan-version', 'source-hash-mismatch', 'article-not-in-plan', 'unconfirmed-story-binding',
     'article-hash-mismatch', 'story-binding-mismatch', 'plan-digest-mismatch',
     'unsupported-docx-content', 'story-flow-not-verified', 'locked-article', 'locked-section',
-    'page-budget-exhausted', 'section-budget-exceeded', 'whole-issue-schedule-required', 'section-constraint-conflict', 'optimizer-infeasible',
+    'page-budget-exhausted', 'section-budget-exceeded', 'whole-issue-schedule-required', 'whole-issue-schedule-mismatch', 'section-constraint-conflict', 'optimizer-infeasible',
   ]),
   message: z.string().min(1),
 });

@@ -31,10 +31,12 @@ function resolveFramePage(frame: IdmlTextFrameRecord, report: IdmlInspectionRepo
 function geometryStatus(frames: readonly IdmlTextFrameRecord[]): 'available' | 'approximate' | 'ambiguous' | 'unsupported' | 'unavailable' {
   if (frames.some((frame) => frame.geometry?.geometryResolution === 'unsupported')) return 'unsupported';
   if (frames.some((frame) => frame.geometry?.geometryResolution === 'ambiguous' || frame.resolutionConfidence === 'ambiguous')) return 'ambiguous';
+  const hasUsableCoordinates = (frame: IdmlTextFrameRecord) => Boolean(
+    frame.bounds || frame.rawBounds || frame.worldBounds || (frame.geometry?.polygon && frame.geometry.polygon.length >= 3),
+  );
+  if (frames.length === 0 || frames.some((frame) => !hasUsableCoordinates(frame))) return 'unavailable';
   if (frames.some((frame) => frame.resolutionConfidence === 'nested-group-approximate')) return 'approximate';
-  return frames.length > 0 && frames.every((frame) => Boolean(frame.bounds || frame.rawBounds || frame.worldBounds || frame.geometry?.geometryResolution === 'resolved'))
-    ? 'available'
-    : 'unavailable';
+  return 'available';
 }
 
 /**

@@ -88,6 +88,7 @@ async function continuationInput(
     expectedTargetStoryId?: string;
     wholeIssueResult?: Parameters<typeof planStoryContinuation>[0]['wholeIssueResult'];
     sectionConstraints?: Parameters<typeof planStoryContinuation>[0]['sectionConstraints'];
+    lockedArticles?: Parameters<typeof planStoryContinuation>[0]['lockedArticles'];
   } = {}
 ) {
   const sourceArticle = overrides.article ?? article();
@@ -103,6 +104,7 @@ async function continuationInput(
     expectedTargetStoryId: overrides.expectedTargetStoryId ?? sourcePlan.articles.find((item) => item.articleId === sourceArticle.articleId)?.targetStoryId ?? '',
     ...(overrides.wholeIssueResult ? { wholeIssueResult: overrides.wholeIssueResult } : {}),
     ...(overrides.sectionConstraints ? { sectionConstraints: overrides.sectionConstraints } : {}),
+    ...(overrides.lockedArticles ? { lockedArticles: overrides.lockedArticles } : {}),
   };
 }
 
@@ -205,6 +207,31 @@ test('Story Flow reports unavailable and unsupported geometry without inventing 
   const unavailableFlow = analyzeStoryFlows(unavailable)[0];
   assert.equal(unavailableFlow.status, 'verified-structural-chain');
   assert.equal(unavailableFlow.geometryEvidenceStatus, 'unavailable');
+
+  const resolvedWithoutCoordinates = await threadedReport();
+  for (const frame of resolvedWithoutCoordinates.textFrames) {
+    frame.bounds = null;
+    frame.rawBounds = null;
+    frame.worldBounds = null;
+    frame.geometry = { version: '1.0.0', coordinateFrame: 'spread-world', geometryResolution: 'resolved' };
+  }
+  const metadataOnlyFlow = analyzeStoryFlows(resolvedWithoutCoordinates)[0];
+  assert.equal(metadataOnlyFlow.status, 'verified-structural-chain');
+  assert.equal(metadataOnlyFlow.geometryEvidenceStatus, 'unavailable');
+
+  const polygonGeometry = await threadedReport();
+  for (const frame of polygonGeometry.textFrames) {
+    frame.bounds = null;
+    frame.rawBounds = null;
+    frame.worldBounds = null;
+    frame.geometry = {
+      version: '1.0.0',
+      coordinateFrame: 'spread-world',
+      geometryResolution: 'resolved',
+      polygon: [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 10 }, { x: 0, y: 10 }],
+    };
+  }
+  assert.equal(analyzeStoryFlows(polygonGeometry)[0].geometryEvidenceStatus, 'available');
 
   const unsupported = await threadedReport();
   unsupported.textFrames[1].geometry = { version: '1.0.0', coordinateFrame: 'spread-world', geometryResolution: 'unsupported' };
@@ -410,4 +437,122 @@ test('continuation planning passes the hypothetical page through the existing wh
   }));
   assert.equal(cannotWeakenLock.status, 'refused');
   assert.ok(cannotWeakenLock.diagnostics.some((item) => item.code === 'locked-section'));
+});
+
+test('continuation planning rejects a schedule whose plan identity matches but placement ranges are stale', async () => {
+  const report = await threadedReport();
+  const sourceArticle = article();
+  const wholeIssue = planWholeIssue({
+    planId: 'plan-1', projectId: 'project-1', publicationId: 'publication-1',
+    issueTitle: 'Test issue', issueNumber: '1', targetPageBudget: 10,
+    articles: [sourceArticle], version: 2, updatedAt: '2026-11-07T00:00:00.000Z',
+    knownArticleIds: new Set([sourceArticle.articleId]),
+  });
+  const plan = {
+    ...wholeIssue.plan,
+    articles: [{ ...wholeIssue.plan.articles[0], targetIssueFileId: report.fileId, targetStoryId: 'u500', bindingStatus: 'confirmed' as const,
+      estimatedPages: { ...wholeIssue.plan.articles[0].estimatedPages, max: wholeIssue.plan.articles[0].estimatedPages.max + 4 } }],
+  };
+  const result = await planStoryContinuation(await continuationInput(report, {
+    article: sourceArticle,
+    plan,
+    wholeIssueResult: { ...wholeIssue, plan },
+  }));
+
+  assert.equal(result.status, 'refused');
+  assert.deepEqual(result.alternatives, []);
+  assert.ok(result.diagnostics.some((item) => item.code === 'whole-issue-schedule-mismatch'));
+
+  const staleEmbeddedPlan = { ...wholeIssue, plan: wholeIssue.plan };
+  const stalePlanResult = await planStoryContinuation(await continuationInput(report, {
+    article: sourceArticle,
+    plan,
+    wholeIssueResult: staleEmbeddedPlan,
+  }));
+  assert.equal(stalePlanResult.status, 'refused');
+  assert.ok(stalePlanResult.diagnostics.some((item) => item.code === 'whole-issue-schedule-mismatch'));
+
+  const corruptions: Array<[string, (schedule: typeof wholeIssue) => void]> = [
+    ['duplicate placement', (schedule) => schedule.placements.push({ ...schedule.placements[0] })],
+    ['missing placement', (schedule) => { schedule.placements.pop(); }],
+    ['foreign placement', (schedule) => { schedule.placements[0].articleId = 'another-article'; }],
+    ['section assignment', (schedule) => { schedule.placements[0].sectionLabel = 'Other'; }],
+    ['page interval', (schedule) => { schedule.placements[0].endPageMax += 1; }],
+    ['locked position', (schedule) => { schedule.placements[0].position += 1; }],
+    ['lock state', (schedule) => { schedule.placements[0].locked = !schedule.placements[0].locked; }],
+    ['section membership/order', (schedule) => { schedule.sections[0].articleIds = []; }],
+    ['section page summary', (schedule) => { schedule.sections[0].estimatedMaxPages += 1; }],
+    ['section start lock', (schedule) => { schedule.sections[0].lockedStartPage = schedule.sections[0].startPageMin + 1; }],
+    ['section start parity', (schedule) => { schedule.sections[0].startPageParity = schedule.sections[0].startPageMin % 2 === 1 ? 'verso' : 'recto'; }],
+    ['budget total', (schedule) => {
+      schedule.budgetReport.totalMaxPages += 1;
+      schedule.budgetReport.remainingMaxBudgetPages -= 1;
+    }],
+  ];
+  for (const [label, corrupt] of corruptions) {
+    const inconsistent = structuredClone(wholeIssue);
+    corrupt(inconsistent);
+    const rejected = await planStoryContinuation(await continuationInput(report, {
+      article: sourceArticle,
+      plan: wholeIssue.plan,
+      wholeIssueResult: inconsistent,
+    }));
+    assert.equal(rejected.status, 'refused', `${label} should be refused`);
+    assert.ok(rejected.diagnostics.some((item) => item.code === 'whole-issue-schedule-mismatch'), `${label} should give a schedule diagnostic`);
+  }
+
+  const fixedPageSchedule = planWholeIssue({
+    planId: 'plan-fixed-pages', projectId: 'project-1', publicationId: 'publication-1',
+    issueTitle: 'Fixed pages', issueNumber: '3', targetPageBudget: 10,
+    articles: [sourceArticle], version: 4, updatedAt: '2026-11-07T00:00:00.000Z',
+    knownArticleIds: new Set([sourceArticle.articleId]),
+    lockedArticles: [{ articleId: sourceArticle.articleId, fixedPageCount: 5 }],
+  });
+  const fixedPlan = {
+    ...fixedPageSchedule.plan,
+    articles: [{ ...fixedPageSchedule.plan.articles[0], targetIssueFileId: report.fileId, targetStoryId: 'u500', bindingStatus: 'confirmed' as const }],
+  };
+  assert.notDeepEqual(fixedPageSchedule.placements[0].estimatedPages, fixedPageSchedule.placements[0].pageFitRecord.estimatedPages);
+  const fixedResult = await planStoryContinuation(await continuationInput(report, {
+    article: sourceArticle,
+    plan: fixedPlan,
+    wholeIssueResult: { ...fixedPageSchedule, plan: fixedPlan },
+    lockedArticles: [{ articleId: sourceArticle.articleId, fixedPageCount: 5 }],
+  }));
+  assert.equal(fixedResult.status, 'refused');
+  assert.ok(fixedResult.diagnostics.some((item) => item.code === 'locked-article'));
+  assert.ok(!fixedResult.diagnostics.some((item) => item.code === 'whole-issue-schedule-mismatch'));
+});
+
+test('continuation planning retains whole-issue section page budgets when caller omits duplicate constraints', async () => {
+  const report = await threadedReport();
+  const sourceArticle = article();
+  const baseline = planWholeIssue({
+    planId: 'plan-section-budget-base', projectId: 'project-1', publicationId: 'publication-1',
+    issueTitle: 'Section budget', issueNumber: '4', targetPageBudget: 10,
+    articles: [sourceArticle], version: 5, updatedAt: '2026-11-07T00:00:00.000Z',
+    knownArticleIds: new Set([sourceArticle.articleId]),
+  });
+  const section = baseline.sections[0];
+  const capped = planWholeIssue({
+    planId: 'plan-section-budget', projectId: 'project-1', publicationId: 'publication-1',
+    issueTitle: 'Section budget', issueNumber: '4', targetPageBudget: 10,
+    articles: [sourceArticle], version: 5, updatedAt: '2026-11-07T00:00:00.000Z',
+    knownArticleIds: new Set([sourceArticle.articleId]),
+    sectionConstraints: [{ sectionId: section.sectionId, sectionLabel: section.sectionLabel, maxPageBudget: section.estimatedMaxPages }],
+  });
+  assert.equal(capped.budgetReport.feasible, true);
+  assert.equal(capped.sections[0].maxPageBudget, section.estimatedMaxPages);
+
+  const plan = {
+    ...capped.plan,
+    articles: [{ ...capped.plan.articles[0], targetIssueFileId: report.fileId, targetStoryId: 'u500', bindingStatus: 'confirmed' as const }],
+  };
+  const result = await planStoryContinuation(await continuationInput(report, {
+    article: sourceArticle,
+    plan,
+    wholeIssueResult: { ...capped, plan },
+  }));
+  assert.equal(result.status, 'refused');
+  assert.ok(result.diagnostics.some((item) => item.code === 'section-budget-exceeded'));
 });
