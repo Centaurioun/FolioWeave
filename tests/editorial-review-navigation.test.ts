@@ -106,6 +106,7 @@ test('issue-plan navigation appears only for an existing Story and spread target
   const props = { plan, articles: [], archetypes: [], idmlReports: { 'synthetic-idml': report('frame-syn') }, onSavePlan: async () => ({ warnings: [] }), onOpenLayoutSelection: () => {}, isBusy: false };
   const mapped = renderToStaticMarkup(React.createElement(IssuePlannerView, props));
   assert.match(mapped, /Öykü akışını ve Story hedefini mizanpajda incele/);
+  assert.match(mapped, /aria-label="Öykü akışını ve Story hedefini mizanpajda incele: article-syn"/);
   const unsafeReport = report('frame-syn');
   unsafeReport.stories[0] = { ...unsafeReport.stories[0], isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only', referencedByFrameIds: [], referencedOnSpreadIds: [] };
   const unsupported = renderToStaticMarkup(React.createElement(IssuePlannerView, { ...props, idmlReports: { 'synthetic-idml': unsafeReport } }));

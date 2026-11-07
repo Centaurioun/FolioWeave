@@ -188,7 +188,7 @@ test('navigates QC findings and issue-plan targets to current layout selections'
   await page.getByLabel(projectSelect).selectOption({ label: 'Mizan & Bellek — Sayı 49 Hazırlık (ÖRNEK VERİ)' });
   await openSection(page, /Sayı Planlayıcı/);
   await expect(page.getByRole('heading', { name: /Sayı 49/ })).toBeVisible();
-  const route = page.getByRole('button', { name: /Story akışını incele/ });
+  const route = page.getByRole('button', { name: /Story hedefini mizanpajda incele/ });
   await expect(route.first()).toBeVisible();
   await route.first().click();
   await expect(page.getByRole('heading', { name: /Yapısal Forma Şeması/ })).toBeVisible();
@@ -222,7 +222,7 @@ test('composes a synthetic output, reports its status, and reopens the completed
   expect(bindingValue).toBeTruthy();
   await storyBinding.selectOption(bindingValue!);
   await page.getByLabel('Bu makalenin bu etkin Story bağlantısını onaylıyorum.').check();
-  const storyFlowRoute = page.getByRole('button', { name: /Story akışını incele/ });
+  const storyFlowRoute = page.getByRole('button', { name: /Story hedefini mizanpajda incele/ });
   await expect(storyFlowRoute.first()).toBeDisabled();
   await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
   await expect(page.getByText(/Sayı planı doğrulandı ve v\d+ olarak kaydedildi/)).toBeVisible();
