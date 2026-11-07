@@ -61,7 +61,7 @@
       "package": 2,
       "name": "Story Flow",
       "status": "PARTIAL",
-      "scope": "Existing foundations retained. Remaining Story Flow implementation/acceptance not started in this mission."
+      "scope": "This branch adds an offline structural graph analyzer and bounded hypothetical continuation proposals. PR acceptance is pending; native text-frame mutation, reflow and measured overset remain unobserved."
     },
     {
       "package": 3,
@@ -74,5 +74,39 @@
     "githubIssue": 46,
     "state": "OPEN",
     "acceptance": "BLOCKED-NOT-TESTED"
+  },
+  "goalEStoryFlowAssessment": {
+    "implementationBaseSha": "970350a2cddac625cd00db3eb684899b6c5467c0",
+    "branch": "codex/package2-story-flow-offline-20261107",
+    "items": [
+      {
+        "issue": 35,
+        "name": "Multi-frame/page Story Flow",
+        "offlineStatus": "IMPLEMENTED_PENDING_REVIEW",
+        "nativeAcceptance": "BLOCKED_NOT_OBSERVED",
+        "evidence": "Strict IDML-only graph results cover unique reciprocal chains, page/spread continuation, cycles, disconnections, dangling/cross-Story links, duplicates and ambiguous geometry."
+      },
+      {
+        "issue": 36,
+        "name": "Overflow continuation alternatives",
+        "offlineStatus": "PARTIAL_IMPLEMENTED_PENDING_REVIEW",
+        "nativeAcceptance": "BLOCKED_NOT_OBSERVED",
+        "evidence": "Bounded preserve-existing and hypothetical continuation-page proposals expose heuristic budget effects and require native verification; actual overset is unknown."
+      },
+      {
+        "issue": 37,
+        "name": "Alternative layout comparison",
+        "offlineStatus": "PARTIAL_IMPLEMENTED_PENDING_REVIEW",
+        "nativeAcceptance": "BLOCKED_NOT_OBSERVED",
+        "evidence": "Two deterministic structural alternatives are ranked with rationale; no optimality or measured typographic fit is claimed."
+      },
+      {
+        "issue": 38,
+        "name": "Whole-issue page rhythm",
+        "offlineStatus": "PARTIAL_IMPLEMENTED_PENDING_REVIEW",
+        "nativeAcceptance": "BLOCKED_NOT_OBSERVED",
+        "evidence": "Continuation capacity can be checked through the existing whole-issue budget optimizer and hard locks; application/UI integration is outside this offline package."
+      }
+    ]
   }
 }

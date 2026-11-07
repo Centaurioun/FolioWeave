@@ -227,6 +227,12 @@ export function computePlacementSchedule(
       ...(g.constraint?.fixedPageCount !== undefined
         ? { fixedPageCount: g.constraint.fixedPageCount }
         : {}),
+      ...(g.constraint?.minPageBudget !== undefined
+        ? { minPageBudget: g.constraint.minPageBudget }
+        : {}),
+      ...(g.constraint?.maxPageBudget !== undefined
+        ? { maxPageBudget: g.constraint.maxPageBudget }
+        : {}),
       startPageParity: g.constraint?.startPageParity ?? 'any',
     };
   });

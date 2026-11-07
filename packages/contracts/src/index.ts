@@ -338,6 +338,44 @@ export const IdmlInspectionReportSchema = z.object({
 
 export type IdmlInspectionReport = z.infer<typeof IdmlInspectionReportSchema>;
 
+export const StoryFlowStatusSchema = z.enum([
+  'verified-structural-chain',
+  'ambiguous-chain',
+  'disconnected-chain',
+  'cyclic-chain',
+  'unsupported-chain',
+]);
+export const StoryFlowDiagnosticSchema = z.object({
+  code: z.enum([
+    'ineligible-story', 'missing-story-frame', 'duplicate-frame-id', 'cross-story-link',
+    'missing-previous-frame', 'missing-next-frame', 'non-reciprocal-previous-link',
+    'non-reciprocal-next-link', 'multiple-heads', 'disconnected-components',
+    'cycle-detected', 'ambiguous-page-assignment', 'unsupported-page-assignment',
+    'page-assignment-unavailable', 'ambiguous-geometry', 'unsupported-geometry',
+  ]),
+  frameId: z.string().optional(),
+  relatedFrameId: z.string().optional(),
+  detail: z.string().min(1),
+});
+export const StoryFlowAnalysisSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  storyId: z.string().min(1),
+  sourceIdmlSha256: z.string().min(1),
+  status: StoryFlowStatusSchema,
+  observedFrameIds: z.array(z.string().min(1)),
+  orderedFrameIds: z.array(z.string().min(1)),
+  pageIds: z.array(z.string().min(1)),
+  spreadIds: z.array(z.string().min(1)),
+  pageAssignmentStatus: z.enum(['resolved', 'ambiguous', 'unsupported', 'unavailable']),
+  geometryEvidenceStatus: z.enum(['available', 'approximate', 'ambiguous', 'unsupported', 'unavailable']),
+  continuationType: z.enum(['single-page', 'intra-spread', 'cross-spread', 'unknown']),
+  diagnostics: z.array(StoryFlowDiagnosticSchema),
+  nativeLayoutVerified: z.literal(false),
+});
+export type StoryFlowStatus = z.infer<typeof StoryFlowStatusSchema>;
+export type StoryFlowDiagnostic = z.infer<typeof StoryFlowDiagnosticSchema>;
+export type StoryFlowAnalysis = z.infer<typeof StoryFlowAnalysisSchema>;
+
 // ---------------------------------------------------------------------------
 // 3. DOCX CONTENT MODEL CONTRACTS (Section 5.3 & 6.2)
 // ---------------------------------------------------------------------------
@@ -2541,6 +2579,8 @@ export const PlannedSectionSummarySchema = z.object({
   locked: z.boolean(),
   lockedStartPage: z.number().int().positive().optional(),
   fixedPageCount: z.number().int().positive().optional(),
+  minPageBudget: z.number().int().positive().optional(),
+  maxPageBudget: z.number().int().positive().optional(),
   startPageParity: SectionStartPageParitySchema,
 });
 export type PlannedSectionSummary = z.infer<typeof PlannedSectionSummarySchema>;
@@ -2634,3 +2674,72 @@ export const WholeIssuePlanningResultSchema = z.object({
   targetDesignEraId: z.string().optional(),
 });
 export type WholeIssuePlanningResult = z.infer<typeof WholeIssuePlanningResultSchema>;
+
+export const StoryContinuationAlternativeKindSchema = z.enum([
+  'preserve-existing-threading',
+  'review-required-continuation-page',
+]);
+export const StoryFlowFitEvidenceSchema = z.enum([
+  'measured', 'heuristic-unmeasured', 'unknown', 'requires-native-verification',
+]);
+export const StoryContinuationAlternativeSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  proposalId: z.string().regex(/^[0-9a-f]{64}$/),
+  rank: z.number().int().positive().max(2),
+  kind: StoryContinuationAlternativeKindSchema,
+  articleId: z.string().min(1),
+  sourceArticleSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  sourcePlanId: z.string().min(1),
+  sourcePlanVersion: z.number().int().positive(),
+  sourcePlanDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  sourceIdmlSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  targetStoryId: z.string().min(1),
+  observedStructure: z.object({
+    frameIds: z.array(z.string().min(1)),
+    pageIds: z.array(z.string().min(1)),
+    spreadIds: z.array(z.string().min(1)),
+    pageAssignmentStatus: z.enum(['resolved', 'ambiguous', 'unsupported', 'unavailable']),
+    geometryEvidenceStatus: z.enum(['available', 'approximate', 'ambiguous', 'unsupported', 'unavailable']),
+  }),
+  proposedStructure: z.object({
+    kind: z.enum(['preserve-observed', 'hypothetical-continuation']),
+    hypotheticalFrameSlots: z.array(z.string().min(1)),
+    hypotheticalPageSlots: z.array(z.string().min(1)),
+  }),
+  budgetImpact: z.object({
+    pageDelta: z.number().int().nonnegative(),
+    projectedTotalMaxPages: z.number().int().nonnegative(),
+    targetPageBudget: z.number().int().positive(),
+    fitsHeuristicMaximum: z.boolean(),
+  }),
+  fitEvidence: StoryFlowFitEvidenceSchema,
+  oversetRisk: HeuristicOversetRiskSchema,
+  constraints: z.array(z.string()),
+  unknownMeasurements: z.array(z.string().min(1)),
+  rationale: z.string().min(1),
+  humanReviewRequired: z.literal(true),
+  nativeVerificationRequired: z.boolean(),
+});
+export const StoryContinuationDiagnosticSchema = z.object({
+  code: z.enum([
+    'stale-plan-version', 'source-hash-mismatch', 'article-not-in-plan', 'unconfirmed-story-binding',
+    'article-hash-mismatch', 'story-binding-mismatch', 'plan-digest-mismatch',
+    'unsupported-docx-content', 'story-flow-not-verified', 'locked-article', 'locked-section',
+    'page-budget-exhausted', 'section-budget-exceeded', 'whole-issue-schedule-required', 'whole-issue-schedule-mismatch', 'section-constraint-conflict', 'optimizer-infeasible',
+  ]),
+  message: z.string().min(1),
+});
+export const StoryContinuationPlanningResultSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  status: z.enum(['proposed', 'refused']),
+  sourcePlanVersion: z.number().int().positive(),
+  sourceIdmlSha256: z.string().min(1),
+  alternatives: z.array(StoryContinuationAlternativeSchema).max(2),
+  diagnostics: z.array(StoryContinuationDiagnosticSchema),
+  nativeLayoutVerified: z.literal(false),
+});
+export type StoryContinuationAlternativeKind = z.infer<typeof StoryContinuationAlternativeKindSchema>;
+export type StoryFlowFitEvidence = z.infer<typeof StoryFlowFitEvidenceSchema>;
+export type StoryContinuationAlternative = z.infer<typeof StoryContinuationAlternativeSchema>;
+export type StoryContinuationDiagnostic = z.infer<typeof StoryContinuationDiagnosticSchema>;
+export type StoryContinuationPlanningResult = z.infer<typeof StoryContinuationPlanningResultSchema>;

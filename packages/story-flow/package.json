@@ -1,0 +1,8 @@
+{
+  "name": "@folioweave/story-flow",
+  "version": "1.0.0",
+  "description": "Deterministic, evidence-grounded IDML Story flow analysis and continuation proposals",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts"
+}
