@@ -899,6 +899,7 @@ export async function inspectIdmlBuffer(
             geometryResolution: worldBounds ? 'resolved' : 'ambiguous',
             pageAssignment: { status: pageAssignment.status, candidatePageIds: pageAssignment.candidatePageIds,
               ...(pageAssignment.status === 'ambiguous' ? { reason: pageAssignment.reason } : {}) },
+            polygon: resolvedGeometry?.polygon ?? undefined,
           },
           columnCount:
             Number.isFinite(columnCount) && (columnCount as number) > 0 ? columnCount : undefined,
@@ -960,6 +961,7 @@ export async function inspectIdmlBuffer(
           spreadId,
           spreadType,
           isVisible: item.visible && imageLayerVisible,
+          pageId: attributedPage?.pageId,
           pageName: attributedPage?.name,
           parentGroupId: item.parentGroupId,
           nestingDepth: item.nestingDepth,
@@ -975,6 +977,7 @@ export async function inspectIdmlBuffer(
             geometryResolution: worldBounds ? 'resolved' : 'ambiguous',
             pageAssignment: { status: pageAssignment.status, candidatePageIds: pageAssignment.candidatePageIds,
               ...(pageAssignment.status === 'ambiguous' ? { reason: pageAssignment.reason } : {}) },
+            polygon: resolvedGeometry?.polygon ?? undefined,
           },
         });
       }
