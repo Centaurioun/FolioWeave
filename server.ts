@@ -1123,6 +1123,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const plan = repository.getIssuePlan(planId);
     if (!plan || plan.projectId !== file.projectId) throw new Error('ISSUE_PLAN_PROJECT_MISMATCH');
     if (plan.version !== expectedVersion) throw new Error('STALE_ISSUE_PLAN_VERSION');
+    if (effectiveOperation.operation === 'replace_story_content' || effectiveOperation.operation === 'assign_article_to_layout') {
+      const article = plan.articles.find((candidate) => candidate.articleId === effectiveOperation.sourceArticleId);
+      if (!article || article.bindingStatus !== 'confirmed') throw new Error('ISSUE_PLAN_BINDING_UNCONFIRMED');
+      if (article.targetIssueFileId !== fileId || article.targetStoryId !== effectiveOperation.target.storyId) {
+        throw new Error('ISSUE_PLAN_BINDING_MISMATCH');
+      }
+    }
     const capability = mutatingOperationCapabilities[effectiveOperation.operation];
     if (!capability) throw new Error('OPERATION_CAPABILITY_UNSUPPORTED');
     return {
