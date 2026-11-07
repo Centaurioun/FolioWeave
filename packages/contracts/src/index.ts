@@ -567,6 +567,25 @@ export const IssueSectionConstraintSchema = z.object({
 });
 export type IssueSectionConstraint = z.infer<typeof IssueSectionConstraintSchema>;
 
+export const SectionTransitionOperationSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('move-article'), articleId: z.string().min(1), sourceSectionId: z.string().min(1), destinationSectionId: z.string().min(1), retireEmptySource: z.boolean().optional(), unlockSectionIds: z.array(z.string().min(1)).default([]) }).strict(),
+  z.object({ type: z.literal('split-section'), sourceSectionId: z.string().min(1), survivingArticleIds: z.array(z.string().min(1)).min(1), newArticleIds: z.array(z.string().min(1)).min(1), newSection: IssueSectionConstraintSchema, survivingConstraint: IssueSectionConstraintSchema, constraintDistributionReviewed: z.literal(true), unlockSectionIds: z.array(z.string().min(1)).default([]) }).strict(),
+  z.object({ type: z.literal('merge-sections'), sectionIds: z.array(z.string().min(1)).min(2), survivingSectionId: z.string().min(1), resultConstraint: IssueSectionConstraintSchema, constraintResolutionReviewed: z.literal(true), unlockSectionIds: z.array(z.string().min(1)).default([]) }).strict(),
+  z.object({ type: z.literal('retire-section'), sectionId: z.string().min(1), reassignments: z.array(z.object({ articleId: z.string().min(1), destinationSectionId: z.string().min(1) }).strict()), unlockSectionIds: z.array(z.string().min(1)).default([]) }).strict(),
+]);
+export type SectionTransitionOperation = z.infer<typeof SectionTransitionOperationSchema>;
+
+export const SectionTransitionEvidenceSchema = z.object({
+  transitionId: z.string().min(1), operationType: z.enum(['move-article', 'split-section', 'merge-sections', 'retire-section']),
+  sourcePlanId: z.string().min(1), sourceVersion: z.number().int().positive(), sourceDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  resultVersion: z.number().int().positive(), resultDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  affectedArticleIds: z.array(z.string().min(1)), survivingSectionIds: z.array(z.string().min(1)),
+  createdSectionIds: z.array(z.string().min(1)), retiredSectionIds: z.array(z.string().min(1)),
+  reviewedPreviewDigest: z.string().regex(/^[a-f0-9]{64}$/), confirmation: z.literal('explicit-editor-confirmation'),
+  actorId: z.string().min(1).optional(), committedAt: z.string().datetime(),
+}).strict();
+export type SectionTransitionEvidence = z.infer<typeof SectionTransitionEvidenceSchema>;
+
 export const PageRangeEstimateSchema = z.object({
   min: z.number().int().positive(),
   max: z.number().int().positive(),
@@ -606,6 +625,7 @@ export const VersionedIssuePlanSchema = z.object({
   targetPageBudget: z.number().int().positive(),
   articles: z.array(IssuePlanArticleItemSchema),
   sectionConstraints: z.array(IssueSectionConstraintSchema).optional(),
+  sectionTransitionHistory: z.array(SectionTransitionEvidenceSchema).optional(),
   createdBy: z.enum(['user-authored', 'user-or-ai-proposal', 'sample-seed']),
   nativeLayoutVerified: z.literal(false),
   isSampleData: z.boolean(),

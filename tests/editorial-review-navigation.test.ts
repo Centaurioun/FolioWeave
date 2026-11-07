@@ -103,7 +103,7 @@ test('unsafe Story context is readable but its semantic validation action is dis
 
 test('issue-plan navigation appears only for an existing Story and spread target', () => {
   const plan = { schemaVersion: '1.0.0', planId: 'plan-syn', projectId: 'project-syn', publicationId: 'pub-syn', issueTitle: 'Sentetik', issueNumber: '1', version: 1, updatedAt: '2026-10-25T00:00:00Z', status: 'proposed', targetPageBudget: 8, articles: [{ articleId: 'article-syn', position: 1, sectionLabel: 'Bölüm', archetypeCandidates: ['arch-syn'], estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' }, targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-syn', bindingStatus: 'inferred', locked: false, reviewRequired: false }], createdBy: 'sample-seed', nativeLayoutVerified: false, isSampleData: true } as never;
-  const props = { plan, articles: [], archetypes: [], idmlReports: { 'synthetic-idml': report('frame-syn') }, onSavePlan: async () => ({ warnings: [] }), onOpenLayoutSelection: () => {}, isBusy: false };
+  const props = { projectId: 'project-syn', plan, articles: [], archetypes: [], idmlReports: { 'synthetic-idml': report('frame-syn') }, onSavePlan: async () => ({ warnings: [] }), onTransitionApplied: async () => {}, onOpenLayoutSelection: () => {}, isBusy: false };
   const mapped = renderToStaticMarkup(React.createElement(IssuePlannerView, props));
   assert.match(mapped, /Öykü akışını ve Story hedefini mizanpajda incele/);
   assert.match(mapped, /aria-label="Öykü akışını ve Story hedefini mizanpajda incele: article-syn"/);

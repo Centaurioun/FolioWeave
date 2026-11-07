@@ -956,6 +956,7 @@ export default function App() {
           {/* VIEW 05: SAYI PLANLAYICI */}
           {activeNav === 'sayi-planlayici' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><IssuePlannerView
+              projectId={selectedProjectId}
               plan={activeIssuePlan}
               articles={snapshot.articles}
               archetypes={snapshot.archetypes}
@@ -964,6 +965,7 @@ export default function App() {
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}
               onOpenLayoutSelection={openDesignerSelection}
               isBusy={isBusy}
+              onTransitionApplied={() => refreshWorkspace(selectedProjectId)}
             /></Suspense>
           )}
 

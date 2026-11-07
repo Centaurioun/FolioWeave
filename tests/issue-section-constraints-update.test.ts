@@ -120,6 +120,17 @@ test('section membership cannot move or disappear through an ordinary plan patch
   );
 });
 
+test('ordinary PATCH cannot combine unlocking a locked section with constraint changes', () => {
+  const existing = makePlan();
+  const original = existing.sectionConstraints![0]!;
+  assert.throws(
+    () => applyIssuePlanUpdate(existing, 1, { sectionConstraints: [{ ...original, locked: false, orderIndex: 1, startPageParity: 'any', lockedStartPage: 3, minPageBudget: 1, maxPageBudget: 8 }] }, context),
+    /LOCKED_SECTION_UNLOCK_AND_CONSTRAINT_CHANGE_REQUIRES_REVIEW/
+  );
+  const explicitUnlock = applyIssuePlanUpdate(existing, 1, { sectionConstraints: [{ ...original, locked: false }] }, context);
+  assert.equal(explicitUnlock.plan.sectionConstraints?.[0]?.locked, false, 'an explicit unlock-only request remains available as a separate step');
+});
+
 test('removing optional numeric constraints changes the canonical plan and invalidates approval', async () => {
   const existing = makePlan('approved');
   const section = {

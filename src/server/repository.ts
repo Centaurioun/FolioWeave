@@ -656,6 +656,10 @@ export class ProjectRepository {
     return this.issuePlans.get(planId);
   }
 
+  isRetiredSectionId(projectId: string, sectionId: string): boolean {
+    return [...this.issuePlans.values()].some((plan) => plan.projectId === projectId && (plan.sectionTransitionHistory ?? []).some((entry) => entry.retiredSectionIds.includes(sectionId)));
+  }
+
   getIssueComposition(compositionId: string): IssueCompositionRecord | undefined {
     return this.issueCompositions.get(compositionId);
   }
@@ -735,6 +739,22 @@ export class ProjectRepository {
     if (existing && parsed.version !== existing.version + 1) throw new Error('SAYI_PLANI_SURUM_ARTISI_GECERSIZ');
     if (!existing && parsed.version !== 1) throw new Error('SAYI_PLANI_ILK_SURUMU_GECERSIZ');
     const sectionIds = new Set((parsed.sectionConstraints ?? []).map((section) => section.sectionId));
+    const previousHistory = existing?.sectionTransitionHistory ?? [];
+    const nextHistory = parsed.sectionTransitionHistory ?? [];
+    if (nextHistory.length < previousHistory.length || previousHistory.some((entry, index) => JSON.stringify(entry) !== JSON.stringify(nextHistory[index]))) {
+      throw new Error('SECTION_TRANSITION_HISTORY_IMMUTABLE');
+    }
+    if (nextHistory.length > previousHistory.length + 1) throw new Error('SECTION_TRANSITION_HISTORY_APPEND_LIMIT');
+    if (nextHistory.length === previousHistory.length + 1) {
+      const evidence = nextHistory[nextHistory.length - 1];
+      if (!existing || evidence.sourcePlanId !== existing.planId || evidence.sourceVersion !== existing.version || evidence.resultVersion !== parsed.version) throw new Error('SECTION_TRANSITION_EVIDENCE_PLAN_VERSION_MISMATCH');
+    }
+    const retiredSectionIds = new Set(nextHistory.flatMap((entry) => entry.retiredSectionIds));
+    for (const [otherPlanId, otherPlan] of this.issuePlans) {
+      if (otherPlanId === parsed.planId || otherPlan.projectId !== parsed.projectId) continue;
+      for (const entry of otherPlan.sectionTransitionHistory ?? []) entry.retiredSectionIds.forEach((id) => retiredSectionIds.add(id));
+    }
+    if ([...sectionIds].some((sectionId) => retiredSectionIds.has(sectionId))) throw new Error('RETIRED_SECTION_ID_REUSE_REJECTED');
     for (const item of parsed.articles) {
       if (item.sectionId !== undefined && !sectionIds.has(item.sectionId)) {
         throw new Error(`SAYI_PLANI_BOLUM_KIMLIGI_BULUNAMADI:${item.sectionId}`);
@@ -750,6 +770,8 @@ export class ProjectRepository {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}"`);
     }
     return {
+      articles: snap.articles,
+      fallbackArchetypes: snap.archetypes,
       knownArticleIds: new Set(snap.articles.map((a) => a.articleId)),
       knownArchetypeIds: new Set(snap.archetypes.map((a) => a.archetypeId)),
       inspectedIdmlByFileId: new Map(Object.entries(snap.idmlReports)),

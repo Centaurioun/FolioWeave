@@ -13,6 +13,8 @@ import {
   EditOperationSchema,
   IssuePlanArticleItemSchema,
   IssueSectionConstraintSchema,
+  SectionTransitionOperationSchema,
+  SectionTransitionEvidenceSchema,
   IssueCompositionRequestSchema,
   isIssueCompositionRecordComplete,
   SCHEMA_VERSION,
@@ -22,6 +24,8 @@ import {
 } from './packages/contracts/src/index.ts';
 import {
   applyIssuePlanUpdate,
+  canonicalTransitionDigest,
+  deriveSectionTransition,
   validateIssuePlanProposal,
 } from './packages/issue-planner/src/index.ts';
 import {
@@ -1066,6 +1070,64 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const msg = (err as Error).message;
       const status = msg.includes('SURUM_CAKISMASI') ? 409 : 422;
       return res.status(status).json({ error: msg });
+    }
+  });
+
+  const sectionTransitionRequestSchema = z.object({
+    expectedVersion: z.number().int().positive(), expectedDigest: z.string().regex(/^[a-f0-9]{64}$/),
+    operation: SectionTransitionOperationSchema,
+  }).strict();
+  const sectionTransitionApplySchema = sectionTransitionRequestSchema.extend({
+    transitionId: z.string().min(1), reviewedPreviewDigest: z.string().regex(/^[a-f0-9]{64}$/), explicitEditorialConfirmation: z.literal(true),
+  }).strict();
+
+  app.post('/api/projects/:projectId/issue-plans/:planId/section-transitions/preview', (req, res) => {
+    try {
+      const parsed = sectionTransitionRequestSchema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: 'INVALID_SECTION_TRANSITION_REQUEST', details: parsed.error.issues });
+      const plan = repository.getIssuePlan(req.params.planId);
+      if (!plan || plan.projectId !== req.params.projectId) return res.status(404).json({ error: 'ISSUE_PLAN_NOT_FOUND_IN_PROJECT' });
+      const sourceDigest = canonicalTransitionDigest(plan);
+      if (plan.version !== parsed.data.expectedVersion || sourceDigest !== parsed.data.expectedDigest) return res.status(409).json({ error: 'SECTION_TRANSITION_SOURCE_STALE' });
+      if (parsed.data.operation.type === 'split-section' && repository.isRetiredSectionId(plan.projectId, parsed.data.operation.newSection.sectionId)) throw new Error('RETIRED_SECTION_ID_REUSE_REJECTED');
+      const derived = deriveSectionTransition(plan, parsed.data.operation, repository.getValidationContextForProject(plan.projectId));
+      const { updatedAt: _updatedAt, sectionTransitionHistory: _history, ...semanticPlan } = derived.plan;
+      const previewDigest = canonicalTransitionDigest({ projectId: plan.projectId, planId: plan.planId, sourceVersion: plan.version, sourceDigest, operation: parsed.data.operation, proposedPlan: semanticPlan });
+      return res.json({ classification: 'eligible-for-editorial-confirmation', previewDigest, sourceDigest, proposedPlan: derived.plan, warnings: derived.warnings, scheduleSummary: derived.scheduleSummary, affectedArticleIds: derived.affectedArticleIds, survivingSectionIds: derived.survivingSectionIds, createdSectionIds: derived.createdSectionIds, retiredSectionIds: derived.retiredSectionIds, invalidatesPriorApproval: true, invalidatesStoryFlow: true, nativeAuthorizationGranted: false, nativeReflowVerified: false });
+    } catch (error) { return res.status(422).json({ classification: 'refused', error: (error as Error).message }); }
+  });
+
+  app.post('/api/projects/:projectId/issue-plans/:planId/section-transitions/apply', (req, res) => {
+    try {
+      const parsed = sectionTransitionApplySchema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: 'INVALID_SECTION_TRANSITION_CONFIRMATION', details: parsed.error.issues });
+      const plan = repository.getIssuePlan(req.params.planId);
+      if (!plan || plan.projectId !== req.params.projectId) return res.status(404).json({ error: 'ISSUE_PLAN_NOT_FOUND_IN_PROJECT' });
+      if (plan.sectionTransitionHistory?.some((entry) => entry.transitionId === parsed.data.transitionId)) return res.status(409).json({ error: 'SECTION_TRANSITION_REPLAY_REJECTED' });
+      const sourceDigest = canonicalTransitionDigest(plan);
+      if (plan.version !== parsed.data.expectedVersion || sourceDigest !== parsed.data.expectedDigest) return res.status(409).json({ error: 'SECTION_TRANSITION_SOURCE_STALE' });
+      if (parsed.data.operation.type === 'split-section' && repository.isRetiredSectionId(plan.projectId, parsed.data.operation.newSection.sectionId)) throw new Error('RETIRED_SECTION_ID_REUSE_REJECTED');
+      const context = repository.getValidationContextForProject(plan.projectId);
+      const derived = deriveSectionTransition(plan, parsed.data.operation, context);
+      const { updatedAt: _updatedAt, sectionTransitionHistory: _history, ...semanticPlan } = derived.plan;
+      const recomputedPreviewDigest = canonicalTransitionDigest({ projectId: plan.projectId, planId: plan.planId, sourceVersion: plan.version, sourceDigest, operation: parsed.data.operation, proposedPlan: semanticPlan });
+      if (recomputedPreviewDigest !== parsed.data.reviewedPreviewDigest) return res.status(409).json({ error: 'SECTION_TRANSITION_PREVIEW_STALE' });
+      const resultDigest = canonicalTransitionDigest(derived.plan);
+      const evidence = SectionTransitionEvidenceSchema.parse({
+        transitionId: parsed.data.transitionId, operationType: parsed.data.operation.type,
+        sourcePlanId: plan.planId, sourceVersion: plan.version, sourceDigest,
+        resultVersion: derived.plan.version, resultDigest, affectedArticleIds: derived.affectedArticleIds,
+        survivingSectionIds: derived.survivingSectionIds, createdSectionIds: derived.createdSectionIds,
+        retiredSectionIds: derived.retiredSectionIds, reviewedPreviewDigest: recomputedPreviewDigest,
+        confirmation: 'explicit-editor-confirmation', committedAt: new Date().toISOString(),
+      });
+      const nextPlan = VersionedIssuePlanSchema.parse({ ...derived.plan, sectionTransitionHistory: [...(plan.sectionTransitionHistory ?? []), evidence] });
+      repository.saveIssuePlan(nextPlan);
+      return res.json({ plan: nextPlan, warnings: derived.warnings, evidence, nativeAuthorizationGranted: false });
+    } catch (error) {
+      const message = (error as Error).message;
+      const status = /STALE|REPLAY/.test(message) ? 409 : 422;
+      return res.status(status).json({ error: message });
     }
   });
 

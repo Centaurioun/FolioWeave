@@ -302,6 +302,9 @@ function validateSectionConstraintTransition(
     if (beforeMembers.length !== afterMembers.length || beforeMembers.some((id, index) => id !== afterMembers[index])) {
       throw new Error(`SECTION_MEMBERSHIP_TRANSITION_REQUIRES_REVIEW:${previous.sectionId}`);
     }
+    if (previous.locked && !next.locked && !sameConstraintExceptLabelAndLock(previous, next)) {
+      throw new Error(`LOCKED_SECTION_UNLOCK_AND_CONSTRAINT_CHANGE_REQUIRES_REVIEW:${previous.sectionId}`);
+    }
     if (previous.locked && next.locked && !sameConstraintExceptLabel(previous, next)) {
       throw new Error(`LOCKED_SECTION_MUST_BE_UNLOCKED_BEFORE_EDIT:${previous.sectionId}`);
     }
@@ -311,6 +314,12 @@ function validateSectionConstraintTransition(
 function sameConstraintExceptLabel(a: IssueSectionConstraint, b: IssueSectionConstraint): boolean {
   const { sectionLabel: _aLabel, ...aRest } = a;
   const { sectionLabel: _bLabel, ...bRest } = b;
+  return JSON.stringify(aRest) === JSON.stringify(bRest);
+}
+
+function sameConstraintExceptLabelAndLock(a: IssueSectionConstraint, b: IssueSectionConstraint): boolean {
+  const { sectionLabel: _aLabel, locked: _aLocked, ...aRest } = a;
+  const { sectionLabel: _bLabel, locked: _bLocked, ...bRest } = b;
   return JSON.stringify(aRest) === JSON.stringify(bRest);
 }
 
@@ -384,6 +393,7 @@ export {
   extractManuscriptMetrics,
   type DocxFidelityIRLike,
 } from './article-classification.ts';
+export { deriveSectionTransition, canonicalTransitionDigest, type SectionTransitionRequest } from './section-transitions.ts';
 export {
   type DesignDnaArchetypeLike,
   type DesignDnaLibraryLike,

@@ -24,8 +24,10 @@ import {
   UNASSIGNED_ARCHETYPE_ID,
 } from '../../packages/issue-planner/src/index.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+import { SectionTransitionPanel } from './SectionTransitionPanel.tsx';
 
 interface IssuePlannerViewProps {
+  projectId: string;
   plan: VersionedIssuePlan | null;
   articles: StructuredArticle[];
   archetypes: LayoutArchetype[];
@@ -44,10 +46,12 @@ interface IssuePlannerViewProps {
   ) => Promise<{ warnings: string[]; plan?: VersionedIssuePlan }>;
   onUnsavedChangesChange?: (hasUnsavedChanges: boolean) => void;
   isBusy: boolean;
+  onTransitionApplied: () => Promise<void>;
   onOpenLayoutSelection?: (selection: DesignerWorkspaceSelection) => void;
 }
 
 export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
+  projectId,
   plan,
   articles,
   archetypes,
@@ -55,6 +59,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   onSavePlan,
   onUnsavedChangesChange,
   isBusy,
+  onTransitionApplied,
   onOpenLayoutSelection,
 }) => {
   const [issueTitle, setIssueTitle] = useState(plan?.issueTitle ?? '');
@@ -871,6 +876,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
           </div>
         )}
       </div>
+      {plan && <SectionTransitionPanel projectId={projectId} plan={plan} hasUnsavedChanges={hasUnsavedPlanChanges} onApplied={onTransitionApplied} />}
     </div>
   );
 };

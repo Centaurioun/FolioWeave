@@ -10,6 +10,7 @@ import {
   IssueCompositionRequest,
   LayoutArchetype,
   ProjectRecord,
+  SectionTransitionOperation,
   StoryContinuationPlanningResult,
   StoryFlowAnalysis,
   StructuredArticle,
@@ -237,6 +238,23 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }).then((r) => handleJson<{ plan: VersionedIssuePlan; warnings: string[] }>(r));
+  },
+
+  previewSectionTransition(projectId: string, planId: string, payload: { expectedVersion: number; expectedDigest: string; operation: SectionTransitionOperation }) {
+    return fetch(`/api/projects/${encodeURIComponent(projectId)}/issue-plans/${encodeURIComponent(planId)}/section-transitions/preview`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    }).then((response) => handleJson<{
+      classification: 'eligible-for-editorial-confirmation' | 'refused'; previewDigest: string; sourceDigest: string;
+      proposedPlan: VersionedIssuePlan; warnings: string[]; scheduleSummary: Array<{ sectionId: string; sectionLabel: string; startPageMin: number | null; endPageMin: number | null; startPageMax: number | null; endPageMax: number | null }>; affectedArticleIds: string[]; survivingSectionIds: string[];
+      createdSectionIds: string[]; retiredSectionIds: string[]; invalidatesPriorApproval: boolean; invalidatesStoryFlow: boolean;
+      nativeAuthorizationGranted: false; nativeReflowVerified: false;
+    }>(response));
+  },
+
+  applySectionTransition(projectId: string, planId: string, payload: { expectedVersion: number; expectedDigest: string; operation: SectionTransitionOperation; transitionId: string; reviewedPreviewDigest: string; explicitEditorialConfirmation: true }) {
+    return fetch(`/api/projects/${encodeURIComponent(projectId)}/issue-plans/${encodeURIComponent(planId)}/section-transitions/apply`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    }).then((response) => handleJson<{ plan: VersionedIssuePlan; warnings: string[] }>(response));
   },
 
   validateEditOperation(payload: {

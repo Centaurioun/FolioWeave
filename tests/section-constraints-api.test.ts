@@ -8,6 +8,7 @@ import test from 'node:test';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { digestIssueCompositionProposal } from '../packages/contracts/src/index.ts';
 import { UNASSIGNED_ARCHETYPE_ID } from '../packages/issue-planner/src/index.ts';
+import { canonicalTransitionDigest } from '../packages/issue-planner/src/section-transitions.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createAppServer } from '../server.ts';
 
@@ -197,4 +198,60 @@ test('issue-plan POST rejects article identities belonging to another project', 
   });
   assert.equal(response.response.status, 422);
   assert.match(String(response.json.error), /BILINMEYEN_MAKALE_REFERANSI/);
+});
+
+test('reviewed transition preview is read-only, commit is version-bound, evidence survives restart, and replay is rejected', async (t) => {
+  const { baseUrl, project, repository, repositoryRoot } = await makeContext(t);
+  const second = await repository.ingestBuffer(project.projectId, 'second-article.docx', await buildSyntheticDocxBuffer('plain-article'), false);
+  assert.ok(second.article);
+  const sections = [
+    { sectionId: 'transition-a', sectionLabel: 'A', orderIndex: 0, locked: false, startPageParity: 'any' as const },
+    { sectionId: 'transition-b', sectionLabel: 'B', orderIndex: 1, locked: false, startPageParity: 'any' as const },
+  ];
+  const makeItem = (articleId: string, sectionId: string, sectionLabel: string, position: number) => ({
+    articleId, position, sectionId, sectionLabel, archetypeCandidates: [UNASSIGNED_ARCHETYPE_ID],
+    estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' as const }, bindingStatus: 'unassigned' as const, locked: false, reviewRequired: true,
+  });
+  const created = await request(baseUrl, 'POST', '/api/issue-plans', {
+    projectId: project.projectId, planId: 'reviewed-transition-plan', targetPageBudget: 32,
+    articles: [makeItem(second.article.articleId, 'transition-a', 'A', 1), makeItem('art-not-found', 'transition-b', 'B', 2)], sectionConstraints: sections,
+  });
+  assert.equal(created.response.status, 422, 'unknown article identity must be rejected before exercising transition routes');
+  const firstContextArticleId = repository.getWorkspaceSnapshot(project.projectId)!.articles[0]!.articleId;
+  const secondContextArticleId = second.article.articleId;
+  const planPayload = { projectId: project.projectId, planId: 'reviewed-transition-plan', targetPageBudget: 32, articles: [makeItem(firstContextArticleId, 'transition-a', 'A', 1), makeItem(secondContextArticleId, 'transition-b', 'B', 2)], sectionConstraints: sections };
+  const planCreate = await request(baseUrl, 'POST', '/api/issue-plans', planPayload);
+  assert.equal(planCreate.response.status, 201, JSON.stringify(planCreate.json));
+  let initial = repository.getIssuePlan('reviewed-transition-plan')!;
+  const operation = { type: 'move-article', articleId: firstContextArticleId, sourceSectionId: 'transition-a', destinationSectionId: 'transition-b', retireEmptySource: true, unlockSectionIds: [] };
+  let previewPayload = { expectedVersion: initial.version, expectedDigest: canonicalTransitionDigest(initial), operation };
+  let preview = await request(baseUrl, 'POST', `/api/projects/${project.projectId}/issue-plans/reviewed-transition-plan/section-transitions/preview`, previewPayload);
+  assert.equal(preview.response.status, 200, JSON.stringify(preview.json));
+  assert.equal(repository.getIssuePlan(initial.planId)!.version, 1, 'preview must not mutate the stored plan');
+  assert.deepEqual(preview.json.retiredSectionIds, ['transition-a']);
+  const concurrentEdit = await request(baseUrl, 'PATCH', '/api/issue-plans/reviewed-transition-plan', { expectedVersion: initial.version, issueTitle: 'Changed after preview' });
+  assert.equal(concurrentEdit.response.status, 200);
+  const staleApply = await request(baseUrl, 'POST', `/api/projects/${project.projectId}/issue-plans/reviewed-transition-plan/section-transitions/apply`, { ...previewPayload, transitionId: 'stale-transition', reviewedPreviewDigest: preview.json.previewDigest, explicitEditorialConfirmation: true });
+  assert.equal(staleApply.response.status, 409);
+  assert.equal(repository.getIssuePlan(initial.planId)!.sectionTransitionHistory, undefined, 'stale apply must not append evidence');
+  initial = repository.getIssuePlan('reviewed-transition-plan')!;
+  previewPayload = { expectedVersion: initial.version, expectedDigest: canonicalTransitionDigest(initial), operation };
+  preview = await request(baseUrl, 'POST', `/api/projects/${project.projectId}/issue-plans/reviewed-transition-plan/section-transitions/preview`, previewPayload);
+  assert.equal(preview.response.status, 200);
+  const transitionId = 'transition-confirmation-once';
+  const applied = await request(baseUrl, 'POST', `/api/projects/${project.projectId}/issue-plans/reviewed-transition-plan/section-transitions/apply`, { ...previewPayload, transitionId, reviewedPreviewDigest: preview.json.previewDigest, explicitEditorialConfirmation: true });
+  assert.equal(applied.response.status, 200, JSON.stringify(applied.json));
+  assert.equal(applied.json.plan.version, initial.version + 1);
+  assert.equal(applied.json.plan.status, 'proposed');
+  assert.equal(applied.json.plan.nativeLayoutVerified, false);
+  assert.deepEqual(applied.json.plan.sectionTransitionHistory[0].retiredSectionIds, ['transition-a']);
+  const replay = await request(baseUrl, 'POST', `/api/projects/${project.projectId}/issue-plans/reviewed-transition-plan/section-transitions/apply`, { ...previewPayload, transitionId, reviewedPreviewDigest: preview.json.previewDigest, explicitEditorialConfirmation: true });
+  assert.equal(replay.response.status, 409);
+  const reused = await request(baseUrl, 'POST', '/api/issue-plans', { projectId: project.projectId, planId: 'reused-retired-id', targetPageBudget: 32, articles: [makeItem(firstContextArticleId, 'transition-a', 'A', 1)], sectionConstraints: [{ ...sections[0] }] });
+  assert.equal(reused.response.status, 422);
+  assert.match(String(reused.json.error), /RETIRED_SECTION_ID_REUSE_REJECTED/);
+  const reopened = new ProjectRepository(repositoryRoot);
+  await reopened.ensureInitialized();
+  assert.deepEqual(reopened.getIssuePlan('reviewed-transition-plan')!.sectionTransitionHistory, applied.json.plan.sectionTransitionHistory);
+  assert.equal(reopened.getIssuePlan('reviewed-transition-plan')!.sectionConstraints!.some((section) => section.sectionId === 'transition-a'), false);
 });

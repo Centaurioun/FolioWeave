@@ -195,6 +195,61 @@ test('clears saved optional numeric section constraints without losing other sec
   for (const [label] of optionalFields) await expect(page.getByLabel(label)).toHaveValue('');
 });
 
+test('previews and explicitly confirms a section move, then persists its lineage without native authorization', async ({ page }) => {
+  const projectName = `[Reviewed Transition E2E] ${Date.now()}`;
+  await createSectionConstraintProject(page, projectName);
+  await openSection(page, /Kontrol Merkezi/);
+  const chooserPromise = page.waitForEvent('filechooser');
+  await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+  const chooser = await chooserPromise;
+  await chooser.setFiles({ name: 'second-transition-article.docx', mimeType: 'application/octet-stream', buffer: await buildSyntheticDocxBuffer('plain-article') });
+  await expect(page.getByRole('status')).toContainText('second-transition-article.docx');
+
+  const projectsResponse = await page.request.get('/api/projects');
+  const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
+  const project = projects.find((candidate) => candidate.name === projectName);
+  expect(project).toBeTruthy();
+  const snapshot = await (await page.request.get(`/api/projects/${project!.projectId}`)).json();
+  expect(snapshot.articles).toHaveLength(2);
+  const currentPlan = snapshot.issuePlans[0];
+  expect(currentPlan).toBeTruthy();
+  const sectionConstraints = [
+    { sectionId: 'e2e-section-a', sectionLabel: 'A bölümü', orderIndex: 0, locked: false, startPageParity: 'any' },
+    { sectionId: 'e2e-section-b', sectionLabel: 'B bölümü', orderIndex: 1, locked: false, startPageParity: 'any' },
+  ];
+  const articles = snapshot.articles.map((article: { articleId: string }, index: number) => ({
+    articleId: article.articleId, position: index + 1, sectionId: sectionConstraints[index]!.sectionId,
+    sectionLabel: sectionConstraints[index]!.sectionLabel, archetypeCandidates: ['unassigned-archetype'],
+    estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' }, bindingStatus: 'unassigned', locked: false, reviewRequired: true,
+  }));
+  const created = await page.request.patch(`/api/issue-plans/${currentPlan.planId}`, { data: { expectedVersion: currentPlan.version, targetPageBudget: 32, articles, sectionConstraints } });
+  expect(created.status()).toBe(200);
+  await page.reload();
+  await openSection(page, /Sayı Planlayıcı/);
+  await expect(page.getByRole('heading', { name: 'İncelenmiş bölüm geçişi' })).toBeVisible();
+  await page.getByLabel('İşlem').selectOption('move-article');
+  const articleId = snapshot.articles[0].articleId as string;
+  await page.getByRole('region', { name: 'İncelenmiş bölüm geçişi' }).getByRole('combobox').nth(3).selectOption(articleId);
+  await page.getByLabel('Son makale taşınırken boşalan kaynak bölümü aynı geçişte kaldır').check();
+
+  const previewResponse = page.waitForResponse((response) => response.url().endsWith('/section-transitions/preview') && response.request().method() === 'POST');
+  await page.getByRole('button', { name: 'Geçişi önizle' }).click();
+  expect((await previewResponse).status()).toBe(200);
+  await expect(page.getByRole('heading', { name: 'Değişiklikleri inceleyin' })).toBeVisible();
+  await expect(page.getByText(new RegExp(`${articleId}: .* → `))).toBeVisible();
+  await page.getByLabel(/Bu bölüm değişikliğini ve önceki plan incelemesinin geçersizleşmesini onaylıyorum/).check();
+
+  const applyResponse = page.waitForResponse((response) => response.url().endsWith('/section-transitions/apply') && response.request().method() === 'POST');
+  await page.getByRole('button', { name: 'Geçişi onayla ve uygula' }).click();
+  expect((await applyResponse).status()).toBe(200);
+  const saved = (await (await page.request.get(`/api/issue-plans/${currentPlan.planId}`)).json()).plan;
+  expect(saved.version).toBe(currentPlan.version + 2);
+  expect(saved.sectionTransitionHistory[0].retiredSectionIds).toEqual(['e2e-section-a']);
+  expect(saved.articles.find((item: { articleId: string }) => item.articleId === articleId).sectionId).toBe('e2e-section-b');
+  expect(saved.nativeLayoutVerified).toBe(false);
+  await expect(page.getByRole('heading', { name: 'İncelenmiş bölüm geçişi' })).toBeVisible();
+});
+
 test('same-origin browser status GET allows omitted Origin only behind pairing authentication', async ({ page }) => {
   await page.goto('/local-pairing');
   await page.getByLabel('Local pairing secret').fill('e2e-only-synthetic-local-pairing-secret-123456');
