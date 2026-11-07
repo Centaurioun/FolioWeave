@@ -153,7 +153,7 @@ export function estimateHeuristicPageRange(
   archetype?: LayoutArchetype
 ): PageRangeEstimate {
   const words = article.lossAccounting.totalWordsExtracted;
-  const imageCount = article.images.length + article.lossAccounting.embeddedMediaCount;
+  const imageCount = Math.max(article.images.length, article.lossAccounting.embeddedMediaCount);
   const tableCount = article.lossAccounting.tablesDetected;
 
   // Approximate editorial density: ~320-450 words per magazine page, plus opener/image overhead
@@ -318,3 +318,96 @@ export function applyIssuePlanUpdate(
   const { warnings } = validateIssuePlanProposal(updated, context);
   return { plan: updated, warnings };
 }
+
+export {
+  classifyArticleStructure,
+  extractManuscriptMetrics,
+  type DocxFidelityIRLike,
+} from './article-classification.ts';
+export {
+  type DesignDnaArchetypeLike,
+  type DesignDnaLibraryLike,
+  type DesignDnaProvider,
+  type DesignDnaRetrievalOptions,
+  convertRecommendationToPlanItem,
+  isVerifiedRealProvenance,
+  LiveDesignDnaAdapter,
+  OfflineFallbackDesignDnaProvider,
+} from './design-dna-adapter.ts';
+export {
+  assertOfflinePageFitHonesty,
+  computeHeuristicPageRangeFromMetrics,
+  OfflineHeuristicPageFitAdapter,
+  type PageFitMeasurementAdapter,
+  type PageFitMeasurementInput,
+} from './page-fit.ts';
+export {
+  type BudgetOptimizationInput,
+  computeParityPadding,
+  computePlacementSchedule,
+  validateAndOptimizeIssueBudget,
+} from './budget-optimizer.ts';
+export {
+  buildSyntheticTwentyArticleCorpus,
+  CANONICAL_SECTION_ORDER,
+  DEFAULT_TURKISH_SECTION_LABELS,
+  planWholeIssue,
+  type WholeIssuePlanningInput,
+} from './whole-issue-planner.ts';
+export {
+  ArticleRoleSchema,
+  type ArticleRole,
+  EditorialSectionRoleSchema,
+  type EditorialSectionRole,
+  ArticleClassificationStatusSchema,
+  type ArticleClassificationStatus,
+  ArticleClassificationEvidenceSchema,
+  type ArticleClassificationEvidence,
+  ArticleClassificationFieldSchema,
+  type ArticleClassificationField,
+  ArticleRoleAssignmentSchema,
+  type ArticleRoleAssignment,
+  ArticleImageClassificationSchema,
+  type ArticleImageClassification,
+  ManuscriptMetricsSchema,
+  type ManuscriptMetrics,
+  ArticleClassificationReportSchema,
+  type ArticleClassificationReport,
+  PageFitEvidenceClassificationSchema,
+  type PageFitEvidenceClassification,
+  OfflinePageFitEvidenceClassificationSchema,
+  type OfflinePageFitEvidenceClassification,
+  HeuristicOversetRiskSchema,
+  type HeuristicOversetRisk,
+  PageFitMeasurementRecordSchema,
+  type PageFitMeasurementRecord,
+  DesignDnaLifecycleStatusSchema,
+  type DesignDnaLifecycleStatus,
+  DesignDnaRecommendationSchema,
+  type DesignDnaRecommendation,
+  DesignDnaDiagnosticReasonSchema,
+  type DesignDnaDiagnosticReason,
+  DesignDnaRetrievalResultSchema,
+  type DesignDnaRetrievalResult,
+  SectionStartPageParitySchema,
+  type SectionStartPageParity,
+  IssueSectionConstraintSchema,
+  type IssueSectionConstraint,
+  LockedArticleConstraintSchema,
+  type LockedArticleConstraint,
+  PlannedArticlePlacementSchema,
+  type PlannedArticlePlacement,
+  PlannedSectionSummarySchema,
+  type PlannedSectionSummary,
+  ConstraintViolationCodeSchema,
+  type ConstraintViolationCode,
+  ConstraintDiagnosticSchema,
+  type ConstraintDiagnostic,
+  AlternativeIssuePlanProposalSchema,
+  type AlternativeIssuePlanProposal,
+  BudgetValidationAndOptimizationReportSchema,
+  type BudgetValidationAndOptimizationReport,
+  WholeIssuePlanningResultSchema,
+  type WholeIssuePlanningResult,
+  type StructuredArticle,
+} from '../../contracts/src/index.ts';
