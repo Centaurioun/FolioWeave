@@ -89,6 +89,8 @@ export interface WholeIssuePlanningInput {
   designDnaProvider?: DesignDnaProvider;
   fallbackArchetypes?: readonly LayoutArchetype[];
   sectionConstraints?: readonly IssueSectionConstraint[];
+  /** Explicit persisted membership. When present, every input article must map to one exact section ID. */
+  sectionIdByArticleId?: ReadonlyMap<string, string>;
   lockedArticles?: readonly LockedArticleConstraint[];
   knownArticleIds?: ReadonlySet<string>;
   requireAllKnownArticles?: boolean;
@@ -106,12 +108,35 @@ function resolveSectionRoleAndLabel(
   classification: ArticleClassificationReport,
   article: StructuredArticle,
   articleLock?: LockedArticleConstraint,
-  sectionConstraints: readonly IssueSectionConstraint[] = []
+  sectionConstraints: readonly IssueSectionConstraint[] = [],
+  sectionIdByArticleId?: ReadonlyMap<string, string>,
+  sectionConstraintById?: ReadonlyMap<string, IssueSectionConstraint>
 ): {
   sectionId: string;
   sectionLabel: string;
   sectionRole: EditorialSectionRole;
 } {
+  if (sectionIdByArticleId) {
+    const persistedSectionId = sectionIdByArticleId.get(article.articleId);
+    if (persistedSectionId !== undefined) {
+      const constraint = sectionConstraintById?.get(persistedSectionId);
+      if (!constraint) throw new Error(`UNKNOWN_SECTION_MEMBERSHIP: Article ${article.articleId} references missing section ${persistedSectionId}.`);
+      if (articleLock?.lockedSectionLabel && articleLock.lockedSectionLabel !== constraint.sectionLabel && articleLock.lockedSectionLabel !== constraint.sectionId) {
+        throw new Error(`LOCKED_SECTION_IDENTITY_LABEL_CONFLICT: Article ${article.articleId} has a locked legacy label that conflicts with section ${persistedSectionId}.`);
+      }
+      const role = (constraint.sectionRole ?? classification.sectionRole?.value ?? 'general') as EditorialSectionRole;
+      if (!CANONICAL_SECTION_ORDER.includes(role)) throw new Error(`INVALID_SECTION_ROLE: Section ${persistedSectionId} has an unsupported editorial role.`);
+      return { sectionId: persistedSectionId, sectionLabel: constraint.sectionLabel, sectionRole: role };
+    }
+
+    // Partial section constraint plans may include articles that are deliberately unconstrained.
+    // Resolve those structurally without letting a role or display label inherit a saved constraint.
+    const unconstrained = resolveSectionRoleAndLabel(classification, article, articleLock, []);
+    let sectionId = unconstrained.sectionId;
+    while (sectionConstraintById?.has(sectionId)) sectionId = `unconstrained-${sectionId}`;
+    return { ...unconstrained, sectionId };
+  }
+
   // 1. If article has an explicit lockedSectionLabel, match against sectionConstraints or use it directly
   if (articleLock?.lockedSectionLabel) {
     const matchedConstraint = sectionConstraints.find(
@@ -213,7 +238,14 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
 
   const sectionConstraintById = new Map<string, IssueSectionConstraint>();
   for (const sc of sectionConstraints) {
+    if (sectionConstraintById.has(sc.sectionId)) throw new Error(`DUPLICATE_SECTION_ID: ${sc.sectionId}`);
     sectionConstraintById.set(sc.sectionId, sc);
+  }
+
+  if (input.sectionIdByArticleId) {
+    for (const articleId of input.sectionIdByArticleId.keys()) {
+      if (!seenInputIds.has(articleId)) throw new Error(`UNKNOWN_SECTION_MEMBERSHIP: Section membership refers to absent article ${articleId}.`);
+    }
   }
 
   // Step 1: Classify all articles (#31) without mutating inputs
@@ -251,12 +283,14 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
       classification,
       article,
       articleLock,
-      sectionConstraints
+      sectionConstraints,
+      input.sectionIdByArticleId,
+      sectionConstraintById
     );
 
     const matchedSecConstraint =
       sectionConstraintById.get(sectionId) ??
-      sectionConstraints.find((s) => s.sectionLabel === sectionLabel);
+      (!input.sectionIdByArticleId ? sectionConstraints.find((s) => s.sectionLabel === sectionLabel) : undefined);
 
     const canonicalIdx = CANONICAL_SECTION_ORDER.indexOf(sectionRole);
     const sectionSortKey =
@@ -501,7 +535,8 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
   const primarySchedule = computePlacementSchedule(
     initialPlacements,
     sectionConstraints,
-    lockedArticles
+    lockedArticles,
+    Boolean(input.sectionIdByArticleId)
   );
 
   const planItems: IssuePlanArticleItem[] = primarySchedule.scheduledPlacements.map((p) => {
@@ -518,6 +553,7 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
       locked: p.locked,
       reviewRequired: p.reviewRequired,
       notes: p.notes,
+      ...(input.sectionIdByArticleId?.has(p.articleId) ? { sectionId: p.sectionId } : {}),
     };
   });
 
@@ -533,6 +569,7 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
     status: 'proposed',
     targetPageBudget: input.targetPageBudget,
     articles: planItems,
+    ...(input.sectionIdByArticleId ? { sectionConstraints: [...sectionConstraints] } : {}),
     createdBy: 'user-or-ai-proposal',
     nativeLayoutVerified: false,
     isSampleData: Boolean(input.isSampleData),
@@ -543,6 +580,7 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
     plan: primaryPlan,
     placements: primarySchedule.scheduledPlacements,
     sectionConstraints,
+    sectionConstraintsUseStableIds: Boolean(input.sectionIdByArticleId),
     lockedArticles,
     knownArticleIds: input.knownArticleIds,
     requireAllKnownArticles: input.requireAllKnownArticles,

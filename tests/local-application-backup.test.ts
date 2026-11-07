@@ -30,6 +30,22 @@ test('application backup includes durable content and restores uncertain jobs on
   const { repository, project } = await workspace(dataRoot);
   const docx = await buildSyntheticDocxBuffer('simple-article');
   const sourceFile = await repository.ingestBuffer(project.projectId, 'synthetic.docx', docx, false);
+  const issuePlan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  const sectionState = {
+    articles: [{
+      articleId: sourceFile.article!.articleId,
+      position: 1,
+      sectionId: 'section-backup-proof',
+      sectionLabel: 'Synthetic Feature',
+      archetypeCandidates: ['unassigned'],
+      estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' as const },
+      bindingStatus: 'unassigned' as const,
+      locked: false,
+      reviewRequired: true,
+    }],
+    sectionConstraints: [{ sectionId: 'section-backup-proof', sectionLabel: 'Synthetic Feature', locked: true, orderIndex: 0 }],
+  };
+  repository.saveIssuePlan({ ...issuePlan, ...sectionState, version: issuePlan.version + 1 });
   const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
   await artifacts.load();
   const source = await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('synthetic source') });
@@ -103,6 +119,9 @@ test('application backup includes durable content and restores uncertain jobs on
   const restoredRepository = new ProjectRepository(path.join(target, 'projects-v1'));
   await restoredRepository.ensureInitialized();
   assert.deepEqual(restoredRepository.getFileBuffer(sourceFile.file.fileId), docx);
+  const restoredPlan = restoredRepository.getIssuePlan(issuePlan.planId)!;
+  assert.deepEqual(restoredPlan.sectionConstraints, sectionState.sectionConstraints);
+  assert.equal(restoredPlan.articles[0]?.sectionId, 'section-backup-proof');
   await assert.rejects(lstat(path.join(target, 'approval-records-v1.json')));
   await assert.rejects(lstat(path.join(target, 'native-discovery-v1')));
   await assert.rejects(lstat(path.join(target, 'native-materializations')));

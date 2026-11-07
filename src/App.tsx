@@ -108,6 +108,7 @@ const SYNTHETIC_FIXTURES = [
 
 export default function App() {
   const [activeNav, setActiveNav] = useState<NavSectionId>('kontrol-merkezi');
+  const [hasUnsavedIssuePlanChanges, setHasUnsavedIssuePlanChanges] = useState(false);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(() => {
@@ -129,6 +130,15 @@ export default function App() {
     type: 'success' | 'error' | 'info';
     text: string;
   } | null>(null);
+
+  const requestNavigation = (destination: NavSectionId) => {
+    if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges && destination !== activeNav) {
+      setStatusBanner({ type: 'info', text: 'Kaydedilmemiş sayı planı taslağı var. Taslağı kaydedin veya güncel planı yükleyip taslağı bırakın; diğer bölümlere geçiş bu sırada engellendi.' });
+      return;
+    }
+    setStatusBanner(null);
+    setActiveNav(destination);
+  };
 
   // New project form state
   const [showNewProjectForm, setShowNewProjectForm] = useState(false);
@@ -285,11 +295,13 @@ export default function App() {
       targetPageBudget: number;
       status: VersionedIssuePlan['status'];
       articles: IssuePlanArticleItem[];
+      sectionConstraints?: VersionedIssuePlan['sectionConstraints'];
     }
   ) => {
     const res = await api.updateIssuePlan(planId, payload);
+    setStatusBanner(null);
     await refreshWorkspace(selectedProjectId);
-    return { warnings: res.warnings };
+    return { warnings: res.warnings, plan: res.plan };
   };
 
   const handleComposeIssue = async (input: IssueCompositionRequest) => {
@@ -319,6 +331,10 @@ export default function App() {
   };
 
   const openDesignerSelection = (target: DesignerWorkspaceSelection) => {
+    if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
+      setStatusBanner({ type: 'info', text: 'Kaydedilmemiş sayı planı taslağı varken Story Flow ve mizanpaj incelemesine geçilemez.' });
+      return;
+    }
     if (!snapshot) return;
     const file = snapshot.files.find((candidate) => candidate.fileId === target.fileId && candidate.kind === 'idml');
     const report = snapshot.idmlReports[target.fileId];
@@ -335,7 +351,7 @@ export default function App() {
     setDesignerSelection({ fileId: file.fileId, ...(matchingSpreadId ? { spreadId: matchingSpreadId } : {}), ...(frame ? { frameId: frame.frameId } : {}), ...(safeStoryId ? { storyId: safeStoryId } : {}), ...(article ? { articleId: article.articleId } : {}) });
     if (article) setSelectedArticleId(article.articleId);
     setSelectedFileId(file.fileId);
-    setActiveNav('mizanpaj-calisma-alani');
+    requestNavigation('mizanpaj-calisma-alani');
   };
 
   const handleRequestAISuggestion = async (articleId: string) => {
@@ -388,7 +404,7 @@ export default function App() {
           href="#kontrol-merkezi"
           onClick={(e) => {
             e.preventDefault();
-            setActiveNav('kontrol-merkezi');
+            requestNavigation('kontrol-merkezi');
           }}
           className="text-lg font-serif-editorial font-bold tracking-tight text-[#1C1917] whitespace-nowrap shrink-0"
         >
@@ -402,7 +418,7 @@ export default function App() {
         >
           <button
             type="button"
-            onClick={() => setActiveNav('kontrol-merkezi')}
+            onClick={() => requestNavigation('kontrol-merkezi')}
             className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
               activeNav === 'kontrol-merkezi' ? 'text-[#9A3412] underline underline-offset-4' : ''
             }`}
@@ -411,7 +427,7 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setActiveNav('dergi-arsivi')}
+            onClick={() => requestNavigation('dergi-arsivi')}
             className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
               activeNav === 'dergi-arsivi' ? 'text-[#9A3412] underline underline-offset-4' : ''
             }`}
@@ -420,7 +436,7 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setActiveNav('icerik-kutuphanesi')}
+            onClick={() => requestNavigation('icerik-kutuphanesi')}
             className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
               activeNav === 'icerik-kutuphanesi' ? 'text-[#9A3412] underline underline-offset-4' : ''
             }`}
@@ -429,7 +445,7 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setActiveNav('sayi-planlayici')}
+            onClick={() => requestNavigation('sayi-planlayici')}
             className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
               activeNav === 'sayi-planlayici' ? 'text-[#9A3412] underline underline-offset-4' : ''
             }`}
@@ -438,7 +454,7 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setActiveNav('mizanpaj-calisma-alani')}
+            onClick={() => requestNavigation('mizanpaj-calisma-alani')}
             className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
               activeNav === 'mizanpaj-calisma-alani'
                 ? 'text-[#9A3412] underline underline-offset-4'
@@ -454,7 +470,11 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
-              setActiveNav('kontrol-merkezi');
+              if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
+                requestNavigation('kontrol-merkezi');
+                return;
+              }
+              requestNavigation('kontrol-merkezi');
               setShowNewProjectForm((v) => !v);
             }}
             className="px-3.5 py-1.5 text-xs font-medium text-white bg-[#1C1917] hover:bg-[#292524] rounded-md transition-colors whitespace-nowrap shrink-0"
@@ -480,7 +500,13 @@ export default function App() {
               <select
                 id="active-project-select"
                 value={selectedProjectId}
-                onChange={(e) => setSelectedProjectId(e.target.value)}
+                onChange={(e) => {
+                  if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
+                    setStatusBanner({ type: 'info', text: 'Kaydedilmemiş sayı planı taslağı var. Proje değiştirmeden önce taslağı kaydedin veya güncel planı yükleyip taslağı bırakın.' });
+                    return;
+                  }
+                  setSelectedProjectId(e.target.value);
+                }}
                 className="w-full px-2.5 py-2 text-xs font-medium bg-white border border-[#D6CEBE] rounded-md text-[#1C1917] focus:outline-none focus:border-[#9A3412]"
               >
                 {projects.map((p) => (
@@ -505,7 +531,7 @@ export default function App() {
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setActiveNav(item.id)}
+                    onClick={() => requestNavigation(item.id)}
                     aria-current={isActive ? 'page' : undefined}
                     className={`w-max max-w-[11rem] shrink-0 flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap lg:w-full lg:max-w-none ${
                       isActive
@@ -547,7 +573,11 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setActiveNav('kontrol-merkezi');
+                  if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
+                    requestNavigation('kontrol-merkezi');
+                    return;
+                  }
+                  requestNavigation('kontrol-merkezi');
                   setShowNewProjectForm(true);
                 }}
                 className="px-3 py-1.5 text-xs font-medium text-[#92400E] border border-[#D97706] bg-white hover:bg-[#FEF3C7] rounded whitespace-nowrap shrink-0"
@@ -732,7 +762,7 @@ export default function App() {
                   <button
                     key={step.label}
                     type="button"
-                    onClick={() => setActiveNav(step.section)}
+                    onClick={() => requestNavigation(step.section)}
                     className="p-3 text-left bg-[#FBF9F5] border border-[#E7E2D8] hover:border-[#9A3412] rounded-md transition-colors"
                   >
                     <span className={`block text-xs font-semibold ${step.ready ? 'text-[#166534]' : 'text-[#9A3412]'}`}>
@@ -752,7 +782,7 @@ export default function App() {
                   </span>
                   <button
                     type="button"
-                    onClick={() => setActiveNav('dergi-arsivi')}
+                    onClick={() => requestNavigation('dergi-arsivi')}
                     className="text-xs text-[#9A3412] hover:underline mt-2 inline-block"
                   >
                     IDML Yapısal Denetçisini Aç →
@@ -766,7 +796,7 @@ export default function App() {
                   </span>
                   <button
                     type="button"
-                    onClick={() => setActiveNav('icerik-kutuphanesi')}
+                    onClick={() => requestNavigation('icerik-kutuphanesi')}
                     className="text-xs text-[#9A3412] hover:underline mt-2 inline-block"
                   >
                     İçerik Kütüphanesini İncele →
@@ -780,7 +810,7 @@ export default function App() {
                   </span>
                   <button
                     type="button"
-                    onClick={() => setActiveNav('sayi-planlayici')}
+                    onClick={() => requestNavigation('sayi-planlayici')}
                     className="text-xs text-[#9A3412] hover:underline mt-2 inline-block"
                   >
                     Sayı Planlayıcıya Git →
@@ -794,7 +824,7 @@ export default function App() {
                   </span>
                   <button
                     type="button"
-                    onClick={() => setActiveNav('mizanpaj-calisma-alani')}
+                    onClick={() => requestNavigation('mizanpaj-calisma-alani')}
                     className="text-xs text-[#9A3412] hover:underline mt-2 inline-block"
                   >
                     Çalışma Alanını Başlat →
@@ -931,6 +961,7 @@ export default function App() {
               archetypes={snapshot.archetypes}
               idmlReports={snapshot.idmlReports}
               onSavePlan={handleSaveIssuePlan}
+              onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}
               onOpenLayoutSelection={openDesignerSelection}
               isBusy={isBusy}
             /></Suspense>

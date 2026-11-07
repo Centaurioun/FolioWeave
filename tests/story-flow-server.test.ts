@@ -7,7 +7,7 @@ import type { Express } from 'express';
 import test from 'node:test';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { digestIssueCompositionProposal, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
-import { planWholeIssue } from '../packages/issue-planner/src/index.ts';
+import { applyIssuePlanUpdate, planWholeIssue } from '../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createAppServer } from '../server.ts';
@@ -192,6 +192,40 @@ test('continuation endpoint rejects stale plan and source preconditions', async 
   assert.equal(staleSource.status, 409);
 });
 
+test('removing an optional section constraint invalidates a prior Story Flow continuation digest', async (t) => {
+  const context = await makeContext(t);
+  const current = context.repository.getIssuePlan(context.plan.planId)!;
+  const sectionId = 'section-continuation-digest';
+  const constraint = {
+    sectionId,
+    sectionLabel: 'Features',
+    orderIndex: 0,
+    locked: false,
+    startPageParity: 'any' as const,
+    lockedStartPage: 17,
+    fixedPageCount: 4,
+    minPageBudget: 2,
+    maxPageBudget: 6,
+  };
+  const { plan: withConstraint } = applyIssuePlanUpdate(current, current.version, {
+    articles: current.articles.map((item) => ({ ...item, sectionId, sectionLabel: 'Features' })),
+    sectionConstraints: [constraint],
+  }, context.repository.getValidationContextForProject(context.project.projectId));
+  context.repository.saveIssuePlan(withConstraint);
+  const { lockedStartPage: _lockedStartPage, ...withoutLockedStart } = constraint;
+  const { fixedPageCount: _fixedPageCount, minPageBudget: _minPageBudget, maxPageBudget: _maxPageBudget, ...withoutNumericConstraints } = withoutLockedStart;
+  const { plan: removedConstraint } = applyIssuePlanUpdate(withConstraint, withConstraint.version, {
+    sectionConstraints: [withoutNumericConstraints],
+  }, context.repository.getValidationContextForProject(context.project.projectId));
+  context.repository.saveIssuePlan(removedConstraint);
+
+  const response = await postContinuation({ ...context, plan: withConstraint }, {
+    expectedPlanVersion: removedConstraint.version,
+  });
+  assert.equal(response.status, 409);
+  assert.deepEqual(await response.json(), { error: 'STORY_FLOW_PLAN_DIGEST_STALE' });
+});
+
 test('continuation endpoint exposes refusal diagnostics for an unconfirmed Story binding', async (t) => {
   const context = await makeContext(t);
   const current = context.repository.getIssuePlan(context.plan.planId)!;
@@ -226,6 +260,108 @@ test('continuation endpoint refuses when recomputed schedule ranges do not match
   assert.equal(payload.result.status, 'refused');
   assert.deepEqual(payload.result.alternatives, []);
   assert.ok(payload.result.diagnostics.some((diagnostic) => diagnostic.code === 'whole-issue-schedule-mismatch'));
+});
+
+test('continuation uses persisted stable section constraints and refuses an infeasible saved budget', async (t) => {
+  const context = await makeContext(t);
+  const current = context.repository.getIssuePlan(context.plan.planId)!;
+  const sectionId = 'persisted-section-identity';
+  const constrained = {
+    ...current,
+    version: current.version + 1,
+    sectionConstraints: [{
+      sectionId,
+      sectionLabel: 'Düzenlenmiş Editorya',
+      sectionRole: 'essay' as const,
+      orderIndex: 0,
+      maxPageBudget: 1,
+    }],
+    articles: current.articles.map((item) => ({
+      ...item,
+      sectionId,
+      sectionLabel: 'Düzenlenmiş Editorya',
+    })),
+  };
+  context.repository.saveIssuePlan(constrained);
+  const response = await postContinuation({ ...context, plan: constrained }, { expectedPlanVersion: constrained.version });
+
+  assert.equal(response.status, 200);
+  const payload = await response.json() as { result: { status: string; alternatives: unknown[]; diagnostics: Array<{ code: string }> } };
+  assert.equal(payload.result.status, 'refused');
+  assert.deepEqual(payload.result.alternatives, []);
+  assert.ok(payload.result.diagnostics.some((diagnostic) => diagnostic.code === 'optimizer-infeasible'));
+});
+
+test('continuation preserves a persisted section ID and safe rename in the recomputed schedule', async (t) => {
+  const context = await makeContext(t);
+  const current = context.repository.getIssuePlan(context.plan.planId)!;
+  const sectionId = 'stable-editorial-section';
+  const renamed = {
+    ...current,
+    version: current.version + 1,
+    sectionConstraints: [{
+      sectionId,
+      sectionLabel: 'Yeni Editorya Adı',
+      sectionRole: 'poetry' as const,
+      orderIndex: 0,
+      maxPageBudget: 20,
+    }],
+    articles: current.articles.map((item) => ({ ...item, sectionId, sectionLabel: 'Yeni Editorya Adı' })),
+  };
+  context.repository.saveIssuePlan(renamed);
+  const response = await postContinuation({ ...context, plan: renamed }, { expectedPlanVersion: renamed.version });
+
+  assert.equal(response.status, 200, await response.clone().text());
+  const payload = await response.json() as { result: { status: string; diagnostics: Array<{ code: string }> } };
+  assert.equal(payload.result.status, 'proposed', JSON.stringify(payload.result.diagnostics));
+});
+
+test('Story Flow keeps unrelated articles unconstrained beside persisted section memberships', async (t) => {
+  const context = await makeContext(t);
+  const imported = await context.repository.ingestBuffer(
+    context.project.projectId,
+    'unconstrained-article.docx',
+    await buildSyntheticDocxBuffer('simple-article'),
+    false,
+  );
+  assert.ok(imported.article);
+  const snapshot = context.repository.getWorkspaceSnapshot(context.project.projectId)!;
+  const sectionId = 'one-explicitly-constrained-section';
+  const sectionConstraints = [{
+    sectionId,
+    sectionLabel: 'Constrained feature',
+    sectionRole: 'poetry' as const,
+    orderIndex: 0,
+    maxPageBudget: 20,
+  }];
+  const scheduled = planWholeIssue({
+    planId: context.plan.planId,
+    projectId: context.project.projectId,
+    publicationId: context.plan.publicationId,
+    issueTitle: context.plan.issueTitle,
+    issueNumber: context.plan.issueNumber,
+    targetPageBudget: context.plan.targetPageBudget,
+    articles: [context.article, imported.article],
+    sectionIdByArticleId: new Map([[context.article.articleId, sectionId]]),
+    sectionConstraints,
+    knownArticleIds: new Set(snapshot.articles.map((article) => article.articleId)),
+    knownArchetypeIds: new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId)),
+    fallbackArchetypes: snapshot.archetypes,
+  });
+  const plan = {
+    ...scheduled.plan,
+    version: context.plan.version + 1,
+    updatedAt: new Date().toISOString(),
+    articles: scheduled.plan.articles.map((item) => item.articleId === context.article.articleId
+      ? { ...item, targetIssueFileId: context.idml.fileId, targetStoryId: context.storyId, bindingStatus: 'confirmed' as const }
+      : item),
+  };
+  context.repository.saveIssuePlan(plan);
+  const response = await postContinuation({ ...context, plan }, { expectedPlanVersion: plan.version });
+
+  assert.equal(response.status, 200, await response.clone().text());
+  const payload = await response.json() as { result: { status: string; diagnostics: Array<{ code: string }> } };
+  assert.equal(payload.result.status, 'proposed', JSON.stringify(payload.result.diagnostics));
 });
 
 test('Story Flow analysis rejects stale report identity instead of serving it as current', async (t) => {

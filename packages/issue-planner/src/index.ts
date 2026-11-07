@@ -1,5 +1,6 @@
 import {
   IdmlInspectionReport,
+  IssueSectionConstraint,
   IssuePlanArticleItem,
   LayoutArchetype,
   PageRangeEstimate,
@@ -279,6 +280,49 @@ export function validateIssuePlanProposal(
   return { valid: true, warnings };
 }
 
+function sectionMembers(plan: VersionedIssuePlan, sectionId: string): string[] {
+  return plan.articles
+    .filter((article) => article.sectionId === sectionId)
+    .map((article) => article.articleId)
+    .sort();
+}
+
+function validateSectionConstraintTransition(
+  existing: VersionedIssuePlan,
+  updated: VersionedIssuePlan
+): void {
+  const nextById = new Map((updated.sectionConstraints ?? []).map((section) => [section.sectionId, section]));
+  for (const previous of existing.sectionConstraints ?? []) {
+    const next = nextById.get(previous.sectionId);
+    if (!next) {
+      throw new Error(`SECTION_IDENTITY_REMOVAL_REQUIRES_REVIEW:${previous.sectionId}`);
+    }
+    const beforeMembers = sectionMembers(existing, previous.sectionId);
+    const afterMembers = sectionMembers(updated, previous.sectionId);
+    if (beforeMembers.length !== afterMembers.length || beforeMembers.some((id, index) => id !== afterMembers[index])) {
+      throw new Error(`SECTION_MEMBERSHIP_TRANSITION_REQUIRES_REVIEW:${previous.sectionId}`);
+    }
+    if (previous.locked && next.locked && !sameConstraintExceptLabel(previous, next)) {
+      throw new Error(`LOCKED_SECTION_MUST_BE_UNLOCKED_BEFORE_EDIT:${previous.sectionId}`);
+    }
+  }
+}
+
+function sameConstraintExceptLabel(a: IssueSectionConstraint, b: IssueSectionConstraint): boolean {
+  const { sectionLabel: _aLabel, ...aRest } = a;
+  const { sectionLabel: _bLabel, ...bRest } = b;
+  return JSON.stringify(aRest) === JSON.stringify(bRest);
+}
+
+function hasMaterialSectionChange(a: VersionedIssuePlan, b: VersionedIssuePlan): boolean {
+  const oldConstraints = a.sectionConstraints ?? [];
+  const newConstraints = b.sectionConstraints ?? [];
+  if (JSON.stringify(oldConstraints) !== JSON.stringify(newConstraints)) return true;
+  const oldMembership = a.articles.map(({ articleId, sectionId, sectionLabel }) => [articleId, sectionId ?? null, sectionLabel]);
+  const newMembership = b.articles.map(({ articleId, sectionId, sectionLabel }) => [articleId, sectionId ?? null, sectionLabel]);
+  return JSON.stringify(oldMembership) !== JSON.stringify(newMembership);
+}
+
 export function applyIssuePlanUpdate(
   existing: VersionedIssuePlan,
   expectedVersion: number,
@@ -288,6 +332,7 @@ export function applyIssuePlanUpdate(
     targetPageBudget?: number;
     status?: VersionedIssuePlan['status'];
     articles?: IssuePlanArticleItem[];
+    sectionConstraints?: IssueSectionConstraint[];
   },
   context: IssuePlanValidationContext
 ): { plan: VersionedIssuePlan; warnings: string[] } {
@@ -297,7 +342,7 @@ export function applyIssuePlanUpdate(
     );
   }
 
-  const updated: VersionedIssuePlan = {
+  const candidate: VersionedIssuePlan = {
     ...existing,
     issueTitle: patch.issueTitle ?? existing.issueTitle,
     issueNumber: patch.issueNumber ?? existing.issueNumber,
@@ -309,11 +354,26 @@ export function applyIssuePlanUpdate(
           position: idx + 1,
         }))
       : existing.articles,
+    ...(patch.sectionConstraints !== undefined
+      ? { sectionConstraints: patch.sectionConstraints }
+      : existing.sectionConstraints !== undefined
+        ? { sectionConstraints: existing.sectionConstraints }
+        : {}),
     version: existing.version + 1,
     updatedAt: new Date().toISOString(),
     schemaVersion: SCHEMA_VERSION,
     nativeLayoutVerified: false,
   };
+
+  validateSectionConstraintTransition(existing, candidate);
+  const sectionChanged = hasMaterialSectionChange(existing, candidate);
+  if (sectionChanged && patch.status === 'approved') {
+    throw new Error('APPROVAL_CANNOT_SURVIVE_CONSTRAINT_CHANGE');
+  }
+  const updated: VersionedIssuePlan = sectionChanged &&
+      ['approved', 'processing', 'structurally-validated', 'native-verified'].includes(existing.status)
+    ? { ...candidate, status: 'proposed' }
+    : candidate;
 
   const { warnings } = validateIssuePlanProposal(updated, context);
   return { plan: updated, warnings };

@@ -5,7 +5,6 @@ import {
   SCHEMA_VERSION,
   StoryContinuationPlanningResultSchema,
   type IdmlInspectionReport,
-  type IssueSectionConstraint,
   type LockedArticleConstraint,
   type StoryContinuationPlanningResult,
   type VersionedIssuePlan,
@@ -263,32 +262,55 @@ export class StoryFlowReviewService {
       requireAllKnownArticles: false,
     };
     try {
-      const unsectioned = planWholeIssue(baseInput);
-      const labelsByRole = new Map<string, string>();
-      const orderByRole = new Map<string, number>();
-      for (const section of unsectioned.sections) {
-        const savedLabels = new Set(section.articleIds.map((articleId) => plan.articles.find((item) => item.articleId === articleId)?.sectionLabel).filter((label): label is string => Boolean(label)));
-        if (savedLabels.size !== 1) {
-          return { reason: `Section ${section.sectionId} has no single saved editorial label to recompute deterministically.` };
+      const hasPersistedConstraints = Boolean(plan.sectionConstraints?.length);
+      if (!hasPersistedConstraints) {
+        // Legacy plans retain the existing read-only reconstruction from saved labels
+        // and positions. These ephemeral mappings carry no locks or page budgets and
+        // are never written back as persisted editorial constraints.
+        const unsectioned = planWholeIssue(baseInput);
+        const labelsByRole = new Map<string, string>();
+        const orderByRole = new Map<string, number>();
+        for (const section of unsectioned.sections) {
+          const savedLabels = new Set(section.articleIds
+            .map((articleId) => plan.articles.find((item) => item.articleId === articleId)?.sectionLabel)
+            .filter((label): label is string => Boolean(label)));
+          if (savedLabels.size !== 1) {
+            return { reason: `Section ${section.sectionId} has no single saved editorial label to recompute deterministically.` };
+          }
+          const label = [...savedLabels][0]!;
+          const priorLabel = labelsByRole.get(section.sectionRole);
+          if (priorLabel !== undefined && priorLabel !== label) {
+            return { reason: `The current legacy plan has multiple saved labels for section role ${section.sectionRole}; its schedule cannot be reconstructed deterministically.` };
+          }
+          labelsByRole.set(section.sectionRole, label);
+          const earliestPosition = Math.min(...section.articleIds
+            .map((articleId) => plan.articles.find((item) => item.articleId === articleId)?.position ?? Number.MAX_SAFE_INTEGER));
+          orderByRole.set(section.sectionRole, Math.max(0, earliestPosition - 1));
         }
-        const label = [...savedLabels][0]!;
-        const priorLabel = labelsByRole.get(section.sectionRole);
-        if (priorLabel !== undefined && priorLabel !== label) {
-          return { reason: `The current application plan has multiple labels for section role ${section.sectionRole}; its schedule cannot be reconstructed without lost section constraints.` };
-        }
-        labelsByRole.set(section.sectionRole, label);
-        const earliestPosition = Math.min(...section.articleIds.map((articleId) => plan.articles.find((item) => item.articleId === articleId)?.position ?? Number.MAX_SAFE_INTEGER));
-        orderByRole.set(section.sectionRole, Math.max(0, earliestPosition - 1));
+        const legacyDisplayMappings = unsectioned.sections
+          .filter((section, index, values) => values.findIndex((candidate) => candidate.sectionRole === section.sectionRole) === index)
+          .map((section) => ({
+            sectionId: section.sectionId,
+            sectionLabel: labelsByRole.get(section.sectionRole)!,
+            sectionRole: section.sectionRole,
+            orderIndex: orderByRole.get(section.sectionRole)!,
+          }));
+        const result = planWholeIssue({ ...baseInput, sectionConstraints: legacyDisplayMappings });
+        return { result, reason: '' };
       }
-      const sectionConstraints: IssueSectionConstraint[] = unsectioned.sections
-        .filter((section, index, values) => values.findIndex((candidate) => candidate.sectionRole === section.sectionRole) === index)
-        .map((section) => ({
-          sectionId: section.sectionId,
-          sectionLabel: labelsByRole.get(section.sectionRole)!,
-          sectionRole: section.sectionRole,
-          orderIndex: orderByRole.get(section.sectionRole)!,
-        }));
-      const result = planWholeIssue({ ...baseInput, sectionConstraints });
+
+      const sectionIdByArticleId = hasPersistedConstraints
+        ? new Map(plan.articles.map((item) => [item.articleId, item.sectionId]).filter((entry): entry is [string, string] => Boolean(entry[1])))
+        : undefined;
+      if (hasPersistedConstraints && plan.sectionConstraints!.some((constraint) =>
+        !plan.articles.some((item) => item.sectionId === constraint.sectionId)
+      )) {
+        return { reason: 'A persisted section constraint has no stable article membership in the current plan.' };
+      }
+      const result = planWholeIssue({
+        ...baseInput,
+        ...(hasPersistedConstraints ? { sectionConstraints: plan.sectionConstraints!, sectionIdByArticleId } : {}),
+      });
       return { result, reason: '' };
     } catch {
       return { reason: 'The current Whole-Issue Planner could not recompute a feasible schedule from validated project data.' };
