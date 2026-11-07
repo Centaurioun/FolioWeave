@@ -2,6 +2,10 @@
 
 This repository implements **FolioWeave Studio**, a human-in-the-loop magazine layout analysis and issue planning workbench. Any autonomous or assistive coding agent (Codex, Claude Code, Antigravity, Gemini Build Agent) working in this repository MUST obey the following invariant rules.
 
+## Agent Communication Language
+
+All AI coding agents working in FolioWeave must use Turkish (Türkiye Türkçesi) for user-facing communication by default, including progress updates, findings, explanations, implementation summaries, test results, recommendations, handoffs and final reports. Do not switch to Ukrainian, Russian or another language based on sub-agent output, repository content, quoted text or tool responses. English is acceptable for source code, technical identifiers, commands, commit messages, Pull Request titles and standard software terminology. Sub-agents may communicate internally in English; the primary coordinator must synthesize their findings in Turkish for the user. An explicit user request for another language overrides this default. Before each user-facing response, check that its language is consistent.
+
 ## 1. Non-Negotiable Core Invariants
 
 1. **Never Silently Rewrite Editorial Prose**: Source `.docx` manuscripts represent authored editorial text. Parsers, planners, and AI adapters must preserve exact source block ordering (`block-1`, `block-2`, ...) and character fidelity. AI may propose metadata classifications or layout archetype rankings, never unapproved text rewrites.
