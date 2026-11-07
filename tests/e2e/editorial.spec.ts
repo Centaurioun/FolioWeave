@@ -188,10 +188,18 @@ test('navigates QC findings and issue-plan targets to current layout selections'
   await page.getByLabel(projectSelect).selectOption({ label: 'Mizan & Bellek — Sayı 49 Hazırlık (ÖRNEK VERİ)' });
   await openSection(page, /Sayı Planlayıcı/);
   await expect(page.getByRole('heading', { name: /Sayı 49/ })).toBeVisible();
-  const route = page.getByRole('button', { name: 'Makale ve Story hedefini mizanpajda aç' });
+  const route = page.getByRole('button', { name: /Story hedefini mizanpajda incele/ });
   await expect(route.first()).toBeVisible();
   await route.first().click();
   await expect(page.getByRole('heading', { name: /Yapısal Forma Şeması/ })).toBeVisible();
+  const storyFlow = page.getByRole('region', { name: 'Öykü Akışı' });
+  await expect(storyFlow).toBeVisible();
+  await expect(storyFlow).toContainText(/Story [^ ]+/);
+  await expect(storyFlow).toContainText(/Metin Çerçevesi Zinciri/);
+  await expect(storyFlow).toContainText('Gözlenen sayfalar:');
+  await expect(storyFlow).toContainText('Gözlenen formalıklar:');
+  await expect(storyFlow).toContainText('Gerçek taşma ölçülmedi');
+  await expect(storyFlow.getByRole('button', { name: 'Devam önerilerini hesapla' })).toBeDisabled();
 });
 
 test('provides native adapter unavailable messaging without claiming a render', async ({ page }) => {
@@ -214,8 +222,41 @@ test('composes a synthetic output, reports its status, and reopens the completed
   expect(bindingValue).toBeTruthy();
   await storyBinding.selectOption(bindingValue!);
   await page.getByLabel('Bu makalenin bu etkin Story bağlantısını onaylıyorum.').check();
+  const storyFlowRoute = page.getByRole('button', { name: /Story hedefini mizanpajda incele/ });
+  await expect(storyFlowRoute.first()).toBeDisabled();
   await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
   await expect(page.getByText(/Sayı planı doğrulandı ve v\d+ olarak kaydedildi/)).toBeVisible();
+
+  await expect(storyFlowRoute.first()).toBeVisible();
+  await expect(storyFlowRoute.first()).toBeEnabled();
+  await storyFlowRoute.first().click();
+  const storyFlow = page.getByRole('region', { name: 'Öykü Akışı' });
+  await expect(storyFlow).toBeVisible();
+  await expect(storyFlow.getByRole('button', { name: 'Devam önerilerini hesapla' })).toBeEnabled();
+  const projectId = await page.getByLabel(projectSelect).inputValue();
+  const readOnlySnapshot = async () => {
+    const response = await page.request.get(`/api/projects/${encodeURIComponent(projectId)}`);
+    expect(response.ok()).toBeTruthy();
+    const snapshot = await response.json();
+    return JSON.stringify({
+      files: snapshot.files.map(({ fileId, sha256 }: { fileId: string; sha256: string }) => ({ fileId, sha256 })),
+      plans: snapshot.issuePlans.map(({ planId, version, articles }: { planId: string; version: number; articles: unknown[] }) => ({ planId, version, articles })),
+      compositionIds: snapshot.issueCompositions.map(({ compositionId }: { compositionId: string }) => compositionId),
+    });
+  };
+  const beforeStoryFlow = await readOnlySnapshot();
+  await storyFlow.getByRole('button', { name: 'Devam önerilerini hesapla' }).click();
+  await expect(storyFlow.getByRole('heading', { name: 'Devam Sayfası Önerisi — çevrimdışı değerlendirme' })).toBeVisible();
+  await expect(storyFlow).toContainText('Gerçek taşma ölçülmedi');
+  await expect(storyFlow.getByText('Mevcut zinciri koru')).toBeVisible();
+  await expect(storyFlow.getByText('İnceleme gerektiren devam sayfası')).toBeVisible();
+  await expect(storyFlow).toContainText('Kaynak IDML’de gözlenen Story zinciri korunur.');
+  await expect(storyFlow).not.toContainText('Retain the observed source thread');
+  await expect(storyFlow).not.toContainText(/InDesign'a Uygula|InDesign’da Uygula/);
+  await expect(storyFlow).toContainText('Font ve glif ölçüleri bilinmiyor.');
+  const storyFlowA11y = await new AxeBuilder({ page }).include('[aria-labelledby="story-flow-review-title"]').analyze();
+  expect(storyFlowA11y.violations).toEqual([]);
+  expect(await readOnlySnapshot()).toBe(beforeStoryFlow);
 
   await openSection(page, /Mizanpaj Çalışma Alanı/);
   await page.getByRole('radio', { name: 'Tek makale' }).check();
@@ -246,6 +287,8 @@ test('composes a synthetic output, reports its status, and reopens the completed
   await expect(reopen).toBeVisible();
   await expect(reopen.locator('option')).toHaveCount(1);
   await expect(page.getByRole('status').filter({ hasText: /Önceki tamamlanmış kayıt/ })).toBeVisible();
+  await page.getByLabel(projectSelect).selectOption({ label: '[G2 SYNTHETIC TEST] Legacy and ambiguous geometry' });
+  await expect(page.getByRole('region', { name: 'Öykü Akışı' })).toHaveCount(0);
 });
 
 test('keeps navigation, proof panes, filenames, and focus usable at required widths', async ({ page }) => {

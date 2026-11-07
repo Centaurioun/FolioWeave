@@ -285,7 +285,7 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
         <section className={`${panelClass} space-y-3 p-4`} aria-labelledby="composer-review-heading">
           <h3 id="composer-review-heading" className="flex items-center gap-2 text-sm font-semibold text-[#1C1917]"><ShieldCheck className="h-4 w-4 text-[#9A3412]" />3. Tam teklif incelemesi</h3>
           <p className="rounded border border-[#E7E2D8] bg-white p-3 text-sm leading-6 text-[#57534E]">{mode === 'single' ? 'Tek makale taslağı' : 'Sayı düzeyinde çoklu makale taslağı'} · plan sürümü {plan.version} · {selectedArticles.length} makale. Her blok aşağıda hedef Story ve mevcut stilleriyle listelenir.</p>
-          <div className="max-h-[34rem] space-y-3 overflow-y-auto" aria-label="Tüm blok ve stil eşlemeleri" tabIndex={0}>
+          <div className="max-h-[34rem] space-y-3 overflow-y-auto" role="region" aria-label="Tüm blok ve stil eşlemeleri" tabIndex={0}>
             {articleReadiness.map(({ article, blocks, articleMappings, targetStoryId, ready, blockedCount: blocked }) => <article key={article.articleId} className="rounded border border-[#E7E2D8] bg-white p-3">
               <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-semibold text-[#1C1917]">{article.title}</h4><span className={`text-xs font-semibold ${ready ? 'text-[#15803D]' : 'text-[#9A3412]'}`}>{ready ? 'Eşleme hazır' : `${blocked} engelli blok / eksik eşleme`}</span></div>
               <p className="mt-1 break-all text-xs text-[#625C56]">DOCX {article.sourceFileId} · SHA-256 {article.sourceSha256} · hedef Story <code className="font-mono-tabular">{targetStoryId || 'seçilmedi'}</code></p>

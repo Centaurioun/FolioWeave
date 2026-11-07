@@ -55,6 +55,7 @@ import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
 import { composeIdmlStories } from './packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants, AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE } from './src/server/ai-consent.ts';
+import { StoryFlowReviewService, StoryFlowServiceError } from './src/server/story-flow-service.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -215,6 +216,7 @@ function getDefaultApprovalStorePath(dataRoot = getDefaultDataRoot()): string {
 
 export async function createAppServer(options: AppServerOptions = {}) {
   const repository = options.projectRepository ?? projectRepository;
+  const storyFlowReviewService = new StoryFlowReviewService(repository);
   const aiConsentGrants = new AIConsentGrants(options.now);
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
   await repository.ensureInitialized();
@@ -708,6 +710,38 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
     }
     return res.json(snap);
+  });
+
+  // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.
+  app.post('/api/projects/:projectId/story-flow/analysis', async (req, res) => {
+    if (!isSafeLocalMutationRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const result = await storyFlowReviewService.analyze(req.params.projectId, req.body);
+      if (result.analysis.observedFrameIds.length > 256 || result.analysis.diagnostics.length > 256) {
+        return res.status(413).json({ error: 'STORY_FLOW_RESPONSE_LIMIT_EXCEEDED' });
+      }
+      return res.json(result);
+    } catch (error) {
+      if (error instanceof StoryFlowServiceError) return res.status(error.status).json({ error: error.code });
+      return res.status(422).json({ error: 'STORY_FLOW_ANALYSIS_FAILED' });
+    }
+  });
+
+  // Continuation evaluation is read-only and never creates an approval, job, artifact, or native operation.
+  app.post('/api/projects/:projectId/story-flow/continuation', async (req, res) => {
+    if (!isSafeLocalMutationRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const result = await storyFlowReviewService.continuation(req.params.projectId, req.body);
+      if (result.result.alternatives.some((alternative) => alternative.observedStructure.frameIds.length > 256)) {
+        return res.status(413).json({ error: 'STORY_FLOW_RESPONSE_LIMIT_EXCEEDED' });
+      }
+      return res.json(result);
+    } catch (error) {
+      if (error instanceof StoryFlowServiceError) return res.status(error.status).json({ error: error.code });
+      return res.status(422).json({ error: 'STORY_FLOW_CONTINUATION_FAILED' });
+    }
   });
 
   // 5. POST /api/projects/:projectId/files (Multipart upload)

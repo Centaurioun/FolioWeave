@@ -9,6 +9,8 @@ import {
   IssueCompositionRequest,
   LayoutArchetype,
   ProjectRecord,
+  StoryContinuationPlanningResult,
+  StoryFlowAnalysis,
   StructuredArticle,
   UploadedFileRecord,
   VersionedIssuePlan,
@@ -81,6 +83,44 @@ export interface ValidateEditOperationResponse {
   error?: string;
 }
 
+export interface StoryFlowAnalysisResponse {
+  projectId: string;
+  planId: string;
+  planVersion: number;
+  planDigest: string;
+  articleId: string;
+  articleSha256: string;
+  sourceFileId: string;
+  sourceIdmlSha256: string;
+  targetStoryId: string;
+  bindingStatus: IssuePlanArticleItem['bindingStatus'];
+  bindingMatchesSelection: boolean;
+  analysis: StoryFlowAnalysis;
+}
+
+export interface StoryFlowContinuationResponse {
+  projectId: string;
+  planId: string;
+  planVersion: number;
+  planDigest: string;
+  articleId: string;
+  articleSha256: string;
+  sourceFileId: string;
+  sourceIdmlSha256: string;
+  targetStoryId: string;
+  result: StoryContinuationPlanningResult;
+}
+
+export interface StoryFlowRequestIdentity {
+  planId: string;
+  articleId: string;
+  idmlFileId: string;
+  storyId: string;
+  expectedPlanVersion: number;
+  expectedIdmlSha256: string;
+  expectedArticleSha256: string;
+}
+
 async function handleJson<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -114,6 +154,26 @@ export const api = {
     return fetch(`/api/projects/${encodeURIComponent(projectId)}`).then((r) =>
       handleJson<WorkspaceSnapshot>(r)
     );
+  },
+
+  analyzeStoryFlow(projectId: string, payload: StoryFlowRequestIdentity, signal?: AbortSignal): Promise<StoryFlowAnalysisResponse> {
+    return fetch(`/api/projects/${encodeURIComponent(projectId)}/story-flow/analysis`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      cache: 'no-store',
+      signal,
+    }).then((response) => handleJson<StoryFlowAnalysisResponse>(response));
+  },
+
+  planStoryContinuation(projectId: string, payload: StoryFlowRequestIdentity & { expectedPlanDigest: string }, signal?: AbortSignal): Promise<StoryFlowContinuationResponse> {
+    return fetch(`/api/projects/${encodeURIComponent(projectId)}/story-flow/continuation`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      cache: 'no-store',
+      signal,
+    }).then((response) => handleJson<StoryFlowContinuationResponse>(response));
   },
 
   uploadFile(

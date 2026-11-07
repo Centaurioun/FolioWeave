@@ -62,6 +62,13 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [planWarnings, setPlanWarnings] = useState<string[]>([]);
 
+  const hasUnsavedPlanChanges = Boolean(plan && (
+    issueTitle !== plan.issueTitle ||
+    issueNumber !== plan.issueNumber ||
+    targetPageBudget !== plan.targetPageBudget ||
+    JSON.stringify(items) !== JSON.stringify(plan.articles)
+  ));
+
   useEffect(() => {
     if (plan) {
       setIssueTitle(plan.issueTitle);
@@ -484,7 +491,12 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                                   <input type="checkbox" disabled={!confirmable} checked={item.bindingStatus === 'confirmed'} onChange={(event) => setItems((prev) => prev.map((candidate, itemIndex) => itemIndex === idx ? { ...candidate, bindingStatus: event.target.checked ? 'confirmed' : 'inferred' } : candidate))} className="mt-0.5 accent-[#9A3412]" />
                                   <span>{confirmable ? 'Bu makalenin bu etkin Story bağlantısını onaylıyorum.' : 'Etkin ve desteklenen Story seçilmeden bağlantı onaylanamaz.'}</span>
                                 </label>
-                                {onOpenLayoutSelection && report && story && targetSpreadId && <button type="button" onClick={() => onOpenLayoutSelection({ fileId: report.fileId, spreadId: targetSpreadId, ...(targetFrame ? { frameId: targetFrame.frameId } : {}), ...(confirmable ? { storyId: story.storyId } : {}), articleId: item.articleId })} className="mt-2 rounded border border-[#D6CEBE] px-2 py-1 text-[11px] text-[#9A3412] underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]">Makale ve Story hedefini mizanpajda aç</button>}
+                                {onOpenLayoutSelection && report && story && targetSpreadId && (
+                                  <>
+                                    <button type="button" disabled={hasUnsavedPlanChanges} aria-label={`Öykü akışını ve Story hedefini mizanpajda incele: ${art?.title ?? item.articleId}`} onClick={() => onOpenLayoutSelection({ fileId: report.fileId, spreadId: targetSpreadId, ...(targetFrame ? { frameId: targetFrame.frameId } : {}), ...(confirmable ? { storyId: story.storyId } : {}), articleId: item.articleId })} className="mt-2 rounded border border-[#D6CEBE] px-2 py-1 text-[11px] text-[#9A3412] underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412] disabled:cursor-not-allowed disabled:opacity-50">Öykü akışını ve Story hedefini mizanpajda incele</button>
+                                    {hasUnsavedPlanChanges && <span className="mt-1 block text-[10px] text-[#7C2D12]" role="status">Güncel taslakla incelemek için önce sayı planını kaydedin.</span>}
+                                  </>
+                                )}
                               </>
                             );
                           })()}
