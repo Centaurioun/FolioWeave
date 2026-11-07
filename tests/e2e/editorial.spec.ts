@@ -129,6 +129,11 @@ test('clears saved optional numeric section constraints without losing other sec
     ['En çok sayfa', '6'],
   ] as const;
   for (const [label, value] of optionalFields) await page.getByLabel(label).fill(value);
+  const keyboardStartPage = page.getByLabel('Sabit başlangıç sayfası');
+  await keyboardStartPage.focus();
+  await keyboardStartPage.press('ArrowUp');
+  await keyboardStartPage.press('ArrowDown');
+  await expect(keyboardStartPage).toHaveValue('17');
   await page.getByRole('checkbox', { name: /bölümünü kilitle/i }).check();
   for (const [label] of optionalFields) await expect(page.getByLabel(label)).toBeDisabled();
   await page.getByRole('checkbox', { name: /bölümünü kilitle/i }).uncheck();
@@ -152,6 +157,7 @@ test('clears saved optional numeric section constraints without losing other sec
   await openSection(page, /Sayı Planlayıcı/);
   await page.getByLabel('En çok sayfa').fill('3');
   await expect(page.getByText(/sabit sayfa sayısı en düşük\/en yüksek bütçe aralığıyla çelişiyor/i)).toBeVisible();
+  await expect(page.getByRole('button', { name: /Doğrula ve Kaydet/ })).toBeDisabled();
   const lockedStart = page.getByLabel('Sabit başlangıç sayfası');
   await lockedStart.fill('');
   await page.getByLabel('Sabit sayfa sayısı').fill('');
