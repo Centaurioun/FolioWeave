@@ -1,5 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../../packages/fixtures/src/index.ts';
 
 const syntheticProject = '[G2 SYNTHETIC TEST] Editorial E2E workspace';
 const projectSelect = 'Aktif Yayın Projesi';
@@ -16,6 +17,27 @@ async function loadDashboardFixture(page: Page, key: string) {
   const fixture = page.getByText(new RegExp(`${key.replace('.', '\\.')}(?: \\(|$)`)).locator('xpath=../..');
   await fixture.getByRole('button', { name: 'Fikstürü Ayrıştır ve Test Et' }).click();
   await expect(page.getByRole('status')).toContainText(key);
+}
+
+async function createSectionConstraintProject(page: Page, name: string) {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+  await page.getByLabel('Proje Çalışma Adı *').fill(name);
+  await page.getByLabel('Dergi / Yayın Adı *').fill('Synthetic Section Constraints Press');
+  await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+  await expect(page.getByRole('heading', { name })).toBeVisible();
+
+  const upload = async (file: { name: string; buffer: Buffer }) => {
+    const chooserPromise = page.waitForEvent('filechooser');
+    await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+    const chooser = await chooserPromise;
+    await chooser.setFiles({ name: file.name, mimeType: 'application/octet-stream', buffer: file.buffer });
+    await expect(page.getByRole('status')).toContainText(file.name);
+  };
+  await upload({ name: 'section-constraints-layout.idml', buffer: await buildSyntheticIdmlBuffer('threaded-story') });
+  await openSection(page, /Kontrol Merkezi/);
+  await upload({ name: 'section-constraints-article.docx', buffer: await buildSyntheticDocxBuffer('plain-article') });
+  await openSection(page, /Sayı Planlayıcı/);
 }
 
 async function openSection(page: Page, name: RegExp) {
@@ -39,6 +61,55 @@ test('launches, creates an empty project, and switches to a selected synthetic p
   await page.getByLabel(projectSelect).selectOption({ label: syntheticProject });
   await expect(page.getByLabel(projectSelect)).toHaveValue(/proj-/);
   await expect(page.getByRole('button', { name: /G2-synthetic-layout\.idml/ })).toBeVisible();
+});
+
+test('edits persisted section constraints accessibly and blocks navigation while the plan is dirty', async ({ page }) => {
+  const projectName = `[Section Constraints E2E] ${Date.now()}`;
+  await createSectionConstraintProject(page, projectName);
+  await page.getByRole('button', { name: 'Plana Ekle' }).click();
+  await page.getByRole('button', { name: 'Bölüm kısıtı ekle' }).click();
+  const membership = page.getByLabel('Bölüm kimliği sıra 1');
+  const sectionId = await membership.locator('option').nth(1).getAttribute('value');
+  expect(sectionId).toBeTruthy();
+  await membership.selectOption(sectionId!);
+  const sectionName = page.getByLabel('Bölüm adı');
+  await sectionName.fill('Dosya');
+
+  const projectsResponse = await page.request.get('/api/projects');
+  const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
+  const project = projects.find((candidate) => candidate.name === projectName);
+  expect(project).toBeTruthy();
+  const initialSnapshot = await (await page.request.get(`/api/projects/${project!.projectId}`)).json();
+  const currentPlan = initialSnapshot.issuePlans[0];
+  expect(currentPlan).toBeTruthy();
+
+  const saveInitialResponse = page.waitForResponse((candidate) => candidate.url().endsWith(`/api/issue-plans/${currentPlan.planId}`) && candidate.request().method() === 'PATCH');
+  await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
+  expect((await saveInitialResponse).status()).toBe(200);
+  await expect(page.getByRole('status').filter({ hasText: 'olarak kaydedildi' })).toBeVisible();
+
+  const editorAudit = await new AxeBuilder({ page }).include('[aria-labelledby="section-constraints-heading"]').analyze();
+  expect(editorAudit.violations).toEqual([]);
+  await sectionName.fill('Dosya Özel Sayısı');
+  const saveRenameResponse = page.waitForResponse((candidate) => candidate.url().endsWith(`/api/issue-plans/${currentPlan.planId}`) && candidate.request().method() === 'PATCH');
+  await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
+  expect((await saveRenameResponse).status()).toBe(200);
+  await expect(page.getByRole('status').filter({ hasText: /v\d+ olarak kaydedildi/ })).toBeVisible();
+
+  const savedPlanResponse = await page.request.get(`/api/issue-plans/${currentPlan.planId}`);
+  const savedPlan = (await savedPlanResponse.json()).plan;
+  expect(savedPlan.sectionConstraints[0].sectionId).toBe(sectionId);
+  expect(savedPlan.articles[0].sectionId).toBe(sectionId);
+  expect(savedPlan.sectionConstraints[0].sectionLabel).toBe('Dosya Özel Sayısı');
+
+  await page.reload();
+  await openSection(page, /Sayı Planlayıcı/);
+  await expect(page.getByLabel('Bölüm kimliği sıra 1')).toBeDisabled();
+  await expect(page.getByLabel('Bölüm adı')).toHaveValue('Dosya Özel Sayısı');
+  await page.getByLabel('Bölüm adı').fill('Kaydedilmemiş son ad');
+  await page.getByRole('button', { name: /Mizanpa.*Çalışma Alanı/ }).click();
+  await expect(page.getByRole('heading', { name: currentPlan.issueTitle })).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: 'Kaydedilmemiş sayı planı taslağı' })).toBeVisible();
 });
 
 test('same-origin browser status GET allows omitted Origin only behind pairing authentication', async ({ page }) => {

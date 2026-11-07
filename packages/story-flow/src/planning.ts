@@ -64,7 +64,10 @@ function scheduleConsistencyIssues(plan: VersionedIssuePlan, result: WholeIssueP
       continue;
     }
     if (placement.position !== planned.position) issues.push(`Placement order for ${placement.articleId} differs from the current issue plan.`);
-    if (placement.sectionLabel !== planned.sectionLabel) issues.push(`Section assignment for ${placement.articleId} differs from the current issue plan.`);
+    if (placement.sectionLabel !== planned.sectionLabel && !(plan.sectionConstraints?.length && planned.sectionId === undefined)) {
+      issues.push(`Section assignment for ${placement.articleId} differs from the current issue plan.`);
+    }
+    if (planned.sectionId !== undefined && placement.sectionId !== planned.sectionId) issues.push(`Stable section identity for ${placement.articleId} differs from the current issue plan.`);
     if (placement.locked !== planned.locked) issues.push(`Lock state for ${placement.articleId} differs from the current issue plan.`);
     if (placement.archetypeCandidates.length !== planned.archetypeCandidates.length ||
         placement.archetypeCandidates.some((candidate, index) => candidate !== planned.archetypeCandidates[index])) {
@@ -143,6 +146,27 @@ function scheduleConsistencyIssues(plan: VersionedIssuePlan, result: WholeIssueP
         (section.startPageParity === 'recto' && first.startPageMin % 2 !== 1) ||
         (section.startPageParity === 'verso' && first.startPageMin % 2 !== 0)) {
       issues.push(`Section ${sectionId} start-page lock/parity conflicts with its first placement.`);
+    }
+  }
+
+  if (plan.sectionConstraints?.length) {
+    for (const constraint of plan.sectionConstraints) {
+      const summary = sectionsById.get(constraint.sectionId);
+      if (!summary) {
+        issues.push(`Persisted section ${constraint.sectionId} is absent from the recomputed schedule.`);
+        continue;
+      }
+      if (summary.sectionLabel !== constraint.sectionLabel ||
+          (constraint.sectionRole !== undefined && summary.sectionRole !== constraint.sectionRole) ||
+          (constraint.orderIndex !== undefined && summary.orderIndex !== constraint.orderIndex) ||
+          summary.locked !== Boolean(constraint.locked) ||
+          summary.lockedStartPage !== constraint.lockedStartPage ||
+          summary.startPageParity !== (constraint.startPageParity ?? 'any') ||
+          summary.fixedPageCount !== constraint.fixedPageCount ||
+          summary.minPageBudget !== constraint.minPageBudget ||
+          summary.maxPageBudget !== constraint.maxPageBudget) {
+        issues.push(`Recomputed schedule for persisted section ${constraint.sectionId} does not preserve its exact constraints.`);
+      }
     }
   }
 
@@ -281,12 +305,18 @@ export async function planStoryContinuation(input: StoryContinuationPlanningInpu
   if (!flow || flow.status !== 'verified-structural-chain') fail('story-flow-not-verified', 'A single active, visible, reciprocal, source-grounded Story chain is required.');
   const lock = effectiveLockedArticles.find((candidate) => candidate.articleId === article.articleId);
   if (item?.locked || lock) fail('locked-article', 'The article placement is locked; adding continuation capacity would alter that placement.');
-  const section = effectiveSectionConstraints.find((candidate) => candidate.sectionLabel === item?.sectionLabel || candidate.sectionId === item?.sectionLabel);
+  const section = item?.sectionId !== undefined
+    ? effectiveSectionConstraints.find((candidate) => candidate.sectionId === item.sectionId)
+    : plan.sectionConstraints?.length
+      ? undefined
+      : effectiveSectionConstraints.find((candidate) => candidate.sectionLabel === item?.sectionLabel || candidate.sectionId === item?.sectionLabel);
   if (section?.locked || (section?.fixedPageCount !== undefined && section.fixedPageCount > 0)) {
     fail('locked-section', 'The article section has a hard lock or fixed page count that prevents adding a continuation page.');
   }
   if (section?.maxPageBudget !== undefined) {
-    const sectionMaximum = plan.articles.filter((planned) => planned.sectionLabel === section.sectionLabel)
+    const sectionMaximum = plan.articles.filter((planned) => planned.sectionId !== undefined
+      ? planned.sectionId === section.sectionId
+      : planned.sectionLabel === section.sectionLabel)
       .reduce((sum, planned) => sum + planned.estimatedPages.max, 0);
     if (sectionMaximum + 1 > section.maxPageBudget) fail('section-budget-exceeded', 'Adding a continuation page exceeds the section maximum page budget.');
   }
@@ -319,6 +349,7 @@ export async function planStoryContinuation(input: StoryContinuationPlanningInpu
           ? { ...candidate, estimatedPages: updatedRange, pageFitRecord: { ...candidate.pageFitRecord, estimatedPages: updatedRange, rationale: 'Hypothetical continuation page; native fit remains unmeasured.' } }
           : candidate),
         sectionConstraints: effectiveSectionConstraints,
+        sectionConstraintsUseStableIds: Boolean(plan.sectionConstraints?.length),
         lockedArticles: effectiveLockedArticles,
         expectedVersion: input.expectedPlanVersion,
         humanApprovalGranted: plan.status === 'approved',

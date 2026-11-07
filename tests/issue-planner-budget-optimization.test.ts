@@ -5,6 +5,7 @@ import {
 } from '../packages/contracts/src/index.ts';
 import {
   buildSyntheticTwentyArticleCorpus as buildTwentyArticleCorpus,
+  computePlacementSchedule,
   computeParityPadding,
   planWholeIssue,
   validateAndOptimizeIssueBudget,
@@ -163,4 +164,25 @@ test('#34 Constraint Validation: detects fixed-page section capacity overflow (F
     report.diagnostics.some((d) => d.code === 'LOCKED_START_PAGE_PRECEDING_OVERFLOW'),
     'Must detect LOCKED_START_PAGE_PRECEDING_OVERFLOW when preceding sections overflow past lockedStartPage'
   );
+});
+
+test('budget scheduling does not resolve persisted constraints by a duplicate display label', () => {
+  const article = buildTwentyArticleCorpus()[5]!;
+  const placement = planWholeIssue({
+    planId: 'legacy-section-placement',
+    projectId: 'proj-1',
+    publicationId: 'pub-1',
+    issueTitle: 'Issue',
+    issueNumber: '1',
+    targetPageBudget: 80,
+    articles: [article],
+  }).placements[0]!;
+
+  assert.throws(() => computePlacementSchedule([placement], [{
+    sectionId: 'different-stable-id',
+    sectionLabel: placement.sectionLabel,
+    sectionRole: placement.sectionRole,
+    locked: true,
+    lockedStartPage: 5,
+  }], [], true), /UNKNOWN_SECTION_MEMBERSHIP/);
 });

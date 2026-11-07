@@ -23,6 +23,7 @@ export interface BudgetOptimizationInput {
   plan: VersionedIssuePlan;
   placements: readonly PlannedArticlePlacement[];
   sectionConstraints?: readonly IssueSectionConstraint[];
+  sectionConstraintsUseStableIds?: boolean;
   lockedArticles?: readonly LockedArticleConstraint[];
   knownArticleIds?: ReadonlySet<string>;
   requireAllKnownArticles?: boolean;
@@ -54,7 +55,8 @@ export function computeParityPadding(
 export function computePlacementSchedule(
   placements: readonly PlannedArticlePlacement[],
   sectionConstraints: readonly IssueSectionConstraint[] = [],
-  lockedArticles: readonly LockedArticleConstraint[] = []
+  lockedArticles: readonly LockedArticleConstraint[] = [],
+  sectionConstraintsUseStableIds = false
 ): {
   scheduledPlacements: PlannedArticlePlacement[];
   sections: PlannedSectionSummary[];
@@ -63,10 +65,16 @@ export function computePlacementSchedule(
   totalParityPaddingPages: number;
 } {
   const sectionConstraintById = new Map<string, IssueSectionConstraint>();
-  const sectionConstraintByLabel = new Map<string, IssueSectionConstraint>();
   for (const sc of sectionConstraints) {
+    if (sectionConstraintById.has(sc.sectionId)) throw new Error(`DUPLICATE_SECTION_ID: ${sc.sectionId}`);
     sectionConstraintById.set(sc.sectionId, sc);
-    sectionConstraintByLabel.set(sc.sectionLabel, sc);
+  }
+  if (sectionConstraintsUseStableIds) {
+    for (const constraint of sectionConstraints) {
+      if (!placements.some((placement) => placement.sectionId === constraint.sectionId)) {
+        throw new Error(`UNKNOWN_SECTION_MEMBERSHIP: Persisted section ${constraint.sectionId} has no scheduled article.`);
+      }
+    }
   }
 
   const lockedArticleMap = new Map<string, LockedArticleConstraint>();
@@ -97,9 +105,10 @@ export function computePlacementSchedule(
 
   for (let idx = 0; idx < placements.length; idx++) {
     const item = placements[idx];
-    const constraint =
-      sectionConstraintById.get(item.sectionId) ??
-      sectionConstraintByLabel.get(item.sectionLabel);
+    const constraint = sectionConstraintById.get(item.sectionId) ??
+      (!sectionConstraintsUseStableIds
+        ? sectionConstraints.find((candidate) => candidate.sectionLabel === item.sectionLabel)
+        : undefined);
     const articleLock = lockedArticleMap.get(item.articleId);
     const isFirstInSection = item.sectionId !== currentSectionKey;
 
@@ -552,11 +561,11 @@ export function validateAndOptimizeIssueBudget(
 
   // 6. Compute schedule and check section/page overflows
   const { scheduledPlacements, sections, totalMinPages, totalMaxPages, totalParityPaddingPages } =
-    computePlacementSchedule(input.placements, sectionConstraints, lockedArticles);
+    computePlacementSchedule(input.placements, sectionConstraints, lockedArticles, Boolean(input.sectionConstraintsUseStableIds));
 
   // Section constraints apply to the complete heuristic range; no native fit is implied.
   for (const sec of sectionConstraints) {
-    const planned = sections.find((s) => s.sectionId === sec.sectionId || s.sectionLabel === sec.sectionLabel);
+    const planned = sections.find((s) => s.sectionId === sec.sectionId || (!input.sectionConstraintsUseStableIds && s.sectionLabel === sec.sectionLabel));
     const min = planned?.estimatedMinPages ?? 0;
     const max = planned?.estimatedMaxPages ?? 0;
     if ((sec.minPageBudget !== undefined && min < sec.minPageBudget) ||
@@ -571,7 +580,7 @@ export function validateAndOptimizeIssueBudget(
   for (const sec of sectionConstraints) {
     if (sec.lockedStartPage !== undefined) {
       const plannedSec = sections.find(
-        (s) => s.sectionId === sec.sectionId || s.sectionLabel === sec.sectionLabel
+        (s) => s.sectionId === sec.sectionId || (!input.sectionConstraintsUseStableIds && s.sectionLabel === sec.sectionLabel)
       );
       if (plannedSec && plannedSec.startPageMin > sec.lockedStartPage) {
         diagnostics.push({
@@ -585,7 +594,7 @@ export function validateAndOptimizeIssueBudget(
     }
     if (sec.fixedPageCount !== undefined) {
       const plannedSec = sections.find(
-        (s) => s.sectionId === sec.sectionId || s.sectionLabel === sec.sectionLabel
+        (s) => s.sectionId === sec.sectionId || (!input.sectionConstraintsUseStableIds && s.sectionLabel === sec.sectionLabel)
       );
       if (plannedSec) {
         const rawArticleMin = scheduledPlacements
@@ -667,8 +676,12 @@ export function validateAndOptimizeIssueBudget(
   const compactSchedule = computePlacementSchedule(
     compactPlacementsSource,
     sectionConstraints,
-    lockedArticles
+    lockedArticles,
+    Boolean(input.sectionConstraintsUseStableIds)
   );
+  const persistedSectionIds = new Map(input.plan.articles
+    .filter((item) => item.sectionId !== undefined)
+    .map((item) => [item.articleId, item.sectionId!] as const));
   const compactPlan: VersionedIssuePlan = {
     ...input.plan,
     planId: `${input.plan.planId}-alt-compact`,
@@ -678,6 +691,7 @@ export function validateAndOptimizeIssueBudget(
       articleId: p.articleId,
       position: p.position,
       sectionLabel: p.sectionLabel,
+      ...(persistedSectionIds.has(p.articleId) ? { sectionId: persistedSectionIds.get(p.articleId)! } : {}),
       archetypeCandidates: p.archetypeCandidates,
       estimatedPages: p.estimatedPages,
       bindingStatus: p.bindingStatus,
@@ -720,7 +734,7 @@ export function validateAndOptimizeIssueBudget(
 
     const isMandatoryPlacement = (p: PlannedArticlePlacement): boolean => {
       const secConstraint = sectionConstraints.find(
-        (s) => s.sectionId === p.sectionId || s.sectionLabel === p.sectionLabel
+        (s) => s.sectionId === p.sectionId || (!input.sectionConstraintsUseStableIds && s.sectionLabel === p.sectionLabel)
       );
       return (
         p.locked ||
@@ -749,11 +763,14 @@ export function validateAndOptimizeIssueBudget(
       }
     }
 
-    if (deferredIds.length > 0 && keptPlacements.length > 0) {
+    const wouldOrphanPersistedSection = Boolean(input.sectionConstraintsUseStableIds) &&
+      sectionConstraints.some((constraint) => !keptPlacements.some((placement) => placement.sectionId === constraint.sectionId));
+    if (deferredIds.length > 0 && keptPlacements.length > 0 && !wouldOrphanPersistedSection) {
       const deferSchedule = computePlacementSchedule(
         keptPlacements,
         sectionConstraints,
-        lockedArticles
+        lockedArticles,
+        Boolean(input.sectionConstraintsUseStableIds)
       );
       const deferPlan: VersionedIssuePlan = {
         ...input.plan,
@@ -764,6 +781,7 @@ export function validateAndOptimizeIssueBudget(
           articleId: p.articleId,
           position: p.position,
           sectionLabel: p.sectionLabel,
+          ...(persistedSectionIds.has(p.articleId) ? { sectionId: persistedSectionIds.get(p.articleId)! } : {}),
           archetypeCandidates: p.archetypeCandidates,
           estimatedPages: p.estimatedPages,
           bindingStatus: p.bindingStatus,

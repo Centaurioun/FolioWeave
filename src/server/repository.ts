@@ -727,11 +727,20 @@ export class ProjectRepository {
   }
 
   saveIssuePlan(plan: VersionedIssuePlan): void {
-    const existing = this.issuePlans.get(plan.planId);
-    if (existing && existing.projectId !== plan.projectId) throw new Error('SAYI_PLANI_PROJE_KIMLIGI_DEGISIMI_REDDEDILDI');
-    if (existing && plan.version !== existing.version + 1) throw new Error('SAYI_PLANI_SURUM_ARTISI_GECERSIZ');
-    if (!existing && plan.version !== 1) throw new Error('SAYI_PLANI_ILK_SURUMU_GECERSIZ');
-    this.issuePlans.set(plan.planId, plan);
+    // Validate the persisted contract before mutating repository state. In particular,
+    // section identity and membership must survive both the in-memory and manifest paths.
+    const parsed = VersionedIssuePlanSchema.parse(plan);
+    const existing = this.issuePlans.get(parsed.planId);
+    if (existing && existing.projectId !== parsed.projectId) throw new Error('SAYI_PLANI_PROJE_KIMLIGI_DEGISIMI_REDDEDILDI');
+    if (existing && parsed.version !== existing.version + 1) throw new Error('SAYI_PLANI_SURUM_ARTISI_GECERSIZ');
+    if (!existing && parsed.version !== 1) throw new Error('SAYI_PLANI_ILK_SURUMU_GECERSIZ');
+    const sectionIds = new Set((parsed.sectionConstraints ?? []).map((section) => section.sectionId));
+    for (const item of parsed.articles) {
+      if (item.sectionId !== undefined && !sectionIds.has(item.sectionId)) {
+        throw new Error(`SAYI_PLANI_BOLUM_KIMLIGI_BULUNAMADI:${item.sectionId}`);
+      }
+    }
+    this.issuePlans.set(parsed.planId, parsed);
     this.persist();
   }
 

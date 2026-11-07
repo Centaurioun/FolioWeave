@@ -6,15 +6,19 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { mkdir, lstat, readFile } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
+import { z } from 'zod';
 import { createServer as createViteServer } from 'vite';
 import {
   EditOperation,
   EditOperationSchema,
+  IssuePlanArticleItemSchema,
+  IssueSectionConstraintSchema,
   IssueCompositionRequestSchema,
   isIssueCompositionRecordComplete,
   SCHEMA_VERSION,
   validateStoryTarget,
   VersionedIssuePlan,
+  VersionedIssuePlanSchema,
 } from './packages/contracts/src/index.ts';
 import {
   applyIssuePlanUpdate,
@@ -67,6 +71,28 @@ const upload = multer({
 
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
 const indesignAdapter = new AdobeInDesignUxpRendererAdapter();
+
+const IssuePlanCreateRequestSchema = z.object({
+  projectId: z.string().min(1),
+  planId: z.string().optional(),
+  publicationId: z.string().optional(),
+  issueTitle: z.string().optional(),
+  issueNumber: z.string().optional(),
+  targetPageBudget: z.number().int().positive().optional(),
+  articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
+  sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
+  isSampleData: z.boolean().optional(),
+}).strict();
+
+const IssuePlanPatchRequestSchema = z.object({
+  expectedVersion: z.number().int().positive(),
+  issueTitle: z.string().optional(),
+  issueNumber: z.string().optional(),
+  targetPageBudget: z.number().int().positive().optional(),
+  status: VersionedIssuePlanSchema.shape.status.optional(),
+  articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
+  sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
+}).strict();
 
 export interface AppServerOptions {
   approvalStore?: LocalApprovalStore;
@@ -964,8 +990,10 @@ export async function createAppServer(options: AppServerOptions = {}) {
   // 10. POST /api/issue-plans
   app.post('/api/issue-plans', (req, res) => {
     try {
-      const payload = req.body;
-      const projectId = String(payload?.projectId || '');
+      const parsed = IssuePlanCreateRequestSchema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_REQUEST', details: parsed.error.issues });
+      const payload = parsed.data;
+      const projectId = payload.projectId;
       const context = repository.getValidationContextForProject(projectId);
       const requestedPlanId = typeof payload?.planId === 'string' ? payload.planId.trim() : '';
       const planId = requestedPlanId || `plan-${crypto.randomUUID().slice(0, 8)}`;
@@ -976,16 +1004,17 @@ export async function createAppServer(options: AppServerOptions = {}) {
         planId,
         projectId,
         publicationId: payload.publicationId || `pub-${projectId}`,
-        issueTitle: String(payload.issueTitle || 'Yeni Sayı Planı'),
-        issueNumber: String(payload.issueNumber || '1'),
+        issueTitle: payload.issueTitle || 'Yeni Sayı Planı',
+        issueNumber: payload.issueNumber || '1',
         version: 1,
         updatedAt: new Date().toISOString(),
         status: 'proposed',
-        targetPageBudget: Number(payload.targetPageBudget || 64),
-        articles: Array.isArray(payload.articles) ? payload.articles : [],
+        targetPageBudget: payload.targetPageBudget ?? 64,
+        articles: payload.articles ?? [],
         createdBy: 'user-authored',
         nativeLayoutVerified: false,
-        isSampleData: Boolean(payload.isSampleData),
+        isSampleData: payload.isSampleData ?? false,
+        ...(payload.sectionConstraints === undefined ? {} : { sectionConstraints: payload.sectionConstraints }),
       };
 
       const { warnings } = validateIssuePlanProposal(newPlan, context);
@@ -1012,23 +1041,21 @@ export async function createAppServer(options: AppServerOptions = {}) {
       if (!existing) {
         return res.status(404).json({ error: 'Güncellenecek sayı planı bulunamadı.' });
       }
-      const expectedVersion = Number(req.body?.expectedVersion);
-      if (!Number.isInteger(expectedVersion)) {
-        return res.status(400).json({
-          error: 'Optimistik eşzamanlılık kontrolü için expectedVersion alanı zorunludur.',
-        });
-      }
+      const parsed = IssuePlanPatchRequestSchema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_PATCH', details: parsed.error.issues });
+      const payload = parsed.data;
 
       const context = repository.getValidationContextForProject(existing.projectId);
       const { plan, warnings } = applyIssuePlanUpdate(
         existing,
-        expectedVersion,
+        payload.expectedVersion,
         {
-          issueTitle: req.body.issueTitle,
-          issueNumber: req.body.issueNumber,
-          targetPageBudget: req.body.targetPageBudget,
-          status: req.body.status,
-          articles: req.body.articles,
+          issueTitle: payload.issueTitle,
+          issueNumber: payload.issueNumber,
+          targetPageBudget: payload.targetPageBudget,
+          status: payload.status,
+          articles: payload.articles,
+          sectionConstraints: payload.sectionConstraints,
         },
         context
       );

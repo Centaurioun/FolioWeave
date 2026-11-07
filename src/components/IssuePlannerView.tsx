@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -14,6 +14,7 @@ import {
 import {
   IdmlInspectionReport,
   IssuePlanArticleItem,
+  IssueSectionConstraint,
   LayoutArchetype,
   StructuredArticle,
   VersionedIssuePlan,
@@ -38,8 +39,10 @@ interface IssuePlannerViewProps {
       targetPageBudget: number;
       status: VersionedIssuePlan['status'];
       articles: IssuePlanArticleItem[];
+      sectionConstraints?: IssueSectionConstraint[];
     }
-  ) => Promise<{ warnings: string[] }>;
+  ) => Promise<{ warnings: string[]; plan?: VersionedIssuePlan }>;
+  onUnsavedChangesChange?: (hasUnsavedChanges: boolean) => void;
   isBusy: boolean;
   onOpenLayoutSelection?: (selection: DesignerWorkspaceSelection) => void;
 }
@@ -50,6 +53,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   archetypes,
   idmlReports,
   onSavePlan,
+  onUnsavedChangesChange,
   isBusy,
   onOpenLayoutSelection,
 }) => {
@@ -57,27 +61,47 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   const [issueNumber, setIssueNumber] = useState(plan?.issueNumber ?? '1');
   const [targetPageBudget, setTargetPageBudget] = useState(plan?.targetPageBudget ?? 64);
   const [items, setItems] = useState<IssuePlanArticleItem[]>(plan?.articles ?? []);
+  const [sectionConstraints, setSectionConstraints] = useState<IssueSectionConstraint[]>(plan?.sectionConstraints ?? []);
+  const [sectionConstraintsTouched, setSectionConstraintsTouched] = useState(false);
   const [showJsonModal, setShowJsonModal] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [planWarnings, setPlanWarnings] = useState<string[]>([]);
+  const [externalPlanChanged, setExternalPlanChanged] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const baselineRef = useRef<VersionedIssuePlan | null>(plan);
 
-  const hasUnsavedPlanChanges = Boolean(plan && (
-    issueTitle !== plan.issueTitle ||
-    issueNumber !== plan.issueNumber ||
-    targetPageBudget !== plan.targetPageBudget ||
-    JSON.stringify(items) !== JSON.stringify(plan.articles)
+  const hasUnsavedPlanChanges = Boolean(baselineRef.current && (
+    issueTitle !== baselineRef.current.issueTitle ||
+    issueNumber !== baselineRef.current.issueNumber ||
+    targetPageBudget !== baselineRef.current.targetPageBudget ||
+    JSON.stringify(items) !== JSON.stringify(baselineRef.current.articles) ||
+    JSON.stringify(sectionConstraints) !== JSON.stringify(baselineRef.current.sectionConstraints ?? []) ||
+    (sectionConstraintsTouched && baselineRef.current.sectionConstraints === undefined)
   ));
 
   useEffect(() => {
-    if (plan) {
-      setIssueTitle(plan.issueTitle);
-      setIssueNumber(plan.issueNumber);
-      setTargetPageBudget(plan.targetPageBudget);
-      setItems(plan.articles);
-      setSaveError(null);
+    onUnsavedChangesChange?.(hasUnsavedPlanChanges);
+  }, [hasUnsavedPlanChanges, onUnsavedChangesChange]);
+
+  useEffect(() => {
+    if (!plan || isSaving) return;
+    const baseline = baselineRef.current;
+    if (baseline?.planId === plan.planId && baseline.version === plan.version) return;
+    if (baseline?.planId === plan.planId && hasUnsavedPlanChanges) {
+      setExternalPlanChanged(true);
+      return;
     }
-  }, [plan]);
+    setIssueTitle(plan.issueTitle);
+    setIssueNumber(plan.issueNumber);
+    setTargetPageBudget(plan.targetPageBudget);
+    setItems(plan.articles);
+    setSectionConstraints(plan.sectionConstraints ?? []);
+    setSectionConstraintsTouched(false);
+    baselineRef.current = plan;
+    setExternalPlanChanged(false);
+    setSaveError(null);
+  }, [plan, isSaving, hasUnsavedPlanChanges]);
 
   const articleById = useMemo(() => {
     const map = new Map<string, StructuredArticle>();
@@ -98,6 +122,99 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
 
   const idmlReportList = useMemo(() => Object.values(idmlReports), [idmlReports]);
 
+  const sectionValidationErrors = useMemo(() => {
+    const errors: string[] = [];
+    const ids = new Set<string>();
+    const orders = new Set<number>();
+    let minimumCommittedPages = 0;
+    for (const section of sectionConstraints) {
+      if (ids.has(section.sectionId)) errors.push(`Bölüm kimliği tekrar ediyor: ${section.sectionId}`);
+      ids.add(section.sectionId);
+      if (section.orderIndex !== undefined) {
+        if (orders.has(section.orderIndex)) errors.push(`${section.orderIndex}. bölüm sırası birden fazla kez kullanılmış.`);
+        orders.add(section.orderIndex);
+      }
+      if (section.minPageBudget !== undefined && section.maxPageBudget !== undefined && section.minPageBudget > section.maxPageBudget) {
+        errors.push(`${section.sectionLabel}: en düşük sayfa bütçesi en yüksek bütçeyi aşamaz.`);
+      }
+      if (section.fixedPageCount !== undefined && ((section.minPageBudget !== undefined && section.fixedPageCount < section.minPageBudget) || (section.maxPageBudget !== undefined && section.fixedPageCount > section.maxPageBudget))) {
+        errors.push(`${section.sectionLabel}: sabit sayfa sayısı en düşük/en yüksek bütçe aralığıyla çelişiyor.`);
+      }
+      minimumCommittedPages += section.fixedPageCount ?? section.minPageBudget ?? 0;
+      if (section.lockedStartPage !== undefined && section.lockedStartPage > targetPageBudget) {
+        errors.push(`${section.sectionLabel}: sabit başlangıç sayfası sayı bütçesinin dışında.`);
+      }
+      if (section.lockedStartPage !== undefined && section.startPageParity && section.startPageParity !== 'any') {
+        const isRecto = section.lockedStartPage % 2 === 1;
+        if ((section.startPageParity === 'recto') !== isRecto) errors.push(`${section.sectionLabel}: sabit başlangıç sayfası recto/verso şartıyla çelişiyor.`);
+      }
+    }
+    if (minimumCommittedPages > targetPageBudget) errors.push('Bölümlerin sabit/en düşük bütçeleri sayı için ayrılan toplam sayfa bütçesini aşıyor.');
+    const ordered = sectionConstraints.map((section, index) => ({ section, order: section.orderIndex ?? index })).sort((a, b) => a.order - b.order);
+    for (let index = 1; index < ordered.length; index++) {
+      const previous = ordered[index - 1].section;
+      const current = ordered[index].section;
+      if (previous.lockedStartPage !== undefined && current.lockedStartPage !== undefined && current.lockedStartPage < previous.lockedStartPage + (previous.fixedPageCount ?? 1)) {
+        errors.push(`${current.sectionLabel}: sabit başlangıç sayfası bölüm sırasıyla çelişiyor.`);
+      }
+    }
+    for (const item of items) {
+      if (item.sectionId && !ids.has(item.sectionId)) errors.push(`${item.articleId}: bilinmeyen bölüm kimliği ${item.sectionId}.`);
+      if (!item.sectionId && sectionConstraints.some((section) => section.sectionLabel === item.sectionLabel)) {
+        errors.push(`${item.articleId}: kısıtlı bölüm etiketinde kalıcı bölüm kimliği seçilmelidir.`);
+      }
+    }
+    for (const section of sectionConstraints) {
+      if (!items.some((item) => item.sectionId === section.sectionId)) {
+        errors.push(`${section.sectionLabel}: kısıtlı bölümün en az bir üyesi olmalıdır; bölüm kimliği ve kısıtlar korunur.`);
+      }
+    }
+    return [...new Set(errors)];
+  }, [sectionConstraints, items, targetPageBudget]);
+
+  const handleAddSection = () => {
+    const sectionId = `section-${globalThis.crypto.randomUUID()}`;
+    setSectionConstraintsTouched(true);
+    setSectionConstraints((previous) => [...previous, {
+      sectionId,
+      sectionLabel: 'Yeni bölüm',
+      orderIndex: previous.length,
+      locked: false,
+      startPageParity: 'any',
+    }]);
+  };
+
+  const updateSection = (sectionId: string, update: Partial<IssueSectionConstraint>) => {
+    setSectionConstraintsTouched(true);
+    setSectionConstraints((previous) => previous.map((section) =>
+      section.sectionId === sectionId ? { ...section, ...update } : section
+    ));
+  };
+
+  const handleArticleSectionChange = (index: number, sectionId: string) => {
+    const destination = sectionConstraints.find((section) => section.sectionId === sectionId);
+    const currentId = items[index].sectionId;
+    const current = sectionConstraints.find((section) => section.sectionId === currentId);
+    if (current?.locked || destination?.locked) return;
+    setSectionConstraintsTouched(true);
+    setItems((previous) => previous.map((item, itemIndex) => itemIndex === index
+      ? { ...item, sectionId: sectionId || undefined, ...(destination ? { sectionLabel: destination.sectionLabel } : {}) }
+      : item
+    ));
+  };
+
+  const handleArticleSectionLabelChange = (index: number, sectionLabel: string) => {
+    const sectionId = items[index].sectionId;
+    const section = sectionConstraints.find((candidate) => candidate.sectionId === sectionId);
+    if (section?.locked) return;
+    if (section) {
+      updateSection(section.sectionId, { sectionLabel });
+      setItems((previous) => previous.map((item) => item.sectionId === section.sectionId ? { ...item, sectionLabel } : item));
+    } else {
+      setItems((previous) => previous.map((item, itemIndex) => itemIndex === index ? { ...item, sectionLabel } : item));
+    }
+  };
+
   const handleMoveItem = (index: number, direction: -1 | 1) => {
     const targetIdx = index + direction;
     if (targetIdx < 0 || targetIdx >= items.length) return;
@@ -116,7 +233,9 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   };
 
   const handleRemoveItem = (index: number) => {
-    if (items[index].locked) return;
+    const item = items[index];
+    const section = sectionConstraints.find((candidate) => candidate.sectionId === item.sectionId);
+    if (item.locked || section?.locked) return;
     setItems((prev) =>
       prev.filter((_, idx) => idx !== index).map((item, idx) => ({ ...item, position: idx + 1 }))
     );
@@ -187,8 +306,14 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
 
   const handleSave = async () => {
     if (!plan) return;
+    if (sectionValidationErrors.length) {
+      setSaveError(sectionValidationErrors.join(' '));
+      setSaveMessage(null);
+      return;
+    }
     setSaveMessage(null);
     setSaveError(null);
+    setIsSaving(true);
     try {
       const res = await onSavePlan(plan.planId, {
         expectedVersion: plan.version,
@@ -197,12 +322,49 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
         targetPageBudget,
         status: plan.status,
         articles: items,
+        ...(plan.sectionConstraints !== undefined || sectionConstraintsTouched || sectionConstraints.length > 0
+          ? { sectionConstraints }
+          : {}),
       });
+      const savedPlan = res.plan ?? {
+        ...plan,
+        issueTitle,
+        issueNumber,
+        targetPageBudget,
+        articles: items,
+        version: plan.version + 1,
+        ...(plan.sectionConstraints !== undefined || sectionConstraintsTouched || sectionConstraints.length > 0
+          ? { sectionConstraints }
+          : {}),
+      };
+      baselineRef.current = savedPlan;
+      setIssueTitle(savedPlan.issueTitle);
+      setIssueNumber(savedPlan.issueNumber);
+      setTargetPageBudget(savedPlan.targetPageBudget);
+      setItems(savedPlan.articles);
+      setSectionConstraints(savedPlan.sectionConstraints ?? []);
+      setSectionConstraintsTouched(false);
+      setExternalPlanChanged(false);
       setPlanWarnings(res.warnings);
-      setSaveMessage(`Sayı planı doğrulandı ve v${plan.version + 1} olarak kaydedildi.`);
+      setSaveMessage(`Sayı planı doğrulandı ve v${savedPlan.version} olarak kaydedildi.`);
     } catch (err) {
       setSaveError((err as Error).message);
+    } finally {
+      setIsSaving(false);
     }
+  };
+
+  const reloadCurrentPlan = () => {
+    if (!plan) return;
+    setIssueTitle(plan.issueTitle);
+    setIssueNumber(plan.issueNumber);
+    setTargetPageBudget(plan.targetPageBudget);
+    setItems(plan.articles);
+    setSectionConstraints(plan.sectionConstraints ?? []);
+    setSectionConstraintsTouched(false);
+    baselineRef.current = plan;
+    setExternalPlanChanged(false);
+    setSaveError(null);
   };
 
   if (!plan) {
@@ -248,7 +410,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
 
           <button
             type="button"
-            disabled={isBusy}
+            disabled={isBusy || isSaving || externalPlanChanged || sectionValidationErrors.length > 0}
             onClick={() => void handleSave()}
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#9A3412] hover:bg-[#7C2D12] rounded-md transition-colors whitespace-nowrap shrink-0"
           >
@@ -260,7 +422,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
 
       {/* Feedback Banner */}
       {saveMessage && (
-        <div className="p-3.5 bg-white border border-[#16A34A] rounded-md text-xs text-[#137A3B] flex items-center gap-2">
+        <div role="status" className="p-3.5 bg-white border border-[#16A34A] rounded-md text-xs text-[#137A3B] flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 shrink-0" />
           <span>{saveMessage}</span>
         </div>
@@ -281,6 +443,84 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
           </ul>
         </div>
       )}
+      {externalPlanChanged && (
+        <div className="p-3.5 bg-white border border-[#D97706] rounded-md text-xs text-[#7C2D12]" role="alert">
+          <p className="font-semibold">Sayı planı başka bir işlemle güncellendi; taslak değişiklikleriniz korundu.</p>
+          <p className="mt-1">Sürüm çakışmasını çözmek için taslağı kopyalayın veya güncel planı yükleyin.</p>
+          <button type="button" onClick={reloadCurrentPlan} className="mt-2 rounded border border-[#D6CEBE] px-3 py-1.5 font-medium focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]">Güncel planı yükle ve taslağı bırak</button>
+        </div>
+      )}
+      {sectionValidationErrors.length > 0 && (
+        <div className="p-3.5 bg-white border border-[#DC2626] rounded-md text-xs text-[#991B1B]" role="alert" aria-live="assertive">
+          <p className="font-semibold">Bölüm kısıtlarında kaydetmeyi engelleyen çelişkiler var.</p>
+          <ul className="mt-1 list-disc list-inside">{sectionValidationErrors.map((error) => <li key={error}>{error}</li>)}</ul>
+        </div>
+      )}
+
+      <section aria-labelledby="section-constraints-heading" className="space-y-4 rounded-md border border-[#D6CEBE] bg-white p-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div>
+            <h2 id="section-constraints-heading" className="text-sm font-semibold text-[#1C1917]">Editoryal bölüm kısıtları</h2>
+            <p className="mt-1 max-w-3xl text-xs leading-relaxed text-[#57534E]">Bölüm kimlikleri sabittir; ad değişikliği kimliği değiştirmez. Kilit, başlangıç sayfası, recto/verso ve sayfa bütçeleri planlama için zorunlu koşullardır. Sayfa tahminleri ölçülmemiştir ve gerçek InDesign taşmasını göstermez.</p>
+          </div>
+          <button type="button" onClick={handleAddSection} disabled={isBusy || isSaving || externalPlanChanged} className="shrink-0 rounded-md border border-[#D6CEBE] bg-[#FBF9F5] px-3 py-2 text-xs font-medium text-[#1C1917] hover:bg-[#F3EFE6] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412] disabled:opacity-50">Bölüm kısıtı ekle</button>
+        </div>
+        {sectionConstraints.length === 0 ? (
+          <p className="rounded border border-dashed border-[#D6CEBE] p-3 text-xs text-[#625C56]">Bu plan için kalıcı bölüm kısıtı yok. Var olan bölüm etiketleri eski planlardan gelir; kısıt eklemeden bölüm kimliği veya kilit varsayılmaz.</p>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+            {sectionConstraints.slice().sort((a, b) => (a.orderIndex ?? 0) - (b.orderIndex ?? 0)).map((section) => (
+              <fieldset key={section.sectionId} className="min-w-0 rounded border border-[#E7E2D8] bg-[#FBF9F5] p-3" aria-label={`${section.sectionLabel} bölüm kısıtları`}>
+                <div className="mb-3 flex items-center justify-between gap-3">
+                  <legend className="max-w-[70%] truncate text-xs font-semibold text-[#1C1917]">{section.sectionLabel}</legend>
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-[#57534E]">
+                    <input type="checkbox" checked={section.locked ?? false} onChange={(event) => updateSection(section.sectionId, { locked: event.target.checked })} aria-label={`${section.sectionLabel} bölümünü kilitle`} className="accent-[#9A3412] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]" />
+                    Bölümü kilitle
+                  </label>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="text-[11px] font-medium text-[#57534E]">Bölüm adı
+                    <input type="text" value={section.sectionLabel} disabled={section.locked || isBusy || isSaving} onChange={(event) => {
+                      const sectionLabel = event.target.value;
+                      updateSection(section.sectionId, { sectionLabel });
+                      setItems((previous) => previous.map((item) => item.sectionId === section.sectionId ? { ...item, sectionLabel } : item));
+                    }} className="mt-1 w-full rounded border border-[#D6CEBE] bg-white px-2 py-1.5 text-xs text-[#1C1917] disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]" />
+                  </label>
+                  <label className="text-[11px] font-medium text-[#57534E]">Bölüm sırası
+                    <input type="number" min="0" step="1" value={section.orderIndex ?? 0} disabled={section.locked || isBusy || isSaving} onChange={(event) => updateSection(section.sectionId, { orderIndex: Number(event.target.value) })} className="mt-1 w-full rounded border border-[#D6CEBE] bg-white px-2 py-1.5 text-xs text-[#1C1917] disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]" />
+                  </label>
+                  <label className="text-[11px] font-medium text-[#57534E]">Sabit başlangıç sayfası
+                    <input type="number" min="1" max={targetPageBudget} value={section.lockedStartPage ?? ''} disabled={section.locked || isBusy || isSaving} onChange={(event) => {
+                      const value = event.target.value;
+                      const { lockedStartPage: _old, ...rest } = section;
+                      updateSection(section.sectionId, value ? { lockedStartPage: Number(value) } : rest);
+                    }} className="mt-1 w-full rounded border border-[#D6CEBE] bg-white px-2 py-1.5 text-xs text-[#1C1917] disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]" />
+                  </label>
+                  <label className="text-[11px] font-medium text-[#57534E]">Başlangıç yüzü
+                    <select value={section.startPageParity ?? 'any'} disabled={section.locked || isBusy || isSaving} onChange={(event) => updateSection(section.sectionId, { startPageParity: event.target.value as IssueSectionConstraint['startPageParity'] })} className="mt-1 w-full rounded border border-[#D6CEBE] bg-white px-2 py-1.5 text-xs text-[#1C1917] disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]">
+                      <option value="any">Kısıt yok</option><option value="recto">Recto (sağ sayfa)</option><option value="verso">Verso (sol sayfa)</option>
+                    </select>
+                  </label>
+                  {([
+                    ['fixedPageCount', 'Sabit sayfa sayısı'],
+                    ['minPageBudget', 'En az sayfa'],
+                    ['maxPageBudget', 'En çok sayfa'],
+                  ] as const).map(([field, label]) => (
+                    <label key={field} className="text-[11px] font-medium text-[#57534E]">{label}
+                      <input type="number" min="1" value={section[field] ?? ''} disabled={section.locked || isBusy || isSaving} onChange={(event) => {
+                        const value = event.target.value;
+                        const { [field]: _old, ...rest } = section;
+                        updateSection(section.sectionId, value ? { [field]: Number(value) } : rest);
+                      }} className="mt-1 w-full rounded border border-[#D6CEBE] bg-white px-2 py-1.5 text-xs text-[#1C1917] disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]" />
+                    </label>
+                  ))}
+                </div>
+                <p className="mt-2 break-all text-[10px] font-mono text-[#78716C]">Sabit bölüm kimliği: {section.sectionId}</p>
+              </fieldset>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* Plan Metadata & Heuristic Page Summary Bar */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4 p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
@@ -403,14 +643,25 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                           type="text"
                           value={item.sectionLabel}
                           aria-label={`Bölüm etiketi sıra ${item.position}`}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setItems((prev) =>
-                              prev.map((it, i) => (i === idx ? { ...it, sectionLabel: val } : it))
-                            );
-                          }}
-                          className="text-[11px] font-medium text-[#9A3412] bg-transparent border-b border-transparent hover:border-[#D6CEBE] focus:border-[#9A3412] focus:outline-none mb-0.5 w-full"
+                          disabled={Boolean(sectionConstraints.find((section) => section.sectionId === item.sectionId)?.locked) || isBusy || isSaving}
+                          onChange={(e) => handleArticleSectionLabelChange(idx, e.target.value)}
+                          className="mb-0.5 w-full border-b border-transparent bg-transparent text-[11px] font-medium text-[#9A3412] hover:border-[#D6CEBE] focus:border-[#9A3412] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412] disabled:opacity-60"
                         />
+                        {sectionConstraints.length > 0 && (
+                          <label className="mb-1 block text-[10px] text-[#625C56]">Kalıcı bölüm kimliği
+                            <select
+                              value={item.sectionId ?? ''}
+                              disabled={item.locked || Boolean(item.sectionId) || Boolean(sectionConstraints.find((section) => section.sectionId === item.sectionId)?.locked) || isBusy || isSaving}
+                              title={item.sectionId ? 'Kaydedilmiş üyeliği değiştirmek için ayrı bir bölüm geçişi incelemesi gerekir.' : undefined}
+                              aria-label={`Bölüm kimliği sıra ${item.position}`}
+                              onChange={(event) => handleArticleSectionChange(idx, event.target.value)}
+                              className="mt-1 w-full rounded border border-[#D6CEBE] bg-white px-2 py-1 text-[11px] text-[#1C1917] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412] disabled:opacity-60"
+                            >
+                              <option value="">Bölüme atanmamış</option>
+                              {sectionConstraints.map((section) => <option key={section.sectionId} value={section.sectionId} disabled={section.locked}>{section.orderIndex ?? 0}. {section.sectionLabel}{section.locked ? ' · kilitli' : ''}</option>)}
+                            </select>
+                          </label>
+                        )}
                         <div className="font-semibold text-[#1C1917] text-sm">
                           {art?.title ?? item.articleId}
                         </div>
@@ -549,7 +800,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                           </button>
                           <button
                             type="button"
-                            disabled={item.locked}
+                            disabled={item.locked || Boolean(sectionConstraints.find((section) => section.sectionId === item.sectionId)?.locked)}
                             onClick={() => handleRemoveItem(idx)}
                             aria-label={`${art?.title ?? item.articleId} plandan çıkar`}
                             className="p-1.5 rounded border border-[#E7E2D8] hover:bg-[#FEE2E2] text-[#DC2626] disabled:opacity-40"

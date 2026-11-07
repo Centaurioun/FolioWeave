@@ -230,3 +230,109 @@ test('#32 Whole-Issue Planning: respects locked articles, locked sections, and r
   assert.equal(colophonPlacement.locked, true);
   assert.equal(colophonPlacement.startPageMin % 2, 0, 'Colophon locked with startPageParity=verso must start on an even page');
 });
+
+test('Whole-Issue Planner preserves an explicit stable article section ID across role classification', () => {
+  const article = buildTwentyArticleCorpus()[5]!;
+  const result = planWholeIssue({
+    planId: 'issue-stable-section-id',
+    projectId: 'proj-karabatak-88',
+    publicationId: 'pub-karabatak',
+    issueTitle: 'Karabatak Sayı 88',
+    issueNumber: '88',
+    targetPageBudget: 84,
+    articles: [article],
+    sectionIdByArticleId: new Map([[article.articleId, 'section-editorial-uuid-1']]),
+    sectionConstraints: [{
+      sectionId: 'section-editorial-uuid-1',
+      sectionLabel: 'Yeniden Adlandırılmış Bölüm',
+      sectionRole: 'poetry',
+      orderIndex: 0,
+      locked: true,
+      lockedStartPage: 5,
+      startPageParity: 'recto',
+    }],
+  });
+
+  const placement = result.placements.find((item) => item.articleId === article.articleId);
+  assert.ok(placement);
+  assert.equal(placement.sectionId, 'section-editorial-uuid-1');
+  assert.equal(placement.sectionLabel, 'Yeniden Adlandırılmış Bölüm');
+  assert.equal(placement.sectionRole, 'poetry');
+  assert.equal(placement.startPageMin, 5);
+  assert.equal(result.sections[0]?.sectionId, 'section-editorial-uuid-1');
+  assert.equal(result.sections[0]?.locked, true);
+  assert.equal(result.plan.articles[0]?.sectionId, 'section-editorial-uuid-1');
+  assert.deepEqual(result.plan.sectionConstraints, [{
+    sectionId: 'section-editorial-uuid-1',
+    sectionLabel: 'Yeniden Adlandırılmış Bölüm',
+    sectionRole: 'poetry',
+    orderIndex: 0,
+    locked: true,
+    lockedStartPage: 5,
+    startPageParity: 'recto',
+  }]);
+});
+
+test('Whole-Issue Planner rejects stable article membership that has no matching section constraint', () => {
+  const article = buildTwentyArticleCorpus()[5]!;
+  assert.throws(() => planWholeIssue({
+    planId: 'issue-unknown-section-id',
+    projectId: 'proj-karabatak-88',
+    publicationId: 'pub-karabatak',
+    issueTitle: 'Karabatak Sayı 88',
+    issueNumber: '88',
+    targetPageBudget: 84,
+    articles: [article],
+    sectionIdByArticleId: new Map([[article.articleId, 'missing-section']]),
+    sectionConstraints: [{
+      sectionId: 'actual-section',
+      sectionLabel: 'Gerçek Bölüm',
+      sectionRole: 'essay',
+      orderIndex: 0,
+    }],
+  }), /UNKNOWN_SECTION_MEMBERSHIP/);
+});
+
+test('Whole-Issue Planner refuses a locked article label that conflicts with its stable section identity', () => {
+  const article = buildTwentyArticleCorpus()[5]!;
+  assert.throws(() => planWholeIssue({
+    planId: 'issue-stable-section-lock-conflict',
+    projectId: 'proj-karabatak-88',
+    publicationId: 'pub-karabatak',
+    issueTitle: 'Karabatak Sayı 88',
+    issueNumber: '88',
+    targetPageBudget: 84,
+    articles: [article],
+    sectionIdByArticleId: new Map([[article.articleId, 'section-renamed']]),
+    sectionConstraints: [{ sectionId: 'section-renamed', sectionLabel: 'Yeni Bölüm', sectionRole: 'essay' }],
+    lockedArticles: [{ articleId: article.articleId, lockedSectionLabel: 'Eski Bölüm' }],
+  }), /LOCKED_SECTION_IDENTITY_LABEL_CONFLICT/);
+});
+
+test('Whole-Issue Planner allows explicitly unconstrained articles beside persisted sections', () => {
+  const [constrainedArticle, unconstrainedArticle] = buildTwentyArticleCorpus();
+  assert.ok(constrainedArticle && unconstrainedArticle);
+  const result = planWholeIssue({
+    planId: 'issue-partially-constrained',
+    projectId: 'proj-karabatak-88',
+    publicationId: 'pub-karabatak',
+    issueTitle: 'Karabatak Sayı 88',
+    issueNumber: '88',
+    targetPageBudget: 84,
+    articles: [constrainedArticle, unconstrainedArticle],
+    sectionIdByArticleId: new Map([[constrainedArticle.articleId, 'saved-section-1']]),
+    sectionConstraints: [{
+      sectionId: 'saved-section-1',
+      sectionLabel: 'Kısıtlı Bölüm',
+      sectionRole: 'essay',
+      orderIndex: 0,
+      locked: true,
+    }],
+  });
+
+  const constrained = result.plan.articles.find((item) => item.articleId === constrainedArticle.articleId);
+  const unconstrained = result.plan.articles.find((item) => item.articleId === unconstrainedArticle.articleId);
+  assert.equal(constrained?.sectionId, 'saved-section-1');
+  assert.equal(unconstrained?.sectionId, undefined);
+  assert.notEqual(result.placements.find((item) => item.articleId === unconstrainedArticle.articleId)?.sectionId, 'saved-section-1');
+});

@@ -4,6 +4,7 @@ import {
   EditOperation,
   IdmlInspectionReport,
   IssuePlanArticleItem,
+  IssueSectionConstraint,
   IssueCompositionRecord,
   IssueCompositionRecordV2,
   IssueCompositionRequest,
@@ -228,6 +229,7 @@ export const api = {
       targetPageBudget?: number;
       status?: VersionedIssuePlan['status'];
       articles?: IssuePlanArticleItem[];
+      sectionConstraints?: IssueSectionConstraint[];
     }
   ): Promise<{ plan: VersionedIssuePlan; warnings: string[] }> {
     return fetch(`/api/issue-plans/${encodeURIComponent(planId)}`, {

@@ -34,6 +34,41 @@ test('projects, original source bytes, parsed data, and plans survive repository
   assert.equal(reopened.getFile(idmlResult.file.fileId)?.sha256, crypto.createHash('sha256').update(idml).digest('hex'));
 });
 
+test('persisted section constraints and article section identities survive manifest reload', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-section-persistence-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const first = new ProjectRepository(root);
+  await first.ensureInitialized();
+  const plan = first.getIssuePlan('plan-demo-01')!;
+  const withSections = {
+    ...plan,
+    version: plan.version + 1,
+    articles: plan.articles.map((item, index) => ({
+      ...item,
+      sectionId: index === 0 ? 'section-architecture' : 'section-interview',
+    })),
+    sectionConstraints: [
+      { sectionId: 'section-architecture', sectionLabel: 'Mimari Dosya', locked: true, orderIndex: 0 },
+      { sectionId: 'section-interview', sectionLabel: 'Matbaa Tarihi Söyleşisi', startPageParity: 'recto', orderIndex: 1 },
+    ],
+  } as typeof plan;
+  first.saveIssuePlan(withSections);
+
+  const manifest = JSON.parse(await readFile(path.join(root, 'workspace-v1.json'), 'utf8')) as {
+    issuePlans: Array<[string, { sectionConstraints?: unknown[]; articles: Array<{ sectionId?: string }> }]>;
+  };
+  const stored = manifest.issuePlans.find(([id]) => id === plan.planId)?.[1];
+  assert.equal(stored?.sectionConstraints?.length, 2);
+  assert.equal(stored?.articles[0]?.sectionId, 'section-architecture');
+
+  const reopened = new ProjectRepository(root);
+  await reopened.ensureInitialized();
+  const restored = reopened.getIssuePlan(plan.planId)!;
+  assert.deepEqual(restored.sectionConstraints, withSections.sectionConstraints);
+  assert.equal(restored.articles[0]?.sectionId, 'section-architecture');
+  assert.equal(restored.articles[1]?.sectionId, 'section-interview');
+});
+
 test('repository refuses a persisted source whose bytes no longer match its recorded hash', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-corrupt-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
@@ -103,6 +138,58 @@ test('manifest write and rename failures roll back project state before returnin
     assert.throws(() => repository.createProject({ name: 'Must roll back', publicationTitle: 'Journal' }), /injected/);
     assert.equal(repository.listProjects().some((project) => project.name === 'Must roll back'), false);
   }
+});
+
+test('failed section-constraint writes restore the previously committed plan in memory and on disk', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-section-write-rollback-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  let failWrite = false;
+  const repository = new ProjectRepository(root, (stage) => {
+    if (stage === 'manifest-write' && failWrite) throw new Error('injected section manifest failure');
+  });
+  await repository.ensureInitialized();
+  const original = repository.getIssuePlan('plan-demo-01')!;
+  const changed = {
+    ...original,
+    version: original.version + 1,
+    articles: original.articles.map((item, index) => ({
+      ...item,
+      sectionId: index === 0 ? 'section-architecture' : 'section-interview',
+    })),
+    sectionConstraints: [
+      { sectionId: 'section-architecture', sectionLabel: 'Mimari Dosya', locked: true, orderIndex: 0 },
+      { sectionId: 'section-interview', sectionLabel: 'Matbaa Tarihi Söyleşisi', orderIndex: 1 },
+    ],
+  } as typeof original;
+  failWrite = true;
+  assert.throws(() => repository.saveIssuePlan(changed), /injected section manifest failure/);
+  assert.deepEqual(repository.getIssuePlan(original.planId), original);
+
+  const reopened = new ProjectRepository(root);
+  await reopened.ensureInitialized();
+  assert.deepEqual(reopened.getIssuePlan(original.planId), original);
+});
+
+test('repository rejects an article section identity with no persisted constraint before mutation', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-section-reference-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = new ProjectRepository(root);
+  await repository.ensureInitialized();
+  const original = repository.getIssuePlan('plan-demo-01')!;
+  const invalid = {
+    ...original,
+    version: original.version + 1,
+    articles: original.articles.map((item, index) => ({
+      ...item,
+      sectionId: index === 0 ? 'section-not-declared' : 'section-interview',
+    })),
+    sectionConstraints: [
+      { sectionId: 'section-architecture', sectionLabel: 'Mimari Dosya' },
+      { sectionId: 'section-interview', sectionLabel: 'Matbaa Tarihi Söyleşisi' },
+    ],
+  } as typeof original;
+  assert.throws(() => repository.saveIssuePlan(invalid));
+  assert.deepEqual(repository.getIssuePlan(original.planId), original);
 });
 
 test('directory fsync failure rolls back memory and fail-stops later manifest writes', async (t) => {
