@@ -1,0 +1,394 @@
+import { performance } from 'node:perf_hooks';
+import os from 'node:os';
+import JSZip from 'jszip';
+import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+import { composeIdmlStory } from '../packages/idml-core/src/composer/index.ts';
+import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
+import { extractPublicationLayoutFeatures } from '../packages/design-dna/src/index.ts';
+import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+
+interface SummaryStats {
+  minMs: number;
+  medianMs: number;
+  p95Ms: number;
+  maxMs: number;
+  samplesMs: number[];
+}
+
+interface IssueBenchmarkResult {
+  pageCount: number;
+  spreadCount: number;
+  activeStoryCount: number;
+  idmlBytes: number;
+  docxBytes: number;
+  warmRuns: number;
+  fixtureBuildMs: number;
+  cold: {
+    ingestMs: number;
+    composeMs: number;
+    ingestPlusComposeMs: number;
+    designDnaMs: number;
+    rssBytes: number;
+    heapUsedBytes: number;
+  };
+  warm: {
+    ingest: SummaryStats;
+    compose: SummaryStats;
+    ingestPlusCompose: SummaryStats;
+    designDna: SummaryStats;
+    peakRssBytes: number;
+    peakHeapUsedBytes: number;
+  };
+  targetP95Ms: number;
+  meetsIngestPlusComposeTarget: boolean;
+}
+
+const TARGET_INGEST_PLUS_COMPOSE_P95_MS = 5000;
+const WARM_RUNS = 5;
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function summarize(samples: number[]): SummaryStats {
+  const sorted = [...samples].sort((a, b) => a - b);
+  const n = sorted.length;
+  const median =
+    n % 2 === 1
+      ? sorted[Math.floor(n / 2)]!
+      : (sorted[n / 2 - 1]! + sorted[n / 2]!) / 2;
+  const p95Index = Math.min(n - 1, Math.max(0, Math.ceil(0.95 * n) - 1));
+  return {
+    minMs: round2(sorted[0]!),
+    medianMs: round2(median),
+    p95Ms: round2(sorted[p95Index]!),
+    maxMs: round2(sorted[n - 1]!),
+    samplesMs: samples.map(round2),
+  };
+}
+
+/**
+ * Builds a deterministic synthetic IDML package with `pageCount` pages
+ * (`pageCount / 2` facing-page spreads), each spread carrying two active
+ * editable stories plus one orphan story (`Self="uc29"`) and one master spread.
+ */
+async function buildScaledSyntheticIdml(pageCount: number): Promise<Buffer> {
+  if (pageCount % 2 !== 0 || pageCount < 2) {
+    throw new Error(`pageCount must be an even integer >= 2, got ${pageCount}`);
+  }
+  const spreadCount = pageCount / 2;
+  const zip = new JSZip();
+  const pinnedDate = new Date('2000-01-01T00:00:00.000Z');
+  const put = (filePath: string, content: string, store = false) => {
+    zip.file(filePath, content, {
+      date: pinnedDate,
+      compression: store ? 'STORE' : 'DEFLATE',
+    });
+  };
+
+  put('mimetype', 'application/vnd.adobe.indesign-idml-package', true);
+  put(
+    'META-INF/container.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="designmap.xml" media-type="text/xml"/>
+  </rootfiles>
+</container>`
+  );
+
+  put(
+    'Resources/Styles.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Styles xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <RootParagraphStyleGroup Self="u_pstyle_root">
+    <ParagraphStyle Self="ParagraphStyle/Baslik_Ana" Name="Baslik_Ana" PointSize="28">
+      <Properties><AppliedFont type="string">Fraunces</AppliedFont><Leading type="unit">32</Leading></Properties>
+    </ParagraphStyle>
+    <ParagraphStyle Self="ParagraphStyle/Govde_Metin" Name="Govde_Metin" PointSize="9.5">
+      <Properties><AppliedFont type="string">Source Serif 4</AppliedFont><Leading type="unit">13.5</Leading></Properties>
+    </ParagraphStyle>
+  </RootParagraphStyleGroup>
+  <RootCharacterStyleGroup Self="u_cstyle_root">
+    <CharacterStyle Self="CharacterStyle/$ID/[No character style]" Name="$ID/[No character style]"/>
+  </RootCharacterStyleGroup>
+  <RootObjectStyleGroup Self="u_ostyle_root">
+    <ObjectStyle Self="ObjectStyle/Metin_Sutunu" Name="Metin_Sutunu"/>
+  </RootObjectStyleGroup>
+</idPkg:Styles>`
+  );
+
+  put(
+    'Resources/Graphic.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Graphic xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Color Self="Color/Paper" Name="Paper" Model="Process" Space="CMYK" ColorValue="0 0 0 0"/>
+  <Color Self="Color/Black" Name="Black" Model="Process" Space="CMYK" ColorValue="0 0 0 100"/>
+</idPkg:Graphic>`
+  );
+
+  put(
+    'Resources/Fonts.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Fonts xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <FontFamily Self="di1" Name="Fraunces"><Font Self="di2" FontFamily="di1" Name="Fraunces Regular" PostScriptName="Synth-Fraunces" Status="NotAvailable" FontStyleName="Regular" FontType="Unknown"/></FontFamily>
+  <FontFamily Self="di3" Name="Source Serif 4"><Font Self="di4" FontFamily="di3" Name="Source Serif 4 Regular" PostScriptName="Synth-SourceSerif4" Status="NotAvailable" FontStyleName="Regular" FontType="Unknown"/></FontFamily>
+</idPkg:Fonts>`
+  );
+
+  const spreadRefs: string[] = [];
+  const storyIds: string[] = [];
+
+  put(
+    'MasterSpreads/MasterSpread_u_master_1.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:MasterSpread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <MasterSpread Self="u_master_1" Name="A-Master" PageCount="2">
+    <Page Self="u_mp_1" Name="A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 -595.28 0"/>
+    <Page Self="u_mp_2" Name="B" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>
+    <TextFrame Self="tf_master_folio" ParentStory="story_master_folio" Visible="true" ItemLayer="layer_body" GeometricBounds="800 36 820 200"/>
+  </MasterSpread>
+</idPkg:MasterSpread>`
+  );
+  storyIds.push('story_master_folio');
+  put(
+    'Stories/Story_story_master_folio.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="story_master_folio">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+        <Content>FolioWeave Sentetik Sayi</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+  );
+
+  for (let s = 1; s <= spreadCount; s++) {
+    const leftPage = (s - 1) * 2 + 1;
+    const rightPage = leftPage + 1;
+    const spreadId = `u_sp_${s}`;
+    const storyLeft = `story_p${leftPage}`;
+    const storyRight = `story_p${rightPage}`;
+    spreadRefs.push(`  <idPkg:Spread src="Spreads/Spread_${spreadId}.xml"/>`);
+    storyIds.push(storyLeft, storyRight);
+
+    put(
+      `Spreads/Spread_${spreadId}.xml`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Spread Self="${spreadId}" PageCount="2" BindingLocation="1">
+    <Page Self="u_pg_${leftPage}" Name="${leftPage}" AppliedMaster="u_master_1" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 -595.28 0">
+      <MarginPreference ColumnCount="2" ColumnGutter="14" Top="36" Bottom="42" Left="42" Right="36"/>
+    </Page>
+    <Page Self="u_pg_${rightPage}" Name="${rightPage}" AppliedMaster="u_master_1" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0">
+      <MarginPreference ColumnCount="2" ColumnGutter="14" Top="36" Bottom="42" Left="36" Right="42"/>
+    </Page>
+    <TextFrame Self="tf_p${leftPage}" ParentStory="${storyLeft}" PreviousTextFrame="n" NextTextFrame="n" Visible="true" ItemLayer="layer_body" GeometricBounds="48 -553 760 -36" ItemTransform="1 0 0 1 0 0" AppliedObjectStyle="ObjectStyle/Metin_Sutunu">
+      <TextFramePreference TextColumnCount="2"/>
+    </TextFrame>
+    <TextFrame Self="tf_p${rightPage}" ParentStory="${storyRight}" PreviousTextFrame="n" NextTextFrame="n" Visible="true" ItemLayer="layer_body" GeometricBounds="48 36 760 553" ItemTransform="1 0 0 1 0 0" AppliedObjectStyle="ObjectStyle/Metin_Sutunu">
+      <TextFramePreference TextColumnCount="2"/>
+    </TextFrame>
+  </Spread>
+</idPkg:Spread>`
+    );
+
+    for (const [pageNum, sid] of [
+      [leftPage, storyLeft],
+      [rightPage, storyRight],
+    ] as const) {
+      put(
+        `Stories/Story_${sid}.xml`,
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="${sid}">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+        <Content>Sayfa ${pageNum}: Çağdaş Kültür ve Mimarlık İncelemesi</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+        <Content>Iğdır ve İstanbul ekseninde hazırlanan sentetik deneme metni. Ölçülü tipografi ve boşluk dengesi korunarak yapısal doğrulama yapılır.</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+      );
+    }
+  }
+
+  // Always include one orphan story to exercise Self="uc29" guard at scale
+  storyIds.push('uc29');
+  put(
+    'Stories/Story_uc29.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="uc29">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+        <Content>Yetim öykü - hiçbir görünür çerçeveye bağlı değil.</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+  );
+
+  const storyRefs = storyIds.map((id) => `  <idPkg:Story src="Stories/Story_${id}.xml"/>`).join('\n');
+  put(
+    'designmap.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<?aid style="50" type="document" readerVersion="6.0" featureSet="257" product="19.0"?>
+<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0" Self="d">
+  <Layer Self="layer_body" Name="Metin" Visible="true" Locked="false"/>
+  <DocumentPreference PageHeight="841.89" PageWidth="595.28" FacingPages="true" PagesPerDocument="${pageCount}"/>
+  <idPkg:Graphic src="Resources/Graphic.xml"/>
+  <idPkg:Fonts src="Resources/Fonts.xml"/>
+  <idPkg:Styles src="Resources/Styles.xml"/>
+  <idPkg:MasterSpread src="MasterSpreads/MasterSpread_u_master_1.xml"/>
+${spreadRefs.join('\n')}
+  <StoryList>${storyIds.join(' ')}</StoryList>
+${storyRefs}
+</Document>`
+  );
+
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+async function runSingleIteration(
+  idmlBuffer: Buffer,
+  docxBuffer: Buffer,
+  pageCount: number,
+  iterationLabel: string
+) {
+  const t0 = performance.now();
+  const report = await inspectIdmlBuffer(idmlBuffer, {
+    fileId: `bench-idml-${pageCount}-${iterationLabel}`,
+    fileName: `synthetic-${pageCount}p.idml`,
+    isSampleData: true,
+  });
+  await parseDocxBuffer(docxBuffer, {
+    articleId: `bench-art-${pageCount}-${iterationLabel}`,
+    sourceFileId: `bench-docx-${pageCount}-${iterationLabel}`,
+    fileName: `synthetic-article.docx`,
+    isSampleData: true,
+  });
+  const tIngest = performance.now();
+
+  await composeIdmlStory({
+    source: idmlBuffer,
+    storyId: 'story_p1',
+    paragraphs: [
+      { text: `Sayfa 1 Güncellenmiş Başlık (${iterationLabel})`, paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
+      { text: 'Çağdaş düzenleme akışında şğüöçı İ karakterleri korunur.', paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+    ],
+  });
+  const tCompose = performance.now();
+
+  extractPublicationLayoutFeatures(report);
+  const tDna = performance.now();
+
+  const mem = process.memoryUsage();
+  const ingestMs = tIngest - t0;
+  const composeMs = tCompose - tIngest;
+  return {
+    ingestMs,
+    composeMs,
+    ingestPlusComposeMs: ingestMs + composeMs,
+    designDnaMs: tDna - tCompose,
+    rssBytes: mem.rss,
+    heapUsedBytes: mem.heapUsed,
+  };
+}
+
+async function benchmarkPageCount(pageCount: number): Promise<IssueBenchmarkResult> {
+  const tBuildStart = performance.now();
+  const idmlBuffer = await buildScaledSyntheticIdml(pageCount);
+  const docxBuffer = await buildSyntheticDocxBuffer('complex-article');
+  const fixtureBuildMs = round2(performance.now() - tBuildStart);
+
+  // Cold run (1st invocation for this fixture size)
+  const coldRaw = await runSingleIteration(idmlBuffer, docxBuffer, pageCount, 'cold');
+
+  // Warm runs
+  const ingestSamples: number[] = [];
+  const composeSamples: number[] = [];
+  const ingestPlusComposeSamples: number[] = [];
+  const dnaSamples: number[] = [];
+  let peakRssBytes = coldRaw.rssBytes;
+  let peakHeapUsedBytes = coldRaw.heapUsedBytes;
+
+  for (let i = 1; i <= WARM_RUNS; i++) {
+    const sample = await runSingleIteration(idmlBuffer, docxBuffer, pageCount, `warm-${i}`);
+    ingestSamples.push(sample.ingestMs);
+    composeSamples.push(sample.composeMs);
+    ingestPlusComposeSamples.push(sample.ingestPlusComposeMs);
+    dnaSamples.push(sample.designDnaMs);
+    if (sample.rssBytes > peakRssBytes) peakRssBytes = sample.rssBytes;
+    if (sample.heapUsedBytes > peakHeapUsedBytes) peakHeapUsedBytes = sample.heapUsedBytes;
+  }
+
+  const ingestPlusCompose = summarize(ingestPlusComposeSamples);
+  return {
+    pageCount,
+    spreadCount: pageCount / 2,
+    activeStoryCount: pageCount,
+    idmlBytes: idmlBuffer.byteLength,
+    docxBytes: docxBuffer.byteLength,
+    warmRuns: WARM_RUNS,
+    fixtureBuildMs,
+    cold: {
+      ingestMs: round2(coldRaw.ingestMs),
+      composeMs: round2(coldRaw.composeMs),
+      ingestPlusComposeMs: round2(coldRaw.ingestPlusComposeMs),
+      designDnaMs: round2(coldRaw.designDnaMs),
+      rssBytes: coldRaw.rssBytes,
+      heapUsedBytes: coldRaw.heapUsedBytes,
+    },
+    warm: {
+      ingest: summarize(ingestSamples),
+      compose: summarize(composeSamples),
+      ingestPlusCompose,
+      designDna: summarize(dnaSamples),
+      peakRssBytes,
+      peakHeapUsedBytes,
+    },
+    targetP95Ms: TARGET_INGEST_PLUS_COMPOSE_P95_MS,
+    meetsIngestPlusComposeTarget: ingestPlusCompose.p95Ms <= TARGET_INGEST_PLUS_COMPOSE_P95_MS,
+  };
+}
+
+async function main() {
+  const results: IssueBenchmarkResult[] = [];
+  for (const pageCount of [48, 96]) {
+    results.push(await benchmarkPageCount(pageCount));
+  }
+
+  const payload = {
+    schemaVersion: 1,
+    benchmarkId: 'FW-6.5.1-synthetic-baseline',
+    measuredAt: new Date().toISOString(),
+    environment: {
+      nodeVersion: process.version,
+      platform: os.platform(),
+      arch: os.arch(),
+      cpuModel: os.cpus()[0]?.model ?? 'unknown',
+      cpuCount: os.cpus().length,
+      totalMemoryMb: Math.round(os.totalmem() / (1024 * 1024)),
+    },
+    unmeasuredOperations: {
+      nativeInDesignOpenAndPlace: 'NOT_MEASURED — awaiting Owner-authorized FW-1.6.1/FW-6.4.2',
+      nativePdfProofExport: 'NOT_MEASURED — awaiting Owner-authorized FW-1.6.1/FW-6.4.2',
+    },
+    results,
+  };
+
+  console.log(JSON.stringify(payload, null, 2));
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
