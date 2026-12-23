@@ -141,3 +141,58 @@ export async function validateIssueCompositionOutput(
     unchangedEntryCount: source.entries.size - mapTargets.size, nativeLayoutVerified: false,
   };
 }
+
+export interface StructuralQcLintCheck {
+  checkId: string;
+  status: 'PASS' | 'NOT_TESTED';
+  detail: string;
+}
+
+export interface StructuralQcLintSummary {
+  proofKind: 'approximate-structural-idml';
+  sourceSha256: string;
+  outputSha256: string;
+  sourceBytesPreserved: true;
+  nativeLayoutVerified: false;
+  verifiedStoryCount: number;
+  unchangedEntryCount: number;
+  checks: StructuralQcLintCheck[];
+}
+
+/**
+ * Produces an honest structural QC lint summary from a verified composition QC report.
+ * Always keeps nativeLayoutVerified=false and marks visual/print checks NOT_TESTED.
+ */
+export function buildStructuralQcLintSummary(report: IssueCompositionQcReport): StructuralQcLintSummary {
+  return {
+    proofKind: 'approximate-structural-idml',
+    sourceSha256: report.sourceSha256,
+    outputSha256: report.outputSha256,
+    sourceBytesPreserved: true,
+    nativeLayoutVerified: false,
+    verifiedStoryCount: report.verifiedStories.length,
+    unchangedEntryCount: report.unchangedEntryCount,
+    checks: [
+      {
+        checkId: 'structural-source-immutability',
+        status: 'PASS',
+        detail: `Source SHA-256 preserved (${report.sourceSha256}); derivative SHA-256 (${report.outputSha256}).`,
+      },
+      {
+        checkId: 'structural-story-binding',
+        status: 'PASS',
+        detail: `Verified ${report.verifiedStories.length} active safe-editable story target(s) with unchanged frame identities.`,
+      },
+      {
+        checkId: 'structural-package-diff',
+        status: 'PASS',
+        detail: `${report.unchangedEntryCount} non-target archive entries remained byte-identical.`,
+      },
+      {
+        checkId: 'native-indesign-layout-and-overset',
+        status: 'NOT_TESTED',
+        detail: 'Native Adobe InDesign pagination, typography, and overset rendering were not performed.',
+      },
+    ],
+  };
+}
