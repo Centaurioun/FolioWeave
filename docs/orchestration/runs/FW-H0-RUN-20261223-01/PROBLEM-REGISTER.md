@@ -28,3 +28,24 @@
 - **Symptom:** PR #73 proposal commit is not present in the original canonical local object store.
 - **Repair:** pinned proposal blobs were retrieved through the authorized GitHub API and each of the nine named files was inspected; exact commit/tree verified.
 - **Disposition:** proposal remains a read-only architecture reference; product baseline remains remote main at the separate exact pin.
+
+## P-005 — Lifecycle controls remain unqualified
+
+- **Symptom:** worker turn completion can be observed, but no safe worker resource release, global cooperative pause, or controller succession procedure was verified; no dedicated general thread cancellation API was found.
+- **Evidence:** Lane A native read-only review of `list_threads`, `wait_threads`, and exposed thread operations; no stop/cancel action was invoked.
+- **Impact:** do not report Q08 lifecycle closure or Q09 cancellation recovery. A completed turn does not prove subprocess quiescence.
+- **Disposition:** keep Q08-A/B/C/D separate, preserve unsupported forced cancellation, and define only cooperative checkpoint/dispatch controls. No unsafe cancellation attempt.
+
+## P-006 — Baseline test command omits an in-package regression test
+
+- **Symptom:** `tests/*.test.ts` does not match `packages/design-dna/src/correctness-regression.test.ts`.
+- **Evidence:** static package-script and file inventory in Lane B; 99 root test matches, one identified in-package test, four separately configured E2E specs.
+- **Impact:** default test command under-discovers package-level coverage. No current test case was run and no count is claimed as a passing result.
+- **Disposition:** record FW-01-002 as a static discovery defect; defer product source correction to a separate release. Historical 704/24 values are not current execution evidence.
+
+## P-007 — Shared lab clone root has staged tracked deletions
+
+- **Symptom:** lab shared clone root at the exact product baseline reports many staged deletions; linked task worktrees remain at their separate expected refs.
+- **Evidence:** read-only `git status --short --branch` in the shared root; `git worktree list --porcelain` confirmed distinct worktree paths. The state is not explained.
+- **Impact:** shared clone root is not safe for task work. No worker was directed to write there.
+- **Disposition:** preserve state. No `restore`, reset, cleanup, or worktree administration. Escalate for provenance review; continue only in individually verified task worktrees.

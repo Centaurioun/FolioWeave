@@ -30,3 +30,24 @@ Run: `FW-H0-RUN-20261223-01`
 - **D-011 — Remote branch:** GitHub branch `fw/v2/orchestration-ledger/FW-H0-RUN-20261223-01` now resolves to candidate `a67541d4d5188b8de8c7c866210f7adc816cbea4`, tree `e8d8a2703c75d8cff8e7d1fc3d1d4add14c9fc80`, parent `843dcdb4798126bd9f04c006994943386138be`. Q12 remains partial pending Draft PR verification.
 - **D-012 — Draft PR verification:** PR #74 is open and draft, unmerged, based on the pinned `main`, head `69dc2762bebc2ade9f81e2045e4d86519f092d0b`, auto-merge unset; the verifier independently confirmed the branch/head/tree/parent and exact 12-file scope. Q12 passes.
 - **D-013 — Qualification disposition:** publish the qualification as PARTIAL overall. Q01–Q07 and Q10–Q12 pass; Q08 remains partial while H0 is active; Q09 is not qualified. The Co-Owner directs the next bounded package.
+
+## Subsequent Co-Owner rulings (EXCHANGE-0004)
+
+- **RUL-008:** PR #74 publication at exact head `4d4ac9a0aa2eda1f1e3d8f3fbc700f2ce6814fdb` accepted.
+- **RUL-009:** Mode A accepted within the demonstrated synthetic scope.
+- **RUL-010:** Mode B remains authorized fallback.
+- **RUL-011:** Preserve historical Q08 PARTIAL and decompose subsequent lifecycle evidence as Q08-A worker completion/quiescence, Q08-B safe release, Q08-C cooperative stopping/dispatch suspension, and Q08-D controller shutdown/succession. H0 remaining active is not by itself a development-admission defect.
+- **RUL-012:** Do not simulate or fabricate unsupported forced cancellation; document limitation and compensating controls.
+- **RUL-013:** Lifecycle follow-up and read-only baseline/task adjudication may advance concurrently.
+- **RUL-014:** Initial capacity is two lightweight Builders plus one independent verifier.
+- **RUL-015:** Reassess disk availability before each expensive operation; no destructive cache/worktree cleanup.
+- **RUL-016:** PR #73's exact pinned proposal is provisional operational governance reference, subject to evidence-based amendment; it is not implementation authorization.
+- **RUL-017:** Product implementation and native InDesign remain unreleased.
+
+## H0 decisions after EXCHANGE-0004
+
+- **D-014 — Active frontier:** run `FW-0.5.3`, `FW-BASELINE-QUAL-01`, and `FW-TASK-ADJUDICATION-01` as independently progressing lanes; do not impose a three-lane completion barrier.
+- **D-015 — Test discovery:** record the root-only glob exclusion as statically reproduced; no source fix or dependency installation in this phase.
+- **D-016 — Resource admission:** do not install dependencies or run resource-heavy baseline commands until an operation-specific footprint and current disk headroom are established.
+- **D-017 — Lab root discrepancy:** preserve the shared clone root's observed staged deletions and investigate provenance without reset, restore, or cleanup. Task-specific worktree state remains independently checked.
+- **D-018 — H3 classification:** no individual H3 is accepted until the exact proposal catalog/traceability pin and source evidence are reconciled; prior Swarm dispositions remain recommendations.
