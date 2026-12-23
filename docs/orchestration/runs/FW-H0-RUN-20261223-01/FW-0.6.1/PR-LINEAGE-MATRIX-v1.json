@@ -1,0 +1,1716 @@
+{
+  "schemaVersion": "1.0.0",
+  "taskId": "FW-0.6.1",
+  "runId": "FW-H0-RUN-20261223-01",
+  "evaluatedAt": "2026-12-23",
+  "baseline": {
+    "mainCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "mainTree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "priorProductBaselines": [
+      "843dcdb4798126bd9f04c006ac994943386138be",
+      "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f"
+    ],
+    "governanceProposalCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "governanceStatus": "PROPOSED / NOT_RELEASED"
+  },
+  "dispositionVocabulary": [
+    "ALREADY_SUPERSEDED_BY_MAIN",
+    "ACTIVE_CANDIDATE_RECONCILE",
+    "DOCUMENTATION_OR_LEDGER_DRAFT",
+    "SUPERSEDED_BY_MERGED_INTEGRATION",
+    "MERGED_ON_MAIN"
+  ],
+  "summary": {
+    "totalEvaluatedPRs": 33,
+    "dispositionCounts": {
+      "ACTIVE_CANDIDATE_RECONCILE": 3,
+      "ALREADY_SUPERSEDED_BY_MAIN": 4,
+      "DOCUMENTATION_OR_LEDGER_DRAFT": 22,
+      "SUPERSEDED_BY_MERGED_INTEGRATION": 2,
+      "MERGED_ON_MAIN": 2
+    },
+    "historicalOpportunitiesEvaluated": 16,
+    "opportunityStatusCounts": {
+      "PARTIAL": 13,
+      "PLANNED": 2,
+      "BLOCKED_EXTERNAL": 1
+    }
+  },
+  "pullRequests": [
+    {
+      "number": 10,
+      "title": "fix(security): bind approvals to confirmed plan Story targets",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/10",
+      "githubState": "OPEN",
+      "isDraft": false,
+      "baseRefName": "main",
+      "headRefName": "fix/g0-policy-binding-confirmation",
+      "headRefOid": "21c78913cca3f12286acdccbfc1d970a7645b6a6",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "9b35a44337386edad2c52424343ab3250c18e98b",
+      "changedFileCount": 2,
+      "changedFiles": [
+        "server.ts",
+        "tests/server-approval.test.ts"
+      ],
+      "overlappingMainFiles": [
+        "server.ts",
+        "tests/server-approval.test.ts"
+      ],
+      "newFiles": [],
+      "disposition": "ACTIVE_CANDIDATE_RECONCILE",
+      "targetH3": [
+        "FW-0.8.1",
+        "FW-1.1.2",
+        "FW-1.3.1"
+      ],
+      "supersededBy": [
+        "PR #54 (partial transplant: 3d7ac0c42d170c68a11ba9081cac9e0fd0c7a5e5)"
+      ],
+      "recommendedAction": "DO_NOT_MERGE_WHOLESALE; retain closed-out partial transplant record (PR #54) and reconcile residual pairing-on-confirmation scope under FW-0.8.1 / FW-1.1.2 / FW-1.3.1 or close after confirming no missing Story-binding guard.",
+      "evidence": "Commit 0aec645 (persisted article/file/Story binding check in buildApprovalScope) was transplanted to main via PR #54 (3fe5c7f2). Commit 21c7891 (requiring paired local-identity session cookie on every structural POST/PATCH /api/issue-plans confirmation) was deliberately withheld by PR #54 because it broke 2 Composer/a11y E2E flows and conflicts with current Composer workflow.",
+      "remainingRequirements": [
+        "Confirm whether any Story-target binding check from 0aec645 remains absent on main 9888ea27.",
+        "Decide explicitly under FW-0.8.1/FW-1.3.1 whether structural plan confirmation requires paired session auth without breaking Composer E2E; otherwise close PR #10 without wholesale merge."
+      ]
+    },
+    {
+      "number": 16,
+      "title": "docs(handoff): preserve FolioWeave ChatGPT context at PR #15",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/16",
+      "githubState": "OPEN",
+      "isDraft": false,
+      "baseRefName": "main",
+      "headRefName": "docs/chatgpt-handoff-2026-10-25",
+      "headRefOid": "9e5b1c2863a2086439ca7be9a882bbe8cb920579",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "4603287c7d54349eb8626194e6fb95bd01cabc9e",
+      "changedFileCount": 3,
+      "changedFiles": [
+        "docs/handoffs/2026-10-25-folioweave-chatgpt-handoff.md",
+        "docs/handoffs/2026-10-26-folioweave-chatgpt-continuation.md",
+        "docs/handoffs/README.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/handoffs/2026-10-25-folioweave-chatgpt-handoff.md",
+        "docs/handoffs/2026-10-26-folioweave-chatgpt-continuation.md",
+        "docs/handoffs/README.md"
+      ],
+      "disposition": "ALREADY_SUPERSEDED_BY_MAIN",
+      "targetH3": [
+        "FW-0.6.1",
+        "FW-0.7.1"
+      ],
+      "supersededBy": [
+        "PR #47",
+        "docs/integration/pr-consolidation-2026-11-07.md",
+        "PR #88"
+      ],
+      "recommendedAction": "DO_NOT_MERGE; archive/close as superseded historical handoff.",
+      "evidence": "Historical PR #15-era ChatGPT continuity handoff (docs/handoffs/*, merge-base 4603287c). All current-work instructions are stale relative to main 9888ea27 and PR #88.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 33,
+      "title": "WIP: Pin full Nutria MCP catalog behind a guarded FolioWeave gateway",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/33",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "integration/nutria-mcp-gateway-2026-10-25",
+      "headRefOid": "3f81de6b02b3385f372b70e9acb8ef9cd46b9360",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "1ab5b96abd8ce565210e3386410977fe9badfeae",
+      "changedFileCount": 21,
+      "changedFiles": [
+        "README.md",
+        "docs/integrations/nutria-indesign-mcp.md",
+        "docs/roadmap/2026-10-26-parallel-a-b-d-i-audit.md",
+        "docs/roadmap/FolioWeave_Roadmap_2026-10-26.json",
+        "docs/roadmap/FolioWeave_Roadmap_2026-10-26.md",
+        "docs/roadmap/FolioWeave_Roadmap_Interactive_2026-10-26.html",
+        "docs/roadmap/README.md",
+        "package.json",
+        "tests/indesign-mcp-bridge-patch.test.ts",
+        "tests/indesign-mcp-gateway.test.ts",
+        "tests/indesign-mcp-native-script-policy.test.ts",
+        "tests/indesign-mcp-tool-inventory.test.ts",
+        "tools/indesign-mcp/bridge-auth-patch.mjs",
+        "tools/indesign-mcp/gateway.mjs",
+        "tools/indesign-mcp/guard.mjs",
+        "tools/indesign-mcp/native-script-policy.mjs",
+        "tools/indesign-mcp/prepare-upstream.mjs",
+        "tools/indesign-mcp/secure-jxa-proxy.mjs",
+        "tools/indesign-mcp/tool-inventory.json",
+        "tools/indesign-mcp/tool-inventory.mjs",
+        "tools/indesign-mcp/upstream-config.json"
+      ],
+      "overlappingMainFiles": [
+        "README.md",
+        "docs/roadmap/FolioWeave_Roadmap_2026-10-26.json",
+        "package.json"
+      ],
+      "newFiles": [
+        "docs/integrations/nutria-indesign-mcp.md",
+        "docs/roadmap/2026-10-26-parallel-a-b-d-i-audit.md",
+        "docs/roadmap/FolioWeave_Roadmap_2026-10-26.md",
+        "docs/roadmap/FolioWeave_Roadmap_Interactive_2026-10-26.html",
+        "docs/roadmap/README.md",
+        "tests/indesign-mcp-bridge-patch.test.ts",
+        "tests/indesign-mcp-gateway.test.ts",
+        "tests/indesign-mcp-native-script-policy.test.ts",
+        "tests/indesign-mcp-tool-inventory.test.ts",
+        "tools/indesign-mcp/bridge-auth-patch.mjs",
+        "tools/indesign-mcp/gateway.mjs",
+        "tools/indesign-mcp/guard.mjs",
+        "tools/indesign-mcp/native-script-policy.mjs",
+        "tools/indesign-mcp/prepare-upstream.mjs",
+        "tools/indesign-mcp/secure-jxa-proxy.mjs",
+        "tools/indesign-mcp/tool-inventory.json",
+        "tools/indesign-mcp/tool-inventory.mjs",
+        "tools/indesign-mcp/upstream-config.json"
+      ],
+      "disposition": "ACTIVE_CANDIDATE_RECONCILE",
+      "targetH3": [
+        "FW-0.9.1",
+        "FW-1.2.2",
+        "FW-1.6.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "KEEP_PARKED_BLOCKED_EXTERNAL; do NOT merge wholesale. Reconcile only under separate host-authorized FW-0.9.1 / Package 3 scope.",
+      "evidence": "Draft WIP inbound Nutria MCP gateway (21 files, 11,927-line tool-inventory.json; merge-base 1ab5b96a). Distinct from outbound read-only STDIO MCP already merged on main (PR #51, src/server/mcp/). Overlaps heavily diverged README.md, package.json, and docs/roadmap/FolioWeave_Roadmap_2026-10-26.json. Blocked on authenticated upstream transport, 193/197 unreviewed tool handlers, unresolved font_list live error, upstream npm audit (22 findings), and real InDesign host authorization.",
+      "remainingRequirements": [
+        "Maintain strict trust-boundary separation from outbound STDIO MCP (src/server/mcp/).",
+        "Complete semantic handler review beyond 4/197 handlers, resolve font_list runtime error, remediate upstream npm audit findings, and obtain authenticated host/owner authorization before any integration."
+      ]
+    },
+    {
+      "number": 34,
+      "title": "feat: evidence-backed article classification (Goal E #31)",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/34",
+      "githubState": "OPEN",
+      "isDraft": false,
+      "baseRefName": "main",
+      "headRefName": "goal/e-article-classification-2026-10-26",
+      "headRefOid": "08c5b9c7c8b8c77d17ab66fcc417834bb1d05d5a",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "1ab5b96abd8ce565210e3386410977fe9badfeae",
+      "changedFileCount": 3,
+      "changedFiles": [
+        "packages/issue-planner/src/article-classification.ts",
+        "packages/issue-planner/src/index.ts",
+        "tests/issue-planner-article-classification.test.ts"
+      ],
+      "overlappingMainFiles": [
+        "packages/issue-planner/src/article-classification.ts",
+        "packages/issue-planner/src/index.ts",
+        "tests/issue-planner-article-classification.test.ts"
+      ],
+      "newFiles": [],
+      "disposition": "ALREADY_SUPERSEDED_BY_MAIN",
+      "targetH3": [
+        "FW-4.3.1"
+      ],
+      "supersededBy": [
+        "PR #48 (f35a2a8e)",
+        "PR #52 (205400bd)",
+        "PR #61 (843dcdb4)"
+      ],
+      "recommendedAction": "DO_NOT_MERGE; close as superseded by Package 6 classifier on main.",
+      "evidence": "Not a git ancestor of main (merge-base 1ab5b96a), but all 3 changed files (packages/issue-planner/src/article-classification.ts, packages/issue-planner/src/index.ts, tests/issue-planner-article-classification.test.ts) were replaced and expanded on main via PR #48 / PR #52 with retained legacy projections and deliberate Normal-body certainty migration. Blind reapply would regress Package 6.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 43,
+      "title": "feat(docx): production-oriented DOCX Fidelity Compiler (#23-#26, #28, #30)",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/43",
+      "githubState": "OPEN",
+      "isDraft": false,
+      "baseRefName": "goal/d-fidelity-parallel-2026-10-26",
+      "headRefName": "feat/docx-fidelity-compiler-goal-d",
+      "headRefOid": "1c06f774cc12d0aa917bdafc8517f6d4a4dddf76",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": true,
+      "mergeBaseWithMain": "1c06f774cc12d0aa917bdafc8517f6d4a4dddf76",
+      "changedFileCount": 6,
+      "changedFiles": [
+        "packages/docx-core/src/compiler/docx-fidelity-compiler.ts",
+        "packages/docx-core/src/compiler/ir-types.ts",
+        "packages/docx-core/src/compiler/loss-accounting.ts",
+        "packages/docx-core/src/compiler/placement-planner.ts",
+        "packages/docx-core/src/index.ts",
+        "tests/docx-fidelity-compiler.test.ts"
+      ],
+      "overlappingMainFiles": [
+        "packages/docx-core/src/compiler/docx-fidelity-compiler.ts",
+        "packages/docx-core/src/compiler/ir-types.ts",
+        "packages/docx-core/src/compiler/loss-accounting.ts",
+        "packages/docx-core/src/compiler/placement-planner.ts",
+        "packages/docx-core/src/index.ts",
+        "tests/docx-fidelity-compiler.test.ts"
+      ],
+      "newFiles": [],
+      "disposition": "ALREADY_SUPERSEDED_BY_MAIN",
+      "targetH3": [
+        "FW-2.1.1",
+        "FW-2.6.1"
+      ],
+      "supersededBy": [
+        "PR #45 (5081a84c)",
+        "PR #50 (fb073d6d)"
+      ],
+      "recommendedAction": "DO_NOT_MERGE; close as already merged ancestor on main.",
+      "evidence": "Head 1c06f774cc12d0aa917bdafc8517f6d4a4dddf76 is an exact git ancestor of main 9888ea27 (merged via PR #50 commit fb073d6d / 9a7c2d1) and an ancestor of PR #45 in the linear 39->43->45 stack. All 6 changed files exist on main.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 45,
+      "title": "fix(docx): account for omitted placement formatting",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/45",
+      "githubState": "OPEN",
+      "isDraft": false,
+      "baseRefName": "feat/docx-fidelity-compiler-goal-d",
+      "headRefName": "codex/docx-placement-formatting-review",
+      "headRefOid": "5081a84c63649dca64069287fcd9f2086ea6533d",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": true,
+      "mergeBaseWithMain": "5081a84c63649dca64069287fcd9f2086ea6533d",
+      "changedFileCount": 4,
+      "changedFiles": [
+        "packages/docx-core/src/compiler/docx-fidelity-compiler.ts",
+        "packages/docx-core/src/compiler/loss-accounting.ts",
+        "packages/docx-core/src/compiler/placement-planner.ts",
+        "tests/docx-fidelity-compiler.test.ts"
+      ],
+      "overlappingMainFiles": [
+        "packages/docx-core/src/compiler/docx-fidelity-compiler.ts",
+        "packages/docx-core/src/compiler/loss-accounting.ts",
+        "packages/docx-core/src/compiler/placement-planner.ts",
+        "tests/docx-fidelity-compiler.test.ts"
+      ],
+      "newFiles": [],
+      "disposition": "ALREADY_SUPERSEDED_BY_MAIN",
+      "targetH3": [
+        "FW-2.1.1",
+        "FW-2.6.1"
+      ],
+      "supersededBy": [
+        "PR #50 (fb073d6d)"
+      ],
+      "recommendedAction": "DO_NOT_MERGE; close as already merged ancestor on main.",
+      "evidence": "Head 5081a84c63649dca64069287fcd9f2086ea6533d is an exact git ancestor of main 9888ea27 (merged via PR #50 commit fb073d6d / 9a7c2d1). All 4 changed files exist on main. Note FW-03-005 in Domain 03/09 also records PR #45 superseding PR #43.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 62,
+      "title": "feat(issue-planner): add reviewed editorial section transitions",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/62",
+      "githubState": "OPEN",
+      "isDraft": false,
+      "baseRefName": "main",
+      "headRefName": "codex/reviewed-section-transitions-20261107",
+      "headRefOid": "6aa2ea8adf7a0bbc26ce454a747837f4b9b539a5",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "843dcdb4798126bd9f04c006ac994943386138be",
+      "changedFileCount": 16,
+      "changedFiles": [
+        ".trail/learnings/2026-11-07-unlocking-a-section-does-not-authorize-centaurioun.md",
+        "docs/superpowers/specs/2026-11-07-reviewed-editorial-section-transitions.md",
+        "packages/contracts/src/index.ts",
+        "packages/issue-planner/src/index.ts",
+        "packages/issue-planner/src/section-transitions.ts",
+        "server.ts",
+        "src/App.tsx",
+        "src/components/IssuePlannerView.tsx",
+        "src/components/SectionTransitionPanel.tsx",
+        "src/lib/api.ts",
+        "src/server/repository.ts",
+        "tests/e2e/editorial.spec.ts",
+        "tests/editorial-review-navigation.test.ts",
+        "tests/issue-section-constraints-update.test.ts",
+        "tests/section-constraints-api.test.ts",
+        "tests/section-transitions.test.ts"
+      ],
+      "overlappingMainFiles": [
+        "packages/contracts/src/index.ts",
+        "packages/issue-planner/src/index.ts",
+        "server.ts",
+        "src/App.tsx",
+        "src/components/IssuePlannerView.tsx",
+        "src/lib/api.ts",
+        "src/server/repository.ts",
+        "tests/e2e/editorial.spec.ts",
+        "tests/editorial-review-navigation.test.ts",
+        "tests/issue-section-constraints-update.test.ts",
+        "tests/section-constraints-api.test.ts"
+      ],
+      "newFiles": [
+        ".trail/learnings/2026-11-07-unlocking-a-section-does-not-authorize-centaurioun.md",
+        "docs/superpowers/specs/2026-11-07-reviewed-editorial-section-transitions.md",
+        "packages/issue-planner/src/section-transitions.ts",
+        "src/components/SectionTransitionPanel.tsx",
+        "tests/section-transitions.test.ts"
+      ],
+      "disposition": "ACTIVE_CANDIDATE_RECONCILE",
+      "targetH3": [
+        "FW-4.4.1",
+        "FW-4.4.2"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "REBASE_AND_RECONCILE_FOR_FW_4_4_1; strip .trail/learnings file, rebase onto main 9888ea27, execute post-FW-0.3.2 full test gate + independent review under FW-4.4.1/FW-4.4.2.",
+      "evidence": "Implements reviewed editorial section transitions (move, split, merge, retire) atop PR #61 persistent section constraints (base 843dcdb4). Of 16 changed files, 11 overlap main with ZERO commits touching them between 843dcdb4 and 9888ea27 (zero textual merge conflict), 4 are new spec/planner/UI/test files, and 1 is an unintended personal .trail/learnings/2026-11-07-unlocking-a-section-does-not-authorize-centaurioun.md file that must not land on main.",
+      "remainingRequirements": [
+        "Remove .trail/learnings/2026-11-07-unlocking-a-section-does-not-authorize-centaurioun.md from the candidate branch before integration.",
+        "Re-anchor onto main 9888ea27 (which added FW-0.3.2 complete test discovery and FW-5.3.1 report-orphan audit) and re-run full post-FW-0.3.2 unit/package tests, lint, build, and tests/e2e/editorial.spec.ts.",
+        "Complete FW-4.4.1 preflight receipt: separate editorial plan-transition persistence (#62) from durable composition/job lifecycle (FW-4.4.2 idempotent compose, crash-recovery reconciliation, XML/IDML QC boundaries), freeze C:FW-0.4.2>FW-4.4.2 contract & negative cases (stale expectedVersion, retired ID reuse, compound PATCH unlock+edit bypass, dirty-draft guard, composition staleness after transition), and obtain independent Critic review."
+      ]
+    },
+    {
+      "number": 63,
+      "title": "docs(research): add SWARM-AUDIT-01 protocol",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/63",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "research/swarm-audit-01-protocol",
+      "headRefOid": "416f09953de9105b970ffc9cf1b2346b016d22d3",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "843dcdb4798126bd9f04c006ac994943386138be",
+      "changedFileCount": 8,
+      "changedFiles": [
+        "docs/research/swarm-audit-01/00-campaign-manifest/EXECUTION-BOUNDARIES.md",
+        "docs/research/swarm-audit-01/00-campaign-manifest/OWNER-LAUNCH-CHECKLIST.md",
+        "docs/research/swarm-audit-01/00-campaign-manifest/PUBLICATION-PROTOCOL.md",
+        "docs/research/swarm-audit-01/00-campaign-manifest/QUALITY-PROTOCOL.md",
+        "docs/research/swarm-audit-01/00-campaign-manifest/REPORTING-STANDARD.md",
+        "docs/research/swarm-audit-01/00-campaign-manifest/RESEARCH-PROTOCOL.md",
+        "docs/research/swarm-audit-01/00-campaign-manifest/RESEARCH-SCOPE.md",
+        "docs/research/swarm-audit-01/00-campaign-manifest/campaign-manifest.json"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/research/swarm-audit-01/00-campaign-manifest/EXECUTION-BOUNDARIES.md",
+        "docs/research/swarm-audit-01/00-campaign-manifest/OWNER-LAUNCH-CHECKLIST.md",
+        "docs/research/swarm-audit-01/00-campaign-manifest/PUBLICATION-PROTOCOL.md",
+        "docs/research/swarm-audit-01/00-campaign-manifest/QUALITY-PROTOCOL.md",
+        "docs/research/swarm-audit-01/00-campaign-manifest/REPORTING-STANDARD.md",
+        "docs/research/swarm-audit-01/00-campaign-manifest/RESEARCH-PROTOCOL.md",
+        "docs/research/swarm-audit-01/00-campaign-manifest/RESEARCH-SCOPE.md",
+        "docs/research/swarm-audit-01/00-campaign-manifest/campaign-manifest.json"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.2.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_RESEARCH_PUBLICATION_DRAFT; recommendations only, not implementation approval.",
+      "evidence": "SWARM-AUDIT-01 research publication Draft PR #63. All files live under docs/research/swarm-audit-01/ only; zero product source overlap with main 9888ea27.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 64,
+      "title": "research(swarm-audit-01): problem discovery",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/64",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "research/swarm-audit-01-pkg-01-problem-discovery",
+      "headRefOid": "06e45f67feb62e2f00c10e0cb84630b3a650342c",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "843dcdb4798126bd9f04c006ac994943386138be",
+      "changedFileCount": 6,
+      "changedFiles": [
+        "docs/research/swarm-audit-01/01-problem-discovery/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/01-problem-discovery/EVIDENCE.md",
+        "docs/research/swarm-audit-01/01-problem-discovery/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/01-problem-discovery/FINDINGS.json",
+        "docs/research/swarm-audit-01/01-problem-discovery/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/01-problem-discovery/REPORT.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/research/swarm-audit-01/01-problem-discovery/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/01-problem-discovery/EVIDENCE.md",
+        "docs/research/swarm-audit-01/01-problem-discovery/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/01-problem-discovery/FINDINGS.json",
+        "docs/research/swarm-audit-01/01-problem-discovery/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/01-problem-discovery/REPORT.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.2.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_RESEARCH_PUBLICATION_DRAFT; recommendations only, not implementation approval.",
+      "evidence": "SWARM-AUDIT-01 research publication Draft PR #64. All files live under docs/research/swarm-audit-01/ only; zero product source overlap with main 9888ea27.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 65,
+      "title": "research(swarm-audit-01): improvement discovery",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/65",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "research/swarm-audit-01-pkg-02-improvement-discovery",
+      "headRefOid": "3a4e80c41899629590bd6a8b31673ba4293df0e9",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "843dcdb4798126bd9f04c006ac994943386138be",
+      "changedFileCount": 6,
+      "changedFiles": [
+        "docs/research/swarm-audit-01/02-improvement-discovery/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/02-improvement-discovery/EVIDENCE.md",
+        "docs/research/swarm-audit-01/02-improvement-discovery/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/02-improvement-discovery/FINDINGS.json",
+        "docs/research/swarm-audit-01/02-improvement-discovery/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/02-improvement-discovery/REPORT.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/research/swarm-audit-01/02-improvement-discovery/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/02-improvement-discovery/EVIDENCE.md",
+        "docs/research/swarm-audit-01/02-improvement-discovery/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/02-improvement-discovery/FINDINGS.json",
+        "docs/research/swarm-audit-01/02-improvement-discovery/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/02-improvement-discovery/REPORT.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.2.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_RESEARCH_PUBLICATION_DRAFT; recommendations only, not implementation approval.",
+      "evidence": "SWARM-AUDIT-01 research publication Draft PR #65. All files live under docs/research/swarm-audit-01/ only; zero product source overlap with main 9888ea27.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 66,
+      "title": "research(swarm-audit-01): innovation discovery",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/66",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "research/swarm-audit-01-pkg-03-innovation-discovery",
+      "headRefOid": "2d3f6e4be74a913faf892f58fe4cce6e27fe7597",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "843dcdb4798126bd9f04c006ac994943386138be",
+      "changedFileCount": 6,
+      "changedFiles": [
+        "docs/research/swarm-audit-01/03-innovation-discovery/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/03-innovation-discovery/EVIDENCE.md",
+        "docs/research/swarm-audit-01/03-innovation-discovery/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/03-innovation-discovery/FINDINGS.json",
+        "docs/research/swarm-audit-01/03-innovation-discovery/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/03-innovation-discovery/REPORT.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/research/swarm-audit-01/03-innovation-discovery/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/03-innovation-discovery/EVIDENCE.md",
+        "docs/research/swarm-audit-01/03-innovation-discovery/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/03-innovation-discovery/FINDINGS.json",
+        "docs/research/swarm-audit-01/03-innovation-discovery/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/03-innovation-discovery/REPORT.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.2.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_RESEARCH_PUBLICATION_DRAFT; recommendations only, not implementation approval.",
+      "evidence": "SWARM-AUDIT-01 research publication Draft PR #66. All files live under docs/research/swarm-audit-01/ only; zero product source overlap with main 9888ea27.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 67,
+      "title": "research(swarm-audit-01): alternative solutions",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/67",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "research/swarm-audit-01-pkg-04-alternative-solutions",
+      "headRefOid": "6bb959d86c7cae2d42d84a560139a743147c1ee9",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "843dcdb4798126bd9f04c006ac994943386138be",
+      "changedFileCount": 6,
+      "changedFiles": [
+        "docs/research/swarm-audit-01/04-alternative-solutions/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/04-alternative-solutions/EVIDENCE.md",
+        "docs/research/swarm-audit-01/04-alternative-solutions/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/04-alternative-solutions/FINDINGS.json",
+        "docs/research/swarm-audit-01/04-alternative-solutions/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/04-alternative-solutions/REPORT.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/research/swarm-audit-01/04-alternative-solutions/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/04-alternative-solutions/EVIDENCE.md",
+        "docs/research/swarm-audit-01/04-alternative-solutions/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/04-alternative-solutions/FINDINGS.json",
+        "docs/research/swarm-audit-01/04-alternative-solutions/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/04-alternative-solutions/REPORT.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.2.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_RESEARCH_PUBLICATION_DRAFT; recommendations only, not implementation approval.",
+      "evidence": "SWARM-AUDIT-01 research publication Draft PR #67. All files live under docs/research/swarm-audit-01/ only; zero product source overlap with main 9888ea27.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 68,
+      "title": "research(swarm-audit-01): blind spot discovery",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/68",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "research/swarm-audit-01-pkg-05-blind-spot-discovery",
+      "headRefOid": "ee12f9195899f17ee7d0f1ce65ab4b842b8845df",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "843dcdb4798126bd9f04c006ac994943386138be",
+      "changedFileCount": 6,
+      "changedFiles": [
+        "docs/research/swarm-audit-01/05-blind-spot-discovery/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/05-blind-spot-discovery/EVIDENCE.md",
+        "docs/research/swarm-audit-01/05-blind-spot-discovery/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/05-blind-spot-discovery/FINDINGS.json",
+        "docs/research/swarm-audit-01/05-blind-spot-discovery/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/05-blind-spot-discovery/REPORT.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/research/swarm-audit-01/05-blind-spot-discovery/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/05-blind-spot-discovery/EVIDENCE.md",
+        "docs/research/swarm-audit-01/05-blind-spot-discovery/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/05-blind-spot-discovery/FINDINGS.json",
+        "docs/research/swarm-audit-01/05-blind-spot-discovery/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/05-blind-spot-discovery/REPORT.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.2.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_RESEARCH_PUBLICATION_DRAFT; recommendations only, not implementation approval.",
+      "evidence": "SWARM-AUDIT-01 research publication Draft PR #68. All files live under docs/research/swarm-audit-01/ only; zero product source overlap with main 9888ea27.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 69,
+      "title": "research(swarm-audit-01): quality and verification gaps",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/69",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "research/swarm-audit-01-pkg-06-quality-verification-gaps",
+      "headRefOid": "9a72307e2d96e7f6e1e7f4179cf1293dc847edb6",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "843dcdb4798126bd9f04c006ac994943386138be",
+      "changedFileCount": 6,
+      "changedFiles": [
+        "docs/research/swarm-audit-01/06-quality-verification-gaps/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/06-quality-verification-gaps/EVIDENCE.md",
+        "docs/research/swarm-audit-01/06-quality-verification-gaps/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/06-quality-verification-gaps/FINDINGS.json",
+        "docs/research/swarm-audit-01/06-quality-verification-gaps/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/06-quality-verification-gaps/REPORT.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/research/swarm-audit-01/06-quality-verification-gaps/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/06-quality-verification-gaps/EVIDENCE.md",
+        "docs/research/swarm-audit-01/06-quality-verification-gaps/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/06-quality-verification-gaps/FINDINGS.json",
+        "docs/research/swarm-audit-01/06-quality-verification-gaps/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/06-quality-verification-gaps/REPORT.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.2.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_RESEARCH_PUBLICATION_DRAFT; recommendations only, not implementation approval.",
+      "evidence": "SWARM-AUDIT-01 research publication Draft PR #69. All files live under docs/research/swarm-audit-01/ only; zero product source overlap with main 9888ea27.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 70,
+      "title": "research(swarm-audit-01): simplification and technical debt",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/70",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "research/swarm-audit-01-pkg-07-simplification-tech-debt",
+      "headRefOid": "ff19cfbe9c2c5f89e64b0461e0fdbdad331f3f39",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "843dcdb4798126bd9f04c006ac994943386138be",
+      "changedFileCount": 6,
+      "changedFiles": [
+        "docs/research/swarm-audit-01/07-simplification-tech-debt/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/07-simplification-tech-debt/EVIDENCE.md",
+        "docs/research/swarm-audit-01/07-simplification-tech-debt/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/07-simplification-tech-debt/FINDINGS.json",
+        "docs/research/swarm-audit-01/07-simplification-tech-debt/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/07-simplification-tech-debt/REPORT.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/research/swarm-audit-01/07-simplification-tech-debt/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/07-simplification-tech-debt/EVIDENCE.md",
+        "docs/research/swarm-audit-01/07-simplification-tech-debt/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/07-simplification-tech-debt/FINDINGS.json",
+        "docs/research/swarm-audit-01/07-simplification-tech-debt/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/07-simplification-tech-debt/REPORT.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.2.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_RESEARCH_PUBLICATION_DRAFT; recommendations only, not implementation approval.",
+      "evidence": "SWARM-AUDIT-01 research publication Draft PR #70. All files live under docs/research/swarm-audit-01/ only; zero product source overlap with main 9888ea27.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 71,
+      "title": "research(swarm-audit-01): scientific and industry research",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/71",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "research/swarm-audit-01-pkg-08-scientific-industry-research",
+      "headRefOid": "a5331c35bb970f556b220677beb1ae21970946c5",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "843dcdb4798126bd9f04c006ac994943386138be",
+      "changedFileCount": 6,
+      "changedFiles": [
+        "docs/research/swarm-audit-01/08-scientific-industry-research/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/08-scientific-industry-research/EVIDENCE.md",
+        "docs/research/swarm-audit-01/08-scientific-industry-research/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/08-scientific-industry-research/FINDINGS.json",
+        "docs/research/swarm-audit-01/08-scientific-industry-research/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/08-scientific-industry-research/REPORT.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/research/swarm-audit-01/08-scientific-industry-research/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/08-scientific-industry-research/EVIDENCE.md",
+        "docs/research/swarm-audit-01/08-scientific-industry-research/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/08-scientific-industry-research/FINDINGS.json",
+        "docs/research/swarm-audit-01/08-scientific-industry-research/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/08-scientific-industry-research/REPORT.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.2.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_RESEARCH_PUBLICATION_DRAFT; recommendations only, not implementation approval.",
+      "evidence": "SWARM-AUDIT-01 research publication Draft PR #71. All files live under docs/research/swarm-audit-01/ only; zero product source overlap with main 9888ea27.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 72,
+      "title": "research(swarm-audit-01): consolidated assessment and validation provenance",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/72",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "research/swarm-audit-01-pkg-09-consolidated-assessment",
+      "headRefOid": "d633d228b422b926ec611535e9957fff2d9288c4",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "843dcdb4798126bd9f04c006ac994943386138be",
+      "changedFileCount": 8,
+      "changedFiles": [
+        "docs/research/swarm-audit-01/09-consolidated-assessment/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/09-consolidated-assessment/EVIDENCE.md",
+        "docs/research/swarm-audit-01/09-consolidated-assessment/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/09-consolidated-assessment/FINDINGS.json",
+        "docs/research/swarm-audit-01/09-consolidated-assessment/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/09-consolidated-assessment/REPORT.md",
+        "docs/research/swarm-audit-01/CAMPAIGN-LAUNCH-RECORD.md",
+        "docs/research/swarm-audit-01/PUBLICATION-VALIDATION-AND-PROVENANCE.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/research/swarm-audit-01/09-consolidated-assessment/ALTERNATIVES.md",
+        "docs/research/swarm-audit-01/09-consolidated-assessment/EVIDENCE.md",
+        "docs/research/swarm-audit-01/09-consolidated-assessment/FINAL-VERIFICATION.md",
+        "docs/research/swarm-audit-01/09-consolidated-assessment/FINDINGS.json",
+        "docs/research/swarm-audit-01/09-consolidated-assessment/REFINEMENT-LEDGER.md",
+        "docs/research/swarm-audit-01/09-consolidated-assessment/REPORT.md",
+        "docs/research/swarm-audit-01/CAMPAIGN-LAUNCH-RECORD.md",
+        "docs/research/swarm-audit-01/PUBLICATION-VALIDATION-AND-PROVENANCE.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.2.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_RESEARCH_PUBLICATION_DRAFT; recommendations only, not implementation approval.",
+      "evidence": "SWARM-AUDIT-01 research publication Draft PR #72. All files live under docs/research/swarm-audit-01/ only; zero product source overlap with main 9888ea27. Carries FW-09-005 Domain 09 publication reconciliation.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 73,
+      "title": "docs: FolioWeave Throughput-First Orchestration v2",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/73",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "docs/folioweave-throughput-first-orchestration-v2",
+      "headRefOid": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "843dcdb4798126bd9f04c006ac994943386138be",
+      "changedFileCount": 9,
+      "changedFiles": [
+        ".agents/skills/folioweave-orchestrator/SKILL.md",
+        "docs/orchestration/ARCHITECTURE.md",
+        "docs/orchestration/BASELINE.md",
+        "docs/orchestration/FINAL-VERIFICATION.md",
+        "docs/orchestration/OPERATIONS.md",
+        "docs/orchestration/REFINEMENT-LEDGER.md",
+        "docs/orchestration/TASK-CATALOG.json",
+        "docs/orchestration/TRACEABILITY.md",
+        "docs/orchestration/VIP-ADAPTATION.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        ".agents/skills/folioweave-orchestrator/SKILL.md",
+        "docs/orchestration/ARCHITECTURE.md",
+        "docs/orchestration/BASELINE.md",
+        "docs/orchestration/FINAL-VERIFICATION.md",
+        "docs/orchestration/OPERATIONS.md",
+        "docs/orchestration/REFINEMENT-LEDGER.md",
+        "docs/orchestration/TASK-CATALOG.json",
+        "docs/orchestration/TRACEABILITY.md",
+        "docs/orchestration/VIP-ADAPTATION.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.1.1",
+        "FW-0.1.2"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_GOVERNANCE_REFERENCE; do not merge as product code until explicitly authorized.",
+      "evidence": "Throughput-First Orchestration v2 governance proposal (9 files: .agents/skills/folioweave-orchestrator/SKILL.md and docs/orchestration/*). Pinned at ed0cf3ec (PROPOSED / NOT_RELEASED).",
+      "remainingRequirements": []
+    },
+    {
+      "number": 74,
+      "title": "docs(orchestration): record H0 qualification run",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/74",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "fw/v2/orchestration-ledger/FW-H0-RUN-20261223-01",
+      "headRefOid": "7846cf40d50918aefbed773e6987b07b7fef5242",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "843dcdb4798126bd9f04c006ac994943386138be",
+      "changedFileCount": 30,
+      "changedFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0004.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0005.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0006.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0007.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0008.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0009.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0010.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0011.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0012.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0013.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0014.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0015.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0016.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0017.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CURRENT-STATE.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/DECISION-REGISTER.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/EVENT-LEDGER.jsonl",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FINAL-VERIFICATION.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FOUNDATION-GATE-RECEIPTS-01.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.3.1-APPROVAL-CONSUMPTION-PREFLIGHT-01.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/H3-ADJUDICATION-RECEIPTS-01.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/INDEPENDENT-REVIEW.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/PROBLEM-REGISTER.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/QUALIFICATION-REPORT.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/RUN-MANIFEST.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/TASK-ADJUDICATION-H0.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/WORKER-REGISTER.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/qualification-evidence/builder-a.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/qualification-evidence/builder-b.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/qualification-evidence/nested-child.json"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0004.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0005.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0006.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0007.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0008.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0009.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0010.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0011.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0012.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0013.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0014.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0015.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0016.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0017.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CURRENT-STATE.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/DECISION-REGISTER.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/EVENT-LEDGER.jsonl",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FINAL-VERIFICATION.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FOUNDATION-GATE-RECEIPTS-01.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.3.1-APPROVAL-CONSUMPTION-PREFLIGHT-01.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/H3-ADJUDICATION-RECEIPTS-01.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/INDEPENDENT-REVIEW.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/PROBLEM-REGISTER.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/QUALIFICATION-REPORT.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/RUN-MANIFEST.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/TASK-ADJUDICATION-H0.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/WORKER-REGISTER.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/qualification-evidence/builder-a.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/qualification-evidence/builder-b.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/qualification-evidence/nested-child.json"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.5.1",
+        "FW-0.5.2"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_RUN_LEDGER; base for PR #88 handoff; do not merge into product main.",
+      "evidence": "H0 qualification & orchestration run ledger (30 files under docs/orchestration/runs/FW-H0-RUN-20261223-01/).",
+      "remainingRequirements": []
+    },
+    {
+      "number": 75,
+      "title": "[FW-0.3.2] Cover complete baseline test discovery",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/75",
+      "githubState": "MERGED",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "fw/v2/FW-H0-RUN-20261223-01/FW-0.3.2",
+      "headRefOid": "d21c5f9cd6a036a6f048659b80e2a928dd6b98ac",
+      "mergeCommitOid": "ec5c6adcbfc6d9bd2f024c503c303807fa0892a4",
+      "mergedAt": "2026-12-23T15:17:52Z",
+      "localGitObject": true,
+      "isAncestorOfMain": true,
+      "mergeBaseWithMain": "d21c5f9cd6a036a6f048659b80e2a928dd6b98ac",
+      "changedFileCount": 3,
+      "changedFiles": [
+        "package.json",
+        "scripts/run-unit-tests.ts",
+        "tests/test-discovery-regression.test.ts"
+      ],
+      "overlappingMainFiles": [
+        "package.json",
+        "scripts/run-unit-tests.ts",
+        "tests/test-discovery-regression.test.ts"
+      ],
+      "newFiles": [],
+      "disposition": "SUPERSEDED_BY_MERGED_INTEGRATION",
+      "targetH3": [
+        "FW-0.3.2"
+      ],
+      "supersededBy": [
+        "PR #77 (ec5c6adc -> ae2ef266)"
+      ],
+      "recommendedAction": "NO_ACTION_ALREADY_MERGED_VIA_77; retain historical receipt.",
+      "evidence": "FW-0.3.2 candidate d21c5f9c was integrated into PR #77 (ec5c6adc) and merged to main at ae2ef266 (2026-12-23T15:17:50Z); GitHub auto-marked #75 MERGED at 15:17:52Z (D-034).",
+      "remainingRequirements": []
+    },
+    {
+      "number": 76,
+      "title": "[FW-0.4.2] Record shared contract qualification evidence",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/76",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "fw/v2/FW-H0-RUN-20261223-01/FW-0.4.2",
+      "headRefOid": "cdfb5d7c83209e6b13668187af0a55471b3d8d83",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "843dcdb4798126bd9f04c006ac994943386138be",
+      "changedFileCount": 7,
+      "changedFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/ADMISSION-RECEIPT.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/COMPATIBILITY-EVIDENCE.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/CONTRACT-GAP-REGISTER.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/CONTRACT-MATRIX.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/CONTRACT-QUALIFICATION.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/FINAL-VERIFICATION.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/contract-fixtures.test.ts"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/ADMISSION-RECEIPT.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/COMPATIBILITY-EVIDENCE.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/CONTRACT-GAP-REGISTER.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/CONTRACT-MATRIX.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/CONTRACT-QUALIFICATION.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/FINAL-VERIFICATION.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/contract-fixtures.test.ts"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.4.2"
+      ],
+      "supersededBy": [
+        "PR #83 (artifact-contract edge subset on ae2ef266)"
+      ],
+      "recommendedAction": "RETAIN_HISTORICAL_DRAFT; note partial supersession by PR #83 for the FW-5.3.1 artifact edge on ae2ef266.",
+      "evidence": "Preliminary FW-0.4.2 contract-matrix qualification evidence (7 files on 843dcdb4 baseline). Artifact-group edge was re-executed on ae2ef266 in PR #83; full FW-0.4.2 contract matrix remains open.",
+      "remainingRequirements": [
+        "Full FW-0.4.2 contract matrix and remaining consumer edges (including FW-1.1.2, FW-1.3.1, FW-4.4.2) remain open."
+      ]
+    },
+    {
+      "number": 77,
+      "title": "FW-0.3.2 controlled integration candidate",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/77",
+      "githubState": "MERGED",
+      "isDraft": false,
+      "baseRefName": "main",
+      "headRefName": "fw/v2/integration/FW-H0-RUN-20261223-01/01",
+      "headRefOid": "ec5c6adcbfc6d9bd2f024c503c303807fa0892a4",
+      "mergeCommitOid": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
+      "mergedAt": "2026-12-23T15:17:50Z",
+      "localGitObject": true,
+      "isAncestorOfMain": true,
+      "mergeBaseWithMain": "ec5c6adcbfc6d9bd2f024c503c303807fa0892a4",
+      "changedFileCount": 3,
+      "changedFiles": [
+        "package.json",
+        "scripts/run-unit-tests.ts",
+        "tests/test-discovery-regression.test.ts"
+      ],
+      "overlappingMainFiles": [
+        "package.json",
+        "scripts/run-unit-tests.ts",
+        "tests/test-discovery-regression.test.ts"
+      ],
+      "newFiles": [],
+      "disposition": "MERGED_ON_MAIN",
+      "targetH3": [
+        "FW-0.3.2"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "CLOSED_MERGED_ON_MAIN; no further action.",
+      "evidence": "FW-0.3.2 controlled integration candidate ec5c6adc merged into main at ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f (ancestor of 9888ea27). Remediated FW-01-002 / FW-09-001 test discovery gap.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 78,
+      "title": "docs(orchestration): FW-5.1.1 taxonomy qualification receipt",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/78",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "fw/v2/FW-H0-RUN-20261223-01/FW-5.1.1-taxonomy",
+      "headRefOid": "7974df9af18487e7260d84127a234991ace97338",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
+      "changedFileCount": 1,
+      "changedFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-5.1.1/TAXONOMY-QUALIFICATION-RECEIPT.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-5.1.1/TAXONOMY-QUALIFICATION-RECEIPT.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-5.1.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_EVIDENCE_RECEIPT; do not merge to product main.",
+      "evidence": "FW-5.1.1 static taxonomy qualification receipt (1 file). Static deliverable accepted by Co-Owner (RUL-104); full H3 remains pending FW-0.4.2 and FW-4.1.2.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 79,
+      "title": "docs(orchestration): FW-0.4.1 preflight closure receipt",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/79",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "fw/v2/FW-H0-RUN-20261223-01/FW-0.4.1-closure",
+      "headRefOid": "36c3e2b04d9f65f6da5f1dc6a9cc1fdc5cb158bf",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
+      "changedFileCount": 1,
+      "changedFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.1/PREFLIGHT-CLOSURE-RECEIPT.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.1/PREFLIGHT-CLOSURE-RECEIPT.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.4.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_EVIDENCE_RECEIPT; do not merge to product main (per RUL-103).",
+      "evidence": "FW-0.4.1 preflight closure receipt (1 file). Accepted by Co-Owner at 36c3e2b0 (RUL-103), discharging hard predecessor to FW-0.4.2.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 80,
+      "title": "docs(orchestration): FW-1.1.1 approval preflight receipt",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/80",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "fw/v2/FW-H0-RUN-20261223-01/FW-1.1.1-preflight",
+      "headRefOid": "7e4a85d08683509374f789027cbaa4faa4dc2c0c",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
+      "changedFileCount": 2,
+      "changedFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.1/PREFLIGHT-RECEIPT.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.1/PUBLICATION-CORRECTION-NOTE.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.1/PREFLIGHT-RECEIPT.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.1/PUBLICATION-CORRECTION-NOTE.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-1.1.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_EVIDENCE_RECEIPT; do not merge to product main.",
+      "evidence": "FW-1.1.1 approval preflight receipt (2 files). Accepted by Co-Owner (RUL-134).",
+      "remainingRequirements": []
+    },
+    {
+      "number": 81,
+      "title": "docs(orchestration): FW-1.1.2 authority threat fixtures",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/81",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "fw/v2/FW-H0-RUN-20261223-01/FW-NATIVE-AUTHORITY-THREAT-QUALIFICATION-01",
+      "headRefOid": "b460a89d030603cd4be4d4ee1ec6c9439912e229",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
+      "changedFileCount": 7,
+      "changedFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.2/AUTHORITY-LIFECYCLE-THREAT-DESIGN.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.2/CONTRACT-RECEIPT-v1.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.2/EXECUTION-RECEIPT-v1.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.2/EXECUTION-RECEIPT-v2.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.2/THREAT-REQUIREMENT-CROSSWALK-v1.md",
+        "tests/fw-native-authority-design-model.test.ts",
+        "tests/fw-native-authority-threat-qualification.test.ts"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.2/AUTHORITY-LIFECYCLE-THREAT-DESIGN.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.2/CONTRACT-RECEIPT-v1.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.2/EXECUTION-RECEIPT-v1.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.2/EXECUTION-RECEIPT-v2.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.2/THREAT-REQUIREMENT-CROSSWALK-v1.md",
+        "tests/fw-native-authority-design-model.test.ts",
+        "tests/fw-native-authority-threat-qualification.test.ts"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-1.1.2"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_EVIDENCE_RECEIPT_WITH_FIXTURES; keep separate until C:FW-0.4.2>FW-1.1.2 contract edge closes.",
+      "evidence": "FW-1.1.2 authority lifecycle design, receipts, and 2 isolated fixture test files (tests/fw-native-authority-design-model.test.ts, tests/fw-native-authority-threat-qualification.test.ts). Component/design-model evidence accepted under RUL-173; C:FW-0.4.2>FW-1.1.2 remains open (AC-NATIVE-01..05).",
+      "remainingRequirements": [
+        "Freeze C:FW-0.4.2>FW-1.1.2 contract and resolve AC-NATIVE-01..05 before promoting tests or authorizing FW-1.3.2."
+      ]
+    },
+    {
+      "number": 82,
+      "title": "docs(orchestration): propose scoped QC dependency refinement",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/82",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "fw/v2/FW-H0-RUN-20261223-01/FW-QC-DEPENDENCY-REFINEMENT-01",
+      "headRefOid": "8e1bd070cfff44b3d785479f52bd3373ce4e3f52",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
+      "changedFileCount": 1,
+      "changedFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-QC-DEPENDENCY-REFINEMENT-01/DEPENDENCY-REFINEMENT-PROPOSAL.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-QC-DEPENDENCY-REFINEMENT-01/DEPENDENCY-REFINEMENT-PROPOSAL.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-4.1.2",
+        "FW-5.1.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_DESIGN_PROPOSAL; do not merge to product main.",
+      "evidence": "Scoped QC dependency refinement proposal (1 file). Alternative B selected under RUL-132 without catalog mutation.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 83,
+      "title": "docs(orchestration): qualify artifact audit contract edge",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/83",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "fw/v2/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group",
+      "headRefOid": "815098b5acb6832c773215e5859b18d5bb858bc5",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
+      "changedFileCount": 10,
+      "changedFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/ALTERNATIVE-B-ARTIFACT-INTEGRITY-POLICY-v1.0.0-draft.1.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/ALTERNATIVE-B-FW-5.3.1-CONSUMER-RECEIPT-v1.0.0-draft.1.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/ALTERNATIVE-B-PRODUCER-RECEIPT-v1.0.0-draft.1.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/ARTIFACT-CONTRACT-GROUP-RECEIPT.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/C-FW-0.4.2-FW-5.3.1-v1.0.0-draft.2.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/C-FW-0.4.2-FW-5.3.1-v1.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/CONSUMER-RECEIPT-v1.0.0-draft.2.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/CONSUMER-RECEIPT.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/PRODUCER-RECEIPT-v1.0.0-draft.2.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/ALTERNATIVE-B-ARTIFACT-INTEGRITY-POLICY-v1.0.0-draft.1.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/ALTERNATIVE-B-FW-5.3.1-CONSUMER-RECEIPT-v1.0.0-draft.1.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/ALTERNATIVE-B-PRODUCER-RECEIPT-v1.0.0-draft.1.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/ARTIFACT-CONTRACT-GROUP-RECEIPT.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/C-FW-0.4.2-FW-5.3.1-v1.0.0-draft.2.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/C-FW-0.4.2-FW-5.3.1-v1.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/CONSUMER-RECEIPT-v1.0.0-draft.2.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/CONSUMER-RECEIPT.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/PRODUCER-RECEIPT-v1.0.0-draft.2.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.4.2",
+        "FW-5.3.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_CONTRACT_EVIDENCE; do not merge as full FW-0.4.2 completion.",
+      "evidence": "FW-0.4.2 artifact-group qualification (10 files including artifact-contract.compat.test.ts under docs/orchestration/). Compatibility subset accepted under RUL-169; full FW-0.4.2 H3 remains open.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 84,
+      "title": "docs(orchestration): assess FW-4.1.2 QC dependency",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/84",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "fw/v2/FW-H0-RUN-20261223-01/FW-4.1.2-assessment",
+      "headRefOid": "e5838d409da4174c762c5103696af9facdb11b6d",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
+      "changedFileCount": 1,
+      "changedFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-4.1.2/CONSUMED-CONTRACT-ASSESSMENT.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-4.1.2/CONSUMED-CONTRACT-ASSESSMENT.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-4.1.2"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_ASSESSMENT_RECEIPT; do not merge to product main.",
+      "evidence": "FW-4.1.2 consumed-contract assessment (1 file).",
+      "remainingRequirements": []
+    },
+    {
+      "number": 85,
+      "title": "docs(orchestration): propose FW-5.3.1 audit remediation",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/85",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "fw/v2/FW-H0-RUN-20261223-01/FW-5.3.1-remediation-proposal",
+      "headRefOid": "4f82f11f7253cf05e02d098fb8909f3593295fd3",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
+      "changedFileCount": 2,
+      "changedFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-5.3.1/BA05-WRITE-SCOPE-ADDENDUM.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-5.3.1/REMEDIATION-PROPOSAL.md"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-5.3.1/BA05-WRITE-SCOPE-ADDENDUM.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-5.3.1/REMEDIATION-PROPOSAL.md"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-5.3.1"
+      ],
+      "supersededBy": [
+        "PR #86 / PR #87 (narrow report-orphan remediation only)"
+      ],
+      "recommendedAction": "RETAIN_HISTORICAL_PROPOSAL; narrow remediation already executed and merged via #86/#87.",
+      "evidence": "FW-5.3.1 remediation proposal (2 files). Narrow report-orphan correction was implemented in #86 and merged via #87; full FW-5.3.1 H3 remains open.",
+      "remainingRequirements": []
+    },
+    {
+      "number": 86,
+      "title": "[FW-5.3.1] Include report artifacts in integrity audit",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/86",
+      "githubState": "MERGED",
+      "isDraft": true,
+      "baseRefName": "main",
+      "headRefName": "fw/v2/FW-H0-RUN-20261223-01/FW-ARTIFACT-AUDIT-REMEDIATION-01",
+      "headRefOid": "f495bfd9ac6d094f809021c4bc9d45c622361422",
+      "mergeCommitOid": "7fed8f013b3b92f4c73f01f2086d3766405e09be",
+      "mergedAt": "2026-12-23T19:07:43Z",
+      "localGitObject": true,
+      "isAncestorOfMain": true,
+      "mergeBaseWithMain": "f495bfd9ac6d094f809021c4bc9d45c622361422",
+      "changedFileCount": 3,
+      "changedFiles": [
+        "src/server/artifact-store.ts",
+        "tests/artifact-store.test.ts",
+        "tests/local-application-backup.test.ts"
+      ],
+      "overlappingMainFiles": [
+        "src/server/artifact-store.ts",
+        "tests/artifact-store.test.ts",
+        "tests/local-application-backup.test.ts"
+      ],
+      "newFiles": [],
+      "disposition": "SUPERSEDED_BY_MERGED_INTEGRATION",
+      "targetH3": [
+        "FW-5.3.1"
+      ],
+      "supersededBy": [
+        "PR #87 (7fed8f01 -> 9888ea27)"
+      ],
+      "recommendedAction": "NO_ACTION_SUBSUMED_AND_MERGED_VIA_87; full FW-5.3.1 H3 still remains open.",
+      "evidence": "PR #86 (f495bfd9) is the direct parent of PR #87 integration commit 7fed8f01. When PR #87 merged to main at 9888ea27 (2026-12-23T19:07:41Z), GitHub automatically marked PR #86 MERGED (2026-12-23T19:07:43Z, mergeCommit 7fed8f01). All 3 changed files (src/server/artifact-store.ts, tests/artifact-store.test.ts, tests/local-application-backup.test.ts) are on main 9888ea27.",
+      "remainingRequirements": [
+        "Full FW-5.3.1 H3 (hash/provenance/reviewer records and tamper-negative tests) remains open."
+      ]
+    },
+    {
+      "number": 87,
+      "title": "[FW-INTEGRATION-02] Prepare report audit correction integration",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/87",
+      "githubState": "MERGED",
+      "isDraft": false,
+      "baseRefName": "main",
+      "headRefName": "fw/v2/FW-H0-RUN-20261223-01/FW-INTEGRATION-02",
+      "headRefOid": "7fed8f013b3b92f4c73f01f2086d3766405e09be",
+      "mergeCommitOid": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+      "mergedAt": "2026-12-23T19:07:41Z",
+      "localGitObject": true,
+      "isAncestorOfMain": true,
+      "mergeBaseWithMain": "7fed8f013b3b92f4c73f01f2086d3766405e09be",
+      "changedFileCount": 3,
+      "changedFiles": [
+        "src/server/artifact-store.ts",
+        "tests/artifact-store.test.ts",
+        "tests/local-application-backup.test.ts"
+      ],
+      "overlappingMainFiles": [
+        "src/server/artifact-store.ts",
+        "tests/artifact-store.test.ts",
+        "tests/local-application-backup.test.ts"
+      ],
+      "newFiles": [],
+      "disposition": "MERGED_ON_MAIN",
+      "targetH3": [
+        "FW-5.3.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "CLOSED_MERGED_ON_MAIN; current product HEAD is 9888ea27.",
+      "evidence": "FW-INTEGRATION-02 integration commit 7fed8f01 merged into main at 9888ea27c6b87924d98a30f2cc9e477c3ed92a1d (2026-12-23T19:07:41Z).",
+      "remainingRequirements": []
+    },
+    {
+      "number": 88,
+      "title": "docs(handoff): prepare Antigravity teamwork transfer",
+      "url": "https://github.com/Centaurioun/FolioWeave/pull/88",
+      "githubState": "OPEN",
+      "isDraft": true,
+      "baseRefName": "fw/v2/orchestration-ledger/FW-H0-RUN-20261223-01",
+      "headRefName": "docs/folioweave-antigravity-teamwork-handoff-20261223",
+      "headRefOid": "fa38b6fef149d587b4b233fc43ba9bcb256d9344",
+      "mergeCommitOid": null,
+      "mergedAt": null,
+      "localGitObject": true,
+      "isAncestorOfMain": false,
+      "mergeBaseWithMain": "843dcdb4798126bd9f04c006ac994943386138be",
+      "changedFileCount": 8,
+      "changedFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0018.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CURRENT-STATE.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/DECISION-REGISTER.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/EVENT-LEDGER.jsonl",
+        "docs/project/handoffs/2026-12-23-antigravity-teamwork-handoff/HANDOFF.md",
+        "docs/project/handoffs/2026-12-23-antigravity-teamwork-handoff/SUCCESSOR-FRONTIER.md",
+        "docs/project/handoffs/2026-12-23-antigravity-teamwork-handoff/SWARM-STATUS.json",
+        "docs/project/handoffs/2026-12-23-antigravity-teamwork-handoff/TASK-STATUS.json"
+      ],
+      "overlappingMainFiles": [],
+      "newFiles": [
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CHECKPOINT-0018.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/CURRENT-STATE.json",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/DECISION-REGISTER.md",
+        "docs/orchestration/runs/FW-H0-RUN-20261223-01/EVENT-LEDGER.jsonl",
+        "docs/project/handoffs/2026-12-23-antigravity-teamwork-handoff/HANDOFF.md",
+        "docs/project/handoffs/2026-12-23-antigravity-teamwork-handoff/SUCCESSOR-FRONTIER.md",
+        "docs/project/handoffs/2026-12-23-antigravity-teamwork-handoff/SWARM-STATUS.json",
+        "docs/project/handoffs/2026-12-23-antigravity-teamwork-handoff/TASK-STATUS.json"
+      ],
+      "disposition": "DOCUMENTATION_OR_LEDGER_DRAFT",
+      "targetH3": [
+        "FW-0.5.1"
+      ],
+      "supersededBy": [],
+      "recommendedAction": "RETAIN_AS_HANDOFF_RECORD; targets H0 ledger branch, not product main.",
+      "evidence": "Antigravity /teamwork transfer snapshot (8 files, head fa38b6fe, base fw/v2/orchestration-ledger/FW-H0-RUN-20261223-01).",
+      "remainingRequirements": []
+    }
+  ],
+  "historicalOpportunities": [
+    {
+      "id": "O-01",
+      "title": "Archive Intelligence / multi-file ingestion",
+      "sourcePriority": "Pilot",
+      "statusOnMain": "PARTIAL",
+      "mappedH3": [
+        "FW-3.1.1",
+        "FW-0.8.1"
+      ],
+      "mainEvidencePaths": [
+        "src/server/repository.ts",
+        "src/server/artifact-store.ts",
+        "src/server/local-backup.ts"
+      ],
+      "remainingGap": "Single-user local manifest/store exists; 50-issue resumable batch archive ingestion & linked font/image resource inventory remain incomplete."
+    },
+    {
+      "id": "O-02",
+      "title": "Publication lineage and design-era detection",
+      "sourcePriority": "B.1",
+      "statusOnMain": "PARTIAL",
+      "mappedH3": [
+        "FW-3.4.1",
+        "FW-3.4.2"
+      ],
+      "mainEvidencePaths": [
+        "packages/design-dna/src/"
+      ],
+      "remainingGap": "Offline Design DNA modules exist on main (PR #55), but era-drift sensitivity calibration on an authorized multi-era real corpus is blocked (FW-01-005, FW-03-002)."
+    },
+    {
+      "id": "O-03",
+      "title": "Canonical page geometry + transform provenance",
+      "sourcePriority": "A.6",
+      "statusOnMain": "PARTIAL",
+      "mappedH3": [
+        "FW-1.2.2",
+        "FW-3.2.1"
+      ],
+      "mainEvidencePaths": [
+        "packages/idml-core/src/",
+        "tests/idml-geometry.test.ts"
+      ],
+      "remainingGap": "Deterministic affine/group math verified on synthetic fixtures (PR #18); native InDesign coordinate ground-truth verification remains unrun (FW-01-003)."
+    },
+    {
+      "id": "O-04",
+      "title": "Style-cascade resolution and overrides",
+      "sourcePriority": "B.1",
+      "statusOnMain": "PARTIAL",
+      "mappedH3": [
+        "FW-3.2.1",
+        "FW-3.4.2"
+      ],
+      "mainEvidencePaths": [
+        "packages/idml-core/src/",
+        "packages/design-dna/src/"
+      ],
+      "remainingGap": "Static IDML style extraction exists; empirical verification against native InDesign typography cascades and role grouping awaits authorized corpus."
+    },
+    {
+      "id": "O-05",
+      "title": "Page/spread archetype mining",
+      "sourcePriority": "B.1/B.2",
+      "statusOnMain": "PARTIAL",
+      "mappedH3": [
+        "FW-3.3.1",
+        "FW-3.4.2"
+      ],
+      "mainEvidencePaths": [
+        "packages/design-dna/src/",
+        "src/components/DesignDnaAndQualityViews.tsx"
+      ],
+      "remainingGap": "Archetype scaffolding/UI exists; real-corpus clustering and designer approval workflows remain uncalibrated (FW-01-005)."
+    },
+    {
+      "id": "O-06",
+      "title": "Grounded visual pairing IDML <-> PDF",
+      "sourcePriority": "B.1",
+      "statusOnMain": "PLANNED",
+      "mappedH3": [
+        "FW-5.4.1",
+        "FW-5.4.2"
+      ],
+      "mainEvidencePaths": [
+        "packages/renderer-contracts/src/"
+      ],
+      "remainingGap": "No rasterized IDML-vs-source-PDF visual comparison loop or authorized PDF pair golden corpus exists on main."
+    },
+    {
+      "id": "O-07",
+      "title": "Manuscript semantic/run graph",
+      "sourcePriority": "A.6/B.1",
+      "statusOnMain": "PARTIAL",
+      "mappedH3": [
+        "FW-2.1.1",
+        "FW-2.2.1",
+        "FW-2.3.2",
+        "FW-2.4.2"
+      ],
+      "mainEvidencePaths": [
+        "packages/docx-core/src/"
+      ],
+      "remainingGap": "Full DOCX Fidelity Compiler (PR #50) preserves runs/tables/notes/references/media in IR & loss accounting; offline Story Composer still rejects rich markup and native placement round-trip is unverified (FW-01-001, FW-05-006)."
+    },
+    {
+      "id": "O-08",
+      "title": "Editorial style mapping assistant",
+      "sourcePriority": "B.2",
+      "statusOnMain": "PARTIAL",
+      "mappedH3": [
+        "FW-2.6.1",
+        "FW-3.4.2"
+      ],
+      "mainEvidencePaths": [
+        "packages/docx-core/src/compiler/",
+        "packages/issue-planner/src/"
+      ],
+      "remainingGap": "Compiler style/role hints exist; interactive Word->InDesign custom mapping profile and native Place comparison remain unverified."
+    },
+    {
+      "id": "O-09",
+      "title": "Layout pattern retrieval and abstention",
+      "sourcePriority": "B.3",
+      "statusOnMain": "PARTIAL",
+      "mappedH3": [
+        "FW-3.5.1",
+        "FW-4.3.1"
+      ],
+      "mainEvidencePaths": [
+        "packages/design-dna/src/",
+        "packages/issue-planner/src/"
+      ],
+      "remainingGap": "Strict no-match abstention enforced in PR #52/#56/#57; precision/recall calibration on real magazine spreads is blocked without golden corpus."
+    },
+    {
+      "id": "O-10",
+      "title": "Constraint-aware issue planner",
+      "sourcePriority": "C",
+      "statusOnMain": "PARTIAL",
+      "mappedH3": [
+        "FW-4.4.1",
+        "FW-4.4.2",
+        "FW-4.5.1"
+      ],
+      "mainEvidencePaths": [
+        "packages/issue-planner/src/",
+        "src/components/IssuePlannerView.tsx"
+      ],
+      "remainingGap": "Offline planner + persistent section constraints (PR #52, #61) & Story Flow (PR #58, #60) are on main; reviewed section transitions (PR #62) await FW-4.4.1 reconciliation; native fit remains heuristic-unmeasured."
+    },
+    {
+      "id": "O-11",
+      "title": "Copy-fitting trial loop",
+      "sourcePriority": "C/D",
+      "statusOnMain": "BLOCKED_EXTERNAL",
+      "mappedH3": [
+        "FW-4.6.1",
+        "FW-1.6.1"
+      ],
+      "mainEvidencePaths": [
+        "packages/native-bridge/src/",
+        "packages/story-flow/src/"
+      ],
+      "remainingGap": "Blocked on authorized local Adobe InDesign host for live overset measurement and derivative copy-fit iteration (FW-01-003)."
+    },
+    {
+      "id": "O-12",
+      "title": "Evidence-based visual QA",
+      "sourcePriority": "C/D",
+      "statusOnMain": "PARTIAL",
+      "mappedH3": [
+        "FW-5.1.1",
+        "FW-5.4.2"
+      ],
+      "mainEvidencePaths": [
+        "packages/renderer-contracts/src/native-audit.ts",
+        "packages/renderer-contracts/src/proof-attestation.ts"
+      ],
+      "remainingGap": "Audit/proof contracts exist (PR #21, #49); visual PDF diffing, PDF/X-6, PDF/UA-2, and CMYK/ICC preflight checks remain unimplemented (FW-05-003, FW-05-004, FW-08-003)."
+    },
+    {
+      "id": "O-13",
+      "title": "Review and correction capture",
+      "sourcePriority": "B.2+",
+      "statusOnMain": "PLANNED",
+      "mappedH3": [
+        "FW-6.5.1",
+        "FW-7.2.1"
+      ],
+      "mainEvidencePaths": [
+        "src/server/approval-store.ts"
+      ],
+      "remainingGap": "Approval/transition history exists for plans; structured designer correction-learning events and held-out validation remain unimplemented."
+    },
+    {
+      "id": "O-14",
+      "title": "Human-controlled agent tools / MCP",
+      "sourcePriority": "E",
+      "statusOnMain": "PARTIAL",
+      "mappedH3": [
+        "FW-0.9.1",
+        "FW-1.2.2"
+      ],
+      "mainEvidencePaths": [
+        "src/server/mcp/"
+      ],
+      "remainingGap": "Bounded read-only outbound STDIO MCP (PR #51) is on main; data-root preflight diagnostic (FW-02-003) and inbound authenticated Nutria gateway (PR #33) remain open/blocked."
+    },
+    {
+      "id": "O-15",
+      "title": "Project data privacy and durable storage",
+      "sourcePriority": "A.6",
+      "statusOnMain": "PARTIAL",
+      "mappedH3": [
+        "FW-0.8.1",
+        "FW-5.3.1"
+      ],
+      "mainEvidencePaths": [
+        "src/server/local-backup.ts",
+        "src/server/artifact-store.ts",
+        "src/server/ai-consent.ts",
+        "src/server/local-pairing.ts"
+      ],
+      "remainingGap": "Backup/restore, AI consent, and report-orphan audit (PR #53, PR #87) are on main; pairing rate-limit/sweep (FW-06-002), PID lease diagnostics (FW-02-004), app-layer backup encryption/signing (FW-06-003), and multi-process locking (FW-06-005) remain open."
+    },
+    {
+      "id": "O-16",
+      "title": "Reference UI/design contract",
+      "sourcePriority": "now",
+      "statusOnMain": "PARTIAL",
+      "mappedH3": [
+        "FW-6.1.1",
+        "FW-6.2.1",
+        "FW-0.7.1"
+      ],
+      "mainEvidencePaths": [
+        "DESIGN.md",
+        "src/App.tsx",
+        "src/components/"
+      ],
+      "remainingGap": "Root DESIGN.md and 22+ E2E flows exist (PR #1, #22, #24, #53); App.tsx monolith decomposition (FW-01-004, FW-07-001/003) and full WCAG contrast/RTL coverage (FW-05-001, FW-05-003) remain open."
+    }
+  ]
+}
