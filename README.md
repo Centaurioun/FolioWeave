@@ -38,15 +38,19 @@ Varsayılan veri kökü `~/.local/share/folioweave`; `FOLIOWEAVE_DATA_DIR` ile d
   - **İzlenen Değişiklikler (Track Changes `w:ins` / `w:del`)**: Silinen metinleri (`w:delText`) asla ana paragraf metnine karıştırmaz; ekleme ve silmeleri yazar/tarih bilgisiyle `segment.revisions` altında ayrı ayrı raporlar.
   - **Çift Yönlü Dipnot Bağlantısı ve Bağsız Dipnot Muhasebesi**: Gövde paragraflarında `referencedFootnoteIds`, dipnot bloklarında `footnoteId` ve `parentBlockId` bağlantılarını kurar; `word/footnotes.xml` içindeki referanssız dipnotları kaybetmeden `unlinkedFootnotesCount` ile raporlar.
   - **Paragraf vs. Run Biçimlendirme Ayrımı**: Paragraf düzeyi varsayılan biçimlendirmeyi (`<w:pPr><w:rPr>`) `paragraphFormatting` altında tutar; satır içi kısmi biçimlendirmeyle (`inlineFormatting.isPartialRunFormatting`) karıştırmaz.
-- **Kaynak Bazlı Tasarım Adayları (`src/server/repository.ts`, `packages/issue-planner`)**:
+- **Kaynak Bazlı Tasarım Adayları ve Yapısal Analiz (`src/server/repository.ts`, `packages/issue-planner`, `packages/design-dna`, `packages/story-flow`)**:
   - Yeni kullanıcı projelerine sentetik örnek arketipleri kopyalanmaz. IDML yüklendikten sonra spread/frame/story yapısından, kaynak dosya SHA-256'sına bağlı adaylar türetilir; bu adaylar dizgi veya baskı uyumunu ölçtüğünü iddia etmez.
+  - `packages/design-dna` dönem (era) ayrımı ve kaynak kanıtlı arketip deposunu sağlarken çevrimdışı modda `isVerifiedRealProvenance` kapalı kalır (`false`). `packages/story-flow` yalnızca okunur Story zincir grafiği ve kuramsal devam önerileri üretir.
+- **Kalıcı Yerel Depolar ve Kapılı Native Köprü Sözleşmeleri (`src/server/*`, `packages/native-bridge`, `packages/renderer-contracts`)**:
+  - `repository.ts` (`projects-v1`), `artifact-store.ts` (`artifacts-v1`), `native-job-store.ts` (`native-jobs-v1`), `approval-store.ts`, `local-pairing.ts`, `local-backup.ts` ve salt okunur STDIO MCP (`src/server/mcp/*`) yerel dayanıklı durumu yönetir.
+  - `packages/native-bridge` ve `packages/renderer-contracts` sentetik hazırlık/doğrulama sözleşmelerini içerir; canlı Adobe InDesign yürütmesi ayrı operatör onayına bağlıdır ve TEST EDİLMEMİŞTİR.
 
 ---
 
 ## 2. Güvenlik ve Dağıtım Sınırları (Önemli)
 
 - **Tek Kullanıcılı Yerel Geliştirme Kapsamı**: Uygulama API'sinin genel kullanıcı kimlik doğrulaması yoktur; sunucu `127.0.0.1` üzerinde dinler ve tarayıcı mutation istekleri loopback same-origin denetiminden geçer. Uygulamayı ağ arabirimlerine veya herkese açık bir ortama açmayın.
-- **Yerel Kalıcı Çalışma Alanı**: Projeler ve özgün belgeler bu bilgisayarda saklanır. Veri kökü şifrelenmiş kasa değildir; Git dışında ve yerel kullanıcı hesabı kapsamında tutulmalıdır.
+- **Yerel Kalıcı Çalışma Alanı**: Projeler ve özgün belgeler bu bilgisayarda saklanır. Veri kökü şifrelenmiş kasa değildir; Git dışında ve yerel kullanıcı hesabı kapsamında tutulmalıdır. Ayrıntılar için [Yerel Veri Koruma Politikası](docs/security/local-data-protection.md) ve [MCP Güvenlik Sınırı](docs/security/mcp-services.md) belgelerine bakın.
 - **Sınırlı Yerel Eşleştirme**: Sunucu tarafında en az 32 karakterli `FOLIOWEAVE_LOCAL_PAIRING_SECRET` ayarlanırsa, same-origin yerel eşleştirme onay kayıtlarını etkinleştirir. Bu, paylaşılan sırrı bilen yerel operatörün kimliğini doğrular; işletim sistemi hesabı veya biyometrik kimlik kanıtı değildir. Onay kaydı tek başına yazma yetkisi sağlamaz.
 - **Yerel onay defteri**: Kayıtlar varsayılan olarak `~/.local/share/folioweave/approval-records-v1.json` altında `0600` izinleriyle atomik olarak saklanır. Konum `FOLIOWEAVE_APPROVAL_STORE_PATH` ile mutlak bir yola taşınabilir. Eşleştirme, plan/sürüm, kaynak SHA-256, belge parmak izi ve işlem özeti uyuşmazsa onay reddedilir; süre dolumu, iptal ve tek kullanımlı tüketim denetlenir.
 - **Native InDesign yazımı ve render'ı yoktur**: Composer yalnızca yeni IDML türevine yapısal Story içeriği yazar. Adobe InDesign uyumluluğu **TEST EDİLMEDİ**; bu sürüm native `.indd` veya PDF dışa aktarımı üretmez.
@@ -64,15 +68,23 @@ bun install --frozen-lockfile
 # Geliştirme sunucusunu başlat (http://localhost:3000)
 bun run dev
 
-# Otomatik birim, güvenlik ve sözleşme testlerini çalıştır
+# Otomatik birim, güvenlik ve sözleşme testlerini çalıştır (tsx scripts/run-unit-tests.ts)
 bun run test
 
-# TypeScript tip kontrolü
+# TypeScript tip kontrolü (tsc --noEmit)
 bun run lint
 
-# Üretim derlemesi
+# Üretim derlemesi (vite build)
 bun run build
+
+# Playwright uçtan uca (E2E) testleri
+bun run e2e
+
+# İsteğe bağlı salt okunur STDIO MCP sunucusu
+bun run mcp:stdio
 ```
+
+Modül sınırları ve aktif/tarihsel dokümantasyon dizini için [AGENTS.md](AGENTS.md) ve [docs/INDEX.md](docs/INDEX.md) dosyalarına bakın (`packages/*`: `contracts`, `idml-core`, `docx-core`, `issue-planner`, `design-dna`, `story-flow`, `renderer-contracts`, `native-bridge`, `ai-provider`, `fixtures`; arayüz denetleyicisi: `src/App.tsx`, `src/hooks/useFolioWeaveWorkbench.ts`, `src/components/*`).
 
 ### Yerel Özel Dergi Arşivi ile Test (`tests/fixtures/local-private/`)
 Gerçek dergi `.idml` ve `.docx` dosyalarınızı Git'e eklemeden yerel olarak test etmek için:
