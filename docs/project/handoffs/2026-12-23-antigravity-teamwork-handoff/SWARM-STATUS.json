@@ -1,0 +1,833 @@
+{
+  "schemaVersion": "1.0.0",
+  "sourceRegister": "FolioWeave-Audit-Lab/research-output/technical-adjudication/FINDING-DISPOSITION-REGISTER.json",
+  "registerSchemaVersion": "1.0.0",
+  "baseline": "843dcdb4798126bd9f04c006ac994943386138be",
+  "findingCount": 52,
+  "interpretation": "Swarm recommendations and the technical adjudication register are distinct from implementation authorization and final product acceptance. Candidate roadmap links are preserved as candidate links.",
+  "findings": [
+    {
+      "id": "FW-01-001",
+      "title": "Offline IDML Story Composer uses regex-based XML parsing and rejects rich editorial markup",
+      "recommendation": "Replace regex parsing in rewriteStoryXml with an order-preserving XML AST/DOM rewriter (reusing fast-xml-parser with preserveOrder) while maintaining strict fail-closed rejection for unmapped nodes.",
+      "mappedRoadmapTasks": [
+        "23",
+        "24",
+        "25",
+        "26",
+        "30",
+        "35",
+        "6"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #6 (file status not-tested), #23 (file status partial), #24 (file status partial), #25 (file status partial), #26 (file status partial), #30 (file status partial), #35 (file status not-tested). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Regex-based IDML Story rewrite and fail-closed rich-markup refusals are directly present. This is an intentional fidelity boundary, not inherently a defect; real workflow impact is unmeasured.",
+      "knownImplementationStatus": "Regex-based IDML Story rewrite and fail-closed rich-markup refusals are directly present. This is an intentional fidelity boundary, not inherently a defect; real workflow impact is unmeasured.",
+      "remainingWork": "A parser rewrite is medium/high effort: preserve supported XML order and source fidelity, retain fail-closed behavior, and add adversarial fixtures before any richer markup support. Existing fast-xml-parser dependency does not remove compatibility or regression work.",
+      "sourceEvidence": "packages/idml-core/src/composer/index.ts:88-120; README.md:18-22",
+      "traceabilityLimit": "Did not test against real commercial magazine IDML files or Adobe InDesign."
+    },
+    {
+      "id": "FW-01-002",
+      "title": "Package test glob (tests/*.test.ts) silently excludes in-package regression tests",
+      "recommendation": "Expand scripts.test to include packages/**/*.test.ts (or relocate package tests under tests/ consistently).",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "`tests/*.test.ts` misses `packages/design-dna/src/correctness-regression.test.ts`. Static discovery gap confirmed; CI effect not executed.",
+      "knownImplementationStatus": "`tests/*.test.ts` misses `packages/design-dna/src/correctness-regression.test.ts`. Static discovery gap confirmed; CI effect not executed.",
+      "remainingWork": "Low code/configuration effort, but expanding the glob may expose dormant failures. Inventory discovery first; run tests only in a separately authorized verification phase and triage failures before refactoring.",
+      "sourceEvidence": "package.json:20; packages/design-dna/src/correctness-regression.test.ts",
+      "traceabilityLimit": "Test suite was not executed per hard prohibition."
+    },
+    {
+      "id": "FW-01-003",
+      "title": "Native InDesign compatibility, calibration, and live host transport remain unverified in baseline",
+      "recommendation": "Execute an approved, isolated Goal A pilot (#01/#03/#04/#05) with derivative copies, exact SHA-256 verification, and explicit operator approval before enabling native dispatch in the UI.",
+      "mappedRoadmapTasks": [
+        "1",
+        "11",
+        "2",
+        "3",
+        "33",
+        "36",
+        "38",
+        "39",
+        "7"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #1 (file status not-tested), #2 (file status partial), #3 (file status partial), #7 (file status not-tested), #11 (file status not-tested), #33 (file status partial), #36 (file status not-tested), #38 (file status not-tested), #39 (file status not-tested). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "HISTORICAL",
+      "technicalValidity": "README says native InDesign compatibility and PDF/INDD output are untested/absent. This is an evidence gap, not incompatibility proof.",
+      "knownImplementationStatus": "README says native InDesign compatibility and PDF/INDD output are untested/absent. This is an evidence gap, not incompatibility proof.",
+      "remainingWork": "High effort and host dependency: adapter, document identity, authorization, timeout/recovery, source hash protection, licensing, and actual native proof gates. No host evidence can be produced in this phase.",
+      "sourceEvidence": "README.md:21,52; packages/renderer-contracts/src/index.ts:57-80",
+      "traceabilityLimit": "No live InDesign instance was executed during this audit."
+    },
+    {
+      "id": "FW-01-004",
+      "title": "Monolithic server.ts (1,626 LOC) and src/App.tsx (1,035 LOC) increase change risk",
+      "recommendation": "Incrementally decompose server.ts into Express routers by domain under src/server/routes/ and extract App.tsx view orchestration into hooks/contexts.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "LOC counts can be checked; file size alone does not demonstrate defect or change risk. Overlaps 02-001/07-001/003.",
+      "knownImplementationStatus": "LOC counts can be checked; file size alone does not demonstrate defect or change risk. Overlaps 02-001/07-001/003.",
+      "remainingWork": "Medium/high refactoring effort across routes, dependencies and UI state. Middleware order and API behavior can regress; LOC alone does not justify broad extraction.",
+      "sourceEvidence": "server.ts; src/App.tsx; packages/*",
+      "traceabilityLimit": "No automated complexity or coupling analyzer was run."
+    },
+    {
+      "id": "FW-01-005",
+      "title": "Lack of authorized real-magazine golden corpus blocks Design DNA calibration and benchmarks",
+      "recommendation": "Assemble an authorized, private, out-of-Git golden corpus (3-5 IDML/PDF issue pairs across design eras) under tests/fixtures/local-private/ and define a blind designer-agreement protocol.",
+      "mappedRoadmapTasks": [
+        "12",
+        "20",
+        "21",
+        "66",
+        "67",
+        "68"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #12 (file status not-tested), #20 (file status not-tested), #21 (file status not-tested), #66 (file status not-tested), #67 (file status not-tested), #68 (file status not-tested). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "INFERRED",
+      "technicalValidity": "Roadmap evidence marks corpus tasks blocked; cannot establish no authorized corpus exists outside this lab.",
+      "knownImplementationStatus": "Roadmap evidence marks corpus tasks blocked; cannot establish no authorized corpus exists outside this lab.",
+      "remainingWork": "High operational/privacy cost: requires written corpus rights, safe local custody, representativeness, held-out issues and designer annotations. No corpus files should enter Git or AI context.",
+      "sourceEvidence": "docs/roadmap/FolioWeave_Roadmap_2026-10-26.json; evidence/reconciliation/FW-RECON-04-roadmap-ledger-68.md",
+      "traceabilityLimit": "Audit lab does not contain private corpora."
+    },
+    {
+      "id": "FW-01-006",
+      "title": "Seven open PRs and divergent local branches create integration drift against main",
+      "recommendation": "Conduct a structured triage pass: close/archive superseded refs, explicitly decide PR #10 and #45/#43/#34/#62, and keep PR #33 parked until a remote MCP threat model is approved.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "PRIMARY_SOURCE_SUPPORTED",
+      "technicalValidity": "Seven-PR count is a historical snapshot; current accepted publication receipt records 17 open PRs after #64–72.",
+      "knownImplementationStatus": "Seven-PR count is a historical snapshot; current accepted publication receipt records 17 open PRs after #64–72.",
+      "remainingWork": "Mostly coordination cost: reconstruct current PR ancestry and semantic overlap before disposition. The historical seven-PR list is stale; no branch action is justified from it.",
+      "sourceEvidence": "evidence/reconciliation/FW-SWARM-SUBMISSION-01B-PUBLICATION-RECEIPT.md; evidence/open-pull-requests/OPEN-PRS.json; verified publication state is separate from the dated seven-PR snapshot.",
+      "traceabilityLimit": "PR comments/bodies were not included in the evidence JSON."
+    },
+    {
+      "id": "FW-02-001",
+      "title": "Decompose monolithic server.ts (1,626 lines, 48 routes) and App.tsx (1,035 lines) into domain-scoped modules",
+      "recommendation": "Extract domain-scoped Express Router modules (projects, imports, planning, composer, native-discovery, approvals) under src/server/routes/ and extract shell navigation/state hooks out of src/App.tsx, keeping behavior unchanged.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Monolith size is factual, risk assertion unmeasured; overlaps 01-004 and 07-001.",
+      "knownImplementationStatus": "Monolith size is factual, risk assertion unmeasured; overlaps 01-004 and 07-001.",
+      "remainingWork": "Medium refactoring cost with API/middleware-order risks; a thin route extraction is reversible but still needs a test-discovery gate and baseline behavior contract.",
+      "sourceEvidence": "server.ts; src/App.tsx",
+      "traceabilityLimit": "No tests or runtime benchmarks were executed in this audit."
+    },
+    {
+      "id": "FW-02-002",
+      "title": "Reconcile stale AGENTS.md instructions with current README.md, package.json, and persistent repository architecture",
+      "recommendation": "Update AGENTS.md sections 2 and 3 to match current package.json scripts (bun), all 10 packages/, and persistent local storage semantics.",
+      "mappedRoadmapTasks": [
+        "63"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #63 (file status verified). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "AGENTS module list is narrower/staler than current README/modules; core invariants remain substantially aligned. Documentation maintenance, not product defect.",
+      "knownImplementationStatus": "AGENTS module list is narrower/staler than current README/modules; core invariants remain substantially aligned. Documentation maintenance, not product defect.",
+      "remainingWork": "Low documentation-only change; verify statements against README, package.json and actual persistence modules to avoid making the guide broader than evidence.",
+      "sourceEvidence": "AGENTS.md:20-29; README.md:27-46",
+      "traceabilityLimit": "Does not audit every doc file in source/docs/ for similar drift."
+    },
+    {
+      "id": "FW-02-003",
+      "title": "Add explicit FOLIOWEAVE_DATA_DIR / data-root preflight check to the read-only MCP STDIO entrypoint",
+      "recommendation": "Add an opt-in strict mode or explicit stderr diagnostic warning (never writing to stdout to keep JSON-RPC framing clean) when FOLIOWEAVE_DATA_DIR is unset or points to an uninitialized directory.",
+      "mappedRoadmapTasks": [
+        "54",
+        "56"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #54 (file status not-tested), #56 (file status partial). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "The exact preflight is absent: src/server/mcp/stdio.ts initializes the repository and connects stdio without checking whether FOLIOWEAVE_DATA_DIR is set or identifies the intended project. The variable and default persistent data root are already documented and implemented. A non-blocking stderr diagnostic can improve operator clarity; hard-fail-by-default would change fallback behavior and requires evidence.",
+      "knownImplementationStatus": "FOLIOWEAVE_DATA_DIR and persistent data-root selection exist; the stdio entrypoint performs no explicit preflight or warning. README documents launcher environment inheritance and the need to set/verify the root. No wrong-root incident was reproduced.",
+      "remainingWork": "Low implementation cost for stderr diagnostics; must distinguish intentional default-root use from wrong-root configuration and preserve clean stdio JSON-RPC framing.",
+      "sourceEvidence": "src/server/mcp/stdio.ts:1-6; src/server/local-backup.ts:296; README.md:25",
+      "traceabilityLimit": "No MCP process was launched; default-root semantics and diagnostic UX were assessed statically. Disposition was corrected during this adjudication; see REFINEMENT-LEDGER.md for the reason."
+    },
+    {
+      "id": "FW-02-004",
+      "title": "Expose recorded PID and read-only inspection diagnostics when acquireLocalDataLease hits EEXIST",
+      "recommendation": "On EEXIST, safely read a bounded prefix (e.g. 64 bytes, O_NOFOLLOW) of the lock file and include the lock path and recorded PID (if numeric) in the error message, while continuing to refuse automatic lock reclamation.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "EEXIST gives an active-or-stale lease error and lease records PID; no richer read-only diagnostic. Need for surfacing PID unproven.",
+      "knownImplementationStatus": "EEXIST gives an active-or-stale lease error and lease records PID; no richer read-only diagnostic. Need for surfacing PID unproven.",
+      "remainingWork": "Low/moderate lock diagnostic change; filesystem race, symlink and disclosure risks require bounded no-follow read. Automatic stale-lock reclamation would be materially riskier.",
+      "sourceEvidence": "src/server/local-backup.ts:80-131",
+      "traceabilityLimit": "Lines beyond 200 of local-backup.ts were not inspected."
+    },
+    {
+      "id": "FW-02-005",
+      "title": "Reconcile 7 open PRs (mostly on stale bases) and historical O-01..O-16 opportunities against current code",
+      "recommendation": "Conduct a maintainer triage pass to mark each O-01..O-16 item as done/partial/planned/superseded and decide close/rebase/merge disposition for PRs #10, #16, #33, #34, #43, #45, #62.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "HISTORICAL",
+      "technicalValidity": "Seven open PR snapshot is historical and superseded by subsequent integration/publication state.",
+      "knownImplementationStatus": "Seven open PR snapshot is historical and superseded by subsequent integration/publication state.",
+      "remainingWork": "High coordination rather than coding cost: remote PR review and history reconstruction are time-sensitive and can lose unmerged intent if closed prematurely.",
+      "sourceEvidence": "evidence/open-pull-requests/OPEN-PRS.json; evidence/reconciliation/FW-SWARM-SUBMISSION-01B-PUBLICATION-RECEIPT.md; dated snapshot only.",
+      "traceabilityLimit": "PR diffs and comments were not included in OPEN-PRS.json."
+    },
+    {
+      "id": "FW-03-001",
+      "title": "Native-Calibrated Page-Fit Feedback Tuple for Issue Planning",
+      "recommendation": "Idea: Define an optional NativePageFitCalibrationTuple schema in packages/contracts and allow budget-optimizer.ts to consume user-imported calibration records while keeping uncalibrated items explicitly labeled heuristic-unmeasured.",
+      "mappedRoadmapTasks": [
+        "12",
+        "32",
+        "33",
+        "34",
+        "38",
+        "67",
+        "68"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #12 (file status not-tested), #32 (file status not-tested), #33 (file status partial), #34 (file status partial), #38 (file status not-tested), #67 (file status not-tested), #68 (file status not-tested). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "INFERRED",
+      "technicalValidity": "Native-calibrated page-fit tuple is plausible; no measurements/corpus establish variables, calibration or utility.",
+      "knownImplementationStatus": "Native-calibrated page-fit tuple is plausible; no measurements/corpus establish variables, calibration or utility.",
+      "remainingWork": "Medium schema and planner work plus high calibration cost; needs measured native samples and provenance. Heuristic fallback and `heuristic-unmeasured` labels must remain.",
+      "sourceEvidence": "packages/issue-planner/src/budget-optimizer.ts; roadmap 2026-11-07",
+      "traceabilityLimit": "No real native measurements exist in this environment; calibration accuracy is unverified."
+    },
+    {
+      "id": "FW-03-002",
+      "title": "Explicit Drift-Threshold Sensitivity Bands for Design Era Partitioning",
+      "recommendation": "Idea: Emit a change-point sensitivity band (strict / nominal / relaxed) alongside every detected era boundary and record the exact threshold profile digest in the DesignEra provenance metadata. To prevent editorial alert fatigue, show only the nominal boundary by default and surface a collapsed sensitivity badge strictly when a boundary flips between strict and relaxed bands.",
+      "mappedRoadmapTasks": [
+        "15",
+        "17",
+        "18",
+        "32"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #15 (file status partial), #17 (file status not-tested), #18 (file status partial), #32 (file status not-tested). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Threshold bands are plausible but utility unbenchmarked; change-point/drift analysis already exists.",
+      "knownImplementationStatus": "Threshold bands are plausible but utility unbenchmarked; change-point/drift analysis already exists.",
+      "remainingWork": "Medium threshold/provenance and UI work; requires labeled issues and sensitivity evaluation to prevent alert fatigue and false design-era boundaries.",
+      "sourceEvidence": "packages/design-dna/src/eras/change-point.ts; eras/drift.ts",
+      "traceabilityLimit": "Real multi-year magazine corpus calibration remains BLOCKED-NOT-TESTED per roadmap."
+    },
+    {
+      "id": "FW-03-003",
+      "title": "Deterministic Structural-vs-Native Geometry Tolerance Manifest",
+      "recommendation": "Idea: Draft a declarative tolerance manifest schema pairing approximate-structural-idml coordinates against future native-app-verified exports.",
+      "mappedRoadmapTasks": [
+        "11",
+        "12",
+        "13",
+        "47"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #11 (file status not-tested), #12 (file status not-tested), #13 (file status partial), #47 (file status partial). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "INFERRED",
+      "technicalValidity": "Tolerance manifest lacks calibrated values/ground truth; arbitrary tolerances risk false assurance.",
+      "knownImplementationStatus": "Tolerance manifest lacks calibrated values/ground truth; arbitrary tolerances risk false assurance.",
+      "remainingWork": "Medium contract/report work and high ground-truth cost; uncalibrated tolerances could imply accuracy that structural coordinates do not provide.",
+      "sourceEvidence": "packages/renderer-contracts/src/native-inspection.ts",
+      "traceabilityLimit": "Unverified hypothesis; no golden native dataset available."
+    },
+    {
+      "id": "FW-03-004",
+      "title": "Verified Bookmark-Map Sidecar Contract for Academic DOCX Field References",
+      "recommendation": "Idea: Introduce a minimal BookmarkMapSidecar schema binding bookmarkName -> targetBlockId + sourceDocxSha256 + reviewerApproval so prepareDocxFieldReference can deterministically verify REF targets offline.",
+      "mappedRoadmapTasks": [
+        "26",
+        "6"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #6 (file status not-tested), #26 (file status partial). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Reference preparation already recognizes bookmarks and marks resolution required; not wholly absent.",
+      "knownImplementationStatus": "Reference preparation already recognizes bookmarks and marks resolution required; not wholly absent.",
+      "remainingWork": "Medium contract and reviewer workflow work; sidecar must bind source hash, bookmark identity and approved block target, with fail-closed mismatch behavior.",
+      "sourceEvidence": "packages/docx-core/src/reference-preparation.ts:63-113",
+      "traceabilityLimit": "Does not resolve dynamic page numbers (PAGEREF) which require a real layout engine."
+    },
+    {
+      "id": "FW-03-005",
+      "title": "Single-Pass Wiring from DOCX Fidelity Compiler IR to Native Placement Ledger",
+      "recommendation": "Idea: Add an internal pre-validated archive overload for buildDocxContentLedger and expose a single canonical compiler-to-placement adapter.",
+      "mappedRoadmapTasks": [
+        "23",
+        "30",
+        "6"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #6 (file status not-tested), #23 (file status partial), #30 (file status partial). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "The DOCX fidelity compiler already converts ledger blocks into DocxFidelityIR and generates a native placement plan, so the broad “missing IR-to-placement wiring” implication is contradicted by current code. A narrower duplicate-work claim is supported: compileDocxFidelity calls loadAndValidateZipArchive itself (docx-fidelity-compiler.ts:80-90), then buildDocxContentLedger(docxBuffer) (92-102), which independently calls loadAndValidateZipArchive (content-ledger.ts:473-485); the compiler also parses document.xml to collect table XML (104-143). This is repeated archive validation/decompression and XML parsing in the path, but its performance or user impact is unmeasured.",
+      "knownImplementationStatus": "IR and placement-plan wiring exists in docx-fidelity-compiler.ts:146-416. The compiler validates/unpacks the ZIP before building the ledger, and the ledger unpacks/validates the same buffer again. The compiler then separately parses document.xml to preserve table XML order.",
+      "remainingWork": "Potentially medium compiler refactor; prove an actual duplicate parse/data-loss or measurable cost before changing public compiler APIs or archive trust boundaries.",
+      "sourceEvidence": "packages/docx-core/src/compiler/docx-fidelity-compiler.ts:80-120,146-416; packages/docx-core/src/content-ledger.ts:472-485",
+      "traceabilityLimit": "Duplicate validation/parsing is statically supported; no runtime cost, memory use, fidelity change, or security effect was measured."
+    },
+    {
+      "id": "FW-03-006",
+      "title": "Self-Contained Offline Verification Bundle for Native Proof Attestations",
+      "recommendation": "Idea: Define a ProofVerificationBundle manifest format that packages attestation metadata, audit JSON, and hash digests (excluding proprietary fonts or unpublished manuscripts) for portable offline re-verification.",
+      "mappedRoadmapTasks": [
+        "43",
+        "44",
+        "45",
+        "49",
+        "8"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #8 (file status not-tested), #43 (file status partial), #44 (file status partial), #45 (file status partial), #49 (file status partial). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Proof-attestation schema/evaluator already binds job, host, audit, provenance and human review. Offline bundle need not be separate contract.",
+      "knownImplementationStatus": "Proof-attestation schema/evaluator already binds job, host, audit, provenance and human review. Offline bundle need not be separate contract.",
+      "remainingWork": "Low/moderate manifest serialization work; portable verification must state trust roots and not elevate an attestation schema into evidence of native execution.",
+      "sourceEvidence": "packages/renderer-contracts/src/proof-attestation.ts:8-179",
+      "traceabilityLimit": "Does not substitute for cryptographic signing by an authorized host."
+    },
+    {
+      "id": "FW-04-001",
+      "title": "Explicit No-Change Baseline Is Viable for Structural Pre-Flight, Not Native Typesetting",
+      "recommendation": "Retain the current local workbench baseline for Phase A/A.5 without migrating away until native adapter measurements are completed.",
+      "mappedRoadmapTasks": [
+        "49"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #49 (file status partial). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Accurately states structural preflight can be useful without native typesetting; no-change is a valid option.",
+      "knownImplementationStatus": "Accurately states structural preflight can be useful without native typesetting; no-change is a valid option.",
+      "remainingWork": "No change has no implementation cost and preserves honest Phase A/A.5 boundaries; extending into native claims is a separate high-cost phase.",
+      "sourceEvidence": "README.md:18-22,52; renderer-contracts/src/index.ts",
+      "traceabilityLimit": "No runtime tests, builds, or InDesign executions were performed."
+    },
+    {
+      "id": "FW-04-002",
+      "title": "Minimal FolioWeave-Owned Adapter vs. Nutria/Zach MCP Remains Unresolved Without Native Measurements",
+      "recommendation": "Execute the comparable measurement protocol from 2026-10-25-native-adapter-comparison.md using a single InDesign host lock and a disposable derivative before selecting a backend.",
+      "mappedRoadmapTasks": [
+        "3",
+        "4",
+        "5"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #3 (file status partial), #4 (file status not-tested), #5 (file status not-tested). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "PRIMARY_SOURCE_SUPPORTED",
+      "technicalValidity": "Prior native adapter comparison selected no winner; external source descriptions are not matched runtime results.",
+      "knownImplementationStatus": "Prior native adapter comparison selected no winner; external source descriptions are not matched runtime results.",
+      "remainingWork": "High comparison cost: same host, versions, fixtures, permissions and operations must be measured. Third-party adapters add supply-chain and capability-wrapping burden.",
+      "sourceEvidence": "docs/reviews/2026-10-25-native-adapter-comparison.md",
+      "traceabilityLimit": "Relies on prior source-level dossiers; upstream repos were not re-cloned or executed."
+    },
+    {
+      "id": "FW-04-003",
+      "title": "InDesign UXP-First Plugin Could Eliminate Local Express Server for Single-User Shops",
+      "recommendation": "Evaluate a thin UXP-first plugin architecture as an alternative to running a persistent local Express daemon.",
+      "mappedRoadmapTasks": [
+        "3"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #3 (file status partial). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "INFERRED",
+      "technicalValidity": "UXP-first is viable only for a specified deployment/workflow; no requirement or cost evidence.",
+      "knownImplementationStatus": "UXP-first is viable only for a specified deployment/workflow; no requirement or cost evidence.",
+      "remainingWork": "High architecture and migration cost: filesystem access, user experience, packaging, IPC and compatibility need evaluation; no evidence shows a UXP-first rewrite is simpler overall.",
+      "sourceEvidence": "package.json; README.md",
+      "traceabilityLimit": "Architectural inference only; no UXP prototype was built."
+    },
+    {
+      "id": "FW-04-004",
+      "title": "Typesetting Engine Alternatives (Typst, LaTeX, Paged.js, Vivliostyle, Scribus) Trade Native .indd Fidelity for Reproducibility",
+      "recommendation": "Treat Typst/LaTeX/Paged.js/Vivliostyle/Scribus as optional secondary proof or non-.indd publishing targets rather than replacements for Adobe InDesign.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "UNVERIFIED",
+      "technicalValidity": "Alternative typesetters trade native editing fidelity; no requirement for competing layout engine shown.",
+      "knownImplementationStatus": "Alternative typesetters trade native editing fidelity; no requirement for competing layout engine shown.",
+      "remainingWork": "Very high product/toolchain cost if replacing InDesign; a secondary engine introduces non-equivalent typography, fonts and maintenance.",
+      "sourceEvidence": "README.md:3,18-22",
+      "traceabilityLimit": "Hypothesis only; no comparative typesetting benchmark was executed."
+    },
+    {
+      "id": "FW-04-005",
+      "title": "JATS/XML-First Intermediate Representation Is a Stronger Long-Term Contract Than Direct DOCX-to-IDML Mapping",
+      "recommendation": "Assess adopting a JATS/XML-first intermediate representation if future phases require multi-output publishing or full footnote/table round-tripping.",
+      "mappedRoadmapTasks": [
+        "23",
+        "30"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #23 (file status partial), #30 (file status partial). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "INFERRED",
+      "technicalValidity": "Semantic IR may help, but content ledger and DOCX fidelity IR already exist; JATS is not automatically the right internal schema.",
+      "knownImplementationStatus": "Semantic IR may help, but content ledger and DOCX fidelity IR already exist; JATS is not automatically the right internal schema.",
+      "remainingWork": "High modeling and migration cost; conversion semantics, provenance and backward compatibility would affect DOCX ingestion and every target renderer.",
+      "sourceEvidence": "packages/docx-core/src/content-ledger.ts; compiler/ir-types.ts",
+      "traceabilityLimit": "No converter prototype or Turkish typography fidelity test performed."
+    },
+    {
+      "id": "FW-04-006",
+      "title": "AGENTS.md Module Boundary Inventory Drifts From Current source/packages/ Layout",
+      "recommendation": "Update AGENTS.md §2 to document design-dna, native-bridge, story-flow, and tools/native-inspector.",
+      "mappedRoadmapTasks": [
+        "63"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #63 (file status verified). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "AGENTS drift overlaps 02-002; one bounded docs issue.",
+      "knownImplementationStatus": "AGENTS drift overlaps 02-002; one bounded docs issue.",
+      "remainingWork": "Low documentation effort; coordinate with the overlapping AGENTS.md finding to avoid duplicate doc changes.",
+      "sourceEvidence": "AGENTS.md; README.md",
+      "traceabilityLimit": "Read-only observation; no edits proposed directly to source/."
+    },
+    {
+      "id": "FW-05-001",
+      "title": "No RTL/BiDi Script Support or Directionality Metadata",
+      "recommendation": "Add writingDirection metadata (ltr/rtl/mixed) and fail-closed RTL Unicode block detection in DOCX/IDML parsers before composing. (Alternatives: no-change-baseline, metadata-and-warning-only, full-bidi-shaping-and-mirrored-spreads)",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "RTL absence is only a defect if target-language scope requires it; requirement not established.",
+      "knownImplementationStatus": "RTL absence is only a defect if target-language scope requires it; requirement not established.",
+      "remainingWork": "High complexity for full BiDi shaping and mirrored layout; metadata/warning-only support is smaller but still needs Unicode/script fixtures and an explicit supported-language policy.",
+      "sourceEvidence": "README.md; packages/contracts/src/index.ts",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally."
+    },
+    {
+      "id": "FW-05-002",
+      "title": "No Turkish Hyphenation, Justification, or Diacritic-Glyph Verification",
+      "recommendation": "Add Turkish diacritic glyph-coverage verification metadata and integrate a documented Turkish hyphenation dictionary for estimation. (Alternatives: no-change-baseline, glyph-audit-only, bundled-hyph-tr-pattern-engine)",
+      "mappedRoadmapTasks": [
+        "40"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #40 (file status not-tested). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Turkish UI does not itself imply Turkish typesetting acceptance; requires native font/hyphenation test corpus.",
+      "knownImplementationStatus": "Turkish UI does not itself imply Turkish typesetting acceptance; requires native font/hyphenation test corpus.",
+      "remainingWork": "Moderate dictionary/glyph audit effort; licensing and InDesign dictionary compatibility matter. A font-coverage check alone cannot validate line breaking.",
+      "sourceEvidence": "DESIGN.md; renderer-contracts/src/index.ts",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally."
+    },
+    {
+      "id": "FW-05-003",
+      "title": "No PDF/UA, Tagged PDF, Alt-Text Export, or Automated WCAG Contrast Verification",
+      "recommendation": "Automate WCAG contrast checks for UI tokens in CI and preserve DOCX alt-text/role metadata in the immutable content ledger for future PDF/UA export. (Alternatives: no-change-baseline, ci-wcag-and-alt-text-preservation, full-pdf-ua-tag-tree-validator)",
+      "mappedRoadmapTasks": [
+        "43",
+        "51"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #43 (file status partial), #51 (file status partial). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "No PDF/UA export is claimed; UI WCAG and PDF/UA are separate targets.",
+      "knownImplementationStatus": "No PDF/UA export is claimed; UI WCAG and PDF/UA are separate targets.",
+      "remainingWork": "Moderate for UI contrast/alt-text preservation; high for tagged PDF/UA output and validation. These are separate deliverables and standards gates.",
+      "sourceEvidence": "README.md; renderer-contracts/src/proof-attestation.ts",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally."
+    },
+    {
+      "id": "FW-05-004",
+      "title": "No CMYK/Pantone/ICC Color Space, Bleed, Slug, or Overprint Preflight",
+      "recommendation": "Extend IDML Graphic.xml and Spread XML parsers to extract color spaces, spot flags, and bleed/slug bounds before native plugin integration. (Alternatives: no-change-baseline, idml-xml-color-and-bleed-extraction, native-indesign-preflight-adapter)",
+      "mappedRoadmapTasks": [
+        "29",
+        "41"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #29 (file status not-tested), #41 (file status not-tested). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Print preflight absent by scope; requires print-ready export requirements/native evidence.",
+      "knownImplementationStatus": "Print preflight absent by scope; requires print-ready export requirements/native evidence.",
+      "remainingWork": "Moderate IDML parser changes, high native preflight integration; color, bleed and ICC parsing need fixtures and must not imply press readiness without output validation.",
+      "sourceEvidence": "README.md; packages/idml-core/src/index.ts",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally."
+    },
+    {
+      "id": "FW-05-005",
+      "title": "No Font Licensing, EULA, or fsType Embedding-Permission Governance",
+      "recommendation": "Add operator-attested license status fields to IDML font inventory records and optionally inspect local font fsType bits with consent. (Alternatives: no-change-baseline, operator-attestation-fields, local-fstype-bit-inspector)",
+      "mappedRoadmapTasks": [
+        "40"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #40 (file status not-tested). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "No distribution/font embedding workflow demonstrated; do not inspect private font/EULA without authorization.",
+      "knownImplementationStatus": "No distribution/font embedding workflow demonstrated; do not inspect private font/EULA without authorization.",
+      "remainingWork": "Moderate metadata/attestation work; OS font enumeration has privacy/platform limits and does not establish license ownership. Never bundle licensed fonts.",
+      "sourceEvidence": "AGENTS.md; README.md",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally."
+    },
+    {
+      "id": "FW-05-006",
+      "title": "Composer Fails Closed on Tables, Footnotes, Hyperlinks, Nested Objects, and Partial Inline Runs",
+      "recommendation": "Deliver phased composer support with round-trip structural QC starting with partial inline character runs and hyperlinks, then footnotes and tables. (Alternatives: no-change-baseline, richer-per-block-diagnostics, phased-complex-story-composer)",
+      "mappedRoadmapTasks": [
+        "23",
+        "24",
+        "25",
+        "26",
+        "27",
+        "28",
+        "30",
+        "35",
+        "36",
+        "41",
+        "6"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #6 (file status not-tested), #23 (file status partial), #24 (file status partial), #25 (file status partial), #26 (file status partial), #27 (file status verified), #28 (file status partial), #30 (file status partial), #35 (file status not-tested), #36 (file status not-tested), #41 (file status not-tested). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Complex constructs are explicitly refused for safety; “most” real articles unusable is unmeasured.",
+      "knownImplementationStatus": "Complex constructs are explicitly refused for safety; “most” real articles unusable is unmeasured.",
+      "remainingWork": "High fidelity and test burden for rich composition; each structure needs an explicit loss policy, provenance and native round-trip verification.",
+      "sourceEvidence": "composer/index.ts:88-120; README.md:18-22",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally."
+    },
+    {
+      "id": "FW-05-007",
+      "title": "No Multi-Format Publishing Targets (EPUB, HTML5, JATS XML, LaTeX/BibTeX/CSL) or Academic Identifiers (DOI/ORCID)",
+      "recommendation": "Extend project/article contracts with optional DOI/ORCID fields first, then add deterministic HTML5/JATS/EPUB export adapters from the content ledger. (Alternatives: no-change-baseline, academic-id-metadata-fields, multi-format-export-adapters)",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "EPUB/JATS/DOI/ORCID absence is factual, but outside stated print-oriented workflow absent user demand.",
+      "knownImplementationStatus": "EPUB/JATS/DOI/ORCID absence is factual, but outside stated print-oriented workflow absent user demand.",
+      "remainingWork": "High multi-format scope and maintenance cost; metadata fields are low cost but do not by themselves produce correct EPUB/JATS/HTML exports.",
+      "sourceEvidence": "README.md; contracts/src/index.ts",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally."
+    },
+    {
+      "id": "FW-05-008",
+      "title": "Single-User Local-Only Trust Boundary Without Application-Layer Encryption or Multi-User RBAC",
+      "recommendation": "Retain single-user loopback mode for v1 with explicit OS encryption reminders; design RBAC and envelope encryption only as a gated multi-user phase. (Alternatives: no-change-baseline, os-encryption-reminder-only, rbac-and-keychain-envelope-encryption)",
+      "mappedRoadmapTasks": [
+        "52",
+        "56",
+        "57",
+        "61"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #52 (file status partial), #56 (file status partial), #57 (file status not-tested), #61 (file status verified). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Local single-user boundary and unencrypted app data are explicitly documented. Security expansion only if multi-user/portable threat scope changes.",
+      "knownImplementationStatus": "Local single-user boundary and unencrypted app data are explicitly documented. Security expansion only if multi-user/portable threat scope changes.",
+      "remainingWork": "High security and migration cost for RBAC/encryption, key recovery and portable backups; unnecessary complexity unless deployment/threat scope expands.",
+      "sourceEvidence": "README.md:58-67; docs/security/*",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally."
+    },
+    {
+      "id": "FW-06-001",
+      "title": "LocalArtifactStore.audit() omits the report object directory",
+      "recommendation": "Include 'report' in the audit() directory loop and add a unit test asserting orphaned report blobs are reported.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Audit enumerates source/derivative but not report directory although report blobs are stored there. Static gap; crash not reproduced.",
+      "knownImplementationStatus": "Audit enumerates source/derivative but not report directory although report blobs are stored there. Static gap; crash not reproduced.",
+      "remainingWork": "Low/moderate targeted bug fix; include report blobs in orphan enumeration and prove no false positives or destructive cleanup behavior.",
+      "sourceEvidence": "src/server/artifact-store.ts:140-160,267; tests/artifact-store.test.ts",
+      "traceabilityLimit": "No runtime fault-injection test was executed in this read-only audit."
+    },
+    {
+      "id": "FW-06-002",
+      "title": "LocalPairing.pair() lacks per-client rate limiting, expired-session sweeping, and input type guard",
+      "recommendation": "Add typeof candidateSecret === 'string' guard, sweep expired sessions inside pair(), and bound session retention.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Instance-wide attempt counter, expiry removal on authenticate only, and no explicit candidate type guard confirmed. Impact is bounded; no dynamic test.",
+      "knownImplementationStatus": "Instance-wide attempt counter, expiry removal on authenticate only, and no explicit candidate type guard confirmed. Impact is bounded; no dynamic test.",
+      "remainingWork": "Low/moderate code change; choose per-client vs global limits from threat/UX requirements and bound session cleanup without weakening lockout behavior.",
+      "sourceEvidence": "src/server/local-pairing.ts:58-103",
+      "traceabilityLimit": "No live HTTP fuzzing was performed."
+    },
+    {
+      "id": "FW-06-003",
+      "title": "Application-layer backup encryption and manifest signing are not implemented",
+      "recommendation": "Design authenticated application-layer backup encryption and a key-recovery lifecycle if portable backups onto unencrypted media come into scope.",
+      "mappedRoadmapTasks": [
+        "60"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #60 (file status verified). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "PRIMARY_SOURCE_SUPPORTED",
+      "technicalValidity": "App-layer encryption/signing absent per documented backup contract; encrypted volume is current policy. Conditional limitation, not universal defect.",
+      "knownImplementationStatus": "App-layer encryption/signing absent per documented backup contract; encrypted volume is current policy. Conditional limitation, not universal defect.",
+      "remainingWork": "High cryptographic/key lifecycle cost; AEAD format, recovery, migration and corruption handling are required. Unsigned hashes provide integrity against accidental change, not authenticity.",
+      "sourceEvidence": "src/server/local-backup.ts; Goal I #60C roadmap note",
+      "traceabilityLimit": "No cryptographic runtime audit performed."
+    },
+    {
+      "id": "FW-06-004",
+      "title": "Native InDesign compatibility, host identity, and same-host write exclusion remain unverified",
+      "recommendation": "Complete Goal A #06 host identity verification and run the approved synthetic native acceptance matrix before claiming native-app-verified proofs.",
+      "mappedRoadmapTasks": [
+        "1",
+        "2",
+        "3",
+        "33",
+        "39",
+        "45",
+        "59",
+        "7",
+        "9"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #1 (file status not-tested), #2 (file status partial), #3 (file status partial), #7 (file status not-tested), #9 (file status partial), #33 (file status partial), #39 (file status not-tested), #45 (file status partial), #59 (file status partial). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "PRIMARY_SOURCE_SUPPORTED",
+      "technicalValidity": "Native compatibility/host identity/write exclusion not established statically; this phase forbids InDesign interaction.",
+      "knownImplementationStatus": "Native compatibility/host identity/write exclusion not established statically; this phase forbids InDesign interaction.",
+      "remainingWork": "High host-test dependency and safety work; requires real host identity and derivative-only operation. Cannot be resolved by static schema review.",
+      "sourceEvidence": "README.md; native-adapter-comparison.md; roadmap",
+      "traceabilityLimit": "InDesign was not executed during this audit."
+    },
+    {
+      "id": "FW-06-005",
+      "title": "Single-process, cooperative local-filesystem locking excludes multi-process and network writers",
+      "recommendation": "Maintain the single-process deployment invariant or migrate to a transactional local database if multi-process/multi-user access is ever required.",
+      "mappedRoadmapTasks": [
+        "58",
+        "59",
+        "9"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #9 (file status partial), #58 (file status verified), #59 (file status partial). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Single-instance serialization and single-host job lock are explicit, not distributed. Relevant only if multiple writers/network filesystems supported.",
+      "knownImplementationStatus": "Single-instance serialization and single-host job lock are explicit, not distributed. Relevant only if multiple writers/network filesystems supported.",
+      "remainingWork": "High migration cost if replacing single-instance stores with a database; current guarantee should remain explicit unless multiple writers are required.",
+      "sourceEvidence": "src/server/approval-store.ts:145-156; native-job-store.ts:62-65,324-355",
+      "traceabilityLimit": "No multi-process stress test performed."
+    },
+    {
+      "id": "FW-06-006",
+      "title": "Conditional Gemini AI consent is a same-origin local HTTP assertion rather than strong authentication",
+      "recommendation": "Keep the explicit limitation documented and require separate local pairing/auth if the threat model expands to untrusted same-UID processes.",
+      "mappedRoadmapTasks": [
+        "52",
+        "56",
+        "57",
+        "61"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #52 (file status partial), #56 (file status partial), #57 (file status not-tested), #61 (file status verified). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Loopback/same-origin and short-lived single-use consent grants exist; not strong identity against same-UID/CLI actors, consistent with local threat boundary.",
+      "knownImplementationStatus": "Loopback/same-origin and short-lived single-use consent grants exist; not strong identity against same-UID/CLI actors, consistent with local threat boundary.",
+      "remainingWork": "Moderate authentication work if hostile same-UID processes enter scope; current local loopback design does not promise strong local-process identity.",
+      "sourceEvidence": "src/server/ai-consent.ts:1-31; request-origin.ts:10-17",
+      "traceabilityLimit": "No live Gemini API call or browser automation test performed."
+    },
+    {
+      "id": "FW-07-001",
+      "title": "Monolithic server.ts composition root mixes routing, uploads, dev hosting, and domain orchestration",
+      "recommendation": "Extract route groups into cohesive Express Router modules (native-host, issue-composition, story-flow, backup-and-pairing, library) behind a thin server bootstrap that only wires dependencies and mounts routers.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Central composition root is large; LOC does not prove defect. Overlaps 01-004/02-001.",
+      "knownImplementationStatus": "Central composition root is large; LOC does not prove defect. Overlaps 01-004/02-001.",
+      "remainingWork": "Medium/high staged extraction cost; preserve middleware order and route contracts. Avoid a rewrite based solely on server.ts size.",
+      "sourceEvidence": "source/server.ts:1-1626; source/src/App.tsx; source/docs/reviews/2026-10-23-integration-evaluation/improvement-opportunities.md; size/import concentration is not measured change risk.",
+      "traceabilityLimit": "Did not execute FolioWeave server, tests, or e2e suite."
+    },
+    {
+      "id": "FW-07-002",
+      "title": "Inconsistent package boundaries: only 2 of 10 packages/* directories declare a package.json",
+      "recommendation": "Standardize package boundaries by adding minimal private package.json manifests with explicit exports to the remaining 8 packages (do not introduce Turborepo/Nx before boundaries exist).",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Manifest count is measurable, but deep relative imports may be intentional; no evidence package distribution/build isolation is needed.",
+      "knownImplementationStatus": "Manifest count is measurable, but deep relative imports may be intentional; no evidence package distribution/build isolation is needed.",
+      "remainingWork": "Moderate package-boundary work; manifests/exports can create build and import churn without proven independent release needs.",
+      "sourceEvidence": "packages/*/package.json; package.json",
+      "traceabilityLimit": "Did not run TypeScript compilation or Vite bundling."
+    },
+    {
+      "id": "FW-07-003",
+      "title": "Oversized monolithic barrel and god modules concentrate unrelated responsibilities",
+      "recommendation": "Split oversized files by domain sub-feature opportunistically when actively modified, preserving top-level barrel re-exports.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Oversized modules are static fact, not defect metric; overlaps 01-004/02-001 and splitting risks API/cycle churn.",
+      "knownImplementationStatus": "Oversized modules are static fact, not defect metric; overlaps 01-004/02-001 and splitting risks API/cycle churn.",
+      "remainingWork": "Potentially high API/cycle risk across central schema and parser modules; split only when a bounded change provides an owner and contract.",
+      "sourceEvidence": "packages/contracts/src/index.ts; packages/idml-core/src/index.ts; docx-core/src/index.ts",
+      "traceabilityLimit": "No AST or cyclomatic complexity metric run."
+    },
+    {
+      "id": "FW-07-004",
+      "title": "Proliferation of 5 side-by-side UXP native-inspector plugin bundles and a 1,133-line ExtendScript runtime",
+      "recommendation": "Classify every candidate bundle as active vs. superseded/archived and verify zero dangling script references in package.json before archiving superseded bundles.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Five candidate bundles/runtime are confirmed but historical phase labels do not prove active ambiguity or redundancy.",
+      "knownImplementationStatus": "Five candidate bundles/runtime are confirmed but historical phase labels do not prove active ambiguity or redundancy.",
+      "remainingWork": "Low documentation/classification effort; archiving executable bundles is higher risk and requires checking references and active workflows first.",
+      "sourceEvidence": "source/tools/native-inspector/{a4-read-only-candidate,channel-candidate,discovery-candidate,pilot,synthetic-fixture-creator}/main.js; source/tools/native-inspector/extendscript/folioweave-host-runtime.jsx; source/docs/reviews/2026-10-25-native-adapter-comparison.md.",
+      "traceabilityLimit": "No live Adobe InDesign host inspection performed."
+    },
+    {
+      "id": "FW-07-005",
+      "title": "Documentation sprawl: 114 files under source/docs/ mix active specs with dated point-in-time reviews",
+      "recommendation": "Add a concise single-page current-architecture index in source/docs/README.md and clearly label dated plans/reports as historical snapshots without deleting historical evidence.",
+      "mappedRoadmapTasks": [
+        "63"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #63 (file status verified). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "114 docs is dated count; historical plans are intentional evidence. Index/status labels could help; deletion is not justified.",
+      "knownImplementationStatus": "114 docs is dated count; historical plans are intentional evidence. Index/status labels could help; deletion is not justified.",
+      "remainingWork": "Low documentation/index work; retain dated review artifacts and make current-vs-historical state explicit.",
+      "sourceEvidence": "docs/; docs/reviews/2026-10-23-review-index.md",
+      "traceabilityLimit": "Did not audit content staleness across all 114 files."
+    },
+    {
+      "id": "FW-08-001",
+      "title": "IDML is a proprietary Adobe open XML package specification, not an ISO standard, with no native PDF/INDD rendering outside InDesign",
+      "recommendation": "Establish a documented IDML conformance checklist mapped to Adobe UXP DOM APIs for optional local verification, while maintaining strict fail-closed handling for unmapped XML elements.",
+      "mappedRoadmapTasks": [
+        "11",
+        "8"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #8 (file status not-tested), #11 (file status not-tested). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Adobe publishes an XML/package IDML specification; “proprietary” is imprecise if implying closed/undocumented. Native rendering/conformance still requires InDesign evidence.",
+      "knownImplementationStatus": "Adobe publishes an XML/package IDML specification; “proprietary” is imprecise if implying closed/undocumented. Native rendering/conformance still requires InDesign evidence.",
+      "remainingWork": "Low documentation/conformance-list effort; it cannot establish Adobe conformance or native rendering by itself.",
+      "sourceEvidence": "README.md; renderer-contracts/src/index.ts; Adobe IDML specification",
+      "traceabilityLimit": "No live InDesign binary was executed during this audit."
+    },
+    {
+      "id": "FW-08-002",
+      "title": "Adobe InDesign UXP DOM versioning (require('indesign')) supersedes legacy ExtendScript/CEP",
+      "recommendation": "Standardize future InDesign companion/verification tooling specifications on UXP APIs with explicit DOM version pinning.",
+      "mappedRoadmapTasks": [
+        "3"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #3 (file status partial). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Adobe confirms InDesign 18.4+ DOM uses require() and supports version selection; blanket “supersedes ExtendScript/CEP” is too broad.",
+      "knownImplementationStatus": "Adobe confirms InDesign 18.4+ DOM uses require() and supports version selection; blanket “supersedes ExtendScript/CEP” is too broad.",
+      "remainingWork": "Moderate/high future host compatibility work; pin DOM versions and test actual target versions. Do not remove ExtendScript/CEP solely from this finding.",
+      "sourceEvidence": "Adobe DOM versioning https://developer.adobe.com/indesign/uxp/resources/fundamentals/dom-versioning/; source/tools/native-inspector/extendscript/; evidence supports versioned UXP, not blanket supersession.",
+      "traceabilityLimit": "FolioWeave currently contains no UXP plugin code to inspect."
+    },
+    {
+      "id": "FW-08-003",
+      "title": "Print/accessibility standards have moved to PDF 2.0 via PDF/X-6 (ISO 15930-9) and PDF/UA-2 (ISO 14289-2)",
+      "recommendation": "Document target metadata preservation fields (document title, reading order, alt text, color intent) in FolioWeave's issue-plan/export schema without claiming current PDF export compliance.",
+      "mappedRoadmapTasks": [
+        "42",
+        "8"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #8 (file status not-tested), #42 (file status not-tested). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "PDF/X-6 ISO 15930-9:2020/PDF2 and PDF/UA-2 ISO14289-2:2024 verified; not proof of universal “supersession.”",
+      "knownImplementationStatus": "PDF/X-6 ISO 15930-9:2020/PDF2 and PDF/UA-2 ISO14289-2:2024 verified; not proof of universal “supersession.”",
+      "remainingWork": "Moderate schema/preflight planning; actual PDF/X or PDF/UA compliance requires a real export path and normative validator evidence.",
+      "sourceEvidence": "PDF Association https://pdfa.org/iso-status/ and https://pdfa.org/sponsored-standards/; these identify standards but do not establish product conformance or universal supersession.",
+      "traceabilityLimit": "No PDF export exists in commit 843dcdb4798126bd9f04c006ac994943386138be."
+    },
+    {
+      "id": "FW-08-004",
+      "title": "Scholarly XML publishing uses ANSI/NISO Z39.96-2024 (JATS 1.4) while authoring uses ISO/IEC 29500 (OOXML)",
+      "recommendation": "Evaluate an optional semantic IR contract (inspired by JATS 1.4 core blocks: title, metadata, sections, paragraphs, footnotes, tables, figures) between `docx-core` and layout backends.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "NISO confirms JATS 1.4 as journal-content exchange XML; does not prove universal use or internal IR suitability.",
+      "knownImplementationStatus": "NISO confirms JATS 1.4 as journal-content exchange XML; does not prove universal use or internal IR suitability.",
+      "remainingWork": "High schema/converter investment; confirm institutional target, field mappings and round-trip/loss behavior before selecting JATS internally.",
+      "sourceEvidence": "NISO JATS 1.4 https://www.niso.org/publications/z3996-2024-jats; source/packages/docx-core/src/content-ledger.ts and compiler/ir-types.ts; JATS exchange role does not prove internal IR suitability.",
+      "traceabilityLimit": "No JATS adapter currently exists in the pinned baseline."
+    },
+    {
+      "id": "FW-08-005",
+      "title": "Modern programmable typesetting (CSS Paged Media / Paged.js, Typst, Knuth-Plass) offers open alternatives to proprietary preview",
+      "recommendation": "Treat Paged.js (for web-native proofing) and Typst (for fast incremental programmatic PDFs) as optional future proofing targets behind a shared IR, clearly labeled as non-InDesign proofs.",
+      "mappedRoadmapTasks": [
+        "14",
+        "20",
+        "44",
+        "46"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #14 (file status not-tested), #20 (file status not-tested), #44 (file status partial), #46 (file status partial). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "PRIMARY_SOURCE_SUPPORTED",
+      "technicalValidity": "W3C CSS paged media remains Working Draft; Paged.js paginates HTML; Typst outputs PDF. Neither establishes InDesign-equivalent typesetting.",
+      "knownImplementationStatus": "W3C CSS paged media remains Working Draft; Paged.js paginates HTML; Typst outputs PDF. Neither establishes InDesign-equivalent typesetting.",
+      "remainingWork": "High cost for a second pagination backend; maintains two proof semantics and risks font/layout divergence. Keep non-native proof labels explicit.",
+      "sourceEvidence": "W3C CSS page 3; Paged.js official docs/license; Typst docs; Knuth-Plass DOI",
+      "traceabilityLimit": "Does not guarantee pixel-exact parity with Adobe's proprietary Paragraph Composer."
+    },
+    {
+      "id": "FW-09-001",
+      "title": "Test-glob exclusion (FW-01-002) must be fixed before monolithic refactoring (FW-02-001, FW-07-001, FW-07-003)",
+      "recommendation": "Sequence FW-01-002 test-glob remediation as a mandatory prerequisite gate prior to any FW-02-001/FW-07-001/FW-07-003 refactor.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "VERIFIED_CROSS_DOMAIN",
+      "technicalValidity": "Test-glob gap is real; fixing discovery before risky refactors is prudent sequencing, not proven universal hard dependency.",
+      "knownImplementationStatus": "Test-glob gap is real; fixing discovery before risky refactors is prudent sequencing, not proven universal hard dependency.",
+      "remainingWork": "Low sequencing/documentation cost; prerequisite is prudent risk control but should not be treated as a measured or universal dependency.",
+      "sourceEvidence": "package.json:20; design-dna test",
+      "traceabilityLimit": "Read-only synthesis; FolioWeave test runner was not executed during this audit."
+    },
+    {
+      "id": "FW-09-002",
+      "title": "Native Adobe InDesign compatibility, calibration, and write exclusion remain empirically untested across four domains",
+      "recommendation": "Require an authorized native InDesign verification harness and golden corpus before committing to adapter architecture or claiming native fidelity.",
+      "mappedRoadmapTasks": [
+        "1",
+        "11",
+        "2",
+        "3",
+        "39",
+        "6",
+        "7",
+        "8",
+        "9"
+      ],
+      "mappedTaskEvidence": "Candidate relationship only: #1 (file status not-tested), #2 (file status partial), #3 (file status partial), #6 (file status not-tested), #7 (file status not-tested), #8 (file status not-tested), #9 (file status partial), #11 (file status not-tested), #39 (file status not-tested). Pinned-roadmap snapshot; link does not mean this finding satisfies the criterion or establishes current completion. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "NOT_TESTED",
+      "technicalValidity": "Correctly identifies missing native empirical verification; not evidence of incompatibility.",
+      "knownImplementationStatus": "Correctly identifies missing native empirical verification; not evidence of incompatibility.",
+      "remainingWork": "High host/corpus cost; native compatibility remains empirical. Static work can specify a harness but cannot satisfy it.",
+      "sourceEvidence": "README.md; native-adapter-comparison.md",
+      "traceabilityLimit": "Adobe InDesign was NOT TESTED per campaign hard prohibitions."
+    },
+    {
+      "id": "FW-09-003",
+      "title": "Documentation and PR lineage drift require explicit overlap merging (FW-02-002 <-> FW-04-006) and supersession tracking (PR #45 supersedes PR #43)",
+      "recommendation": "Consolidate AGENTS.md reconciliation and archive/reconcile stale docs (FW-07-005) and PRs while preserving distinct audit scopes.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "VERIFIED_CROSS_DOMAIN",
+      "technicalValidity": "Docs overlap and PR45 historical supersession documented; PR count/stale disposition is time-dependent.",
+      "knownImplementationStatus": "Docs overlap and PR45 historical supersession documented; PR count/stale disposition is time-dependent.",
+      "remainingWork": "Low/moderate consolidation effort; preserve immutable research history and use current remote state before any PR disposition.",
+      "sourceEvidence": "AGENTS.md; README; open PR evidence",
+      "traceabilityLimit": "Point-in-time snapshot at baseline commit 843dcdb4798126bd9f04c006ac994943386138be."
+    },
+    {
+      "id": "FW-09-004",
+      "title": "Local security, locking, and audit-completeness gaps require bounded hardening before multi-user or automated exposure",
+      "recommendation": "Address bounded defects (FW-06-001, FW-06-002) first; keep encryption/RBAC scoped to explicit multi-user requirements.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "VERIFIED_CROSS_DOMAIN",
+      "technicalValidity": "Security themes converge, but current single-user boundary is explicit. Only bounded artifact audit/pairing gaps are concrete; encryption/RBAC are conditional.",
+      "knownImplementationStatus": "Security themes converge, but current single-user boundary is explicit. Only bounded artifact audit/pairing gaps are concrete; encryption/RBAC are conditional.",
+      "remainingWork": "Separate low/moderate bounded bug fixes from high-cost encryption/RBAC. Avoid treating all local-boundary limitations as defects.",
+      "sourceEvidence": "README.md; artifact-store.ts; local-pairing.ts",
+      "traceabilityLimit": "Static inspection only; no dynamic penetration or multi-process fuzzing performed."
+    },
+    {
+      "id": "FW-09-005",
+      "title": "All 8 upstream domains (47 findings) pass independent verification; Domain 09 remains PENDING until post-Cycle-6 Final Verification",
+      "recommendation": "Proceed to 6 Builder-Critic cycles and independent Final Verification for Domain 09.",
+      "mappedRoadmapTasks": [],
+      "mappedTaskEvidence": "No direct acceptance-criterion link was established in the original 68-task roadmap. This finding may inform later scoping but is not a new task. See ROADMAP-CROSSWALK.md.",
+      "technicalAdjudication": "PENDING_VERIFICATION",
+      "technicalValidity": "The report records PENDING before a post-Cycle-6 final-verification artifact records PASS. These artifacts establish conflicting historical status snapshots, not necessarily a contradiction in chronology. The final-verification document records a PASS, but the independent reviewer isolation and the underlying accuracy of the seven upstream scores are not established by these documents.",
+      "knownImplementationStatus": "Domain 09 refinement ledger reports six cycles and score range 8.300–8.790; FINAL-VERIFICATION.md reports PASS; REPORT.md has a PENDING snapshot. The publication receipt and provenance preserve this chronology. No timestamp/hash ordering proves when the report status was edited relative to the verifier.",
+      "remainingWork": "No product implementation cost. Resolving the process claim requires revision timestamps/commit provenance and evidence of reviewer isolation, not another technical code change.",
+      "sourceEvidence": "source/docs/research/swarm-audit-01/09-consolidated-assessment/{REPORT.md,REFINEMENT-LEDGER.md,FINAL-VERIFICATION.md,EVIDENCE.md}; evidence/reconciliation/FW-SWARM-SUBMISSION-01B-PUBLICATION-RECEIPT.md; candidate-worktrees/09-consolidated-assessment/docs/research/swarm-audit-01/PUBLICATION-VALIDATION-AND-PROVENANCE.md.",
+      "traceabilityLimit": "No isolated reviewer workspaces or commit-level chronology for each report edit were independently reconstructed in this pass. Disposition was corrected during this adjudication; see REFINEMENT-LEDGER.md for the reason."
+    }
+  ]
+}

@@ -1,0 +1,2066 @@
+{
+  "schemaVersion": "1.0.0",
+  "governance": {
+    "proposalCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "proposalTree": "e4646b76735e373e04616b8d93b577a0cd86c105",
+    "catalogBlob": "4b3198db82134bd52ecb6a82852c67a923fc024d",
+    "catalogStatus": "NOT_RELEASED"
+  },
+  "sourceStatus": "derived only from pinned catalog and existing ledger/H3 receipts; conservative statuses; not an acceptance ledger",
+  "taskCount": 67,
+  "tasks": [
+    {
+      "id": "FW-0.1.1",
+      "h2": "FW-0.1",
+      "title": "Preflight: Preserve and qualify baseline",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-0.1.2",
+      "h2": "FW-0.1",
+      "title": "Preserve and qualify baseline",
+      "exit": "preservation inventory; exact commit and reproducible test discovery",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-0.2.1",
+      "h2": "FW-0.2",
+      "title": "Adjudicate research and historic tasks",
+      "exit": "52 disposition receipts and 68 reconciled status rows",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-0.3.1",
+      "h2": "FW-0.3",
+      "title": "Preflight: Correct collection blind spots",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-0.3.2",
+      "h2": "FW-0.3",
+      "title": "Correct collection blind spots",
+      "exit": "negative discovery regression and complete baseline test inventory",
+      "scope": "test-discovery",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "ACCEPTED",
+      "statusEvidence": "RUL-058 exact candidate accepted; PR #77 merged into current main and its post-merge workflow passed."
+    },
+    {
+      "id": "FW-0.4.1",
+      "h2": "FW-0.4",
+      "title": "Preflight: Freeze producer-consumer contracts",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-0.4.2",
+      "h2": "FW-0.4",
+      "title": "Freeze producer-consumer contracts",
+      "exit": "versioned contract matrix and compatibility fixtures",
+      "scope": "shared-contracts",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PARTIALLY_QUALIFIED",
+      "statusEvidence": "A bounded artifact contract edge subset is accepted; complete FW-0.4.2 and native edges remain open."
+    },
+    {
+      "id": "FW-0.5.1",
+      "h2": "FW-0.5",
+      "title": "Preflight: Qualify orchestration runtime",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-0.5.2",
+      "h2": "FW-0.5",
+      "title": "Qualify orchestration runtime",
+      "exit": "native ID/binding/overlap, lock, stop, recovery canaries",
+      "scope": "orchestration-control",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PARTIALLY_QUALIFIED",
+      "statusEvidence": "Bounded synthetic local operations evidence; lifecycle and full exit remain unqualified."
+    },
+    {
+      "id": "FW-0.6.1",
+      "h2": "FW-0.6",
+      "title": "Resolve lineage and competing PR work",
+      "exit": "per-PR accepted/superseded/blocked disposition, no blind reapplies",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-0.7.1",
+      "h2": "FW-0.7",
+      "title": "Bounded modularity and documentation",
+      "exit": "measure coupling; test-backed small extraction and docs reconciliation, no rewrite",
+      "scope": "platform-modularity",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-0.8.1",
+      "h2": "FW-0.8",
+      "title": "Local security and durable-store hardening",
+      "exit": "reproduce scoped pairing/data-root/backup/audit/consent/locking failures and verify negative cases",
+      "scope": "platform-security",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-0.9.1",
+      "h2": "FW-0.9",
+      "title": "Read-only MCP and toolchain reliability",
+      "exit": "reproduce missing data-root, capability and environment/test issues; maintain read-only boundary",
+      "scope": "platform-mcp",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-1.1.1",
+      "h2": "FW-1.1",
+      "title": "Preflight: Native approval threat model",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "ACCEPTED",
+      "statusEvidence": "Co-Owner acceptance recorded; see existing FW-1.1.1 receipt and PR #80."
+    },
+    {
+      "id": "FW-1.1.2",
+      "h2": "FW-1.1",
+      "title": "Native approval threat model",
+      "exit": "identity/approval/job/target binding design and threat-negative fixtures",
+      "scope": "native-security",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "DESIGN_IN_PROGRESS",
+      "statusEvidence": "R3 component (16/16) and synthetic model (6/6) evidence accepted; exact shared contract C:FW-0.4.2>FW-1.1.2 pending."
+    },
+    {
+      "id": "FW-1.2.1",
+      "h2": "FW-1.2",
+      "title": "Preflight: Bounded runner adapter",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-1.2.2",
+      "h2": "FW-1.2",
+      "title": "Bounded runner adapter",
+      "exit": "synthetic executable/timeout/path sandbox tests; no native dispatch",
+      "scope": "native-runner",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-1.3.1",
+      "h2": "FW-1.3",
+      "title": "Preflight: Approval consumption lifecycle",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PREFLIGHT_ONLY",
+      "statusEvidence": "Read-only approval consumption preflight accepted as preliminary; contract qualification C:FW-0.4.2>FW-1.3.1 remains pending."
+    },
+    {
+      "id": "FW-1.3.2",
+      "h2": "FW-1.3",
+      "title": "Approval consumption lifecycle",
+      "exit": "identity, replay, revocation, job ownership and atomicity regressions",
+      "scope": "native-security",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-1.4.1",
+      "h2": "FW-1.4",
+      "title": "Preflight: Host compatibility and recovery",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-1.4.2",
+      "h2": "FW-1.4",
+      "title": "Host compatibility and recovery",
+      "exit": "approved host version detection; crash/timeout/double-run quarantine",
+      "scope": "native-runner",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-1.5.1",
+      "h2": "FW-1.5",
+      "title": "Application dispatch and receipts",
+      "exit": "fail-closed end-to-end synthetic approval→runner→artifact evidence",
+      "scope": "native-dispatch",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-1.6.1",
+      "h2": "FW-1.6",
+      "title": "Controlled native pilot",
+      "exit": "Owner approved disposable INDD/PDF proof, hash receipts and recovery",
+      "scope": "native-host",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-native-host"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-2.1.1",
+      "h2": "FW-2.1",
+      "title": "Manuscript preservation contract",
+      "exit": "round-trip source text hashes and unsupported content policy",
+      "scope": "academic-contracts",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-2.2.1",
+      "h2": "FW-2.2",
+      "title": "DOCX structural fidelity",
+      "exit": "paragraph, heading, inline mark, list preservation fixtures",
+      "scope": "academic-import",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-2.3.1",
+      "h2": "FW-2.3",
+      "title": "Preflight: Tables, figures and equations",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-2.3.2",
+      "h2": "FW-2.3",
+      "title": "Tables, figures and equations",
+      "exit": "representative positive and fail-closed unsupported fixtures",
+      "scope": "academic-rich",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-2.4.1",
+      "h2": "FW-2.4",
+      "title": "Preflight: References, citations and notes",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-2.4.2",
+      "h2": "FW-2.4",
+      "title": "References, citations and notes",
+      "exit": "unique linkage, ordering and round-trip negative cases",
+      "scope": "academic-citations",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-2.5.1",
+      "h2": "FW-2.5",
+      "title": "Editorial revision/provenance",
+      "exit": "preserved originals; tracked change/conflict fixtures",
+      "scope": "academic-editorial",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-2.6.1",
+      "h2": "FW-2.6",
+      "title": "Academic integrated round trip",
+      "exit": "sanctioned corpus; exact preservation and reject unsupported",
+      "scope": "academic-integration",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-3.1.1",
+      "h2": "FW-3.1",
+      "title": "Preflight: Corpus consent and lineage",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-3.1.2",
+      "h2": "FW-3.1",
+      "title": "Corpus consent and lineage",
+      "exit": "source provenance, rights/identity, era and admission fixture plan",
+      "scope": "dna-corpus",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-3.2.1",
+      "h2": "FW-3.2",
+      "title": "Grammar extraction",
+      "exit": "source-linked token/geometry/error tests; selected-era constraints",
+      "scope": "dna-extract",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-3.3.1",
+      "h2": "FW-3.3",
+      "title": "Represent style constraints",
+      "exit": "versioned DNA constraints and deterministic consumers",
+      "scope": "dna-contracts",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-3.4.1",
+      "h2": "FW-3.4",
+      "title": "Preflight: Calibration and holdout",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-3.4.2",
+      "h2": "FW-3.4",
+      "title": "Calibration and holdout",
+      "exit": "approved representative corpus, uncertainty and leave-out metrics",
+      "scope": "dna-calibration",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-3.5.1",
+      "h2": "FW-3.5",
+      "title": "Explainable recommendations",
+      "exit": "source citations/confidence and editorial override traces",
+      "scope": "dna-recommend",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-3.6.1",
+      "h2": "FW-3.6",
+      "title": "DNA acceptance integration",
+      "exit": "regression of era leakage/geometry and real calibration evidence",
+      "scope": "dna-integration",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-4.1.1",
+      "h2": "FW-4.1",
+      "title": "Preflight: Canonical layout model",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-4.1.2",
+      "h2": "FW-4.1",
+      "title": "Canonical layout model",
+      "exit": "immutable geometry, story and constraint fixture contract",
+      "scope": "layout-contracts",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-4.2.1",
+      "h2": "FW-4.2",
+      "title": "Text flow and fit",
+      "exit": "deterministic pagination/overset cases, no prose loss",
+      "scope": "layout-flow",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-4.3.1",
+      "h2": "FW-4.3",
+      "title": "Grid, typography and direction",
+      "exit": "constraint fixtures incl. candidate RTL/font handling",
+      "scope": "layout-grid",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-4.4.1",
+      "h2": "FW-4.4",
+      "title": "Preflight: Composition and job lifecycle",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-4.4.2",
+      "h2": "FW-4.4",
+      "title": "Composition and job lifecycle",
+      "exit": "durable idempotent composition, reconciliation and QC boundaries",
+      "scope": "layout-compose",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-4.5.1",
+      "h2": "FW-4.5",
+      "title": "Alternative ranking and overrides",
+      "exit": "deterministic options and traceable editorial choices",
+      "scope": "layout-rank",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-4.6.1",
+      "h2": "FW-4.6",
+      "title": "Integrated calibrated layout",
+      "exit": "compatible DNA + academic + renderer contracts, native-vs-heuristic measurement",
+      "scope": "layout-integration",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-5.1.1",
+      "h2": "FW-5.1",
+      "title": "QC rule taxonomy",
+      "exit": "structural/native/visual/print classifications and severity policy",
+      "scope": "qc-contracts",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-5.2.1",
+      "h2": "FW-5.2",
+      "title": "Structural lint checks",
+      "exit": "overset/geometry/source fidelity fixtures; no native claim",
+      "scope": "qc-structural",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-5.3.1",
+      "h2": "FW-5.3",
+      "title": "Artifact manifest and audit",
+      "exit": "hash/provenance/reviewer records with tamper-negative tests",
+      "scope": "qc-artifacts",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "IMPLEMENTED_NOT_RELEASED",
+      "statusEvidence": "Narrow report-orphan correction and FW-INTEGRATION-02 accepted at scoped candidate; second main release awaits separate authorization."
+    },
+    {
+      "id": "FW-5.4.1",
+      "h2": "FW-5.4",
+      "title": "Preflight: Print and visual verification",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-5.4.2",
+      "h2": "FW-5.4",
+      "title": "Print and visual verification",
+      "exit": "native receipt or explicit NOT_TESTED; fonts/bleed/output checks",
+      "scope": "qc-print",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-5.5.1",
+      "h2": "FW-5.5",
+      "title": "Human editorial review",
+      "exit": "evidence-backed correction workflow; explicit reviewer acceptance",
+      "scope": "qc-review",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-5.6.1",
+      "h2": "FW-5.6",
+      "title": "QC integrated acceptance",
+      "exit": "negative controls and real proof reviewed independently",
+      "scope": "qc-integration",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-6.1.1",
+      "h2": "FW-6.1",
+      "title": "Production corpus and protocol",
+      "exit": "approved fixtures, representative issue and acceptance criteria",
+      "scope": "production-fixtures",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-6.2.1",
+      "h2": "FW-6.2",
+      "title": "E2E synthetic workflow",
+      "exit": "reproducible ingest→composition→QC; faults and recovery",
+      "scope": "production-e2e",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-6.3.1",
+      "h2": "FW-6.3",
+      "title": "Security and reliability qualification",
+      "exit": "approved threat/replay/lock/cancel regressions and recovery",
+      "scope": "production-security",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-6.4.1",
+      "h2": "FW-6.4",
+      "title": "Preflight: Real controlled journal pilot",
+      "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-6.4.2",
+      "h2": "FW-6.4",
+      "title": "Real controlled journal pilot",
+      "exit": "Owner-granted native serial pilot, comparative artifact evidence",
+      "scope": "native-host",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-native-host"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-6.5.1",
+      "h2": "FW-6.5",
+      "title": "Performance and operations",
+      "exit": "reproducible measurements, backlog/recovery/resource limits",
+      "scope": "production-perf",
+      "resources": [
+        "thread",
+        "memory",
+        "critic",
+        "exclusive-path",
+        "integration-writer"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-6.6.1",
+      "h2": "FW-6.6",
+      "title": "Release and human acceptance",
+      "exit": "signed editorial proof/release decision; evidence gap register",
+      "scope": "release",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": false,
+      "handoffStatus": "PROPOSED",
+      "statusEvidence": "Pinned H0 adjudication recommends/holds/blocks further work; no Co-Owner acceptance for this H3 is recorded. See H3-ADJUDICATION-RECEIPTS-01.md."
+    },
+    {
+      "id": "FW-7.1.1",
+      "h2": "FW-7.1",
+      "title": "Interoperability research",
+      "exit": "JATS/IDML/other format decision incl. loss bounds",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": true,
+      "handoffStatus": "OPTIONAL",
+      "statusEvidence": "Catalog marks this task optional; no execution or acceptance inferred."
+    },
+    {
+      "id": "FW-7.2.1",
+      "h2": "FW-7.2",
+      "title": "Adaptive editorial assistance",
+      "exit": "proposal and human override evaluation plan",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": true,
+      "handoffStatus": "OPTIONAL",
+      "statusEvidence": "Catalog marks this task optional; no execution or acceptance inferred."
+    },
+    {
+      "id": "FW-7.3.1",
+      "h2": "FW-7.3",
+      "title": "Cross-publication style reuse",
+      "exit": "rights and evaluation proposal, no unauthorized corpus",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": true,
+      "handoffStatus": "OPTIONAL",
+      "statusEvidence": "Catalog marks this task optional; no execution or acceptance inferred."
+    },
+    {
+      "id": "FW-7.4.1",
+      "h2": "FW-7.4",
+      "title": "Advanced typography and accessibility",
+      "exit": "business case and acceptance fixtures proposals",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": true,
+      "handoffStatus": "OPTIONAL",
+      "statusEvidence": "Catalog marks this task optional; no execution or acceptance inferred."
+    },
+    {
+      "id": "FW-7.5.1",
+      "h2": "FW-7.5",
+      "title": "Multi-channel publishing",
+      "exit": "channel export decision and preservation contract proposal",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": true,
+      "handoffStatus": "OPTIONAL",
+      "statusEvidence": "Catalog marks this task optional; no execution or acceptance inferred."
+    },
+    {
+      "id": "FW-7.6.1",
+      "h2": "FW-7.6",
+      "title": "Optional implementation gate",
+      "exit": "separate Owner business/scope release, then new DAG",
+      "scope": "read-only",
+      "resources": [
+        "thread",
+        "memory",
+        "critic"
+      ],
+      "state": "PROPOSED",
+      "optional": true,
+      "handoffStatus": "OPTIONAL",
+      "statusEvidence": "Catalog marks this task optional; no execution or acceptance inferred."
+    }
+  ],
+  "typedDependencyEdges": [
+    {
+      "from": "FW-0.1.1",
+      "to": "FW-0.1.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.1.2",
+      "to": "FW-0.2.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.3.1",
+      "to": "FW-0.3.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.1.2",
+      "to": "FW-0.3.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.1.2",
+      "to": "FW-0.3.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.2.1",
+      "to": "FW-0.3.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-0.2.1",
+      "to": "FW-0.3.2",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-0.4.1",
+      "to": "FW-0.4.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.1.2",
+      "to": "FW-0.4.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.1.2",
+      "to": "FW-0.4.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.2.1",
+      "to": "FW-0.4.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-0.2.1",
+      "to": "FW-0.4.2",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-0.5.1",
+      "to": "FW-0.5.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.1.2",
+      "to": "FW-0.5.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.1.2",
+      "to": "FW-0.5.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.1.2",
+      "to": "FW-0.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.3.2",
+      "to": "FW-0.7.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.2.1",
+      "to": "FW-0.7.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-0.6.1",
+      "to": "FW-0.7.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.3.2",
+      "to": "FW-0.8.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.2.1",
+      "to": "FW-0.8.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-0.8.1",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-0.8.1"
+    },
+    {
+      "from": "FW-0.3.2",
+      "to": "FW-0.9.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.2.1",
+      "to": "FW-0.9.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-1.1.1",
+      "to": "FW-1.1.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.1.2",
+      "to": "FW-1.1.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.1.2",
+      "to": "FW-1.1.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-1.1.1",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-1.1.1"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-1.1.2",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-1.1.2"
+    },
+    {
+      "from": "FW-1.2.1",
+      "to": "FW-1.2.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-1.2.1",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-1.2.1"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-1.2.2",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-1.2.2"
+    },
+    {
+      "from": "FW-1.1.2",
+      "to": "FW-1.2.1",
+      "type": "contract",
+      "contract_id": "C:FW-1.1.2>FW-1.2.1"
+    },
+    {
+      "from": "FW-1.1.2",
+      "to": "FW-1.2.2",
+      "type": "contract",
+      "contract_id": "C:FW-1.1.2>FW-1.2.2"
+    },
+    {
+      "from": "FW-1.3.1",
+      "to": "FW-1.3.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-1.1.2",
+      "to": "FW-1.3.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-1.1.2",
+      "to": "FW-1.3.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-1.3.1",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-1.3.1"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-1.3.2",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-1.3.2"
+    },
+    {
+      "from": "FW-1.4.1",
+      "to": "FW-1.4.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-1.2.2",
+      "to": "FW-1.4.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-1.2.2",
+      "to": "FW-1.4.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-1.3.2",
+      "to": "FW-1.4.1",
+      "type": "contract",
+      "contract_id": "C:FW-1.3.2>FW-1.4.1"
+    },
+    {
+      "from": "FW-1.3.2",
+      "to": "FW-1.4.2",
+      "type": "contract",
+      "contract_id": "C:FW-1.3.2>FW-1.4.2"
+    },
+    {
+      "from": "FW-1.3.2",
+      "to": "FW-1.5.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-1.4.2",
+      "to": "FW-1.5.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-1.5.1",
+      "to": "FW-1.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.5.2",
+      "to": "FW-1.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-2.1.1",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-2.1.1"
+    },
+    {
+      "from": "FW-2.1.1",
+      "to": "FW-2.2.1",
+      "type": "contract",
+      "contract_id": "C:FW-2.1.1>FW-2.2.1"
+    },
+    {
+      "from": "FW-2.3.1",
+      "to": "FW-2.3.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-2.1.1",
+      "to": "FW-2.3.1",
+      "type": "contract",
+      "contract_id": "C:FW-2.1.1>FW-2.3.1"
+    },
+    {
+      "from": "FW-2.1.1",
+      "to": "FW-2.3.2",
+      "type": "contract",
+      "contract_id": "C:FW-2.1.1>FW-2.3.2"
+    },
+    {
+      "from": "FW-2.4.1",
+      "to": "FW-2.4.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-2.1.1",
+      "to": "FW-2.4.1",
+      "type": "contract",
+      "contract_id": "C:FW-2.1.1>FW-2.4.1"
+    },
+    {
+      "from": "FW-2.1.1",
+      "to": "FW-2.4.2",
+      "type": "contract",
+      "contract_id": "C:FW-2.1.1>FW-2.4.2"
+    },
+    {
+      "from": "FW-2.1.1",
+      "to": "FW-2.5.1",
+      "type": "contract",
+      "contract_id": "C:FW-2.1.1>FW-2.5.1"
+    },
+    {
+      "from": "FW-2.2.1",
+      "to": "FW-2.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-2.3.2",
+      "to": "FW-2.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-2.4.2",
+      "to": "FW-2.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-2.5.1",
+      "to": "FW-2.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-3.1.1",
+      "to": "FW-3.1.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-3.1.1",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-3.1.1"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-3.1.2",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-3.1.2"
+    },
+    {
+      "from": "FW-3.1.2",
+      "to": "FW-3.2.1",
+      "type": "contract",
+      "contract_id": "C:FW-3.1.2>FW-3.2.1"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-3.3.1",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-3.3.1"
+    },
+    {
+      "from": "FW-3.1.2",
+      "to": "FW-3.3.1",
+      "type": "contract",
+      "contract_id": "C:FW-3.1.2>FW-3.3.1"
+    },
+    {
+      "from": "FW-3.4.1",
+      "to": "FW-3.4.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-3.1.2",
+      "to": "FW-3.4.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-3.1.2",
+      "to": "FW-3.4.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-3.2.1",
+      "to": "FW-3.4.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-3.2.1",
+      "to": "FW-3.4.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-3.3.1",
+      "to": "FW-3.4.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-3.3.1",
+      "to": "FW-3.4.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-3.3.1",
+      "to": "FW-3.5.1",
+      "type": "contract",
+      "contract_id": "C:FW-3.3.1>FW-3.5.1"
+    },
+    {
+      "from": "FW-3.4.2",
+      "to": "FW-3.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-3.5.1",
+      "to": "FW-3.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-4.1.1",
+      "to": "FW-4.1.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-4.1.1",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-4.1.1"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-4.1.2",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-4.1.2"
+    },
+    {
+      "from": "FW-2.1.1",
+      "to": "FW-4.1.1",
+      "type": "contract",
+      "contract_id": "C:FW-2.1.1>FW-4.1.1"
+    },
+    {
+      "from": "FW-2.1.1",
+      "to": "FW-4.1.2",
+      "type": "contract",
+      "contract_id": "C:FW-2.1.1>FW-4.1.2"
+    },
+    {
+      "from": "FW-3.3.1",
+      "to": "FW-4.1.1",
+      "type": "contract",
+      "contract_id": "C:FW-3.3.1>FW-4.1.1"
+    },
+    {
+      "from": "FW-3.3.1",
+      "to": "FW-4.1.2",
+      "type": "contract",
+      "contract_id": "C:FW-3.3.1>FW-4.1.2"
+    },
+    {
+      "from": "FW-4.1.2",
+      "to": "FW-4.2.1",
+      "type": "contract",
+      "contract_id": "C:FW-4.1.2>FW-4.2.1"
+    },
+    {
+      "from": "FW-4.1.2",
+      "to": "FW-4.3.1",
+      "type": "contract",
+      "contract_id": "C:FW-4.1.2>FW-4.3.1"
+    },
+    {
+      "from": "FW-4.4.1",
+      "to": "FW-4.4.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-4.1.2",
+      "to": "FW-4.4.1",
+      "type": "contract",
+      "contract_id": "C:FW-4.1.2>FW-4.4.1"
+    },
+    {
+      "from": "FW-4.1.2",
+      "to": "FW-4.4.2",
+      "type": "contract",
+      "contract_id": "C:FW-4.1.2>FW-4.4.2"
+    },
+    {
+      "from": "FW-2.1.1",
+      "to": "FW-4.4.1",
+      "type": "contract",
+      "contract_id": "C:FW-2.1.1>FW-4.4.1"
+    },
+    {
+      "from": "FW-2.1.1",
+      "to": "FW-4.4.2",
+      "type": "contract",
+      "contract_id": "C:FW-2.1.1>FW-4.4.2"
+    },
+    {
+      "from": "FW-4.1.2",
+      "to": "FW-4.5.1",
+      "type": "contract",
+      "contract_id": "C:FW-4.1.2>FW-4.5.1"
+    },
+    {
+      "from": "FW-3.3.1",
+      "to": "FW-4.5.1",
+      "type": "contract",
+      "contract_id": "C:FW-3.3.1>FW-4.5.1"
+    },
+    {
+      "from": "FW-4.2.1",
+      "to": "FW-4.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-4.3.1",
+      "to": "FW-4.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-4.4.2",
+      "to": "FW-4.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-4.5.1",
+      "to": "FW-4.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-3.6.1",
+      "to": "FW-4.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-2.6.1",
+      "to": "FW-4.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-1.6.1",
+      "to": "FW-4.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-5.1.1",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-5.1.1"
+    },
+    {
+      "from": "FW-4.1.2",
+      "to": "FW-5.1.1",
+      "type": "contract",
+      "contract_id": "C:FW-4.1.2>FW-5.1.1"
+    },
+    {
+      "from": "FW-5.1.1",
+      "to": "FW-5.2.1",
+      "type": "contract",
+      "contract_id": "C:FW-5.1.1>FW-5.2.1"
+    },
+    {
+      "from": "FW-4.1.2",
+      "to": "FW-5.2.1",
+      "type": "contract",
+      "contract_id": "C:FW-4.1.2>FW-5.2.1"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-5.3.1",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-5.3.1"
+    },
+    {
+      "from": "FW-5.1.1",
+      "to": "FW-5.3.1",
+      "type": "contract",
+      "contract_id": "C:FW-5.1.1>FW-5.3.1"
+    },
+    {
+      "from": "FW-5.4.1",
+      "to": "FW-5.4.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-5.1.1",
+      "to": "FW-5.4.1",
+      "type": "contract",
+      "contract_id": "C:FW-5.1.1>FW-5.4.1"
+    },
+    {
+      "from": "FW-5.1.1",
+      "to": "FW-5.4.2",
+      "type": "contract",
+      "contract_id": "C:FW-5.1.1>FW-5.4.2"
+    },
+    {
+      "from": "FW-1.5.1",
+      "to": "FW-5.4.1",
+      "type": "contract",
+      "contract_id": "C:FW-1.5.1>FW-5.4.1"
+    },
+    {
+      "from": "FW-1.5.1",
+      "to": "FW-5.4.2",
+      "type": "contract",
+      "contract_id": "C:FW-1.5.1>FW-5.4.2"
+    },
+    {
+      "from": "FW-5.1.1",
+      "to": "FW-5.5.1",
+      "type": "contract",
+      "contract_id": "C:FW-5.1.1>FW-5.5.1"
+    },
+    {
+      "from": "FW-2.1.1",
+      "to": "FW-5.5.1",
+      "type": "contract",
+      "contract_id": "C:FW-2.1.1>FW-5.5.1"
+    },
+    {
+      "from": "FW-5.2.1",
+      "to": "FW-5.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-5.3.1",
+      "to": "FW-5.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-5.4.2",
+      "to": "FW-5.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-5.5.1",
+      "to": "FW-5.6.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-4.6.1",
+      "to": "FW-5.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-1.6.1",
+      "to": "FW-5.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-0.4.2",
+      "to": "FW-6.1.1",
+      "type": "contract",
+      "contract_id": "C:FW-0.4.2>FW-6.1.1"
+    },
+    {
+      "from": "FW-2.1.1",
+      "to": "FW-6.1.1",
+      "type": "contract",
+      "contract_id": "C:FW-2.1.1>FW-6.1.1"
+    },
+    {
+      "from": "FW-0.3.2",
+      "to": "FW-6.2.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-1.5.1",
+      "to": "FW-6.2.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-2.6.1",
+      "to": "FW-6.2.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-4.4.2",
+      "to": "FW-6.2.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-5.2.1",
+      "to": "FW-6.2.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-0.5.2",
+      "to": "FW-6.3.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-1.5.1",
+      "to": "FW-6.3.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-5.3.1",
+      "to": "FW-6.3.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-6.4.1",
+      "to": "FW-6.4.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-6.1.1",
+      "to": "FW-6.4.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-6.1.1",
+      "to": "FW-6.4.2",
+      "type": "hard"
+    },
+    {
+      "from": "FW-1.6.1",
+      "to": "FW-6.4.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-1.6.1",
+      "to": "FW-6.4.2",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-2.6.1",
+      "to": "FW-6.4.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-2.6.1",
+      "to": "FW-6.4.2",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-3.6.1",
+      "to": "FW-6.4.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-3.6.1",
+      "to": "FW-6.4.2",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-4.6.1",
+      "to": "FW-6.4.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-4.6.1",
+      "to": "FW-6.4.2",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-5.6.1",
+      "to": "FW-6.4.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-5.6.1",
+      "to": "FW-6.4.2",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-6.2.1",
+      "to": "FW-6.5.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-6.3.1",
+      "to": "FW-6.5.1",
+      "type": "hard"
+    },
+    {
+      "from": "FW-6.4.2",
+      "to": "FW-6.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-6.5.1",
+      "to": "FW-6.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-6.3.1",
+      "to": "FW-6.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-0.6.1",
+      "to": "FW-6.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-0.7.1",
+      "to": "FW-6.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-0.8.1",
+      "to": "FW-6.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-0.9.1",
+      "to": "FW-6.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-2.1.1",
+      "to": "FW-7.1.1",
+      "type": "contract",
+      "contract_id": "C:FW-2.1.1>FW-7.1.1"
+    },
+    {
+      "from": "FW-3.3.1",
+      "to": "FW-7.2.1",
+      "type": "contract",
+      "contract_id": "C:FW-3.3.1>FW-7.2.1"
+    },
+    {
+      "from": "FW-4.1.2",
+      "to": "FW-7.2.1",
+      "type": "contract",
+      "contract_id": "C:FW-4.1.2>FW-7.2.1"
+    },
+    {
+      "from": "FW-3.1.2",
+      "to": "FW-7.3.1",
+      "type": "contract",
+      "contract_id": "C:FW-3.1.2>FW-7.3.1"
+    },
+    {
+      "from": "FW-4.1.2",
+      "to": "FW-7.4.1",
+      "type": "contract",
+      "contract_id": "C:FW-4.1.2>FW-7.4.1"
+    },
+    {
+      "from": "FW-5.1.1",
+      "to": "FW-7.4.1",
+      "type": "contract",
+      "contract_id": "C:FW-5.1.1>FW-7.4.1"
+    },
+    {
+      "from": "FW-5.1.1",
+      "to": "FW-7.5.1",
+      "type": "contract",
+      "contract_id": "C:FW-5.1.1>FW-7.5.1"
+    },
+    {
+      "from": "FW-6.6.1",
+      "to": "FW-7.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-7.1.1",
+      "to": "FW-7.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-7.2.1",
+      "to": "FW-7.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-7.3.1",
+      "to": "FW-7.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-7.4.1",
+      "to": "FW-7.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-7.5.1",
+      "to": "FW-7.6.1",
+      "type": "acceptance"
+    },
+    {
+      "from": "FW-0.6.1",
+      "to": "FW-0.2.1",
+      "type": "soft"
+    },
+    {
+      "from": "FW-1.6.1",
+      "to": "FW-6.4.2",
+      "type": "resource",
+      "resource": "exclusive-native-host"
+    },
+    {
+      "from": "FW-1.2.2",
+      "to": "FW-1.4.2",
+      "type": "resource",
+      "resource": "native-runner writer"
+    },
+    {
+      "from": "FW-3.5.1",
+      "to": "FW-4.5.1",
+      "type": "soft"
+    }
+  ]
+}
