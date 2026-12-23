@@ -1,0 +1,26 @@
+{
+  "runId": "FW-H0-RUN-20261223-01",
+  "workerLabel": "Builder canary B",
+  "branch": "fw/v2/FW-H0-RUN-20261223-01/builder-b",
+  "baselineCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+  "baselineTree": "7ed4b1e2d476e771062e96b17f4266901d6f7252",
+  "statusBefore": [],
+  "statusAfter": [
+    "?? .fw-qualification/"
+  ],
+  "startUtc": "2026-12-23T11:40:02.569639+00:00",
+  "startMonotonicNs": 351383555993333,
+  "finishUtc": "2026-12-23T11:40:14.574860+00:00",
+  "finishMonotonicNs": 351395561198583,
+  "round2": {
+    "startUtc": "2026-12-23T11:41:40.003944+00:00",
+    "startMonotonicNs": 351480990521208,
+    "finishUtc": "2026-12-23T11:42:10.009073+00:00",
+    "finishMonotonicNs": 351510995639000,
+    "statusAfter": [
+      "?? .fw-qualification/"
+    ]
+  },
+  "statement": "No product files were modified.",
+  "evidenceScope": "synthetic worktree identity and execution receipt; absolute local paths omitted"
+}

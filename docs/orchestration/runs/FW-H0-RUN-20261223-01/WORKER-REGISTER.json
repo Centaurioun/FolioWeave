@@ -1,0 +1,11 @@
+{
+  "runId": "FW-H0-RUN-20261223-01",
+  "workers": [
+    {"role":"H0 controller","threadId":"01a2a2ab-62cb-7a32-9ed5-e068ad13b52b","model":"gpt-6-luna","reasoning":"medium","worktree":"controller checkout (read-only canonical inspection); lab worktree administration and ledger ownership"},
+    {"role":"Builder A","threadId":"01a2a2b3-22f3-7131-b410-336c9e8d996e","model":"gpt-6-luna","reasoning":"medium","branch":"fw/v2/FW-H0-RUN-20261223-01/builder-a","writeSurface":"builder-a/.fw-qualification/builder-canary-a.json","status":"completed; overlap round and nested Mode A child result recorded"},
+    {"role":"Builder B","threadId":"01a2a2b3-25b8-73b1-baca-72434a13d36d","model":"gpt-6-luna","reasoning":"medium","branch":"fw/v2/FW-H0-RUN-20261223-01/builder-b","writeSurface":"builder-b/.fw-qualification/builder-canary-b.json","status":"completed"},
+    {"role":"Independent verifier","threadId":"01a2a2b3-29f9-7802-8fcd-da4f0735f39a","model":"gpt-6-luna","reasoning":"medium","branch":"fw/v2/FW-H0-RUN-20261223-01/verifier","writeSurface":"none; read-only","status":"independent per-gate review completed; PARTIAL overall; Q08 PARTIAL and Q09/Q12 NOT QUALIFIED at review time"},
+    {"role":"Nested child canary","threadId":"01a2a2b6-aaec-7811-a338-83864cd56045","parentThreadId":"01a2a2b3-22f3-7131-b410-336c9e8d996e","model":"gpt-6-luna","reasoning":"medium","branch":"fw/v2/FW-H0-RUN-20261223-01/nested-child-a","status":"completed; created by Builder A through native codex_app.create_thread; result retrieved through wait_threads and read_thread"}
+  ],
+  "ownershipRule":"Each Builder owns only its unique receipt path; verifier has no write path; H0 owns only the docs ledger branch and designated orchestration outputs. No overlapping product-source writers."
+}
