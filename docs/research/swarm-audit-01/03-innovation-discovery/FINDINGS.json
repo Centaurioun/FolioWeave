@@ -1,0 +1,419 @@
+{
+  "schemaVersion": "1.0",
+  "campaign": "SWARM-AUDIT-01",
+  "baseline": {
+    "repository": "Centaurioun/FolioWeave",
+    "commit": "843dcdb4798126bd9f04c006ac994943386138be"
+  },
+  "findings": [
+    {
+      "id": "FW-03-001",
+      "category": "03",
+      "title": "Native-Calibrated Page-Fit Feedback Tuple for Issue Planning",
+      "type": "INNOVATION",
+      "status": "INFERRED",
+      "confidence": "MEDIUM",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-03-01",
+          "kind": "repository",
+          "title": "packages/issue-planner/src/budget-optimizer.ts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/packages/issue-planner/src/budget-optimizer.ts",
+          "accessedDate": "2026-12-23",
+          "license": "Repository-Private",
+          "supports": [
+            "Confirms budget optimizer computes cumulative page intervals and parity padding using heuristic-unmeasured page-fit inputs."
+          ],
+          "limitations": [
+            "Read-only inspection of lines 1-120; full 841-line file not executed."
+          ]
+        },
+        {
+          "sourceId": "SRC-03-02",
+          "kind": "repository",
+          "title": "source/docs/roadmap/FolioWeave_Roadmap_2026-11-07.json",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-11-07",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/roadmap/FolioWeave_Roadmap_2026-11-07.json",
+          "accessedDate": "2026-12-23",
+          "license": "Repository-Private",
+          "supports": [
+            "Documents Group E offline planning as PARTIAL with native page fit unmeasured and Group J calibration as BLOCKED-NOT-TESTED."
+          ],
+          "limitations": [
+            "Checkpoint document predates final audit commit."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Issue planner schedules cumulative page intervals from heuristic-unmeasured estimates without a native calibration feedback tuple.",
+          "sourceIds": [
+            "SRC-03-01",
+            "SRC-03-02"
+          ],
+          "method": "Stage A static code inspection + Stage B/C roadmap reconciliation",
+          "scope": "packages/issue-planner/src/budget-optimizer.ts lines 1-120",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "MEDIUM"
+        }
+      ],
+      "observation": "Located evidence: computePlacementSchedule in packages/issue-planner/src/budget-optimizer.ts (lines 55-120) computes cumulative min/max page intervals and parity padding (recto/verso) while invoking assertOfflinePageFitHonesty.",
+      "inference": "Assumption/Prediction: Adding an optional, provenance-tagged calibration tuple (actualNativePages, oversetChars, fontFamily, hostVersion, proofSha256) allows offline planners to gradually replace heuristic-unmeasured ranges with calibrated intervals without breaking honesty invariants.",
+      "proposedChangeOrAlternative": "Idea: Define an optional NativePageFitCalibrationTuple schema in packages/contracts and allow budget-optimizer.ts to consume user-imported calibration records while keeping uncalibrated items explicitly labeled heuristic-unmeasured.",
+      "benefit": "Improves page-budget predictability for recurring magazine issues while preserving honest labeling.",
+      "cost": "Low schema extension cost; requires future native InDesign measurements to populate real tuples.",
+      "dependencies": [
+        "Authorized native InDesign proof runs",
+        "packages/contracts schema versioning"
+      ],
+      "risks": [
+        "Prematurely trusting stale calibration tuples after a font or grid change could mislead editors."
+      ],
+      "counterarguments": [
+        "No-change baseline preserves strict simplicity and prevents editors from over-relying on small-sample calibration numbers."
+      ],
+      "independentVerification": [
+        "Unit test with synthetic calibration tuples verifying invalid/stale SHA-256 or mismatched font tuples fall back to heuristic-unmeasured."
+      ],
+      "licensing": "Compatible with internal repository code; no third-party dependency required.",
+      "applicability": "Applies to recurring multi-issue editorial workflows in FolioWeave Studio.",
+      "limitations": [
+        "No real native measurements exist in this environment; calibration accuracy is unverified."
+      ]
+    },
+    {
+      "id": "FW-03-002",
+      "category": "03",
+      "title": "Explicit Drift-Threshold Sensitivity Bands for Design Era Partitioning",
+      "type": "INNOVATION",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "MEDIUM",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-03-03",
+          "kind": "repository",
+          "title": "packages/design-dna/src/eras/change-point.ts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/packages/design-dna/src/eras/change-point.ts",
+          "accessedDate": "2026-12-23",
+          "license": "Repository-Private",
+          "supports": [
+            "Shows hard-coded change-point thresholds (trimShift > 2.0 mm, primaryBodySizePt > 1.0 pt, primaryLeadingPt > 1.5 pt) in partitionDesignEras."
+          ],
+          "limitations": [
+            "Lines 1-90 inspected; downstream buildEraFromIssues behavior not audited."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "partitionDesignEras relies on fixed scalar thresholds for trim, body font size, and leading change-point detection.",
+          "sourceIds": [
+            "SRC-03-03"
+          ],
+          "method": "Stage A static code inspection",
+          "scope": "packages/design-dna/src/eras/change-point.ts lines 48-65",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "Located evidence: In packages/design-dna/src/eras/change-point.ts (lines 48-61), trimShift triggers at > 2.0 mm, typoShift triggers on font family change, > 1.0 pt body size delta, or > 1.5 pt leading delta.",
+      "inference": "Prediction: Hard-coded scalar thresholds can produce brittle era splits on borderline redesigns (e.g. a 1.0 pt vs 1.1 pt adjustment) without surfacing uncertainty to the designer.",
+      "proposedChangeOrAlternative": "Idea: Emit a change-point sensitivity band (strict / nominal / relaxed) alongside every detected era boundary and record the exact threshold profile digest in the DesignEra provenance metadata. To prevent editorial alert fatigue, show only the nominal boundary by default and surface a collapsed sensitivity badge strictly when a boundary flips between strict and relaxed bands.",
+      "benefit": "Surfaces borderline typography/grid shifts transparently instead of asserting a single binary era boundary.",
+      "cost": "Low implementation cost inside packages/design-dna/src/eras/.",
+      "dependencies": [
+        "DesignEra schema optional metadata field"
+      ],
+      "risks": [
+        "Minor UI complexity if all three bands are shown without a concise default view."
+      ],
+      "counterarguments": [
+        "Fixed defaults are easier to explain to non-technical editors; a sensitivity band could create decision fatigue."
+      ],
+      "independentVerification": [
+        "Deterministic synthetic series testing 0.9 pt, 1.0 pt, and 1.1 pt deltas confirming boundary stability reporting."
+      ],
+      "licensing": "Compatible with internal repository code; no third-party dependency required.",
+      "applicability": "Multi-issue Design DNA provenance analysis.",
+      "limitations": [
+        "Real multi-year magazine corpus calibration remains BLOCKED-NOT-TESTED per roadmap."
+      ]
+    },
+    {
+      "id": "FW-03-003",
+      "category": "03",
+      "title": "Deterministic Structural-vs-Native Geometry Tolerance Manifest",
+      "type": "RESEARCH_HYPOTHESIS",
+      "status": "INFERRED",
+      "confidence": "LOW",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-03-08",
+          "kind": "repository",
+          "title": "source/docs/roadmap/FolioWeave_Roadmap_2026-11-07.json",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-11-07",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/roadmap/FolioWeave_Roadmap_2026-11-07.json",
+          "accessedDate": "2026-12-23",
+          "license": "Repository-Private",
+          "supports": [
+            "Confirms Group B geometry math exists while real IDML/native golden calibration has no new evidence."
+          ],
+          "limitations": [
+            "Checkpoint metadata only."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Real IDML-to-native geometry calibration has no golden reference evidence yet.",
+          "sourceIds": [
+            "SRC-03-08"
+          ],
+          "method": "Stage B/C roadmap reconciliation",
+          "scope": "Group B geometry status",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "MEDIUM"
+        }
+      ],
+      "observation": "Located evidence: FolioWeave_Roadmap_2026-11-07.json records Group B as PARTIAL because geometry math/structural analysis exists without golden IDML/native calibration evidence.",
+      "inference": "Hypothesis: Defining a versioned GeometryToleranceManifest (max bounding-box delta in pt/mm, coordinate origin convention, baseline-grid snap tolerance) before native runs will prevent ad-hoc visual pass/fail judgments later.",
+      "proposedChangeOrAlternative": "Idea: Draft a declarative tolerance manifest schema pairing approximate-structural-idml coordinates against future native-app-verified exports.",
+      "benefit": "Establishes falsifiable, pre-registered geometric acceptance criteria prior to native testing.",
+      "cost": "Low documentation/schema cost; cannot yield empirical numbers until native golden pairs exist.",
+      "dependencies": [
+        "Golden IDML + native InDesign proof pairs"
+      ],
+      "risks": [
+        "Setting arbitrary tolerances too tight or too loose before observing real InDesign output."
+      ],
+      "counterarguments": [
+        "Visual human review may suffice for early pilots, making a formal tolerance manifest premature."
+      ],
+      "independentVerification": [
+        "Validate manifest schema rejects missing units, NaN values, or unverified coordinate origins."
+      ],
+      "licensing": "Internal repository artifact.",
+      "applicability": "IDML structural preview verification.",
+      "limitations": [
+        "Unverified hypothesis; no golden native dataset available."
+      ]
+    },
+    {
+      "id": "FW-03-004",
+      "category": "03",
+      "title": "Verified Bookmark-Map Sidecar Contract for Academic DOCX Field References",
+      "type": "INNOVATION",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "SRC-03-04",
+          "kind": "repository",
+          "title": "packages/docx-core/src/reference-preparation.ts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/packages/docx-core/src/reference-preparation.ts",
+          "accessedDate": "2026-12-23",
+          "license": "Repository-Private",
+          "supports": [
+            "Explicitly documents that REF remains review-required until a caller supplies and verifies a document bookmark map, and PAGEREF is refused."
+          ],
+          "limitations": [
+            "Lines 1-90 inspected."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "DOCX REF fields remain review-required because no verified bookmark-map sidecar contract is supplied.",
+          "sourceIds": [
+            "SRC-03-04"
+          ],
+          "method": "Stage A static code inspection",
+          "scope": "packages/docx-core/src/reference-preparation.ts lines 60-66",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "Located evidence: prepareDocxFieldReference in packages/docx-core/src/reference-preparation.ts explicitly marks REF fields as review-required until a caller supplies and verifies a document bookmark map, while refusing PAGEREF.",
+      "inference": "Prediction: For academic and scholarly publishing workflows relying on cross-references and citations, an explicit, hash-bound bookmark-map sidecar JSON contract will convert ambiguous REF fields into auditable, deterministically verified references without executing Word.",
+      "proposedChangeOrAlternative": "Idea: Introduce a minimal BookmarkMapSidecar schema binding bookmarkName -> targetBlockId + sourceDocxSha256 + reviewerApproval so prepareDocxFieldReference can deterministically verify REF targets offline.",
+      "benefit": "Reduces manual editorial triage for scholarly manuscripts while preserving strict source fidelity and zero Word execution.",
+      "cost": "Low; purely offline TypeScript/Zod extension.",
+      "dependencies": [
+        "packages/docx-core/src/reference-preparation.ts"
+      ],
+      "risks": [
+        "Stale sidecar maps if the source DOCX is edited without re-hashing. Fail-closed contract: on sourceDocxSha256 mismatch, emit a structured SIDECAR_HASH_MISMATCH diagnostic listing affected bookmarkNames, keep every REF field in review-required state, and never auto-rebind or silently resolve stale targets; prompt the editor to regenerate or re-approve the sidecar."
+      ],
+      "counterarguments": [
+        "Keep REF fields always review-required if academic cross-references are rare in target magazine workflows."
+      ],
+      "independentVerification": [
+        "Unit test verifying matching SHA-256 bookmark resolves to verified reference, mismatched SHA-256 remains review-required, and PAGEREF stays refused."
+      ],
+      "licensing": "Internal repository code; no external libraries.",
+      "applicability": "Academic journals, technical periodicals, and footnote/reference-heavy DOCX manuscripts.",
+      "limitations": [
+        "Does not resolve dynamic page numbers (PAGEREF) which require a real layout engine."
+      ]
+    },
+    {
+      "id": "FW-03-005",
+      "category": "03",
+      "title": "Single-Pass Wiring from DOCX Fidelity Compiler IR to Native Placement Ledger",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "SRC-03-05",
+          "kind": "repository",
+          "title": "packages/docx-core/src/compiler/docx-fidelity-compiler.ts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/packages/docx-core/src/compiler/docx-fidelity-compiler.ts",
+          "accessedDate": "2026-12-23",
+          "license": "Repository-Private",
+          "supports": [
+            "Shows compileDocxFidelity runs loadAndValidateZipArchive and then invokes buildDocxContentLedger on the same raw buffer."
+          ],
+          "limitations": [
+            "Lines 1-120 inspected."
+          ]
+        },
+        {
+          "sourceId": "SRC-03-06",
+          "kind": "repository",
+          "title": "source/docs/integration/docx-fidelity-2026-11-07.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-11-07",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/integration/docx-fidelity-2026-11-07.md",
+          "accessedDate": "2026-12-23",
+          "license": "Repository-Private",
+          "supports": [
+            "Confirms compiler is a standalone analysis/preparation API while the native service still independently parses its ledger."
+          ],
+          "limitations": [
+            "Document notes offline readiness only; native formatting round-trip remains BLOCKED-NOT-TESTED."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "DOCX archive validation/parsing is duplicated between the fidelity compiler and the native service ledger path.",
+          "sourceIds": [
+            "SRC-03-05",
+            "SRC-03-06"
+          ],
+          "method": "Stage A code inspection + Stage B/C integration doc reconciliation",
+          "scope": "packages/docx-core/src/compiler/docx-fidelity-compiler.ts lines 70-100",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "Located evidence: compileDocxFidelity calls loadAndValidateZipArchive(docxBuffer, limits) and then calls buildDocxContentLedger(docxBuffer, ...), which re-parses the buffer. Integration doc docx-fidelity-2026-11-07.md confirms the native service still independently parses its ledger.",
+      "inference": "Prediction: Passing the already-validated ZIP entries into buildDocxContentLedger and wiring the compiler IR as the single offline preparation source eliminates redundant decompression and prevents silent schema drift between preview and placement paths.",
+      "proposedChangeOrAlternative": "Idea: Add an internal pre-validated archive overload for buildDocxContentLedger and expose a single canonical compiler-to-placement adapter.",
+      "benefit": "Eliminates double ZIP decompression/parsing and prevents future divergence between fidelity loss accounting and placement execution.",
+      "cost": "Low-to-medium refactor confined to packages/docx-core.",
+      "dependencies": [
+        "Open PRs #43/#45 reconciliation (#45 is stacked on #43 and supersedes it as the canonical ancestor; integrate #45 first, never #43 alone)"
+      ],
+      "risks": [
+        "Must preserve identical security limits and immutable SHA-256 verification."
+      ],
+      "counterarguments": [
+        "Keeping the compiler standalone minimizes blast radius until native formatting round-trip is tested."
+      ],
+      "independentVerification": [
+        "Regression test asserting identical IR, loss report, and SHA-256 digest with single-pass archive parsing."
+      ],
+      "licensing": "Internal repository code.",
+      "applicability": "All DOCX imports and fidelity checks.",
+      "limitations": [
+        "Native table/note/media execution remains BLOCKED-NOT-TESTED regardless of wiring."
+      ]
+    },
+    {
+      "id": "FW-03-006",
+      "category": "03",
+      "title": "Self-Contained Offline Verification Bundle for Native Proof Attestations",
+      "type": "INNOVATION",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "MEDIUM",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-03-07",
+          "kind": "repository",
+          "title": "packages/renderer-contracts/src/proof-attestation.ts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/packages/renderer-contracts/src/proof-attestation.ts",
+          "accessedDate": "2026-12-23",
+          "license": "Repository-Private",
+          "supports": [
+            "Defines NativeProofAttestationSchema and ProofTrustContext with host, audit, artifact provenance, and human-review callbacks."
+          ],
+          "limitations": [
+            "Lines 1-120 of 190 inspected."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "ProofTrustContext defines verification hooks requiring external runtime callbacks rather than supporting a portable offline verification bundle.",
+          "sourceIds": [
+            "SRC-03-07"
+          ],
+          "method": "Stage A static code inspection",
+          "scope": "packages/renderer-contracts/src/proof-attestation.ts lines 102-113",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "MEDIUM"
+        }
+      ],
+      "observation": "Located evidence: NativeProofAttestationSchema binds source/derivative/output SHA-256 hashes, host evidenceDigest, inspectionProfile, exportPreset, audit, and humanReview. ProofTrustContext exposes async callback hooks.",
+      "inference": "Prediction: Exporting a deterministic, read-only offline verification bundle (attestation JSON + audit snapshot + canonical SHA-256 manifest) enables independent third-party or CI auditors to verify proof integrity without needing live access to the operator's local artifact store.",
+      "proposedChangeOrAlternative": "Idea: Define a ProofVerificationBundle manifest format that packages attestation metadata, audit JSON, and hash digests (excluding proprietary fonts or unpublished manuscripts) for portable offline re-verification.",
+      "benefit": "Strengthens auditability and reproducibility of future native-app-verified claims.",
+      "cost": "Low; builds directly on existing Zod schemas in packages/renderer-contracts.",
+      "dependencies": [
+        "packages/renderer-contracts/src/proof-attestation.ts"
+      ],
+      "risks": [
+        "Must avoid leaking private document text or host machine secrets inside exported evidence digests."
+      ],
+      "counterarguments": [
+        "Live local store checks are sufficient for a single-user local workbench."
+      ],
+      "independentVerification": [
+        "Synthetic bundle verifier test asserting tampered outputSha256 or mismatched preset digest fails closed."
+      ],
+      "licensing": "Internal repository code.",
+      "applicability": "Native proof verification and audit handoffs.",
+      "limitations": [
+        "Does not substitute for cryptographic signing by an authorized host."
+      ]
+    }
+  ]
+}
