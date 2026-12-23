@@ -86,11 +86,68 @@ export type AdmissionClaimVerifier = (
   context: AdmissionClaimVerificationContext,
 ) => Promise<void> | void;
 
+export interface NativeJobDispatchTransitionReceipt {
+  readonly jobId: string;
+  readonly previousState: 'queued';
+  readonly nextState: 'running';
+  readonly jobVersion: number;
+  readonly transitionDigest: string;
+  readonly hostLockId: string;
+  readonly committedAt: string;
+}
+
 export interface NativeJobLifecycleHooks {
-  readonly onBeforeDispatch?: (info: { jobId: string; hostLockId: string; runDir: string }) => Promise<void> | void;
-  readonly onSucceeded?: (info: { jobId: string; hostLockId: string; runDir: string }) => Promise<void> | void;
-  readonly onFailed?: (info: { jobId: string; error: string; stage: string }) => Promise<void> | void;
-  readonly onUnknownOutcome?: (info: { jobId: string; error: string; stage: string }) => Promise<void> | void;
+  readonly onBeforeDispatch: (info: { jobId: string; hostLockId: string; runDir: string }) => Promise<NativeJobDispatchTransitionReceipt>;
+  readonly onSucceeded: (info: { jobId: string; hostLockId: string; runDir: string }) => Promise<void> | void;
+  readonly onFailed: (info: { jobId: string; error: string; stage: string }) => Promise<void> | void;
+  readonly onUnknownOutcome: (info: { jobId: string; error: string; stage: string }) => Promise<void> | void;
+}
+
+function assertValidJobLifecycleHooks(
+  hooks: NativeJobLifecycleHooks | undefined,
+): asserts hooks is NativeJobLifecycleHooks {
+  if (
+    !hooks ||
+    typeof hooks.onBeforeDispatch !== 'function' ||
+    typeof hooks.onSucceeded !== 'function' ||
+    typeof hooks.onFailed !== 'function' ||
+    typeof hooks.onUnknownOutcome !== 'function'
+  ) {
+    throw new Error(
+      'ERR_DURABLE_JOB_LIFECYCLE_REQUIRED: live native execution requires complete jobLifecycleHooks (onBeforeDispatch, onSucceeded, onFailed, onUnknownOutcome)',
+    );
+  }
+}
+
+function assertValidDispatchTransitionReceipt(
+  receipt: unknown,
+  expectedJobId: string,
+  expectedHostLockId: string,
+): NativeJobDispatchTransitionReceipt {
+  if (!receipt || typeof receipt !== 'object') {
+    throw new Error(
+      'ERR_DURABLE_JOB_LIFECYCLE_RECEIPT_INVALID: onBeforeDispatch must return a durable NativeJobDispatchTransitionReceipt object',
+    );
+  }
+  const r = receipt as Record<string, unknown>;
+  if (
+    r.jobId !== expectedJobId ||
+    r.previousState !== 'queued' ||
+    r.nextState !== 'running' ||
+    typeof r.jobVersion !== 'number' ||
+    !Number.isSafeInteger(r.jobVersion) ||
+    r.jobVersion < 2 ||
+    typeof r.transitionDigest !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(r.transitionDigest) ||
+    r.hostLockId !== expectedHostLockId ||
+    typeof r.committedAt !== 'string' ||
+    !Number.isFinite(Date.parse(r.committedAt))
+  ) {
+    throw new Error(
+      'ERR_DURABLE_JOB_LIFECYCLE_RECEIPT_INVALID: onBeforeDispatch returned an invalid or scope-mismatched transition receipt',
+    );
+  }
+  return r as unknown as NativeJobDispatchTransitionReceipt;
 }
 
 export interface NativePublishingEngineOptions {
@@ -322,6 +379,7 @@ export interface NativePublishingEngineReceipt {
     };
   };
   readonly provenanceDigest: string;
+  readonly jobDispatchReceipt?: NativeJobDispatchTransitionReceipt;
   readonly timingsMs: {
     readonly preflightMs: number;
     readonly fixtureMs: number;
@@ -615,6 +673,11 @@ export async function executeNativePublishingPipeline(
     outputScope: expectedOutputScope,
   });
 
+  // R07: Refuse execution before creating directories, claiming invocation, or dispatching
+  // to the host when mandatory durable job lifecycle hooks are absent or incomplete.
+  assertValidJobLifecycleHooks(request.options?.jobLifecycleHooks);
+  const jobLifecycleHooks = request.options.jobLifecycleHooks;
+
   const runDir = await ensureSafePublishingDirectory(
     workspaceRoot,
     request.options?.outputDir,
@@ -677,8 +740,6 @@ export async function executeNativePublishingPipeline(
         hostLockId: lock.payload.lockId,
       });
 
-      const jobLifecycleHooks = request.options?.jobLifecycleHooks;
-
       // Step A: Host Preflight (verify idle, responsive, modalState === false, documentCount === 0)
       const startPreflight = performance.now();
       let hostCheck: Awaited<ReturnType<typeof assertHostIdleAndClean>>;
@@ -688,7 +749,7 @@ export async function executeNativePublishingPipeline(
         await recoveryStore.recordTransition(request.jobId, 'FAILED', {
           details: { dispatchEvidence: 'no-native-command-dispatched', step: 'host-preflight', error: String(error) },
         });
-        await jobLifecycleHooks?.onFailed?.({
+        await jobLifecycleHooks.onFailed({
           jobId: request.jobId,
           error: String(error),
           stage: 'host-preflight',
@@ -703,13 +764,20 @@ export async function executeNativePublishingPipeline(
         documentCount: hostCheck.openDocCount,
       };
 
-      // Transition durable job state (queued -> running) inside the host lock BEFORE first dispatch
+      // R07: Transition durable job state (queued -> running) inside the host lock BEFORE first dispatch
+      // and strictly validate the returned durable transition receipt.
+      let jobDispatchReceipt: NativeJobDispatchTransitionReceipt;
       try {
-        await jobLifecycleHooks?.onBeforeDispatch?.({
+        const rawDispatchReceipt = await jobLifecycleHooks.onBeforeDispatch({
           jobId: request.jobId,
           hostLockId: lock.payload.lockId,
           runDir,
         });
+        jobDispatchReceipt = assertValidDispatchTransitionReceipt(
+          rawDispatchReceipt,
+          request.jobId,
+          lock.payload.lockId,
+        );
       } catch (error) {
         await recoveryStore.recordTransition(request.jobId, 'FAILED', {
           details: { dispatchEvidence: 'no-native-command-dispatched', step: 'before-dispatch-hook', error: String(error) },
@@ -1060,6 +1128,7 @@ export async function executeNativePublishingPipeline(
           preflightSummary: pdfReceipt.preflightSummary,
         },
         provenanceDigest,
+        jobDispatchReceipt,
         timingsMs: {
           preflightMs,
           fixtureMs,

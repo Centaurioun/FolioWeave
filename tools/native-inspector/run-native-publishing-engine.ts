@@ -20,6 +20,25 @@ import {
 } from '../../src/server/native-admission-verifier.ts';
 import { NativeJobStore } from '../../src/server/native-job-store.ts';
 
+export const PILOT_REQUIRED_INDESIGN_HOST_IDENTITY = 'Adobe InDesign 2027';
+
+export function assertAllowedPilotHostIdentity(
+  hostIdentity: string | undefined,
+  allowedHostIdentities?: readonly string[],
+): string {
+  const effective = hostIdentity?.trim() ?? '';
+  const allowlist =
+    allowedHostIdentities && allowedHostIdentities.length > 0
+      ? allowedHostIdentities
+      : [PILOT_REQUIRED_INDESIGN_HOST_IDENTITY];
+  if (!effective || !allowlist.includes(effective)) {
+    throw new Error(
+      `ERR_PILOT_HOST_IDENTITY_UNSUPPORTED: host identity "${effective || '<empty>'}" is not in approved pilot allowlist (${allowlist.join(', ')})`,
+    );
+  }
+  return effective;
+}
+
 interface CliArgs {
   readonly docxPath?: string;
   readonly targetStoryId?: string;
@@ -36,6 +55,7 @@ interface CliArgs {
   readonly claimsDir?: string;
   readonly approvalsFile?: string;
   readonly jobsDir?: string;
+  readonly hostIdentity?: string;
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -130,6 +150,12 @@ function parseArgs(argv: string[]): CliArgs {
       out.jobsDir = path.resolve(val);
       continue;
     }
+    if (arg === '--host-identity') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error('--host-identity requires a host identity string.');
+      out.hostIdentity = val;
+      continue;
+    }
     throw new Error(`Unknown option: ${arg}`);
   }
   return out as CliArgs;
@@ -171,6 +197,8 @@ export interface RunNativePublishingCliOptions {
   readonly expectedVersion?: number;
   readonly currentPlanVersion?: number;
   readonly verifyReopen?: boolean;
+  readonly hostIdentity?: string;
+  readonly allowedHostIdentities?: readonly string[];
 }
 
 export async function runNativePublishingCli(
@@ -273,6 +301,14 @@ export async function runNativePublishingCli(
   }
 
   const approvedPdfExportPreset = assertApprovedPdfExportPreset(args.preset);
+  const effectiveHostIdentity = assertAllowedPilotHostIdentity(
+    options?.hostIdentity ?? args.hostIdentity ?? PILOT_REQUIRED_INDESIGN_HOST_IDENTITY,
+    options?.allowedHostIdentities,
+  );
+  const effectiveAllowedHostIdentities =
+    options?.allowedHostIdentities && options.allowedHostIdentities.length > 0
+      ? options.allowedHostIdentities
+      : [PILOT_REQUIRED_INDESIGN_HOST_IDENTITY];
 
   // Delegate directory creation to executeNativePublishingPipeline so zero filesystem
   // side effects occur if approval, admission claim, or preset policy verification fails.
@@ -296,6 +332,10 @@ export async function runNativePublishingCli(
       admissionClaimVerifier,
       jobLifecycleHooks,
       verifyReopen: options?.verifyReopen,
+      durableLockOptions: {
+        hostIdentity: effectiveHostIdentity,
+        allowedHostIdentities: effectiveAllowedHostIdentities,
+      },
     },
   });
 

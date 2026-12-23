@@ -14,6 +14,7 @@ import {
   executeNativePublishingPipeline,
   type AdmissionClaimBinding,
   type AdmissionClaimVerifier,
+  type NativeJobLifecycleHooks,
   type NativePublishingApproval,
 } from '../packages/native-bridge/src/native-publishing-engine.ts';
 import { DurableRecoveryStore } from '../packages/native-bridge/src/recovery-engine.ts';
@@ -109,6 +110,26 @@ function makeClaimVerifier(admittedClaimIds: Set<string>): AdmissionClaimVerifie
   };
 }
 
+function makeTestJobLifecycleHooks(): NativeJobLifecycleHooks {
+  return {
+    async onBeforeDispatch({ jobId, hostLockId }) {
+      const committedAt = new Date().toISOString();
+      return {
+        jobId,
+        previousState: 'queued',
+        nextState: 'running',
+        jobVersion: 2,
+        transitionDigest: sha256Hex(`dispatch:${jobId}:${hostLockId}:${committedAt}`),
+        hostLockId,
+        committedAt,
+      };
+    },
+    async onSucceeded() {},
+    async onFailed() {},
+    async onUnknownOutcome() {},
+  };
+}
+
 function publishingOutputDir(workspaceRoot: string, name: string): string {
   return path.join(workspaceRoot, '.local', 'artifacts', 'publishing', name);
 }
@@ -201,7 +222,7 @@ test('R01: un-admitted HMAC-only approval and mismatched admission claims are re
         admissionClaim: { ...validClaim, ...patch },
         options: {
           workspaceRoot: tempDir, outputDir: outputScope, runId, runner: host.runDispatch,
-          admissionClaimVerifier: verifier,
+          admissionClaimVerifier: verifier, jobLifecycleHooks: makeTestJobLifecycleHooks(),
         },
       }), /ERR_ADMISSION_CLAIM_MISMATCH/, `expected mismatch rejection for ${label}`);
     }
@@ -272,7 +293,7 @@ test('R02: tampered approval fields and signature mutations are all rejected', a
         jobId: 'job-r02', docxPath: sourceDocxPath, templateInddPath: templatePath,
         targetStoryId: '401', semanticContext, expectedVersion: 1, currentPlanVersion: 1,
         approvedOperationId: opId, approval: tamperedApproval, admissionClaim: claim,
-        options: { workspaceRoot: tempDir, outputDir: outputScope, runId, admissionClaimVerifier: verifier },
+        options: { workspaceRoot: tempDir, outputDir: outputScope, runId, admissionClaimVerifier: verifier , jobLifecycleHooks: makeTestJobLifecycleHooks()},
       }), /ONAY_GEREKLI/, `expected ONAY_GEREKLI for tampered ${label}`);
     }
   } finally {
@@ -394,7 +415,7 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline (wit
         runId,
         runner: countedRunner,
         pdfExportPreset: '[High Quality Print]',
-        admissionClaimVerifier: verifier,
+        admissionClaimVerifier: verifier, jobLifecycleHooks: makeTestJobLifecycleHooks(),
         durableLockOptions: {
           lockFilePath: path.join(lockDir, 'e2e-host.lock'),
         },
@@ -458,7 +479,7 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline (wit
       admissionClaim: claim,
       options: {
         workspaceRoot: tempDir, outputDir, runId, runner: countedRunner,
-        admissionClaimVerifier: verifier,
+        admissionClaimVerifier: verifier, jobLifecycleHooks: makeTestJobLifecycleHooks(),
         durableLockOptions: { lockFilePath: path.join(lockDir, 'e2e-host.lock') },
       },
     }), /NATIVE_JOB_REPLAY_REFUSED/);
@@ -483,7 +504,7 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline (wit
         expectedVersion: 1, planVersion: 1, outputScope: secondOut,
       }),
       admissionClaim: claim2,
-      options: { workspaceRoot: secondWorktreeRoot, outputDir: secondOut, runId, runner: countedRunner, admissionClaimVerifier: verifier },
+      options: { workspaceRoot: secondWorktreeRoot, outputDir: secondOut, runId, runner: countedRunner, admissionClaimVerifier: verifier , jobLifecycleHooks: makeTestJobLifecycleHooks()},
     }), /durable job claim already exists/);
 
     // R04: Reused operationId with fresh jobId must fail AND roll back the orphan job-*.json claim
@@ -505,7 +526,7 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline (wit
         expectedVersion: 1, planVersion: 1, outputScope: secondOut,
       }),
       admissionClaim: claim3,
-      options: { workspaceRoot: secondWorktreeRoot, outputDir: secondOut, runId, runner: countedRunner, admissionClaimVerifier: verifier },
+      options: { workspaceRoot: secondWorktreeRoot, outputDir: secondOut, runId, runner: countedRunner, admissionClaimVerifier: verifier , jobLifecycleHooks: makeTestJobLifecycleHooks()},
     }), /durable approval claim already exists/);
 
     const remainingClaimFiles = await readdir(claimsDir);
@@ -567,7 +588,7 @@ test('R06: failed reopen-indd-derivative records UNKNOWN_RECOVERY_BARRIER', asyn
         documentFingerprint: 'fp-r06', targetStoryId: '401', expectedVersion: 1, planVersion: 1, outputScope: outputDir,
       }),
       admissionClaim: claim,
-      options: { workspaceRoot: tempDir, outputDir, runId, runner, recoveryStore, admissionClaimVerifier: verifier },
+      options: { workspaceRoot: tempDir, outputDir, runId, runner, recoveryStore, admissionClaimVerifier: verifier , jobLifecycleHooks: makeTestJobLifecycleHooks()},
     }), /INDD_REOPEN_FAILED/);
 
     const record = await recoveryStore.getJobRecord('job-r06-reopen-fail');
@@ -621,7 +642,7 @@ test('Native Publishing Engine: ambiguous fixture creation records a barrier and
         expectedVersion: 1, planVersion: 1, outputScope: outputDir,
       }),
       admissionClaim: claim,
-      options: { workspaceRoot: tempDir, outputDir, runId, runner, recoveryStore, admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])) },
+      options: { workspaceRoot: tempDir, outputDir, runId, runner, recoveryStore, admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])) , jobLifecycleHooks: makeTestJobLifecycleHooks()},
     }), /Synthetic fixture creation failed/);
     assert.equal((await recoveryStore.getJobRecord('ambiguous-create'))?.barrierActive, true);
     assert.ok(await readFile(lockPath, 'utf8'));
@@ -671,7 +692,7 @@ test('Native Publishing Engine: a shared job ID is claimed by only one worktree'
         admissionClaim: claim,
         options: {
           workspaceRoot, outputDir, runId,
-          admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+          admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])), jobLifecycleHooks: makeTestJobLifecycleHooks(),
           runner: async (input) => {
             nativeDispatchCounts[index] += 1;
             return host.runDispatch(input);
@@ -732,7 +753,7 @@ test('Native Publishing Engine: interrupted target cleanup records a barrier and
         expectedVersion: 1, planVersion: 1, outputScope: outputDir,
       }),
       admissionClaim: claim,
-      options: { workspaceRoot: tempDir, outputDir, runId, runner, recoveryStore, admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])) },
+      options: { workspaceRoot: tempDir, outputDir, runId, runner, recoveryStore, admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])) , jobLifecycleHooks: makeTestJobLifecycleHooks()},
     }), /Failed to safely close target document/);
     assert.equal((await recoveryStore.getJobRecord('interrupted-close'))?.barrierActive, true);
     assert.ok(await readFile(lockPath, 'utf8'));
@@ -794,7 +815,7 @@ test('Native Publishing Engine E2E: refuses execution if host has open user docu
           options: {
             workspaceRoot: tempDir, outputDir, runId,
             runner: host.runDispatch,
-            admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+            admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])), jobLifecycleHooks: makeTestJobLifecycleHooks(),
             durableLockOptions: { lockFilePath: path.join(lockDir, 'e2e-host.lock') },
           },
         });
@@ -862,7 +883,7 @@ test('Native Publishing Engine E2E: refuses execution if host is in modal state'
           options: {
             workspaceRoot: tempDir, outputDir, runId,
             runner: host.runDispatch,
-            admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+            admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])), jobLifecycleHooks: makeTestJobLifecycleHooks(),
             durableLockOptions: { lockFilePath: path.join(lockDir, 'e2e-host.lock') },
           },
         });
@@ -928,7 +949,7 @@ test('Native Publishing Engine E2E: rejects orphan story (uc29) fail-closed', as
           options: {
             workspaceRoot: tempDir, outputDir, runId,
             runner: host.runDispatch,
-            admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+            admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])), jobLifecycleHooks: makeTestJobLifecycleHooks(),
             durableLockOptions: { lockFilePath: path.join(lockDir, 'e2e-host.lock') },
           },
         });
@@ -1005,7 +1026,7 @@ test('Native Publishing Engine CLI: runNativePublishingCli requires admission cl
         semanticContext,
         approval: signedApproval,
         admissionClaim: claim,
-        admissionClaimVerifier: verifier,
+        admissionClaimVerifier: verifier, jobLifecycleHooks: makeTestJobLifecycleHooks(),
       },
     );
 
@@ -1089,7 +1110,7 @@ test('Native Publishing Engine: protects templateInddPath in sourceFilesToProtec
         outputDir,
         runId,
         runner: host.runDispatch,
-        admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+        admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])), jobLifecycleHooks: makeTestJobLifecycleHooks(),
         durableLockOptions: { lockFilePath: path.join(lockDir, 'template-host.lock') },
       },
     });
@@ -1161,7 +1182,7 @@ test('R04: claim store rejects arbitrary symlink ancestors while allowing macOS 
       options: {
         workspaceRoot: tempDir, outputDir: badOutputDir, runId: badRunId,
         runner: host.runDispatch,
-        admissionClaimVerifier: makeClaimVerifier(new Set([badClaim.claimId])),
+        admissionClaimVerifier: makeClaimVerifier(new Set([badClaim.claimId])), jobLifecycleHooks: makeTestJobLifecycleHooks(),
       },
     }), /NATIVE_JOB_CLAIM_STORE_UNSAFE.*symlink ancestor is forbidden/);
 
@@ -1188,7 +1209,7 @@ test('R04: claim store rejects arbitrary symlink ancestors while allowing macOS 
         options: {
           workspaceRoot: tempDir, outputDir: okOutputDir, runId: okRunId,
           runner: host.runDispatch,
-          admissionClaimVerifier: makeClaimVerifier(new Set([okClaim.claimId])),
+          admissionClaimVerifier: makeClaimVerifier(new Set([okClaim.claimId])), jobLifecycleHooks: makeTestJobLifecycleHooks(),
         },
       });
       assert.equal(receipt.ok, true);

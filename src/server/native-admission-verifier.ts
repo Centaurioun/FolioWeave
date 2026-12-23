@@ -1,7 +1,10 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { canonicalizeUtf8NfcJson } from '../../packages/contracts/src/index.ts';
 import type {
   AdmissionClaimBinding,
   AdmissionClaimVerificationContext,
+  NativeJobDispatchTransitionReceipt,
   NativeJobLifecycleHooks,
 } from '../../packages/native-bridge/src/native-publishing-engine.ts';
 import type { ApprovalClaimJournal } from './approval-claim-journal.ts';
@@ -258,7 +261,7 @@ export function createDurableAdmissionClaimVerifier(
  */
 export function createDurableJobLifecycleHooks(jobStore: NativeJobStore): NativeJobLifecycleHooks {
   return {
-    async onBeforeDispatch({ jobId }) {
+    async onBeforeDispatch({ jobId, hostLockId }): Promise<NativeJobDispatchTransitionReceipt> {
       await jobStore.reload();
       const job = await jobStore.get(jobId);
       if (!job || job.state !== 'queued') {
@@ -267,7 +270,30 @@ export function createDurableJobLifecycleHooks(jobStore: NativeJobStore): Native
           `durable native job ${jobId} is in state "${job?.state ?? 'missing'}", expected "queued" before dispatch`,
         );
       }
-      await jobStore.transition(jobId, 'running');
+      const updated = await jobStore.transition(jobId, 'running');
+      const transitionDigest = createHash('sha256')
+        .update(
+          canonicalizeUtf8NfcJson({
+            jobId: updated.jobId,
+            previousState: job.state,
+            nextState: updated.state,
+            jobVersion: updated.jobVersion,
+            requestDigest: updated.requestDigest,
+            hostLockId,
+            committedAt: updated.updatedAt,
+          }),
+          'utf8',
+        )
+        .digest('hex');
+      return {
+        jobId: updated.jobId,
+        previousState: 'queued',
+        nextState: 'running',
+        jobVersion: updated.jobVersion,
+        transitionDigest,
+        hostLockId,
+        committedAt: updated.updatedAt,
+      };
     },
     async onSucceeded({ jobId }) {
       await jobStore.reload();
