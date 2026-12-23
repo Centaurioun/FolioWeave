@@ -101,3 +101,48 @@ test('AC10 audit leaves valid, corrupt and orphan report bytes unchanged', async
     assert.deepEqual(after.map(x => [...x]), before.map(x => [...x]));
   } finally { await f.close(); }
 });
+
+// AC11: invalid persisted metadata fails manifest loading.
+test('AC11 invalid metadata is rejected during manifest load', async () => {
+  const f = await fixture(); try {
+    const p = join(f.root, 'artifact-manifest-v1.json');
+    await writeFile(p, JSON.stringify({ schemaVersion: 1, artifacts: [{ schemaVersion: 1, artifactId: 'bad', kind: 'report', sha256: 'not-a-digest' }] }));
+    await assert.rejects(new LocalArtifactStore(f.root).load());
+  } finally { await f.close(); }
+});
+// AC12: unsupported manifest versions fail closed.
+test('AC12 unsupported manifest version is rejected', async () => {
+  const f = await fixture(); try {
+    await writeFile(join(f.root, 'artifact-manifest-v1.json'), JSON.stringify({ schemaVersion: 2, artifacts: [] }));
+    await assert.rejects(new LocalArtifactStore(f.root).load());
+  } finally { await f.close(); }
+});
+// AC13: object bytes that do not match the manifest entry digest are corrupt.
+test('AC13 manifest entry digest mismatch is classified corrupt', async () => {
+  const f = await fixture(); try {
+    const s = await f.store.putSource({ projectId: 'p', bytes: Buffer.from('expected') });
+    await writeFile(object(f.root, 'source', s.artifactId), Buffer.from('different'));
+    const a = await f.store.audit(); assert.deepEqual(a.corruptArtifactIds, [s.artifactId]);
+  } finally { await f.close(); }
+});
+// AC14: enumeration order is deterministic and sorted across repeated audits.
+test('AC14 orphan enumeration is deterministic and sorted', async () => {
+  const f = await fixture(); try {
+    const ids = [id(), id(), id()].sort();
+    await writeFile(object(f.root, 'source', ids[2]), Buffer.from('a'));
+    await writeFile(object(f.root, 'derivative', ids[0]), Buffer.from('b'));
+    await writeFile(object(f.root, 'source', ids[1]), Buffer.from('c'));
+    const first = await f.store.audit(); const second = await f.store.audit();
+    assert.deepEqual(first.orphanFileIds, ids); assert.deepEqual(second.orphanFileIds, first.orphanFileIds);
+  } finally { await f.close(); }
+});
+// AC15: audit leaves the serialized manifest bytes unchanged.
+test('AC15 audit does not mutate the manifest', async () => {
+  const f = await fixture(); try {
+    const s = await f.store.putSource({ projectId: 'p', bytes: Buffer.from('s') });
+    await f.store.putReport({ projectId: 'p', sourceArtifactId: s.artifactId, jobId: 'j', bytes: Buffer.from('report') });
+    const manifestPath = join(f.root, 'artifact-manifest-v1.json'); const before = await readFile(manifestPath);
+    await f.store.audit(); const after = await readFile(manifestPath);
+    assert.deepEqual(after, before);
+  } finally { await f.close(); }
+});

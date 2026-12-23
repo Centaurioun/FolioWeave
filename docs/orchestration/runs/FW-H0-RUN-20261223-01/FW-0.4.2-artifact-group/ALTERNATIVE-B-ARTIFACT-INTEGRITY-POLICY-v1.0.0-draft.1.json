@@ -1,0 +1,169 @@
+{
+  "policyId": "FW-5.3.1-ARTIFACT-INTEGRITY-ALTERNATIVE-B",
+  "policyVersion": "1.0.0-draft.1",
+  "authority": {
+    "decisionReference": "EXCHANGE-0026 / RUL-127–132",
+    "state": "PROPOSED_FOR_INDEPENDENT_CRITIC; BOUNDED_IMPLEMENTATION_ELIGIBLE_INTEGRATION_PENDING",
+    "producer": "FW-0.4.2",
+    "consumer": "FW-5.3.1",
+    "baseline": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f"
+  },
+  "purpose": "Narrow offline persisted-object integrity and orphan-observation policy for the FW-5.3.1 correction. This does not define the full QC taxonomy.",
+  "scope": {
+    "managedRoot": "LocalArtifactStore configured root only",
+    "managedManifest": "artifact-manifest-v1.json parsed with schemaVersion 1 and NativeArtifactMetadataSchema",
+    "managedObjects": [
+      "objects/source/<artifact-shaped-id>.blob",
+      "objects/derivative/<artifact-shaped-id>.blob",
+      "objects/report/<artifact-shaped-id>.blob"
+    ],
+    "managedArtifactIdPattern": "^art_[a-f0-9-]{36}$",
+    "managedReportOwnership": "A report object is managed only inside the configured LocalArtifactStore root, in objects/report, with an artifact-shaped .blob basename; do not scan outside this root or infer ownership from arbitrary files.",
+    "excluded": [
+      "geometry correctness",
+      "story/thread correctness",
+      "layout constraints",
+      "native InDesign execution or proof",
+      "visual or print quality",
+      "editorial text correctness",
+      "general filesystem discovery",
+      "automatic cleanup or repair"
+    ]
+  },
+  "rules": [
+    {
+      "id": "IR01",
+      "class": "integrity",
+      "predicate": "Each manifest-referenced artifact resolves to its kind-specific managed object path and is a readable regular safe file.",
+      "outputField": "missingArtifactIds or corruptArtifactIds",
+      "classification": "ENOENT is missing; other read/safety/size/hash failures are corrupt."
+    },
+    {
+      "id": "IR02",
+      "class": "integrity",
+      "predicate": "SHA-256 of object bytes equals the sha256 value in that manifest artifact record and byte length equals sizeBytes.",
+      "outputField": "corruptArtifactIds",
+      "classification": "A manifest-entry digest or size mismatch is corrupt integrity evidence, never an orphan observation."
+    },
+    {
+      "id": "IR03",
+      "class": "orphan-observation",
+      "predicate": "An artifact-shaped .blob exists in a managed source, derivative or report object directory but its artifact ID is absent from the parsed manifest.",
+      "outputField": "orphanFileIds",
+      "classification": "An orphan observation is distinct from missing/corrupt integrity findings and is non-destructive."
+    },
+    {
+      "id": "IR04",
+      "class": "manifest-validity",
+      "predicate": "Invalid metadata, duplicate/invalid identity, malformed envelope, or unsupported schemaVersion fails closed during manifest load.",
+      "outputField": "load rejection; no audit result is emitted",
+      "classification": "No new severity enum is defined."
+    },
+    {
+      "id": "IR05",
+      "class": "determinism",
+      "predicate": "Each result array is unique and lexicographically sorted by artifact ID, independent of directory enumeration order.",
+      "outputField": "existing result arrays",
+      "classification": "No severity field is added."
+    }
+  ],
+  "resultCompatibility": {
+    "existingShape": {
+      "orphanFileIds": "string[]",
+      "missingArtifactIds": "string[]",
+      "corruptArtifactIds": "string[]"
+    },
+    "integrityFailures": [
+      "missingArtifactIds",
+      "corruptArtifactIds"
+    ],
+    "orphanObservations": [
+      "orphanFileIds"
+    ],
+    "severity": "No severity enum or field is added.",
+    "consumer": "src/server/local-backup.ts rejects restore when any of the three existing arrays is nonempty and separately verifies per-kind object sets.",
+    "reportOrphanCompatibility": "Report IDs are added to existing orphanFileIds; do not add a new top-level result property or weaken restore rejection."
+  },
+  "nonDestructive": {
+    "auditMay": "read manifest and managed object metadata/bytes; return sorted observations",
+    "auditMustNot": [
+      "delete orphan objects",
+      "rewrite manifest",
+      "repair/replace bytes",
+      "scan outside configured root",
+      "interpret integrity as layout/native/visual correctness"
+    ]
+  },
+  "acceptanceCrosswalk": [
+    {
+      "caseId": "AC01",
+      "covers": "valid metadata and schema-v1 persisted manifest reload"
+    },
+    {
+      "caseId": "AC02",
+      "covers": "valid referenced report"
+    },
+    {
+      "caseId": "AC03",
+      "covers": "missing referenced report"
+    },
+    {
+      "caseId": "AC04",
+      "covers": "corrupt referenced report"
+    },
+    {
+      "caseId": "AC05",
+      "covers": "source orphan observation"
+    },
+    {
+      "caseId": "AC06",
+      "covers": "derivative orphan observation"
+    },
+    {
+      "caseId": "AC07",
+      "covers": "source and derivative orphan preservation"
+    },
+    {
+      "caseId": "AC08",
+      "covers": "current report orphan omission characterization; desired report enumeration remains unsatisfied"
+    },
+    {
+      "caseId": "AC09",
+      "covers": "existing result contract/restore compatibility; static evidence only"
+    },
+    {
+      "caseId": "AC10",
+      "covers": "non-destructive report audit"
+    },
+    {
+      "caseId": "AC11",
+      "covers": "invalid metadata rejection"
+    },
+    {
+      "caseId": "AC12",
+      "covers": "unsupported manifest version rejection"
+    },
+    {
+      "caseId": "AC13",
+      "covers": "manifest-entry SHA-256 mismatch classified corrupt"
+    },
+    {
+      "caseId": "AC14",
+      "covers": "deterministic sorted enumeration"
+    },
+    {
+      "caseId": "AC15",
+      "covers": "manifest immutability during audit"
+    }
+  ],
+  "integrationGate": {
+    "state": "PENDING",
+    "requires": [
+      "AC08 desired behavior implemented and executable",
+      "AC09 executable restore compatibility verified, not only source-text inspected",
+      "same-digest producer and consumer receipts",
+      "independent Critic review of exact candidate"
+    ],
+    "doesNotClose": "C:FW-4.1.2>FW-5.1.1 full QC dependency; that edge remains open."
+  }
+}

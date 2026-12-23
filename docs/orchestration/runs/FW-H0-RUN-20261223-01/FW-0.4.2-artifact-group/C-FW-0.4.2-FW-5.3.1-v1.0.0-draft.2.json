@@ -1,0 +1,264 @@
+{
+  "contractId": "C:FW-0.4.2>FW-5.3.1",
+  "contractVersion": "1.0.0-draft.2",
+  "authority": {
+    "governanceReference": "PR #73 pinned ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "decisionReference": "EXCHANGE-0026 / RUL-127–132",
+    "state": "BOUNDED_IMPLEMENTATION_ELIGIBLE_INTEGRATION_PENDING",
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-5.3.1",
+    "productBaseline": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f"
+  },
+  "serialization": {
+    "encoding": "UTF-8",
+    "format": "JSON",
+    "canonicalization": "UTF-8 bytes exactly as committed; two-space indentation; LF line endings; one final LF; no BOM; object keys in stored order",
+    "digestAlgorithm": "SHA-256",
+    "digestScope": "complete byte sequence of this file, including final LF"
+  },
+  "sourceContracts": {
+    "metadata": {
+      "schema": "NativeArtifactMetadataSchema",
+      "sourcePath": "packages/contracts/src/index.ts",
+      "schemaVersion": 1,
+      "fields": [
+        "artifactId",
+        "kind",
+        "sha256",
+        "sizeBytes",
+        "createdAt",
+        "projectId",
+        "sourceArtifactId?",
+        "jobId?",
+        "validationStatus",
+        "cleanupState?",
+        "cleanupEligible",
+        "materializations?"
+      ],
+      "kindValues": [
+        "source",
+        "derivative",
+        "proof",
+        "report"
+      ]
+    },
+    "manifest": {
+      "sourcePath": "src/server/artifact-store.ts",
+      "fileName": "artifact-manifest-v1.json",
+      "envelope": {
+        "schemaVersion": 1,
+        "artifacts": "NativeArtifactMetadataSchema[]"
+      }
+    },
+    "auditResult": {
+      "sourcePath": "src/server/artifact-store.ts",
+      "shape": {
+        "orphanFileIds": "string[]",
+        "missingArtifactIds": "string[]",
+        "corruptArtifactIds": "string[]"
+      },
+      "consumerPath": "src/server/local-backup.ts",
+      "consumerRule": "Reject restore when any result array is nonempty; restore also checks object filenames per artifact kind."
+    }
+  },
+  "producerConsumerPredicate": {
+    "producer": "FW-0.4.2 publishes this exact metadata/manifest/audit compatibility contract plus the separately versioned Alternative B policy.",
+    "consumer": "FW-5.3.1 may implement report orphan enumeration against exact producer and policy digests while retaining current three-array output shape.",
+    "sourceConsumptionBoundary": "FW-5.3.1 consumes artifact identity, manifest references, stored bytes and per-entry SHA-256/size only. It must not treat these findings as layout, story, geometry, native-render, visual, print or editorial correctness results.",
+    "admission": "Bounded implementation is eligible under EXCHANGE-0026; integration, release and task acceptance remain pending.",
+    "compatibility": "Existing restore consumer continues to reject any nonempty orphanFileIds, missingArtifactIds or corruptArtifactIds; no new result field or severity enum is introduced by this contract.",
+    "nonDestructive": "Audit is observational and never deletes/re-writes objects or manifest. Report orphan scope is only managed objects/report files with artifact-shaped filenames."
+  },
+  "cases": [
+    {
+      "id": "AC01",
+      "name": "valid source and report records retain schema-v1 identity",
+      "command": "bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Persist source and report records, then instantiate a fresh LocalArtifactStore and load the persisted manifest so NativeArtifactMetadataSchema is applied by readManifest.",
+      "assertions": [
+        "manifest envelope schemaVersion is 1",
+        "reloaded report metadata is parsed and has schemaVersion 1",
+        "reloaded report kind, sourceArtifactId and projectId match expected values"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION",
+      "sourceFixture": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+    },
+    {
+      "id": "AC02",
+      "name": "valid referenced report audits cleanly",
+      "command": "bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Persist a report with putReport and leave its bytes unchanged.",
+      "assertions": [
+        "orphanFileIds is empty",
+        "missingArtifactIds is empty",
+        "corruptArtifactIds is empty"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION",
+      "sourceFixture": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+    },
+    {
+      "id": "AC03",
+      "name": "missing referenced report is classified missing",
+      "command": "bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Persist report then remove its blob while retaining manifest entry.",
+      "assertions": [
+        "report artifactId occurs in missingArtifactIds",
+        "report artifactId does not occur in corruptArtifactIds"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION",
+      "sourceFixture": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+    },
+    {
+      "id": "AC04",
+      "name": "tampered referenced report is classified corrupt",
+      "command": "bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Persist report then alter bytes without updating manifest digest/size.",
+      "assertions": [
+        "report artifactId occurs in corruptArtifactIds",
+        "audit leaves altered bytes untouched"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION",
+      "sourceFixture": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+    },
+    {
+      "id": "AC05",
+      "name": "unreferenced source object is reported and preserved",
+      "command": "bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Create a source-kind object with generated artifact filename but no manifest record.",
+      "assertions": [
+        "object ID occurs in orphanFileIds",
+        "object bytes remain unchanged after audit"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION",
+      "sourceFixture": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+    },
+    {
+      "id": "AC06",
+      "name": "unreferenced derivative object is reported and preserved",
+      "command": "bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Create a derivative-kind object with generated artifact filename but no manifest record.",
+      "assertions": [
+        "object ID occurs in orphanFileIds",
+        "object bytes remain unchanged after audit"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION",
+      "sourceFixture": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+    },
+    {
+      "id": "AC07",
+      "name": "preserve existing source and derivative orphan enumeration",
+      "command": "bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Create source-kind and derivative-kind objects with generated artifact filenames but no manifest records.",
+      "assertions": [
+        "both object IDs occur in orphanFileIds",
+        "both object byte sequences remain unchanged after audit"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION",
+      "sourceFixture": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+    },
+    {
+      "id": "AC08",
+      "name": "reproduce current omission of unreferenced report object",
+      "command": "bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Create a report-kind object with generated artifact filename but no manifest record.",
+      "assertions": [
+        "report object ID is currently absent from orphanFileIds",
+        "report bytes remain unchanged after audit"
+      ],
+      "currentStatus": "PASS_CHARACTERIZATION_EXPECTED_REPORT_ORPHAN_GAP",
+      "sourceFixture": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+    },
+    {
+      "id": "AC09",
+      "name": "evaluate existing audit result contract and consumer compatibility",
+      "command": "bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Inspect actual audit result keys and existing restore consumer predicate; full restore fixture remains separate.",
+      "assertions": [
+        "three established arrays remain present",
+        "consumer rejects a nonempty value in any established result array",
+        "new report orphan ID can fit existing orphanFileIds without new result field"
+      ],
+      "currentStatus": "PASS_STATIC_COMPATIBILITY_SHAPE_ONLY",
+      "sourceFixture": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+    },
+    {
+      "id": "AC10",
+      "name": "audit is read-only for valid, corrupt and orphan report bytes",
+      "command": "bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Snapshot report object bytes before audit for all three report states.",
+      "assertions": [
+        "audit performs no deletion or rewrite",
+        "before/after object bytes match"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION",
+      "sourceFixture": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+    },
+    {
+      "id": "AC11",
+      "name": "invalid metadata is rejected during manifest load",
+      "command": "bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Persist schema-v1 envelope containing invalid artifact id and digest, then load through LocalArtifactStore.",
+      "assertions": [
+        "manifest load rejects invalid metadata",
+        "no normalized success is reported"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION",
+      "sourceFixture": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+    },
+    {
+      "id": "AC12",
+      "name": "unsupported manifest version is rejected",
+      "command": "bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Persist artifact manifest envelope with schemaVersion 2 and load the store.",
+      "assertions": [
+        "manifest load rejects unsupported version"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION",
+      "sourceFixture": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+    },
+    {
+      "id": "AC13",
+      "name": "manifest entry digest mismatch is classified corrupt",
+      "command": "bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Persist a source object, then change its bytes without changing manifest entry sha256/sizeBytes.",
+      "assertions": [
+        "artifact ID occurs in corruptArtifactIds",
+        "no digest mismatch is downgraded to orphan observation"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION",
+      "sourceFixture": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+    },
+    {
+      "id": "AC14",
+      "name": "managed orphan enumeration is deterministic and sorted",
+      "command": "bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Create managed source and derivative orphan files in varying creation order, audit repeatedly.",
+      "assertions": [
+        "orphanFileIds are globally sorted and stable across repeated audits",
+        "only managed artifact directories and artifact-shaped filenames participate"
+      ],
+      "currentStatus": "PASS_FOR_SOURCE_DERIVATIVE;REPORT_CASE_REMAINS_GAP_UNDER_AC08",
+      "sourceFixture": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+    },
+    {
+      "id": "AC15",
+      "name": "audit preserves manifest bytes",
+      "command": "bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Snapshot artifact-manifest-v1.json, run audit with managed report records present.",
+      "assertions": [
+        "serialized manifest bytes are identical before and after audit",
+        "audit does not auto-repair, rewrite or delete artifacts"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION",
+      "sourceFixture": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts"
+    }
+  ],
+  "edgeDisposition": {
+    "state": "BOUNDED_IMPLEMENTATION_ELIGIBLE_INTEGRATION_PENDING",
+    "authority": "EXCHANGE-0026 / RUL-127–132",
+    "implementationPredicate": "FW-5.3.1 may implement the exact v1.0.0-draft.2 artifact identity/manifest-integrity/orphan policy subset against the bound digest.",
+    "failedAcceptancePredicate": "Current AC08 characterization confirms an unreferenced report object under the managed objects/report directory and artifact filename convention is omitted from audit().orphanFileIds.",
+    "integrationPredicate": "Do not integrate or accept until report orphan observations map to the existing orphanFileIds result, restore keeps rejecting nonempty orphanFileIds/missingArtifactIds/corruptArtifactIds, executable consumer compatibility is verified, and independent Critic accepts the exact candidate.",
+    "independentGate": "FW-4.1.2 to FW-5.1.1 remains open for full geometry/story/constraint/native/visual QC taxonomy; this scoped policy does not waive it."
+  }
+}
