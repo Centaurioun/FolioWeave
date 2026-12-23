@@ -444,6 +444,7 @@ test('runtime admission enforces NC01..NC10 fail-closed without consuming approv
         operation: h.operation,
         expectedBindingDigest: computeBindingDigest(idempotencyKey),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
         ...overrides,
       }),
     };
@@ -543,6 +544,7 @@ test('runtime admission enforces NC01..NC10 fail-closed without consuming approv
       idempotencyKey: 'idem-legacy-rejected',
       operation: h.operation,
       resolveCurrentState: h.resolveCurrentState,
+      now: h.now,
     }),
     (err: unknown) => err instanceof ApprovalAdmissionError && err.code === 'ERR_STALE_SOURCE_OR_PLAN_IDENTITY',
   );
@@ -734,6 +736,7 @@ test('Option B runtime closes CW-01..CW-07 across real disk-backed stores and re
         operation: h.operation,
         expectedBindingDigest: computeBindingDigest('cw-01'),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
         fault: (p) => { if (p === 'before-claim-intent') throw new Error('CRASH_CW_01'); },
       }),
       /CRASH_CW_01/,
@@ -757,6 +760,7 @@ test('Option B runtime closes CW-01..CW-07 across real disk-backed stores and re
       operation: h.operation,
       expectedBindingDigest: computeBindingDigest('cw-01'),
       resolveCurrentState: h.resolveCurrentState,
+      now: h.now,
     });
     assert.equal(retried.outcome, 'admitted');
     assert.equal((await h.jobStore.list()).length, 1);
@@ -784,6 +788,7 @@ test('Option B runtime closes CW-01..CW-07 across real disk-backed stores and re
         operation: h.operation,
         expectedBindingDigest: computeBindingDigest('cw-02'),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
         fault: (p) => { if (p === 'after-claim-intent-before-consume') throw new Error('CRASH_CW_02'); },
       }),
       /CRASH_CW_02/,
@@ -815,6 +820,7 @@ test('Option B runtime closes CW-01..CW-07 across real disk-backed stores and re
         operation: h.operation,
         expectedBindingDigest: computeBindingDigest('cw-02'),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
       }),
       /CLAIM_REJECTED_BEFORE_CONSUME/,
     );
@@ -835,6 +841,7 @@ test('Option B runtime closes CW-01..CW-07 across real disk-backed stores and re
       operation: h.operation,
       expectedBindingDigest: computeBindingDigest('cw-02-fresh'),
       resolveCurrentState: h.resolveCurrentState,
+      now: h.now,
     });
     assert.equal(freshKey.outcome, 'admitted');
   }
@@ -861,6 +868,7 @@ test('Option B runtime closes CW-01..CW-07 across real disk-backed stores and re
         operation: h.operation,
         expectedBindingDigest: computeBindingDigest('cw-03'),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
         fault: (p) => { if (p === 'after-consume-before-claim-consumed') throw new Error('CRASH_CW_03'); },
       }),
       /CRASH_CW_03/,
@@ -898,6 +906,7 @@ test('Option B runtime closes CW-01..CW-07 across real disk-backed stores and re
       operation: h.operation,
       expectedBindingDigest: computeBindingDigest('cw-03'),
       resolveCurrentState: h.resolveCurrentState,
+      now: h.now,
     });
     assert.equal(sameKeyRetry.outcome, 'reconciled-aborted');
 
@@ -919,6 +928,7 @@ test('Option B runtime closes CW-01..CW-07 across real disk-backed stores and re
         operation: h.operation,
         expectedBindingDigest: computeBindingDigest('cw-03-new'),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
       }),
       /APPROVAL_ALREADY_CONSUMED/,
     );
@@ -946,6 +956,7 @@ test('Option B runtime closes CW-01..CW-07 across real disk-backed stores and re
         operation: h.operation,
         expectedBindingDigest: computeBindingDigest('cw-04'),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
         fault: (p) => { if (p === 'after-claim-consumed-before-job-create') throw new Error('CRASH_CW_04'); },
       }),
       /CRASH_CW_04/,
@@ -976,6 +987,7 @@ test('Option B runtime closes CW-01..CW-07 across real disk-backed stores and re
         idempotencyKey: 'cw-04',
         operation: diffOp,
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
       }),
       (err: unknown) => err instanceof IdempotencyConflictError,
     );
@@ -1003,6 +1015,7 @@ test('Option B runtime closes CW-01..CW-07 across real disk-backed stores and re
         operation: h.operation,
         expectedBindingDigest: computeBindingDigest('cw-05'),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
         fault: (p) => { if (p === 'after-job-create-before-job-admitted') throw new Error('CRASH_CW_05'); },
       }),
       /CRASH_CW_05/,
@@ -1039,6 +1052,7 @@ test('Option B runtime closes CW-01..CW-07 across real disk-backed stores and re
       operation: h.operation,
       expectedBindingDigest: computeBindingDigest('cw-05'),
       resolveCurrentState: h.resolveCurrentState,
+      now: h.now,
     });
     assert.equal(retry.outcome, 'existing-job');
     assert.equal(retry.job?.jobId, jobs[0]!.jobId);
@@ -1064,6 +1078,7 @@ test('Option B runtime closes CW-01..CW-07 across real disk-backed stores and re
         operation: h.operation,
         expectedBindingDigest: ackBind('cw-06'),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
         fault: (p) => { if (p === 'after-job-admitted-before-ack') throw new Error('CRASH_CW_06'); },
       }),
       /CRASH_CW_06/,
@@ -1085,6 +1100,7 @@ test('Option B runtime closes CW-01..CW-07 across real disk-backed stores and re
       operation: h.operation,
       expectedBindingDigest: ackBind('cw-06'),
       resolveCurrentState: h.resolveCurrentState,
+      now: h.now,
     });
     assert.equal(ackRetry.outcome, 'existing-job');
     assert.equal((await restartedJobs.list()).length, 2);
@@ -1122,6 +1138,7 @@ test('Option B enforces CW-08..CW-12 and INV-R7 across concurrent store instance
         operation: h.operation,
         expectedBindingDigest: computeBindingDigest('cw-08-race'),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
       }),
     ]);
     const wins = [revokeResult, admitResult].filter((r) => r.status === 'fulfilled').length;
@@ -1157,6 +1174,7 @@ test('Option B enforces CW-08..CW-12 and INV-R7 across concurrent store instance
         operation: h.operation,
         expectedBindingDigest: computeBindingDigest('cw-09-dup'),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
       }),
       admitApprovedNativeOperation({
         claimJournal: journalB,
@@ -1175,6 +1193,7 @@ test('Option B enforces CW-08..CW-12 and INV-R7 across concurrent store instance
         operation: h.operation,
         expectedBindingDigest: computeBindingDigest('cw-09-dup'),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
       }),
     ]);
     assert.equal(a.job?.jobId, b.job?.jobId);
@@ -1200,6 +1219,7 @@ test('Option B enforces CW-08..CW-12 and INV-R7 across concurrent store instance
         operation: h.operation,
         expectedBindingDigest: bind2('cw-09-split-1'),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
       }),
       admitApprovedNativeOperation({
         claimJournal: journalB,
@@ -1218,6 +1238,7 @@ test('Option B enforces CW-08..CW-12 and INV-R7 across concurrent store instance
         operation: h.operation,
         expectedBindingDigest: bind2('cw-09-split-2'),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
       }),
     ]);
     assert.equal(settled.filter((r) => r.status === 'fulfilled').length, 1);
@@ -1245,6 +1266,7 @@ test('Option B enforces CW-08..CW-12 and INV-R7 across concurrent store instance
       operation: h.operation,
       expectedBindingDigest: computeBindingDigest('cw-10-11'),
       resolveCurrentState: h.resolveCurrentState,
+      now: h.now,
     });
     await h.claimJournal.markDispatched(admitted.claim.claimId, h.jobStore);
 
@@ -1278,6 +1300,7 @@ test('Option B enforces CW-08..CW-12 and INV-R7 across concurrent store instance
         operation: h.operation,
         expectedBindingDigest: computeBindingDigest('cw-10-11'),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
       }),
       (err: unknown) => err instanceof ApprovalAdmissionError && err.code === 'ERR_HOST_UNAUTHENTICATED_OR_RECONCILIATION_REQUIRED',
     );
@@ -1324,6 +1347,7 @@ test('Option B enforces CW-08..CW-12 and INV-R7 across concurrent store instance
       operation: h.operation,
       expectedBindingDigest: computeBindingDigest('cw-12-tail'),
       resolveCurrentState: h.resolveCurrentState,
+      now: h.now,
     });
 
     const journalFile = path.join(h.claimJournalRoot, 'approval-claims.journal');
@@ -1378,6 +1402,7 @@ test('Option B enforces CW-08..CW-12 and INV-R7 across concurrent store instance
         idempotencyKey: 'cw-12c',
         operation: h.operation,
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
       }),
       /APPROVAL_STORE_UNCERTAIN_STATE/,
     );
@@ -1404,6 +1429,7 @@ test('Option B enforces CW-08..CW-12 and INV-R7 across concurrent store instance
       operation: h.operation,
       expectedBindingDigest: computeBindingDigest('inv-r7-key'),
       resolveCurrentState: h.resolveCurrentState,
+      now: h.now,
     });
 
     const restoreMarkerPath = path.join(h.root, 'application-restore-state-v1.json');
@@ -1443,6 +1469,7 @@ test('Option B enforces CW-08..CW-12 and INV-R7 across concurrent store instance
         operation: h.operation,
         expectedBindingDigest: computeBindingDigest('inv-r7-key'),
         resolveCurrentState: h.resolveCurrentState,
+        now: h.now,
       }),
       /RESTORE_AUTHORIZATION_RESET_REQUIRED/,
     );
@@ -1646,6 +1673,7 @@ test('AC-NATIVE-05 regression: idempotent replay by a different paired actor wit
     idempotencyKey,
     operation: h.operation,
     resolveCurrentState: h.resolveCurrentState,
+    now: h.now,
   });
   assert.equal(first.outcome, 'admitted');
 
@@ -1671,6 +1699,7 @@ test('AC-NATIVE-05 regression: idempotent replay by a different paired actor wit
       idempotencyKey,
       operation: h.operation,
       resolveCurrentState: h.resolveCurrentState,
+      now: h.now,
     }),
     (err: unknown) => {
       assert.ok(err instanceof ApprovalAdmissionError);
