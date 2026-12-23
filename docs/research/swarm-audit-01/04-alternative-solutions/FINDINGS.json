@@ -1,0 +1,421 @@
+{
+  "schemaVersion": "1.0",
+  "campaign": "SWARM-AUDIT-01",
+  "baseline": {
+    "repository": "Centaurioun/FolioWeave",
+    "commit": "843dcdb4798126bd9f04c006ac994943386138be"
+  },
+  "findings": [
+    {
+      "id": "FW-04-001",
+      "category": "04",
+      "title": "Explicit No-Change Baseline Is Viable for Structural Pre-Flight, Not Native Typesetting",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "SRC-FW-README-001",
+          "kind": "repository",
+          "title": "FolioWeave Studio README.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-10-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/README.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Documents Phase A/A.5 local workbench scope, loopback 127.0.0.1 boundary, and untested Adobe InDesign status."
+          ],
+          "limitations": [
+            "Documentation only; runtime behavior not executed during audit."
+          ]
+        },
+        {
+          "sourceId": "SRC-FW-RENDERER-CONTRACTS",
+          "kind": "repository",
+          "title": "renderer-contracts/src/index.ts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-10-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/packages/renderer-contracts/src/index.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Shows DryRunStructuralRendererAdapter returns structural-only status and AdobeInDesignUxpRendererAdapter returns not-configured."
+          ],
+          "limitations": [
+            "Static inspection only."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "FolioWeave explicitly separates structural validation from native Adobe InDesign rendering via not-configured status.",
+          "sourceIds": [
+            "SRC-FW-README-001",
+            "SRC-FW-RENDERER-CONTRACTS"
+          ],
+          "method": "Read-only source and documentation inspection",
+          "scope": "Phase A/A.5 local workbench",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "FolioWeave runs as a single-user local Express + React workbench on 127.0.0.1 with ZIP/XML security checks and explicit dry-run / not-configured renderer adapters.",
+      "inference": "Keeping the current architecture as an explicit no-change baseline is justified for structural pre-flight and IDML/DOCX inspection, but cannot satisfy native typesetting proof requirements.",
+      "proposedChangeOrAlternative": "Retain the current local workbench baseline for Phase A/A.5 without migrating away until native adapter measurements are completed.",
+      "benefit": "Zero migration cost; preserves tested security invariants and honest proof labeling.",
+      "cost": "No native .indd or press PDF output until a native renderer adapter is verified.",
+      "dependencies": [
+        "Adobe InDesign host lock for future native verification"
+      ],
+      "risks": [
+        "Users may expect native PDF export if UI warnings are overlooked."
+      ],
+      "counterarguments": [
+        "Single-user shops might prefer a pure InDesign UXP plugin without a local Node/Express server."
+      ],
+      "independentVerification": [
+        "Inspect source/packages/renderer-contracts/src/index.ts and verify AdobeInDesignUxpRendererAdapter returns status 'not-configured'."
+      ],
+      "licensing": "Private repository; no new third-party license introduced.",
+      "applicability": "Phase A/A.5 editorial pre-flight workflows.",
+      "limitations": [
+        "No runtime tests, builds, or InDesign executions were performed."
+      ]
+    },
+    {
+      "id": "FW-04-002",
+      "category": "04",
+      "title": "Minimal FolioWeave-Owned Adapter vs. Nutria/Zach MCP Remains Unresolved Without Native Measurements",
+      "type": "IMPROVEMENT",
+      "status": "PRIMARY_SOURCE_SUPPORTED",
+      "confidence": "MEDIUM",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "SRC-FW-ADAPTER-CMP",
+          "kind": "repository",
+          "title": "Native Adapter Comparison — Source Review Before Native Measurements",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-10-25",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/reviews/2026-10-25-native-adapter-comparison.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Compares Nutria InDesign MCP, Zach Adobe MCP, and minimal FolioWeave-owned adapter; states no winner is selected."
+          ],
+          "limitations": [
+            "Prior review references main@ab1cde5; no native host measurements exist."
+          ]
+        },
+        {
+          "sourceId": "SRC-FW-INT-EVAL",
+          "kind": "repository",
+          "title": "Independent InDesign/MCP Integration Evaluation",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-10-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/reviews/2026-10-23-integration-evaluation/README.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Lists 12 evaluated candidates and flags Nutria and Zach as native adapter finalists with MIT license observations."
+          ],
+          "limitations": [
+            "Prior review references baseline 2cc7a43; upstream checkouts were not executed."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Neither Nutria MCP, Zach Adobe MCP, nor a minimal FolioWeave-owned adapter has native host measurements proving accuracy or safe target refusal.",
+          "sourceIds": [
+            "SRC-FW-ADAPTER-CMP",
+            "SRC-FW-INT-EVAL"
+          ],
+          "method": "Read-only reconciliation of prior review documents",
+          "scope": "Native InDesign adapter selection",
+          "evidenceStatus": "PRIMARY_SOURCE_SUPPORTED",
+          "confidence": "MEDIUM"
+        }
+      ],
+      "observation": "Prior evaluations pin Nutria (`nutriandrea/adobe-indesign-mcp@26b01ad...`) and Zach (`zachshallbetter/adobe-mcp@44b5b50...`) as MIT-licensed finalists alongside a minimal FolioWeave-owned adapter, and explicitly declare no winner selected.",
+      "inference": "Adopting Nutria or Zach directly without a restricting exact-target wrapper expands the execution authority surface (generic script execution, optional token on `/execute`, or automatic backend selection).",
+      "proposedChangeOrAlternative": "Execute the comparable measurement protocol from 2026-10-25-native-adapter-comparison.md using a single InDesign host lock and a disposable derivative before selecting a backend.",
+      "benefit": "Evidence-based adapter selection with verified target refusal and source immutability.",
+      "cost": "Requires a licensed InDesign host session and operator effort to measure all three candidates.",
+      "dependencies": [
+        "Authorized synthetic derivative",
+        "Exclusive local Adobe InDesign host lock"
+      ],
+      "risks": [
+        "Prematurely selecting an unrestricted MCP server could allow accidental cross-document writes."
+      ],
+      "counterarguments": [
+        "Building a minimal first-party adapter from scratch may take more engineering time than wrapping an MIT-licensed MCP server."
+      ],
+      "independentVerification": [
+        "Re-read source/docs/reviews/2026-10-25-native-adapter-comparison.md and confirm no native host measurement artifacts are checked into the repo."
+      ],
+      "licensing": "Nutria and Zach recorded as MIT in prior dossiers; verify upstream LICENSE before vendoring.",
+      "applicability": "Phase D native InDesign integration.",
+      "limitations": [
+        "Relies on prior source-level dossiers; upstream repos were not re-cloned or executed."
+      ]
+    },
+    {
+      "id": "FW-04-003",
+      "category": "04",
+      "title": "InDesign UXP-First Plugin Could Eliminate Local Express Server for Single-User Shops",
+      "type": "INNOVATION",
+      "status": "INFERRED",
+      "confidence": "MEDIUM",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-FW-PKGJSON-003",
+          "kind": "repository",
+          "title": "FolioWeave package.json",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-10-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/package.json",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Shows Express + Vite + React + MCP stdio + native-inspector scripts indicating a multi-layer local stack."
+          ],
+          "limitations": [
+            "Does not prove whether UXP runtime supports all current dependencies."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "FolioWeave currently maintains a local Express server alongside React UI, MCP stdio, and native-inspector scripts.",
+          "sourceIds": [
+            "SRC-FW-PKGJSON-003"
+          ],
+          "method": "Read-only manifest inspection",
+          "scope": "Deployment topology",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "The repository couples a local Express server, Vite/React frontend, MCP stdio transport, and local native-inspector scripts.",
+      "inference": "For single-user editorial teams already working inside Adobe InDesign, hosting the workflow directly as an InDesign UXP plugin could remove the loopback HTTP server, local pairing secret, and separate process lifecycle.",
+      "proposedChangeOrAlternative": "Evaluate a thin UXP-first plugin architecture as an alternative to running a persistent local Express daemon.",
+      "benefit": "Smaller local process and network attack surface; direct InDesign DOM access.",
+      "cost": "High migration cost and coupling to Adobe UXP API/runtime constraints.",
+      "dependencies": [
+        "UXP compatibility check for Zod, JSZip, and fast-xml-parser"
+      ],
+      "risks": [
+        "Loses browser-only inspection for editors who do not own Adobe InDesign.",
+        "Adobe UXP sandboxing and filesystem permission limits constrain arbitrary local path access, and running Zod/IDML/DOCX parsing inside the InDesign host process removes crash isolation (a parser exception or memory spike can freeze or crash the host)."
+      ],
+      "counterarguments": [
+        "Editors without InDesign licenses need a browser-based pre-flight workbench."
+      ],
+      "independentVerification": [
+        "Check source/package.json for express, vite, react, and mcp:stdio scripts."
+      ],
+      "licensing": "Private repository; Adobe UXP SDK terms apply if adopted.",
+      "applicability": "Single-user Adobe InDesign editorial teams.",
+      "limitations": [
+        "Architectural inference only; no UXP prototype was built."
+      ]
+    },
+    {
+      "id": "FW-04-004",
+      "category": "04",
+      "title": "Typesetting Engine Alternatives (Typst, LaTeX, Paged.js, Vivliostyle, Scribus) Trade Native .indd Fidelity for Reproducibility",
+      "type": "RESEARCH_HYPOTHESIS",
+      "status": "UNVERIFIED",
+      "confidence": "LOW",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-FW-PKGJSON-004",
+          "kind": "repository",
+          "title": "FolioWeave package.json",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-10-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/package.json",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Confirms no Typst, LaTeX, Paged.js, Vivliostyle, or Scribus packages are currently depended upon."
+          ],
+          "limitations": [
+            "Static manifest check only."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "FolioWeave does not currently integrate any non-InDesign typesetting engine.",
+          "sourceIds": [
+            "SRC-FW-PKGJSON-004"
+          ],
+          "method": "Read-only dependency inspection",
+          "scope": "Typesetting engine alternatives",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "No alternative layout/typesetting engine (Typst, LaTeX, Paged.js, Vivliostyle, Scribus) is present in package.json.",
+      "inference": "Non-InDesign engines could provide deterministic, license-free PDF rendering and CI reproducibility, but cannot emit native editable .indd files for magazine designers.",
+      "proposedChangeOrAlternative": "Treat Typst/LaTeX/Paged.js/Vivliostyle/Scribus as optional secondary proof or non-.indd publishing targets rather than replacements for Adobe InDesign.",
+      "benefit": "Eliminates Adobe desktop dependency for workflows that only require PDF output.",
+      "cost": "Very high workflow migration cost and loss of native .indd round-tripping.",
+      "dependencies": [
+        "Editorial decision on whether .indd editability is mandatory"
+      ],
+      "risks": [
+        "Designer rejection due to unfamiliar tooling and typography differences.",
+        "Under-estimates print-designer retraining costs, Adobe Creative Cloud workflow lock-in (shared CC libraries, linked assets, plugin ecosystems), and publisher PDF/X-1a/PDF/X-4 preflight expectations."
+      ],
+      "counterarguments": [
+        "For structured reports or journals, Typst or Paged.js may outperform InDesign in automation and reproducibility."
+      ],
+      "independentVerification": [
+        "Inspect source/package.json dependencies for typesetting engines."
+      ],
+      "licensing": "Varies by engine (e.g., Apache-2.0 for Typst, MIT for Paged.js, GPL for Scribus); verify before bundling.",
+      "applicability": "Future non-.indd publishing pipelines or automated draft proofs.",
+      "limitations": [
+        "Hypothesis only; no comparative typesetting benchmark was executed."
+      ]
+    },
+    {
+      "id": "FW-04-005",
+      "category": "04",
+      "title": "JATS/XML-First Intermediate Representation Is a Stronger Long-Term Contract Than Direct DOCX-to-IDML Mapping",
+      "type": "IMPROVEMENT",
+      "status": "INFERRED",
+      "confidence": "MEDIUM",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-FW-README-005",
+          "kind": "repository",
+          "title": "FolioWeave Studio README.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-10-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/README.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Documents that the current Editable Issue Composer rejects tables, footnotes, hyperlinks, tracked changes, images, and partial inline runs."
+          ],
+          "limitations": [
+            "Does not evaluate JATS/XML converters."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Current DOCX-to-IDML composition only supports a narrow full-paragraph subset.",
+          "sourceIds": [
+            "SRC-FW-README-005"
+          ],
+          "method": "Read-only documentation inspection",
+          "scope": "Editable Issue Composer content model",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "The Editable Issue Composer rejects tables, footnotes, hyperlinks, tracked changes, images, and partial inline run formatting when composing DOCX into IDML derivatives.",
+      "inference": "Introducing a canonical JATS/XML (or structured semantic IR) intermediate layer could decouple manuscript parsing from target layout engines (IDML, Typst, Paged.js) and standardize footnote/table/citation semantics.",
+      "proposedChangeOrAlternative": "Assess adopting a JATS/XML-first intermediate representation if future phases require multi-output publishing or full footnote/table round-tripping.",
+      "benefit": "Decouples editorial content from proprietary IDML XML; enables multi-channel export.",
+      "cost": "Adds an extra transformation layer and schema maintenance burden.",
+      "dependencies": [
+        "Verified DOCX-to-IR and IR-to-IDML converters"
+      ],
+      "risks": [
+        "Lossy round-tripping of magazine-specific styling overrides."
+      ],
+      "counterarguments": [
+        "For magazine workflows with minimal tables/footnotes, direct DOCX-to-IDML may remain simpler."
+      ],
+      "independentVerification": [
+        "Read source/README.md §1 'Desteklenen DOCX alt kümesi'."
+      ],
+      "licensing": "JATS XML standard is open (NISO Z39.96); converter licenses vary.",
+      "applicability": "Academic or multi-channel publishing roadmaps.",
+      "limitations": [
+        "No converter prototype or Turkish typography fidelity test performed."
+      ]
+    },
+    {
+      "id": "FW-04-006",
+      "category": "04",
+      "title": "AGENTS.md Module Boundary Inventory Drifts From Current source/packages/ Layout",
+      "type": "CONFIRMED_DEFECT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-FW-AGENTS",
+          "kind": "repository",
+          "title": "FolioWeave AGENTS.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-10-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/AGENTS.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Lists 7 packages under §2 Module Boundaries, omitting design-dna, native-bridge, and story-flow."
+          ],
+          "limitations": [
+            "Documentation drift only; does not imply runtime defect."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "source/packages/ contains 10 packages while source/AGENTS.md §2 lists 7.",
+          "sourceIds": [
+            "SRC-FW-AGENTS"
+          ],
+          "method": "Read-only directory listing compared with AGENTS.md §2",
+          "scope": "Repository documentation accuracy",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "source/packages/ contains design-dna, native-bridge, and story-flow in addition to the 7 packages documented in source/AGENTS.md §2.",
+      "inference": "Agents relying solely on AGENTS.md for architectural mapping can miss active packages and misunderstand module boundaries.",
+      "proposedChangeOrAlternative": "Update AGENTS.md §2 to document design-dna, native-bridge, story-flow, and tools/native-inspector.",
+      "benefit": "Improves onboarding accuracy for autonomous agents and human contributors.",
+      "cost": "Minimal documentation edit.",
+      "dependencies": [
+        "None (standalone doc alignment PR; deduplicate with FW-02-002)"
+      ],
+      "risks": [
+        "Stale documentation could lead future audits to overlook native-bridge or story-flow."
+      ],
+      "counterarguments": [
+        "No runtime impact."
+      ],
+      "independentVerification": [
+        "Compare ls source/packages with source/AGENTS.md §2."
+      ],
+      "licensing": "Private repository.",
+      "applicability": "Repository documentation and agent instructions.",
+      "limitations": [
+        "Read-only observation; no edits proposed directly to source/."
+      ]
+    }
+  ]
+}
