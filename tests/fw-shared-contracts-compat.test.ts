@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { chmod, lstat, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
 import {
@@ -20,6 +22,7 @@ import {
   isIssueCompositionRecordComplete,
   IssueCompositionRecordV2Schema,
   IssueCompositionRequestSchema,
+  IssueCompositionRoleStyleMappingSchema,
   LayoutProvenanceSchema,
   NativeArtifactMetadataSchema,
   NativeInspectionLimitsSchema,
@@ -248,6 +251,23 @@ test('C:FW-0.4.2>FW-0.8.1: LocalPairing throttle/expiry, AIConsentGrants single-
   await lease.release();
   const second = await acquireLocalDataLease(dataRoot);
   await second.release();
+
+  // NativeArtifactMetadataSchema strict validation (extra key, version, sha256, artifactId)
+  const validMeta = NativeArtifactMetadataSchema.parse({
+    schemaVersion: 1,
+    artifactId: 'art-valid-1',
+    kind: 'source',
+    sha256: SHA_A,
+    sizeBytes: 128,
+    createdAt: ISO_NOW,
+    projectId: 'proj-1',
+    validationStatus: 'unverified',
+  });
+  assert.equal(validMeta.cleanupEligible, false);
+  assert.equal(NativeArtifactMetadataSchema.safeParse({ ...validMeta, extraField: true }).success, false);
+  assert.equal(NativeArtifactMetadataSchema.safeParse({ ...validMeta, schemaVersion: 2 }).success, false);
+  assert.equal(NativeArtifactMetadataSchema.safeParse({ ...validMeta, sha256: 'not-hex' }).success, false);
+  assert.equal(NativeArtifactMetadataSchema.safeParse({ ...validMeta, artifactId: '' }).success, false);
 });
 
 // ---------------------------------------------------------------------------
@@ -332,6 +352,17 @@ test('C:FW-0.4.2>FW-1.1.1 & FW-1.3.2: validateStoryTarget guards, LocalApprovalS
   await assert.rejects(
     store.consume(second.approvalId, { ...scope, planVersion: 2 }, 'local-actor-1'),
     /APPROVAL_SCOPE_MISMATCH/
+  );
+
+  // Revoked approval fails verify() and consume() closed
+  const revocable = await store.create(scope, 'local-actor-1', expiresAt);
+  assert.equal(await store.verify(revocable.approvalId, scope, 'local-actor-1'), true);
+  const revoked = await store.revoke(revocable.approvalId, 'local-actor-1');
+  assert.ok(revoked.revokedAt);
+  assert.equal(await store.verify(revocable.approvalId, scope, 'local-actor-1'), false);
+  await assert.rejects(
+    store.consume(revocable.approvalId, scope, 'local-actor-1'),
+    /APPROVAL_REVOKED/
   );
 
   // Broad permissions and unsupported version fail closed on load
@@ -606,6 +637,71 @@ test('C:FW-0.4.2>FW-1.2.1 & FW-1.2.2: HostChannelTicket digests, inspection limi
     ),
     /Invalid synthetic worker request/
   );
+
+  // Dispatched worker timeout triggers unknown-outcome and preserves lockPath on disk
+  const timeoutLockPath = join(tmpBase, 'worker-timeout.lock');
+  const timeoutEvents: string[] = [];
+  const hangingSpawn = (() => {
+    const child = new EventEmitter() as EventEmitter & {
+      stdin: PassThrough;
+      stdout: PassThrough;
+      pid: number;
+      exitCode: number | null;
+      signalCode: NodeJS.Signals | null;
+      kill: () => boolean;
+    };
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.pid = 98765;
+    child.exitCode = null;
+    child.signalCode = null;
+    child.kill = () => false;
+    setImmediate(() => child.emit('spawn'));
+    return child;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  await assert.rejects(
+    runSyntheticReadinessWorker(
+      {
+        jobId: 'job-synth-timeout',
+        scope: {
+          projectId: 'proj-1',
+          documentId: 'doc-1',
+          sourceArtifactId: 'art-src',
+          sourceSha256: SHA_A,
+          derivativeArtifactId: 'art-deriv',
+          issuePlanId: 'plan-1',
+          issuePlanVersion: 1,
+          catalogRequestDigest: SHA_C,
+        },
+        materialization: {
+          materializationId: 'mat-timeout',
+          fileName: 'sample.idml',
+          sha256: verified.sha256,
+          sizeBytes: verified.sizeBytes,
+          device: verified.device,
+          inode: verified.inode,
+          linkCount: 1,
+          workspaceRoot: tmpBase,
+          absolutePath: verified.canonicalPath,
+        },
+        deadlineMs: 5000,
+      },
+      {
+        lockPath: timeoutLockPath,
+        spawn: hangingSpawn,
+        timeoutMs: 15,
+        onLifecycle: (ev) => {
+          timeoutEvents.push(ev.state);
+        },
+      }
+    ),
+    /deadline|unknown/i
+  );
+  assert.ok(timeoutEvents.includes('cancellation-requested'));
+  assert.ok(timeoutEvents.includes('unknown-outcome'));
+  assert.equal((await lstat(timeoutLockPath)).isFile(), true);
+  assert.match(await readFile(timeoutLockPath, 'utf8'), /job-synth-timeout/);
 });
 
 // ---------------------------------------------------------------------------
@@ -763,6 +859,21 @@ test('C:FW-0.4.2>FW-3.1.1/3.1.2/3.3.1: DesignEra, ArchetypeLibraryStore, Cross-E
   assert.equal(ArchetypeLibrarySchema.parse(json).archetypes.length, 1);
   assert.equal(ArchetypeLibraryStore.fromJSON(json).getArchetype('arch-1')?.label, 'Essay Spread');
   assert.equal(ArchetypeLibrarySchema.safeParse({ ...json, schemaVersion: '2.0.0' }).success, false);
+  // Invalid SynthesizedDesignRule predicate unit fails ArchetypeLibrarySchema
+  assert.equal(
+    ArchetypeLibrarySchema.safeParse({
+      ...json,
+      rules: [{ ...json.rules[0]!, predicate: { ...json.rules[0]!.predicate, unit: 'px' } }],
+    }).success,
+    false
+  );
+
+  // IssueCompositionRoleStyleMappingSchema positive & empty-target negative
+  assert.equal(
+    IssueCompositionRoleStyleMappingSchema.safeParse({ role: 'body', paragraphStyleId: 'ParagraphStyle/Govde_Metin' }).success,
+    true
+  );
+  assert.equal(IssueCompositionRoleStyleMappingSchema.safeParse({ role: 'body' }).success, false);
 
   const req = ArchetypeRetrievalRequestSchema.parse({
     schemaVersion: SCHEMA_VERSION,

@@ -57,7 +57,7 @@
       {
         "path": "packages/design-dna/src/eras/change-point.ts",
         "symbols": [
-          "detectEraChangePoints"
+          "partitionDesignEras"
         ],
         "role": "Era boundary detection"
       },
@@ -152,13 +152,13 @@
   "openGaps": [
     "Corpus-level publication consent manifest (explicit opt-in / licensing ledger for IDML archival imports) is not yet modeled as a dedicated Zod schema in packages/contracts."
   ],
-  "schemaFingerprint": "7417da64ba09ecdcb5d4704ea37240fb8b691683b72df2c58c1e47c03ae82095",
+  "schemaFingerprint": "3b17190de2d1d8837d4a368cfd0c9afc0f72f1c8102726994b2e9b81a3d3b7b3",
   "producerReceipt": {
     "receiptKind": "PRODUCER",
     "producerTask": "FW-0.4.2",
     "contractId": "C:FW-0.4.2>FW-3.1.2",
     "contractVersion": "1.0.0",
-    "schemaFingerprint": "7417da64ba09ecdcb5d4704ea37240fb8b691683b72df2c58c1e47c03ae82095",
+    "schemaFingerprint": "3b17190de2d1d8837d4a368cfd0c9afc0f72f1c8102726994b2e9b81a3d3b7b3",
     "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
     "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
   },
@@ -167,7 +167,7 @@
     "consumerTask": "FW-3.1.2",
     "contractId": "C:FW-0.4.2>FW-3.1.2",
     "contractVersion": "1.0.0",
-    "consumedSchemaFingerprint": "7417da64ba09ecdcb5d4704ea37240fb8b691683b72df2c58c1e47c03ae82095",
+    "consumedSchemaFingerprint": "3b17190de2d1d8837d4a368cfd0c9afc0f72f1c8102726994b2e9b81a3d3b7b3",
     "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
     "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
     "compatibilityTestIds": [

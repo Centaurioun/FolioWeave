@@ -112,8 +112,14 @@
         "projectId",
         "sourceArtifactId",
         "sourceSha256",
+        "sourceSizeBytes",
+        "sourceDevice",
+        "sourceInode",
         "derivativeArtifactId",
         "derivativeSha256",
+        "derivativeSizeBytes",
+        "derivativeDevice",
+        "derivativeInode",
         "materializationId",
         "jobId",
         "issuePlanId",
@@ -166,13 +172,13 @@
   "openGaps": [
     "Private archival fixtures in tests/fixtures/local-private/ are gitignored by policy; Milestone G must define an approved redistributable/synthetic representative issue corpus alongside local-private validation criteria."
   ],
-  "schemaFingerprint": "e7843f7fb1fb41f53807934d820b636ffed5154348ba73fe82e99aab4932de48",
+  "schemaFingerprint": "5cd7f0eb1adde5654d9272cc7241c69c70f15513deb75df44912cbb9137febc7",
   "producerReceipt": {
     "receiptKind": "PRODUCER",
     "producerTask": "FW-0.4.2",
     "contractId": "C:FW-0.4.2>FW-6.1.1",
     "contractVersion": "1.0.0",
-    "schemaFingerprint": "e7843f7fb1fb41f53807934d820b636ffed5154348ba73fe82e99aab4932de48",
+    "schemaFingerprint": "5cd7f0eb1adde5654d9272cc7241c69c70f15513deb75df44912cbb9137febc7",
     "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
     "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
   },
@@ -181,7 +187,7 @@
     "consumerTask": "FW-6.1.1",
     "contractId": "C:FW-0.4.2>FW-6.1.1",
     "contractVersion": "1.0.0",
-    "consumedSchemaFingerprint": "e7843f7fb1fb41f53807934d820b636ffed5154348ba73fe82e99aab4932de48",
+    "consumedSchemaFingerprint": "5cd7f0eb1adde5654d9272cc7241c69c70f15513deb75df44912cbb9137febc7",
     "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
     "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
     "compatibilityTestIds": [

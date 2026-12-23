@@ -120,25 +120,43 @@
     },
     {
       "path": "packages/docx-core/src/compiler/ir-types.ts",
-      "symbol": "DocxFidelityIRSchema & DocxLossAccountingReportSchema & DocxNativePlacementPlanSchema",
+      "symbol": "DocxFidelityIRSchema",
       "kind": "zod",
       "schemaVersion": "1.0.0",
       "requiredFields": [
-        "schemaVersion/version",
+        "schemaVersion",
         "format",
-        "sourceSha256/source",
+        "source",
         "fingerprints",
-        "blocks/summary/placementBlocks"
+        "blocks",
+        "notes",
+        "mediaLibrary",
+        "accounting"
       ],
       "optionalFields": [],
       "invariants": [
         "DocxFidelityIRSchema requires schemaVersion === \"1.0.0\" and format === \"folioweave-docx-fidelity-ir\".",
-        "DocxFidelityIR.fingerprints binds sourceBytesSha256, sourceTextSha256, and representationSha256 (all 64-hex).",
-        "DocxLossAccountingReportSchema requires version === 1 and format === \"folioweave-docx-loss-accounting-report\".",
-        "DocxNativePlacementPlanSchema requires version === 1, expectedCanonicalText, and expectedTextSha256.",
+        "DocxFidelityIR.fingerprints binds sourceBytesSha256, sourceTextSha256, and representationSha256 (all 64-hex)."
+      ],
+      "versionPolicy": "Strict SCHEMA_VERSION = \"1.0.0\"."
+    },
+    {
+      "path": "packages/docx-core/src/compiler/ir-types.ts",
+      "symbol": "DocxLossAccountingReportSchema & DocxNativePlacementPlanSchema",
+      "kind": "zod",
+      "schemaVersion": 1,
+      "requiredFields": [
+        "format",
+        "version",
+        "sourceSha256"
+      ],
+      "optionalFields": [],
+      "invariants": [
+        "DocxLossAccountingReportSchema requires version === 1, format === \"folioweave-docx-loss-accounting-report\", overallDisposition, summary, and findings.",
+        "DocxNativePlacementPlanSchema requires version === 1, format === \"folioweave-docx-native-placement-plan\", expectedCanonicalText, and expectedTextSha256.",
         "PreparedDocxTable.nativePlacement is fixed to \"blocked-goal-a\"."
       ],
-      "versionPolicy": "IR uses schemaVersion \"1.0.0\"; loss report and placement plan use version: 1."
+      "versionPolicy": "Loss report and placement plan use version: 1."
     }
   ],
   "compatibilityRules": {
@@ -175,13 +193,13 @@
     "DocxContentLedger interface in packages/docx-core/src/content-ledger.ts is TypeScript-typed rather than a standalone exported Zod schema (though DocxFidelityIRSchema wraps the compiled representation).",
     "Native table placement remains explicitly blocked (\"blocked-goal-a\") pending Milestone A/C native placement authorization."
   ],
-  "schemaFingerprint": "eda4904e2e125cdf7ffa8ce4c919e1fe392ed1c5b3d747b2daa51b3d419bdd35",
+  "schemaFingerprint": "a78260c6bb604bb7edfc86c962c2adba1a35c7b8efd4b7536d1e5d6696327160",
   "producerReceipt": {
     "receiptKind": "PRODUCER",
     "producerTask": "FW-0.4.2",
     "contractId": "C:FW-0.4.2>FW-2.1.1",
     "contractVersion": "1.0.0",
-    "schemaFingerprint": "eda4904e2e125cdf7ffa8ce4c919e1fe392ed1c5b3d747b2daa51b3d419bdd35",
+    "schemaFingerprint": "a78260c6bb604bb7edfc86c962c2adba1a35c7b8efd4b7536d1e5d6696327160",
     "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
     "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
   },
@@ -190,7 +208,7 @@
     "consumerTask": "FW-2.1.1",
     "contractId": "C:FW-0.4.2>FW-2.1.1",
     "contractVersion": "1.0.0",
-    "consumedSchemaFingerprint": "eda4904e2e125cdf7ffa8ce4c919e1fe392ed1c5b3d747b2daa51b3d419bdd35",
+    "consumedSchemaFingerprint": "a78260c6bb604bb7edfc86c962c2adba1a35c7b8efd4b7536d1e5d6696327160",
     "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
     "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
     "compatibilityTestIds": [

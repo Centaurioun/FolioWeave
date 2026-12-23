@@ -90,6 +90,7 @@
         "sha256",
         "documentFingerprint",
         "inspectedAt",
+        "idmlVersion",
         "status",
         "previewMode",
         "counts",
@@ -104,10 +105,9 @@
         "findings",
         "isSampleData"
       ],
-      "optionalFields": [
-        "idmlVersion"
-      ],
+      "optionalFields": [],
       "invariants": [
+        "idmlVersion is required and nullable (string | null).",
         "previewMode === \"approximate-structural-idml\" literal.",
         "StoryFlowAnalysisSchema enforces nativeLayoutVerified: false literal.",
         "safeParseNativeInspectionEnvelope enforces acyclic JSON, maxBytes bound, complete vs partial collection cursor rules, and fieldAvailability coverage parity."
@@ -142,13 +142,13 @@
   "openGaps": [
     "No native host-observed envelope has been authenticated yet in this offline qualification run."
   ],
-  "schemaFingerprint": "c0d021128ba33fc0dfe97ae6782b124b17dadd2bc4cc8317b9f856e30dcb985f",
+  "schemaFingerprint": "3b34d485695556e6d8fc3f860eb3e6d9482f0df1a11b59be43e6ac4101c3643c",
   "producerReceipt": {
     "receiptKind": "PRODUCER",
     "producerTask": "FW-0.4.2",
     "contractId": "C:FW-0.4.2>FW-4.1.1",
     "contractVersion": "1.0.0",
-    "schemaFingerprint": "c0d021128ba33fc0dfe97ae6782b124b17dadd2bc4cc8317b9f856e30dcb985f",
+    "schemaFingerprint": "3b34d485695556e6d8fc3f860eb3e6d9482f0df1a11b59be43e6ac4101c3643c",
     "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
     "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
   },
@@ -157,7 +157,7 @@
     "consumerTask": "FW-4.1.1",
     "contractId": "C:FW-0.4.2>FW-4.1.1",
     "contractVersion": "1.0.0",
-    "consumedSchemaFingerprint": "c0d021128ba33fc0dfe97ae6782b124b17dadd2bc4cc8317b9f856e30dcb985f",
+    "consumedSchemaFingerprint": "3b34d485695556e6d8fc3f860eb3e6d9482f0df1a11b59be43e6ac4101c3643c",
     "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
     "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
     "compatibilityTestIds": [
