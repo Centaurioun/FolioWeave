@@ -10,11 +10,19 @@ export interface LocalPairingOptions {
   sessionTtlMs?: number;
   maxAttempts?: number;
   attemptWindowMs?: number;
+  lockoutMs?: number;
+  maxCandidateLength?: number;
+  maxSessions?: number;
 }
 
 const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_ATTEMPT_WINDOW_MS = 60_000;
+const DEFAULT_MAX_CANDIDATE_LENGTH = 4096;
+const DEFAULT_MAX_SESSIONS = 1024;
+const MIN_SECRET_LENGTH = 32;
+const MAX_SESSION_TOKEN_LENGTH = 256;
+const CONTROL_CHAR_OR_NUL = /[\x00-\x1f\x7f]/;
 
 /**
  * In-memory proof of possession of a locally configured pairing secret.
@@ -29,11 +37,21 @@ export class LocalPairing {
   private readonly maxAttempts: number;
   private failedAttempts = 0;
   private attemptsStartedAt = 0;
+  private lockedUntil = 0;
   private readonly attemptWindowMs: number;
+  private readonly lockoutMs: number;
+  private readonly maxCandidateLength: number;
+  private readonly maxSessions: number;
   private readonly sessions = new Map<string, LocalPairingIdentity>();
 
   constructor(pairingSecret: string | undefined, options: LocalPairingOptions = {}) {
-    this.configuredSecret = typeof pairingSecret === 'string' && pairingSecret.length >= 32
+    const maxCandidateLength = Number.isInteger(options.maxCandidateLength) && (options.maxCandidateLength ?? 0) >= MIN_SECRET_LENGTH
+      ? options.maxCandidateLength!
+      : DEFAULT_MAX_CANDIDATE_LENGTH;
+    this.maxCandidateLength = maxCandidateLength;
+    this.configuredSecret = typeof pairingSecret === 'string' &&
+      pairingSecret.length >= MIN_SECRET_LENGTH &&
+      pairingSecret.length <= maxCandidateLength
       ? pairingSecret
       : undefined;
     this.actorId = this.configuredSecret === undefined
@@ -49,33 +67,68 @@ export class LocalPairing {
     this.attemptWindowMs = Number.isFinite(options.attemptWindowMs) && (options.attemptWindowMs ?? 0) > 0
       ? options.attemptWindowMs!
       : DEFAULT_ATTEMPT_WINDOW_MS;
+    this.lockoutMs = Number.isFinite(options.lockoutMs) && (options.lockoutMs ?? 0) > 0
+      ? options.lockoutMs!
+      : this.attemptWindowMs;
+    this.maxSessions = Number.isInteger(options.maxSessions) && (options.maxSessions ?? 0) > 0
+      ? options.maxSessions!
+      : DEFAULT_MAX_SESSIONS;
   }
 
   get enabled(): boolean {
     return this.configuredSecret !== undefined;
   }
 
+  get activeSessionCount(): number {
+    this.sweepExpiredSessions(this.now());
+    return this.sessions.size;
+  }
+
   pair(candidateSecret: string): { sessionToken: string; identity: LocalPairingIdentity } | null {
-    if (!this.enabled) return null;
     const now = this.now();
-    if (now - this.attemptsStartedAt >= this.attemptWindowMs) {
+    this.sweepExpiredSessions(now);
+    if (!this.enabled) return null;
+
+    if (this.lockedUntil > 0) {
+      if (now < this.lockedUntil) return null;
+      this.lockedUntil = 0;
+      this.failedAttempts = 0;
+      this.attemptsStartedAt = now;
+    } else if (this.failedAttempts > 0 && now - this.attemptsStartedAt >= this.attemptWindowMs) {
       this.failedAttempts = 0;
       this.attemptsStartedAt = now;
     }
-    if (this.failedAttempts >= this.maxAttempts) return null;
+    if (this.failedAttempts >= this.maxAttempts) {
+      this.lockedUntil = now + this.lockoutMs;
+      return null;
+    }
+
+    if (
+      typeof candidateSecret !== 'string' ||
+      candidateSecret.length === 0 ||
+      candidateSecret.length > this.maxCandidateLength ||
+      CONTROL_CHAR_OR_NUL.test(candidateSecret)
+    ) {
+      this.recordFailedAttempt(now);
+      return null;
+    }
 
     // Hash both inputs to the same fixed-size representation before constant-time comparison.
     const candidateDigest = createHash('sha256').update(candidateSecret).digest();
     const configuredDigest = createHash('sha256').update(this.configuredSecret!).digest();
     const matches = timingSafeEqual(candidateDigest, configuredDigest);
     if (!matches) {
-      if (this.failedAttempts === 0) this.attemptsStartedAt = now;
-      this.failedAttempts += 1;
+      this.recordFailedAttempt(now);
       return null;
     }
 
     this.failedAttempts = 0;
-    const expiresAtMs = this.now() + this.sessionTtlMs;
+    this.lockedUntil = 0;
+    if (this.sessions.size >= this.maxSessions) {
+      const oldestKey = this.sessions.keys().next().value;
+      if (oldestKey !== undefined) this.sessions.delete(oldestKey);
+    }
+    const expiresAtMs = now + this.sessionTtlMs;
     const identity: LocalPairingIdentity = {
       actorId: this.actorId!,
       expiresAt: new Date(expiresAtMs).toISOString(),
@@ -86,10 +139,19 @@ export class LocalPairing {
   }
 
   authenticate(sessionToken: string | undefined): LocalPairingIdentity | null {
-    if (typeof sessionToken !== 'string' || sessionToken.length === 0) return null;
+    const now = this.now();
+    this.sweepExpiredSessions(now);
+    if (
+      typeof sessionToken !== 'string' ||
+      sessionToken.length === 0 ||
+      sessionToken.length > MAX_SESSION_TOKEN_LENGTH ||
+      CONTROL_CHAR_OR_NUL.test(sessionToken)
+    ) {
+      return null;
+    }
     const identity = this.sessions.get(sessionToken);
     if (!identity) return null;
-    if (this.now() >= Date.parse(identity.expiresAt)) {
+    if (now >= Date.parse(identity.expiresAt)) {
       this.sessions.delete(sessionToken);
       return null;
     }
@@ -97,6 +159,26 @@ export class LocalPairing {
   }
 
   revokeSession(sessionToken: string): void {
+    this.sweepExpiredSessions(this.now());
+    if (typeof sessionToken !== 'string' || sessionToken.length === 0 || sessionToken.length > MAX_SESSION_TOKEN_LENGTH) {
+      return;
+    }
     this.sessions.delete(sessionToken);
+  }
+
+  private recordFailedAttempt(now: number): void {
+    if (this.failedAttempts === 0) this.attemptsStartedAt = now;
+    this.failedAttempts += 1;
+    if (this.failedAttempts >= this.maxAttempts) {
+      this.lockedUntil = now + this.lockoutMs;
+    }
+  }
+
+  private sweepExpiredSessions(now: number): void {
+    for (const [token, identity] of this.sessions) {
+      if (now >= Date.parse(identity.expiresAt)) {
+        this.sessions.delete(token);
+      }
+    }
   }
 }

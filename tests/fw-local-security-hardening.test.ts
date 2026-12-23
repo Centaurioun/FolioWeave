@@ -1,0 +1,401 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { LocalPairing } from '../src/server/local-pairing.ts';
+import {
+  APP_DISPOSITIONS,
+  ApplicationManifestSchema,
+  BackupManifestSchema,
+  LOCAL_DATA_LEASE_BOUNDARY,
+  LocalDataLeaseConflictError,
+  acquireLocalDataLease,
+  createApplicationBackup,
+  createLocalBackup,
+  inspectLocalDataLeaseLockFile,
+  restoreApplicationBackup,
+  restoreLocalBackup,
+} from '../src/server/local-backup.ts';
+import {
+  AIConsentGrants,
+  AI_CONSENT_DISCLOSURE_VERSION,
+  AI_CONSENT_TTL_MS,
+  validateAIConsentOptIn,
+} from '../src/server/ai-consent.ts';
+import { isSafeLocalMutationRequest } from '../src/server/request-origin.ts';
+import { ProjectRepository } from '../src/server/repository.ts';
+import { LocalArtifactStore } from '../src/server/artifact-store.ts';
+import { NativeJobStore } from '../src/server/native-job-store.ts';
+import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+
+const VALID_SECRET = 'fw-hardening-secret-at-least-32-chars-01';
+const SHA_A = 'a'.repeat(64);
+const SHA_B = 'b'.repeat(64);
+
+// ---------------------------------------------------------------------------
+// 1. LocalPairing Hardening (FW-06-002)
+// ---------------------------------------------------------------------------
+
+test('FW-06-002: LocalPairing rejects non-string, oversized, and control-char candidate secrets fail-closed without throwing', () => {
+  let now = 1_000_000;
+  const pairing = new LocalPairing(VALID_SECRET, {
+    now: () => now,
+    maxAttempts: 4,
+    attemptWindowMs: 10_000,
+    maxCandidateLength: 128,
+  });
+
+  // Non-string runtime inputs fail closed and never throw TypeError from crypto.createHash
+  assert.equal(pairing.pair(null as unknown as string), null);
+  assert.equal(pairing.pair(undefined as unknown as string), null);
+  assert.equal(pairing.pair(12345 as unknown as string), null);
+  assert.equal(pairing.pair({ secret: VALID_SECRET } as unknown as string), null);
+
+  // 4 invalid-type attempts hit maxAttempts=4 and trigger lockout even for valid secret
+  assert.equal(pairing.pair(VALID_SECRET), null);
+
+  // Recover after lockout window
+  now += 10_000;
+  assert.ok(pairing.pair(VALID_SECRET));
+
+  // Oversized and control-char inputs also fail closed and trigger lockout
+  assert.equal(pairing.pair('x'.repeat(129)), null);
+  assert.equal(pairing.pair(`${VALID_SECRET}\0`), null);
+  assert.equal(pairing.pair(`${VALID_SECRET}\n`), null);
+  assert.equal(pairing.pair('x'.repeat(10_000)), null);
+  assert.equal(pairing.pair(VALID_SECRET), null, 'invalid/oversized candidates count toward lockout');
+
+  // Oversized configured secret disables pairing fail-closed
+  assert.equal(new LocalPairing('k'.repeat(129), { maxCandidateLength: 128 }).enabled, false);
+});
+
+test('FW-06-002: LocalPairing enforces full lockout duration from triggering failure and sweeps expired sessions on pair() and authenticate()', () => {
+  let now = 2_000_000;
+  const pairing = new LocalPairing(VALID_SECRET, {
+    now: () => now,
+    sessionTtlMs: 500,
+    maxAttempts: 3,
+    attemptWindowMs: 1_000,
+    lockoutMs: 2_000,
+  });
+
+  // Spread 3 failed attempts near the end of attemptWindowMs
+  assert.equal(pairing.pair('wrong-1'), null);
+  now += 900;
+  assert.equal(pairing.pair('wrong-2'), null);
+  assert.equal(pairing.pair('wrong-3'), null);
+
+  // Even after original attemptWindowMs (1000ms) elapses, full lockoutMs (2000ms) holds from 3rd failure
+  now += 150;
+  assert.equal(pairing.pair(VALID_SECRET), null);
+  now += 1_849;
+  assert.equal(pairing.pair(VALID_SECRET), null);
+  now += 1;
+  const s1 = pairing.pair(VALID_SECRET);
+  assert.ok(s1);
+
+  // Create a second session slightly later so s1 expires before s2
+  now += 300;
+  const s2 = pairing.pair(VALID_SECRET);
+  assert.ok(s2);
+  assert.equal(pairing.activeSessionCount, 2);
+
+  // Advance so s1 expires (500ms) while s2 (at 200ms age) stays alive
+  now += 200;
+  // Calling pair() sweeps expired s1 even before authenticate(s1) is called
+  const s3 = pairing.pair(VALID_SECRET);
+  assert.ok(s3);
+  assert.equal(pairing.activeSessionCount, 2, 'expired s1 was swept during pair(), leaving s2 and s3');
+  assert.equal(pairing.authenticate(s1.sessionToken), null);
+  assert.ok(pairing.authenticate(s2.sessionToken));
+
+  // Malformed tokens in authenticate/revoke never throw
+  assert.equal(pairing.authenticate(null as unknown as string), null);
+  assert.equal(pairing.authenticate('a'.repeat(512)), null);
+  assert.equal(pairing.authenticate('bad\0token'), null);
+  pairing.revokeSession(null as unknown as string);
+  assert.ok(pairing.authenticate(s3.sessionToken));
+});
+
+// ---------------------------------------------------------------------------
+// 2. Lease Diagnostics & Backup Hardening (FW-02-004, FW-06-003, FW-06-005, FW-05-008)
+// ---------------------------------------------------------------------------
+
+test('FW-02-004 & FW-06-005/FW-05-008: acquireLocalDataLease exposes structured EEXIST diagnostics without stealing locks and documents boundaries', async (t) => {
+  assert.equal(LOCAL_DATA_LEASE_BOUNDARY.isolationModel, 'single-user-local-os-account');
+  assert.equal(LOCAL_DATA_LEASE_BOUNDARY.filesystemRequirement, 'local-posix-o-excl-non-network');
+  assert.equal(LOCAL_DATA_LEASE_BOUNDARY.networkFilesystemsSupported, false);
+  assert.equal(LOCAL_DATA_LEASE_BOUNDARY.autoBreakStaleLocks, false);
+
+  const root = await mkdtemp(path.join(os.tmpdir(), 'fw-lease-diag-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+
+  // Filesystem root is refused
+  await assert.rejects(acquireLocalDataLease('/'), /filesystem root/i);
+
+  const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
+  const lockRaw = await readFile(lease.lockPath, 'utf8');
+  const lockParsed = JSON.parse(lockRaw) as { pid: number; hostname: string; acquiredAt: string; lockPath: string };
+  assert.equal(lockParsed.pid, process.pid);
+  assert.equal(lockParsed.hostname, os.hostname() || 'unknown');
+  assert.ok(!Number.isNaN(Date.parse(lockParsed.acquiredAt)));
+  assert.equal(lockParsed.lockPath, lease.lockPath);
+
+  // Concurrent acquisition fails with LocalDataLeaseConflictError and leaves lock intact
+  let conflict: unknown;
+  try {
+    await acquireLocalDataLease(dataRoot);
+    assert.fail('expected acquireLocalDataLease to reject on EEXIST');
+  } catch (error) {
+    conflict = error;
+  }
+  assert.ok(conflict instanceof LocalDataLeaseConflictError);
+  assert.equal(conflict.code, 'EEXIST');
+  assert.equal(conflict.diagnostics.code, 'EEXIST');
+  assert.equal(conflict.diagnostics.lockPath, lease.lockPath);
+  assert.equal(conflict.diagnostics.pid, process.pid);
+  assert.equal(conflict.diagnostics.hostname, os.hostname() || 'unknown');
+  assert.equal(conflict.diagnostics.acquiredAt, lockParsed.acquiredAt);
+  assert.equal(conflict.diagnostics.status, 'parsed-json');
+  assert.match(conflict.message, new RegExp(`pid=${process.pid}`));
+  assert.match(conflict.message, /active or has a stale lease/);
+  assert.equal(await readFile(lease.lockPath, 'utf8'), lockRaw, 'conflict must never steal or alter lock file');
+
+  await lease.release();
+
+  // Legacy numeric PID lock file diagnostic (read-only, untouched)
+  await writeFile(lease.lockPath, '98765\n', { mode: 0o600 });
+  const legacyDiag = inspectLocalDataLeaseLockFile(lease.lockPath);
+  assert.equal(legacyDiag.status, 'legacy-pid');
+  assert.equal(legacyDiag.pid, 98765);
+  assert.equal(legacyDiag.hostname, null);
+  assert.equal(legacyDiag.acquiredAt, null);
+  await assert.rejects(acquireLocalDataLease(dataRoot), (err: unknown) =>
+    err instanceof LocalDataLeaseConflictError && err.diagnostics.pid === 98765 && err.diagnostics.status === 'legacy-pid',
+  );
+  assert.equal(await readFile(lease.lockPath, 'utf8'), '98765\n');
+  await rm(lease.lockPath);
+
+  // Symlinked lock path is refused without following target
+  const decoyTarget = path.join(root, 'decoy.txt');
+  await writeFile(decoyTarget, JSON.stringify({ pid: 42, hostname: 'decoy', acquiredAt: new Date().toISOString() }));
+  await symlink(decoyTarget, lease.lockPath);
+  await assert.rejects(acquireLocalDataLease(dataRoot), (err: unknown) =>
+    err instanceof LocalDataLeaseConflictError &&
+    err.diagnostics.status === 'symlink-or-nonregular' &&
+    err.diagnostics.pid === null,
+  );
+  await rm(lease.lockPath);
+});
+
+test('FW-06-003: backup manifests enforce strict schemas and restore preserves no-overwrite semantics', async (t) => {
+  const validUuid = randomUUID();
+  const validTimestamp = new Date().toISOString();
+  assert.equal(
+    BackupManifestSchema.safeParse({
+      schemaVersion: 2,
+      format: 'folioweave-local-backup-v1',
+      backupId: validUuid,
+      createdAt: validTimestamp,
+      fileCount: 1,
+      totalBytes: 10,
+      files: [{ path: 'workspace-v1.json', sha256: SHA_A, sizeBytes: 10 }],
+    }).success,
+    false,
+  );
+  assert.equal(
+    ApplicationManifestSchema.safeParse({
+      schemaVersion: 1,
+      format: 'folioweave-application-backup-v1',
+      backupId: validUuid,
+      createdAt: validTimestamp,
+      fileCount: 1,
+      totalBytes: 10,
+      stores: APP_DISPOSITIONS,
+      files: [{ path: 'projects-v1/workspace-v1.json', sha256: SHA_A, sizeBytes: 10 }],
+      unexpectedExtra: true,
+    }).success,
+    false,
+  );
+
+  const root = await mkdtemp(path.join(os.tmpdir(), 'fw-backup-hardening-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const backupPath = path.join(root, 'backup');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Hardening', publicationTitle: 'Test' });
+  await repository.ingestBuffer(project.projectId, 'doc.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  await createLocalBackup(sourceRoot, backupPath);
+
+  // Existing empty directory must NEVER be overwritten by restoreLocalBackup
+  const existingEmptyDir = path.join(root, 'existing-empty');
+  await mkdir(existingEmptyDir, { mode: 0o700 });
+  await assert.rejects(restoreLocalBackup(backupPath, existingEmptyDir), /exist/i);
+  assert.ok((await lstat(existingEmptyDir)).isDirectory());
+
+  // Existing regular file must NEVER be overwritten by restoreLocalBackup
+  const existingFile = path.join(root, 'existing-file');
+  await writeFile(existingFile, 'preserve-me', { mode: 0o600 });
+  await assert.rejects(restoreLocalBackup(backupPath, existingFile), /exist/i);
+  assert.equal(await readFile(existingFile, 'utf8'), 'preserve-me');
+
+  // Application backup refuses directory path entries masquerading in manifest.files
+  const dataRoot = path.join(root, 'app-data');
+  const appBundle = path.join(root, 'app-bundle');
+  await mkdir(dataRoot, { mode: 0o700 });
+  const appRepo = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  await appRepo.ensureInitialized();
+  await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
+  await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+  await createApplicationBackup(dataRoot, appBundle);
+
+  const manifestPath = path.join(appBundle, 'application-backup-manifest-v1.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+    fileCount: number;
+    totalBytes: number;
+    files: Array<{ path: string; sha256: string; sizeBytes: number }>;
+  };
+  manifest.files.push({ path: 'projects-v1', sha256: createHash('sha256').update('').digest('hex'), sizeBytes: 0 });
+  manifest.fileCount = manifest.files.length;
+  await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+  await chmod(manifestPath, 0o600);
+  await assert.rejects(restoreApplicationBackup(appBundle, path.join(root, 'app-restored')), /unsupported store path/i);
+});
+
+// ---------------------------------------------------------------------------
+// 3. Origin & AI Consent Hardening (FW-06-006)
+// ---------------------------------------------------------------------------
+
+test('FW-06-006: isSafeLocalMutationRequest rejects spoofed multi-headers, non-loopback hosts, DNS rebinding aliases, and bad Referer', () => {
+  // Valid positive cases
+  assert.equal(isSafeLocalMutationRequest({
+    method: 'POST',
+    host: '127.0.0.1:3000',
+    origin: 'http://127.0.0.1:3000',
+    referer: 'http://127.0.0.1:3000/issue/plan?tab=1',
+    fetchSite: 'same-origin',
+  }), true);
+  // Express 4 style request where req.host strips port, but req.headers.host preserves it
+  assert.equal(isSafeLocalMutationRequest({
+    method: 'POST',
+    host: '127.0.0.1',
+    headers: {
+      host: '127.0.0.1:3000',
+      origin: 'http://127.0.0.1:3000',
+      referer: 'http://127.0.0.1:3000/workbench',
+      'sec-fetch-site': 'same-origin',
+    },
+  }), true);
+  assert.equal(isSafeLocalMutationRequest({ method: 'HEAD', origin: 'https://attacker.example' }), true);
+
+  // Negative: multi-header arrays and comma-separated header spoofing
+  assert.equal(isSafeLocalMutationRequest({
+    method: 'POST',
+    host: ['127.0.0.1:3000', 'attacker.example:3000'],
+    origin: 'http://127.0.0.1:3000',
+  }), false);
+  assert.equal(isSafeLocalMutationRequest({
+    method: 'POST',
+    host: '127.0.0.1:3000',
+    origin: ['http://127.0.0.1:3000', 'https://attacker.example'],
+  }), false);
+  assert.equal(isSafeLocalMutationRequest({
+    method: 'POST',
+    host: '127.0.0.1:3000',
+    origin: 'http://127.0.0.1:3000, https://attacker.example',
+  }), false);
+  assert.equal(isSafeLocalMutationRequest({
+    method: 'POST',
+    host: '127.0.0.1:3000',
+    fetchSite: 'same-origin, cross-site',
+  }), false);
+  assert.equal(isSafeLocalMutationRequest({
+    method: 'POST',
+    headers: {
+      host: '127.0.0.1:3000',
+      Origin: 'http://127.0.0.1:3000',
+      origin: 'https://attacker.example',
+    },
+  }), false);
+
+  // Negative: DNS rebinding / non-loopback / IP alias / missing port / empty headers
+  assert.equal(isSafeLocalMutationRequest({ method: 'POST', host: 'attacker.example:3000' }), false);
+  assert.equal(isSafeLocalMutationRequest({ method: 'POST', host: 'localhost:3000' }), false);
+  assert.equal(isSafeLocalMutationRequest({ method: 'POST', host: '0x7f000001:3000', origin: 'http://0x7f000001:3000' }), false);
+  assert.equal(isSafeLocalMutationRequest({ method: 'POST', host: '127.1:3000', origin: 'http://127.1:3000' }), false);
+  assert.equal(isSafeLocalMutationRequest({ method: 'POST', host: '127.0.0.1:3000', origin: '' }), false);
+  assert.equal(isSafeLocalMutationRequest({ method: 'POST', host: '', origin: 'http://127.0.0.1:3000' }), false);
+  assert.equal(isSafeLocalMutationRequest({ method: 'POST', host: '127.0.0.1:3000', origin: 'null' }), false);
+  assert.equal(isSafeLocalMutationRequest({ method: 'POST', origin: 'http://127.0.0.1:3000' }), false);
+
+  // Negative: Referer validation (external, port mismatch, userinfo, missing host)
+  assert.equal(isSafeLocalMutationRequest({
+    method: 'POST',
+    host: '127.0.0.1:3000',
+    referer: 'https://attacker.example/csrf.html',
+  }), false);
+  assert.equal(isSafeLocalMutationRequest({
+    method: 'POST',
+    host: '127.0.0.1:3000',
+    referer: 'http://127.0.0.1:3001/other-port',
+  }), false);
+  assert.equal(isSafeLocalMutationRequest({
+    method: 'POST',
+    host: '127.0.0.1:3000',
+    referer: 'http://user@127.0.0.1:3000/page',
+  }), false);
+  assert.equal(isSafeLocalMutationRequest({
+    method: 'POST',
+    referer: 'http://127.0.0.1:3000/page',
+  }), false);
+
+  // Negative: invalid method or control characters
+  assert.equal(isSafeLocalMutationRequest({ method: '' }), false);
+  assert.equal(isSafeLocalMutationRequest({ method: 'POST', host: '127.0.0.1:3000\r\nX-Evil: 1' }), false);
+});
+
+test('FW-06-006: AIConsentGrants enforces explicit opt-in, strict scope validation, and bounded single-use lifecycle locally', () => {
+  assert.equal(validateAIConsentOptIn({ confirmed: true, disclosureVersion: AI_CONSENT_DISCLOSURE_VERSION }), true);
+  assert.equal(validateAIConsentOptIn({ confirmed: false, disclosureVersion: AI_CONSENT_DISCLOSURE_VERSION }), false);
+  assert.equal(validateAIConsentOptIn({ confirmed: true, disclosureVersion: 'wrong-version' }), false);
+  assert.equal(validateAIConsentOptIn(null), false);
+
+  let now = 5_000_000;
+  const grants = new AIConsentGrants(() => now);
+
+  assert.throws(
+    () => grants.issue('proj-1', 'art-1', SHA_A, { confirmed: false, disclosureVersion: AI_CONSENT_DISCLOSURE_VERSION }),
+    /AI_DISCLOSURE_CONFIRMATION_REQUIRED/,
+  );
+  assert.throws(
+    () => grants.issue('proj-1', 'art-1', SHA_A, { confirmed: true, disclosureVersion: 'legacy-v0' }),
+    /AI_DISCLOSURE_CONFIRMATION_REQUIRED/,
+  );
+  assert.throws(() => grants.issue('', 'art-1', SHA_A), /INVALID_AI_CONSENT_SCOPE/);
+  assert.throws(() => grants.issue('proj-1', 'art with spaces', SHA_A), /INVALID_AI_CONSENT_SCOPE/);
+  assert.throws(() => grants.issue('proj-1', 'art-1', 'not-a-sha256'), /INVALID_AI_CONSENT_SCOPE/);
+
+  const t1 = grants.issue('proj-1', 'art-1', SHA_A, { confirmed: true, disclosureVersion: AI_CONSENT_DISCLOSURE_VERSION });
+  const t2 = grants.issue('proj-1', 'art-2', SHA_B);
+  assert.equal(grants.activeGrantCount, 2);
+
+  // Non-string or oversized token fails closed without burning valid grants
+  assert.equal(grants.consume(null as unknown as string, 'proj-1', 'art-1', SHA_A), false);
+  assert.equal(grants.consume('x'.repeat(512), 'proj-1', 'art-1', SHA_A), false);
+  assert.equal(grants.activeGrantCount, 2);
+
+  // Scope mismatch burns t1 fail-closed
+  assert.equal(grants.consume(t1, 'proj-1', 'art-2', SHA_A), false);
+  assert.equal(grants.consume(t1, 'proj-1', 'art-1', SHA_A), false);
+  assert.equal(grants.activeGrantCount, 1);
+
+  // Expiration sweeps remaining grant t2 on lookup/revoke
+  now += AI_CONSENT_TTL_MS;
+  assert.equal(grants.revoke('non-existent'), false);
+  assert.equal(grants.activeGrantCount, 0);
+  assert.equal(grants.consume(t2, 'proj-1', 'art-2', SHA_B), false);
+});
