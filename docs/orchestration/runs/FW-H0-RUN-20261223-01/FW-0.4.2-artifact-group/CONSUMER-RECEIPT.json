@@ -1,0 +1,104 @@
+{
+  "receiptVersion": "1.0.0-draft.2",
+  "contractId": "C:FW-0.4.2>FW-5.3.1",
+  "contractVersion": "1.0.0-draft.1",
+  "contractPath": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/C-FW-0.4.2-FW-5.3.1-v1.json",
+  "serialization": {
+    "encoding": "UTF-8",
+    "format": "JSON",
+    "canonicalization": "UTF-8 bytes exactly as committed; two-space indentation; LF line endings; one final LF; no BOM; object keys in stored order",
+    "digestAlgorithm": "SHA-256",
+    "digestScope": "complete byte sequence of this file, including final LF"
+  },
+  "contractBytes": 8311,
+  "contractSha256": "5fbecb7df7477d5a607775e8a9d2a37e80566c3233344662f56c90a2b9e95a04",
+  "authority": {
+    "governanceReference": "PR #73 pinned ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "decisionReference": "EXCHANGE-0024 RUL-114–116",
+    "state": "PROPOSED_FOR_CRITIC_REVIEW",
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-5.3.1",
+    "productBaseline": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f"
+  },
+  "generation": {
+    "worktree": "/Users/yusuf/Repos/FolioWeave-Orchestration-Lab/FW-H0-RUN-20261223-01/fw-0.4.2-artifact-group",
+    "branch": "fw/v2/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group",
+    "productBaseline": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
+    "contractCommit": "bea7a2fed4edd39680982ff3dddc88341f500c82",
+    "contractTree": "5b24dc78e5caab13d4f69c7d670592b60e0e4687"
+  },
+  "consumerReceipt": {
+    "task": "FW-5.3.1",
+    "consumedContractSha256": "5fbecb7df7477d5a607775e8a9d2a37e80566c3233344662f56c90a2b9e95a04",
+    "state": "BLOCKED_PENDING_CRITIC_ACCEPTANCE_AND_REPORT_ORPHAN_IMPLEMENTATION",
+    "disposition": "CONTRACT_DRAFT_BOUND_TO_EXACT_DIGEST; CONTRACT GATE NOT RELEASED"
+  },
+  "execution": {
+    "runtime": "Bun 1.4.0 at /Users/yusuf/.bun/bin/bun",
+    "installCommand": "/Users/yusuf/.bun/bin/bun install --frozen-lockfile --ignore-scripts",
+    "installExitCode": 0,
+    "installResult": "263 packages installed; no lifecycle scripts requested; no tracked lockfile change",
+    "testCommand": "/Users/yusuf/.bun/bin/bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+    "testExitCode": 0,
+    "testSummary": "10 pass, 0 fail, 10 tests across one task-local test file",
+    "cases": [
+      {
+        "id": "AC01",
+        "result": "PASS_CURRENT_IMPLEMENTATION"
+      },
+      {
+        "id": "AC02",
+        "result": "PASS_CURRENT_IMPLEMENTATION"
+      },
+      {
+        "id": "AC03",
+        "result": "PASS_CURRENT_IMPLEMENTATION"
+      },
+      {
+        "id": "AC04",
+        "result": "PASS_CURRENT_IMPLEMENTATION"
+      },
+      {
+        "id": "AC05",
+        "result": "PASS_CURRENT_IMPLEMENTATION"
+      },
+      {
+        "id": "AC06",
+        "result": "PASS_CURRENT_IMPLEMENTATION"
+      },
+      {
+        "id": "AC07",
+        "result": "PASS_CHARACTERIZATION_EXPECTED_REPORT_ORPHAN_GAP"
+      },
+      {
+        "id": "AC08",
+        "result": "PASS_STATIC_COMPATIBILITY_SHAPE_ONLY"
+      },
+      {
+        "id": "AC09",
+        "result": "PASS_CHARACTERIZATION_EXPECTED_REPORT_ORPHAN_GAP"
+      },
+      {
+        "id": "AC10",
+        "result": "PASS_CURRENT_IMPLEMENTATION"
+      }
+    ]
+  },
+  "inputs": {
+    "lockfileSha256": "652c7df732a1ae9874eaaa39ddebbddff4ebca86744150f700b505a546b85dc0",
+    "dependencyTree": "local task worktree node_modules created by the authorized install"
+  },
+  "interpretation": {
+    "AC01_AC06": "Observed current implementation passes these scoped behavior checks.",
+    "AC07_AC09": "Pass as characterization tests only: current implementation omits report orphans from orphanFileIds; these do not satisfy the desired report-orphan behavior.",
+    "AC08": "Passes only result-shape and consumer-source predicate check; it does not execute full restoreApplicationBackup semantics.",
+    "AC10": "Observed non-destructive audit behavior for valid, corrupt and orphan report bytes."
+  },
+  "limitations": [
+    "This is a draft proposed contract, not independent Critic acceptance or Co-Owner release.",
+    "No production code was changed. The named test file is task-local under docs and runs against current production LocalArtifactStore.",
+    "AC08 does not construct and execute a complete application restore fixture.",
+    "Report orphan enumeration is currently absent; FW-5.3.1 must add it compatibly before this edge can pass.",
+    "Historical prior-candidate Critic results were not substituted for this current run."
+  ]
+}
