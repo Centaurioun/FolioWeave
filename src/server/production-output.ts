@@ -10,6 +10,13 @@ import {
   VersionedIssuePlanSchema,
 } from '../../packages/contracts/src/index.ts';
 import { buildArticleEditorialLedger } from '../../packages/docx-core/src/index.ts';
+import {
+  buildOfflineProofBundle,
+  evaluatePrintVisualPreflight,
+  HumanEditorialReviewRecord,
+  OfflineProofBundle,
+  PrintVisualPreflightInput,
+} from '../../packages/renderer-contracts/src/index.ts';
 
 const sha256 = (bytes: Buffer): string => crypto.createHash('sha256').update(bytes).digest('hex');
 const safeArticleKey = (articleId: string): string => sha256(Buffer.from(articleId, 'utf8')).slice(0, 20);
@@ -225,4 +232,93 @@ export async function buildIssueProductionOutput(input: IssueProductionOutputInp
     warnings: [...new Set(warnings)],
     provenance,
   };
+}
+
+export interface ProductionOfflineProofBundleOptions {
+  bundleId: string;
+  sourceLayoutBytes: Buffer;
+  reportBytes?: Buffer;
+  preflightInput?: PrintVisualPreflightInput;
+  humanReview?: HumanEditorialReviewRecord | null;
+  createdAt?: string;
+}
+
+/**
+ * Wraps a structural IssueProductionOutput into a sealed, self-contained OfflineProofBundle.
+ * Always classifies the output honestly as `approximate-structural-idml` with
+ * `nativeLayoutVerified: false` and honest NOT_TESTED preflight defaults when native binaries are absent.
+ */
+export function buildProductionOfflineProofBundle(
+  output: IssueProductionOutput,
+  options: ProductionOfflineProofBundleOptions,
+): { bundle: OfflineProofBundle; artifacts: Map<string, Buffer> } {
+  const sourceSha = sha256(options.sourceLayoutBytes);
+  if (sourceSha !== output.provenance.sourceLayoutSha256) {
+    throw new Error('Source layout bytes do not match production output provenance SHA-256');
+  }
+
+  const preflight = evaluatePrintVisualPreflight(
+    options.preflightInput ?? {
+      assertedPrintReady: false,
+      nativePdfBinaryAvailable: false,
+      nativeFontBinariesAvailable: false,
+    },
+  );
+
+  const reportBytes =
+    options.reportBytes ??
+    Buffer.from(
+      JSON.stringify(
+        {
+          format: 'folioweave-production-provenance-report',
+          provenance: output.provenance,
+          warnings: output.warnings,
+          preflightOverallStatus: preflight.overallStatus,
+          nativeLayoutVerified: false,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+  const artifactSpecs = [
+    {
+      role: 'source' as const,
+      path: 'sources/layout.idml',
+      mediaType: 'application/vnd.adobe.indesign-idml-package',
+      bytes: options.sourceLayoutBytes,
+    },
+    {
+      role: 'derivative' as const,
+      path: `derivatives/${output.fileName}`,
+      mediaType: output.contentType,
+      bytes: output.bytes,
+    },
+    {
+      role: 'report' as const,
+      path: 'reports/production-provenance.json',
+      mediaType: 'application/json',
+      bytes: reportBytes,
+    },
+  ];
+
+  const bundle = buildOfflineProofBundle({
+    bundleId: options.bundleId,
+    createdAt: options.createdAt,
+    projectId: output.provenance.projectId,
+    proofKind: 'approximate-structural-idml',
+    rendererId: 'folioweave-structural-production-packager',
+    rendererKind: 'structural',
+    nativeLayoutVerified: false,
+    artifacts: artifactSpecs,
+    preflight,
+    humanReview: options.humanReview ?? null,
+  });
+
+  const artifacts = new Map<string, Buffer>();
+  for (const spec of artifactSpecs) {
+    artifacts.set(spec.path, spec.bytes);
+  }
+  return { bundle, artifacts };
 }
