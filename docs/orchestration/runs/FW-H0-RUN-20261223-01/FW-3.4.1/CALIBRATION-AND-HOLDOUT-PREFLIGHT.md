@@ -1,8 +1,8 @@
 # FW-3.4.1 — Design DNA Calibration, Drift Sensitivity & Holdout Preflight
 
-**Milestone:** Milestone D Wave 3 (`FW-3.4.1`, `FW-3.4.2`, `FW-3.5.1`, `FW-3.6.1`)  
-**Work Item References:** `FW-03-002` (Drift-Threshold Sensitivity), `FW-03-003` (Structural-vs-Native Geometry Tolerance Manifest)  
-**Upstream Contract Edges:** `C:FW-0.4.2>FW-3.1.1`, `C:FW-0.4.2>FW-3.3.1`  
+**Milestone:** Milestone D Wave 3 (`FW-3.4.1`, `FW-3.4.2`, `FW-3.5.1`, `FW-3.6.1`)
+**Work Item References:** `FW-03-002` (Drift-Threshold Sensitivity), `FW-03-003` (Structural-vs-Native Geometry Tolerance Manifest)
+**Upstream Contract Edges:** `C:FW-0.4.2>FW-3.1.1`, `C:FW-0.4.2>FW-3.3.1`
 **Implementing Surfaces:**
 - `packages/design-dna/src/calibration/drift-sensitivity.ts`
 - `packages/design-dna/src/calibration/tolerance-manifest.ts`

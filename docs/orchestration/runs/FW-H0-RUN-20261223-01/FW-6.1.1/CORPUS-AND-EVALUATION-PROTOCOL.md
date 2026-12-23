@@ -1,7 +1,7 @@
 # FW-6.1.1 — Production Corpus Admission & Evaluation Protocol
 
-**Milestone:** Milestone G (`FW-6.1.1` — Production corpus and protocol)  
-**Contract Edge:** `C:FW-0.4.2>FW-6.1.1` (`QUALIFIED_CONTRACT_FROZEN`, `schemaFingerprint: 5cd7f0eb1adde5654d9272cc7241c69c70f15513deb75df44912cbb9137febc7`)  
+**Milestone:** Milestone G (`FW-6.1.1` — Production corpus and protocol)
+**Contract Edge:** `C:FW-0.4.2>FW-6.1.1` (`QUALIFIED_CONTRACT_FROZEN`, `schemaFingerprint: 5cd7f0eb1adde5654d9272cc7241c69c70f15513deb75df44912cbb9137febc7`)
 **Scope:** Corpus admission schema, Owner-held real-archive resource specification, private-vs-synthetic partition isolation, and canonical baseline evaluation harness separating synthetic readiness from real-corpus qualification.
 
 ---

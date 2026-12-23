@@ -1,7 +1,7 @@
 # Print, Visual, PDF/UA, CMYK & Font EULA (`fsType`) Preflight Contract
 
-**Run ID:** `FW-H0-RUN-20261223-01`  
-**Work Items:** `FW-5.4.1`, `FW-5.4.2` (`FW-05-003`, `FW-05-004`, `FW-05-005`, `FW-08-003`)  
+**Run ID:** `FW-H0-RUN-20261223-01`
+**Work Items:** `FW-5.4.1`, `FW-5.4.2` (`FW-05-003`, `FW-05-004`, `FW-05-005`, `FW-08-003`)
 **Implementation:** `packages/renderer-contracts/src/offline-proof-bundle.ts` (`evaluatePrintVisualPreflight`)
 
 ## 1. Core Honesty Invariant

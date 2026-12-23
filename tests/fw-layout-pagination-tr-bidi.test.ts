@@ -8,16 +8,20 @@ import {
   type VersionedIssuePlan,
 } from '../packages/contracts/src/index.ts';
 import {
-  auditTurkishTypography,
-  computeLayoutConstraintHash,
-  detectUnicodeScriptsAndDirection,
-  LayoutConstraintContractSchema,
   OfflineHeuristicPageFitAdapter,
   recommendArchetypes,
+} from '../packages/issue-planner/src/index.ts';
+import {
+  computeLayoutConstraintHash,
+  LayoutConstraintContractSchema,
+  verifyLayoutConstraintContractIntegrity,
+} from '../packages/issue-planner/src/layout-constraint-contract.ts';
+import {
+  auditTurkishTypography,
+  detectUnicodeScriptsAndDirection,
   toTurkishLowerCase,
   toTurkishUpperCase,
-  verifyLayoutConstraintContractIntegrity,
-} from '../packages/issue-planner/src/index.ts';
+} from '../packages/issue-planner/src/script-typography-checks.ts';
 import {
   guardActiveStoryBinding,
   guardPaginationPlanProposal,
