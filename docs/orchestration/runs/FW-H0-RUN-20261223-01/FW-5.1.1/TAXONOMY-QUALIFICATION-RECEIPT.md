@@ -5,7 +5,7 @@
 **Governance:** FolioWeave Throughput-First Orchestration v2 proposal, catalog at `ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f` (tree `e4646b76735e373e04616b8d93b577a0cd86c105`), task state `PROPOSED`; Co-Owner RUL-083 authorized bounded read-only qualification, with no schema or QC implementation.  
 **Product baseline:** `ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f` (tree `22e5184b7b4050c44fa3399fd584ad46e877cb4e`), merge commit for PR #77.  
 **Catalog exit:** “structural/native/visual/print classifications and severity policy”.  
-**Receipt status:** Static qualification only; independent Critic disposition pending.
+**Receipt status:** Static taxonomy deliverable accepted by Co-Owner under EXCHANGE-0022 / RUL-104; dependency-qualified H3 task acceptance remains pending under RUL-105.
 
 ## Scope and evidence class
 
@@ -55,8 +55,12 @@ Request independent review of whether this static evidence sufficiently qualifie
 - No tests, build, application, browser, print pipeline, or native InDesign host were run.
 - No visual or print outcome was observed.
 - No cross-schema severity conversion was found or proposed as an implementation.
-- The receipt is based on static inspection of the cited baseline and is not a formal acceptance or product certification.
+- The receipt is based on static inspection of the cited baseline; Co-Owner acceptance applies only to the static design scope and is not runtime validation, product certification, or dependency-qualified H3 task acceptance.
 
 ## Independent Critic disposition
 
 **Disposition: PASS for static qualification** by the independent `/root/fw042_critic` review agent on this receipt at product baseline `ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f` / tree `22e5184b7b4050c44fa3399fd584ad46e877cb4e`. The Critic found no actionable discrepancy and confirmed the classifications, severity separation, evidence limits, unresolved cross-schema mapping, and dependency obligations were stated accurately. This disposition is not empirical policy validation or Co-Owner acceptance. The Critic ran no tests, build, native application, visual, or print checks.
+
+## Co-Owner disposition
+
+Under EXCHANGE-0022, the Co-Owner independently inspected candidate `06828f3cdbef32b210d4a8a8e83569f624640b3a` and accepted the taxonomy and severity-policy deliverable at its static architectural design scope (RUL-104). Full dependency-qualified H3 task acceptance remains pending reconciliation of applicable FW-0.4.2 and FW-4.1.2 CONTRACT inputs (RUL-105). No further broad taxonomy investigation is requested; close only the unresolved dependency predicates.
