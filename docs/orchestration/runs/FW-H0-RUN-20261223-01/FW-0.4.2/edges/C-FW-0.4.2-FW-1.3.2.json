@@ -1,0 +1,186 @@
+{
+  "schemaDescriptorVersion": "1.0.0",
+  "contractId": "C:FW-0.4.2>FW-1.3.2",
+  "contractVersion": "1.0.0",
+  "status": "QUALIFIED_CONTRACT_FROZEN",
+  "milestoneUnlock": "Milestone A (FW-1.3.2 Approval consumption lifecycle)",
+  "canonicalization": {
+    "algorithm": "recursive-sorted-keys-compact-json-utf8",
+    "digestAlgorithm": "sha256",
+    "fingerprintScope": "descriptor-excluding-schemaFingerprint-and-receipts"
+  },
+  "authority": {
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-1.3.2",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "baselineTree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "catalogCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "catalogBlob": "4b3198db82134bd52ecb6a82852c67a923fc024d",
+    "priorQualificationRef": "origin/pr-76 (cdfb5d7c83209e6b13668187af0a55471b3d8d83)"
+  },
+  "producer": {
+    "task": "FW-0.4.2",
+    "surfaces": [
+      {
+        "path": "src/server/approval-store.ts",
+        "symbols": [
+          "LocalApprovalStore",
+          "ApprovalScope",
+          "ApprovalRecord",
+          "ConsumedLineageApprovalExpectation"
+        ],
+        "role": "Approval creation, verification, revocation, and single-use consumption store"
+      },
+      {
+        "path": "packages/contracts/src/index.ts",
+        "symbols": [
+          "IdmlInddLineageApprovalScopeSchema",
+          "IdmlInddLineageRecordSchema",
+          "NativeJobRecordSchema",
+          "NativeJobEventSchema"
+        ],
+        "role": "Durable job and consumed-lineage approval schemas"
+      },
+      {
+        "path": "packages/native-bridge/src/idml-indd-lineage.ts",
+        "symbols": [
+          "idmlInddLineageScopeDigest",
+          "idmlInddLineageApprovalScopeDigest",
+          "evaluateIdmlInddLineage"
+        ],
+        "role": "Lineage approval scope digest and timestamp/integrity verifier"
+      }
+    ]
+  },
+  "consumer": {
+    "task": "FW-1.3.2",
+    "title": "Approval consumption lifecycle",
+    "scope": "native-security",
+    "exit": "identity, replay, revocation, job ownership and atomicity regressions",
+    "surfaces": [
+      {
+        "path": "src/server/native-job-store.ts",
+        "symbols": [
+          "NativeJobStore"
+        ],
+        "role": "Consumed approval lineage binding and idempotent job journal"
+      },
+      {
+        "path": "packages/native-bridge/src/target-resolver.ts",
+        "symbols": [
+          "resolveNativeTarget",
+          "consumeTrustedResolvedNativeTarget"
+        ],
+        "role": "One-time target capability consumption"
+      }
+    ]
+  },
+  "sourceSchemas": [
+    {
+      "path": "src/server/approval-store.ts",
+      "symbol": "LocalApprovalStore (ApprovalFile v1)",
+      "kind": "function-boundary",
+      "schemaVersion": 1,
+      "requiredFields": [
+        "approvalId",
+        "scope",
+        "actorId",
+        "createdAt",
+        "expiresAt",
+        "revokedAt",
+        "consumedAt"
+      ],
+      "optionalFields": [
+        "scope.idmlInddLineageScopeDigest"
+      ],
+      "invariants": [
+        "Persisted envelope requires exact schemaVersion: 1 and records array.",
+        "consume() validates actorId, exact scope equality, not revoked, not already consumed, and not expired.",
+        "After-rename persistence failure poisons the store instance (APPROVAL_STORE_UNCERTAIN_STATE).",
+        "Note: FW-1.3.1 preflight receipt ownership remains with sibling worker FW-1.3.1/*."
+      ],
+      "versionPolicy": "Strict schemaVersion: 1 envelope; unsupported versions fail closed on load()."
+    },
+    {
+      "path": "packages/contracts/src/index.ts",
+      "symbol": "IdmlInddLineageRecordSchema & IdmlInddLineageApprovalScopeSchema",
+      "kind": "zod",
+      "schemaVersion": 1,
+      "requiredFields": [
+        "schemaVersion",
+        "classification",
+        "jobId",
+        "scope",
+        "approval",
+        "startedAt",
+        "hostObservation",
+        "integrity",
+        "output"
+      ],
+      "optionalFields": [],
+      "invariants": [
+        "classification === \"idml-to-indd-lineage-host-reported-untrusted-v1\".",
+        "idmlInddLineageScopeDigest(scope) must equal approval.scopeDigest.",
+        "Monotonic timestamps: approvedAt <= consumedAt <= startedAt <= openedAt <= saveObservedAt < expiresAt <= now.",
+        "Source and materialized IDML bytes/device/inode must remain invariant; output .indd must not pre-exist."
+      ],
+      "versionPolicy": "Strict schemaVersion: 1 literal."
+    }
+  ],
+  "compatibilityRules": {
+    "positiveInvariants": [
+      "LocalApprovalStore create -> verify -> consume succeeds once for matching actor and exact scope, then sets consumedAt.",
+      "LocalApprovalStore persists records atomically and survives reload across store instances.",
+      "evaluateIdmlInddLineage returns valid-untrusted-lineage with nativeProofAllowed: false and liveMutationAllowed: false on consistent record."
+    ],
+    "negativeCases": [
+      "Second consume() (replay) rejects after first consumption.",
+      "Revoked approval, expired approval, actor mismatch, or any scope field drift (sourceSha256, planVersion, capabilities) rejects.",
+      "Persisted approval envelope with schemaVersion: 2 rejects on load().",
+      "evaluateIdmlInddLineage blocks on approval-scope-mismatch, stale-issue-plan, or output-preexisted."
+    ],
+    "failureBehavior": "Fail closed on replay, revocation, expiry, scope/actor drift, stale plan, or uncertain store persistence.",
+    "migrationPolicy": "Strict schemaVersion: 1; no migration path."
+  },
+  "compatibilityTestIds": [
+    "FW-1.3.2-approval-single-use-replay-revoke",
+    "FW-1.3.2-approval-store-version-reject",
+    "FW-1.3.2-lineage-approval-digest-binding"
+  ],
+  "existingTests": [
+    "tests/server-approval.test.ts",
+    "tests/native-job-store.test.ts",
+    "tests/idml-indd-lineage-approval.test.ts",
+    "tests/idml-indd-lineage-contract.test.ts",
+    "tests/idml-indd-lineage-journal.test.ts"
+  ],
+  "openGaps": [
+    "No atomic multi-store transaction yet joins LocalApprovalStore.consume() with NativeJobStore.create() in server.ts.",
+    "LocalApprovalStore write serialization is single-process only; sibling FW-1.3.1 preflight defines the open preflight boundary."
+  ],
+  "schemaFingerprint": "c6dd56da1e083cc040c6c5c90ad38b045b40898e485132c6d714b41c9cfcdcd1",
+  "producerReceipt": {
+    "receiptKind": "PRODUCER",
+    "producerTask": "FW-0.4.2",
+    "contractId": "C:FW-0.4.2>FW-1.3.2",
+    "contractVersion": "1.0.0",
+    "schemaFingerprint": "c6dd56da1e083cc040c6c5c90ad38b045b40898e485132c6d714b41c9cfcdcd1",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
+  },
+  "consumerReceipt": {
+    "receiptKind": "CONSUMER",
+    "consumerTask": "FW-1.3.2",
+    "contractId": "C:FW-0.4.2>FW-1.3.2",
+    "contractVersion": "1.0.0",
+    "consumedSchemaFingerprint": "c6dd56da1e083cc040c6c5c90ad38b045b40898e485132c6d714b41c9cfcdcd1",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
+    "compatibilityTestIds": [
+      "FW-1.3.2-approval-single-use-replay-revoke",
+      "FW-1.3.2-approval-store-version-reject",
+      "FW-1.3.2-lineage-approval-digest-binding"
+    ],
+    "disposition": "Contract qualified for FW-1.3.2 implementation boundary; sibling FW-1.3.1/* preflight receipt remains independently owned."
+  }
+}

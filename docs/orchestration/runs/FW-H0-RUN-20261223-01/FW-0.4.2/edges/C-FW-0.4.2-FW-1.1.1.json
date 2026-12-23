@@ -1,0 +1,171 @@
+{
+  "schemaDescriptorVersion": "1.0.0",
+  "contractId": "C:FW-0.4.2>FW-1.1.1",
+  "contractVersion": "1.0.0",
+  "status": "PREFLIGHT_BOUNDARY_REFERENCED",
+  "milestoneUnlock": "Milestone A preflight boundary reference (FW-1.1.1 Native approval threat model preflight)",
+  "canonicalization": {
+    "algorithm": "recursive-sorted-keys-compact-json-utf8",
+    "digestAlgorithm": "sha256",
+    "fingerprintScope": "descriptor-excluding-schemaFingerprint-and-receipts"
+  },
+  "authority": {
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-1.1.1",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "baselineTree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "catalogCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "catalogBlob": "4b3198db82134bd52ecb6a82852c67a923fc024d",
+    "priorQualificationRef": "origin/pr-76 (cdfb5d7c83209e6b13668187af0a55471b3d8d83)"
+  },
+  "producer": {
+    "task": "FW-0.4.2",
+    "surfaces": [
+      {
+        "path": "packages/contracts/src/index.ts",
+        "symbols": [
+          "EditOperationSchema",
+          "validateStoryTarget",
+          "NativeTargetSchema",
+          "NativeInspectionRequestSchema",
+          "IdmlInddLineageApprovalScopeSchema"
+        ],
+        "role": "Canonical target, operation, and lineage approval schemas"
+      },
+      {
+        "path": "src/server/approval-store.ts",
+        "symbols": [
+          "ApprovalScope",
+          "ApprovalRecord",
+          "LocalApprovalStore"
+        ],
+        "role": "Persisted approval record boundary"
+      }
+    ]
+  },
+  "consumer": {
+    "task": "FW-1.1.1",
+    "title": "Preflight: Native approval threat model",
+    "scope": "read-only",
+    "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+    "surfaces": [
+      {
+        "path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.1/PREFLIGHT-RECEIPT.md",
+        "symbols": [
+          "FW-1.1.1 preflight receipt (origin/fw/v2/FW-H0-RUN-20261223-01/FW-1.1.1-preflight)"
+        ],
+        "role": "Read-only preflight evidence and proposed FW-1.1.2 cases"
+      },
+      {
+        "path": "packages/native-bridge/src/target-resolver.ts",
+        "symbols": [
+          "resolveNativeTarget",
+          "TrustedTargetEvidence"
+        ],
+        "role": "Target resolution trust boundary"
+      }
+    ]
+  },
+  "sourceSchemas": [
+    {
+      "path": "src/server/approval-store.ts",
+      "symbol": "ApprovalScope & ApprovalRecord",
+      "kind": "typescript-interface",
+      "schemaVersion": 1,
+      "requiredFields": [
+        "projectId",
+        "documentId",
+        "sourceSha256",
+        "documentFingerprint",
+        "operationDigest",
+        "planId",
+        "planVersion",
+        "capabilities"
+      ],
+      "optionalFields": [
+        "idmlInddLineageScopeDigest"
+      ],
+      "invariants": [
+        "Exact keys enforced by hand-written validateScope/validateRecord.",
+        "Actor authentication is external to LocalApprovalStore (derived from LocalPairing session).",
+        "Approval verifies actor, exact scope, non-expired, non-revoked, and unconsumed."
+      ],
+      "versionPolicy": "Persisted ApprovalFile schemaVersion: 1; ApprovalScope has no inline schemaVersion field."
+    },
+    {
+      "path": "packages/contracts/src/index.ts",
+      "symbol": "EditOperationSchema & validateStoryTarget",
+      "kind": "zod",
+      "schemaVersion": "1.0.0",
+      "requiredFields": [
+        "schemaVersion",
+        "operationId",
+        "documentFingerprint",
+        "operation",
+        "target",
+        "preconditions",
+        "preserve",
+        "requiresApproval"
+      ],
+      "optionalFields": [
+        "sourceArticleId",
+        "bindingState"
+      ],
+      "invariants": [
+        "schemaVersion must equal \"1.0.0\".",
+        "Self=\"uc29\" orphan stories, master-only stories, hidden stories, and unsupported stories fail closed.",
+        "replace_story_content and assign_article_to_layout require bindingState === \"confirmed\"."
+      ],
+      "versionPolicy": "Strict SCHEMA_VERSION = \"1.0.0\"."
+    }
+  ],
+  "compatibilityRules": {
+    "positiveInvariants": [
+      "Pre-existing FW-1.1.1 preflight boundary reference preserved; identifies pairing, approval, job, and target surfaces.",
+      "validateStoryTarget validates schemaVersion \"1.0.0\", fingerprint match, active story, confirmed binding, and server approval."
+    ],
+    "negativeCases": [
+      "Orphan story, master-only story, hidden story, or unconfirmed binding fails validateStoryTarget.",
+      "ApprovalScope mismatch, expiry, revocation, or missing actor fails LocalApprovalStore checks."
+    ],
+    "failureBehavior": "Read-only preflight boundary; no native mutation enabled (nativeMutationEnabled: false).",
+    "migrationPolicy": "Strict v1 approval envelope and 1.0.0 EditOperation; no migration."
+  },
+  "compatibilityTestIds": [
+    "FW-1.1.1-story-target-orphan-master-guards",
+    "FW-1.1.1-approval-scope-strict-keys"
+  ],
+  "existingTests": [
+    "tests/approval-gates.test.ts",
+    "tests/server-approval.test.ts",
+    "tests/native-targeting.test.ts"
+  ],
+  "openGaps": [
+    "No production caller of LocalApprovalStore.consume() exists in server.ts at baseline.",
+    "FW-1.1.2 contract receipt ownership belongs to sibling worker FW-1.1.2/*."
+  ],
+  "schemaFingerprint": "2cce2b65d10a9d3821f6ce1f837db1b94845c61baeab5f20f932bfe83e8534fd",
+  "producerReceipt": {
+    "receiptKind": "PRODUCER",
+    "producerTask": "FW-0.4.2",
+    "contractId": "C:FW-0.4.2>FW-1.1.1",
+    "contractVersion": "1.0.0",
+    "schemaFingerprint": "2cce2b65d10a9d3821f6ce1f837db1b94845c61baeab5f20f932bfe83e8534fd",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
+  },
+  "consumerReceipt": {
+    "receiptKind": "CONSUMER",
+    "consumerTask": "FW-1.1.1",
+    "contractId": "C:FW-0.4.2>FW-1.1.1",
+    "contractVersion": "1.0.0",
+    "consumedSchemaFingerprint": "2cce2b65d10a9d3821f6ce1f837db1b94845c61baeab5f20f932bfe83e8534fd",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
+    "compatibilityTestIds": [
+      "FW-1.1.1-story-target-orphan-master-guards",
+      "FW-1.1.1-approval-scope-strict-keys"
+    ],
+    "disposition": "Preflight boundary referenced and anchored; successor C:FW-0.4.2>FW-1.1.2 remains owned by sibling worker FW-1.1.2."
+  }
+}

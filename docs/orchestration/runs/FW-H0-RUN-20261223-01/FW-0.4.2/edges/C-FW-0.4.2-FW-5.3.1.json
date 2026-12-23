@@ -1,0 +1,167 @@
+{
+  "schemaDescriptorVersion": "1.0.0",
+  "contractId": "C:FW-0.4.2>FW-5.3.1",
+  "contractVersion": "1.0.0-draft.2",
+  "status": "QUALIFIED_CONTRACT_PRESERVED_PR83_WITH_MAIN_AC08",
+  "milestoneUnlock": "Milestone F (FW-5.3.1 Artifact manifest and audit — preserves PR #83 v1.0.0-draft.2 + Alternative B)",
+  "canonicalization": {
+    "algorithm": "recursive-sorted-keys-compact-json-utf8",
+    "digestAlgorithm": "sha256",
+    "fingerprintScope": "descriptor-excluding-schemaFingerprint-and-receipts"
+  },
+  "authority": {
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-5.3.1",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "baselineTree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "catalogCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "catalogBlob": "4b3198db82134bd52ecb6a82852c67a923fc024d",
+    "priorQualificationRef": "origin/pr-76 (cdfb5d7c83209e6b13668187af0a55471b3d8d83)",
+    "preservedArtifacts": {
+      "pr83Ref": "origin/pr-83 (815098b5acb6832c773215e5859b18d5bb858bc5)",
+      "pr83GenerationCommit": "accea427d91b1b2d02eac293632c9ec744d8373a",
+      "contractV1Draft2Path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/C-FW-0.4.2-FW-5.3.1-v1.0.0-draft.2.json",
+      "contractV1Draft2Sha256": "646d49943c18b1a2524ce167ce6caf335d87b94a2105496ab9cb3b3ed90e00ce",
+      "contractV1Draft2Bytes": 14433,
+      "alternativeBPolicyPath": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/ALTERNATIVE-B-ARTIFACT-INTEGRITY-POLICY-v1.0.0-draft.1.json",
+      "alternativeBPolicySha256": "8780d3648ba0fe9ef7bb50e6f85133f49e474b9cd6ffaf109459506920f7b576",
+      "alternativeBPolicyBytes": 6238
+    }
+  },
+  "producer": {
+    "task": "FW-0.4.2",
+    "surfaces": [
+      {
+        "path": "packages/contracts/src/index.ts",
+        "symbols": [
+          "NativeArtifactMetadataSchema",
+          "NativeArtifactMetadata"
+        ],
+        "role": "Strict v1 artifact metadata schema"
+      },
+      {
+        "path": "src/server/artifact-store.ts",
+        "symbols": [
+          "LocalArtifactStore",
+          "putSource",
+          "putDerivative",
+          "putReport",
+          "audit",
+          "read",
+          "load",
+          "list"
+        ],
+        "role": "Atomic manifest v1 and managed blob store"
+      }
+    ]
+  },
+  "consumer": {
+    "task": "FW-5.3.1",
+    "title": "Artifact manifest and audit",
+    "scope": "qc-artifacts",
+    "exit": "hash/provenance/reviewer records with tamper-negative tests",
+    "surfaces": [
+      {
+        "path": "src/server/local-backup.ts",
+        "symbols": [
+          "restoreApplicationBackup"
+        ],
+        "role": "Rejects restore if missingArtifactIds, corruptArtifactIds, or orphanFileIds is nonempty"
+      },
+      {
+        "path": "packages/native-bridge/src/target-resolver.ts",
+        "symbols": [
+          "resolveNativeTarget"
+        ],
+        "role": "Artifact metadata/hash verification consumer"
+      }
+    ]
+  },
+  "sourceSchemas": [
+    {
+      "path": "packages/contracts/src/index.ts",
+      "symbol": "NativeArtifactMetadataSchema",
+      "kind": "zod",
+      "schemaVersion": 1,
+      "requiredFields": [
+        "schemaVersion",
+        "artifactId",
+        "kind",
+        "sha256",
+        "sizeBytes",
+        "createdAt",
+        "projectId",
+        "validationStatus",
+        "cleanupEligible"
+      ],
+      "optionalFields": [
+        "sourceArtifactId",
+        "jobId",
+        "cleanupState",
+        "materializations"
+      ],
+      "invariants": [
+        "schemaVersion === 1 literal.",
+        "kind in [\"source\", \"derivative\", \"proof\", \"report\"]; LocalArtifactStore writes source, derivative, report only.",
+        "artifact-manifest-v1.json envelope: { schemaVersion: 1, artifacts: NativeArtifactMetadataSchema[] }.",
+        "audit() returns exactly { orphanFileIds, missingArtifactIds, corruptArtifactIds } (unique, lexicographically sorted).",
+        "Alternative B policy (v1.0.0-draft.1) extends orphanFileIds to managed objects/report/*.blob without adding top-level fields or severity enums."
+      ],
+      "versionPolicy": "Strict schemaVersion: 1 metadata and manifest envelope; preserves PR #83 v1.0.0-draft.2 + Alternative B v1.0.0-draft.1."
+    }
+  ],
+  "compatibilityRules": {
+    "positiveInvariants": [
+      "Preserves PR #83 contract C-FW-0.4.2-FW-5.3.1-v1.0.0-draft.2.json (AC01-AC15) and Alternative B policy v1.0.0-draft.1.",
+      "Valid source/derivative/report artifacts survive store reopen and audit cleanly.",
+      "Audit is strictly read-only and never deletes or mutates objects or manifest."
+    ],
+    "negativeCases": [
+      "Missing referenced report -> missingArtifactIds; tampered report/source -> corruptArtifactIds (never downgraded to orphanFileIds).",
+      "Source, derivative, and report orphans -> sorted orphanFileIds with bytes preserved (PR #87 merged AC08 behavior on main).",
+      "Invalid metadata or schemaVersion: 2 in artifact-manifest-v1.json fails load() closed."
+    ],
+    "failureBehavior": "Fail closed on corrupt/unsupported manifest, digest mismatch, or unsafe identity.",
+    "migrationPolicy": "Strict v1; legacy optional cleanupState/materializations remain parseable."
+  },
+  "compatibilityTestIds": [
+    "FW-5.3.1-pr83-ac01-ac04-report-integrity",
+    "FW-5.3.1-pr83-ac05-ac08-orphan-enumeration",
+    "FW-5.3.1-pr83-ac11-ac15-manifest-strict-immutability"
+  ],
+  "existingTests": [
+    "tests/artifact-store.test.ts",
+    "tests/artifact-manifest-recovery.test.ts",
+    "tests/artifact-cleanup-safety.test.ts",
+    "tests/artifact-proof-classification.test.ts"
+  ],
+  "openGaps": [
+    "kind: proof in NativeArtifactMetadataSchema has no write/objectPath support in LocalArtifactStore (GAP-01).",
+    "Inline structural QC payload emitted by IssueCompositionService.buildQc lacks a shared Zod validator (GAP-02)."
+  ],
+  "schemaFingerprint": "f41eba9ba43ee6fe873d88e96c91bc7c520a1490e6e9b4f825c02c70406e7028",
+  "producerReceipt": {
+    "receiptKind": "PRODUCER",
+    "producerTask": "FW-0.4.2",
+    "contractId": "C:FW-0.4.2>FW-5.3.1",
+    "contractVersion": "1.0.0-draft.2",
+    "schemaFingerprint": "f41eba9ba43ee6fe873d88e96c91bc7c520a1490e6e9b4f825c02c70406e7028",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
+  },
+  "consumerReceipt": {
+    "receiptKind": "CONSUMER",
+    "consumerTask": "FW-5.3.1",
+    "contractId": "C:FW-0.4.2>FW-5.3.1",
+    "contractVersion": "1.0.0-draft.2",
+    "consumedSchemaFingerprint": "f41eba9ba43ee6fe873d88e96c91bc7c520a1490e6e9b4f825c02c70406e7028",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
+    "compatibilityTestIds": [
+      "FW-5.3.1-pr83-ac01-ac04-report-integrity",
+      "FW-5.3.1-pr83-ac05-ac08-orphan-enumeration",
+      "FW-5.3.1-pr83-ac11-ac15-manifest-strict-immutability"
+    ],
+    "disposition": "PR #83 v1.0.0-draft.2 + Alternative B v1.0.0-draft.1 compatibility subset preserved; report orphan enumeration (AC08) is verified active on main 9888ea27."
+  }
+}

@@ -1,0 +1,224 @@
+{
+  "schemaDescriptorVersion": "1.0.0",
+  "contractId": "C:FW-0.4.2>FW-0.8.1",
+  "contractVersion": "1.0.0",
+  "status": "QUALIFIED_CONTRACT_FROZEN",
+  "milestoneUnlock": "Milestone H0 (FW-0.8.1 local security and durable-store hardening)",
+  "canonicalization": {
+    "algorithm": "recursive-sorted-keys-compact-json-utf8",
+    "digestAlgorithm": "sha256",
+    "fingerprintScope": "descriptor-excluding-schemaFingerprint-and-receipts"
+  },
+  "authority": {
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-0.8.1",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "baselineTree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "catalogCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "catalogBlob": "4b3198db82134bd52ecb6a82852c67a923fc024d",
+    "priorQualificationRef": "origin/pr-76 (cdfb5d7c83209e6b13668187af0a55471b3d8d83)"
+  },
+  "producer": {
+    "task": "FW-0.4.2",
+    "surfaces": [
+      {
+        "path": "packages/contracts/src/index.ts",
+        "symbols": [
+          "NativeArtifactMetadataSchema",
+          "NativeJobRecordSchema",
+          "NativeJobEventSchema",
+          "ProjectRecordSchema",
+          "UploadedFileRecordSchema"
+        ],
+        "role": "Versioned durable store and file metadata contracts"
+      },
+      {
+        "path": "src/server/local-pairing.ts",
+        "symbols": [
+          "LocalPairing",
+          "LocalPairingIdentity",
+          "LocalPairingOptions"
+        ],
+        "role": "Local shared-secret session authority"
+      },
+      {
+        "path": "src/server/ai-consent.ts",
+        "symbols": [
+          "AIConsentGrants",
+          "AI_CONSENT_TTL_MS",
+          "AI_CONSENT_SCOPE"
+        ],
+        "role": "Single-use volatile AI consent grant boundary"
+      }
+    ]
+  },
+  "consumer": {
+    "task": "FW-0.8.1",
+    "title": "Local security and durable-store hardening",
+    "scope": "platform-security",
+    "exit": "reproduce scoped pairing/data-root/backup/audit/consent/locking failures and verify negative cases",
+    "surfaces": [
+      {
+        "path": "src/server/local-backup.ts",
+        "symbols": [
+          "acquireLocalDataLease",
+          "LocalDataLease",
+          "BackupManifestSchema",
+          "ApplicationManifestSchema",
+          "APP_DISPOSITIONS"
+        ],
+        "role": "Cold-snapshot lease and backup/restore gate"
+      },
+      {
+        "path": "src/server/artifact-store.ts",
+        "symbols": [
+          "LocalArtifactStore"
+        ],
+        "role": "Atomic manifest and managed blob integrity"
+      },
+      {
+        "path": "src/server/approval-store.ts",
+        "symbols": [
+          "LocalApprovalStore"
+        ],
+        "role": "Atomic approval persistence (excluded from backup restore; must reauthorize)"
+      },
+      {
+        "path": "src/server/native-job-store.ts",
+        "symbols": [
+          "NativeJobStore"
+        ],
+        "role": "Append-only job journal and recovery state"
+      }
+    ]
+  },
+  "sourceSchemas": [
+    {
+      "path": "src/server/local-pairing.ts",
+      "symbol": "LocalPairing",
+      "kind": "function-boundary",
+      "schemaVersion": "v1",
+      "requiredFields": [
+        "actorId",
+        "expiresAt",
+        "sessionToken"
+      ],
+      "optionalFields": [
+        "sessionTtlMs",
+        "maxAttempts",
+        "attemptWindowMs"
+      ],
+      "invariants": [
+        "Pairing secret must be >= 32 chars; shorter/undefined secret disables pairing.",
+        "Failed attempts throttle after maxAttempts within attemptWindowMs using SHA-256 + timingSafeEqual.",
+        "actorId is derived deterministically from secret with folioweave-local-actor-v1 domain separator.",
+        "Expired sessions are deleted on authenticate() and return null."
+      ],
+      "versionPolicy": "LocalPairing v1 in-memory session contract; no persisted session migration."
+    },
+    {
+      "path": "src/server/local-backup.ts",
+      "symbol": "BackupManifestSchema & ApplicationManifestSchema",
+      "kind": "zod",
+      "schemaVersion": 1,
+      "requiredFields": [
+        "schemaVersion",
+        "format",
+        "backupId",
+        "createdAt",
+        "fileCount",
+        "totalBytes",
+        "files"
+      ],
+      "optionalFields": [
+        "stores (ApplicationManifestSchema)"
+      ],
+      "invariants": [
+        "schemaVersion === 1 literal enforced strictly.",
+        "format is folioweave-local-backup-v1 or folioweave-application-backup-v1.",
+        "acquireLocalDataLease refuses existing lock file (O_CREAT|O_EXCL|O_NOFOLLOW) and never auto-reclaims stale locks.",
+        "Application restore refuses if artifacts audit has nonempty missingArtifactIds, corruptArtifactIds, or orphanFileIds.",
+        "Approvals are excluded-reauthorize across restore."
+      ],
+      "versionPolicy": "Strict schemaVersion: 1 literal; unknown manifest versions reject fail-closed."
+    },
+    {
+      "path": "src/server/ai-consent.ts",
+      "symbol": "AIConsentGrants",
+      "kind": "function-boundary",
+      "schemaVersion": "v1",
+      "requiredFields": [
+        "projectId",
+        "articleId",
+        "sourceSha256"
+      ],
+      "optionalFields": [],
+      "invariants": [
+        "Grants are volatile, process-local, single-use (deleted on first consume attempt even on mismatch), and expire after AI_CONSENT_TTL_MS (120000ms).",
+        "Prompt scope excludes raw editorial text, names, filenames, IDs, media, and source hashes."
+      ],
+      "versionPolicy": "Process-local single-use grant token; never persisted."
+    }
+  ],
+  "compatibilityRules": {
+    "positiveInvariants": [
+      "Valid pairing secret (>=32 chars) issues sessionToken authenticated until TTL expiry.",
+      "Valid BackupManifestSchema/ApplicationManifestSchema v1 parses strictly with UUID backupId and SHA-256 file entries.",
+      "AIConsentGrants issues and consumes one-time grant bound to (projectId, articleId, sourceSha256).",
+      "LocalDataLease enforces private owned non-symlink root directory (0700) and exclusive lock file (0600)."
+    ],
+    "negativeCases": [
+      "Pairing secret <32 chars or mismatched secret fails closed; throttling locks out after maxAttempts.",
+      "Expired pairing session token returns null on authenticate().",
+      "AIConsentGrants replay or mismatched projectId/articleId/sourceSha256 returns false and burns the grant.",
+      "BackupManifestSchema with schemaVersion: 2, missing files, or extra keys (.strict()) rejects.",
+      "Concurrent acquireLocalDataLease on active lock rejects without reclaiming."
+    ],
+    "failureBehavior": "Fail closed on invalid secret, expired token, grant replay/mismatch, lock contention, symlinked ancestry, or manifest version/digest mismatch.",
+    "migrationPolicy": "Strict schemaVersion 1 on backup/artifact/job manifests; no automatic migration."
+  },
+  "compatibilityTestIds": [
+    "FW-0.8.1-pairing-throttle-expiry",
+    "FW-0.8.1-ai-consent-single-use",
+    "FW-0.8.1-lease-exclusive-lock",
+    "FW-0.8.1-artifact-metadata-strict"
+  ],
+  "existingTests": [
+    "tests/local-pairing.test.ts",
+    "tests/local-backup.test.ts",
+    "tests/local-application-backup.test.ts",
+    "tests/local-data-protection-policy.test.ts",
+    "tests/local-data-lease-server.test.ts",
+    "tests/ai-privacy.test.ts"
+  ],
+  "openGaps": [
+    "LocalPairing and AIConsentGrants are process-local in-memory classes; multi-process deployment is explicitly unsupported.",
+    "BackupManifestSchema and ApplicationManifestSchema are module-private Zod constants in src/server/local-backup.ts rather than exported from packages/contracts."
+  ],
+  "schemaFingerprint": "8fe5922ac92f9231e5678bb8c6b29bcfd451bc311758a42e553b368159eadad5",
+  "producerReceipt": {
+    "receiptKind": "PRODUCER",
+    "producerTask": "FW-0.4.2",
+    "contractId": "C:FW-0.4.2>FW-0.8.1",
+    "contractVersion": "1.0.0",
+    "schemaFingerprint": "8fe5922ac92f9231e5678bb8c6b29bcfd451bc311758a42e553b368159eadad5",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
+  },
+  "consumerReceipt": {
+    "receiptKind": "CONSUMER",
+    "consumerTask": "FW-0.8.1",
+    "contractId": "C:FW-0.4.2>FW-0.8.1",
+    "contractVersion": "1.0.0",
+    "consumedSchemaFingerprint": "8fe5922ac92f9231e5678bb8c6b29bcfd451bc311758a42e553b368159eadad5",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
+    "compatibilityTestIds": [
+      "FW-0.8.1-pairing-throttle-expiry",
+      "FW-0.8.1-ai-consent-single-use",
+      "FW-0.8.1-lease-exclusive-lock",
+      "FW-0.8.1-artifact-metadata-strict"
+    ],
+    "disposition": "Contract qualified and frozen for FW-0.8.1 security/durable-store negative regression."
+  }
+}

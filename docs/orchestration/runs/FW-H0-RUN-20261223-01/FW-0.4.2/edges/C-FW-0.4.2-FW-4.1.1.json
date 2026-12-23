@@ -1,0 +1,169 @@
+{
+  "schemaDescriptorVersion": "1.0.0",
+  "contractId": "C:FW-0.4.2>FW-4.1.1",
+  "contractVersion": "1.0.0",
+  "status": "QUALIFIED_CONTRACT_FROZEN",
+  "milestoneUnlock": "Milestone E preflight (FW-4.1.1 Preflight: Canonical layout model)",
+  "canonicalization": {
+    "algorithm": "recursive-sorted-keys-compact-json-utf8",
+    "digestAlgorithm": "sha256",
+    "fingerprintScope": "descriptor-excluding-schemaFingerprint-and-receipts"
+  },
+  "authority": {
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-4.1.1",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "baselineTree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "catalogCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "catalogBlob": "4b3198db82134bd52ecb6a82852c67a923fc024d",
+    "priorQualificationRef": "origin/pr-76 (cdfb5d7c83209e6b13668187af0a55471b3d8d83)"
+  },
+  "producer": {
+    "task": "FW-0.4.2",
+    "surfaces": [
+      {
+        "path": "packages/contracts/src/index.ts",
+        "symbols": [
+          "IdmlInspectionReportSchema",
+          "IdmlSpreadRecordSchema",
+          "IdmlTextFrameRecordSchema",
+          "IdmlImageFrameRecordSchema",
+          "IdmlStoryRecordSchema",
+          "IdmlStyleRecordSchema",
+          "StoryFlowAnalysisSchema",
+          "NativeInspectionEnvelopeSchema",
+          "safeParseNativeInspectionEnvelope"
+        ],
+        "role": "Canonical structural IDML, story-flow, and native inspection schemas"
+      },
+      {
+        "path": "packages/idml-core/src/index.ts",
+        "symbols": [
+          "inspectIdmlBuffer",
+          "buildIdmlSpreadPreview"
+        ],
+        "role": "Deterministic IDML structural parser and coordinate inspector"
+      },
+      {
+        "path": "packages/story-flow/src/graph.ts",
+        "symbols": [
+          "analyzeStoryFlows"
+        ],
+        "role": "Threaded story-flow graph analyzer"
+      }
+    ]
+  },
+  "consumer": {
+    "task": "FW-4.1.1",
+    "title": "Preflight: Canonical layout model",
+    "scope": "read-only",
+    "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+    "surfaces": [
+      {
+        "path": "packages/renderer-contracts/src/native-inspection.ts",
+        "symbols": [
+          "A4NativeInspectionRequestSchema",
+          "safeParseA4NativeInspectionResponse",
+          "safeParseNativeInspectionExtension"
+        ],
+        "role": "Adapter-facing bounded inspection extension consumer"
+      },
+      {
+        "path": "packages/native-bridge/src/mock-readonly.ts",
+        "symbols": [
+          "inspectMockReadOnly"
+        ],
+        "role": "Offline mock inspection consumer"
+      }
+    ]
+  },
+  "sourceSchemas": [
+    {
+      "path": "packages/contracts/src/index.ts",
+      "symbol": "IdmlInspectionReportSchema & StoryFlowAnalysisSchema",
+      "kind": "zod",
+      "schemaVersion": "1.0.0",
+      "requiredFields": [
+        "schemaVersion",
+        "fileId",
+        "fileName",
+        "sha256",
+        "documentFingerprint",
+        "inspectedAt",
+        "idmlVersion",
+        "status",
+        "previewMode",
+        "counts",
+        "zipManifest",
+        "spreads",
+        "stories",
+        "textFrames",
+        "imageFrames",
+        "styles",
+        "swatches",
+        "fonts",
+        "findings",
+        "isSampleData"
+      ],
+      "optionalFields": [],
+      "invariants": [
+        "idmlVersion is required and nullable (string | null).",
+        "previewMode === \"approximate-structural-idml\" literal.",
+        "StoryFlowAnalysisSchema enforces nativeLayoutVerified: false literal.",
+        "safeParseNativeInspectionEnvelope enforces acyclic JSON, maxBytes bound, complete vs partial collection cursor rules, and fieldAvailability coverage parity."
+      ],
+      "versionPolicy": "Strict SCHEMA_VERSION = \"1.0.0\"."
+    }
+  ],
+  "compatibilityRules": {
+    "positiveInvariants": [
+      "inspectIdmlBuffer produces schema-valid IdmlInspectionReport with previewMode: \"approximate-structural-idml\" and distinguishes document-active, master-spread-only, hidden-only, and orphan stories.",
+      "analyzeStoryFlows outputs StoryFlowAnalysisSchema-valid records with nativeLayoutVerified: false.",
+      "safeParseNativeInspectionEnvelope rejects cyclic structures, oversized payloads, and incomplete fieldAvailability."
+    ],
+    "negativeCases": [
+      "Claiming previewMode !== \"approximate-structural-idml\" fails IdmlInspectionReportSchema.",
+      "Cyclic object passed to safeParseNativeInspectionEnvelope fails closed.",
+      "Mock provenance with nativeDocumentId or host.status === \"measured\" fails NativeInspectionEnvelopeSchema."
+    ],
+    "failureBehavior": "Fail closed on cyclic JSON, oversized payloads, missing fieldAvailability, ZIP/XML safety violations, or invalid proof/preview claims.",
+    "migrationPolicy": "Strict schemaVersion \"1.0.0\"; additive geometry evidence carries version: \"1.0.0\"."
+  },
+  "compatibilityTestIds": [
+    "FW-4.1.1-idml-inspection-and-story-flow",
+    "FW-4.1.1-safe-parse-inspection-envelope-bounds"
+  ],
+  "existingTests": [
+    "tests/idml-geometry.test.ts",
+    "tests/idml-structural-preview.test.ts",
+    "tests/story-flow.test.ts",
+    "tests/native-inspection-contract.test.ts"
+  ],
+  "openGaps": [
+    "No native host-observed envelope has been authenticated yet in this offline qualification run."
+  ],
+  "schemaFingerprint": "3b34d485695556e6d8fc3f860eb3e6d9482f0df1a11b59be43e6ac4101c3643c",
+  "producerReceipt": {
+    "receiptKind": "PRODUCER",
+    "producerTask": "FW-0.4.2",
+    "contractId": "C:FW-0.4.2>FW-4.1.1",
+    "contractVersion": "1.0.0",
+    "schemaFingerprint": "3b34d485695556e6d8fc3f860eb3e6d9482f0df1a11b59be43e6ac4101c3643c",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
+  },
+  "consumerReceipt": {
+    "receiptKind": "CONSUMER",
+    "consumerTask": "FW-4.1.1",
+    "contractId": "C:FW-0.4.2>FW-4.1.1",
+    "contractVersion": "1.0.0",
+    "consumedSchemaFingerprint": "3b34d485695556e6d8fc3f860eb3e6d9482f0df1a11b59be43e6ac4101c3643c",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
+    "compatibilityTestIds": [
+      "FW-4.1.1-idml-inspection-and-story-flow",
+      "FW-4.1.1-safe-parse-inspection-envelope-bounds"
+    ],
+    "disposition": "Preflight contract qualified and frozen; unblocks FW-4.1.1."
+  }
+}

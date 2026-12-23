@@ -1,0 +1,200 @@
+{
+  "schemaDescriptorVersion": "1.0.0",
+  "contractId": "C:FW-0.4.2>FW-6.1.1",
+  "contractVersion": "1.0.0",
+  "status": "QUALIFIED_CONTRACT_FROZEN",
+  "milestoneUnlock": "Milestone G (FW-6.1.1 Production corpus and protocol)",
+  "canonicalization": {
+    "algorithm": "recursive-sorted-keys-compact-json-utf8",
+    "digestAlgorithm": "sha256",
+    "fingerprintScope": "descriptor-excluding-schemaFingerprint-and-receipts"
+  },
+  "authority": {
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-6.1.1",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "baselineTree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "catalogCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "catalogBlob": "4b3198db82134bd52ecb6a82852c67a923fc024d",
+    "priorQualificationRef": "origin/pr-76 (cdfb5d7c83209e6b13668187af0a55471b3d8d83)"
+  },
+  "producer": {
+    "task": "FW-0.4.2",
+    "surfaces": [
+      {
+        "path": "packages/contracts/src/index.ts",
+        "symbols": [
+          "ProjectRecordSchema",
+          "UploadedFileRecordSchema",
+          "PageFitEvidenceClassificationSchema",
+          "RendererAdapter",
+          "RenderJobRequest",
+          "RenderArtifact"
+        ],
+        "role": "Project, upload, honest proof/evidence classification, and renderer adapter contracts"
+      },
+      {
+        "path": "src/server/production-output.ts",
+        "symbols": [
+          "buildIssueProductionOutput",
+          "IssueProductionOutput",
+          "IssueProductionOutputInput",
+          "IssueProductionOutputProvenance"
+        ],
+        "role": "Source-preserving ZIP handoff protocol"
+      },
+      {
+        "path": "packages/renderer-contracts/src/index.ts",
+        "symbols": [
+          "DryRunStructuralRendererAdapter",
+          "AdobeInDesignUxpRendererAdapter"
+        ],
+        "role": "Dry-run structural vs unconfigured native adapter boundaries"
+      }
+    ]
+  },
+  "consumer": {
+    "task": "FW-6.1.1",
+    "title": "Production corpus and protocol",
+    "scope": "production-fixtures",
+    "exit": "approved fixtures, representative issue and acceptance criteria",
+    "surfaces": [
+      {
+        "path": "packages/native-bridge/src/pilot-protocol.ts",
+        "symbols": [
+          "PilotProbeRequestSchema",
+          "PilotHostObservationSchema",
+          "PilotStaticUXPReportSchema"
+        ],
+        "role": "Controlled pilot read-only protocol"
+      },
+      {
+        "path": "tests/local-corpus.test.ts",
+        "symbols": [
+          "LOCAL_PRIVATE_DIR"
+        ],
+        "role": "Private corpus verification protocol"
+      }
+    ]
+  },
+  "sourceSchemas": [
+    {
+      "path": "src/server/production-output.ts",
+      "symbol": "buildIssueProductionOutput & IssueProductionOutput",
+      "kind": "function-boundary",
+      "schemaVersion": 1,
+      "requiredFields": [
+        "bytes",
+        "fileName",
+        "contentType",
+        "sha256",
+        "validationStatus",
+        "warnings",
+        "provenance"
+      ],
+      "optionalFields": [
+        "sourceDocxBytesByFileId"
+      ],
+      "invariants": [
+        "manifest.json inside ZIP records format: \"folioweave-issue-production-bundle\", formatVersion: 1, validationStatus: \"structural\", proofKind: \"approximate-structural-idml\", nativeLayoutVerified: false.",
+        "Originals (sources/layout.idml and sources/article-*.docx) are copied byte-for-byte with SHA-256 verification.",
+        "Rejects if plan.nativeLayoutVerified !== false or layout/article SHA-256 mismatches."
+      ],
+      "versionPolicy": "Bundle formatVersion: 1; ProjectRecord/UploadedFileRecord/VersionedIssuePlan v1/1.0.0."
+    },
+    {
+      "path": "packages/native-bridge/src/pilot-protocol.ts",
+      "symbol": "PilotProbeRequestSchema & PilotHostObservationSchema",
+      "kind": "zod",
+      "schemaVersion": "folio-native-pilot-v1",
+      "requiredFields": [
+        "protocolVersion",
+        "projectId",
+        "sourceArtifactId",
+        "sourceSha256",
+        "sourceSizeBytes",
+        "sourceDevice",
+        "sourceInode",
+        "derivativeArtifactId",
+        "derivativeSha256",
+        "derivativeSizeBytes",
+        "derivativeDevice",
+        "derivativeInode",
+        "materializationId",
+        "jobId",
+        "issuePlanId",
+        "issuePlanVersion",
+        "issuePlanDigest",
+        "expectedPath",
+        "expectedProbeSha256",
+        "requestId",
+        "sessionId",
+        "nonce",
+        "issuedAt",
+        "expiresAt",
+        "probeVersion",
+        "capabilities"
+      ],
+      "optionalFields": [],
+      "invariants": [
+        "protocolVersion === \"folio-native-pilot-v1\".",
+        "Probe request lifetime must be > 0 and <= 300000 ms (5 minutes).",
+        "PilotHostObservationSchema kind === \"request-correlated-host-observation-untrusted\"."
+      ],
+      "versionPolicy": "Literal protocolVersion \"folio-native-pilot-v1\"."
+    }
+  ],
+  "compatibilityRules": {
+    "positiveInvariants": [
+      "buildIssueProductionOutput packages exact layout.idml bytes, editorial ledgers, and manifest.json with validationStatus: \"structural\" and nativeLayoutVerified: false.",
+      "DryRunStructuralRendererAdapter reports status: \"structurally-validated\" and validationStatus: \"structural\"; AdobeInDesignUxpRendererAdapter reports status: \"not-configured\".",
+      "PilotProbeRequestSchema accepts valid <=5m request with all 4 read-only capabilities."
+    ],
+    "negativeCases": [
+      "DOCX or IDML SHA-256 mismatch rejects buildIssueProductionOutput.",
+      "UploadedFileRecordSchema rejects invalid proofKind or status.",
+      "PilotProbeRequestSchema rejects lifetime > 5 minutes or missing capability."
+    ],
+    "failureBehavior": "Fail closed on hash mismatch, project scope mismatch, expired/oversized probe lifetime, or dishonest nativeLayoutVerified claim.",
+    "migrationPolicy": "Bundle formatVersion: 1; literal pilot protocolVersion \"folio-native-pilot-v1\"."
+  },
+  "compatibilityTestIds": [
+    "FW-6.1.1-production-output-bundle-and-hash-guard",
+    "FW-6.1.1-renderer-adapters-honest-status",
+    "FW-6.1.1-pilot-probe-lifetime-guard"
+  ],
+  "existingTests": [
+    "tests/production-output.test.ts",
+    "tests/production-output-server.test.ts",
+    "tests/native-pilot-protocol.test.ts",
+    "tests/local-corpus.test.ts"
+  ],
+  "openGaps": [
+    "Private archival fixtures in tests/fixtures/local-private/ are gitignored by policy; Milestone G must define an approved redistributable/synthetic representative issue corpus alongside local-private validation criteria."
+  ],
+  "schemaFingerprint": "5cd7f0eb1adde5654d9272cc7241c69c70f15513deb75df44912cbb9137febc7",
+  "producerReceipt": {
+    "receiptKind": "PRODUCER",
+    "producerTask": "FW-0.4.2",
+    "contractId": "C:FW-0.4.2>FW-6.1.1",
+    "contractVersion": "1.0.0",
+    "schemaFingerprint": "5cd7f0eb1adde5654d9272cc7241c69c70f15513deb75df44912cbb9137febc7",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
+  },
+  "consumerReceipt": {
+    "receiptKind": "CONSUMER",
+    "consumerTask": "FW-6.1.1",
+    "contractId": "C:FW-0.4.2>FW-6.1.1",
+    "contractVersion": "1.0.0",
+    "consumedSchemaFingerprint": "5cd7f0eb1adde5654d9272cc7241c69c70f15513deb75df44912cbb9137febc7",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
+    "compatibilityTestIds": [
+      "FW-6.1.1-production-output-bundle-and-hash-guard",
+      "FW-6.1.1-renderer-adapters-honest-status",
+      "FW-6.1.1-pilot-probe-lifetime-guard"
+    ],
+    "disposition": "Contract qualified and frozen; unblocks Milestone G (FW-6.1.1)."
+  }
+}

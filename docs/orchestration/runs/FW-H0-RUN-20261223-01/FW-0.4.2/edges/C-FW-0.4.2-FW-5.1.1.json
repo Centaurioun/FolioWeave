@@ -1,0 +1,204 @@
+{
+  "schemaDescriptorVersion": "1.0.0",
+  "contractId": "C:FW-0.4.2>FW-5.1.1",
+  "contractVersion": "1.0.0",
+  "status": "QUALIFIED_CONTRACT_FROZEN",
+  "milestoneUnlock": "Milestone F (FW-5.1.1 QC rule taxonomy)",
+  "canonicalization": {
+    "algorithm": "recursive-sorted-keys-compact-json-utf8",
+    "digestAlgorithm": "sha256",
+    "fingerprintScope": "descriptor-excluding-schemaFingerprint-and-receipts"
+  },
+  "authority": {
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-5.1.1",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "baselineTree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "catalogCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "catalogBlob": "4b3198db82134bd52ecb6a82852c67a923fc024d",
+    "priorQualificationRef": "origin/pr-76 (cdfb5d7c83209e6b13668187af0a55471b3d8d83)"
+  },
+  "producer": {
+    "task": "FW-0.4.2",
+    "surfaces": [
+      {
+        "path": "packages/renderer-contracts/src/native-audit.ts",
+        "symbols": [
+          "NATIVE_AUDIT_SCHEMA_VERSION",
+          "NATIVE_AUDIT_REQUIRED_CHECKS",
+          "NativeAuditCheckStateSchema",
+          "NativeAuditEvidenceClassificationSchema",
+          "NativeAuditReportSchema",
+          "evaluateNativeAuditReport"
+        ],
+        "role": "Native preflight 10-check taxonomy and severity/blocking evaluator"
+      },
+      {
+        "path": "packages/renderer-contracts/src/proof-attestation.ts",
+        "symbols": [
+          "PROOF_ATTESTATION_SCHEMA_VERSION",
+          "ProofClassificationSchema",
+          "NativeProofAttestationSchema",
+          "evaluateProofAttestation"
+        ],
+        "role": "Trust-gated proof classification and attestation evaluator"
+      },
+      {
+        "path": "packages/contracts/src/index.ts",
+        "symbols": [
+          "IdmlValidationFindingSchema",
+          "ConstraintDiagnosticSchema"
+        ],
+        "role": "Structural IDML and planner diagnostic severity vocabularies"
+      },
+      {
+        "path": "src/server/issue-composition-qc.ts",
+        "symbols": [
+          "validateIssueCompositionOutput",
+          "IssueCompositionQcReport"
+        ],
+        "role": "Structural IDML composition byte/style/text QC validator"
+      }
+    ]
+  },
+  "consumer": {
+    "task": "FW-5.1.1",
+    "title": "QC rule taxonomy",
+    "scope": "qc-contracts",
+    "exit": "structural/native/visual/print classifications and severity policy",
+    "surfaces": [
+      {
+        "path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-5.1.1/TAXONOMY-QUALIFICATION-RECEIPT.md",
+        "symbols": [
+          "FW-5.1.1 static taxonomy qualification (origin/fw/v2/FW-H0-RUN-20261223-01/FW-5.1.1-taxonomy)"
+        ],
+        "role": "Accepted static QC taxonomy deliverable"
+      },
+      {
+        "path": "src/server/issue-composition-service.ts",
+        "symbols": [
+          "buildQc (inline editable-idml-structural-qc payload)"
+        ],
+        "role": "Inline structural QC report emitter"
+      }
+    ]
+  },
+  "sourceSchemas": [
+    {
+      "path": "packages/renderer-contracts/src/native-audit.ts",
+      "symbol": "NativeAuditReportSchema",
+      "kind": "zod",
+      "schemaVersion": "1.0.0",
+      "requiredFields": [
+        "schemaVersion",
+        "auditId",
+        "createdAt",
+        "source",
+        "derivative",
+        "nativeDocumentId",
+        "inspectionOutcome",
+        "inspectionProfile",
+        "inspectionVersion",
+        "humanReview",
+        "checks"
+      ],
+      "optionalFields": [],
+      "invariants": [
+        "NATIVE_AUDIT_SCHEMA_VERSION === \"1.0.0\".",
+        "All 10 NATIVE_AUDIT_REQUIRED_CHECKS categories must occur exactly once with checkId === \"preflight.\" + category.",
+        "Severity enum is info | warning | major | critical with independent blocking: boolean.",
+        "evaluateNativeAuditReport requires inspectionOutcome === \"completed\", all checks pass + complete + native-observation, and verifyNativeEvidence(report) === true."
+      ],
+      "versionPolicy": "Strict literal schemaVersion: \"1.0.0\"."
+    },
+    {
+      "path": "packages/renderer-contracts/src/proof-attestation.ts",
+      "symbol": "NativeProofAttestationSchema",
+      "kind": "zod",
+      "schemaVersion": "1.0.0",
+      "requiredFields": [
+        "schemaVersion",
+        "attestationId",
+        "createdAt",
+        "classification",
+        "projectId",
+        "documentId",
+        "source",
+        "output",
+        "job",
+        "renderer",
+        "host",
+        "inspectionProfile",
+        "exportPreset",
+        "audit",
+        "humanReview"
+      ],
+      "optionalFields": [
+        "nativeDocumentId",
+        "derivative"
+      ],
+      "invariants": [
+        "ProofClassificationSchema: source-proof | structural-approximation | native-produced-unreviewed | native-app-verified.",
+        "structural-approximation cannot claim host, job, audit, or exportPreset.",
+        "evaluateProofAttestation downgrades native-app-verified claim to native-produced-unreviewed (verified: false) unless all 4 trust verifiers pass and humanReview binds exact output.sha256."
+      ],
+      "versionPolicy": "Strict literal schemaVersion: \"1.0.0\"."
+    }
+  ],
+  "compatibilityRules": {
+    "positiveInvariants": [
+      "Valid NativeAuditReport with all 10 required checks passes schema validation and returns preflight-clear only when trusted verifier authenticates observations.",
+      "Valid structural-approximation and source-proof attestations parse cleanly and report verified: false.",
+      "validateIssueCompositionOutput verifies untouched entries, style references, and paragraph text parity with nativeLayoutVerified: false."
+    ],
+    "negativeCases": [
+      "Missing any of the 10 NATIVE_AUDIT_REQUIRED_CHECKS fails NativeAuditReportSchema.",
+      "Contradictory clean check (e.g. text-overset pass with measurement value: true) fails NativeAuditReportSchema.",
+      "native-app-verified proof attestation without trusted verifyHostEvidence/verifyAuditEvidence/verifyArtifactProvenance/verifyHumanReview is downgraded to verified: false.",
+      "Unsupported schemaVersion (\"2.0.0\") rejects on both audit and proof schemas."
+    ],
+    "failureBehavior": "Fail closed on missing checks, contradictory measurements, unauthenticated native evidence, or unsupported version.",
+    "migrationPolicy": "Strict literal \"1.0.0\"; structural/planner severities remain distinct from native-audit severities."
+  },
+  "compatibilityTestIds": [
+    "FW-5.1.1-native-audit-10-checks-and-trust-gate",
+    "FW-5.1.1-proof-attestation-downgrade-untrusted",
+    "FW-5.1.1-structural-qc-output-validator"
+  ],
+  "existingTests": [
+    "tests/native-audit-contract.test.ts",
+    "tests/native-proof-attestation.test.ts",
+    "tests/artifact-proof-classification.test.ts",
+    "tests/issue-composition-qc.test.ts"
+  ],
+  "openGaps": [
+    "Inline editable-idml-structural-qc JSON emitted by IssueCompositionService.buildQc lacks a shared Zod validator at the store/consumer boundary (GAP-02).",
+    "No first-party persisted NativeAuditReport producer exists in baseline (GAP-03).",
+    "Downstream C:FW-4.1.2>FW-5.1.1 remains open per FW-4.1.2/CONSUMED-CONTRACT-ASSESSMENT.md."
+  ],
+  "schemaFingerprint": "79a0412650cdc48647a40bb5d59a6efc1a924381b6007d88abc946905701fb77",
+  "producerReceipt": {
+    "receiptKind": "PRODUCER",
+    "producerTask": "FW-0.4.2",
+    "contractId": "C:FW-0.4.2>FW-5.1.1",
+    "contractVersion": "1.0.0",
+    "schemaFingerprint": "79a0412650cdc48647a40bb5d59a6efc1a924381b6007d88abc946905701fb77",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
+  },
+  "consumerReceipt": {
+    "receiptKind": "CONSUMER",
+    "consumerTask": "FW-5.1.1",
+    "contractId": "C:FW-0.4.2>FW-5.1.1",
+    "contractVersion": "1.0.0",
+    "consumedSchemaFingerprint": "79a0412650cdc48647a40bb5d59a6efc1a924381b6007d88abc946905701fb77",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
+    "compatibilityTestIds": [
+      "FW-5.1.1-native-audit-10-checks-and-trust-gate",
+      "FW-5.1.1-proof-attestation-downgrade-untrusted",
+      "FW-5.1.1-structural-qc-output-validator"
+    ],
+    "disposition": "Contract qualified and frozen; unblocks Milestone F (FW-5.1.1). Preserves distinct structural vs native severity vocabularies."
+  }
+}
