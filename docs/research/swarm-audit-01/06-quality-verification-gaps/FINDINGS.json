@@ -1,0 +1,444 @@
+{
+  "schemaVersion": "1.0",
+  "campaign": "SWARM-AUDIT-01",
+  "baseline": {
+    "repository": "Centaurioun/FolioWeave",
+    "commit": "843dcdb4798126bd9f04c006ac994943386138be"
+  },
+  "findings": [
+    {
+      "id": "FW-06-001",
+      "category": "06",
+      "title": "LocalArtifactStore.audit() omits the report object directory",
+      "type": "CONFIRMED_DEFECT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-06-001",
+          "kind": "repository",
+          "title": "source/src/server/artifact-store.ts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/src/server/artifact-store.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "audit() at line 144 iterates only ['source', 'derivative'], omitting 'report'."
+          ],
+          "limitations": [
+            "Static inspection only; no runtime test executed."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "LocalArtifactStore.audit() omits objects/report from orphan scanning even though putReport() writes there.",
+          "sourceIds": [
+            "SRC-06-001"
+          ],
+          "method": "static-code-review",
+          "scope": "source/src/server/artifact-store.ts lines 134-149 (line 144)",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "load() creates objects/source, objects/derivative, and objects/report; putReport() writes blobs to objects/report; objectPath() resolves 'report'. However, audit() iterates only for (const kind of ['source', 'derivative'] as const).",
+      "inference": "Any published-but-unmanifested report blob created during a crash or fault between publication and manifest commit is silently invisible to orphan detection.",
+      "proposedChangeOrAlternative": "Include 'report' in the audit() directory loop and add a unit test asserting orphaned report blobs are reported.",
+      "benefit": "Restores complete orphan-blob visibility across all three artifact object directories.",
+      "cost": "LOW",
+      "dependencies": [],
+      "risks": [
+        "Minimal risk; read-only scan expansion."
+      ],
+      "counterarguments": [
+        "Report blobs are smaller and less critical than source/derivative blobs, but silent orphans still degrade audit integrity."
+      ],
+      "independentVerification": [
+        "Confirmed verbatim by w2-critic-1 (#63) and w2-critic-2 (#70) at src/server/artifact-store.ts:144."
+      ],
+      "licensing": "Not applicable (internal code).",
+      "applicability": "Applies to all local FolioWeave deployments using LocalArtifactStore.",
+      "limitations": [
+        "No runtime fault-injection test was executed in this read-only audit."
+      ]
+    },
+    {
+      "id": "FW-06-002",
+      "category": "06",
+      "title": "LocalPairing.pair() lacks per-client rate limiting, expired-session sweeping, and input type guard",
+      "type": "CONFIRMED_DEFECT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P3",
+      "sources": [
+        {
+          "sourceId": "SRC-06-002",
+          "kind": "repository",
+          "title": "source/src/server/local-pairing.ts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/src/server/local-pairing.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Lines 58-87 show global failedAttempts counter, no expired-session sweep in pair(), and no typeof candidateSecret === 'string' guard."
+          ],
+          "limitations": [
+            "Static inspection only; no runtime test executed."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "LocalPairing.pair() uses an instance-wide failedAttempts counter, never sweeps expired sessions on pair(), and passes candidateSecret straight to createHash().update().",
+          "sourceIds": [
+            "SRC-06-002"
+          ],
+          "method": "static-code-review",
+          "scope": "source/src/server/local-pairing.ts lines 58-87",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "Rate limiting uses a single instance-wide failedAttempts / attemptsStartedAt counter (5 attempts / 60s). Expired entries in this.sessions are deleted only when presented to authenticate(). candidateSecret is hashed without a typeof === 'string' check.",
+      "inference": "Five failed attempts lock out the legitimate operator (and any automated local health/CLI recovery workflow requiring re-pairing) for up to 60 seconds; expired sessions accumulate in memory; non-string input throws instead of returning null.",
+      "proposedChangeOrAlternative": "Add typeof candidateSecret === 'string' guard, sweep expired sessions inside pair(), and bound session retention.",
+      "benefit": "Eliminates unhandled TypeError on malformed input and bounds in-memory session growth.",
+      "cost": "LOW",
+      "dependencies": [],
+      "risks": [
+        "Minimal risk."
+      ],
+      "counterarguments": [
+        "In a single-user loopback deployment, risk of deliberate DoS is low, though accidental lockout of automated recovery remains possible."
+      ],
+      "independentVerification": [
+        "Confirmed verbatim by w2-critic-1 (#63) and w2-critic-2 (#70) at src/server/local-pairing.ts:58-87."
+      ],
+      "licensing": "Not applicable (internal code).",
+      "applicability": "Applies when FOLIOWEAVE_LOCAL_PAIRING_SECRET is configured.",
+      "limitations": [
+        "No live HTTP fuzzing was performed."
+      ]
+    },
+    {
+      "id": "FW-06-003",
+      "category": "06",
+      "title": "Application-layer backup encryption and manifest signing are not implemented",
+      "type": "IMPROVEMENT",
+      "status": "PRIMARY_SOURCE_SUPPORTED",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "SRC-06-003",
+          "kind": "primary-document",
+          "title": "source/docs/security/local-data-protection.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-10-26",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/security/local-data-protection.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Explicitly reports applicationEncryptionAtRest: not-implemented and operator responsibility for volume encryption."
+          ],
+          "limitations": [
+            "Documentation review only."
+          ]
+        },
+        {
+          "sourceId": "SRC-06-004",
+          "kind": "primary-document",
+          "title": "source/docs/superpowers/reports/2026-10-26-goal-i-60c-adversarial-audit.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-10-26",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/superpowers/reports/2026-10-26-goal-i-60c-adversarial-audit.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Confirms backup manifest is unsigned SHA-256 and provides integrity against accidental corruption, not authenticity."
+          ],
+          "limitations": [
+            "Historical internal report."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Application-layer backup encryption and signed manifests are not implemented; confidentiality relies on OS volume encryption.",
+          "sourceIds": [
+            "SRC-06-003",
+            "SRC-06-004"
+          ],
+          "method": "document-review",
+          "scope": "local backup and recovery boundary",
+          "evidenceStatus": "PRIMARY_SOURCE_SUPPORTED",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "The backup CLI reports applicationEncryptionAtRest: not-implemented. Manifest SHA-256 digests are unsigned.",
+      "inference": "Backup payloads are plaintext unless the destination volume is encrypted; an attacker who can modify both manifest and payloads can craft a self-consistent bundle.",
+      "proposedChangeOrAlternative": "Design authenticated application-layer backup encryption and a key-recovery lifecycle if portable backups onto unencrypted media come into scope.",
+      "benefit": "Protects backup confidentiality and authenticity independent of destination volume encryption.",
+      "cost": "HIGH",
+      "dependencies": [],
+      "risks": [
+        "Key-loss risk requires careful recovery UX."
+      ],
+      "counterarguments": [
+        "OS full-volume encryption (FileVault) is proportionate for the current offline single-user workstation threat model."
+      ],
+      "independentVerification": [
+        "Cross-checked across two primary repository documents."
+      ],
+      "licensing": "Not applicable.",
+      "applicability": "Applies to all local backups created by tools/local-backup.ts.",
+      "limitations": [
+        "No cryptographic runtime audit performed."
+      ]
+    },
+    {
+      "id": "FW-06-004",
+      "category": "06",
+      "title": "Native InDesign compatibility, host identity, and same-host write exclusion remain unverified",
+      "type": "RESEARCH_HYPOTHESIS",
+      "status": "PRIMARY_SOURCE_SUPPORTED",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "SRC-06-005",
+          "kind": "primary-document",
+          "title": "source/README.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/README.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "States explicitly that Adobe InDesign compatibility is TEST EDİLMEDİ (not tested)."
+          ],
+          "limitations": [
+            "Documentation statement."
+          ]
+        },
+        {
+          "sourceId": "SRC-06-006",
+          "kind": "primary-document",
+          "title": "source/docs/superpowers/reports/2026-10-26-goal-i-final-report.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-10-26",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/superpowers/reports/2026-10-26-goal-i-final-report.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Marks task #59 BLOCKED FOR NATIVE ACCEPTANCE pending Goal A #06 host evidence."
+          ],
+          "limitations": [
+            "Historical internal report."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "All passing tests validate synthetic/offline semantics; Adobe InDesign compatibility and #59 native acceptance remain unverified.",
+          "sourceIds": [
+            "SRC-06-005",
+            "SRC-06-006"
+          ],
+          "method": "document-review",
+          "scope": "synthetic-vs-native verification gap",
+          "evidenceStatus": "PRIMARY_SOURCE_SUPPORTED",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "README states Adobe InDesign compatibility is not tested. Goal I final report marks #59 BLOCKED FOR NATIVE ACCEPTANCE because Goal A #06 host evidence is missing and the host channel remains read-only.",
+      "inference": "Generated IDML derivatives, live overset measurement, host identity binding, and same-host Adobe InDesign write exclusion are unproven against a real host.",
+      "proposedChangeOrAlternative": "Complete Goal A #06 host identity verification and run the approved synthetic native acceptance matrix before claiming native-app-verified proofs.",
+      "benefit": "Bridges the gap between synthetic structural tests and real Adobe InDesign production reliability.",
+      "cost": "HIGH",
+      "dependencies": [
+        "Goal A #06"
+      ],
+      "risks": [
+        "Requires licensed Adobe InDesign host access and explicit human approval."
+      ],
+      "counterarguments": [
+        "Honest proof labelling already prevents false native-verified claims."
+      ],
+      "independentVerification": [
+        "Confirmed in both README.md and Goal I final report."
+      ],
+      "licensing": "Adobe InDesign requires commercial license.",
+      "applicability": "Applies to all native-bridge and proof-classification claims.",
+      "limitations": [
+        "InDesign was not executed during this audit."
+      ]
+    },
+    {
+      "id": "FW-06-005",
+      "category": "06",
+      "title": "Single-process, cooperative local-filesystem locking excludes multi-process and network writers",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-06-007",
+          "kind": "repository",
+          "title": "source/src/server/approval-store.ts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/src/server/approval-store.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Lines 136-142 document single-instance serialization and unsupported multi-process access."
+          ],
+          "limitations": [
+            "Static inspection only."
+          ]
+        },
+        {
+          "sourceId": "SRC-06-008",
+          "kind": "repository",
+          "title": "source/src/server/native-job-store.ts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/src/server/native-job-store.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Lines 59-64 document local single-host writer lock, not a distributed lock or same-UID defense."
+          ],
+          "limitations": [
+            "Static inspection only."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "LocalApprovalStore and NativeJobStore rely on single-host cooperative locking; multi-process and network filesystems are excluded.",
+          "sourceIds": [
+            "SRC-06-007",
+            "SRC-06-008"
+          ],
+          "method": "static-code-review",
+          "scope": "persistence and concurrency boundary",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "LocalApprovalStore serializes writes within one instance only. NativeJobStore uses jobs.writer-lock for single-host coordination.",
+      "inference": "Concurrent writes from non-cooperating processes or network filesystems can violate consistency assumptions.",
+      "proposedChangeOrAlternative": "Maintain the single-process deployment invariant or migrate to a transactional local database if multi-process/multi-user access is ever required.",
+      "benefit": "Preserves durable state consistency under broader concurrency models.",
+      "cost": "HIGH",
+      "dependencies": [],
+      "risks": [
+        "Higher operational complexity if introducing an external DB."
+      ],
+      "counterarguments": [
+        "Adequate for the current single-user local workbench."
+      ],
+      "independentVerification": [
+        "Confirmed directly in source docstrings and code."
+      ],
+      "licensing": "Not applicable.",
+      "applicability": "Applies to all local persistent stores.",
+      "limitations": [
+        "No multi-process stress test performed."
+      ]
+    },
+    {
+      "id": "FW-06-006",
+      "category": "06",
+      "title": "Conditional Gemini AI consent is a same-origin local HTTP assertion rather than strong authentication",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-06-009",
+          "kind": "repository",
+          "title": "source/src/server/ai-consent.ts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/src/server/ai-consent.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Volatile 2-minute single-use in-memory grant bound to (projectId, articleId, sourceSha256)."
+          ],
+          "limitations": [
+            "Static inspection only."
+          ]
+        },
+        {
+          "sourceId": "SRC-06-010",
+          "kind": "repository",
+          "title": "source/src/server/request-origin.ts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/src/server/request-origin.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository",
+          "supports": [
+            "Loopback same-origin check for browser mutations; origin-less local CLI requests allowed."
+          ],
+          "limitations": [
+            "Static inspection only."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "AI consent relies on loopback same-origin HTTP checks and allows origin-less local CLI requests without OS/biometric verification.",
+          "sourceIds": [
+            "SRC-06-009",
+            "SRC-06-010"
+          ],
+          "method": "static-code-review",
+          "scope": "AI privacy and consent gate",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "isSafeLocalMutationRequest permits origin-less local CLI requests and checks loopback same-origin headers for browser mutations. AIConsentGrants issues volatile 2-minute single-use tokens.",
+      "inference": "Same-UID malware or a process able to control the browser or issue local CLI requests can obtain and consume a consent grant.",
+      "proposedChangeOrAlternative": "Keep the explicit limitation documented and require separate local pairing/auth if the threat model expands to untrusted same-UID processes.",
+      "benefit": "Strengthens consent assurance against local automation or compromised processes.",
+      "cost": "MEDIUM",
+      "dependencies": [],
+      "risks": [
+        "Added friction for legitimate local CLI users."
+      ],
+      "counterarguments": [
+        "Already minimized by sending only structural allowlisted metadata and disclosing this limitation explicitly."
+      ],
+      "independentVerification": [
+        "Confirmed directly in ai-consent.ts and request-origin.ts."
+      ],
+      "licensing": "Not applicable.",
+      "applicability": "Applies when optional Gemini suggestions are enabled.",
+      "limitations": [
+        "No live Gemini API call or browser automation test performed."
+      ]
+    }
+  ]
+}
