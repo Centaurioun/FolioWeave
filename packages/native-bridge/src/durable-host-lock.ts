@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DEFAULT_INDESIGN_APP_NAME } from './appleevent-runner.ts';
@@ -84,15 +84,170 @@ const VALID_TRANSITIONS: Record<ReservationState, readonly ReservationState[]> =
   released: [],
 };
 
+export interface LockFileIdentity {
+  readonly dev: number;
+  readonly ino: number;
+}
+
+type LockFileVerificationResult = 'match' | 'missing' | 'mismatch' | 'unsafe';
+
+async function isAllowedSystemDirSymlink(candidatePath: string, uid: number): Promise<boolean> {
+  if (process.platform !== 'darwin') return false;
+  const expectedTarget =
+    candidatePath === '/tmp' ? '/private/tmp' :
+    candidatePath === '/var' ? '/private/var' :
+    null;
+  if (!expectedTarget) return false;
+  if (typeof process.getuid === 'function' && uid !== 0) return false;
+  const resolved = await realpath(candidatePath).catch(() => null);
+  return resolved === expectedTarget;
+}
+
+async function normalizeAllowedSystemPrefix(absolutePath: string): Promise<string> {
+  if (process.platform === 'darwin') {
+    if (absolutePath === '/tmp' || absolutePath.startsWith('/tmp/')) {
+      const tmpStat = await lstat('/tmp').catch(() => null);
+      if (tmpStat?.isSymbolicLink() && (await isAllowedSystemDirSymlink('/tmp', tmpStat.uid))) {
+        return `/private${absolutePath}`;
+      }
+    }
+    if (absolutePath === '/var' || absolutePath.startsWith('/var/')) {
+      const varStat = await lstat('/var').catch(() => null);
+      if (varStat?.isSymbolicLink() && (await isAllowedSystemDirSymlink('/var', varStat.uid))) {
+        return `/private${absolutePath}`;
+      }
+    }
+  }
+  return absolutePath;
+}
+
+async function assertNoUnsafeSymlinkPrefix(targetDir: string): Promise<void> {
+  const resolved = path.resolve(targetDir);
+  const root = path.parse(resolved).root;
+  const parts = resolved.slice(root.length).split(path.sep).filter(Boolean);
+  let current = root;
+  for (const part of parts) {
+    current = path.join(current, part);
+    let st;
+    try {
+      st = await lstat(current);
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') {
+        break;
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      if (!(await isAllowedSystemDirSymlink(current, st.uid))) {
+        throw new HostLockStateError(
+          `UNSAFE_HOST_LOCK_DIRECTORY: symlink component disallowed at ${current}.`,
+        );
+      }
+      continue;
+    }
+    if (!st.isDirectory()) {
+      throw new HostLockStateError(
+        `UNSAFE_HOST_LOCK_DIRECTORY: ${current} must be a real non-symlink directory.`,
+      );
+    }
+  }
+}
+
+async function verifySafeLockDirectory(lockDir: string): Promise<void> {
+  await assertNoUnsafeSymlinkPrefix(lockDir);
+  const dirStat = await lstat(lockDir);
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+    throw new HostLockStateError(
+      `UNSAFE_HOST_LOCK_DIRECTORY: ${lockDir} must be a real non-symlink directory.`,
+    );
+  }
+  if (typeof process.getuid === 'function' && dirStat.uid !== process.getuid()) {
+    throw new HostLockStateError(
+      `UNSAFE_HOST_LOCK_DIRECTORY: ${lockDir} must be owned by current uid (${process.getuid()}), got ${dirStat.uid}.`,
+    );
+  }
+  if ((dirStat.mode & 0o077) !== 0) {
+    throw new HostLockStateError(
+      `UNSAFE_HOST_LOCK_DIRECTORY: ${lockDir} must not grant group/other permissions (mode=${(dirStat.mode & 0o777).toString(8)}).`,
+    );
+  }
+  const canonicalLockDir = await realpath(lockDir);
+  const expectedCanonical = await normalizeAllowedSystemPrefix(path.resolve(lockDir));
+  if (canonicalLockDir !== expectedCanonical) {
+    throw new HostLockStateError(
+      `UNSAFE_HOST_LOCK_DIRECTORY: ${lockDir} resolved to unexpected path ${canonicalLockDir} (expected ${expectedCanonical}).`,
+    );
+  }
+}
+
+async function verifyLockFileIdentityAndLockId(
+  lockFilePath: string,
+  expectedIdentity: LockFileIdentity | undefined,
+  expectedLockId: string,
+): Promise<LockFileVerificationResult> {
+  const before = await lstat(lockFilePath).catch((err: any) => {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (!before) {
+    return 'missing';
+  }
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
+    return 'unsafe';
+  }
+  if (expectedIdentity && (before.dev !== expectedIdentity.dev || before.ino !== expectedIdentity.ino)) {
+    return 'mismatch';
+  }
+
+  let handle;
+  try {
+    handle = await open(lockFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return 'missing';
+    if (err?.code === 'ELOOP') return 'unsafe';
+    throw err;
+  }
+
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== 1) {
+      return 'unsafe';
+    }
+    if (expectedIdentity && (opened.dev !== expectedIdentity.dev || opened.ino !== expectedIdentity.ino)) {
+      return 'mismatch';
+    }
+    const raw = await handle.readFile('utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isValidHostLockPayload(parsed)) {
+      return 'mismatch';
+    }
+    return parsed.lockId === expectedLockId ? 'match' : 'mismatch';
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      return 'mismatch';
+    }
+    throw err;
+  } finally {
+    await handle.close();
+  }
+}
+
 export class DurableHostLockHandle {
   private _payload: HostLockPayload;
   private readonly _lockFilePath: string;
+  private readonly _fileIdentity?: LockFileIdentity;
   private _heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private _isReleased = false;
 
-  constructor(payload: HostLockPayload, lockFilePath: string, heartbeatIntervalMs: number) {
+  constructor(
+    payload: HostLockPayload,
+    lockFilePath: string,
+    heartbeatIntervalMs: number,
+    fileIdentity?: LockFileIdentity,
+  ) {
     this._payload = payload;
     this._lockFilePath = lockFilePath;
+    this._fileIdentity = fileIdentity;
     if (heartbeatIntervalMs > 0) {
       this._heartbeatTimer = setInterval(() => {
         void this.heartbeat().catch(() => undefined);
@@ -164,6 +319,17 @@ export class DurableHostLockHandle {
     }
 
     try {
+      const verification = await verifyLockFileIdentityAndLockId(
+        this._lockFilePath,
+        this._fileIdentity,
+        this._payload.lockId,
+      );
+      if (verification === 'mismatch' || verification === 'unsafe') {
+        throw new HostLockStateError(
+          `Refusing to unlink lock file at ${this._lockFilePath}: file identity or lockId mismatch (${verification})`,
+        );
+      }
+
       if (this._payload.state !== 'released') {
         if (
           this._payload.state === 'reserved' ||
@@ -178,7 +344,11 @@ export class DurableHostLockHandle {
           };
         }
       }
-      await unlink(this._lockFilePath).catch(() => undefined);
+      if (verification === 'match') {
+        await unlink(this._lockFilePath).catch((err: any) => {
+          if (err?.code !== 'ENOENT') throw err;
+        });
+      }
     } finally {
       this._isReleased = true;
     }
@@ -198,7 +368,14 @@ export class DurableHostLockHandle {
     );
     try {
       const opened = await handle.stat();
-      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== 1) {
+      if (
+        !opened.isFile() ||
+        opened.dev !== before.dev ||
+        opened.ino !== before.ino ||
+        opened.nlink !== 1 ||
+        (this._fileIdentity &&
+          (opened.dev !== this._fileIdentity.dev || opened.ino !== this._fileIdentity.ino))
+      ) {
         throw new HostLockStateError(
           `Refusing to update lock file at ${this._lockFilePath}: lock file identity changed during open`,
         );
@@ -310,13 +487,9 @@ export async function acquireDurableHostLock(
     options?.allowedHostIdentities,
   );
 
+  await assertNoUnsafeSymlinkPrefix(lockDir);
   await mkdir(lockDir, { recursive: true, mode: 0o700 });
-  const dirStat = await lstat(lockDir);
-  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
-    throw new HostLockStateError(
-      `UNSAFE_HOST_LOCK_DIRECTORY: ${lockDir} must be a real non-symlink directory.`,
-    );
-  }
+  await verifySafeLockDirectory(lockDir);
 
   const now = new Date().toISOString();
   const initialPayload: HostLockPayload = {
@@ -333,6 +506,7 @@ export async function acquireDurableHostLock(
   };
 
   try {
+    let fileIdentity: LockFileIdentity;
     const handle = await open(
       lockFilePath,
       fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
@@ -345,6 +519,7 @@ export async function acquireDurableHostLock(
           `UNSAFE_HOST_LOCK_FILE: newly created lock at ${lockFilePath} is not a single-link regular file.`,
         );
       }
+      fileIdentity = { dev: opened.dev, ino: opened.ino };
       await handle.writeFile(`${JSON.stringify(initialPayload, null, 2)}\n`, { encoding: 'utf8' });
       await handle.sync();
     } finally {
@@ -352,7 +527,7 @@ export async function acquireDurableHostLock(
     }
     const directory = await open(lockDir, fsConstants.O_RDONLY);
     try { await directory.sync(); } finally { await directory.close(); }
-    return new DurableHostLockHandle(initialPayload, lockFilePath, heartbeatIntervalMs);
+    return new DurableHostLockHandle(initialPayload, lockFilePath, heartbeatIntervalMs, fileIdentity);
   } catch (err: any) {
     if (err?.code !== 'EEXIST') {
       throw err;
@@ -372,6 +547,7 @@ export async function acquireDurableHostLock(
   }
 
   let existingPayload: HostLockPayload | null = null;
+  let observedIdentity: LockFileIdentity | undefined;
   let corruptDetail: string | null = null;
   try {
     const handle = await open(lockFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
@@ -382,6 +558,7 @@ export async function acquireDurableHostLock(
           `UNSAFE_HOST_LOCK_FILE: existing lock at ${lockFilePath} changed during inspection.`,
         );
       }
+      observedIdentity = { dev: opened.dev, ino: opened.ino };
       const raw = await handle.readFile('utf8');
       const parsed = JSON.parse(raw) as unknown;
       if (!isValidHostLockPayload(parsed)) {
@@ -443,7 +620,21 @@ export async function acquireDurableHostLock(
     if (options?.reconcileStaleLock) {
       const reconciled = await options.reconcileStaleLock(existingPayload);
       if (reconciled) {
-        await unlink(lockFilePath).catch(() => undefined);
+        const verification = await verifyLockFileIdentityAndLockId(
+          lockFilePath,
+          observedIdentity,
+          existingPayload.lockId,
+        );
+        if (verification !== 'match') {
+          throw new HostLockConflictError(
+            `Stale host lock changed during reconciliation at ${lockFilePath} (${verification}); refusing to unlink replacement lock.`,
+            existingPayload,
+            'active-owner',
+          );
+        }
+        await unlink(lockFilePath).catch((err: any) => {
+          if (err?.code !== 'ENOENT') throw err;
+        });
         return acquireDurableHostLock(jobId, options);
       }
       throw new HostLockConflictError(
@@ -473,9 +664,11 @@ export async function withDurableHostLock<T>(
   options?: DurableHostLockOptions,
 ): Promise<T> {
   const lock = await acquireDurableHostLock(jobId, options);
+  let hasPrimaryError = false;
   try {
     return await fn(lock);
   } catch (err) {
+    hasPrimaryError = true;
     if (lock.state === 'dispatched') {
       try {
         await lock.transitionState('unknown-outcome', { error: String(err) });
@@ -486,8 +679,18 @@ export async function withDurableHostLock<T>(
     }
     throw err;
   } finally {
-    if (lock.state !== 'unknown-outcome' && lock.state !== 'reconciliation-required') {
-      await lock.release();
+    if (
+      lock.state !== 'dispatched' &&
+      lock.state !== 'unknown-outcome' &&
+      lock.state !== 'reconciliation-required'
+    ) {
+      try {
+        await lock.release();
+      } catch (releaseErr) {
+        if (!hasPrimaryError) {
+          throw releaseErr;
+        }
+      }
     }
   }
 }
