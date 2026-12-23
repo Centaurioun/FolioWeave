@@ -39,6 +39,17 @@ export { prepareDocxFieldReference } from './reference-preparation.ts';
 export type { DocxFieldReferenceInput, DocxFieldReferenceKind, DocxFieldReferencePreparation } from './reference-preparation.ts';
 export { buildDocxMediaLibrary, assertDocxMediaPreparationReady } from './media-preparation.ts';
 export type { DocxMediaAsset, DocxMediaCaptionCandidate, DocxMediaLibrary, DocxMediaOccurrence, DocxMediaPreparationOptions, DocxMediaRightsDeclaration } from './media-preparation.ts';
+export {
+  canonicalizeLogicalManuscriptText,
+  evaluateLogicalManuscriptPreservation,
+  verifyLogicalManuscriptPreservation,
+} from './preservation.ts';
+export type {
+  CanonicalLogicalTextOptions,
+  LogicalCanonicalizationMode,
+  LogicalManuscriptPreservationReport,
+  VerifyLogicalManuscriptPreservationInput,
+} from './preservation.ts';
 
 export { compileDocxFidelity } from './compiler/docx-fidelity-compiler.ts';
 export { generateDocxLossReport } from './compiler/loss-accounting.ts';
