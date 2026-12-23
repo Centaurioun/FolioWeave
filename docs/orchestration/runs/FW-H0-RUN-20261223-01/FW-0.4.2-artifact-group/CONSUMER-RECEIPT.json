@@ -10,8 +10,8 @@
     "digestAlgorithm": "SHA-256",
     "digestScope": "complete byte sequence of this file, including final LF"
   },
-  "contractBytes": 8477,
-  "contractSha256": "fd05ea1d5551ff2a4c5190ed60c605ac7668ebe0654587865a486e584ad94b63",
+  "contractBytes": 9312,
+  "contractSha256": "3ef62fa131543e8b9f433968841a96b30a08a809b0bea918c88a9c453d408839",
   "authority": {
     "governanceReference": "PR #73 pinned ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
     "decisionReference": "EXCHANGE-0024 RUL-114–116",
@@ -24,14 +24,15 @@
     "worktree": "/Users/yusuf/Repos/FolioWeave-Orchestration-Lab/FW-H0-RUN-20261223-01/fw-0.4.2-artifact-group",
     "branch": "fw/v2/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group",
     "productBaseline": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
-    "contractCommit": "130d49fd5bd6e6078e2516e15716a46493c8d23d",
-    "contractTree": "601e5ad6a34dd02a36deddb98e0a423549f9a3ad"
+    "contractCommit": "acaf227d0c7f067521f4925594b5009e3720be14",
+    "contractTree": "3363d967e5c49b4441552f2bc8cbe44f9cfcb912"
   },
   "consumerReceipt": {
     "task": "FW-5.3.1",
-    "consumedContractSha256": "fd05ea1d5551ff2a4c5190ed60c605ac7668ebe0654587865a486e584ad94b63",
-    "state": "BLOCKED_PENDING_CRITIC_ACCEPTANCE_AND_REPORT_ORPHAN_IMPLEMENTATION",
-    "disposition": "CONTRACT_DRAFT_BOUND_TO_EXACT_DIGEST; CONTRACT GATE NOT RELEASED"
+    "consumedContractSha256": "3ef62fa131543e8b9f433968841a96b30a08a809b0bea918c88a9c453d408839",
+    "state": "BLOCKED_WITH_EXACT_FAILED_PREDICATE",
+    "disposition": "BLOCKED_WITH_EXACT_FAILED_PREDICATE: report-kind unreferenced object ID is absent from audit().orphanFileIds; AC09 remains static compatibility only.",
+    "failedPredicate": "For an unreferenced report object with an artifact-shaped filename in objects/report, audit().orphanFileIds must include its artifact ID; current implementation returns no such ID."
   },
   "execution": {
     "runtime": "Bun 1.4.0 at /Users/yusuf/.bun/bin/bun",
@@ -103,14 +104,20 @@
     "AC07": "Observed current source and derivative orphan enumeration and byte preservation pass.",
     "AC08": "Passes as a characterization only: the current implementation omits unreferenced report objects from orphanFileIds while preserving their bytes. This is a desired-behavior gap.",
     "AC09": "Passes only the existing three-array result shape and source-level consumer predicate check; full restoreApplicationBackup semantics were not executed.",
-    "AC10": "Observed non-destructive audit behavior for valid, corrupt and orphan report bytes."
+    "AC10": "Observed non-destructive audit behavior for valid, corrupt and orphan report bytes.",
+    "AC01": "Persists metadata, reopens LocalArtifactStore, and asserts readManifest-loaded report fields/schema version."
   },
   "limitations": [
-    "This is a draft proposed contract, not independent Critic acceptance or Co-Owner release.",
-    "No production code was changed. The named test file is task-local under docs and runs against current production LocalArtifactStore.",
-    "AC08 is a characterization of current unsupported behavior, not acceptance of the report-orphan requirement.",
-    "AC09 does not construct and execute a complete application restore fixture.",
-    "Report orphan enumeration is currently absent; FW-5.3.1 must add it compatibly before this edge can pass.",
-    "Historical prior-candidate Critic results were not substituted for this current run."
-  ]
+    "This proposed contract is not independent Critic acceptance or Co-Owner release.",
+    "No production code was changed. The named test file is task-local under docs and exercises current production LocalArtifactStore.",
+    "AC08 characterizes the desired report-orphan predicate as currently failing; current store omits report objects from orphan enumeration.",
+    "AC09 checks result shape and the source-level consumer predicate only; it does not execute a full restoreApplicationBackup fixture.",
+    "The edge must remain blocked until report-orphan detection is implemented and independently reviewed against the exact consumer digest."
+  ],
+  "edgeDisposition": {
+    "state": "BLOCKED_WITH_EXACT_FAILED_PREDICATE",
+    "failedPredicate": "For an unreferenced report object with an artifact-shaped filename in objects/report, audit().orphanFileIds must include its artifact ID; current implementation returns no such ID.",
+    "additionalGate": "AC09 only establishes current result shape and inspects the consumer predicate; full restoreApplicationBackup execution is not present in this package evidence.",
+    "release": "Do not release the CONTRACT edge until report-orphan detection is implemented, AC08 passes as required behavior, AC09 has adequate executable consumer compatibility evidence, and an independent Critic accepts the exact candidate."
+  }
 }
