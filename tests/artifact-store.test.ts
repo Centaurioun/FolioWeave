@@ -112,6 +112,7 @@ test('audit reports managed report orphans in sorted order without mutating obje
     assert.deepEqual(result.orphanFileIds, [...ids].sort());
     assert.deepEqual(result.missingArtifactIds, []);
     assert.deepEqual(result.corruptArtifactIds, []);
+    assert.deepEqual(await store.audit(), result, 'repeated audit returns equivalent sorted observations');
     for (const [artifactId, value] of bytes) {
       assert.deepEqual(await readFile(join(root, 'objects', 'report', `${artifactId}.blob`)), value);
     }
@@ -134,6 +135,7 @@ test('audit classifies corrupt and missing referenced report bytes without chang
     const result = await store.audit();
     assert.deepEqual(result.corruptArtifactIds, [corrupt.artifactId]);
     assert.deepEqual(result.missingArtifactIds, [missing.artifactId]);
+    assert.deepEqual(await readFile(join(root, 'objects', 'report', `${corrupt.artifactId}.blob`)), Buffer.from('changed'));
     assert.deepEqual(await readFile(manifestPath), manifestBefore);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

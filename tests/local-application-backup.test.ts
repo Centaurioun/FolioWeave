@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { link, lstat, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -52,6 +52,13 @@ async function updateApplicationBackupFileEntry(bundle: string, filePath: string
   manifest.fileCount = manifest.files.length;
   manifest.totalBytes = manifest.files.reduce((total, file) => total + file.sizeBytes, 0);
   await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+}
+
+async function assertRestoreFailureLeavesNoResidue(root: string, target: string) {
+  await assert.rejects(lstat(target), { code: 'ENOENT' });
+  const entries = await readdir(root);
+  assert.equal(entries.some((entry) => entry.startsWith(`.${path.basename(target)}.restore-`)), false, 'failed restore removed its staging directory');
+  await assert.rejects(lstat(path.join(root, `.${path.basename(target)}.folioweave-active.lock`)), { code: 'ENOENT' });
 }
 
 test('application backup includes durable content and restores uncertain jobs only for reconciliation', async (t) => {
@@ -250,7 +257,7 @@ test('application restore rejects an orphan report and leaves destination absent
   await writeFile(path.join(bundle, 'payload', filePath), orphanBytes, { mode: 0o600 });
   await updateApplicationBackupFileEntry(bundle, filePath, orphanBytes);
   await assert.rejects(restoreApplicationBackup(bundle, target), /Artifact backup failed integrity or orphan checks/i);
-  await assert.rejects(lstat(target), { code: 'ENOENT' });
+  await assertRestoreFailureLeavesNoResidue(root, target);
 });
 
 test('application restore rejects a corrupt referenced report and leaves destination absent', async (t) => {
@@ -263,7 +270,7 @@ test('application restore rejects a corrupt referenced report and leaves destina
   await writeFile(path.join(bundle, 'payload', filePath), corruptBytes);
   await updateApplicationBackupFileEntry(bundle, filePath, corruptBytes);
   await assert.rejects(restoreApplicationBackup(bundle, target), /Artifact backup failed integrity or orphan checks/i);
-  await assert.rejects(lstat(target), { code: 'ENOENT' });
+  await assertRestoreFailureLeavesNoResidue(root, target);
 });
 
 test('application restore rejects a missing referenced report and leaves destination absent', async (t) => {
@@ -275,7 +282,34 @@ test('application restore rejects a missing referenced report and leaves destina
   await rm(path.join(bundle, 'payload', filePath));
   await updateApplicationBackupFileEntry(bundle, filePath);
   await assert.rejects(restoreApplicationBackup(bundle, target), /Artifact backup failed integrity or orphan checks/i);
-  await assert.rejects(lstat(target), { code: 'ENOENT' });
+  await assertRestoreFailureLeavesNoResidue(root, target);
+});
+
+test('application restore removes staging directory and releases lease after staged artifact validation failure', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-report-staged-validation-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle } = await applicationBackupWithReport(root);
+  const target = path.join(root, 'restored');
+  const filePath = 'artifacts-v1/artifact-manifest-v1.json';
+  const unsupportedManifest = Buffer.from(JSON.stringify({ schemaVersion: 2, artifacts: [] }));
+  await writeFile(path.join(bundle, 'payload', filePath), unsupportedManifest, { mode: 0o600 });
+  await updateApplicationBackupFileEntry(bundle, filePath, unsupportedManifest);
+  await assert.rejects(restoreApplicationBackup(bundle, target), /Artifact backup manifest is invalid/i);
+  await assertRestoreFailureLeavesNoResidue(root, target);
+});
+
+test('application restore rejection preserves an existing destination and its contents', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-report-existing-target-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle } = await applicationBackupWithReport(root);
+  const target = path.join(root, 'restored');
+  await import('node:fs/promises').then(({ mkdir }) => mkdir(target, { mode: 0o700 }));
+  const sentinel = path.join(target, 'owned.txt');
+  const original = Buffer.from('existing destination remains caller-owned');
+  await writeFile(sentinel, original, { mode: 0o600 });
+  await assert.rejects(restoreApplicationBackup(bundle, target), /already exist/i);
+  assert.deepEqual(await readdir(target), ['owned.txt']);
+  assert.deepEqual(await readFile(sentinel), original);
 });
 
 test('application restore refuses a payload root symlink that points outside the backup', async (t) => {
