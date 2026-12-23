@@ -53,8 +53,8 @@ PR #64–72 metadata was observed as open Drafts, unmerged, documentation-only, 
 
 ## Next actions
 
-1. Obtain independent review of the 13-row H0 evidence map; continue later H1 task mapping only as independent frontier resources permit.
-2. Obtain a current Lane B resource decision before frozen installation or any test/build workload; report a reproducible test plan if dependency setup remains inadmissible.
+1. Continue later H1 task mapping in disjoint read-only ranges; the remaining 54 H3 items are ready for assignment and have no terminal dispositions.
+2. Keep frozen installation and any test/build workload held until an operation-specific footprint can be bounded; report a reproducible baseline plan while this remains unresolved.
 3. Publish a later checkpoint only after a bounded deliverable has independent review. Maintain Q08/Q09 limitations and do not release product implementation before a separate Co-Owner ruling.
 
 ## Independent checkpoint review

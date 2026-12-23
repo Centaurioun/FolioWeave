@@ -6,7 +6,7 @@
   "proposalReference": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
   "frontier": {
     "complete": ["baseline and proposal verification", "two isolated Builder canaries", "timed concurrent Builder round", "Mode A nested child qualification", "FW-0.5.3 lifecycle follow-up read-only assessment", "FW-BASELINE-QUAL-01 static discovery/resource preflight", "FW-TASK-ADJUDICATION-01 H0 subset 13 H3 / 9 H2 evidence-gap map", "Checkpoint 0004 independent review PASS after one corrected finding"],
-    "active": ["FW-TASK-ADJUDICATION-01 remaining 54 H3 across H1=1–7; no terminal dispositions yet"],
+    "active": ["FW-TASK-ADJUDICATION-01 continuation: remaining 54 H3 across H1=1–7 are ready for assignment; no worker currently dispatched and no terminal dispositions"],
     "blockedOrUnsupported": ["safe worker resource release, global cooperative pause, controller succession, and general forced cancellation are not verified", "dependency install/test/build admission awaits operation-specific storage estimate"],
     "next": ["continue read-only H3 mapping in disjoint H1 ranges", "retain separate implementation/acceptance dimensions and unknown states", "preserve no-product-implementation release gate"]
   },
