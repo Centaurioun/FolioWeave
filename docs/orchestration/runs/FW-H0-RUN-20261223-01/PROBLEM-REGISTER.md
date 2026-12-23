@@ -69,4 +69,15 @@ The bounded read-only reconciliation verified the canonical main HEAD/tree again
 - **Finding:** The first R1 candidate globally excluded any path component named `helpers`, which could omit valid package source tests such as `packages/demo/src/helpers/parser.test.ts`.
 - **Evidence:** Independent Critic review of `0923f129e9fa97773471e3691baa297ba610e60c` returned NEEDS WORK (P2). The exact successor `d21c5f9cd6a036a6f048659b80e2a928dd6b98ac` removes that broad exclusion and adds a positive synthetic package-helper regression while retaining the root `tests/helpers` support exclusion.
 - **Verification:** Independent Critic re-review returned PASS; focused regression 8/8, full default gate 727/727, lint passed, final candidate worktree clean.
-- **Recovery disposition:** Resolved in the successor. Published to the existing Draft PR #75 after PASS. Task acceptance remains with the Co-Owner; hosted Actions was still in progress at last observation.
+- **Recovery disposition:** Resolved in the successor. Published to the existing Draft PR #75 after PASS. Co-Owner RUL-058 accepted FW-0.3.2 at the exact candidate; hosted Actions run 51351781496 later completed successfully. Integration remains separate and unauthorized.
+
+## Administrative incident disposition under Co-Owner RUL-064
+
+The bounded incident investigation is administratively concluded as `INVESTIGATION_COMPLETE — CONTAINED — PRIOR_CONFIGURATION_UNKNOWN`. The unauthorized Git operation remains recorded as an authority-boundary violation. The current origin points to the expected repository, but its prior value and full path-by-path dirty inventory are not recoverable from the available durable records. No restoration was performed. No further canonical checkout operation is planned unless the Owner requests it or new evidence indicates material impact. RUL-065 keeps explicit repository targeting mandatory for all later Git mutations.
+
+## FW-5.3.1 synthetic artifact audit evidence
+
+- **Observed behavior:** On exact baseline `843dcdb4798126bd9f04c006ac994943386138be`, a synthetic seven-case matrix using the existing `LocalArtifactStore` found: valid report passes; modified report bytes and changed manifest digest mark the report corrupt; missing report and missing primary object are reported missing; malformed JSON rejects during `load()`; an unmanifested report object is not returned as an orphan.
+- **Independent evidence review:** Critic `01a2a316-436f-7413-91ff-5bfe71a1cec8`, turn `01a2a342-e099-7422-9e23-3261412708f5`, returned PASS after comparing the preserved matrix with the exact baseline source and tests. The Critic did not rerun the matrix.
+- **Interpretation:** The report-directory enumeration gap is reproduced as behavior. Whether orphan reports must be reported, retained, ignored, or handled elsewhere is still a contract question; do not label it a product defect or authorize deletion until the audit contract is established.
+- **Scope and disposition:** No product files changed, no dependencies installed, and no product tests were run. This does not satisfy all of FW-5.3.1's catalog exit (hash, provenance and reviewer records with tamper-negative evidence) and does not discharge its FW-0.4.2/FW-5.1.1 contract edges.
