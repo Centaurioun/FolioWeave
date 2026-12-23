@@ -1,14 +1,22 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, open, unlink } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, resolve, sep } from 'node:path';
+import { access, lstat, open, realpath, unlink } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 
 const MAX_REQUEST_BYTES = 16 * 1024;
 const MAX_RESPONSE_BYTES = 4096;
 const MAX_DEADLINE_MS = 30_000;
 const CAPABILITY = 'inspect-idml-bytes';
 const consumedNonces = new Set<string>();
+
+function hasControlOrNul(value: string): boolean {
+  return /[\u0000-\u001f\u007f]/.test(value);
+}
+
+function hasTraversalSegment(rawPath: string): boolean {
+  return rawPath.split(/[\\/]/).includes('..');
+}
 
 export interface SyntheticMaterialization {
   readonly materializationId: string;
@@ -101,17 +109,23 @@ function exactKeys(value: unknown, keys: readonly string[]): value is Record<str
 }
 function fail(message: string): never { throw new Error(message); }
 
-function validate(input: SyntheticWorkerInput): { path: string; target: Record<string, unknown>; request: Record<string, unknown>; digest: string } {
+function validate(input: SyntheticWorkerInput, options: SyntheticWorkerOptions): { path: string; target: Record<string, unknown>; request: Record<string, unknown>; digest: string } {
   const m = input?.materialization;
   const scope = input?.scope;
+  if (!options || typeof options.lockPath !== 'string' || options.lockPath.length === 0 || options.lockPath.length > 2048 ||
+      hasControlOrNul(options.lockPath) || !isAbsolute(options.lockPath) || hasTraversalSegment(options.lockPath) ||
+      !basename(options.lockPath) || basename(options.lockPath) === '.' || basename(options.lockPath) === '..') fail('Invalid synthetic worker lockPath.');
+  if (options.timeoutMs !== undefined && (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > MAX_DEADLINE_MS)) fail('Invalid synthetic worker timeoutMs.');
   if (!input || typeof input.jobId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(input.jobId) ||
       !scope || !/^[A-Za-z0-9._:-]{1,128}$/.test(scope.projectId) || !/^[A-Za-z0-9._:-]{1,128}$/.test(scope.documentId) ||
       !/^[A-Za-z0-9._:-]{1,128}$/.test(scope.sourceArtifactId) || !/^[a-f0-9]{64}$/.test(scope.sourceSha256) ||
       !/^[A-Za-z0-9._:-]{1,128}$/.test(scope.derivativeArtifactId) || !/^[A-Za-z0-9._:-]{1,128}$/.test(scope.issuePlanId) ||
       !Number.isSafeInteger(scope.issuePlanVersion) || scope.issuePlanVersion < 1 || !/^[a-f0-9]{64}$/.test(scope.catalogRequestDigest) ||
       !m || typeof m.materializationId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(m.materializationId) ||
-      typeof m.fileName !== 'string' || !m.fileName.endsWith('.idml') || m.fileName !== basename(m.fileName) || m.fileName.includes(sep) ||
-      !isAbsolute(m.workspaceRoot) || !isAbsolute(m.absolutePath) || resolve(m.absolutePath) !== resolve(m.workspaceRoot, m.fileName) ||
+      typeof m.fileName !== 'string' || hasControlOrNul(m.fileName) || !m.fileName.endsWith('.idml') || m.fileName !== basename(m.fileName) || m.fileName.includes(sep) || m.fileName.includes('\\') || m.fileName === '.' || m.fileName === '..' ||
+      typeof m.workspaceRoot !== 'string' || hasControlOrNul(m.workspaceRoot) || !isAbsolute(m.workspaceRoot) || hasTraversalSegment(m.workspaceRoot) ||
+      typeof m.absolutePath !== 'string' || hasControlOrNul(m.absolutePath) || !isAbsolute(m.absolutePath) || hasTraversalSegment(m.absolutePath) ||
+      resolve(m.absolutePath) !== resolve(m.workspaceRoot, m.fileName) ||
       !/^[a-f0-9]{64}$/.test(m.sha256) || !Number.isSafeInteger(m.sizeBytes) || m.sizeBytes < 0 || m.sizeBytes > 64 * 1024 * 1024 ||
       !Number.isSafeInteger(m.device) || !Number.isSafeInteger(m.inode) || m.linkCount !== 1 ||
       !Number.isSafeInteger(input.deadlineMs) || input.deadlineMs < 1 || input.deadlineMs > MAX_DEADLINE_MS) fail('Invalid synthetic worker request.');
@@ -122,12 +136,12 @@ function validate(input: SyntheticWorkerInput): { path: string; target: Record<s
 }
 
 export async function runSyntheticReadinessWorker(input: SyntheticWorkerInput, options: SyntheticWorkerOptions): Promise<SyntheticReadinessReceipt> {
-  const prepared = validate(input);
+  const prepared = validate(input, options);
   if (options.signal?.aborted) fail('Worker request was cancelled before dispatch.');
   const now = options.now ?? Date.now;
   const sessionId = options.sessionId ?? randomBytes(16).toString('hex');
   const nonce = options.nonce ?? randomBytes(32).toString('hex');
-  if (!/^[a-f0-9]{32,128}$/.test(sessionId) || !/^[a-f0-9]{32,128}$/.test(nonce) || consumedNonces.has(nonce)) fail('Session or nonce is invalid or already consumed.');
+  if (hasControlOrNul(sessionId) || hasControlOrNul(nonce) || !/^[a-f0-9]{32,128}$/.test(sessionId) || !/^[a-f0-9]{32,128}$/.test(nonce) || consumedNonces.has(nonce)) fail('Session or nonce is invalid or already consumed.');
   consumedNonces.add(nonce); // A failed/dispatched nonce is never made available for retry.
   const parentPid = process.pid;
   const requestId = input.jobId;
@@ -137,6 +151,26 @@ export async function runSyntheticReadinessWorker(input: SyntheticWorkerInput, o
   const event = async (state: SyntheticLifecycleEvent['state'], fields: Partial<SyntheticLifecycleEvent> = {}): Promise<void> => {
     await options.onLifecycle?.({ state, sessionId, requestId, requestDigest, nonceDigest: sha(nonce), deadlineAt: iso(deadlineAt), occurredAt: iso(now()), hostContacted: false, ...fields });
   };
+  try {
+    const [rootStat, fileStat, realRoot, realFileDir, realFile] = await Promise.all([
+      lstat(input.materialization.workspaceRoot),
+      lstat(prepared.path),
+      realpath(input.materialization.workspaceRoot),
+      realpath(dirname(prepared.path)),
+      realpath(prepared.path),
+    ]);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || !fileStat.isFile() || fileStat.isSymbolicLink() ||
+        realFileDir !== realRoot || realFile !== join(realRoot, input.materialization.fileName)) {
+      await event('refused');
+      fail('Synthetic worker materialization path is a symlink or escapes workspaceRoot.');
+    }
+    if (!options.spawn) {
+      await access(process.execPath, fsConstants.X_OK);
+    }
+  } catch (error) {
+    await event('refused');
+    fail(error instanceof Error ? error.message : 'Synthetic worker materialization or executable is unsafe.');
+  }
   try {
     const lockDirectory = await lstat(dirname(options.lockPath));
     if (!lockDirectory.isDirectory() || lockDirectory.isSymbolicLink() || (lockDirectory.mode & 0o077) !== 0 || lockDirectory.uid !== process.getuid?.()) fail('Worker lock directory must be private and owned by this user.');

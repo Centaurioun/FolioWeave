@@ -112,7 +112,7 @@ function buildEraFromIssues(
     contributingIssueHashes,
     baselineGeometry: baselineGeometry as DesignEra['baselineGeometry'],
     baselineTypography: baselineTypography as DesignEra['baselineTypography'],
-    archetypeIds: Array.from(new Set(archetypeIds)),
+    archetypeIds: Array.from(new Set(archetypeIds)).sort(),
     status: isLatest ? 'active-current' : 'historical-locked',
   };
 

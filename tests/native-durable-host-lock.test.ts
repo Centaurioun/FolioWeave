@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -334,6 +334,218 @@ test('Durable Host Lock: dead PID and expired heartbeat retain barrier and block
     const raw = await readFile(lockFilePath, 'utf8');
     const onDisk = JSON.parse(raw);
     assert.equal(onDisk.jobId, 'crashed-job-with-barrier');
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: rejects permissive (0o755/0o777) lockDir', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-perm-'));
+  try {
+    for (const mode of [0o755, 0o777]) {
+      const lockDir = path.join(tempDir, `dir-${mode.toString(8)}`);
+      await mkdir(lockDir, { mode: 0o700 });
+      await chmod(lockDir, mode);
+      const lockFilePath = path.join(lockDir, 'host.lock');
+
+      await assert.rejects(
+        () => acquireDurableHostLock('perm-job', { lockFilePath, heartbeatIntervalMs: 0 }),
+        (err: unknown) => {
+          assert(err instanceof HostLockStateError);
+          assert.match(err.message, /UNSAFE_HOST_LOCK_DIRECTORY/);
+          return true;
+        },
+      );
+      assert.equal(await readFile(lockFilePath, 'utf8').catch(() => null), null);
+    }
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: rejects symlinked lockDir and symlinked ancestor', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-symlink-'));
+  try {
+    const realDir = path.join(tempDir, 'real-dir');
+    await mkdir(realDir, { mode: 0o700 });
+
+    const leafSymlink = path.join(tempDir, 'leaf-link');
+    await symlink(realDir, leafSymlink);
+    await assert.rejects(
+      () => acquireDurableHostLock('leaf-sym-job', {
+        lockFilePath: path.join(leafSymlink, 'host.lock'),
+        heartbeatIntervalMs: 0,
+      }),
+      (err: unknown) => {
+        assert(err instanceof HostLockStateError);
+        assert.match(err.message, /UNSAFE_HOST_LOCK_DIRECTORY/);
+        return true;
+      },
+    );
+
+    const ancestorSymlink = path.join(tempDir, 'ancestor-link');
+    await symlink(realDir, ancestorSymlink);
+    await assert.rejects(
+      () => acquireDurableHostLock('ancestor-sym-job', {
+        lockFilePath: path.join(ancestorSymlink, 'nested', 'host.lock'),
+        heartbeatIntervalMs: 0,
+      }),
+      (err: unknown) => {
+        assert(err instanceof HostLockStateError);
+        assert.match(err.message, /UNSAFE_HOST_LOCK_DIRECTORY/);
+        return true;
+      },
+    );
+    assert.equal(await readFile(path.join(realDir, 'nested', 'host.lock'), 'utf8').catch(() => null), null);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: release() refuses to unlink when inode is swapped', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-swap-ino-'));
+  const lockFilePath = path.join(tempDir, 'host.lock');
+  try {
+    const handle = await acquireDurableHostLock('original-job', { lockFilePath, heartbeatIntervalMs: 0 });
+    const foreignPayload: HostLockPayload = {
+      ...handle.payload,
+      lockId: 'foreign-lock-id',
+      jobId: 'foreign-job',
+    };
+
+    // Unlink and recreate to guarantee a new inode with a foreign lockId.
+    await unlink(lockFilePath);
+    await writeFile(lockFilePath, JSON.stringify(foreignPayload, null, 2));
+
+    await assert.rejects(
+      () => handle.release('done'),
+      (err: unknown) => {
+        assert(err instanceof HostLockStateError);
+        assert.match(err.message, /Refusing to unlink/);
+        return true;
+      },
+    );
+
+    const preserved = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(preserved.lockId, 'foreign-lock-id');
+    assert.equal(preserved.jobId, 'foreign-job');
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: release() refuses to unlink when lockId is replaced in place', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-swap-id-'));
+  const lockFilePath = path.join(tempDir, 'host.lock');
+  try {
+    const handle = await acquireDurableHostLock('original-job', { lockFilePath, heartbeatIntervalMs: 0 });
+    const foreignPayload: HostLockPayload = {
+      ...handle.payload,
+      lockId: 'replaced-lock-id',
+      jobId: 'replaced-job',
+    };
+
+    // Overwrite in place (same inode, different lockId).
+    await writeFile(lockFilePath, JSON.stringify(foreignPayload, null, 2));
+
+    await assert.rejects(
+      () => handle.release('done'),
+      (err: unknown) => {
+        assert(err instanceof HostLockStateError);
+        assert.match(err.message, /Refusing to unlink/);
+        return true;
+      },
+    );
+
+    const preserved = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(preserved.lockId, 'replaced-lock-id');
+    assert.equal(preserved.jobId, 'replaced-job');
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: raced reconcileStaleLock does not unlink replacement lock', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-race-reconcile-'));
+  const lockFilePath = path.join(tempDir, 'host.lock');
+  try {
+    const stalePayload: HostLockPayload = {
+      lockId: 'stale-lock-1',
+      pid: 99999999,
+      worktreePath: tempDir,
+      sessionId: 'session-old',
+      hostIdentity: 'Adobe InDesign 2026',
+      jobId: 'old-dead-job',
+      acquiredAt: new Date(Date.now() - 3_600_000).toISOString(),
+      heartbeatAt: new Date(Date.now() - 3_600_000).toISOString(),
+      state: 'reserved',
+    };
+    await writeFile(lockFilePath, JSON.stringify(stalePayload));
+
+    let racerLockId = '';
+    await assert.rejects(
+      () => acquireDurableHostLock('late-reclaimer', {
+        lockFilePath,
+        heartbeatIntervalMs: 0,
+        reconcileStaleLock: async (existing) => {
+          assert.equal(existing.lockId, 'stale-lock-1');
+          // Simulate another process reclaiming the stale lock while we reconcile.
+          await unlink(lockFilePath);
+          const racer = await acquireDurableHostLock('racer-winner', {
+            lockFilePath,
+            heartbeatIntervalMs: 0,
+          });
+          racerLockId = racer.payload.lockId;
+          return true;
+        },
+      }),
+      (err: unknown) => {
+        assert(err instanceof HostLockConflictError);
+        assert.match(err.message, /changed during reconciliation/);
+        return true;
+      },
+    );
+
+    const onDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(onDisk.jobId, 'racer-winner');
+    assert.equal(onDisk.lockId, racerLockId);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: withDurableHostLock preserves primary error when dispatched transition throws', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-err-preserve-'));
+  const lockFilePath = path.join(tempDir, 'host.lock');
+  try {
+    const primaryError = new Error('PRIMARY_DISPATCH_FAILURE');
+    await assert.rejects(
+      () => withDurableHostLock(
+        'err-preserve-job',
+        async (lock) => {
+          await lock.transitionState('dispatched');
+          // Force transitionState('unknown-outcome') to throw inside catch.
+          const originalTransition = lock.transitionState.bind(lock);
+          lock.transitionState = async (nextState, details) => {
+            if (nextState === 'unknown-outcome') {
+              throw new Error('SECONDARY_TRANSITION_FAILURE');
+            }
+            return originalTransition(nextState, details);
+          };
+          throw primaryError;
+        },
+        { lockFilePath, heartbeatIntervalMs: 0 },
+      ),
+      (err: unknown) => {
+        assert.equal(err, primaryError);
+        return true;
+      },
+    );
+
+    // Lock must remain on disk in dispatched state (fail-closed, not released).
+    const onDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(onDisk.jobId, 'err-preserve-job');
+    assert.equal(onDisk.state, 'dispatched');
   } finally {
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }

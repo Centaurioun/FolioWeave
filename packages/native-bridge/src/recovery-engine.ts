@@ -10,6 +10,7 @@ import {
 import { safeCloseTargetDocument } from './cleanup.ts';
 import {
   isProcessRunning,
+  probeProcessState,
   resolveMachineWideLockFilePath,
   type HostLockPayload,
 } from './durable-host-lock.ts';
@@ -129,12 +130,33 @@ async function readMatchingStoppedLock(lockFilePath: string, jobId: string, lock
   } finally {
     await handle.close();
   }
-  if (!payload || typeof payload !== 'object' || !Number.isSafeInteger(payload.pid) || payload.pid <= 0 || payload.jobId !== jobId || payload.lockId !== lockId ||
+  if (!payload || typeof payload !== 'object' || !Number.isSafeInteger(payload.pid) || payload.pid <= 0 ||
+      typeof payload.hostIdentity !== 'string' || payload.hostIdentity.trim().length === 0 ||
+      /[\u0000-\u001f\u007f]/.test(payload.hostIdentity) ||
+      payload.jobId !== jobId || payload.lockId !== lockId ||
       !Number.isFinite(Date.parse(payload.acquiredAt)) || !Number.isFinite(Date.parse(payload.heartbeatAt))) {
     throw new Error('HOST_LOCK_IDENTITY_MISMATCH: lock payload does not match the requested job and lock');
   }
-  if (isProcessRunning(payload.pid)) throw new Error('HOST_LOCK_OWNER_STILL_RUNNING: original lock owner is active or its PID was reused');
+  const pidProbe = probeProcessState(payload.pid);
+  if (pidProbe !== 'dead') {
+    throw new Error(
+      `HOST_LOCK_OWNER_STILL_RUNNING: original lock owner is active, restricted, or unverifiable (probe=${pidProbe})`,
+    );
+  }
   return payload;
+}
+
+/**
+ * Guarantees that jobs in an uncertain or active recovery-barrier state
+ * NEVER auto-retry a potentially completed mutation.
+ */
+export function assertNoAutoRetryAllowed(record: DurableJobRecord | null | undefined): void {
+  if (!record) return;
+  if (record.barrierActive || record.state === 'UNKNOWN_RECOVERY_BARRIER') {
+    throw new Error(
+      `AUTO_RETRY_FORBIDDEN_RECOVERY_BARRIER: job ${record.jobId} is in ${record.state} (barrierActive=${record.barrierActive}); explicit reconciliation is required before any new attempt.`,
+    );
+  }
 }
 
 export class DurableRecoveryStore {
@@ -163,6 +185,12 @@ export class DurableRecoveryStore {
     let record: DurableJobRecord | null = await this.getJobRecord(jobId);
     const creatingRecord = record === null;
     if (state === 'PENDING' && record) throw new Error('NATIVE_JOB_REPLAY_REFUSED: a durable job record already exists for this job ID');
+    if (record && (record.barrierActive || record.state === 'UNKNOWN_RECOVERY_BARRIER') &&
+        (state === 'PENDING' || state === 'ACQUIRED' || state === 'EXECUTING')) {
+      throw new Error(
+        `AUTO_RETRY_FORBIDDEN_RECOVERY_BARRIER: cannot transition job ${jobId} from ${record.state} back to ${state} without explicit reconciliation.`,
+      );
+    }
     const now = new Date().toISOString();
     if (state === 'RECONCILED' && metadata?.details) {
       const { evidenceDigest: _oldDigest, ...detailsWithoutDigest } = metadata.details;
@@ -256,11 +284,23 @@ export class DurableRecoveryStore {
 
   async getJobRecord(jobId: string): Promise<DurableJobRecord | null> {
     const filePath = this.getJobFilePath(jobId);
+    let raw: string;
     try {
-      const raw = await readFile(filePath, 'utf8');
-      return JSON.parse(raw) as DurableJobRecord;
-    } catch {
-      return null;
+      raw = await readFile(filePath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return null;
+      }
+      throw new Error(`CORRUPT_RECOVERY_RECORD: unable to read recovery record for job ${jobId}: ${String(error)}`);
+    }
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('recovery record is not a JSON object');
+      }
+      return parsed as DurableJobRecord;
+    } catch (error) {
+      throw new Error(`CORRUPT_RECOVERY_RECORD: invalid recovery record for job ${jobId}: ${String(error)}`);
     }
   }
 
@@ -269,18 +309,27 @@ export class DurableRecoveryStore {
       const rec = await this.getJobRecord(jobId);
       return rec?.barrierActive ? rec : null;
     }
+    let files: string[];
     try {
-      const files = await readdir(this.storeDir);
-      for (const file of files) {
-        if (!file.startsWith('job-') || !file.endsWith('.json')) continue;
-        const raw = await readFile(path.join(this.storeDir, file), 'utf8');
-        const rec = JSON.parse(raw) as DurableJobRecord;
-        if (rec.barrierActive) {
-          return rec;
-        }
+      files = await readdir(this.storeDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return null;
       }
-    } catch {
-      // dir might not exist yet
+      throw new Error(`CORRUPT_RECOVERY_STORE: unable to scan recovery store: ${String(error)}`);
+    }
+    for (const file of files) {
+      if (!file.startsWith('job-') || !file.endsWith('.json')) continue;
+      const raw = await readFile(path.join(this.storeDir, file), 'utf8');
+      let rec: DurableJobRecord;
+      try {
+        rec = JSON.parse(raw) as DurableJobRecord;
+      } catch (error) {
+        throw new Error(`CORRUPT_RECOVERY_RECORD: invalid JSON in ${file}: ${String(error)}`);
+      }
+      if (rec.barrierActive) {
+        return rec;
+      }
     }
     return null;
   }
@@ -641,16 +690,18 @@ export async function releaseReconciledHostLock(
   }
 
   const lockFilePath = options?.lockFilePath ?? resolveMachineWideLockFilePath();
+  const lockDir = path.dirname(lockFilePath);
   const before = await lstat(lockFilePath).catch(() => null);
   if (!before?.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
     throw new Error('HOST_LOCK_IDENTITY_MISMATCH: expected regular single-link host lock is missing or unsafe');
   }
-  const file = await open(lockFilePath, fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0));
+  const file = await open(lockFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
   try {
     const opened = await file.stat();
     if (opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== 1) {
       throw new Error('HOST_LOCK_IDENTITY_MISMATCH: lock file identity changed during reconciliation release');
     }
+    let currentIdentity = { dev: opened.dev, ino: opened.ino };
     const payload = JSON.parse(await file.readFile('utf8')) as HostLockPayload;
     const isPreDispatchFailure = terminalOutcome === 'failure-cleaned' &&
       details?.dispatchEvidence === 'durable-state-before-EXECUTING-and-reserved-lock' && !details?.operatorQuiescence;
@@ -666,6 +717,11 @@ export async function releaseReconciledHostLock(
       throw new Error('HOST_LOCK_OWNER_STILL_RUNNING: stop the original lock owner before operator release');
     }
 
+    const syncLockDirectory = async () => {
+      const lockDirectory = await open(lockDir, fsConstants.O_RDONLY);
+      try { await lockDirectory.sync(); } finally { await lockDirectory.close(); }
+    };
+
     const writeState = async (state: HostLockPayload['state']) => {
       const updated: HostLockPayload = {
         ...payload,
@@ -674,20 +730,54 @@ export async function releaseReconciledHostLock(
         details: { ...payload.details, reconciliationJobId: jobId, reconciliationLockId: expectedLockId },
       };
       const serialized = `${JSON.stringify(updated, null, 2)}\n`;
-      await file.truncate(0);
-      await file.write(serialized, 0, 'utf8');
-      await file.sync();
+      const tempPath = path.join(lockDir, `.${path.basename(lockFilePath)}.tmp-${process.pid}-${randomUUID()}`);
+      let renamed = false;
+      try {
+        const tempHandle = await open(
+          tempPath,
+          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
+          0o600,
+        );
+        let nextIdentity: { dev: number; ino: number };
+        try {
+          const tempStat = await tempHandle.stat();
+          if (!tempStat.isFile() || tempStat.nlink !== 1) {
+            throw new Error('HOST_LOCK_IDENTITY_MISMATCH: temporary lock file is not a regular single-link file');
+          }
+          nextIdentity = { dev: tempStat.dev, ino: tempStat.ino };
+          await tempHandle.writeFile(serialized, { encoding: 'utf8' });
+          await tempHandle.sync();
+        } finally {
+          await tempHandle.close();
+        }
+
+        const currentBeforeRename = await lstat(lockFilePath).catch(() => null);
+        if (!currentBeforeRename || !currentBeforeRename.isFile() || currentBeforeRename.isSymbolicLink() ||
+            currentBeforeRename.dev !== currentIdentity.dev || currentBeforeRename.ino !== currentIdentity.ino ||
+            currentBeforeRename.nlink !== 1) {
+          throw new Error('HOST_LOCK_IDENTITY_MISMATCH: lock path was replaced before state update');
+        }
+        await rename(tempPath, lockFilePath);
+        renamed = true;
+        currentIdentity = nextIdentity;
+        await syncLockDirectory();
+      } catch (err) {
+        if (!renamed) {
+          await unlink(tempPath).catch(() => undefined);
+        }
+        throw err;
+      }
     };
     if (payload.state !== 'reconciled' && payload.state !== 'released') await writeState('reconciled');
     if (payload.state !== 'released') await writeState('released');
 
     const current = await lstat(lockFilePath).catch(() => null);
-    if (!current || current.dev !== opened.dev || current.ino !== opened.ino || current.nlink !== 1) {
+    if (!current || !current.isFile() || current.isSymbolicLink() ||
+        current.dev !== currentIdentity.dev || current.ino !== currentIdentity.ino || current.nlink !== 1) {
       throw new Error('HOST_LOCK_IDENTITY_MISMATCH: lock path was replaced before release');
     }
     await unlink(lockFilePath);
-    const lockDirectory = await open(path.dirname(lockFilePath), fsConstants.O_RDONLY);
-    try { await lockDirectory.sync(); } finally { await lockDirectory.close(); }
+    await syncLockDirectory();
     return { jobId, lockId: expectedLockId, released: true };
   } finally {
     await file.close();

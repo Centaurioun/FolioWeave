@@ -1,13 +1,13 @@
-import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { SemanticDocumentContext } from '../../packages/contracts/src/index.ts';
-import { buildSyntheticDocxBuffer } from '../../packages/fixtures/src/index.ts';
 import type { AppleEventScriptRunner } from '../../packages/native-bridge/src/appleevent-runner.ts';
 import {
   ensureSafePublishingDirectory,
   executeNativePublishingPipeline,
+  type AdmissionClaimBinding,
+  type AdmissionClaimVerifier,
   type NativePublishingEngineReceipt,
   type NativePublishingApproval,
 } from '../../packages/native-bridge/src/native-publishing-engine.ts';
@@ -20,6 +20,9 @@ interface CliArgs {
   readonly preset?: string;
   readonly help?: boolean;
   readonly approvalPath?: string;
+  readonly claimPath?: string;
+  readonly contextPath?: string;
+  readonly jobId?: string;
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -66,9 +69,50 @@ function parseArgs(argv: string[]): CliArgs {
       out.approvalPath = path.resolve(val);
       continue;
     }
+    if (arg === '--claim') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error('--claim requires a path to a server-issued admission claim JSON file.');
+      out.claimPath = path.resolve(val);
+      continue;
+    }
+    if (arg === '--context') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error('--context requires a path to a semantic document context JSON file.');
+      out.contextPath = path.resolve(val);
+      continue;
+    }
+    if (arg === '--job-id') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error('--job-id requires a job identifier.');
+      out.jobId = val;
+      continue;
+    }
     throw new Error(`Unknown option: ${arg}`);
   }
   return out as CliArgs;
+}
+
+interface SerializedSemanticDocumentContext {
+  readonly fingerprint: string;
+  readonly activeStoryIds: readonly string[];
+  readonly orphanStoryIds?: readonly string[];
+  readonly knownFrameIds?: readonly string[];
+  readonly knownArchetypeIds?: readonly string[];
+  readonly approvedOperationIds?: readonly string[];
+}
+
+function hydrateSemanticContext(raw: SerializedSemanticDocumentContext): SemanticDocumentContext {
+  if (!raw || typeof raw.fingerprint !== 'string' || !Array.isArray(raw.activeStoryIds)) {
+    throw new Error('ERR_SEMANTIC_CONTEXT_REQUIRED: invalid semantic document context JSON.');
+  }
+  return {
+    fingerprint: raw.fingerprint,
+    activeStoryIds: new Set(raw.activeStoryIds),
+    orphanStoryIds: new Set(raw.orphanStoryIds ?? []),
+    knownFrameIds: new Set(raw.knownFrameIds ?? []),
+    knownArchetypeIds: new Set(raw.knownArchetypeIds ?? []),
+    approvedOperationIds: new Set(raw.approvedOperationIds ?? []),
+  };
 }
 
 export interface RunNativePublishingCliOptions {
@@ -76,6 +120,13 @@ export interface RunNativePublishingCliOptions {
   readonly runner?: AppleEventScriptRunner;
   readonly printStdout?: boolean;
   readonly approval?: NativePublishingApproval;
+  readonly admissionClaim?: AdmissionClaimBinding;
+  readonly admissionClaimVerifier?: AdmissionClaimVerifier;
+  readonly semanticContext?: SemanticDocumentContext;
+  readonly jobId?: string;
+  readonly expectedVersion?: number;
+  readonly currentPlanVersion?: number;
+  readonly verifyReopen?: boolean;
 }
 
 export async function runNativePublishingCli(
@@ -90,59 +141,84 @@ export async function runNativePublishingCli(
         'Usage:\n' +
         '  npm run native:publish [-- [options]]\n\n' +
         'Options:\n' +
-        '  --docx <path>        Path to input DOCX manuscript (generates synthetic DOCX if omitted)\n' +
-        '  --story <id>         Target InDesign Story ID (default: "401" or first spread story)\n' +
-        '  --output-dir <path>  Output directory for publication artifacts\n' +
+        '  --docx <path>        Path to input DOCX manuscript (required)\n' +
+        '  --story <id>         Target InDesign Story ID (required unless bound in approval)\n' +
+        '  --output-dir <path>  Output directory inside <workspaceRoot>/.local/artifacts/publishing\n' +
         '  --run-id <id>        Unique publication run identifier\n' +
         '  --preset <name>      PDF export preset (default: "[High Quality Print]")\n' +
         '  --approval <path>    Pre-existing signed approval JSON (required)\n' +
+        '  --claim <path>       Server-issued admission claim JSON (required)\n' +
+        '  --context <path>     Verified semantic document context JSON (required)\n' +
+        '  --job-id <id>        Admitted job ID matching approval and claim\n' +
         '  --help, -h           Show this help message\n',
     );
     return { runDir: '', receipt: null as any, manifestPath: '' };
+  }
+
+  // Validate approval, admission claim, source DOCX, and semantic context BEFORE creating any directory.
+  const approval = options?.approval ?? (args.approvalPath
+    ? JSON.parse(await readFile(args.approvalPath, 'utf8')) as NativePublishingApproval
+    : undefined);
+  if (!approval) {
+    throw new Error('ONAY_GEREKLI: pass a pre-existing signed approval with --approval <path>.');
+  }
+
+  const admissionClaim = options?.admissionClaim ?? (args.claimPath
+    ? JSON.parse(await readFile(args.claimPath, 'utf8')) as AdmissionClaimBinding
+    : undefined);
+  if (!admissionClaim) {
+    throw new Error('ERR_ADMISSION_CLAIM_REQUIRED: live CLI dispatch requires a server-issued admission claim (--claim <path>).');
+  }
+
+  const admissionClaimVerifier = options?.admissionClaimVerifier;
+  if (!admissionClaimVerifier) {
+    throw new Error('ERR_ADMISSION_CLAIM_REQUIRED: live CLI dispatch requires a verified admissionClaimVerifier.');
+  }
+
+  if (!args.docxPath) {
+    throw new Error('ONAY_GEREKLI: --docx <path> is required; synthetic DOCX substitution is forbidden when approval binds sourceDocxSha256.');
+  }
+  const docxPath = args.docxPath;
+
+  const semanticContext = options?.semanticContext ?? (args.contextPath
+    ? hydrateSemanticContext(JSON.parse(await readFile(args.contextPath, 'utf8')) as SerializedSemanticDocumentContext)
+    : undefined);
+  if (!semanticContext) {
+    throw new Error('ERR_SEMANTIC_CONTEXT_REQUIRED: pass a verified semantic document context with --context <path>.');
+  }
+
+  const jobId = options?.jobId ?? args.jobId;
+  if (!jobId) {
+    throw new Error('ERR_ADMISSION_CLAIM_REQUIRED: --job-id <id> matching the admitted claim and approval is required.');
+  }
+
+  const targetStoryId = args.targetStoryId ?? approval.targetStoryId;
+  if (!targetStoryId) {
+    throw new Error('ONAY_GEREKLI: --story <id> is required.');
   }
 
   const workspaceRoot = options?.workspaceRoot ?? process.cwd();
   const runId = args.runId ?? `publish-${Date.now().toString(16)}`;
   const runDir = await ensureSafePublishingDirectory(workspaceRoot, args.outputDir, runId);
 
-  let docxPath = args.docxPath;
-  if (!docxPath) {
-    // Generate synthetic DOCX fixture in the runDir
-    const syntheticBuffer = await buildSyntheticDocxBuffer('simple-article');
-    docxPath = path.join(runDir, 'synthetic-article.docx');
-    await writeFile(docxPath, syntheticBuffer);
-  }
-
-  const targetStoryId = args.targetStoryId ?? 'auto';
-  const approval = options?.approval ?? (args.approvalPath
-    ? JSON.parse(await readFile(args.approvalPath, 'utf8')) as NativePublishingApproval
-    : undefined);
-  if (!approval) throw new Error('ONAY_GEREKLI: pass a pre-existing signed approval with --approval <path>.');
-  const approvedOperationId = approval.operationId;
-  const semanticContext: SemanticDocumentContext = {
-    fingerprint: 'fp-target-doc-live',
-    activeStoryIds: new Set([targetStoryId]),
-    orphanStoryIds: new Set(['uc29']),
-    knownFrameIds: new Set(['501']),
-    knownArchetypeIds: new Set(),
-    approvedOperationIds: new Set(),
-  };
-
   const receipt = await executeNativePublishingPipeline({
-    jobId: `job-${runId}`,
+    jobId,
     docxPath,
     targetStoryId,
     semanticContext,
-    expectedVersion: 1,
-    currentPlanVersion: 1,
-    approvedOperationId,
+    expectedVersion: options?.expectedVersion ?? approval.expectedVersion,
+    currentPlanVersion: options?.currentPlanVersion ?? approval.planVersion,
+    approvedOperationId: approval.operationId,
     approval,
+    admissionClaim,
     options: {
       workspaceRoot,
       outputDir: runDir,
       runId,
       runner: options?.runner,
       pdfExportPreset: args.preset ?? '[High Quality Print]',
+      admissionClaimVerifier,
+      verifyReopen: options?.verifyReopen,
     },
   });
 

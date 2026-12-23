@@ -1,0 +1,2864 @@
+{
+  "schemaVersion": "1.0.0",
+  "taskId": "FW-0.2.1",
+  "runId": "FW-H0-RUN-20261223-01",
+  "evaluatedAt": "2026-12-23",
+  "baseline": {
+    "mainCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "mainTree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "priorProductBaselines": [
+      "843dcdb4798126bd9f04c006ac994943386138be",
+      "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f"
+    ],
+    "governanceProposalCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "governanceStatus": "PROPOSED / NOT_RELEASED",
+    "swarmPkg09Pr72Commit": "d633d228b422b926ec611535e9957fff2d9288c4",
+    "handoffPr88Commit": "fa38b6fef149d587b4b233fc43ba9bcb256d9344"
+  },
+  "fw09005Resolution": {
+    "status": "CLOSED_WITH_PRESERVED_DISCLOSURE",
+    "publicationAssessment": "FINAL_VERIFICATION_STATUS_UNRESOLVED",
+    "explanation": "PR #72 REPORT.md v7 (PENDING) is pkg09-builder's pre-gate submission; FINAL-VERIFICATION.md (PASS) is w3-final-verifier's post-Cycle-6 gate artifact that left all 5 Builder files untouched (53/54 -> 54/54). Sequential role snapshots rather than engineering contradiction; same-day calendar-date ambiguity (2026-12-23), absent builder-critic-quality skill, UNVERIFIED - OWNER_CONTROLLED isolation, and SRC-09-024/SRC-09-025 are preserved verbatim."
+  },
+  "summary": {
+    "swarmFindingCount": 52,
+    "swarmBaselineAdjudicationCounts": {
+      "OBSERVED_CURRENT": 34,
+      "HISTORICAL": 2,
+      "INFERRED": 5,
+      "PRIMARY_SOURCE_SUPPORTED": 5,
+      "UNVERIFIED": 1,
+      "VERIFIED_CROSS_DOMAIN": 3,
+      "NOT_TESTED": 1,
+      "PENDING_VERIFICATION": 1
+    },
+    "swarmMainDispositionCounts": {
+      "RETAINED_OPEN_IN_OWNER_H3": 45,
+      "REMEDIATED_ON_MAIN": 2,
+      "LINEAGE_TRIAGE_DISCHARGED": 3,
+      "NARROW_REMEDIATION_ON_MAIN": 1,
+      "CLOSED_WITH_PRESERVED_DISCLOSURE": 1
+    },
+    "swarmFindingsWithRoadmapLinks": 32,
+    "swarmFindingsWithoutRoadmapLinks": 20,
+    "roadmapRowCount": 68,
+    "roadmapBaselineStatusCounts": {
+      "not-tested": 32,
+      "partial": 29,
+      "verified": 7
+    },
+    "roadmapGroupBreakdown20261026": {
+      "A": {
+        "verified": 0,
+        "partial": 3,
+        "not-tested": 6,
+        "total": 9
+      },
+      "B": {
+        "verified": 1,
+        "partial": 1,
+        "not-tested": 3,
+        "total": 5
+      },
+      "C": {
+        "verified": 0,
+        "partial": 4,
+        "not-tested": 4,
+        "total": 8
+      },
+      "D": {
+        "verified": 1,
+        "partial": 6,
+        "not-tested": 1,
+        "total": 8
+      },
+      "E": {
+        "verified": 0,
+        "partial": 3,
+        "not-tested": 5,
+        "total": 8
+      },
+      "F": {
+        "verified": 0,
+        "partial": 3,
+        "not-tested": 4,
+        "total": 7
+      },
+      "G": {
+        "verified": 0,
+        "partial": 6,
+        "not-tested": 0,
+        "total": 6
+      },
+      "H": {
+        "verified": 0,
+        "partial": 2,
+        "not-tested": 4,
+        "total": 6
+      },
+      "I": {
+        "verified": 5,
+        "partial": 1,
+        "not-tested": 0,
+        "total": 6
+      },
+      "J": {
+        "verified": 0,
+        "partial": 0,
+        "not-tested": 5,
+        "total": 5
+      }
+    },
+    "roadmapMainStatusCounts": {
+      "BLOCKED_NATIVE_HOST": 12,
+      "PARTIAL_OFFLINE": 31,
+      "VERIFIED_SYNTHETIC_OR_POLICY": 7,
+      "BLOCKED_CORPUS": 5,
+      "NOT_TESTED": 5,
+      "PARTIAL_CONTRACT": 2,
+      "PARTIAL_SYNTHETIC": 1,
+      "BLOCKED_CORPUS_AND_NATIVE": 5
+    },
+    "roadmapRowsCoveredBySwarm": 55,
+    "roadmapRowsUncoveredBySwarm": 13,
+    "acceptanceEdgesQualified": [
+      "FW-0.3.1",
+      "FW-0.3.2",
+      "FW-0.4.1",
+      "FW-0.4.2",
+      "FW-0.7.1",
+      "FW-0.8.1",
+      "FW-0.9.1"
+    ]
+  },
+  "swarmFindings": [
+    {
+      "id": "FW-01-001",
+      "domain": "01",
+      "title": "Offline IDML Story Composer uses regex-based XML parsing and rejects rich editorial markup",
+      "recommendation": "Replace regex parsing in rewriteStoryXml with an order-preserving XML AST/DOM rewriter (reusing fast-xml-parser with preserveOrder) while maintaining strict fail-closed rejection for unmapped nodes.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Regex-based IDML Story rewrite and fail-closed rich-markup refusals are directly present. This is an intentional fidelity boundary, not inherently a defect; real workflow impact is unmeasured.",
+      "knownImplementationStatus": "Regex-based IDML Story rewrite and fail-closed rich-markup refusals are directly present. This is an intentional fidelity boundary, not inherently a defect; real workflow impact is unmeasured.",
+      "remainingWork": "A parser rewrite is medium/high effort: preserve supported XML order and source fidelity, retain fail-closed behavior, and add adversarial fixtures before any richer markup support. Existing fast-xml-parser dependency does not remove compatibility or regression work.",
+      "sourceEvidence": "packages/idml-core/src/composer/index.ts:88-120; README.md:18-22",
+      "traceabilityLimit": "Did not test against real commercial magazine IDML files or Adobe InDesign.",
+      "mappedRoadmapTasks": [
+        "23",
+        "24",
+        "25",
+        "26",
+        "30",
+        "35",
+        "6"
+      ],
+      "primaryH2": "FW-2.2",
+      "accountableH3": "FW-2.2.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-2.2.1 (FW-2.2) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-01-002",
+      "domain": "01",
+      "title": "Package test glob (tests/*.test.ts) silently excludes in-package regression tests",
+      "recommendation": "Expand scripts.test to include packages/**/*.test.ts (or relocate package tests under tests/ consistently).",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "`tests/*.test.ts` misses `packages/design-dna/src/correctness-regression.test.ts`. Static discovery gap confirmed; CI effect not executed.",
+      "knownImplementationStatus": "`tests/*.test.ts` misses `packages/design-dna/src/correctness-regression.test.ts`. Static discovery gap confirmed; CI effect not executed.",
+      "remainingWork": "Low code/configuration effort, but expanding the glob may expose dormant failures. Inventory discovery first; run tests only in a separately authorized verification phase and triage failures before refactoring.",
+      "sourceEvidence": "package.json:20; packages/design-dna/src/correctness-regression.test.ts",
+      "traceabilityLimit": "Test suite was not executed per hard prohibition.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-0.3",
+      "accountableH3": "FW-0.3.2",
+      "dispositionOnMain": "REMEDIATED_ON_MAIN",
+      "mainDispositionEvidence": "Remediated on main (ae2ef266, ancestor of 9888ea27) via FW-0.3.2 / PR #75 / PR #77: scripts/run-unit-tests.ts and package.json updated to include package-nested tests and fail-closed discovery regression."
+    },
+    {
+      "id": "FW-01-003",
+      "domain": "01",
+      "title": "Native InDesign compatibility, calibration, and live host transport remain unverified in baseline",
+      "recommendation": "Execute an approved, isolated Goal A pilot (#01/#03/#04/#05) with derivative copies, exact SHA-256 verification, and explicit operator approval before enabling native dispatch in the UI.",
+      "technicalAdjudication": "HISTORICAL",
+      "technicalValidity": "README says native InDesign compatibility and PDF/INDD output are untested/absent. This is an evidence gap, not incompatibility proof.",
+      "knownImplementationStatus": "README says native InDesign compatibility and PDF/INDD output are untested/absent. This is an evidence gap, not incompatibility proof.",
+      "remainingWork": "High effort and host dependency: adapter, document identity, authorization, timeout/recovery, source hash protection, licensing, and actual native proof gates. No host evidence can be produced in this phase.",
+      "sourceEvidence": "README.md:21,52; packages/renderer-contracts/src/index.ts:57-80",
+      "traceabilityLimit": "No live InDesign instance was executed during this audit.",
+      "mappedRoadmapTasks": [
+        "1",
+        "11",
+        "2",
+        "3",
+        "33",
+        "36",
+        "38",
+        "39",
+        "7"
+      ],
+      "primaryH2": "FW-1.6",
+      "accountableH3": "FW-1.6.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-1.6.1 (FW-1.6) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-01-004",
+      "domain": "01",
+      "title": "Monolithic server.ts (1,626 LOC) and src/App.tsx (1,035 LOC) increase change risk",
+      "recommendation": "Incrementally decompose server.ts into Express routers by domain under src/server/routes/ and extract App.tsx view orchestration into hooks/contexts.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "LOC counts can be checked; file size alone does not demonstrate defect or change risk. Overlaps 02-001/07-001/003.",
+      "knownImplementationStatus": "LOC counts can be checked; file size alone does not demonstrate defect or change risk. Overlaps 02-001/07-001/003.",
+      "remainingWork": "Medium/high refactoring effort across routes, dependencies and UI state. Middleware order and API behavior can regress; LOC alone does not justify broad extraction.",
+      "sourceEvidence": "server.ts; src/App.tsx; packages/*",
+      "traceabilityLimit": "No automated complexity or coupling analyzer was run.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-0.7",
+      "accountableH3": "FW-0.7.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.7.1 (FW-0.7) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-01-005",
+      "domain": "01",
+      "title": "Lack of authorized real-magazine golden corpus blocks Design DNA calibration and benchmarks",
+      "recommendation": "Assemble an authorized, private, out-of-Git golden corpus (3-5 IDML/PDF issue pairs across design eras) under tests/fixtures/local-private/ and define a blind designer-agreement protocol.",
+      "technicalAdjudication": "INFERRED",
+      "technicalValidity": "Roadmap evidence marks corpus tasks blocked; cannot establish no authorized corpus exists outside this lab.",
+      "knownImplementationStatus": "Roadmap evidence marks corpus tasks blocked; cannot establish no authorized corpus exists outside this lab.",
+      "remainingWork": "High operational/privacy cost: requires written corpus rights, safe local custody, representativeness, held-out issues and designer annotations. No corpus files should enter Git or AI context.",
+      "sourceEvidence": "docs/roadmap/FolioWeave_Roadmap_2026-10-26.json; evidence/reconciliation/FW-RECON-04-roadmap-ledger-68.md",
+      "traceabilityLimit": "Audit lab does not contain private corpora.",
+      "mappedRoadmapTasks": [
+        "12",
+        "20",
+        "21",
+        "66",
+        "67",
+        "68"
+      ],
+      "primaryH2": "FW-6.1",
+      "accountableH3": "FW-6.1.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-6.1.1 (FW-6.1) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-01-006",
+      "domain": "01",
+      "title": "Seven open PRs and divergent local branches create integration drift against main",
+      "recommendation": "Conduct a structured triage pass: close/archive superseded refs, explicitly decide PR #10 and #45/#43/#34/#62, and keep PR #33 parked until a remote MCP threat model is approved.",
+      "technicalAdjudication": "PRIMARY_SOURCE_SUPPORTED",
+      "technicalValidity": "Seven-PR count is a historical snapshot; current accepted publication receipt records 17 open PRs after #64\u201372.",
+      "knownImplementationStatus": "Seven-PR count is a historical snapshot; current accepted publication receipt records 17 open PRs after #64\u201372.",
+      "remainingWork": "Mostly coordination cost: reconstruct current PR ancestry and semantic overlap before disposition. The historical seven-PR list is stale; no branch action is justified from it.",
+      "sourceEvidence": "evidence/reconciliation/FW-SWARM-SUBMISSION-01B-PUBLICATION-RECEIPT.md; evidence/open-pull-requests/OPEN-PRS.json; verified publication state is separate from the dated seven-PR snapshot.",
+      "traceabilityLimit": "PR comments/bodies were not included in the evidence JSON.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-0.6",
+      "accountableH3": "FW-0.6.1",
+      "dispositionOnMain": "LINEAGE_TRIAGE_DISCHARGED",
+      "mainDispositionEvidence": "PR lineage (33 PRs) and historical O-01..O-16 opportunities reconciled in FW-0.6.1 (PR-LINEAGE-DISPOSITION-v1.md & PR-LINEAGE-MATRIX-v1.json); AGENTS.md/docs reconciliation (FW-02-002<->FW-04-006, FW-07-005) routed to FW-0.7.1."
+    },
+    {
+      "id": "FW-02-001",
+      "domain": "02",
+      "title": "Decompose monolithic server.ts (1,626 lines, 48 routes) and App.tsx (1,035 lines) into domain-scoped modules",
+      "recommendation": "Extract domain-scoped Express Router modules (projects, imports, planning, composer, native-discovery, approvals) under src/server/routes/ and extract shell navigation/state hooks out of src/App.tsx, keeping behavior unchanged.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Monolith size is factual, risk assertion unmeasured; overlaps 01-004 and 07-001.",
+      "knownImplementationStatus": "Monolith size is factual, risk assertion unmeasured; overlaps 01-004 and 07-001.",
+      "remainingWork": "Medium refactoring cost with API/middleware-order risks; a thin route extraction is reversible but still needs a test-discovery gate and baseline behavior contract.",
+      "sourceEvidence": "server.ts; src/App.tsx",
+      "traceabilityLimit": "No tests or runtime benchmarks were executed in this audit.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-0.7",
+      "accountableH3": "FW-0.7.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.7.1 (FW-0.7) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-02-002",
+      "domain": "02",
+      "title": "Reconcile stale AGENTS.md instructions with current README.md, package.json, and persistent repository architecture",
+      "recommendation": "Update AGENTS.md sections 2 and 3 to match current package.json scripts (bun), all 10 packages/, and persistent local storage semantics.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "AGENTS module list is narrower/staler than current README/modules; core invariants remain substantially aligned. Documentation maintenance, not product defect.",
+      "knownImplementationStatus": "AGENTS module list is narrower/staler than current README/modules; core invariants remain substantially aligned. Documentation maintenance, not product defect.",
+      "remainingWork": "Low documentation-only change; verify statements against README, package.json and actual persistence modules to avoid making the guide broader than evidence.",
+      "sourceEvidence": "AGENTS.md:20-29; README.md:27-46",
+      "traceabilityLimit": "Does not audit every doc file in source/docs/ for similar drift.",
+      "mappedRoadmapTasks": [
+        "63"
+      ],
+      "primaryH2": "FW-0.7",
+      "accountableH3": "FW-0.7.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.7.1 (FW-0.7) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-02-003",
+      "domain": "02",
+      "title": "Add explicit FOLIOWEAVE_DATA_DIR / data-root preflight check to the read-only MCP STDIO entrypoint",
+      "recommendation": "Add an opt-in strict mode or explicit stderr diagnostic warning (never writing to stdout to keep JSON-RPC framing clean) when FOLIOWEAVE_DATA_DIR is unset or points to an uninitialized directory.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "The exact preflight is absent: src/server/mcp/stdio.ts initializes the repository and connects stdio without checking whether FOLIOWEAVE_DATA_DIR is set or identifies the intended project. The variable and default persistent data root are already documented and implemented. A non-blocking stderr diagnostic can improve operator clarity; hard-fail-by-default would change fallback behavior and requires evidence.",
+      "knownImplementationStatus": "FOLIOWEAVE_DATA_DIR and persistent data-root selection exist; the stdio entrypoint performs no explicit preflight or warning. README documents launcher environment inheritance and the need to set/verify the root. No wrong-root incident was reproduced.",
+      "remainingWork": "Low implementation cost for stderr diagnostics; must distinguish intentional default-root use from wrong-root configuration and preserve clean stdio JSON-RPC framing.",
+      "sourceEvidence": "src/server/mcp/stdio.ts:1-6; src/server/local-backup.ts:296; README.md:25",
+      "traceabilityLimit": "No MCP process was launched; default-root semantics and diagnostic UX were assessed statically. Disposition was corrected during this adjudication; see REFINEMENT-LEDGER.md for the reason.",
+      "mappedRoadmapTasks": [
+        "54",
+        "56"
+      ],
+      "primaryH2": "FW-0.9",
+      "accountableH3": "FW-0.9.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.9.1 (FW-0.9) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-02-004",
+      "domain": "02",
+      "title": "Expose recorded PID and read-only inspection diagnostics when acquireLocalDataLease hits EEXIST",
+      "recommendation": "On EEXIST, safely read a bounded prefix (e.g. 64 bytes, O_NOFOLLOW) of the lock file and include the lock path and recorded PID (if numeric) in the error message, while continuing to refuse automatic lock reclamation.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "EEXIST gives an active-or-stale lease error and lease records PID; no richer read-only diagnostic. Need for surfacing PID unproven.",
+      "knownImplementationStatus": "EEXIST gives an active-or-stale lease error and lease records PID; no richer read-only diagnostic. Need for surfacing PID unproven.",
+      "remainingWork": "Low/moderate lock diagnostic change; filesystem race, symlink and disclosure risks require bounded no-follow read. Automatic stale-lock reclamation would be materially riskier.",
+      "sourceEvidence": "src/server/local-backup.ts:80-131",
+      "traceabilityLimit": "Lines beyond 200 of local-backup.ts were not inspected.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-0.8",
+      "accountableH3": "FW-0.8.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.8.1 (FW-0.8) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-02-005",
+      "domain": "02",
+      "title": "Reconcile 7 open PRs (mostly on stale bases) and historical O-01..O-16 opportunities against current code",
+      "recommendation": "Conduct a maintainer triage pass to mark each O-01..O-16 item as done/partial/planned/superseded and decide close/rebase/merge disposition for PRs #10, #16, #33, #34, #43, #45, #62.",
+      "technicalAdjudication": "HISTORICAL",
+      "technicalValidity": "Seven open PR snapshot is historical and superseded by subsequent integration/publication state.",
+      "knownImplementationStatus": "Seven open PR snapshot is historical and superseded by subsequent integration/publication state.",
+      "remainingWork": "High coordination rather than coding cost: remote PR review and history reconstruction are time-sensitive and can lose unmerged intent if closed prematurely.",
+      "sourceEvidence": "evidence/open-pull-requests/OPEN-PRS.json; evidence/reconciliation/FW-SWARM-SUBMISSION-01B-PUBLICATION-RECEIPT.md; dated snapshot only.",
+      "traceabilityLimit": "PR diffs and comments were not included in OPEN-PRS.json.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-0.6",
+      "accountableH3": "FW-0.6.1",
+      "dispositionOnMain": "LINEAGE_TRIAGE_DISCHARGED",
+      "mainDispositionEvidence": "PR lineage (33 PRs) and historical O-01..O-16 opportunities reconciled in FW-0.6.1 (PR-LINEAGE-DISPOSITION-v1.md & PR-LINEAGE-MATRIX-v1.json); AGENTS.md/docs reconciliation (FW-02-002<->FW-04-006, FW-07-005) routed to FW-0.7.1."
+    },
+    {
+      "id": "FW-03-001",
+      "domain": "03",
+      "title": "Native-Calibrated Page-Fit Feedback Tuple for Issue Planning",
+      "recommendation": "Idea: Define an optional NativePageFitCalibrationTuple schema in packages/contracts and allow budget-optimizer.ts to consume user-imported calibration records while keeping uncalibrated items explicitly labeled heuristic-unmeasured.",
+      "technicalAdjudication": "INFERRED",
+      "technicalValidity": "Native-calibrated page-fit tuple is plausible; no measurements/corpus establish variables, calibration or utility.",
+      "knownImplementationStatus": "Native-calibrated page-fit tuple is plausible; no measurements/corpus establish variables, calibration or utility.",
+      "remainingWork": "Medium schema and planner work plus high calibration cost; needs measured native samples and provenance. Heuristic fallback and `heuristic-unmeasured` labels must remain.",
+      "sourceEvidence": "packages/issue-planner/src/budget-optimizer.ts; roadmap 2026-11-07",
+      "traceabilityLimit": "No real native measurements exist in this environment; calibration accuracy is unverified.",
+      "mappedRoadmapTasks": [
+        "12",
+        "32",
+        "33",
+        "34",
+        "38",
+        "67",
+        "68"
+      ],
+      "primaryH2": "FW-4.6",
+      "accountableH3": "FW-4.6.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-4.6.1 (FW-4.6) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-03-002",
+      "domain": "03",
+      "title": "Explicit Drift-Threshold Sensitivity Bands for Design Era Partitioning",
+      "recommendation": "Idea: Emit a change-point sensitivity band (strict / nominal / relaxed) alongside every detected era boundary and record the exact threshold profile digest in the DesignEra provenance metadata. To prevent editorial alert fatigue, show only the nominal boundary by default and surface a collapsed sensitivity badge strictly when a boundary flips between strict and relaxed bands.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Threshold bands are plausible but utility unbenchmarked; change-point/drift analysis already exists.",
+      "knownImplementationStatus": "Threshold bands are plausible but utility unbenchmarked; change-point/drift analysis already exists.",
+      "remainingWork": "Medium threshold/provenance and UI work; requires labeled issues and sensitivity evaluation to prevent alert fatigue and false design-era boundaries.",
+      "sourceEvidence": "packages/design-dna/src/eras/change-point.ts; eras/drift.ts",
+      "traceabilityLimit": "Real multi-year magazine corpus calibration remains BLOCKED-NOT-TESTED per roadmap.",
+      "mappedRoadmapTasks": [
+        "15",
+        "17",
+        "18",
+        "32"
+      ],
+      "primaryH2": "FW-3.4",
+      "accountableH3": "FW-3.4.2",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-3.4.2 (FW-3.4) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-03-003",
+      "domain": "03",
+      "title": "Deterministic Structural-vs-Native Geometry Tolerance Manifest",
+      "recommendation": "Idea: Draft a declarative tolerance manifest schema pairing approximate-structural-idml coordinates against future native-app-verified exports.",
+      "technicalAdjudication": "INFERRED",
+      "technicalValidity": "Tolerance manifest lacks calibrated values/ground truth; arbitrary tolerances risk false assurance.",
+      "knownImplementationStatus": "Tolerance manifest lacks calibrated values/ground truth; arbitrary tolerances risk false assurance.",
+      "remainingWork": "Medium contract/report work and high ground-truth cost; uncalibrated tolerances could imply accuracy that structural coordinates do not provide.",
+      "sourceEvidence": "packages/renderer-contracts/src/native-inspection.ts",
+      "traceabilityLimit": "Unverified hypothesis; no golden native dataset available.",
+      "mappedRoadmapTasks": [
+        "11",
+        "12",
+        "13",
+        "47"
+      ],
+      "primaryH2": "FW-3.4",
+      "accountableH3": "FW-3.4.2",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-3.4.2 (FW-3.4) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-03-004",
+      "domain": "03",
+      "title": "Verified Bookmark-Map Sidecar Contract for Academic DOCX Field References",
+      "recommendation": "Idea: Introduce a minimal BookmarkMapSidecar schema binding bookmarkName -> targetBlockId + sourceDocxSha256 + reviewerApproval so prepareDocxFieldReference can deterministically verify REF targets offline.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Reference preparation already recognizes bookmarks and marks resolution required; not wholly absent.",
+      "knownImplementationStatus": "Reference preparation already recognizes bookmarks and marks resolution required; not wholly absent.",
+      "remainingWork": "Medium contract and reviewer workflow work; sidecar must bind source hash, bookmark identity and approved block target, with fail-closed mismatch behavior.",
+      "sourceEvidence": "packages/docx-core/src/reference-preparation.ts:63-113",
+      "traceabilityLimit": "Does not resolve dynamic page numbers (PAGEREF) which require a real layout engine.",
+      "mappedRoadmapTasks": [
+        "26",
+        "6"
+      ],
+      "primaryH2": "FW-2.4",
+      "accountableH3": "FW-2.4.2",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-2.4.2 (FW-2.4) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-03-005",
+      "domain": "03",
+      "title": "Single-Pass Wiring from DOCX Fidelity Compiler IR to Native Placement Ledger",
+      "recommendation": "Idea: Add an internal pre-validated archive overload for buildDocxContentLedger and expose a single canonical compiler-to-placement adapter.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "The DOCX fidelity compiler already converts ledger blocks into DocxFidelityIR and generates a native placement plan, so the broad \u201cmissing IR-to-placement wiring\u201d implication is contradicted by current code. A narrower duplicate-work claim is supported: compileDocxFidelity calls loadAndValidateZipArchive itself (docx-fidelity-compiler.ts:80-90), then buildDocxContentLedger(docxBuffer) (92-102), which independently calls loadAndValidateZipArchive (content-ledger.ts:473-485); the compiler also parses document.xml to collect table XML (104-143). This is repeated archive validation/decompression and XML parsing in the path, but its performance or user impact is unmeasured.",
+      "knownImplementationStatus": "IR and placement-plan wiring exists in docx-fidelity-compiler.ts:146-416. The compiler validates/unpacks the ZIP before building the ledger, and the ledger unpacks/validates the same buffer again. The compiler then separately parses document.xml to preserve table XML order.",
+      "remainingWork": "Potentially medium compiler refactor; prove an actual duplicate parse/data-loss or measurable cost before changing public compiler APIs or archive trust boundaries.",
+      "sourceEvidence": "packages/docx-core/src/compiler/docx-fidelity-compiler.ts:80-120,146-416; packages/docx-core/src/content-ledger.ts:472-485",
+      "traceabilityLimit": "Duplicate validation/parsing is statically supported; no runtime cost, memory use, fidelity change, or security effect was measured.",
+      "mappedRoadmapTasks": [
+        "23",
+        "30",
+        "6"
+      ],
+      "primaryH2": "FW-2.6",
+      "accountableH3": "FW-2.6.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-2.6.1 (FW-2.6) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-03-006",
+      "domain": "03",
+      "title": "Self-Contained Offline Verification Bundle for Native Proof Attestations",
+      "recommendation": "Idea: Define a ProofVerificationBundle manifest format that packages attestation metadata, audit JSON, and hash digests (excluding proprietary fonts or unpublished manuscripts) for portable offline re-verification.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Proof-attestation schema/evaluator already binds job, host, audit, provenance and human review. Offline bundle need not be separate contract.",
+      "knownImplementationStatus": "Proof-attestation schema/evaluator already binds job, host, audit, provenance and human review. Offline bundle need not be separate contract.",
+      "remainingWork": "Low/moderate manifest serialization work; portable verification must state trust roots and not elevate an attestation schema into evidence of native execution.",
+      "sourceEvidence": "packages/renderer-contracts/src/proof-attestation.ts:8-179",
+      "traceabilityLimit": "Does not substitute for cryptographic signing by an authorized host.",
+      "mappedRoadmapTasks": [
+        "43",
+        "44",
+        "45",
+        "49",
+        "8"
+      ],
+      "primaryH2": "FW-5.3",
+      "accountableH3": "FW-5.3.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-5.3.1 (FW-5.3) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-04-001",
+      "domain": "04",
+      "title": "Explicit No-Change Baseline Is Viable for Structural Pre-Flight, Not Native Typesetting",
+      "recommendation": "Retain the current local workbench baseline for Phase A/A.5 without migrating away until native adapter measurements are completed.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Accurately states structural preflight can be useful without native typesetting; no-change is a valid option.",
+      "knownImplementationStatus": "Accurately states structural preflight can be useful without native typesetting; no-change is a valid option.",
+      "remainingWork": "No change has no implementation cost and preserves honest Phase A/A.5 boundaries; extending into native claims is a separate high-cost phase.",
+      "sourceEvidence": "README.md:18-22,52; renderer-contracts/src/index.ts",
+      "traceabilityLimit": "No runtime tests, builds, or InDesign executions were performed.",
+      "mappedRoadmapTasks": [
+        "49"
+      ],
+      "primaryH2": "FW-1.1",
+      "accountableH3": "FW-1.1.2",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-1.1.2 (FW-1.1) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-04-002",
+      "domain": "04",
+      "title": "Minimal FolioWeave-Owned Adapter vs. Nutria/Zach MCP Remains Unresolved Without Native Measurements",
+      "recommendation": "Execute the comparable measurement protocol from 2026-10-25-native-adapter-comparison.md using a single InDesign host lock and a disposable derivative before selecting a backend.",
+      "technicalAdjudication": "PRIMARY_SOURCE_SUPPORTED",
+      "technicalValidity": "Prior native adapter comparison selected no winner; external source descriptions are not matched runtime results.",
+      "knownImplementationStatus": "Prior native adapter comparison selected no winner; external source descriptions are not matched runtime results.",
+      "remainingWork": "High comparison cost: same host, versions, fixtures, permissions and operations must be measured. Third-party adapters add supply-chain and capability-wrapping burden.",
+      "sourceEvidence": "docs/reviews/2026-10-25-native-adapter-comparison.md",
+      "traceabilityLimit": "Relies on prior source-level dossiers; upstream repos were not re-cloned or executed.",
+      "mappedRoadmapTasks": [
+        "3",
+        "4",
+        "5"
+      ],
+      "primaryH2": "FW-1.1",
+      "accountableH3": "FW-1.1.2",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-1.1.2 (FW-1.1) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-04-003",
+      "domain": "04",
+      "title": "InDesign UXP-First Plugin Could Eliminate Local Express Server for Single-User Shops",
+      "recommendation": "Evaluate a thin UXP-first plugin architecture as an alternative to running a persistent local Express daemon.",
+      "technicalAdjudication": "INFERRED",
+      "technicalValidity": "UXP-first is viable only for a specified deployment/workflow; no requirement or cost evidence.",
+      "knownImplementationStatus": "UXP-first is viable only for a specified deployment/workflow; no requirement or cost evidence.",
+      "remainingWork": "High architecture and migration cost: filesystem access, user experience, packaging, IPC and compatibility need evaluation; no evidence shows a UXP-first rewrite is simpler overall.",
+      "sourceEvidence": "package.json; README.md",
+      "traceabilityLimit": "Architectural inference only; no UXP prototype was built.",
+      "mappedRoadmapTasks": [
+        "3"
+      ],
+      "primaryH2": "FW-7.1",
+      "accountableH3": "FW-7.1.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-7.1.1 (FW-7.1) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-04-004",
+      "domain": "04",
+      "title": "Typesetting Engine Alternatives (Typst, LaTeX, Paged.js, Vivliostyle, Scribus) Trade Native .indd Fidelity for Reproducibility",
+      "recommendation": "Treat Typst/LaTeX/Paged.js/Vivliostyle/Scribus as optional secondary proof or non-.indd publishing targets rather than replacements for Adobe InDesign.",
+      "technicalAdjudication": "UNVERIFIED",
+      "technicalValidity": "Alternative typesetters trade native editing fidelity; no requirement for competing layout engine shown.",
+      "knownImplementationStatus": "Alternative typesetters trade native editing fidelity; no requirement for competing layout engine shown.",
+      "remainingWork": "Very high product/toolchain cost if replacing InDesign; a secondary engine introduces non-equivalent typography, fonts and maintenance.",
+      "sourceEvidence": "README.md:3,18-22",
+      "traceabilityLimit": "Hypothesis only; no comparative typesetting benchmark was executed.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-7.1",
+      "accountableH3": "FW-7.1.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-7.1.1 (FW-7.1) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-04-005",
+      "domain": "04",
+      "title": "JATS/XML-First Intermediate Representation Is a Stronger Long-Term Contract Than Direct DOCX-to-IDML Mapping",
+      "recommendation": "Assess adopting a JATS/XML-first intermediate representation if future phases require multi-output publishing or full footnote/table round-tripping.",
+      "technicalAdjudication": "INFERRED",
+      "technicalValidity": "Semantic IR may help, but content ledger and DOCX fidelity IR already exist; JATS is not automatically the right internal schema.",
+      "knownImplementationStatus": "Semantic IR may help, but content ledger and DOCX fidelity IR already exist; JATS is not automatically the right internal schema.",
+      "remainingWork": "High modeling and migration cost; conversion semantics, provenance and backward compatibility would affect DOCX ingestion and every target renderer.",
+      "sourceEvidence": "packages/docx-core/src/content-ledger.ts; compiler/ir-types.ts",
+      "traceabilityLimit": "No converter prototype or Turkish typography fidelity test performed.",
+      "mappedRoadmapTasks": [
+        "23",
+        "30"
+      ],
+      "primaryH2": "FW-7.1",
+      "accountableH3": "FW-7.1.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-7.1.1 (FW-7.1) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-04-006",
+      "domain": "04",
+      "title": "AGENTS.md Module Boundary Inventory Drifts From Current source/packages/ Layout",
+      "recommendation": "Update AGENTS.md \u00a72 to document design-dna, native-bridge, story-flow, and tools/native-inspector.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "AGENTS drift overlaps 02-002; one bounded docs issue.",
+      "knownImplementationStatus": "AGENTS drift overlaps 02-002; one bounded docs issue.",
+      "remainingWork": "Low documentation effort; coordinate with the overlapping AGENTS.md finding to avoid duplicate doc changes.",
+      "sourceEvidence": "AGENTS.md; README.md",
+      "traceabilityLimit": "Read-only observation; no edits proposed directly to source/.",
+      "mappedRoadmapTasks": [
+        "63"
+      ],
+      "primaryH2": "FW-0.7",
+      "accountableH3": "FW-0.7.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.7.1 (FW-0.7) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-05-001",
+      "domain": "05",
+      "title": "No RTL/BiDi Script Support or Directionality Metadata",
+      "recommendation": "Add writingDirection metadata (ltr/rtl/mixed) and fail-closed RTL Unicode block detection in DOCX/IDML parsers before composing. (Alternatives: no-change-baseline, metadata-and-warning-only, full-bidi-shaping-and-mirrored-spreads)",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "RTL absence is only a defect if target-language scope requires it; requirement not established.",
+      "knownImplementationStatus": "RTL absence is only a defect if target-language scope requires it; requirement not established.",
+      "remainingWork": "High complexity for full BiDi shaping and mirrored layout; metadata/warning-only support is smaller but still needs Unicode/script fixtures and an explicit supported-language policy.",
+      "sourceEvidence": "README.md; packages/contracts/src/index.ts",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-4.3",
+      "accountableH3": "FW-4.3.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-4.3.1 (FW-4.3) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-05-002",
+      "domain": "05",
+      "title": "No Turkish Hyphenation, Justification, or Diacritic-Glyph Verification",
+      "recommendation": "Add Turkish diacritic glyph-coverage verification metadata and integrate a documented Turkish hyphenation dictionary for estimation. (Alternatives: no-change-baseline, glyph-audit-only, bundled-hyph-tr-pattern-engine)",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Turkish UI does not itself imply Turkish typesetting acceptance; requires native font/hyphenation test corpus.",
+      "knownImplementationStatus": "Turkish UI does not itself imply Turkish typesetting acceptance; requires native font/hyphenation test corpus.",
+      "remainingWork": "Moderate dictionary/glyph audit effort; licensing and InDesign dictionary compatibility matter. A font-coverage check alone cannot validate line breaking.",
+      "sourceEvidence": "DESIGN.md; renderer-contracts/src/index.ts",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally.",
+      "mappedRoadmapTasks": [
+        "40"
+      ],
+      "primaryH2": "FW-4.3",
+      "accountableH3": "FW-4.3.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-4.3.1 (FW-4.3) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-05-003",
+      "domain": "05",
+      "title": "No PDF/UA, Tagged PDF, Alt-Text Export, or Automated WCAG Contrast Verification",
+      "recommendation": "Automate WCAG contrast checks for UI tokens in CI and preserve DOCX alt-text/role metadata in the immutable content ledger for future PDF/UA export. (Alternatives: no-change-baseline, ci-wcag-and-alt-text-preservation, full-pdf-ua-tag-tree-validator)",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "No PDF/UA export is claimed; UI WCAG and PDF/UA are separate targets.",
+      "knownImplementationStatus": "No PDF/UA export is claimed; UI WCAG and PDF/UA are separate targets.",
+      "remainingWork": "Moderate for UI contrast/alt-text preservation; high for tagged PDF/UA output and validation. These are separate deliverables and standards gates.",
+      "sourceEvidence": "README.md; renderer-contracts/src/proof-attestation.ts",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally.",
+      "mappedRoadmapTasks": [
+        "43",
+        "51"
+      ],
+      "primaryH2": "FW-5.4",
+      "accountableH3": "FW-5.4.2",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-5.4.2 (FW-5.4) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-05-004",
+      "domain": "05",
+      "title": "No CMYK/Pantone/ICC Color Space, Bleed, Slug, or Overprint Preflight",
+      "recommendation": "Extend IDML Graphic.xml and Spread XML parsers to extract color spaces, spot flags, and bleed/slug bounds before native plugin integration. (Alternatives: no-change-baseline, idml-xml-color-and-bleed-extraction, native-indesign-preflight-adapter)",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Print preflight absent by scope; requires print-ready export requirements/native evidence.",
+      "knownImplementationStatus": "Print preflight absent by scope; requires print-ready export requirements/native evidence.",
+      "remainingWork": "Moderate IDML parser changes, high native preflight integration; color, bleed and ICC parsing need fixtures and must not imply press readiness without output validation.",
+      "sourceEvidence": "README.md; packages/idml-core/src/index.ts",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally.",
+      "mappedRoadmapTasks": [
+        "29",
+        "41"
+      ],
+      "primaryH2": "FW-5.4",
+      "accountableH3": "FW-5.4.2",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-5.4.2 (FW-5.4) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-05-005",
+      "domain": "05",
+      "title": "No Font Licensing, EULA, or fsType Embedding-Permission Governance",
+      "recommendation": "Add operator-attested license status fields to IDML font inventory records and optionally inspect local font fsType bits with consent. (Alternatives: no-change-baseline, operator-attestation-fields, local-fstype-bit-inspector)",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "No distribution/font embedding workflow demonstrated; do not inspect private font/EULA without authorization.",
+      "knownImplementationStatus": "No distribution/font embedding workflow demonstrated; do not inspect private font/EULA without authorization.",
+      "remainingWork": "Moderate metadata/attestation work; OS font enumeration has privacy/platform limits and does not establish license ownership. Never bundle licensed fonts.",
+      "sourceEvidence": "AGENTS.md; README.md",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally.",
+      "mappedRoadmapTasks": [
+        "40"
+      ],
+      "primaryH2": "FW-5.4",
+      "accountableH3": "FW-5.4.2",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-5.4.2 (FW-5.4) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-05-006",
+      "domain": "05",
+      "title": "Composer Fails Closed on Tables, Footnotes, Hyperlinks, Nested Objects, and Partial Inline Runs",
+      "recommendation": "Deliver phased composer support with round-trip structural QC starting with partial inline character runs and hyperlinks, then footnotes and tables. (Alternatives: no-change-baseline, richer-per-block-diagnostics, phased-complex-story-composer)",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Complex constructs are explicitly refused for safety; \u201cmost\u201d real articles unusable is unmeasured.",
+      "knownImplementationStatus": "Complex constructs are explicitly refused for safety; \u201cmost\u201d real articles unusable is unmeasured.",
+      "remainingWork": "High fidelity and test burden for rich composition; each structure needs an explicit loss policy, provenance and native round-trip verification.",
+      "sourceEvidence": "composer/index.ts:88-120; README.md:18-22",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally.",
+      "mappedRoadmapTasks": [
+        "23",
+        "24",
+        "25",
+        "26",
+        "27",
+        "28",
+        "30",
+        "35",
+        "36",
+        "41",
+        "6"
+      ],
+      "primaryH2": "FW-2.3",
+      "accountableH3": "FW-2.3.2",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-2.3.2 (FW-2.3) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-05-007",
+      "domain": "05",
+      "title": "No Multi-Format Publishing Targets (EPUB, HTML5, JATS XML, LaTeX/BibTeX/CSL) or Academic Identifiers (DOI/ORCID)",
+      "recommendation": "Extend project/article contracts with optional DOI/ORCID fields first, then add deterministic HTML5/JATS/EPUB export adapters from the content ledger. (Alternatives: no-change-baseline, academic-id-metadata-fields, multi-format-export-adapters)",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "EPUB/JATS/DOI/ORCID absence is factual, but outside stated print-oriented workflow absent user demand.",
+      "knownImplementationStatus": "EPUB/JATS/DOI/ORCID absence is factual, but outside stated print-oriented workflow absent user demand.",
+      "remainingWork": "High multi-format scope and maintenance cost; metadata fields are low cost but do not by themselves produce correct EPUB/JATS/HTML exports.",
+      "sourceEvidence": "README.md; contracts/src/index.ts",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-7.5",
+      "accountableH3": "FW-7.5.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-7.5.1 (FW-7.5) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-05-008",
+      "domain": "05",
+      "title": "Single-User Local-Only Trust Boundary Without Application-Layer Encryption or Multi-User RBAC",
+      "recommendation": "Retain single-user loopback mode for v1 with explicit OS encryption reminders; design RBAC and envelope encryption only as a gated multi-user phase. (Alternatives: no-change-baseline, os-encryption-reminder-only, rbac-and-keychain-envelope-encryption)",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Local single-user boundary and unencrypted app data are explicitly documented. Security expansion only if multi-user/portable threat scope changes.",
+      "knownImplementationStatus": "Local single-user boundary and unencrypted app data are explicitly documented. Security expansion only if multi-user/portable threat scope changes.",
+      "remainingWork": "High security and migration cost for RBAC/encryption, key recovery and portable backups; unnecessary complexity unless deployment/threat scope expands.",
+      "sourceEvidence": "README.md:58-67; docs/security/*",
+      "traceabilityLimit": "Read-only inspection only; builder-critic-quality NOT installed locally.",
+      "mappedRoadmapTasks": [
+        "52",
+        "56",
+        "57",
+        "61"
+      ],
+      "primaryH2": "FW-0.8",
+      "accountableH3": "FW-0.8.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.8.1 (FW-0.8) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-06-001",
+      "domain": "06",
+      "title": "LocalArtifactStore.audit() omits the report object directory",
+      "recommendation": "Include 'report' in the audit() directory loop and add a unit test asserting orphaned report blobs are reported.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Audit enumerates source/derivative but not report directory although report blobs are stored there. Static gap; crash not reproduced.",
+      "knownImplementationStatus": "Audit enumerates source/derivative but not report directory although report blobs are stored there. Static gap; crash not reproduced.",
+      "remainingWork": "Low/moderate targeted bug fix; include report blobs in orphan enumeration and prove no false positives or destructive cleanup behavior.",
+      "sourceEvidence": "src/server/artifact-store.ts:140-160,267; tests/artifact-store.test.ts",
+      "traceabilityLimit": "No runtime fault-injection test was executed in this read-only audit.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-5.3",
+      "accountableH3": "FW-5.3.1",
+      "dispositionOnMain": "NARROW_REMEDIATION_ON_MAIN",
+      "mainDispositionEvidence": "Narrow report-orphan audit remediation landed on main (9888ea27) via PR #86 / PR #87 (src/server/artifact-store.ts, tests/artifact-store.test.ts, tests/local-application-backup.test.ts). Full FW-5.3.1 H3 (hash/provenance/reviewer tamper-negative suite) remains open."
+    },
+    {
+      "id": "FW-06-002",
+      "domain": "06",
+      "title": "LocalPairing.pair() lacks per-client rate limiting, expired-session sweeping, and input type guard",
+      "recommendation": "Add typeof candidateSecret === 'string' guard, sweep expired sessions inside pair(), and bound session retention.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Instance-wide attempt counter, expiry removal on authenticate only, and no explicit candidate type guard confirmed. Impact is bounded; no dynamic test.",
+      "knownImplementationStatus": "Instance-wide attempt counter, expiry removal on authenticate only, and no explicit candidate type guard confirmed. Impact is bounded; no dynamic test.",
+      "remainingWork": "Low/moderate code change; choose per-client vs global limits from threat/UX requirements and bound session cleanup without weakening lockout behavior.",
+      "sourceEvidence": "src/server/local-pairing.ts:58-103",
+      "traceabilityLimit": "No live HTTP fuzzing was performed.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-0.8",
+      "accountableH3": "FW-0.8.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.8.1 (FW-0.8) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-06-003",
+      "domain": "06",
+      "title": "Application-layer backup encryption and manifest signing are not implemented",
+      "recommendation": "Design authenticated application-layer backup encryption and a key-recovery lifecycle if portable backups onto unencrypted media come into scope.",
+      "technicalAdjudication": "PRIMARY_SOURCE_SUPPORTED",
+      "technicalValidity": "App-layer encryption/signing absent per documented backup contract; encrypted volume is current policy. Conditional limitation, not universal defect.",
+      "knownImplementationStatus": "App-layer encryption/signing absent per documented backup contract; encrypted volume is current policy. Conditional limitation, not universal defect.",
+      "remainingWork": "High cryptographic/key lifecycle cost; AEAD format, recovery, migration and corruption handling are required. Unsigned hashes provide integrity against accidental change, not authenticity.",
+      "sourceEvidence": "src/server/local-backup.ts; Goal I #60C roadmap note",
+      "traceabilityLimit": "No cryptographic runtime audit performed.",
+      "mappedRoadmapTasks": [
+        "60"
+      ],
+      "primaryH2": "FW-0.8",
+      "accountableH3": "FW-0.8.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.8.1 (FW-0.8) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-06-004",
+      "domain": "06",
+      "title": "Native InDesign compatibility, host identity, and same-host write exclusion remain unverified",
+      "recommendation": "Complete Goal A #06 host identity verification and run the approved synthetic native acceptance matrix before claiming native-app-verified proofs.",
+      "technicalAdjudication": "PRIMARY_SOURCE_SUPPORTED",
+      "technicalValidity": "Native compatibility/host identity/write exclusion not established statically; this phase forbids InDesign interaction.",
+      "knownImplementationStatus": "Native compatibility/host identity/write exclusion not established statically; this phase forbids InDesign interaction.",
+      "remainingWork": "High host-test dependency and safety work; requires real host identity and derivative-only operation. Cannot be resolved by static schema review.",
+      "sourceEvidence": "README.md; native-adapter-comparison.md; roadmap",
+      "traceabilityLimit": "InDesign was not executed during this audit.",
+      "mappedRoadmapTasks": [
+        "1",
+        "2",
+        "3",
+        "33",
+        "39",
+        "45",
+        "59",
+        "7",
+        "9"
+      ],
+      "primaryH2": "FW-1.4",
+      "accountableH3": "FW-1.4.2",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-1.4.2 (FW-1.4) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-06-005",
+      "domain": "06",
+      "title": "Single-process, cooperative local-filesystem locking excludes multi-process and network writers",
+      "recommendation": "Maintain the single-process deployment invariant or migrate to a transactional local database if multi-process/multi-user access is ever required.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Single-instance serialization and single-host job lock are explicit, not distributed. Relevant only if multiple writers/network filesystems supported.",
+      "knownImplementationStatus": "Single-instance serialization and single-host job lock are explicit, not distributed. Relevant only if multiple writers/network filesystems supported.",
+      "remainingWork": "High migration cost if replacing single-instance stores with a database; current guarantee should remain explicit unless multiple writers are required.",
+      "sourceEvidence": "src/server/approval-store.ts:145-156; native-job-store.ts:62-65,324-355",
+      "traceabilityLimit": "No multi-process stress test performed.",
+      "mappedRoadmapTasks": [
+        "58",
+        "59",
+        "9"
+      ],
+      "primaryH2": "FW-0.8",
+      "accountableH3": "FW-0.8.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.8.1 (FW-0.8) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-06-006",
+      "domain": "06",
+      "title": "Conditional Gemini AI consent is a same-origin local HTTP assertion rather than strong authentication",
+      "recommendation": "Keep the explicit limitation documented and require separate local pairing/auth if the threat model expands to untrusted same-UID processes.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Loopback/same-origin and short-lived single-use consent grants exist; not strong identity against same-UID/CLI actors, consistent with local threat boundary.",
+      "knownImplementationStatus": "Loopback/same-origin and short-lived single-use consent grants exist; not strong identity against same-UID/CLI actors, consistent with local threat boundary.",
+      "remainingWork": "Moderate authentication work if hostile same-UID processes enter scope; current local loopback design does not promise strong local-process identity.",
+      "sourceEvidence": "src/server/ai-consent.ts:1-31; request-origin.ts:10-17",
+      "traceabilityLimit": "No live Gemini API call or browser automation test performed.",
+      "mappedRoadmapTasks": [
+        "52",
+        "56",
+        "57",
+        "61"
+      ],
+      "primaryH2": "FW-0.8",
+      "accountableH3": "FW-0.8.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.8.1 (FW-0.8) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-07-001",
+      "domain": "07",
+      "title": "Monolithic server.ts composition root mixes routing, uploads, dev hosting, and domain orchestration",
+      "recommendation": "Extract route groups into cohesive Express Router modules (native-host, issue-composition, story-flow, backup-and-pairing, library) behind a thin server bootstrap that only wires dependencies and mounts routers.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Central composition root is large; LOC does not prove defect. Overlaps 01-004/02-001.",
+      "knownImplementationStatus": "Central composition root is large; LOC does not prove defect. Overlaps 01-004/02-001.",
+      "remainingWork": "Medium/high staged extraction cost; preserve middleware order and route contracts. Avoid a rewrite based solely on server.ts size.",
+      "sourceEvidence": "source/server.ts:1-1626; source/src/App.tsx; source/docs/reviews/2026-10-23-integration-evaluation/improvement-opportunities.md; size/import concentration is not measured change risk.",
+      "traceabilityLimit": "Did not execute FolioWeave server, tests, or e2e suite.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-0.7",
+      "accountableH3": "FW-0.7.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.7.1 (FW-0.7) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-07-002",
+      "domain": "07",
+      "title": "Inconsistent package boundaries: only 2 of 10 packages/* directories declare a package.json",
+      "recommendation": "Standardize package boundaries by adding minimal private package.json manifests with explicit exports to the remaining 8 packages (do not introduce Turborepo/Nx before boundaries exist).",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Manifest count is measurable, but deep relative imports may be intentional; no evidence package distribution/build isolation is needed.",
+      "knownImplementationStatus": "Manifest count is measurable, but deep relative imports may be intentional; no evidence package distribution/build isolation is needed.",
+      "remainingWork": "Moderate package-boundary work; manifests/exports can create build and import churn without proven independent release needs.",
+      "sourceEvidence": "packages/*/package.json; package.json",
+      "traceabilityLimit": "Did not run TypeScript compilation or Vite bundling.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-0.7",
+      "accountableH3": "FW-0.7.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.7.1 (FW-0.7) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-07-003",
+      "domain": "07",
+      "title": "Oversized monolithic barrel and god modules concentrate unrelated responsibilities",
+      "recommendation": "Split oversized files by domain sub-feature opportunistically when actively modified, preserving top-level barrel re-exports.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Oversized modules are static fact, not defect metric; overlaps 01-004/02-001 and splitting risks API/cycle churn.",
+      "knownImplementationStatus": "Oversized modules are static fact, not defect metric; overlaps 01-004/02-001 and splitting risks API/cycle churn.",
+      "remainingWork": "Potentially high API/cycle risk across central schema and parser modules; split only when a bounded change provides an owner and contract.",
+      "sourceEvidence": "packages/contracts/src/index.ts; packages/idml-core/src/index.ts; docx-core/src/index.ts",
+      "traceabilityLimit": "No AST or cyclomatic complexity metric run.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-0.7",
+      "accountableH3": "FW-0.7.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.7.1 (FW-0.7) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-07-004",
+      "domain": "07",
+      "title": "Proliferation of 5 side-by-side UXP native-inspector plugin bundles and a 1,133-line ExtendScript runtime",
+      "recommendation": "Classify every candidate bundle as active vs. superseded/archived and verify zero dangling script references in package.json before archiving superseded bundles.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Five candidate bundles/runtime are confirmed but historical phase labels do not prove active ambiguity or redundancy.",
+      "knownImplementationStatus": "Five candidate bundles/runtime are confirmed but historical phase labels do not prove active ambiguity or redundancy.",
+      "remainingWork": "Low documentation/classification effort; archiving executable bundles is higher risk and requires checking references and active workflows first.",
+      "sourceEvidence": "source/tools/native-inspector/{a4-read-only-candidate,channel-candidate,discovery-candidate,pilot,synthetic-fixture-creator}/main.js; source/tools/native-inspector/extendscript/folioweave-host-runtime.jsx; source/docs/reviews/2026-10-25-native-adapter-comparison.md.",
+      "traceabilityLimit": "No live Adobe InDesign host inspection performed.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-1.1",
+      "accountableH3": "FW-1.1.2",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-1.1.2 (FW-1.1) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-07-005",
+      "domain": "07",
+      "title": "Documentation sprawl: 114 files under source/docs/ mix active specs with dated point-in-time reviews",
+      "recommendation": "Add a concise single-page current-architecture index in source/docs/README.md and clearly label dated plans/reports as historical snapshots without deleting historical evidence.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "114 docs is dated count; historical plans are intentional evidence. Index/status labels could help; deletion is not justified.",
+      "knownImplementationStatus": "114 docs is dated count; historical plans are intentional evidence. Index/status labels could help; deletion is not justified.",
+      "remainingWork": "Low documentation/index work; retain dated review artifacts and make current-vs-historical state explicit.",
+      "sourceEvidence": "docs/; docs/reviews/2026-10-23-review-index.md",
+      "traceabilityLimit": "Did not audit content staleness across all 114 files.",
+      "mappedRoadmapTasks": [
+        "63"
+      ],
+      "primaryH2": "FW-0.7",
+      "accountableH3": "FW-0.7.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.7.1 (FW-0.7) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-08-001",
+      "domain": "08",
+      "title": "IDML is a proprietary Adobe open XML package specification, not an ISO standard, with no native PDF/INDD rendering outside InDesign",
+      "recommendation": "Establish a documented IDML conformance checklist mapped to Adobe UXP DOM APIs for optional local verification, while maintaining strict fail-closed handling for unmapped XML elements.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Adobe publishes an XML/package IDML specification; \u201cproprietary\u201d is imprecise if implying closed/undocumented. Native rendering/conformance still requires InDesign evidence.",
+      "knownImplementationStatus": "Adobe publishes an XML/package IDML specification; \u201cproprietary\u201d is imprecise if implying closed/undocumented. Native rendering/conformance still requires InDesign evidence.",
+      "remainingWork": "Low documentation/conformance-list effort; it cannot establish Adobe conformance or native rendering by itself.",
+      "sourceEvidence": "README.md; renderer-contracts/src/index.ts; Adobe IDML specification",
+      "traceabilityLimit": "No live InDesign binary was executed during this audit.",
+      "mappedRoadmapTasks": [
+        "11",
+        "8"
+      ],
+      "primaryH2": "FW-1.1",
+      "accountableH3": "FW-1.1.2",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-1.1.2 (FW-1.1) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-08-002",
+      "domain": "08",
+      "title": "Adobe InDesign UXP DOM versioning (require('indesign')) supersedes legacy ExtendScript/CEP",
+      "recommendation": "Standardize future InDesign companion/verification tooling specifications on UXP APIs with explicit DOM version pinning.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "Adobe confirms InDesign 18.4+ DOM uses require() and supports version selection; blanket \u201csupersedes ExtendScript/CEP\u201d is too broad.",
+      "knownImplementationStatus": "Adobe confirms InDesign 18.4+ DOM uses require() and supports version selection; blanket \u201csupersedes ExtendScript/CEP\u201d is too broad.",
+      "remainingWork": "Moderate/high future host compatibility work; pin DOM versions and test actual target versions. Do not remove ExtendScript/CEP solely from this finding.",
+      "sourceEvidence": "Adobe DOM versioning https://developer.adobe.com/indesign/uxp/resources/fundamentals/dom-versioning/; source/tools/native-inspector/extendscript/; evidence supports versioned UXP, not blanket supersession.",
+      "traceabilityLimit": "FolioWeave currently contains no UXP plugin code to inspect.",
+      "mappedRoadmapTasks": [
+        "3"
+      ],
+      "primaryH2": "FW-7.1",
+      "accountableH3": "FW-7.1.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-7.1.1 (FW-7.1) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-08-003",
+      "domain": "08",
+      "title": "Print/accessibility standards have moved to PDF 2.0 via PDF/X-6 (ISO 15930-9) and PDF/UA-2 (ISO 14289-2)",
+      "recommendation": "Document target metadata preservation fields (document title, reading order, alt text, color intent) in FolioWeave's issue-plan/export schema without claiming current PDF export compliance.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "PDF/X-6 ISO 15930-9:2020/PDF2 and PDF/UA-2 ISO14289-2:2024 verified; not proof of universal \u201csupersession.\u201d",
+      "knownImplementationStatus": "PDF/X-6 ISO 15930-9:2020/PDF2 and PDF/UA-2 ISO14289-2:2024 verified; not proof of universal \u201csupersession.\u201d",
+      "remainingWork": "Moderate schema/preflight planning; actual PDF/X or PDF/UA compliance requires a real export path and normative validator evidence.",
+      "sourceEvidence": "PDF Association https://pdfa.org/iso-status/ and https://pdfa.org/sponsored-standards/; these identify standards but do not establish product conformance or universal supersession.",
+      "traceabilityLimit": "No PDF export exists in commit 843dcdb4798126bd9f04c006ac994943386138be.",
+      "mappedRoadmapTasks": [
+        "42",
+        "8"
+      ],
+      "primaryH2": "FW-5.4",
+      "accountableH3": "FW-5.4.2",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-5.4.2 (FW-5.4) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-08-004",
+      "domain": "08",
+      "title": "Scholarly XML publishing uses ANSI/NISO Z39.96-2024 (JATS 1.4) while authoring uses ISO/IEC 29500 (OOXML)",
+      "recommendation": "Evaluate an optional semantic IR contract (inspired by JATS 1.4 core blocks: title, metadata, sections, paragraphs, footnotes, tables, figures) between `docx-core` and layout backends.",
+      "technicalAdjudication": "OBSERVED_CURRENT",
+      "technicalValidity": "NISO confirms JATS 1.4 as journal-content exchange XML; does not prove universal use or internal IR suitability.",
+      "knownImplementationStatus": "NISO confirms JATS 1.4 as journal-content exchange XML; does not prove universal use or internal IR suitability.",
+      "remainingWork": "High schema/converter investment; confirm institutional target, field mappings and round-trip/loss behavior before selecting JATS internally.",
+      "sourceEvidence": "NISO JATS 1.4 https://www.niso.org/publications/z3996-2024-jats; source/packages/docx-core/src/content-ledger.ts and compiler/ir-types.ts; JATS exchange role does not prove internal IR suitability.",
+      "traceabilityLimit": "No JATS adapter currently exists in the pinned baseline.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-7.1",
+      "accountableH3": "FW-7.1.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-7.1.1 (FW-7.1) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-08-005",
+      "domain": "08",
+      "title": "Modern programmable typesetting (CSS Paged Media / Paged.js, Typst, Knuth-Plass) offers open alternatives to proprietary preview",
+      "recommendation": "Treat Paged.js (for web-native proofing) and Typst (for fast incremental programmatic PDFs) as optional future proofing targets behind a shared IR, clearly labeled as non-InDesign proofs.",
+      "technicalAdjudication": "PRIMARY_SOURCE_SUPPORTED",
+      "technicalValidity": "W3C CSS paged media remains Working Draft; Paged.js paginates HTML; Typst outputs PDF. Neither establishes InDesign-equivalent typesetting.",
+      "knownImplementationStatus": "W3C CSS paged media remains Working Draft; Paged.js paginates HTML; Typst outputs PDF. Neither establishes InDesign-equivalent typesetting.",
+      "remainingWork": "High cost for a second pagination backend; maintains two proof semantics and risks font/layout divergence. Keep non-native proof labels explicit.",
+      "sourceEvidence": "W3C CSS page 3; Paged.js official docs/license; Typst docs; Knuth-Plass DOI",
+      "traceabilityLimit": "Does not guarantee pixel-exact parity with Adobe's proprietary Paragraph Composer.",
+      "mappedRoadmapTasks": [
+        "14",
+        "20",
+        "44",
+        "46"
+      ],
+      "primaryH2": "FW-7.1",
+      "accountableH3": "FW-7.1.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-7.1.1 (FW-7.1) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-09-001",
+      "domain": "09",
+      "title": "Test-glob exclusion (FW-01-002) must be fixed before monolithic refactoring (FW-02-001, FW-07-001, FW-07-003)",
+      "recommendation": "Sequence FW-01-002 test-glob remediation as a mandatory prerequisite gate prior to any FW-02-001/FW-07-001/FW-07-003 refactor.",
+      "technicalAdjudication": "VERIFIED_CROSS_DOMAIN",
+      "technicalValidity": "Test-glob gap is real; fixing discovery before risky refactors is prudent sequencing, not proven universal hard dependency.",
+      "knownImplementationStatus": "Test-glob gap is real; fixing discovery before risky refactors is prudent sequencing, not proven universal hard dependency.",
+      "remainingWork": "Low sequencing/documentation cost; prerequisite is prudent risk control but should not be treated as a measured or universal dependency.",
+      "sourceEvidence": "package.json:20; design-dna test",
+      "traceabilityLimit": "Read-only synthesis; FolioWeave test runner was not executed during this audit.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-0.3",
+      "accountableH3": "FW-0.3.2",
+      "dispositionOnMain": "REMEDIATED_ON_MAIN",
+      "mainDispositionEvidence": "Remediated on main (ae2ef266, ancestor of 9888ea27) via FW-0.3.2 / PR #75 / PR #77: scripts/run-unit-tests.ts and package.json updated to include package-nested tests and fail-closed discovery regression."
+    },
+    {
+      "id": "FW-09-002",
+      "domain": "09",
+      "title": "Native Adobe InDesign compatibility, calibration, and write exclusion remain empirically untested across four domains",
+      "recommendation": "Require an authorized native InDesign verification harness and golden corpus before committing to adapter architecture or claiming native fidelity.",
+      "technicalAdjudication": "NOT_TESTED",
+      "technicalValidity": "Correctly identifies missing native empirical verification; not evidence of incompatibility.",
+      "knownImplementationStatus": "Correctly identifies missing native empirical verification; not evidence of incompatibility.",
+      "remainingWork": "High host/corpus cost; native compatibility remains empirical. Static work can specify a harness but cannot satisfy it.",
+      "sourceEvidence": "README.md; native-adapter-comparison.md",
+      "traceabilityLimit": "Adobe InDesign was NOT TESTED per campaign hard prohibitions.",
+      "mappedRoadmapTasks": [
+        "1",
+        "11",
+        "2",
+        "3",
+        "39",
+        "6",
+        "7",
+        "8",
+        "9"
+      ],
+      "primaryH2": "FW-1.6",
+      "accountableH3": "FW-1.6.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-1.6.1 (FW-1.6) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-09-003",
+      "domain": "09",
+      "title": "Documentation and PR lineage drift require explicit overlap merging (FW-02-002 <-> FW-04-006) and supersession tracking (PR #45 supersedes PR #43)",
+      "recommendation": "Consolidate AGENTS.md reconciliation and archive/reconcile stale docs (FW-07-005) and PRs while preserving distinct audit scopes.",
+      "technicalAdjudication": "VERIFIED_CROSS_DOMAIN",
+      "technicalValidity": "Docs overlap and PR45 historical supersession documented; PR count/stale disposition is time-dependent.",
+      "knownImplementationStatus": "Docs overlap and PR45 historical supersession documented; PR count/stale disposition is time-dependent.",
+      "remainingWork": "Low/moderate consolidation effort; preserve immutable research history and use current remote state before any PR disposition.",
+      "sourceEvidence": "AGENTS.md; README; open PR evidence",
+      "traceabilityLimit": "Point-in-time snapshot at baseline commit 843dcdb4798126bd9f04c006ac994943386138be.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-0.6",
+      "accountableH3": "FW-0.6.1",
+      "dispositionOnMain": "LINEAGE_TRIAGE_DISCHARGED",
+      "mainDispositionEvidence": "PR lineage (33 PRs) and historical O-01..O-16 opportunities reconciled in FW-0.6.1 (PR-LINEAGE-DISPOSITION-v1.md & PR-LINEAGE-MATRIX-v1.json); AGENTS.md/docs reconciliation (FW-02-002<->FW-04-006, FW-07-005) routed to FW-0.7.1."
+    },
+    {
+      "id": "FW-09-004",
+      "domain": "09",
+      "title": "Local security, locking, and audit-completeness gaps require bounded hardening before multi-user or automated exposure",
+      "recommendation": "Address bounded defects (FW-06-001, FW-06-002) first; keep encryption/RBAC scoped to explicit multi-user requirements.",
+      "technicalAdjudication": "VERIFIED_CROSS_DOMAIN",
+      "technicalValidity": "Security themes converge, but current single-user boundary is explicit. Only bounded artifact audit/pairing gaps are concrete; encryption/RBAC are conditional.",
+      "knownImplementationStatus": "Security themes converge, but current single-user boundary is explicit. Only bounded artifact audit/pairing gaps are concrete; encryption/RBAC are conditional.",
+      "remainingWork": "Separate low/moderate bounded bug fixes from high-cost encryption/RBAC. Avoid treating all local-boundary limitations as defects.",
+      "sourceEvidence": "README.md; artifact-store.ts; local-pairing.ts",
+      "traceabilityLimit": "Static inspection only; no dynamic penetration or multi-process fuzzing performed.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-0.8",
+      "accountableH3": "FW-0.8.1",
+      "dispositionOnMain": "RETAINED_OPEN_IN_OWNER_H3",
+      "mainDispositionEvidence": "Advisory finding retained open under accountable FW-0.8.1 (FW-0.8) with baseline limit preserved; no unverified code/native promotion."
+    },
+    {
+      "id": "FW-09-005",
+      "domain": "09",
+      "title": "All 8 upstream domains (47 findings) pass independent verification; Domain 09 remains PENDING until post-Cycle-6 Final Verification",
+      "recommendation": "Proceed to 6 Builder-Critic cycles and independent Final Verification for Domain 09.",
+      "technicalAdjudication": "PENDING_VERIFICATION",
+      "technicalValidity": "The report records PENDING before a post-Cycle-6 final-verification artifact records PASS. These artifacts establish conflicting historical status snapshots, not necessarily a contradiction in chronology. The final-verification document records a PASS, but the independent reviewer isolation and the underlying accuracy of the seven upstream scores are not established by these documents.",
+      "knownImplementationStatus": "Domain 09 refinement ledger reports six cycles and score range 8.300\u20138.790; FINAL-VERIFICATION.md reports PASS; REPORT.md has a PENDING snapshot. The publication receipt and provenance preserve this chronology. No timestamp/hash ordering proves when the report status was edited relative to the verifier.",
+      "remainingWork": "No product implementation cost. Resolving the process claim requires revision timestamps/commit provenance and evidence of reviewer isolation, not another technical code change.",
+      "sourceEvidence": "source/docs/research/swarm-audit-01/09-consolidated-assessment/{REPORT.md,REFINEMENT-LEDGER.md,FINAL-VERIFICATION.md,EVIDENCE.md}; evidence/reconciliation/FW-SWARM-SUBMISSION-01B-PUBLICATION-RECEIPT.md; candidate-worktrees/09-consolidated-assessment/docs/research/swarm-audit-01/PUBLICATION-VALIDATION-AND-PROVENANCE.md.",
+      "traceabilityLimit": "No isolated reviewer workspaces or commit-level chronology for each report edit were independently reconstructed in this pass. Disposition was corrected during this adjudication; see REFINEMENT-LEDGER.md for the reason.",
+      "mappedRoadmapTasks": [],
+      "primaryH2": "FW-0.2",
+      "accountableH3": "FW-0.2.1",
+      "dispositionOnMain": "CLOSED_WITH_PRESERVED_DISCLOSURE",
+      "mainDispositionEvidence": "Reconciled against PR #72 (d633d228): REPORT.md v7 (PENDING) is Builder pre-gate submission and FINAL-VERIFICATION.md (PASS) is w3-final-verifier post-Cycle-6 gate leaving Builder files untouched (53/54 -> 54/54). Publication-time disclosure FINAL_VERIFICATION_STATUS_UNRESOLVED (same calendar date 2026-12-23, no contemporaneous git timestamps, builder-critic-quality absent, UNVERIFIED - OWNER_CONTROLLED, SRC-09-024/SRC-09-025) preserved verbatim."
+    }
+  ],
+  "roadmapRows": [
+    {
+      "id": 1,
+      "roadmapRef": "Roadmap #01",
+      "group": "A",
+      "title": "\u00dcretilen IDML t\u00fcrevini ger\u00e7ek InDesign\u2019da a\u00e7\u0131p uyumlulu\u011funu do\u011frula",
+      "priority": "P0",
+      "mode": "S",
+      "dependsOn": [],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "A\u00e7\u0131l\u0131\u015f sonucu, uyar\u0131lar ve kaynak/t\u00fcrev SHA kay\u0131tl\u0131.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-003",
+        "FW-06-004",
+        "FW-09-002"
+      ],
+      "primaryH2": "FW-1.6",
+      "accountableH3": "FW-1.6.1",
+      "statusOnMain": "BLOCKED_NATIVE_HOST",
+      "mainReconciliationNote": "Blocked on authorized live Adobe InDesign host and native execution/measurement evidence; not tested on main 9888ea27."
+    },
+    {
+      "id": 2,
+      "roadmapRef": "Roadmap #02",
+      "group": "A",
+      "title": "Salt okunur native Story, TextFrame, sayfa ve stil denet\u00e7isi",
+      "priority": "P0",
+      "mode": "S",
+      "dependsOn": [
+        1
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Belge kimli\u011fi do\u011frulanm\u0131\u015f native metadata JSON \u00e7\u0131kt\u0131s\u0131.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-003",
+        "FW-06-004",
+        "FW-09-002"
+      ],
+      "primaryH2": "FW-1.6",
+      "accountableH3": "FW-1.6.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Retains partial offline/synthetic status from 2026-10-26 / 2026-11-07 assessments; native/corpus acceptance remains open under accountable FW-1.6.1."
+    },
+    {
+      "id": 3,
+      "roadmapRef": "Roadmap #03",
+      "group": "A",
+      "title": "Kapsam\u0131 s\u0131n\u0131rland\u0131r\u0131lm\u0131\u015f UXP/ExtendScript k\u00f6pr\u00fcs\u00fcn\u00fcn ger\u00e7ek host testi",
+      "priority": "P0",
+      "mode": "S",
+      "dependsOn": [
+        1,
+        2
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Yanl\u0131\u015f hedef reddi ve kaynak de\u011fi\u015fmezli\u011fi g\u00f6sterilmi\u015f.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-003",
+        "FW-04-002",
+        "FW-04-003",
+        "FW-06-004",
+        "FW-08-002",
+        "FW-09-002"
+      ],
+      "primaryH2": "FW-1.4",
+      "accountableH3": "FW-1.4.2",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Retains partial offline/synthetic status from 2026-10-26 / 2026-11-07 assessments; native/corpus acceptance remains open under accountable FW-1.4.2."
+    },
+    {
+      "id": 4,
+      "roadmapRef": "Roadmap #04",
+      "group": "A",
+      "title": "Nutria, Zach ve \u00f6zel adapter i\u00e7in e\u015f ko\u015fullu native pilot",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        2,
+        3
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "\u00dc\u00e7 aday i\u00e7in ayn\u0131 ortamda \u00f6l\u00e7\u00fclm\u00fc\u015f g\u00fcvenlik ve kapsam matrisi.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-04-002"
+      ],
+      "primaryH2": "FW-1.1",
+      "accountableH3": "FW-1.1.2",
+      "statusOnMain": "BLOCKED_NATIVE_HOST",
+      "mainReconciliationNote": "Blocked on authorized live Adobe InDesign host and native execution/measurement evidence; not tested on main 9888ea27."
+    },
+    {
+      "id": 5,
+      "roadmapRef": "Roadmap #05",
+      "group": "A",
+      "title": "Native backend se\u00e7imi ve karar kayd\u0131 (ADR)",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        4
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Kazanan, ikinci se\u00e7enek, s\u0131n\u0131rlamalar ve \u00e7\u0131k\u0131\u015f plan\u0131 belgeli.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-04-002"
+      ],
+      "primaryH2": "FW-1.1",
+      "accountableH3": "FW-1.1.2",
+      "statusOnMain": "BLOCKED_NATIVE_HOST",
+      "mainReconciliationNote": "Blocked on authorized live Adobe InDesign host and native execution/measurement evidence; not tested on main 9888ea27."
+    },
+    {
+      "id": 6,
+      "roadmapRef": "Roadmap #06",
+      "group": "A",
+      "title": "Yetkili DOCX\u2192native t\u00fcrev yerle\u015ftirme",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        5,
+        23,
+        30
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Yaln\u0131zca onayl\u0131 Story\u2019ye yaz\u0131m ve kaynak SHA de\u011fi\u015fmezli\u011fi.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-001",
+        "FW-03-004",
+        "FW-03-005",
+        "FW-05-006",
+        "FW-09-002"
+      ],
+      "primaryH2": "FW-1.5",
+      "accountableH3": "FW-1.5.1",
+      "statusOnMain": "BLOCKED_NATIVE_HOST",
+      "mainReconciliationNote": "Blocked on authorized live Adobe InDesign host and native execution/measurement evidence; not tested on main 9888ea27."
+    },
+    {
+      "id": 7,
+      "roadmapRef": "Roadmap #07",
+      "group": "A",
+      "title": "Ger\u00e7ek d\u00fczenlenebilir INDD t\u00fcrevi kaydetme",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        6
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "INDD a\u00e7\u0131l\u0131p d\u00fczenlenebiliyor; kaynak korunuyor.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-003",
+        "FW-06-004",
+        "FW-09-002"
+      ],
+      "primaryH2": "FW-1.6",
+      "accountableH3": "FW-1.6.1",
+      "statusOnMain": "BLOCKED_NATIVE_HOST",
+      "mainReconciliationNote": "Blocked on authorized live Adobe InDesign host and native execution/measurement evidence; not tested on main 9888ea27."
+    },
+    {
+      "id": 8,
+      "roadmapRef": "Roadmap #08",
+      "group": "A",
+      "title": "InDesign kaynakl\u0131 PDF prova d\u0131\u015fa aktar\u0131m\u0131",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        6
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "PDF+host s\u00fcr\u00fcm\u00fc+export preset+hash kan\u0131t\u0131 var.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-03-006",
+        "FW-08-001",
+        "FW-08-003",
+        "FW-09-002"
+      ],
+      "primaryH2": "FW-1.6",
+      "accountableH3": "FW-1.6.1",
+      "statusOnMain": "BLOCKED_NATIVE_HOST",
+      "mainReconciliationNote": "Blocked on authorized live Adobe InDesign host and native execution/measurement evidence; not tested on main 9888ea27."
+    },
+    {
+      "id": 9,
+      "roadmapRef": "Roadmap #09",
+      "group": "A",
+      "title": "Native timeout, kilit, yanl\u0131\u015f hedef ve crash kurtarma",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        6,
+        58
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Belirsiz sonu\u00e7 sessizce tekrar y\u00fcr\u00fct\u00fclm\u00fcyor.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-06-004",
+        "FW-06-005",
+        "FW-09-002"
+      ],
+      "primaryH2": "FW-1.4",
+      "accountableH3": "FW-1.4.2",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Retains partial offline/synthetic status from 2026-10-26 / 2026-11-07 assessments; native/corpus acceptance remains open under accountable FW-1.4.2."
+    },
+    {
+      "id": 10,
+      "roadmapRef": "Roadmap #10",
+      "group": "B",
+      "title": "Affine geometri, grup zinciri, d\u00f6n\u00fc\u015f\u00fcmler ve \u00e7oklu sayfa aidiyeti",
+      "priority": "P0",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "\u00c7apraz gutter, rotasyon ve master i\u00e7in deterministik testler.",
+      "baselineStatus20261026": "verified",
+      "baselineEvidence20261026": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/18"
+        ],
+        "reviewNote": "Affine/grup koordinat zinciri, rotasyon/shear, transformed polygon, gutter crossing, synthetic nested groups/master testleri mevcut. Yaln\u0131zca sentetik geometri kapan\u0131\u015f\u0131; native do\u011fruluk #11 kapsam\u0131nda a\u00e7\u0131k."
+      },
+      "linkedSwarmFindings": [],
+      "primaryH2": "FW-3.2",
+      "accountableH3": "FW-3.2.1",
+      "statusOnMain": "VERIFIED_SYNTHETIC_OR_POLICY",
+      "mainReconciliationNote": "Preserved verified baseline status from 2026-10-26 (verified offline/synthetic/policy scope); additionally note PR #77 (FW-0.3.2) and PR #87 (narrow FW-5.3.1 report audit) landed on main 9888ea27. Remaining debt/docs tracked under FW-0.7.1 / FW-0.8.1."
+    },
+    {
+      "id": 11,
+      "roadmapRef": "Roadmap #11",
+      "group": "B",
+      "title": "IDML koordinatlar\u0131n\u0131 ger\u00e7ek InDesign geometrisiyle kar\u015f\u0131la\u015ft\u0131r",
+      "priority": "P0",
+      "mode": "S",
+      "dependsOn": [
+        2,
+        10
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Birim/eksen d\u00f6n\u00fc\u015ft\u00fcrme ve sapma raporu mevcut.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-003",
+        "FW-03-003",
+        "FW-08-001",
+        "FW-09-002"
+      ],
+      "primaryH2": "FW-3.4",
+      "accountableH3": "FW-3.4.2",
+      "statusOnMain": "BLOCKED_NATIVE_HOST",
+      "mainReconciliationNote": "Blocked on authorized live Adobe InDesign host and native execution/measurement evidence; not tested on main 9888ea27."
+    },
+    {
+      "id": 12,
+      "roadmapRef": "Roadmap #12",
+      "group": "B",
+      "title": "3\u20135 ger\u00e7ek IDML/PDF say\u0131 \u00e7iftiyle \u00f6zel golden corpus",
+      "priority": "P0",
+      "mode": "S",
+      "dependsOn": [
+        11
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Farkl\u0131 d\u00f6nemlerden izinli, \u00f6zel dizinde tutulan referans set.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-005",
+        "FW-03-001",
+        "FW-03-003"
+      ],
+      "primaryH2": "FW-6.1",
+      "accountableH3": "FW-6.1.1",
+      "statusOnMain": "BLOCKED_CORPUS",
+      "mainReconciliationNote": "Blocked on authorized real-magazine IDML/PDF golden corpus (FW-01-005); not tested on main 9888ea27."
+    },
+    {
+      "id": 13,
+      "roadmapRef": "Roadmap #13",
+      "group": "B",
+      "title": "Yanl\u0131\u015f sayfa e\u015flemesi ve master override uyu\u015fmazl\u0131klar\u0131",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [
+        11
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Belirsiz ba\u011flar yanl\u0131\u015f kesinlik g\u00f6stermeden raporlan\u0131yor.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-03-003"
+      ],
+      "primaryH2": "FW-3.2",
+      "accountableH3": "FW-3.2.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Retains partial offline/synthetic status from 2026-10-26 / 2026-11-07 assessments; native/corpus acceptance remains open under accountable FW-3.2.1."
+    },
+    {
+      "id": 14,
+      "roadmapRef": "Roadmap #14",
+      "group": "B",
+      "title": "Kaynak ve \u00e7\u0131kt\u0131 sayfa g\u00f6rsel fark katman\u0131",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [
+        11,
+        12
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "G\u00f6rsel farklar yap\u0131sal/natif kan\u0131ttan ayr\u0131lm\u0131\u015f.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-08-005"
+      ],
+      "primaryH2": "FW-5.4",
+      "accountableH3": "FW-5.4.2",
+      "statusOnMain": "BLOCKED_NATIVE_HOST",
+      "mainReconciliationNote": "Blocked on authorized live Adobe InDesign host and native execution/measurement evidence; not tested on main 9888ea27."
+    },
+    {
+      "id": 15,
+      "roadmapRef": "Roadmap #15",
+      "group": "C",
+      "title": "Eski say\u0131lardan tipografi, grid, beyaz alan ve g\u00f6rsel oran \u00f6zellikleri",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [
+        12
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Her \u00f6zellik say\u0131/sayfa/nesne kimli\u011fine ba\u011fl\u0131.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-03-002"
+      ],
+      "primaryH2": "FW-3.2",
+      "accountableH3": "FW-3.2.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Retains partial offline/synthetic status from 2026-10-26 / 2026-11-07 assessments; native/corpus acceptance remains open under accountable FW-3.2.1."
+    },
+    {
+      "id": 16,
+      "roadmapRef": "Roadmap #16",
+      "group": "C",
+      "title": "Tekrarlanan desenlerden kaynakl\u0131 Layout Archetype k\u00fct\u00fcphanesi",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        15
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Tekrarlanan adaylar kaynak \u00f6rne\u011fiyle gruplanm\u0131\u015f.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [],
+      "primaryH2": "FW-3.3",
+      "accountableH3": "FW-3.3.1",
+      "statusOnMain": "BLOCKED_CORPUS",
+      "mainReconciliationNote": "Blocked on authorized real-magazine IDML/PDF golden corpus (FW-01-005); not tested on main 9888ea27."
+    },
+    {
+      "id": 17,
+      "roadmapRef": "Roadmap #17",
+      "group": "C",
+      "title": "Tasar\u0131m d\u00f6nemlerini ve stil evrimini ayr\u0131 modelle",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [
+        15
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Farkl\u0131 d\u00f6nemler tek ortalamada eritilmiyor.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-03-002"
+      ],
+      "primaryH2": "FW-3.4",
+      "accountableH3": "FW-3.4.2",
+      "statusOnMain": "BLOCKED_CORPUS",
+      "mainReconciliationNote": "Blocked on authorized real-magazine IDML/PDF golden corpus (FW-01-005); not tested on main 9888ea27."
+    },
+    {
+      "id": 18,
+      "roadmapRef": "Roadmap #18",
+      "group": "C",
+      "title": "Her tasar\u0131m \u00f6nerisine tam provenance ba\u011fla",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [
+        15
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Say\u0131/sayfa/Story/frame ba\u011flant\u0131s\u0131 a\u00e7\u0131labiliyor.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-03-002"
+      ],
+      "primaryH2": "FW-3.5",
+      "accountableH3": "FW-3.5.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Retains partial offline/synthetic status from 2026-10-26 / 2026-11-07 assessments; native/corpus acceptance remains open under accountable FW-3.5.1."
+    },
+    {
+      "id": 19,
+      "roadmapRef": "Roadmap #19",
+      "group": "C",
+      "title": "Tasar\u0131mc\u0131n\u0131n kural ve arketip onay/red/d\u00fczeltme aray\u00fcz\u00fc",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        16,
+        18
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Onay, red ve gerek\u00e7e kal\u0131c\u0131 ve izlenebilir.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [],
+      "primaryH2": "FW-3.5",
+      "accountableH3": "FW-3.5.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Retains partial offline/synthetic status from 2026-10-26 / 2026-11-07 assessments; native/corpus acceptance remains open under accountable FW-3.5.1."
+    },
+    {
+      "id": 20,
+      "roadmapRef": "Roadmap #20",
+      "group": "C",
+      "title": "Tasar\u0131m \u00f6zelliklerini PDF referans g\u00f6rselleriyle do\u011frula",
+      "priority": "P2",
+      "mode": "P",
+      "dependsOn": [
+        12,
+        15
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "G\u00f6rsel ve yap\u0131sal kaynak yan yana do\u011frulan\u0131yor.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-005",
+        "FW-08-005"
+      ],
+      "primaryH2": "FW-3.4",
+      "accountableH3": "FW-3.4.2",
+      "statusOnMain": "BLOCKED_CORPUS",
+      "mainReconciliationNote": "Blocked on authorized real-magazine IDML/PDF golden corpus (FW-01-005); not tested on main 9888ea27."
+    },
+    {
+      "id": 21,
+      "roadmapRef": "Roadmap #21",
+      "group": "C",
+      "title": "Do\u011frulanan 3\u20135 say\u0131 modelini ~50 say\u0131ya \u00f6l\u00e7ekle",
+      "priority": "P2",
+      "mode": "S",
+      "dependsOn": [
+        16,
+        19,
+        20
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Partili alma ve \u00f6rneklem/kapsam raporu var.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-005"
+      ],
+      "primaryH2": "FW-3.4",
+      "accountableH3": "FW-3.4.2",
+      "statusOnMain": "BLOCKED_CORPUS",
+      "mainReconciliationNote": "Blocked on authorized real-magazine IDML/PDF golden corpus (FW-01-005); not tested on main 9888ea27."
+    },
+    {
+      "id": 22,
+      "roadmapRef": "Roadmap #22",
+      "group": "C",
+      "title": "Makaleye a\u00e7\u0131klanabilir, kaynakl\u0131 arketip puanlamas\u0131",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [
+        16,
+        18
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "No-match ve g\u00fcven belirsizli\u011fi do\u011fru g\u00f6steriliyor.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [],
+      "primaryH2": "FW-3.5",
+      "accountableH3": "FW-3.5.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Retains partial offline/synthetic status from 2026-10-26 / 2026-11-07 assessments; native/corpus acceptance remains open under accountable FW-3.5.1."
+    },
+    {
+      "id": 23,
+      "roadmapRef": "Roadmap #23",
+      "group": "D",
+      "title": "K\u0131smi bold/italik/underline Word run bi\u00e7imlendirmesi",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Karakter aral\u0131klar\u0131 ve stiller kay\u0131ps\u0131z round-trip.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": {
+        "number": 39,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/39",
+        "head": "1dfc1c4e5f16df65ddc082d47542ecf56aae3b21",
+        "state": "open-unmerged",
+        "scope": "offline-preparation-only",
+        "note": "run-fidelity.ts: exact UTF-16/code-point range and source coverage mapping; no native round-trip",
+        "verifiedOn": "2026-10-26"
+      },
+      "linkedSwarmFindings": [
+        "FW-01-001",
+        "FW-03-005",
+        "FW-04-005",
+        "FW-05-006"
+      ],
+      "primaryH2": "FW-2.2",
+      "accountableH3": "FW-2.2.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Complete DOCX Fidelity Compiler run-fidelity stack landed via PR #50 on main; offline Story Composer rich-markup limits (FW-01-001/FW-05-006) & native placement round-trip remain open."
+    },
+    {
+      "id": 24,
+      "roadmapRef": "Roadmap #24",
+      "group": "D",
+      "title": "DOCX tablo h\u00fccre/sat\u0131r yap\u0131s\u0131n\u0131n yerle\u015ftirilmesi",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "H\u00fccre s\u0131ras\u0131 ve metni native \u00e7\u0131kt\u0131da do\u011frulanm\u0131\u015f.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": {
+        "number": 39,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/39",
+        "head": "1dfc1c4e5f16df65ddc082d47542ecf56aae3b21",
+        "state": "open-unmerged",
+        "scope": "offline-preparation-only",
+        "note": "table-preparation.ts: nested table and merge preparation with deterministic order checks; no native placement",
+        "verifiedOn": "2026-10-26"
+      },
+      "linkedSwarmFindings": [
+        "FW-01-001",
+        "FW-05-006"
+      ],
+      "primaryH2": "FW-2.3",
+      "accountableH3": "FW-2.3.2",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "DOCX Fidelity Compiler table-preparation landed via PR #50 on main; native InDesign table round-trip remains BLOCKED-NOT-TESTED."
+    },
+    {
+      "id": 25,
+      "roadmapRef": "Roadmap #25",
+      "group": "D",
+      "title": "Dipnot/sonnotlar\u0131 ba\u011flant\u0131lar\u0131yla yerle\u015ftir",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "G\u00f6vde-dipnot ba\u011flar\u0131 ve metin kayb\u0131 denetlenmi\u015f.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": {
+        "number": 39,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/39",
+        "head": "1dfc1c4e5f16df65ddc082d47542ecf56aae3b21",
+        "state": "open-unmerged",
+        "scope": "offline-preparation-only",
+        "note": "note-preparation.ts: footnote/endnote resolution and ambiguous/orphan reporting; no native placement",
+        "verifiedOn": "2026-10-26"
+      },
+      "linkedSwarmFindings": [
+        "FW-01-001",
+        "FW-05-006"
+      ],
+      "primaryH2": "FW-2.4",
+      "accountableH3": "FW-2.4.2",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "DOCX Fidelity Compiler note-preparation landed via PR #50 on main; native footnote/endnote placement remains BLOCKED-NOT-TESTED."
+    },
+    {
+      "id": 26,
+      "roadmapRef": "Roadmap #26",
+      "group": "D",
+      "title": "K\u00f6pr\u00fc, referans ve karma\u015f\u0131k karakter stilleri",
+      "priority": "P2",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Desteklenen alt k\u00fcme izlenebilir, kalanlar a\u00e7\u0131k red.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": {
+        "number": 39,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/39",
+        "head": "1dfc1c4e5f16df65ddc082d47542ecf56aae3b21",
+        "state": "open-unmerged",
+        "scope": "offline-preparation-only",
+        "note": "reference-preparation.ts: restricted hyperlink and field-reference mapping; no native round-trip",
+        "verifiedOn": "2026-10-26"
+      },
+      "linkedSwarmFindings": [
+        "FW-01-001",
+        "FW-03-004",
+        "FW-05-006"
+      ],
+      "primaryH2": "FW-2.4",
+      "accountableH3": "FW-2.4.2",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "DOCX Fidelity Compiler reference-preparation landed via PR #50 on main; bookmark-map sidecar (FW-03-004) & native round-trip remain open."
+    },
+    {
+      "id": 27,
+      "roadmapRef": "Roadmap #27",
+      "group": "D",
+      "title": "Tracked Changes i\u00e7in a\u00e7\u0131k kabul/red politikas\u0131",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Revizyonlar sessizce ana metne kar\u0131\u015fm\u0131yor.",
+      "baselineStatus20261026": "verified",
+      "baselineEvidence20261026": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/20"
+        ],
+        "reviewNote": "DOCX ledger accepted-view politikas\u0131: eklemeler accepted text'te ve revizyon kayd\u0131nda; silmeler sadece revizyon kan\u0131t\u0131nda. Karma\u015f\u0131k i\u00e7erik Composer'da review-required."
+      },
+      "linkedSwarmFindings": [
+        "FW-05-006"
+      ],
+      "primaryH2": "FW-2.5",
+      "accountableH3": "FW-2.5.1",
+      "statusOnMain": "VERIFIED_SYNTHETIC_OR_POLICY",
+      "mainReconciliationNote": "Preserved verified baseline status from 2026-10-26 (verified offline/synthetic/policy scope); additionally note PR #77 (FW-0.3.2) and PR #87 (narrow FW-5.3.1 report audit) landed on main 9888ea27. Remaining debt/docs tracked under FW-0.7.1 / FW-0.8.1."
+    },
+    {
+      "id": 28,
+      "roadmapRef": "Roadmap #28",
+      "group": "D",
+      "title": "G\u00f6rsel, caption, hak ve provenance varl\u0131k k\u00fct\u00fcphanesi",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "\u0130zin, boyut, caption ve i\u00e7erik ili\u015fkileri izleniyor.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": {
+        "number": 39,
+        "url": "https://github.com/Centaurioun/FolioWeave/pull/39",
+        "head": "1dfc1c4e5f16df65ddc082d47542ecf56aae3b21",
+        "state": "open-unmerged",
+        "scope": "offline-preparation-only",
+        "note": "media-preparation.ts: embedded media references, SHA-256, caption candidates and rights evidence; no native image placement",
+        "verifiedOn": "2026-10-26"
+      },
+      "linkedSwarmFindings": [
+        "FW-05-006"
+      ],
+      "primaryH2": "FW-2.3",
+      "accountableH3": "FW-2.3.2",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "DOCX Fidelity Compiler media-preparation landed via PR #50 on main; native image placement & effective DPI remain BLOCKED-NOT-TESTED."
+    },
+    {
+      "id": 29,
+      "roadmapRef": "Roadmap #29",
+      "group": "D",
+      "title": "G\u00f6rsel k\u0131rpma, yerle\u015fim ve \u00e7er\u00e7eve oran\u0131 politikas\u0131",
+      "priority": "P2",
+      "mode": "S",
+      "dependsOn": [
+        6,
+        28
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Yerle\u015fim, efekt DPI ve izinli k\u0131rpma sonucu kan\u0131tl\u0131.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-05-004"
+      ],
+      "primaryH2": "FW-4.3",
+      "accountableH3": "FW-4.3.1",
+      "statusOnMain": "NOT_TESTED",
+      "mainReconciliationNote": "Remains not-tested on main 9888ea27; tracked under accountable FW-4.3.1."
+    },
+    {
+      "id": 30,
+      "roadmapRef": "Roadmap #30",
+      "group": "D",
+      "title": "DOCX kaynak ledger ile native Story metin/stil kar\u015f\u0131la\u015ft\u0131rmas\u0131",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        2,
+        23
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Unicode, s\u0131ra, stil, kay\u0131p ve destek d\u0131\u015f\u0131 i\u00e7erik raporu.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-001",
+        "FW-03-005",
+        "FW-04-005",
+        "FW-05-006"
+      ],
+      "primaryH2": "FW-2.6",
+      "accountableH3": "FW-2.6.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Retains partial offline/synthetic status from 2026-10-26 / 2026-11-07 assessments; native/corpus acceptance remains open under accountable FW-2.6.1."
+    },
+    {
+      "id": 31,
+      "roadmapRef": "Roadmap #31",
+      "group": "E",
+      "title": "Makale t\u00fcr\u00fc, ba\u015fl\u0131k, spot, g\u00f6rsel ve rol s\u0131n\u0131fland\u0131rmas\u0131",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Kapsama oran\u0131, belirsizlik ve kaynak blok kan\u0131t\u0131.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [],
+      "primaryH2": "FW-4.4",
+      "accountableH3": "FW-4.4.2",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Expanded Package 6 evidence-backed article classification landed via PR #48 / PR #52 on main (superseding PR #34). Real-corpus calibration remains unrun."
+    },
+    {
+      "id": 32,
+      "roadmapRef": "Roadmap #32",
+      "group": "E",
+      "title": "~20 makalelik Design DNA destekli b\u00fct\u00fcnsel say\u0131 plan\u0131",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        16,
+        22,
+        31
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Arketip ve s\u0131ra \u00f6nerileri a\u00e7\u0131klanabilir, tasar\u0131mc\u0131 onayl\u0131.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-03-001",
+        "FW-03-002"
+      ],
+      "primaryH2": "FW-4.4",
+      "accountableH3": "FW-4.4.2",
+      "statusOnMain": "NOT_TESTED",
+      "mainReconciliationNote": "Remains not-tested on main 9888ea27; tracked under accountable FW-4.4.2."
+    },
+    {
+      "id": 33,
+      "roadmapRef": "Roadmap #33",
+      "group": "E",
+      "title": "Ger\u00e7ek s\u0131\u011fma \u00f6l\u00e7\u00fcm\u00fcyle sayfa ihtiyac\u0131 hesaplama",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        31,
+        39
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Sayfa aral\u0131\u011f\u0131 varsay\u0131m de\u011fil ger\u00e7ek native \u00f6l\u00e7\u00fcmle ayr\u0131lm\u0131\u015f.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-003",
+        "FW-03-001",
+        "FW-06-004"
+      ],
+      "primaryH2": "FW-4.6",
+      "accountableH3": "FW-4.6.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Retains partial offline/synthetic status from 2026-10-26 / 2026-11-07 assessments; native/corpus acceptance remains open under accountable FW-4.6.1."
+    },
+    {
+      "id": 34,
+      "roadmapRef": "Roadmap #34",
+      "group": "E",
+      "title": "B\u00fct\u00e7e, kilitli b\u00f6l\u00fcm ve ba\u015flang\u0131\u00e7 sayfas\u0131 optimizasyonu",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        32,
+        33
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Sert k\u0131s\u0131tlar\u0131 \u00e7i\u011fnemeyen s\u00fcr\u00fcml\u00fc plan \u00fcretiliyor.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-03-001"
+      ],
+      "primaryH2": "FW-4.4",
+      "accountableH3": "FW-4.4.2",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Budget, locked sections & persistent editorial section constraints landed via PR #48 / PR #52 / PR #61 on main; reviewed section transitions (PR #62) await FW-4.4.1."
+    },
+    {
+      "id": 35,
+      "roadmapRef": "Roadmap #35",
+      "group": "E",
+      "title": "Story metnini \u00e7oklu \u00e7er\u00e7eve/sayfaya ak\u0131tma",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        6,
+        30
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Ger\u00e7ek native thread ak\u0131\u015f\u0131 ve metin b\u00fct\u00fcnl\u00fc\u011f\u00fc do\u011frulanm\u0131\u015f.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-001",
+        "FW-05-006"
+      ],
+      "primaryH2": "FW-4.2",
+      "accountableH3": "FW-4.2.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Offline Story Flow graph analyzer landed via PR #58 / PR #60 on main; native text-frame threading & reflow remain BLOCKED-NOT-TESTED."
+    },
+    {
+      "id": 36,
+      "roadmapRef": "Roadmap #36",
+      "group": "E",
+      "title": "Ta\u015fma i\u00e7in devam sayfas\u0131 veya arketip de\u011fi\u015fimi",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        35,
+        39
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Belirli b\u00fct\u00e7ede s\u0131n\u0131rl\u0131 retry, aksi halde insan karar\u0131.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-003",
+        "FW-05-006"
+      ],
+      "primaryH2": "FW-4.2",
+      "accountableH3": "FW-4.2.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Offline Story Flow overflow continuation alternatives landed via PR #58 / PR #60 on main; native overset measurement remains BLOCKED-NOT-TESTED."
+    },
+    {
+      "id": 37,
+      "roadmapRef": "Roadmap #37",
+      "group": "E",
+      "title": "Alternatif mizanpajlar\u0131 yan yana kar\u015f\u0131la\u015ft\u0131r",
+      "priority": "P2",
+      "mode": "P",
+      "dependsOn": [
+        32,
+        36
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Alternatifler ve se\u00e7im gerek\u00e7esi g\u00f6r\u00fclebiliyor.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [],
+      "primaryH2": "FW-4.5",
+      "accountableH3": "FW-4.5.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Offline Story Flow alternative layout comparison landed via PR #58 / PR #60 on main; native typographic fit remains BLOCKED-NOT-TESTED."
+    },
+    {
+      "id": 38,
+      "roadmapRef": "Roadmap #38",
+      "group": "E",
+      "title": "Tam say\u0131da tutarl\u0131 sayfa ritmi ve yay\u0131n kompozisyonu",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        34,
+        35,
+        36
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Dergi \u00e7ap\u0131nda sayfa s\u0131ras\u0131 ve ak\u0131\u015f tasar\u0131mc\u0131ca onayl\u0131.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-003",
+        "FW-03-001"
+      ],
+      "primaryH2": "FW-4.6",
+      "accountableH3": "FW-4.6.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Offline Story Flow whole-issue page rhythm checks landed via PR #58 / PR #60 on main; live issue composition & native verification remain BLOCKED-NOT-TESTED."
+    },
+    {
+      "id": 39,
+      "roadmapRef": "Roadmap #39",
+      "group": "F",
+      "title": "Ger\u00e7ek InDesign overset \u00f6l\u00e7\u00fcm\u00fc",
+      "priority": "P0",
+      "mode": "S",
+      "dependsOn": [
+        1,
+        2
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Hedef Story baz\u0131nda native ta\u015fma bilgisi \u00f6l\u00e7\u00fclm\u00fc\u015f.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-003",
+        "FW-06-004",
+        "FW-09-002"
+      ],
+      "primaryH2": "FW-5.4",
+      "accountableH3": "FW-5.4.2",
+      "statusOnMain": "BLOCKED_NATIVE_HOST",
+      "mainReconciliationNote": "Blocked on authorized live Adobe InDesign host and native execution/measurement evidence; not tested on main 9888ea27."
+    },
+    {
+      "id": 40,
+      "roadmapRef": "Roadmap #40",
+      "group": "F",
+      "title": "Eksik font/ikame ve karakter stili denetimi",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [
+        2
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Ger\u00e7ek host font listesi ve hata raporu.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-05-002",
+        "FW-05-005"
+      ],
+      "primaryH2": "FW-5.4",
+      "accountableH3": "FW-5.4.2",
+      "statusOnMain": "BLOCKED_NATIVE_HOST",
+      "mainReconciliationNote": "Blocked on authorized live Adobe InDesign host and native execution/measurement evidence; not tested on main 9888ea27."
+    },
+    {
+      "id": 41,
+      "roadmapRef": "Roadmap #41",
+      "group": "F",
+      "title": "Kopuk g\u00f6rsel linki, efektif DPI, renk profili",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [
+        2
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Pas ge\u00e7ilen kural PASS olarak g\u00f6sterilmiyor.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-05-004",
+        "FW-05-006"
+      ],
+      "primaryH2": "FW-5.4",
+      "accountableH3": "FW-5.4.2",
+      "statusOnMain": "BLOCKED_NATIVE_HOST",
+      "mainReconciliationNote": "Blocked on authorized live Adobe InDesign host and native execution/measurement evidence; not tested on main 9888ea27."
+    },
+    {
+      "id": 42,
+      "roadmapRef": "Roadmap #42",
+      "group": "F",
+      "title": "PDF preset ve bask\u0131 \u00f6ncesi profil do\u011frulama",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        8,
+        40,
+        41
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "PDF preset, kaynak ve kural kapsam\u0131 kay\u0131tl\u0131.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-08-003"
+      ],
+      "primaryH2": "FW-5.4",
+      "accountableH3": "FW-5.4.2",
+      "statusOnMain": "BLOCKED_NATIVE_HOST",
+      "mainReconciliationNote": "Blocked on authorized live Adobe InDesign host and native execution/measurement evidence; not tested on main 9888ea27."
+    },
+    {
+      "id": 43,
+      "roadmapRef": "Roadmap #43",
+      "group": "F",
+      "title": "Preflight sonu\u00e7 \u015femas\u0131 ve kapsaml\u0131 durum s\u0131n\u0131flamas\u0131",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Pass/finding/skipped/disabled/not-measured/error ayr\u0131m\u0131.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-03-006",
+        "FW-05-003"
+      ],
+      "primaryH2": "FW-5.1",
+      "accountableH3": "FW-5.1.1",
+      "statusOnMain": "PARTIAL_CONTRACT",
+      "mainReconciliationNote": "Versioned preflight audit taxonomy & severity contracts exist (PR #21, PR #49, PR #78 static taxonomy); narrow report-orphan audit fix merged via PR #87; full FW-5.1.1 / FW-5.3.1 H3s remain open."
+    },
+    {
+      "id": 44,
+      "roadmapRef": "Roadmap #44",
+      "group": "F",
+      "title": "Ger\u00e7ek \u00e7\u0131kt\u0131 ile kaynak aras\u0131ndaki g\u00f6rsel/yap\u0131sal fark kontrol\u00fc",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [
+        8,
+        14
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Kapsam, g\u00f6rsel fark ve i\u00e7erik kan\u0131t\u0131 ayr\u0131 raporlu.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-03-006",
+        "FW-08-005"
+      ],
+      "primaryH2": "FW-5.4",
+      "accountableH3": "FW-5.4.2",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Retains partial offline/synthetic status from 2026-10-26 / 2026-11-07 assessments; native/corpus acceptance remains open under accountable FW-5.4.2."
+    },
+    {
+      "id": 45,
+      "roadmapRef": "Roadmap #45",
+      "group": "F",
+      "title": "Native-proof attestation ve bask\u0131ya haz\u0131r terfi politikas\u0131",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        42,
+        43,
+        44
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Kapsam d\u0131\u015f\u0131 kontrollerde yanl\u0131\u015f ye\u015fil yok; insan onay\u0131 var.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-03-006",
+        "FW-06-004"
+      ],
+      "primaryH2": "FW-5.6",
+      "accountableH3": "FW-5.6.1",
+      "statusOnMain": "PARTIAL_CONTRACT",
+      "mainReconciliationNote": "Native proof attestation & refusal policies exist on main (PR #21, PR #49); no native-app-verified proof has been generated."
+    },
+    {
+      "id": 46,
+      "roadmapRef": "Roadmap #46",
+      "group": "G",
+      "title": "Kaynak sayfa / yeni mizanpaj yan yana g\u00f6r\u00fcn\u00fcm\u00fc",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [
+        14
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Kaynak PDF / yakla\u015f\u0131k / native proof etiketleri ayr\u0131.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-08-005"
+      ],
+      "primaryH2": "FW-4.5",
+      "accountableH3": "FW-4.5.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Editorial comparison & honest proof classification UI landed via PR #22 / PR #53 / PR #60 on main; source-vs-native PDF visual diff remains open."
+    },
+    {
+      "id": 47,
+      "roadmapRef": "Roadmap #47",
+      "group": "G",
+      "title": "Story/frame/hata g\u00f6rsel bindirmeleri (overlay)",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [
+        13
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Hatal\u0131 nesne kaynak kimli\u011fiyle se\u00e7ilebiliyor.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-03-003"
+      ],
+      "primaryH2": "FW-4.5",
+      "accountableH3": "FW-4.5.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Structural geometry overlay & inspector landed via PR #18 / PR #22 on main; native coordinate ground-truth overlay remains BLOCKED-NOT-TESTED."
+    },
+    {
+      "id": 48,
+      "roadmapRef": "Roadmap #48",
+      "group": "G",
+      "title": "Design DNA arketip galeri ve kabul-red ekran\u0131",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [
+        19
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Kan\u0131t, \u00f6rnek sayfa ve gerek\u00e7eli review aray\u00fcz\u00fc.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [],
+      "primaryH2": "FW-3.5",
+      "accountableH3": "FW-3.5.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Design DNA gallery & review views landed via PR #22 / PR #55 on main (PR #41 withheld for measurement defects); real-corpus archetype curation remains blocked."
+    },
+    {
+      "id": 49,
+      "roadmapRef": "Roadmap #49",
+      "group": "G",
+      "title": "Native QC ve export ekranlar\u0131n\u0131 u\u00e7tan uca ba\u011fla",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [
+        45
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Kaynak\u2192i\u015flem\u2192kan\u0131t\u2192indirme zinciri g\u00f6r\u00fclebiliyor.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-03-006",
+        "FW-04-001"
+      ],
+      "primaryH2": "FW-1.5",
+      "accountableH3": "FW-1.5.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Composer QC & production-output flows landed via PR #15 / PR #49 / PR #53 on main; real native QC & export remain BLOCKED-NOT-TESTED."
+    },
+    {
+      "id": 50,
+      "roadmapRef": "Roadmap #50",
+      "group": "G",
+      "title": "\u0130lerleme, g\u00fcvenli iptal, tekrar ve recovery kullan\u0131c\u0131 ekranlar\u0131",
+      "priority": "P2",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Belirsiz durum ba\u015far\u0131 gibi raporlanm\u0131yor.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [],
+      "primaryH2": "FW-1.5",
+      "accountableH3": "FW-1.5.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Project-scoped recovery status & job history UI landed via PR #36 / PR #53 on main; native retry/cancel remains unsupported."
+    },
+    {
+      "id": 51,
+      "roadmapRef": "Roadmap #51",
+      "group": "G",
+      "title": "Tam ger\u00e7ek file-picker E2E, eri\u015filebilirlik, responsive QA",
+      "priority": "P2",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "375/768/1024/1440 ve import\u2192download ak\u0131\u015f\u0131 testli.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-05-003"
+      ],
+      "primaryH2": "FW-6.2",
+      "accountableH3": "FW-6.2.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "22+ Chromium E2E & accessibility navigation checks landed via PR #24 / PR #53 / PR #60 on main; real file-picker & full WCAG contrast/RTL gaps (FW-05-001/003) remain open."
+    },
+    {
+      "id": 52,
+      "roadmapRef": "Roadmap #52",
+      "group": "H",
+      "title": "Gemini \u00f6nerilerini ger\u00e7ek kaynakta \u00f6l\u00e7 ve s\u0131n\u0131rland\u0131r",
+      "priority": "P2",
+      "mode": "P",
+      "dependsOn": [
+        22
+      ],
+      "authorizationRequired": false,
+      "conditional": true,
+      "acceptanceCriterion": "Opt-in, d\u00fc\u015f\u00fck veri payla\u015f\u0131m\u0131 ve \u00f6l\u00e7\u00fclm\u00fc\u015f do\u011fruluk.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-05-008",
+        "FW-06-006"
+      ],
+      "primaryH2": "FW-7.2",
+      "accountableH3": "FW-7.2.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Opt-in minimized AI consent & fake-provider tests landed via PR #35 / PR #53 on main; real-corpus Gemini accuracy remains unmeasured."
+    },
+    {
+      "id": 53,
+      "roadmapRef": "Roadmap #53",
+      "group": "H",
+      "title": "AI arketip puanlar\u0131n\u0131 tasar\u0131mc\u0131 karar\u0131yla k\u0131yasla",
+      "priority": "P2",
+      "mode": "P",
+      "dependsOn": [
+        52,
+        19
+      ],
+      "authorizationRequired": false,
+      "conditional": true,
+      "acceptanceCriterion": "Model vs deterministik baseline kar\u015f\u0131la\u015ft\u0131rmas\u0131.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [],
+      "primaryH2": "FW-7.2",
+      "accountableH3": "FW-7.2.1",
+      "statusOnMain": "NOT_TESTED",
+      "mainReconciliationNote": "Remains not-tested on main 9888ea27; tracked under accountable FW-7.2.1."
+    },
+    {
+      "id": 54,
+      "roadmapRef": "Roadmap #54",
+      "group": "H",
+      "title": "MCP sunucusuyla mevcut servisleri ara\u00e7 olarak sun",
+      "priority": "P2",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Resmi SDK, \u015femal\u0131 ara\u00e7lar ve do\u011frulanm\u0131\u015f local istemci.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-02-003"
+      ],
+      "primaryH2": "FW-0.9",
+      "accountableH3": "FW-0.9.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Bounded read-only outbound STDIO MCP server landed via PR #51 on main (src/server/mcp/); FOLIOWEAVE_DATA_DIR preflight (FW-02-003) & inbound Nutria (PR #33) remain open/blocked."
+    },
+    {
+      "id": 55,
+      "roadmapRef": "Roadmap #55",
+      "group": "H",
+      "title": "Codex/Claude/Antigravity ile yerel MCP i\u015f ak\u0131\u015f\u0131",
+      "priority": "P2",
+      "mode": "S",
+      "dependsOn": [
+        54
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "\u0130stemci proje inceler, plan \u00f6nerir, onay ister.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [],
+      "primaryH2": "FW-7.2",
+      "accountableH3": "FW-7.2.1",
+      "statusOnMain": "NOT_TESTED",
+      "mainReconciliationNote": "Remains not-tested on main 9888ea27; tracked under accountable FW-7.2.1."
+    },
+    {
+      "id": 56,
+      "roadmapRef": "Roadmap #56",
+      "group": "H",
+      "title": "MCP capability allowlist ve onayl\u0131 export kap\u0131lar\u0131",
+      "priority": "P2",
+      "mode": "S",
+      "dependsOn": [
+        54
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Bilinmeyen veya izinsiz komut y\u00fcr\u00fct\u00fclm\u00fcyor.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-02-003",
+        "FW-05-008",
+        "FW-06-006"
+      ],
+      "primaryH2": "FW-7.2",
+      "accountableH3": "FW-7.2.1",
+      "statusOnMain": "PARTIAL_OFFLINE",
+      "mainReconciliationNote": "Outbound STDIO MCP strict schemas/caps on main (PR #51); inbound Nutria allowlist/handler audit (PR #33, 4/197 reviewed) remains blocked."
+    },
+    {
+      "id": 57,
+      "roadmapRef": "Roadmap #57",
+      "group": "H",
+      "title": "Kimlik do\u011frulanm\u0131\u015f uzak MCP eri\u015fimi",
+      "priority": "P3",
+      "mode": "S",
+      "dependsOn": [
+        54,
+        56
+      ],
+      "authorizationRequired": true,
+      "conditional": true,
+      "acceptanceCriterion": "Gereksinim ve tehdit modeli onayl\u0131ysa a\u00e7\u0131l\u0131r.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-05-008",
+        "FW-06-006"
+      ],
+      "primaryH2": "FW-7.2",
+      "accountableH3": "FW-7.2.1",
+      "statusOnMain": "NOT_TESTED",
+      "mainReconciliationNote": "Remains not-tested on main 9888ea27; tracked under accountable FW-7.2.1."
+    },
+    {
+      "id": 58,
+      "roadmapRef": "Roadmap #58",
+      "group": "I",
+      "title": "Kalan cross-store fault injection matrisi",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Her yazma s\u0131n\u0131r\u0131 i\u00e7in restart/replay/corruption negatif testi.",
+      "baselineStatus20261026": "verified",
+      "baselineEvidence20261026": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/19"
+        ],
+        "reviewNote": "Mevcut Composer i\u00e7in 14 ger\u00e7ek store restart/fault boundary testi; duplicate/replay, corruption ve kaynak de\u011fi\u015fmezli\u011fi. Native yazma kilidi ayr\u0131 #59 g\u00f6revidir."
+      },
+      "linkedSwarmFindings": [
+        "FW-06-005"
+      ],
+      "primaryH2": "FW-0.8",
+      "accountableH3": "FW-0.8.1",
+      "statusOnMain": "VERIFIED_SYNTHETIC_OR_POLICY",
+      "mainReconciliationNote": "Preserved verified baseline status from 2026-10-26 (verified offline/synthetic/policy scope); additionally note PR #77 (FW-0.3.2) and PR #87 (narrow FW-5.3.1 report audit) landed on main 9888ea27. Remaining debt/docs tracked under FW-0.7.1 / FW-0.8.1."
+    },
+    {
+      "id": 59,
+      "roadmapRef": "Roadmap #59",
+      "group": "I",
+      "title": "Native e\u015fzamanl\u0131l\u0131k kilidi ve unknown outcome kurtarma",
+      "priority": "P1",
+      "mode": "S",
+      "dependsOn": [
+        6,
+        58
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Ayn\u0131 Adobe hostunda e\u015fzamanl\u0131 yaz\u0131m reddediliyor.",
+      "baselineStatus20261026": "partial",
+      "baselineEvidence20261026": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/35",
+          "docs/superpowers/reports/2026-10-26-goal-i-59-native-concurrency-disposition.md",
+          "https://github.com/Centaurioun/FolioWeave/pull/38"
+        ],
+        "reviewNote": "Offline job/session protections independently reverified (45/45): matching idempotent retries converge; conflicting digests and stale writers refuse; restart moves uncertain work to reconciliation-required without retry. Native acceptance is BLOCKED: the host channel is read-only and no verified Adobe host identity or native write lifecycle exists. Goal A #06 host evidence and authorized write contract are required before same-host write exclusion can be accepted. A documented fail-closed host reservation/state-machine contract has been sent to Goal A for acknowledgement and remains a proposal; Goal A PR #38 still reports #02 incomplete and #06 not dispatched."
+      },
+      "linkedSwarmFindings": [
+        "FW-06-004",
+        "FW-06-005"
+      ],
+      "primaryH2": "FW-1.4",
+      "accountableH3": "FW-1.4.2",
+      "statusOnMain": "PARTIAL_SYNTHETIC",
+      "mainReconciliationNote": "Offline job/session concurrency & recovery verified synthetically (PR #19, PR #35, PR #47); native same-host write exclusion remains OPEN/BLOCKED under Issue #46 & FW-1.1.2/FW-1.3.1."
+    },
+    {
+      "id": 60,
+      "roadmapRef": "Roadmap #60",
+      "group": "I",
+      "title": "Yerel \u00f6zel dosyalar\u0131n yedekleme, eri\u015fim, \u015fifreleme politikas\u0131",
+      "priority": "P1",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Geri y\u00fckleme, b\u00fct\u00fcnl\u00fck ve dosya izinleri s\u0131nanm\u0131\u015f.",
+      "baselineStatus20261026": "verified",
+      "baselineEvidence20261026": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/35",
+          "docs/superpowers/reports/2026-10-26-goal-i-local-data-protection-report.md",
+          "docs/superpowers/reports/2026-10-26-goal-i-60a-application-backup-report.md",
+          "docs/superpowers/reports/2026-10-26-goal-i-60b-encryption-decision.md",
+          "docs/superpowers/reports/2026-10-26-goal-i-60c-adversarial-audit.md"
+        ],
+        "reviewNote": "Bounded application-wide backup/restore covers project/source stores, artifact manifests and objects, native jobs and recovery journals. Approval state is invalidated; session credentials and regenerated materializations are excluded; active/stale writer lease refuses snapshots. Manifest hashes, bounded manifests, staging, traversal/symlink/hardlink refusal, no-overwrite publication and private payload permissions are covered by synthetic tests; Composer recovery remains passing. Application payload encryption is NOT IMPLEMENTED: policy requires FileVault/full-volume encryption and encrypted portable backup volumes, which FolioWeave cannot verify."
+      },
+      "linkedSwarmFindings": [
+        "FW-06-003"
+      ],
+      "primaryH2": "FW-0.8",
+      "accountableH3": "FW-0.8.1",
+      "statusOnMain": "VERIFIED_SYNTHETIC_OR_POLICY",
+      "mainReconciliationNote": "Preserved verified baseline status from 2026-10-26 (verified offline/synthetic/policy scope); additionally note PR #77 (FW-0.3.2) and PR #87 (narrow FW-5.3.1 report audit) landed on main 9888ea27. Remaining debt/docs tracked under FW-0.7.1 / FW-0.8.1."
+    },
+    {
+      "id": 61,
+      "roadmapRef": "Roadmap #61",
+      "group": "I",
+      "title": "Harici AI veri i\u015fleme/onay ve retention politikas\u0131",
+      "priority": "P2",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": true,
+      "conditional": true,
+      "acceptanceCriterion": "Servis kullan\u0131lacaksa ayr\u0131 belgeli kullan\u0131c\u0131 izni var.",
+      "baselineStatus20261026": "verified",
+      "baselineEvidence20261026": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/35",
+          "docs/superpowers/reports/2026-10-26-goal-i-61-ai-privacy-report.md",
+          "docs/security/local-data-protection.md"
+        ],
+        "reviewNote": "Conditional Gemini processing is default-deny at the server API. A purpose/provider/scope/retention disclosure precedes explicit consent; the grant is short-lived, one-use, revocable and source-digest-bound. Payload excludes source prose, names, identifiers, hashes, media and unknown/user-defined archetype slot strings; synthetic fake-provider tests verify minimization. Google processing/retention remains tier/settings dependent; no zero-retention claim or real provider call."
+      },
+      "linkedSwarmFindings": [
+        "FW-05-008",
+        "FW-06-006"
+      ],
+      "primaryH2": "FW-0.8",
+      "accountableH3": "FW-0.8.1",
+      "statusOnMain": "VERIFIED_SYNTHETIC_OR_POLICY",
+      "mainReconciliationNote": "Preserved verified baseline status from 2026-10-26 (verified offline/synthetic/policy scope); additionally note PR #77 (FW-0.3.2) and PR #87 (narrow FW-5.3.1 report audit) landed on main 9888ea27. Remaining debt/docs tracked under FW-0.7.1 / FW-0.8.1."
+    },
+    {
+      "id": 62,
+      "roadmapRef": "Roadmap #62",
+      "group": "I",
+      "title": "Vite uyar\u0131lar\u0131, chunk boyutu ve bak\u0131m iyile\u015ftirmeleri",
+      "priority": "P2",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Mevcut uyar\u0131lar belgelenmi\u015f ve g\u00fcvenli d\u00fczeltme \u00f6l\u00e7\u00fclm\u00fc\u015f.",
+      "baselineStatus20261026": "verified",
+      "baselineEvidence20261026": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/19",
+          "https://github.com/Centaurioun/FolioWeave/pull/24"
+        ],
+        "reviewNote": "PR #19 Vite ESM __dirname uyar\u0131s\u0131n\u0131 d\u00fczeltti; PR #24 chunk'\u0131 521.02 kB\u2192255.72 kB \u00f6l\u00e7erek k\u00fc\u00e7\u00fcltt\u00fc ve E2E do\u011frulad\u0131."
+      },
+      "linkedSwarmFindings": [],
+      "primaryH2": "FW-0.9",
+      "accountableH3": "FW-0.9.1",
+      "statusOnMain": "VERIFIED_SYNTHETIC_OR_POLICY",
+      "mainReconciliationNote": "Preserved verified baseline status from 2026-10-26 (verified offline/synthetic/policy scope); additionally note PR #77 (FW-0.3.2) and PR #87 (narrow FW-5.3.1 report audit) landed on main 9888ea27. Remaining debt/docs tracked under FW-0.7.1 / FW-0.8.1."
+    },
+    {
+      "id": 63,
+      "roadmapRef": "Roadmap #63",
+      "group": "I",
+      "title": "README, tasar\u0131m ve \u00fcr\u00fcn dok\u00fcmanlar\u0131n\u0131 PR #15\u2019e e\u015fitle",
+      "priority": "P2",
+      "mode": "P",
+      "dependsOn": [],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Yap\u0131sal IDML \u00fcretimiyle eski \u201cmetin yaz\u0131lmaz\u201d beyan\u0131 uyumlu.",
+      "baselineStatus20261026": "verified",
+      "baselineEvidence20261026": {
+        "verifiedOn": "2026-10-26",
+        "source": [
+          "https://github.com/Centaurioun/FolioWeave/pull/19"
+        ],
+        "reviewNote": "README ve Composer tasar\u0131m belgeleri PR #15'teki \u00e7oklu makale/IDML t\u00fcrevi, yap\u0131sal QC, native s\u0131n\u0131rlar\u0131yla uyumlu hale getirildi."
+      },
+      "linkedSwarmFindings": [
+        "FW-02-002",
+        "FW-04-006",
+        "FW-07-005"
+      ],
+      "primaryH2": "FW-0.7",
+      "accountableH3": "FW-0.7.1",
+      "statusOnMain": "VERIFIED_SYNTHETIC_OR_POLICY",
+      "mainReconciliationNote": "Preserved verified baseline status from 2026-10-26 (verified offline/synthetic/policy scope); additionally note PR #77 (FW-0.3.2) and PR #87 (narrow FW-5.3.1 report audit) landed on main 9888ea27. Remaining debt/docs tracked under FW-0.7.1 / FW-0.8.1."
+    },
+    {
+      "id": 64,
+      "roadmapRef": "Roadmap #64",
+      "group": "J",
+      "title": "Tasar\u0131mc\u0131 d\u00fczeltmelerini onayl\u0131, kaynakl\u0131 kaydet",
+      "priority": "P2",
+      "mode": "S",
+      "dependsOn": [
+        6,
+        45
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "D\u00fczeltmeler izinli, geri al\u0131nabilir ve kaynak ba\u011fl\u0131.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [],
+      "primaryH2": "FW-3.5",
+      "accountableH3": "FW-3.5.1",
+      "statusOnMain": "BLOCKED_CORPUS_AND_NATIVE",
+      "mainReconciliationNote": "Blocked on authorized real-magazine corpus and designer correction/benchmark measurements (Group J); not tested on main 9888ea27."
+    },
+    {
+      "id": 65,
+      "roadmapRef": "Roadmap #65",
+      "group": "J",
+      "title": "D\u00fczeltmelerden arketip \u00f6neri s\u0131ralamas\u0131n\u0131 iyile\u015ftir",
+      "priority": "P2",
+      "mode": "S",
+      "dependsOn": [
+        16,
+        64
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Veri kayna\u011f\u0131 \u00f6l\u00e7\u00fclm\u00fc\u015f, yanl\u0131\u015f otomatik \u00f6\u011frenme yok.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [],
+      "primaryH2": "FW-7.2",
+      "accountableH3": "FW-7.2.1",
+      "statusOnMain": "BLOCKED_CORPUS_AND_NATIVE",
+      "mainReconciliationNote": "Blocked on authorized real-magazine corpus and designer correction/benchmark measurements (Group J); not tested on main 9888ea27."
+    },
+    {
+      "id": 66,
+      "roadmapRef": "Roadmap #66",
+      "group": "J",
+      "title": "FolioWeave vs manuel tasar\u0131m benchmark\u2019\u0131",
+      "priority": "P2",
+      "mode": "S",
+      "dependsOn": [
+        8,
+        38
+      ],
+      "authorizationRequired": true,
+      "conditional": false,
+      "acceptanceCriterion": "Ayn\u0131 i\u015f t\u00fcr\u00fcnde k\u00f6r/kar\u015f\u0131la\u015ft\u0131rmal\u0131 deney kay\u0131tl\u0131.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-005"
+      ],
+      "primaryH2": "FW-6.5",
+      "accountableH3": "FW-6.5.1",
+      "statusOnMain": "BLOCKED_CORPUS_AND_NATIVE",
+      "mainReconciliationNote": "Blocked on authorized real-magazine corpus and designer correction/benchmark measurements (Group J); not tested on main 9888ea27."
+    },
+    {
+      "id": 67,
+      "roadmapRef": "Roadmap #67",
+      "group": "J",
+      "title": "Zaman, kabul, overset ve hata KPI \u00f6l\u00e7\u00fcm\u00fc",
+      "priority": "P2",
+      "mode": "S",
+      "dependsOn": [
+        66
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "\u00d6nce/sonra zaman ve kabul oran\u0131 \u00f6rneklemle raporlu.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-005",
+        "FW-03-001"
+      ],
+      "primaryH2": "FW-6.5",
+      "accountableH3": "FW-6.5.1",
+      "statusOnMain": "BLOCKED_CORPUS_AND_NATIVE",
+      "mainReconciliationNote": "Blocked on authorized real-magazine corpus and designer correction/benchmark measurements (Group J); not tested on main 9888ea27."
+    },
+    {
+      "id": 68,
+      "roadmapRef": "Roadmap #68",
+      "group": "J",
+      "title": "Farkl\u0131 say\u0131 ve d\u00f6nemlerde ba\u011f\u0131ms\u0131z \u00f6neri validasyonu",
+      "priority": "P2",
+      "mode": "P",
+      "dependsOn": [
+        16,
+        66
+      ],
+      "authorizationRequired": false,
+      "conditional": false,
+      "acceptanceCriterion": "Held-out \u00f6rneklem ve tasar\u0131mc\u0131 kararlar\u0131yla do\u011frulama.",
+      "baselineStatus20261026": "not-tested",
+      "baselineEvidence20261026": null,
+      "linkedSwarmFindings": [
+        "FW-01-005",
+        "FW-03-001"
+      ],
+      "primaryH2": "FW-6.4",
+      "accountableH3": "FW-6.4.2",
+      "statusOnMain": "BLOCKED_CORPUS_AND_NATIVE",
+      "mainReconciliationNote": "Blocked on authorized real-magazine corpus and designer correction/benchmark measurements (Group J); not tested on main 9888ea27."
+    }
+  ]
+}

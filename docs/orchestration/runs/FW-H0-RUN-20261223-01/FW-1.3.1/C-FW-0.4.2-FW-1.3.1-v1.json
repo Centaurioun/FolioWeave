@@ -1,0 +1,211 @@
+{
+  "contractId": "C:FW-0.4.2>FW-1.3.1",
+  "contractVersion": "1.0.0",
+  "status": "PROPOSED_DESIGN_VERIFIED_NO_PRODUCTION_EDITS",
+  "productBaseline": {
+    "branch": "main",
+    "commitSha": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "treeSha": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d"
+  },
+  "producer": {
+    "taskId": "FW-0.4.2",
+    "component": "approval-consumption-contract-producer",
+    "sourceReferences": [
+      "packages/contracts/src/index.ts",
+      "src/server/approval-store.ts",
+      "server.ts#buildApprovalScope"
+    ]
+  },
+  "consumer": {
+    "taskId": "FW-1.3.1",
+    "component": "approval-consumption-and-job-admission-consumer",
+    "selectedArchitecture": "OPTION_B_RECOVERABLE_CLAIM_JOURNAL",
+    "sourceReferences": [
+      "src/server/approval-store.ts",
+      "src/server/native-job-store.ts",
+      "packages/native-bridge/src/durable-host-lock.ts",
+      "packages/native-bridge/src/recovery-engine.ts"
+    ]
+  },
+  "schemaDescriptor": {
+    "contractId": "C:FW-0.4.2>FW-1.3.1",
+    "contractVersion": "1.0.0",
+    "edgeKind": "contract",
+    "canonicalization": "FW-CANON-JSON-v1",
+    "digestAlgorithm": "SHA-256",
+    "architectureSelection": "OPTION_B_RECOVERABLE_CLAIM_JOURNAL",
+    "lockOrder": [
+      "claims.writer-lock",
+      "approval.writer-lock",
+      "jobs.writer-lock"
+    ],
+    "envelopeFields": {
+      "contractRef": {
+        "required": [
+          "contractId",
+          "contractVersion",
+          "schemaFingerprint",
+          "bindingDigest"
+        ],
+        "strict": true
+      },
+      "approvalBinding": {
+        "required": [
+          "approvalId",
+          "actorId",
+          "createdAt",
+          "expiresAt",
+          "revokedAt",
+          "consumedAt",
+          "scope"
+        ],
+        "optional": [],
+        "strict": true
+      },
+      "admissionTarget": {
+        "required": [
+          "sourceArtifactId",
+          "sourceSha256",
+          "documentFingerprint",
+          "planId",
+          "planVersion",
+          "operationDigest",
+          "resolvedTargetDigest"
+        ],
+        "strict": true
+      },
+      "jobAdmission": {
+        "required": [
+          "projectId",
+          "idempotencyKey",
+          "requestDigest",
+          "mode",
+          "documentId",
+          "issuePlanId",
+          "issuePlanVersion"
+        ],
+        "strict": true
+      },
+      "claimLifecyclePolicy": {
+        "required": [
+          "claimId",
+          "claimState",
+          "singleUseRequired",
+          "unknownOutcomeHaltRequired"
+        ],
+        "strict": true
+      }
+    },
+    "resolvedTargetDigestInputOrder": [
+      "projectId",
+      "documentId",
+      "documentFingerprint",
+      "sourceArtifactId",
+      "sourceSha256",
+      "planId",
+      "planVersion",
+      "operationDigest",
+      "operation",
+      "target",
+      "sourceArticleId",
+      "bindingState",
+      "targetSafetyFacts"
+    ],
+    "requestDigestInputOrder": [
+      "contractId",
+      "projectId",
+      "mode",
+      "documentId",
+      "sourceArtifactId",
+      "sourceSha256",
+      "issuePlanId",
+      "issuePlanVersion",
+      "operationDigest",
+      "resolvedTargetDigest",
+      "approvalId"
+    ],
+    "bindingDigestInputOrder": [
+      "contractId",
+      "contractVersion",
+      "schemaFingerprint",
+      "approvalId",
+      "actorId",
+      "projectId",
+      "documentId",
+      "sourceArtifactId",
+      "sourceSha256",
+      "documentFingerprint",
+      "planId",
+      "planVersion",
+      "capabilities",
+      "operationDigest",
+      "resolvedTargetDigest",
+      "idempotencyKey",
+      "requestDigest",
+      "expiresAt"
+    ],
+    "claimStates": [
+      "claim_pending",
+      "approval_consumed",
+      "job_admitted",
+      "dispatched",
+      "unknown_outcome",
+      "reconciliation_required",
+      "reconciled_completed",
+      "reconciled_aborted",
+      "rejected_before_consume"
+    ],
+    "claimTransitions": {
+      "claim_pending": [
+        "approval_consumed",
+        "rejected_before_consume"
+      ],
+      "approval_consumed": [
+        "job_admitted",
+        "reconciled_aborted"
+      ],
+      "job_admitted": [
+        "dispatched",
+        "reconciled_aborted"
+      ],
+      "dispatched": [
+        "reconciled_completed",
+        "reconciled_aborted",
+        "unknown_outcome"
+      ],
+      "unknown_outcome": [
+        "reconciliation_required"
+      ],
+      "reconciliation_required": [
+        "reconciled_completed",
+        "reconciled_aborted"
+      ],
+      "reconciled_completed": [],
+      "reconciled_aborted": [],
+      "rejected_before_consume": []
+    },
+    "jobStates": [
+      "queued",
+      "running",
+      "succeeded",
+      "failed",
+      "unknown-outcome",
+      "reconciliation-required"
+    ],
+    "negativeCaseIds": [
+      "AC-CONSUME-01",
+      "AC-CONSUME-02",
+      "AC-CONSUME-03",
+      "AC-CONSUME-04",
+      "AC-CONSUME-05",
+      "AC-CONSUME-06",
+      "AC-CONSUME-07",
+      "AC-CONSUME-08",
+      "AC-CONSUME-09",
+      "AC-CONSUME-10",
+      "AC-CONSUME-11",
+      "AC-CONSUME-12"
+    ]
+  },
+  "schemaFingerprint": "14a6c9c95401cfab49a559f94ad9152db946202f41eb3b96218e244c37d63303"
+}

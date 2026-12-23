@@ -1,0 +1,176 @@
+{
+  "schemaDescriptorVersion": "1.0.0",
+  "contractId": "C:FW-0.4.2>FW-4.1.2",
+  "contractVersion": "1.0.0",
+  "status": "QUALIFIED_CONTRACT_FROZEN",
+  "milestoneUnlock": "Milestone E (FW-4.1.2 Canonical layout model)",
+  "canonicalization": {
+    "algorithm": "recursive-sorted-keys-compact-json-utf8",
+    "digestAlgorithm": "sha256",
+    "fingerprintScope": "descriptor-excluding-schemaFingerprint-and-receipts"
+  },
+  "authority": {
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-4.1.2",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "baselineTree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "catalogCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "catalogBlob": "4b3198db82134bd52ecb6a82852c67a923fc024d",
+    "priorQualificationRef": "origin/pr-76 (cdfb5d7c83209e6b13668187af0a55471b3d8d83)"
+  },
+  "producer": {
+    "task": "FW-0.4.2",
+    "surfaces": [
+      {
+        "path": "packages/contracts/src/index.ts",
+        "symbols": [
+          "VersionedIssuePlanSchema",
+          "IssueSectionConstraintSchema",
+          "IssuePlanArticleItemSchema",
+          "WholeIssuePlanningResultSchema",
+          "StoryContinuationPlanningResultSchema",
+          "EditOperationSchema",
+          "validateStoryTarget",
+          "evaluateOperationPreconditions",
+          "validatePreserveConstraints",
+          "IssueCompositionRequestSchema",
+          "IssueCompositionRecordV2Schema",
+          "canonicalizeIssueCompositionProposal",
+          "digestIssueCompositionProposal",
+          "isIssueCompositionRecordComplete"
+        ],
+        "role": "Canonical issue plan, section constraints, story continuation, edit operation, and composition lifecycle schemas"
+      },
+      {
+        "path": "packages/issue-planner/src/index.ts",
+        "symbols": [
+          "validateIssuePlanProposal",
+          "applyIssuePlanUpdate",
+          "deriveArchetypesFromIdml",
+          "recommendArchetypes",
+          "estimateHeuristicPageRange"
+        ],
+        "role": "Deterministic planner & optimistic concurrency engine"
+      }
+    ]
+  },
+  "consumer": {
+    "task": "FW-4.1.2",
+    "title": "Canonical layout model",
+    "scope": "layout-contracts",
+    "exit": "immutable geometry, story and constraint fixture contract",
+    "surfaces": [
+      {
+        "path": "packages/story-flow/src/planning.ts",
+        "symbols": [
+          "planStoryContinuation"
+        ],
+        "role": "Schedule-consistent story continuation planner"
+      },
+      {
+        "path": "src/server/issue-composition-service.ts",
+        "symbols": [
+          "IssueCompositionService"
+        ],
+        "role": "Idempotent IDML structural composition consumer"
+      },
+      {
+        "path": "src/server/repository.ts",
+        "symbols": [
+          "ProjectRepository"
+        ],
+        "role": "Versioned plan and composition persistence consumer"
+      }
+    ]
+  },
+  "sourceSchemas": [
+    {
+      "path": "packages/contracts/src/index.ts",
+      "symbol": "VersionedIssuePlanSchema & IssueCompositionRequestSchema & IssueCompositionRecordV2Schema",
+      "kind": "zod",
+      "schemaVersion": "1.0.0",
+      "requiredFields": [
+        "schemaVersion",
+        "planId",
+        "projectId",
+        "publicationId",
+        "issueTitle",
+        "issueNumber",
+        "version",
+        "updatedAt",
+        "status",
+        "targetPageBudget",
+        "articles",
+        "createdBy",
+        "nativeLayoutVerified",
+        "isSampleData"
+      ],
+      "optionalFields": [
+        "sectionConstraints"
+      ],
+      "invariants": [
+        "VersionedIssuePlanSchema enforces nativeLayoutVerified: false, unique sectionId/orderIndex, parity checks (odd=recto, even=verso), budget bounds, and non-empty section membership.",
+        "applyIssuePlanUpdate enforces optimistic concurrency via expectedVersion and resets approval on material section constraint changes.",
+        "IssueCompositionRequestSchema enforces single (1 article) vs issue (>=2 articles) mode and unique articleId/targetStoryId/docxFileId.",
+        "canonicalizeIssueCompositionProposal + digestIssueCompositionProposal provide deterministic UTF-8 SHA-256 proposal digests.",
+        "IssueCompositionRecordV2Schema requires derivativeArtifactId, derivativeSha256, qcArtifactId, and classification === \"structurally-composed\" for completed state."
+      ],
+      "versionPolicy": "Strict SCHEMA_VERSION = \"1.0.0\"."
+    }
+  ],
+  "compatibilityRules": {
+    "positiveInvariants": [
+      "VersionedIssuePlanSchema accepts valid section constraints with recto/verso parity and articles linked via sectionId.",
+      "applyIssuePlanUpdate increments version and preserves structural invariants.",
+      "canonicalizeIssueCompositionProposal produces identical output regardless of input object key insertion order.",
+      "IssueCompositionRecordV2Schema and isIssueCompositionRecordComplete accept completed structurally-composed records."
+    ],
+    "negativeCases": [
+      "Stale expectedVersion in applyIssuePlanUpdate throws VERSION_CONFLICT.",
+      "Section constraint with recto parity on even lockedStartPage or minPageBudget > maxPageBudget fails VersionedIssuePlanSchema.",
+      "nativeLayoutVerified: true fails VersionedIssuePlanSchema and IssueCompositionRecordV2Schema.",
+      "Completed IssueCompositionRecordV2 missing qcArtifactId fails validation.",
+      "Non-finite numbers or functions throw TypeError in canonicalizeIssueCompositionProposal."
+    ],
+    "failureBehavior": "Fail closed on version conflict, parity/budget/membership violation, unconfirmed story target, non-finite canonicalization input, or incomplete composition record.",
+    "migrationPolicy": "Strict schemaVersion \"1.0.0\"; LegacyIssueCompositionRecordSchema kept read-only while isIssueCompositionRecordComplete accepts V2 only."
+  },
+  "compatibilityTestIds": [
+    "FW-4.1.2-issue-plan-constraints-and-concurrency",
+    "FW-4.1.2-composition-canonical-digest-and-v2-record"
+  ],
+  "existingTests": [
+    "tests/issue-section-constraints-contract.test.ts",
+    "tests/issue-section-constraints-update.test.ts",
+    "tests/issue-planner-whole-issue.test.ts",
+    "tests/issue-composition-contracts.test.ts",
+    "tests/story-flow.test.ts"
+  ],
+  "openGaps": [
+    "Cross-edge C:FW-4.1.2>FW-5.1.1 remains open pending downstream FW-4.1.2 canonical layout fixture release and FW-5.1.1 consumer receipt."
+  ],
+  "schemaFingerprint": "faaac515e3b4eb0b3ec205b777ce197fec52779ab936311a6f2585eeb98e835c",
+  "producerReceipt": {
+    "receiptKind": "PRODUCER",
+    "producerTask": "FW-0.4.2",
+    "contractId": "C:FW-0.4.2>FW-4.1.2",
+    "contractVersion": "1.0.0",
+    "schemaFingerprint": "faaac515e3b4eb0b3ec205b777ce197fec52779ab936311a6f2585eeb98e835c",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
+  },
+  "consumerReceipt": {
+    "receiptKind": "CONSUMER",
+    "consumerTask": "FW-4.1.2",
+    "contractId": "C:FW-0.4.2>FW-4.1.2",
+    "contractVersion": "1.0.0",
+    "consumedSchemaFingerprint": "faaac515e3b4eb0b3ec205b777ce197fec52779ab936311a6f2585eeb98e835c",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
+    "compatibilityTestIds": [
+      "FW-4.1.2-issue-plan-constraints-and-concurrency",
+      "FW-4.1.2-composition-canonical-digest-and-v2-record"
+    ],
+    "disposition": "Contract qualified and frozen; unblocks Milestone E (FW-4.1.2). Downstream C:FW-4.1.2>FW-5.1.1 remains explicitly open."
+  }
+}

@@ -1,0 +1,387 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { ProjectRepository } from '../src/server/repository.ts';
+import {
+  formatPreflightError,
+  McpPreflightError,
+  preflightMcpDataDir,
+  startStdioMcpServer,
+  type McpStdioErrorPayload,
+} from '../src/server/mcp/stdio.ts';
+
+function makeTempDir(t: { after: (fn: () => void) => void }, prefix = 'folioweave-mcp-preflight-'): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return dir;
+}
+
+function runStdioSubprocess(env: Record<string, string | undefined>) {
+  const childEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key === 'FOLIOWEAVE_DATA_DIR' || key === 'NODE_TEST_CONTEXT') continue;
+    if (value !== undefined) childEnv[key] = value;
+  }
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) delete childEnv[key];
+    else childEnv[key] = value;
+  }
+  return spawnSync(process.execPath, ['--import', 'tsx', 'src/server/mcp/stdio.ts'], {
+    cwd: process.cwd(),
+    env: childEnv,
+    input: '',
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+}
+
+function parseStderrError(stderr: string): McpStdioErrorPayload {
+  const lines = stderr.trim().split(/\r?\n/).filter(Boolean);
+  assert.ok(lines.length >= 1, `Expected structured stderr line, got empty stderr`);
+  return JSON.parse(lines[lines.length - 1]!) as McpStdioErrorPayload;
+}
+
+test('preflightMcpDataDir accepts a valid existing temp directory without mutating it', (t) => {
+  const dataDir = makeTempDir(t);
+  const result = preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: dataDir } });
+  assert.equal(result.source, 'env');
+  assert.equal(result.dataDir, dataDir);
+  assert.equal(result.projectsRoot, path.join(result.canonicalDataDir, 'projects-v1'));
+  assert.equal(existsSync(result.projectsRoot), false);
+});
+
+test('preflightMcpDataDir supports default HOME fallback when initialized and fails closed when missing', (t) => {
+  const homeDir = makeTempDir(t, 'folioweave-mcp-home-');
+  const expectedDefault = path.join(homeDir, '.local', 'share', 'folioweave');
+
+  assert.throws(
+    () => preflightMcpDataDir({ env: { HOME: homeDir } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_FOUND' && error.source === 'default',
+  );
+  assert.equal(existsSync(path.join(homeDir, '.local')), false);
+
+  mkdirSync(expectedDefault, { recursive: true, mode: 0o700 });
+  const result = preflightMcpDataDir({ env: { HOME: homeDir } });
+  assert.equal(result.source, 'default');
+  assert.equal(result.dataDir, expectedDefault);
+  assert.equal(result.projectsRoot, path.join(result.canonicalDataDir, 'projects-v1'));
+});
+
+test('preflightMcpDataDir rejects empty, whitespace, control-character, backslash, and traversal paths', (t) => {
+  const base = makeTempDir(t);
+  const malformedInputs = [
+    '',
+    '   ',
+    ` ${base}`,
+    `${base} `,
+    `${base}\0evil`,
+    `${base}\nevil`,
+    '/',
+    '\\tmp\\data',
+    `${base}/../other`,
+    `${base}/./nested`,
+    `${base}//nested`,
+  ];
+
+  for (const input of malformedInputs) {
+    assert.throws(
+      () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: input } }),
+      (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_MALFORMED',
+      `Expected DATA_DIR_MALFORMED for ${JSON.stringify(input)}`,
+    );
+  }
+});
+
+test('preflightMcpDataDir rejects non-absolute and relative paths', () => {
+  const relativeInputs = ['relative/path', './data', '../data', '.', '~', '~/folioweave'];
+  for (const input of relativeInputs) {
+    assert.throws(
+      () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: input } }),
+      (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_ABSOLUTE',
+      `Expected DATA_DIR_NOT_ABSOLUTE for ${JSON.stringify(input)}`,
+    );
+  }
+});
+
+test('preflightMcpDataDir rejects missing targets and non-existent parents without creating directories', (t) => {
+  const base = makeTempDir(t);
+  const missingTarget = path.join(base, 'missing-target');
+  const missingParent = path.join(base, 'missing-parent', 'data');
+
+  for (const target of [missingTarget, missingParent]) {
+    assert.throws(
+      () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: target } }),
+      (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_FOUND',
+    );
+  }
+  assert.equal(existsSync(missingTarget), false);
+  assert.equal(existsSync(path.join(base, 'missing-parent')), false);
+});
+
+test('preflightMcpDataDir rejects a regular file as data dir or parent component', (t) => {
+  const base = makeTempDir(t);
+  const filePath = path.join(base, 'not-a-dir');
+  writeFileSync(filePath, 'plain-file', 'utf8');
+
+  assert.throws(
+    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: filePath } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_DIRECTORY',
+  );
+  assert.throws(
+    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: path.join(filePath, 'nested') } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_DIRECTORY',
+  );
+});
+
+test('preflightMcpDataDir rejects symlink data dir, symlink parent escape, and symlinked internal store entries', (t) => {
+  const base = makeTempDir(t);
+  const outsideTarget = makeTempDir(t, 'folioweave-mcp-outside-');
+  const nestedReal = path.join(outsideTarget, 'nested');
+  mkdirSync(nestedReal, { mode: 0o700 });
+
+  const symlinkLeaf = path.join(base, 'symlink-leaf');
+  symlinkSync(outsideTarget, symlinkLeaf);
+  assert.throws(
+    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: symlinkLeaf } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_SYMLINK',
+  );
+
+  assert.throws(
+    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: path.join(symlinkLeaf, 'nested') } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_SYMLINK',
+  );
+
+  const dataWithSymlinkStore = path.join(base, 'with-symlink-store');
+  mkdirSync(dataWithSymlinkStore, { mode: 0o700 });
+  symlinkSync(outsideTarget, path.join(dataWithSymlinkStore, 'projects-v1'));
+  assert.throws(
+    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: dataWithSymlinkStore } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_SYMLINK',
+  );
+
+  const dataWithSymlinkManifest = path.join(base, 'with-symlink-manifest');
+  mkdirSync(path.join(dataWithSymlinkManifest, 'projects-v1'), { recursive: true, mode: 0o700 });
+  const dummyManifest = path.join(outsideTarget, 'outside-manifest.json');
+  writeFileSync(dummyManifest, '{}', 'utf8');
+  symlinkSync(dummyManifest, path.join(dataWithSymlinkManifest, 'projects-v1', 'workspace-v1.json'));
+  assert.throws(
+    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: dataWithSymlinkManifest } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_SYMLINK',
+  );
+});
+
+test('preflightMcpDataDir rejects unwritable data dir and unwritable projects-v1 store', (t) => {
+  const base = makeTempDir(t);
+  const readOnlyDir = path.join(base, 'readonly-root');
+  mkdirSync(readOnlyDir, { mode: 0o700 });
+  chmodSync(readOnlyDir, 0o555);
+  t.after(() => {
+    try { chmodSync(readOnlyDir, 0o700); } catch { /* ignore cleanup error */ }
+  });
+
+  assert.throws(
+    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: readOnlyDir } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_WRITABLE',
+  );
+
+  const writableRoot = path.join(base, 'writable-root');
+  const readOnlyStore = path.join(writableRoot, 'projects-v1');
+  mkdirSync(readOnlyStore, { recursive: true, mode: 0o700 });
+  chmodSync(readOnlyStore, 0o555);
+  t.after(() => {
+    try { chmodSync(readOnlyStore, 0o700); } catch { /* ignore cleanup error */ }
+  });
+
+  assert.throws(
+    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: writableRoot } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_WRITABLE',
+  );
+});
+
+test('startStdioMcpServer never binds transport on preflight failure and serves read-only tools under valid preflight', async (t) => {
+  const base = makeTempDir(t);
+  let transportCreated = false;
+  await assert.rejects(
+    () => startStdioMcpServer({
+      env: { FOLIOWEAVE_DATA_DIR: path.join(base, 'does-not-exist') },
+      createTransport: () => {
+        transportCreated = true;
+        return InMemoryTransport.createLinkedPair()[1];
+      },
+    }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_FOUND',
+  );
+  assert.equal(transportCreated, false);
+
+  const validDir = makeTempDir(t, 'folioweave-mcp-valid-');
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const started = await startStdioMcpServer({
+    env: { FOLIOWEAVE_DATA_DIR: validDir },
+    transport: serverTransport,
+  });
+  const client = new Client({ name: 'preflight-inmemory-client', version: '1.0.0' });
+  await client.connect(clientTransport);
+  t.after(async () => {
+    await client.close();
+    await started.server.close();
+  });
+
+  const tools = (await client.listTools()).tools.map((tool) => tool.name).sort();
+  assert.deepEqual(tools, ['get_project_overview', 'list_projects']);
+
+  const listed = await client.callTool({ name: 'list_projects', arguments: {} });
+  assert.equal(listed.isError, undefined);
+  const projects = JSON.parse((listed.content as Array<{ text: string }>)[0]!.text) as Array<{ projectId: string }>;
+  assert.ok(projects.length >= 1);
+
+  const overview = await client.callTool({
+    name: 'get_project_overview',
+    arguments: { projectId: projects[0]!.projectId },
+  });
+  assert.equal(overview.isError, undefined);
+  const overviewText = (overview.content as Array<{ text: string }>)[0]!.text;
+  assert.equal(overviewText.includes('segments'), false);
+
+  const formatted = formatPreflightError(new McpPreflightError('DATA_DIR_SYMLINK', 'Symlink blocked', 'env'));
+  assert.deepEqual(formatted, {
+    error: 'MCP_STDIO_PREFLIGHT_FAILED',
+    code: 'DATA_DIR_SYMLINK',
+    message: 'Symlink blocked',
+    envVar: 'FOLIOWEAVE_DATA_DIR',
+    source: 'env',
+  });
+});
+
+test('stdio subprocess fails closed with structured stderr and zero stdout before transport binding on invalid FOLIOWEAVE_DATA_DIR', (t) => {
+  const base = makeTempDir(t);
+  const fileTarget = path.join(base, 'file-target');
+  writeFileSync(fileTarget, 'not-a-directory', 'utf8');
+
+  const outsideDir = makeTempDir(t, 'folioweave-mcp-sub-outside-');
+  const symlinkEscape = path.join(base, 'symlink-escape');
+  symlinkSync(outsideDir, symlinkEscape);
+
+  const readOnlyDir = path.join(base, 'readonly-dir');
+  mkdirSync(readOnlyDir, { mode: 0o700 });
+  chmodSync(readOnlyDir, 0o555);
+  t.after(() => {
+    try { chmodSync(readOnlyDir, 0o700); } catch { /* ignore cleanup error */ }
+  });
+
+  const missingParent = path.join(base, 'missing-parent', 'data');
+
+  const corruptRoot = path.join(base, 'corrupt-workspace');
+  mkdirSync(path.join(corruptRoot, 'projects-v1'), { recursive: true, mode: 0o700 });
+  writeFileSync(path.join(corruptRoot, 'projects-v1', 'workspace-v1.json'), '{not-valid-json', { mode: 0o600 });
+
+  const cases: Array<{ name: string; dataDir: string | undefined; expectedCode: string }> = [
+    { name: 'unset FOLIOWEAVE_DATA_DIR with uninitialized HOME', dataDir: undefined, expectedCode: 'DATA_DIR_NOT_FOUND' },
+    { name: 'empty string', dataDir: '', expectedCode: 'DATA_DIR_MALFORMED' },
+    { name: 'relative path', dataDir: 'relative/data-dir', expectedCode: 'DATA_DIR_NOT_ABSOLUTE' },
+    { name: 'traversal path', dataDir: `${base}/../escape`, expectedCode: 'DATA_DIR_MALFORMED' },
+    { name: 'missing parent', dataDir: missingParent, expectedCode: 'DATA_DIR_NOT_FOUND' },
+    { name: 'file instead of directory', dataDir: fileTarget, expectedCode: 'DATA_DIR_NOT_DIRECTORY' },
+    { name: 'symlink escape', dataDir: symlinkEscape, expectedCode: 'DATA_DIR_SYMLINK' },
+    { name: 'unwritable directory', dataDir: readOnlyDir, expectedCode: 'DATA_DIR_NOT_WRITABLE' },
+    { name: 'corrupt workspace manifest', dataDir: corruptRoot, expectedCode: 'MCP_INIT_FAILED' },
+  ];
+
+  for (const testCase of cases) {
+    const result = runStdioSubprocess({
+      HOME: base,
+      FOLIOWEAVE_DATA_DIR: testCase.dataDir,
+    });
+    assert.notEqual(result.status, 0, `${testCase.name} should exit non-zero`);
+    assert.equal(result.stdout, '', `${testCase.name} must not emit stdout before transport binding`);
+    const parsed = parseStderrError(result.stderr);
+    assert.equal(parsed.error, 'MCP_STDIO_PREFLIGHT_FAILED');
+    assert.equal(parsed.envVar, 'FOLIOWEAVE_DATA_DIR');
+    assert.equal(parsed.code, testCase.expectedCode, `${testCase.name} expected ${testCase.expectedCode}`);
+  }
+
+  assert.equal(existsSync(path.join(base, 'missing-parent')), false);
+});
+
+test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWEAVE_DATA_DIR without mutating persisted state', async (t) => {
+  const dataDir = makeTempDir(t, 'folioweave-mcp-e2e-');
+  const projectsRoot = path.join(dataDir, 'projects-v1');
+  const repo = new ProjectRepository(projectsRoot);
+  await repo.ensureInitialized();
+  const project = repo.createProject({
+    name: 'Preflight Read-Only Project',
+    publicationTitle: 'FolioWeave Preflight Journal',
+  });
+  const docxBuffer = await buildSyntheticDocxBuffer('simple-article');
+  await repo.ingestBuffer(project.projectId, 'synthetic-article.docx', docxBuffer, false);
+
+  const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
+  const manifestBeforeHash = crypto.createHash('sha256').update(readFileSync(manifestPath)).digest('hex');
+
+  const childEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key === 'NODE_TEST_CONTEXT' || value === undefined) continue;
+    childEnv[key] = value;
+  }
+  childEnv.FOLIOWEAVE_DATA_DIR = dataDir;
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--import', 'tsx', 'src/server/mcp/stdio.ts'],
+    cwd: process.cwd(),
+    env: childEnv,
+    stderr: 'pipe',
+  });
+  const client = new Client({ name: 'stdio-subprocess-client', version: '1.0.0' });
+
+  await client.connect(transport);
+  try {
+    const tools = (await client.listTools()).tools.map((tool) => tool.name).sort();
+    assert.deepEqual(tools, ['get_project_overview', 'list_projects']);
+
+    const listResponse = await client.callTool({ name: 'list_projects', arguments: {} });
+    assert.equal(listResponse.isError, undefined);
+    const listedProjects = JSON.parse((listResponse.content as Array<{ text: string }>)[0]!.text) as Array<{ projectId: string; name: string }>;
+    const matched = listedProjects.find((item) => item.projectId === project.projectId);
+    assert.ok(matched);
+    assert.equal(matched.name, 'Preflight Read-Only Project');
+
+    const overviewResponse = await client.callTool({
+      name: 'get_project_overview',
+      arguments: { projectId: project.projectId },
+    });
+    assert.equal(overviewResponse.isError, undefined);
+    const overviewRaw = (overviewResponse.content as Array<{ text: string }>)[0]!.text;
+    const overview = JSON.parse(overviewRaw) as {
+      project: { projectId: string };
+      files: Array<{ kind: string }>;
+      counts: { articles: number };
+    };
+    assert.equal(overview.project.projectId, project.projectId);
+    assert.equal(overview.files.length, 1);
+    assert.equal(overview.files[0]!.kind, 'docx');
+    assert.equal(overview.counts.articles, 1);
+    assert.equal(overviewRaw.includes('segments'), false);
+    assert.equal(overviewRaw.includes('synthetic-article.docx'), false);
+
+    const badTool = await client.callTool({ name: 'run_command', arguments: { command: 'pwd' } });
+    assert.equal(badTool.isError, true);
+
+    const badProjectId = await client.callTool({ name: 'get_project_overview', arguments: { projectId: '../escape' } });
+    assert.equal(badProjectId.isError, true);
+  } finally {
+    await client.close();
+  }
+
+  const manifestAfterHash = crypto.createHash('sha256').update(readFileSync(manifestPath)).digest('hex');
+  assert.equal(manifestAfterHash, manifestBeforeHash);
+});

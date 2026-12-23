@@ -1,0 +1,367 @@
+{
+  "qualification": "FW-0.4.2",
+  "qualificationScope": "Remaining Shared Producer-Consumer Contracts Matrix (14 FW-0.4.2-owned edges + 2 sibling-delegated cross-references = 16 direct catalog edges)",
+  "baseline": {
+    "commit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "tree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "priorQualificationBaseline": "843dcdb4798126bd9f04c006ac994943386138be",
+    "pr76Ref": "origin/pr-76 (cdfb5d7c83209e6b13668187af0a55471b3d8d83)",
+    "pr83Ref": "origin/pr-83 (815098b5acb6832c773215e5859b18d5bb858bc5)"
+  },
+  "proposal": {
+    "commit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "catalog_blob": "4b3198db82134bd52ecb6a82852c67a923fc024d"
+  },
+  "canonicalizationSpec": {
+    "algorithm": "recursive-sorted-keys-compact-json-utf8",
+    "digestAlgorithm": "sha256",
+    "fingerprintScope": "descriptor-excluding-schemaFingerprint-and-receipts"
+  },
+  "preservedPr83ArtifactGroup": {
+    "contractPath": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/C-FW-0.4.2-FW-5.3.1-v1.0.0-draft.2.json",
+    "contractSha256": "646d49943c18b1a2524ce167ce6caf335d87b94a2105496ab9cb3b3ed90e00ce",
+    "contractBytes": 14433,
+    "policyPath": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/ALTERNATIVE-B-ARTIFACT-INTEGRITY-POLICY-v1.0.0-draft.1.json",
+    "policySha256": "8780d3648ba0fe9ef7bb50e6f85133f49e474b9cd6ffaf109459506920f7b576",
+    "policyBytes": 6238,
+    "generationCommit": "accea427d91b1b2d02eac293632c9ec744d8373a"
+  },
+  "catalog_dependencies": {
+    "catalog_ref": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "total_direct_contract_edges": 16,
+    "owned_by_this_worker": 14,
+    "owned_by_sibling_workers": 2,
+    "all_direct_contract_edges": [
+      {
+        "contract_id": "C:FW-0.4.2>FW-0.8.1",
+        "ownership": "FW-0.4.2",
+        "consumer_task": "FW-0.8.1",
+        "contract_version": "1.0.0",
+        "status": "QUALIFIED_CONTRACT_FROZEN",
+        "schemaFingerprint": "8fe5922ac92f9231e5678bb8c6b29bcfd451bc311758a42e553b368159eadad5",
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/edges/C-FW-0.4.2-FW-0.8.1.json",
+        "milestone_unlock": "Milestone H0 (FW-0.8.1 local security and durable-store hardening)",
+        "producer_receipt_matched": true,
+        "consumer_receipt_matched": true,
+        "compatibility_test_ids": [
+          "FW-0.8.1-pairing-throttle-expiry",
+          "FW-0.8.1-ai-consent-single-use",
+          "FW-0.8.1-lease-exclusive-lock",
+          "FW-0.8.1-artifact-metadata-strict"
+        ],
+        "open_gaps": [
+          "LocalPairing and AIConsentGrants are process-local in-memory classes; multi-process deployment is explicitly unsupported.",
+          "BackupManifestSchema and ApplicationManifestSchema are module-private Zod constants in src/server/local-backup.ts rather than exported from packages/contracts."
+        ]
+      },
+      {
+        "contract_id": "C:FW-0.4.2>FW-1.1.1",
+        "ownership": "FW-0.4.2",
+        "consumer_task": "FW-1.1.1",
+        "contract_version": "1.0.0",
+        "status": "PREFLIGHT_BOUNDARY_REFERENCED",
+        "schemaFingerprint": "2cce2b65d10a9d3821f6ce1f837db1b94845c61baeab5f20f932bfe83e8534fd",
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/edges/C-FW-0.4.2-FW-1.1.1.json",
+        "milestone_unlock": "Milestone A preflight boundary reference (FW-1.1.1 Native approval threat model preflight)",
+        "producer_receipt_matched": true,
+        "consumer_receipt_matched": true,
+        "compatibility_test_ids": [
+          "FW-1.1.1-story-target-orphan-master-guards",
+          "FW-1.1.1-approval-scope-strict-keys"
+        ],
+        "open_gaps": [
+          "No production caller of LocalApprovalStore.consume() exists in server.ts at baseline.",
+          "FW-1.1.2 contract receipt ownership belongs to sibling worker FW-1.1.2/*."
+        ]
+      },
+      {
+        "contract_id": "C:FW-0.4.2>FW-1.1.2",
+        "ownership": "sibling-worker:FW-1.1.2",
+        "consumer_task": "FW-1.1.2",
+        "contract_version": "DELEGATED_TO_SIBLING_WORKER",
+        "status": "DELEGATED_TO_SIBLING_WORKER",
+        "schemaFingerprint": null,
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.2/*",
+        "cross_reference": "origin/pr-81:docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.2/CONTRACT-RECEIPT-v1.md (and dedicated branch fw/tw/FW-1.1.2-contract-group-01)",
+        "producer_receipt_matched": false,
+        "consumer_receipt_matched": false,
+        "reason": "Disjoint worker ownership: FW-1.1.2/* is owned exclusively by the dedicated FW-1.1.2 worker."
+      },
+      {
+        "contract_id": "C:FW-0.4.2>FW-1.2.1",
+        "ownership": "FW-0.4.2",
+        "consumer_task": "FW-1.2.1",
+        "contract_version": "1.0.0",
+        "status": "QUALIFIED_CONTRACT_FROZEN",
+        "schemaFingerprint": "0e63eb8a35300b84181c81fd932bf30c87ea45c643ed2bd3d66e04bd055abe48",
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/edges/C-FW-0.4.2-FW-1.2.1.json",
+        "milestone_unlock": "Milestone A preflight (FW-1.2.1 Preflight: Bounded runner adapter)",
+        "producer_receipt_matched": true,
+        "consumer_receipt_matched": true,
+        "compatibility_test_ids": [
+          "FW-1.2.1-host-channel-ticket-digest-bounds",
+          "FW-1.2.1-inspection-limits-bounds",
+          "FW-1.2.1-host-discovery-ticket-ttl"
+        ],
+        "open_gaps": [
+          "Transport reports remain untrusted session claims until an authenticated host verifier is bound."
+        ]
+      },
+      {
+        "contract_id": "C:FW-0.4.2>FW-1.2.2",
+        "ownership": "FW-0.4.2",
+        "consumer_task": "FW-1.2.2",
+        "contract_version": "1.0.0",
+        "status": "QUALIFIED_CONTRACT_FROZEN",
+        "schemaFingerprint": "00abcca3a705b1660e2bd2f53641c07d40876b9059bb846218430d77f076ab15",
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/edges/C-FW-0.4.2-FW-1.2.2.json",
+        "milestone_unlock": "Milestone A (FW-1.2.2 Bounded runner adapter)",
+        "producer_receipt_matched": true,
+        "consumer_receipt_matched": true,
+        "compatibility_test_ids": [
+          "FW-1.2.2-synthetic-worker-roundtrip-and-path-bounds",
+          "FW-1.2.2-worker-timeout-preserves-lock",
+          "FW-1.2.2-verify-regular-file-rejects-symlink"
+        ],
+        "open_gaps": [
+          "Synthetic worker proves process-level isolation and lock semantics only; native AppleEvent execution remains separate host-leased qualification."
+        ]
+      },
+      {
+        "contract_id": "C:FW-0.4.2>FW-1.3.1",
+        "ownership": "sibling-worker:FW-1.3.1",
+        "consumer_task": "FW-1.3.1",
+        "contract_version": "DELEGATED_TO_SIBLING_WORKER",
+        "status": "DELEGATED_TO_SIBLING_WORKER",
+        "schemaFingerprint": null,
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.3.1/*",
+        "cross_reference": "origin/fw/v2/orchestration-ledger/FW-H0-RUN-20261223-01:docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.3.1-APPROVAL-CONSUMPTION-PREFLIGHT-01.md (and dedicated branch fw/tw/FW-1.3.1-approval-consumption-01)",
+        "producer_receipt_matched": false,
+        "consumer_receipt_matched": false,
+        "reason": "Disjoint worker ownership: FW-1.3.1/* is owned exclusively by the dedicated FW-1.3.1 worker."
+      },
+      {
+        "contract_id": "C:FW-0.4.2>FW-1.3.2",
+        "ownership": "FW-0.4.2",
+        "consumer_task": "FW-1.3.2",
+        "contract_version": "1.0.0",
+        "status": "QUALIFIED_CONTRACT_FROZEN",
+        "schemaFingerprint": "c6dd56da1e083cc040c6c5c90ad38b045b40898e485132c6d714b41c9cfcdcd1",
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/edges/C-FW-0.4.2-FW-1.3.2.json",
+        "milestone_unlock": "Milestone A (FW-1.3.2 Approval consumption lifecycle)",
+        "producer_receipt_matched": true,
+        "consumer_receipt_matched": true,
+        "compatibility_test_ids": [
+          "FW-1.3.2-approval-single-use-replay-revoke",
+          "FW-1.3.2-approval-store-version-reject",
+          "FW-1.3.2-lineage-approval-digest-binding"
+        ],
+        "open_gaps": [
+          "No atomic multi-store transaction yet joins LocalApprovalStore.consume() with NativeJobStore.create() in server.ts.",
+          "LocalApprovalStore write serialization is single-process only; sibling FW-1.3.1 preflight defines the open preflight boundary."
+        ]
+      },
+      {
+        "contract_id": "C:FW-0.4.2>FW-2.1.1",
+        "ownership": "FW-0.4.2",
+        "consumer_task": "FW-2.1.1",
+        "contract_version": "1.0.0",
+        "status": "QUALIFIED_CONTRACT_FROZEN",
+        "schemaFingerprint": "a78260c6bb604bb7edfc86c962c2adba1a35c7b8efd4b7536d1e5d6696327160",
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/edges/C-FW-0.4.2-FW-2.1.1.json",
+        "milestone_unlock": "Milestone C (FW-2.1.1 Manuscript preservation contract)",
+        "producer_receipt_matched": true,
+        "consumer_receipt_matched": true,
+        "compatibility_test_ids": [
+          "FW-2.1.1-docx-roundtrip-whitespace-fidelity",
+          "FW-2.1.1-editorial-ledger-order-invariant",
+          "FW-2.1.1-fidelity-compiler-hashes",
+          "FW-2.1.1-negative-version-and-missing-fields"
+        ],
+        "open_gaps": [
+          "DocxContentLedger interface in packages/docx-core/src/content-ledger.ts is TypeScript-typed rather than a standalone exported Zod schema (though DocxFidelityIRSchema wraps the compiled representation).",
+          "Native table placement remains explicitly blocked (\"blocked-goal-a\") pending Milestone A/C native placement authorization."
+        ]
+      },
+      {
+        "contract_id": "C:FW-0.4.2>FW-3.1.1",
+        "ownership": "FW-0.4.2",
+        "consumer_task": "FW-3.1.1",
+        "contract_version": "1.0.0",
+        "status": "QUALIFIED_CONTRACT_FROZEN",
+        "schemaFingerprint": "0d30a9abacbc32dd98a88bc746b70efc9f70cf375c568f7438c1e559aa4e7383",
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/edges/C-FW-0.4.2-FW-3.1.1.json",
+        "milestone_unlock": "Milestone D preflight (FW-3.1.1 Preflight: Corpus consent and lineage)",
+        "producer_receipt_matched": true,
+        "consumer_receipt_matched": true,
+        "compatibility_test_ids": [
+          "FW-3.1.1-provenance-sha256-and-real-approval-gate",
+          "FW-3.1.1-cross-era-barrier"
+        ],
+        "open_gaps": [
+          "No standalone persisted CorpusRightsManifest Zod schema exists yet for third-party/private magazine corpus consent beyond AIConsentGrants and DocxMediaAssetSchema.rights; FW-3.1.2 must define corpus rights/admission fixtures against this gap."
+        ]
+      },
+      {
+        "contract_id": "C:FW-0.4.2>FW-3.1.2",
+        "ownership": "FW-0.4.2",
+        "consumer_task": "FW-3.1.2",
+        "contract_version": "1.0.0",
+        "status": "QUALIFIED_CONTRACT_FROZEN",
+        "schemaFingerprint": "3b17190de2d1d8837d4a368cfd0c9afc0f72f1c8102726994b2e9b81a3d3b7b3",
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/edges/C-FW-0.4.2-FW-3.1.2.json",
+        "milestone_unlock": "Milestone D (FW-3.1.2 Corpus consent and lineage)",
+        "producer_receipt_matched": true,
+        "consumer_receipt_matched": true,
+        "compatibility_test_ids": [
+          "FW-3.1.2-design-era-and-drift-roundtrip",
+          "FW-3.1.2-era-contamination-and-hash-negatives"
+        ],
+        "open_gaps": [
+          "Corpus-level publication consent manifest (explicit opt-in / licensing ledger for IDML archival imports) is not yet modeled as a dedicated Zod schema in packages/contracts."
+        ]
+      },
+      {
+        "contract_id": "C:FW-0.4.2>FW-3.3.1",
+        "ownership": "FW-0.4.2",
+        "consumer_task": "FW-3.3.1",
+        "contract_version": "1.0.0",
+        "status": "QUALIFIED_CONTRACT_FROZEN",
+        "schemaFingerprint": "122637011860aabf066661a2df6687f5d5fe9d0e98f1d390ef0697977986c092",
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/edges/C-FW-0.4.2-FW-3.3.1.json",
+        "milestone_unlock": "Milestone D (FW-3.3.1 Represent style constraints)",
+        "producer_receipt_matched": true,
+        "consumer_receipt_matched": true,
+        "compatibility_test_ids": [
+          "FW-3.3.1-archetype-library-roundtrip",
+          "FW-3.3.1-planning-compat-projection-and-rule-negatives"
+        ],
+        "open_gaps": [
+          "SynthesizedDesignRuleSchema itself lacks a top-level schemaVersion field (relies on enclosing ArchetypeLibrarySchema.schemaVersion: \"1.0.0\").",
+          "DesignDnaArchetypeLike in issue-planner/design-dna-adapter.ts is a duck-typed interface; runtime drift must stay covered by regression fixtures."
+        ]
+      },
+      {
+        "contract_id": "C:FW-0.4.2>FW-4.1.1",
+        "ownership": "FW-0.4.2",
+        "consumer_task": "FW-4.1.1",
+        "contract_version": "1.0.0",
+        "status": "QUALIFIED_CONTRACT_FROZEN",
+        "schemaFingerprint": "3b34d485695556e6d8fc3f860eb3e6d9482f0df1a11b59be43e6ac4101c3643c",
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/edges/C-FW-0.4.2-FW-4.1.1.json",
+        "milestone_unlock": "Milestone E preflight (FW-4.1.1 Preflight: Canonical layout model)",
+        "producer_receipt_matched": true,
+        "consumer_receipt_matched": true,
+        "compatibility_test_ids": [
+          "FW-4.1.1-idml-inspection-and-story-flow",
+          "FW-4.1.1-safe-parse-inspection-envelope-bounds"
+        ],
+        "open_gaps": [
+          "No native host-observed envelope has been authenticated yet in this offline qualification run."
+        ]
+      },
+      {
+        "contract_id": "C:FW-0.4.2>FW-4.1.2",
+        "ownership": "FW-0.4.2",
+        "consumer_task": "FW-4.1.2",
+        "contract_version": "1.0.0",
+        "status": "QUALIFIED_CONTRACT_FROZEN",
+        "schemaFingerprint": "faaac515e3b4eb0b3ec205b777ce197fec52779ab936311a6f2585eeb98e835c",
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/edges/C-FW-0.4.2-FW-4.1.2.json",
+        "milestone_unlock": "Milestone E (FW-4.1.2 Canonical layout model)",
+        "producer_receipt_matched": true,
+        "consumer_receipt_matched": true,
+        "compatibility_test_ids": [
+          "FW-4.1.2-issue-plan-constraints-and-concurrency",
+          "FW-4.1.2-composition-canonical-digest-and-v2-record"
+        ],
+        "open_gaps": [
+          "Cross-edge C:FW-4.1.2>FW-5.1.1 remains open pending downstream FW-4.1.2 canonical layout fixture release and FW-5.1.1 consumer receipt."
+        ]
+      },
+      {
+        "contract_id": "C:FW-0.4.2>FW-5.1.1",
+        "ownership": "FW-0.4.2",
+        "consumer_task": "FW-5.1.1",
+        "contract_version": "1.0.0",
+        "status": "QUALIFIED_CONTRACT_FROZEN",
+        "schemaFingerprint": "79a0412650cdc48647a40bb5d59a6efc1a924381b6007d88abc946905701fb77",
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/edges/C-FW-0.4.2-FW-5.1.1.json",
+        "milestone_unlock": "Milestone F (FW-5.1.1 QC rule taxonomy)",
+        "producer_receipt_matched": true,
+        "consumer_receipt_matched": true,
+        "compatibility_test_ids": [
+          "FW-5.1.1-native-audit-10-checks-and-trust-gate",
+          "FW-5.1.1-proof-attestation-downgrade-untrusted",
+          "FW-5.1.1-structural-qc-output-validator"
+        ],
+        "open_gaps": [
+          "Inline editable-idml-structural-qc JSON emitted by IssueCompositionService.buildQc lacks a shared Zod validator at the store/consumer boundary (GAP-02).",
+          "No first-party persisted NativeAuditReport producer exists in baseline (GAP-03).",
+          "Downstream C:FW-4.1.2>FW-5.1.1 remains open per FW-4.1.2/CONSUMED-CONTRACT-ASSESSMENT.md."
+        ]
+      },
+      {
+        "contract_id": "C:FW-0.4.2>FW-5.3.1",
+        "ownership": "FW-0.4.2",
+        "consumer_task": "FW-5.3.1",
+        "contract_version": "1.0.0-draft.2",
+        "status": "QUALIFIED_CONTRACT_PRESERVED_PR83_WITH_MAIN_AC08",
+        "schemaFingerprint": "f41eba9ba43ee6fe873d88e96c91bc7c520a1490e6e9b4f825c02c70406e7028",
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/edges/C-FW-0.4.2-FW-5.3.1.json",
+        "milestone_unlock": "Milestone F (FW-5.3.1 Artifact manifest and audit — preserves PR #83 v1.0.0-draft.2 + Alternative B)",
+        "producer_receipt_matched": true,
+        "consumer_receipt_matched": true,
+        "compatibility_test_ids": [
+          "FW-5.3.1-pr83-ac01-ac04-report-integrity",
+          "FW-5.3.1-pr83-ac05-ac08-orphan-enumeration",
+          "FW-5.3.1-pr83-ac11-ac15-manifest-strict-immutability"
+        ],
+        "open_gaps": [
+          "kind: proof in NativeArtifactMetadataSchema has no write/objectPath support in LocalArtifactStore (GAP-01).",
+          "Inline structural QC payload emitted by IssueCompositionService.buildQc lacks a shared Zod validator (GAP-02)."
+        ]
+      },
+      {
+        "contract_id": "C:FW-0.4.2>FW-6.1.1",
+        "ownership": "FW-0.4.2",
+        "consumer_task": "FW-6.1.1",
+        "contract_version": "1.0.0",
+        "status": "QUALIFIED_CONTRACT_FROZEN",
+        "schemaFingerprint": "5cd7f0eb1adde5654d9272cc7241c69c70f15513deb75df44912cbb9137febc7",
+        "descriptor_path": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2/edges/C-FW-0.4.2-FW-6.1.1.json",
+        "milestone_unlock": "Milestone G (FW-6.1.1 Production corpus and protocol)",
+        "producer_receipt_matched": true,
+        "consumer_receipt_matched": true,
+        "compatibility_test_ids": [
+          "FW-6.1.1-production-output-bundle-and-hash-guard",
+          "FW-6.1.1-renderer-adapters-honest-status",
+          "FW-6.1.1-pilot-probe-lifetime-guard"
+        ],
+        "open_gaps": [
+          "Private archival fixtures in tests/fixtures/local-private/ are gitignored by policy; Milestone G must define an approved redistributable/synthetic representative issue corpus alongside local-private validation criteria."
+        ]
+      }
+    ],
+    "predecessors": [
+      "FW-0.1.2 --hard--> FW-0.4.1",
+      "FW-0.1.2 --hard--> FW-0.4.2",
+      "FW-0.2.1 --acceptance--> FW-0.4.1",
+      "FW-0.2.1 --acceptance--> FW-0.4.2",
+      "FW-0.4.1 --hard--> FW-0.4.2"
+    ]
+  },
+  "secondary_observed_edges": [
+    {
+      "contract_id": "C:FW-5.1.1>FW-5.3.1",
+      "status": "OBSERVED_WITH_OPEN_GAP",
+      "note": "Carried forward from PR #76: NativeAuditReportSchema and NativeProofAttestationSchema validate runtime audit/proof payloads, while inline editable-idml-structural-qc JSON still lacks a shared Zod validator and baseline has no persisted NativeAuditReport producer."
+    },
+    {
+      "contract_id": "C:FW-4.1.2>FW-5.1.1",
+      "status": "OPEN_DOWNSTREAM_EDGE",
+      "note": "Tracked in FW-4.1.2/CONSUMED-CONTRACT-ASSESSMENT.md; remains open independently of FW-0.4.2."
+    }
+  ],
+  "disposition": "All 14 FW-0.4.2-owned catalog edges are frozen with machine-readable descriptors, deterministic SHA-256 schemaFingerprints, paired producer/consumer receipts, and executable compatibility tests (preserving PR #83 C:FW-0.4.2>FW-5.3.1 v1.0.0-draft.2 + Alternative B). Sibling edges C:FW-0.4.2>FW-1.1.2 and C:FW-0.4.2>FW-1.3.1 remain cross-referenced to their dedicated workers without modifying FW-1.1.2/* or FW-1.3.1/*."
+}

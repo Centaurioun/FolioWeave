@@ -1,0 +1,176 @@
+{
+  "schemaDescriptorVersion": "1.0.0",
+  "contractId": "C:FW-0.4.2>FW-3.3.1",
+  "contractVersion": "1.0.0",
+  "status": "QUALIFIED_CONTRACT_FROZEN",
+  "milestoneUnlock": "Milestone D (FW-3.3.1 Represent style constraints)",
+  "canonicalization": {
+    "algorithm": "recursive-sorted-keys-compact-json-utf8",
+    "digestAlgorithm": "sha256",
+    "fingerprintScope": "descriptor-excluding-schemaFingerprint-and-receipts"
+  },
+  "authority": {
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-3.3.1",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "baselineTree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "catalogCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "catalogBlob": "4b3198db82134bd52ecb6a82852c67a923fc024d",
+    "priorQualificationRef": "origin/pr-76 (cdfb5d7c83209e6b13668187af0a55471b3d8d83)"
+  },
+  "producer": {
+    "task": "FW-0.4.2",
+    "surfaces": [
+      {
+        "path": "packages/contracts/src/index.ts",
+        "symbols": [
+          "DesignProfileSchema",
+          "DesignRuleSchema",
+          "LayoutArchetypeSchema",
+          "ProvenanceRichLayoutArchetypeSchema",
+          "SynthesizedDesignRuleSchema",
+          "ArchetypeLibrarySchema",
+          "ArchetypeRetrievalRequestSchema",
+          "ArchetypeRetrievalResultSchema"
+        ],
+        "role": "Versioned Design DNA constraint and archetype library schemas"
+      },
+      {
+        "path": "packages/design-dna/src/archetypes/library.ts",
+        "symbols": [
+          "ArchetypeLibraryStore"
+        ],
+        "role": "Deterministic JSON serialization/deserialization store"
+      },
+      {
+        "path": "packages/design-dna/src/planning-compat.ts",
+        "symbols": [
+          "toOfflinePlanningArchetype"
+        ],
+        "role": "Planner compatibility projection preserving reviewLifecycleStatus authority"
+      }
+    ]
+  },
+  "consumer": {
+    "task": "FW-3.3.1",
+    "title": "Represent style constraints",
+    "scope": "dna-contracts",
+    "exit": "versioned DNA constraints and deterministic consumers",
+    "surfaces": [
+      {
+        "path": "packages/design-dna/src/retrieval/engine.ts",
+        "symbols": [
+          "rankArchetypesForContent",
+          "retrieveAndRankArchetypes"
+        ],
+        "role": "Deterministic constraint filtering and ranking consumer"
+      },
+      {
+        "path": "packages/issue-planner/src/design-dna-adapter.ts",
+        "symbols": [
+          "LiveDesignDnaAdapter",
+          "OfflineFallbackDesignDnaProvider",
+          "convertRecommendationToPlanItem"
+        ],
+        "role": "Planner consumer of Design DNA constraints"
+      },
+      {
+        "path": "packages/contracts/src/index.ts",
+        "symbols": [
+          "IssueCompositionRoleStyleMappingSchema"
+        ],
+        "role": "Role-to-style mapping consumer"
+      }
+    ]
+  },
+  "sourceSchemas": [
+    {
+      "path": "packages/contracts/src/index.ts",
+      "symbol": "ProvenanceRichLayoutArchetypeSchema & SynthesizedDesignRuleSchema & ArchetypeLibrarySchema",
+      "kind": "zod",
+      "schemaVersion": "1.0.0",
+      "requiredFields": [
+        "schemaVersion",
+        "archetypeId",
+        "designEraId",
+        "label",
+        "granularity",
+        "pageCount",
+        "contentRole",
+        "provenance",
+        "grid",
+        "metrics",
+        "typography",
+        "slots",
+        "hardConstraints",
+        "softConstraints",
+        "status"
+      ],
+      "optionalFields": [
+        "description",
+        "secondaryEvidence",
+        "adjustableGeometry",
+        "supportCount",
+        "measurementAvailability"
+      ],
+      "invariants": [
+        "schemaVersion === \"1.0.0\".",
+        "SynthesizedDesignRuleSchema predicate operator in [\"equals\", \"range\", \"lessThanOrEqual\", \"greaterThanOrEqual\", \"oneOf\"] and unit in [\"pt\", \"mm\", \"ratio\", \"count\", \"string\"].",
+        "ArchetypeRetrievalResultSchema is discriminatedUnion(\"status\", [\"matched\", \"no-match\"]).",
+        "toOfflinePlanningArchetype returns null if status === \"rejected\" && provenance.reviewLifecycleStatus !== \"rejected\"."
+      ],
+      "versionPolicy": "Strict SCHEMA_VERSION = \"1.0.0\"."
+    }
+  ],
+  "compatibilityRules": {
+    "positiveInvariants": [
+      "ArchetypeLibraryStore.toJSON() / fromJSON() round-trips archetypes and rules deterministically.",
+      "ArchetypeRetrievalRequestSchema and ArchetypeRetrievalResultSchema (matched and no-match) validate cleanly.",
+      "LiveDesignDnaAdapter rejects archetypes claiming calibratedNativeMeasurement === true (uncalibrated guard)."
+    ],
+    "negativeCases": [
+      "Unsupported schemaVersion (\"2.0.0\") or invalid predicate unit rejects in ArchetypeLibrarySchema.",
+      "toOfflinePlanningArchetype returns null when top-level status is \"rejected\" while provenance.reviewLifecycleStatus is not \"rejected\".",
+      "IssueCompositionRoleStyleMappingSchema rejects mapping with neither paragraphStyleId nor characterStyleId."
+    ],
+    "failureBehavior": "Fail closed on invalid rule predicates, unsupported schema version, cross-era mixing, or uncalibrated native claims.",
+    "migrationPolicy": "Strict schemaVersion \"1.0.0\"; no automatic migration."
+  },
+  "compatibilityTestIds": [
+    "FW-3.3.1-archetype-library-roundtrip",
+    "FW-3.3.1-planning-compat-projection-and-rule-negatives"
+  ],
+  "existingTests": [
+    "tests/design-dna.test.ts",
+    "packages/design-dna/src/correctness-regression.test.ts",
+    "tests/issue-planner-recommendations.test.ts"
+  ],
+  "openGaps": [
+    "SynthesizedDesignRuleSchema itself lacks a top-level schemaVersion field (relies on enclosing ArchetypeLibrarySchema.schemaVersion: \"1.0.0\").",
+    "DesignDnaArchetypeLike in issue-planner/design-dna-adapter.ts is a duck-typed interface; runtime drift must stay covered by regression fixtures."
+  ],
+  "schemaFingerprint": "122637011860aabf066661a2df6687f5d5fe9d0e98f1d390ef0697977986c092",
+  "producerReceipt": {
+    "receiptKind": "PRODUCER",
+    "producerTask": "FW-0.4.2",
+    "contractId": "C:FW-0.4.2>FW-3.3.1",
+    "contractVersion": "1.0.0",
+    "schemaFingerprint": "122637011860aabf066661a2df6687f5d5fe9d0e98f1d390ef0697977986c092",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
+  },
+  "consumerReceipt": {
+    "receiptKind": "CONSUMER",
+    "consumerTask": "FW-3.3.1",
+    "contractId": "C:FW-0.4.2>FW-3.3.1",
+    "contractVersion": "1.0.0",
+    "consumedSchemaFingerprint": "122637011860aabf066661a2df6687f5d5fe9d0e98f1d390ef0697977986c092",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
+    "compatibilityTestIds": [
+      "FW-3.3.1-archetype-library-roundtrip",
+      "FW-3.3.1-planning-compat-projection-and-rule-negatives"
+    ],
+    "disposition": "Contract qualified and frozen; unblocks Milestone D (FW-3.3.1)."
+  }
+}

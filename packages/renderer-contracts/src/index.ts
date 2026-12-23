@@ -8,6 +8,7 @@ import {
 
 export * from './native-audit.ts';
 export * from './proof-attestation.ts';
+export * from './offline-proof-bundle.ts';
 
 /**
  * Dry-run structural validator adapter for development and Phase A verification.

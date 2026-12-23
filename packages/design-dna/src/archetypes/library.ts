@@ -6,6 +6,8 @@ import {
   ProvenanceRichLayoutArchetype,
   SynthesizedDesignRule,
 } from '../../../contracts/src/index.ts';
+import { DETERMINISTIC_EXTRACTION_TIMESTAMP } from '../canonical.ts';
+import { filterByDesignEraStrict } from '../eras/barrier.ts';
 
 export class ArchetypeLibraryStore {
   private libraryId: string;
@@ -14,20 +16,28 @@ export class ArchetypeLibraryStore {
   private rulesMap = new Map<string, SynthesizedDesignRule>();
   private updatedAt: string;
 
-  constructor(libraryId = 'folioweave-design-dna-library', publicationName = 'FolioWeave Publication') {
+  constructor(
+    libraryId = 'folioweave-design-dna-library',
+    publicationName = 'FolioWeave Publication',
+    updatedAt = DETERMINISTIC_EXTRACTION_TIMESTAMP
+  ) {
     this.libraryId = libraryId;
     this.publicationName = publicationName;
-    this.updatedAt = new Date().toISOString();
+    this.updatedAt = updatedAt;
   }
 
-  registerArchetype(archetype: ProvenanceRichLayoutArchetype): void {
+  registerArchetype(archetype: ProvenanceRichLayoutArchetype, updatedAt?: string): void {
     this.archetypesMap.set(archetype.archetypeId, archetype);
-    this.updatedAt = new Date().toISOString();
+    if (updatedAt !== undefined) {
+      this.updatedAt = updatedAt;
+    }
   }
 
-  registerRule(rule: SynthesizedDesignRule): void {
+  registerRule(rule: SynthesizedDesignRule, updatedAt?: string): void {
     this.rulesMap.set(rule.ruleId, rule);
-    this.updatedAt = new Date().toISOString();
+    if (updatedAt !== undefined) {
+      this.updatedAt = updatedAt;
+    }
   }
 
   getArchetype(archetypeId: string): ProvenanceRichLayoutArchetype | undefined {
@@ -35,31 +45,34 @@ export class ArchetypeLibraryStore {
   }
 
   getAllArchetypes(): ProvenanceRichLayoutArchetype[] {
-    return Array.from(this.archetypesMap.values());
+    return Array.from(this.archetypesMap.values()).sort((a, b) =>
+      a.archetypeId.localeCompare(b.archetypeId)
+    );
   }
 
   getArchetypesForEra(eraId: string): ProvenanceRichLayoutArchetype[] {
-    return this.getAllArchetypes().filter((a) => a.designEraId === eraId);
+    return filterByDesignEraStrict(eraId, this.getAllArchetypes());
   }
 
   getArchetypesForRole(
     role: EditorialContentRole,
     eraId?: string
   ): ProvenanceRichLayoutArchetype[] {
-    return this.getAllArchetypes().filter((a) => {
-      const roleMatches = a.contentRole === role;
-      if (!roleMatches) return false;
-      if (eraId && a.designEraId !== eraId) return false;
-      return true;
-    });
+    const roleFiltered = this.getAllArchetypes().filter((a) => a.contentRole === role);
+    if (eraId !== undefined) {
+      return filterByDesignEraStrict(eraId, roleFiltered);
+    }
+    return roleFiltered;
   }
 
   getRulesForEra(eraId: string): SynthesizedDesignRule[] {
-    return Array.from(this.rulesMap.values()).filter((r) => r.designEraId === eraId);
+    return filterByDesignEraStrict(eraId, this.getAllRules());
   }
 
   getAllRules(): SynthesizedDesignRule[] {
-    return Array.from(this.rulesMap.values());
+    return Array.from(this.rulesMap.values()).sort((a, b) =>
+      a.ruleId.localeCompare(b.ruleId)
+    );
   }
 
   toJSON(): ArchetypeLibrary {
@@ -76,8 +89,11 @@ export class ArchetypeLibraryStore {
 
   static fromJSON(data: unknown): ArchetypeLibraryStore {
     const validated = ArchetypeLibrarySchema.parse(data);
-    const store = new ArchetypeLibraryStore(validated.libraryId, validated.publicationName);
-    store.updatedAt = validated.updatedAt;
+    const store = new ArchetypeLibraryStore(
+      validated.libraryId,
+      validated.publicationName,
+      validated.updatedAt
+    );
     for (const arch of validated.archetypes) {
       store.registerArchetype(arch);
     }
