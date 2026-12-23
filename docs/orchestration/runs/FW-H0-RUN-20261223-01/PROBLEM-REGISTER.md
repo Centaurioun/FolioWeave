@@ -59,3 +59,14 @@
 - **Recovery:** Removed H0-created worktree and branch; preserved the canonical checkout's pre-existing dirty/unpublished content. Switched candidate and ledger operations to fresh direct GitHub clones with separate Git common directories.
 - **Downstream impact:** Prior canonical `origin` configuration is unknown. Do not claim it was unchanged or restored. Co-Owner disclosure required. Quarantined shared lab root remains separately quarantined.
 - **Disposition:** Incident remains open for Co-Owner awareness; no further canonical Git administration.
+
+## Reconciliation under Co-Owner RUL-050–052
+
+The bounded read-only reconciliation verified the canonical main HEAD/tree against the pre-incident Q10 record and confirmed that the expected repository URL is the current origin. The pre-incident durable record does not retain the prior origin value or a path-by-path dirty inventory. Therefore the prior URL is `PRIOR_REMOTE_CONFIGURATION_UNKNOWN`; no restoration was attempted or is authorized. Current status remains dirty, and the existing H0 record states that pre-existing dirty work was preserved. No FW-H0 task branch or task worktree is currently registered in the canonical repository. Other existing registrations, including prunable entries, were left untouched. This incident remains open and contained. For each future Git mutation, H0 must verify and use an explicit repository target and common directory.
+
+## FW-0.3.2-R1 review finding — resolved in successor
+
+- **Finding:** The first R1 candidate globally excluded any path component named `helpers`, which could omit valid package source tests such as `packages/demo/src/helpers/parser.test.ts`.
+- **Evidence:** Independent Critic review of `0923f129e9fa97773471e3691baa297ba610e60c` returned NEEDS WORK (P2). The exact successor `d21c5f9cd6a036a6f048659b80e2a928dd6b98ac` removes that broad exclusion and adds a positive synthetic package-helper regression while retaining the root `tests/helpers` support exclusion.
+- **Verification:** Independent Critic re-review returned PASS; focused regression 8/8, full default gate 727/727, lint passed, final candidate worktree clean.
+- **Recovery disposition:** Resolved in the successor. Published to the existing Draft PR #75 after PASS. Task acceptance remains with the Co-Owner; hosted Actions was still in progress at last observation.
