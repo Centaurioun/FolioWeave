@@ -85,12 +85,14 @@ test('support, fixtures, generated/cache files, and E2E remain excluded', () => 
     'tests/helpers/support.test.ts',
     'tests/fixtures/sample.test.ts',
     'packages/demo/src/new-package.test.ts',
+    'packages/demo/src/helpers/parser.test.ts',
     'packages/demo/src/generated/generated.test.ts',
     'packages/demo/dist/generated.test.ts',
     'packages/demo/src/cache/cache.test.ts',
   ]);
   try {
     assert.deepEqual(discoverUnitTestFiles(root), [
+      'packages/demo/src/helpers/parser.test.ts',
       'packages/demo/src/new-package.test.ts',
       'tests/keep.test.ts',
     ]);
