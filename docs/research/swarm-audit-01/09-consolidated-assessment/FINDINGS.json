@@ -1,0 +1,775 @@
+{
+  "schemaVersion": "1.0",
+  "campaign": "SWARM-AUDIT-01",
+  "baseline": {
+    "repository": "Centaurioun/FolioWeave",
+    "commit": "843dcdb4798126bd9f04c006ac994943386138be"
+  },
+  "findings": [
+    {
+      "id": "FW-09-001",
+      "category": "09",
+      "title": "Test-glob exclusion (FW-01-002) must be fixed before monolithic refactoring (FW-02-001, FW-07-001, FW-07-003)",
+      "type": "IMPROVEMENT",
+      "status": "HISTORICAL",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "SRC-09-001",
+          "kind": "primary-document",
+          "title": "Domain 01 Problem Discovery Verified Package (FW-01-002, FW-01-004)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/01-problem-discovery/FINDINGS.json",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:FW-01-002",
+            "observation:FW-01-004"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-002",
+          "kind": "primary-document",
+          "title": "Domain 02 Improvement Discovery Verified Package (FW-02-001)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/02-improvement-discovery/FINDINGS.json",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:FW-02-001"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-003",
+          "kind": "primary-document",
+          "title": "Domain 07 Simplification & Tech Debt Verified Package (FW-07-001, FW-07-003)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/07-simplification-tech-debt/FINDINGS.json",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:FW-07-001",
+            "observation:FW-07-003"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "tests/*.test.ts silently excludes in-package regression tests while server.ts (1,626 LOC, 48 routes) and App.tsx (1,035 LOC) are targeted for decomposition.",
+          "sourceIds": [
+            "SRC-09-001",
+            "SRC-09-002",
+            "SRC-09-003"
+          ],
+          "method": "Cross-package document synthesis from the referenced SWARM-AUDIT-01 finding records; no current code execution or native InDesign test.",
+          "scope": "Domain 01 findings FW-01-002 and FW-01-004; Domain 02 FW-02-001; Domain 07 FW-07-001 and FW-07-003, linked through SRC-09-001..003.",
+          "evidenceStatus": "HISTORICAL",
+          "confidence": "MEDIUM"
+        },
+        {
+          "claim": "inference",
+          "sourceIds": [
+            "SRC-09-001",
+            "SRC-09-002",
+            "SRC-09-003"
+          ],
+          "method": "Synthesis inference based on the linked historical findings and their explicitly recorded relationships; not a new technical test.",
+          "scope": "Domain 01 findings FW-01-002 and FW-01-004; Domain 02 FW-02-001; Domain 07 FW-07-001 and FW-07-003, linked through SRC-09-001..003.",
+          "evidenceStatus": "INFERRED",
+          "confidence": "MEDIUM"
+        }
+      ],
+      "observation": "Domains 01, 02, and 07 independently identify both excluded in-package tests (FW-01-002) and oversized monolithic modules (FW-01-004, FW-02-001, FW-07-001, FW-07-003).",
+      "inference": "Decomposing monolithic entrypoints before restoring full regression test discovery risks silent breakage.",
+      "proposedChangeOrAlternative": "Sequence FW-01-002 test-glob remediation as a mandatory prerequisite gate prior to any FW-02-001/FW-07-001/FW-07-003 refactor.",
+      "benefit": "Restores regression safety net before high-blast-radius structural changes.",
+      "cost": "LOW",
+      "dependencies": [
+        "FW-01-002"
+      ],
+      "risks": [
+        "Minimal risk for sequencing; high regression risk if inverted."
+      ],
+      "counterarguments": [
+        "Small targeted bugfixes may proceed with manual verification if owner accepts reduced automated coverage."
+      ],
+      "independentVerification": [
+        "Confirmed across 3 independent verified packages (01, 02, 07), all PASS in FINAL-VERIFICATION.md."
+      ],
+      "licensing": "NOT_APPLICABLE",
+      "applicability": "Applies to all future FolioWeave refactoring phases at commit 843dcdb4798126bd9f04c006ac994943386138be.",
+      "limitations": [
+        "Read-only synthesis; FolioWeave test runner was not executed during this audit. The original HIGH confidence rating is retained as a Swarm-reported value and was not independently rescored by this publication review."
+      ]
+    },
+    {
+      "id": "FW-09-002",
+      "category": "09",
+      "title": "Native Adobe InDesign compatibility, calibration, and write exclusion remain empirically untested across four domains",
+      "type": "RESEARCH_HYPOTHESIS",
+      "status": "UNVERIFIED",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-09-004",
+          "kind": "primary-document",
+          "title": "Domain 01 Problem Discovery Verified Package (FW-01-003, FW-01-005)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/01-problem-discovery/FINDINGS.json",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:FW-01-003",
+            "observation:FW-01-005"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-005",
+          "kind": "primary-document",
+          "title": "Domain 04 Alternative Solutions Verified Package (FW-04-002, FW-04-003)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/04-alternative-solutions/FINDINGS.json",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:FW-04-002",
+            "observation:FW-04-003"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-006",
+          "kind": "primary-document",
+          "title": "Domain 06 Quality & Verification Gaps Verified Package (FW-06-004)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/06-quality-verification-gaps/FINDINGS.json",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:FW-06-004"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-007",
+          "kind": "primary-document",
+          "title": "Domain 08 Scientific & Industry Research Verified Package (FW-08-001, FW-08-002)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/08-scientific-industry-research/FINDINGS.json",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:FW-08-001",
+            "observation:FW-08-002"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Adobe InDesign compatibility, host identity, live transport, and same-host write exclusion remain NOT TESTED; IDML is proprietary and not an ISO standard.",
+          "sourceIds": [
+            "SRC-09-004",
+            "SRC-09-005",
+            "SRC-09-006",
+            "SRC-09-007"
+          ],
+          "method": "Cross-package document synthesis from the referenced SWARM-AUDIT-01 finding records; no current code execution or native InDesign test.",
+          "scope": "Domain 01 FW-01-003 and FW-01-005; Domain 04 FW-04-002 and FW-04-003; Domain 06 FW-06-004; Domain 08 FW-08-001 and FW-08-002, linked through SRC-09-004..007.",
+          "evidenceStatus": "UNVERIFIED",
+          "confidence": "MEDIUM"
+        },
+        {
+          "claim": "inference",
+          "sourceIds": [
+            "SRC-09-004",
+            "SRC-09-005",
+            "SRC-09-006",
+            "SRC-09-007"
+          ],
+          "method": "Synthesis inference based on the linked historical findings and their explicitly recorded relationships; not a new technical test.",
+          "scope": "Domain 01 FW-01-003 and FW-01-005; Domain 04 FW-04-002 and FW-04-003; Domain 06 FW-06-004; Domain 08 FW-08-001 and FW-08-002, linked through SRC-09-004..007.",
+          "evidenceStatus": "INFERRED",
+          "confidence": "MEDIUM"
+        }
+      ],
+      "observation": "FW-01-003, FW-04-002, FW-06-004, and FW-08-001 converge on the absence of native Adobe InDesign runtime verification in the baseline.",
+      "inference": "Claims about native .indd round-trip fidelity, page-fit accuracy, or UXP adapter superiority cannot be finalized until measured on licensed InDesign hosts.",
+      "proposedChangeOrAlternative": "Require an authorized native InDesign verification harness and golden corpus before committing to adapter architecture or claiming native fidelity.",
+      "benefit": "Prevents premature architectural lock-in based on unverified assumptions.",
+      "cost": "HIGH",
+      "dependencies": [
+        "FW-01-005",
+        "FW-01-003"
+      ],
+      "risks": [
+        "Licensing and real-magazine corpus access may delay validation."
+      ],
+      "counterarguments": [
+        "No-change baseline (FW-04-001) remains usable for structural pre-flight without native InDesign."
+      ],
+      "independentVerification": [
+        "Convergent across Domains 01, 04, 06, and 08."
+      ],
+      "licensing": "PROPRIETARY_ADOBE_RUNTIME_REQUIRED",
+      "applicability": "Applies to all native InDesign / IDML / UXP integration claims.",
+      "limitations": [
+        "Adobe InDesign was NOT TESTED per campaign hard prohibitions. The original HIGH confidence rating is retained as a Swarm-reported value and was not independently rescored by this publication review."
+      ]
+    },
+    {
+      "id": "FW-09-003",
+      "category": "09",
+      "title": "Documentation and PR lineage drift require explicit overlap merging (FW-02-002 <-> FW-04-006) and supersession tracking (PR #45 supersedes PR #43)",
+      "type": "IMPROVEMENT",
+      "status": "HISTORICAL",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-09-008",
+          "kind": "primary-document",
+          "title": "Domain 01 Problem Discovery Verified Package (FW-01-006)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/01-problem-discovery/FINDINGS.json",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:FW-01-006"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-009",
+          "kind": "primary-document",
+          "title": "Domain 02 Improvement Discovery Verified Package (FW-02-002, FW-02-005)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/02-improvement-discovery/FINDINGS.json",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:FW-02-002",
+            "observation:FW-02-005"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-010",
+          "kind": "primary-document",
+          "title": "Domain 03 Innovation Discovery Verified Package (FW-03-005)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/03-innovation-discovery/FINDINGS.json",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:FW-03-005"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-011",
+          "kind": "primary-document",
+          "title": "Domain 04 Alternative Solutions Verified Package (FW-04-006)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/04-alternative-solutions/FINDINGS.json",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:FW-04-006"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-017",
+          "kind": "primary-document",
+          "title": "Domain 07 Simplification & Tech Debt Verified Package (FW-07-005)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/07-simplification-tech-debt/FINDINGS.json",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:FW-07-005"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "FW-02-002 and FW-04-006 overlap on stale AGENTS.md drift; PR #45 supersedes PR #43 for FW-03-005; 7 open PRs create drift against main; 114 files under source/docs/ mix active specs with dated reviews.",
+          "sourceIds": [
+            "SRC-09-008",
+            "SRC-09-009",
+            "SRC-09-010",
+            "SRC-09-011",
+            "SRC-09-017"
+          ],
+          "method": "Cross-package document synthesis from the referenced SWARM-AUDIT-01 finding records; no current code execution or native InDesign test.",
+          "scope": "Domain 01 FW-01-006; Domain 02 FW-02-002/FW-02-005; Domain 03 FW-03-005; Domain 04 FW-04-006; Domain 07 FW-07-005, linked through SRC-09-008..011 and SRC-09-017.",
+          "evidenceStatus": "HISTORICAL",
+          "confidence": "MEDIUM"
+        },
+        {
+          "claim": "inference",
+          "sourceIds": [
+            "SRC-09-008",
+            "SRC-09-009",
+            "SRC-09-010",
+            "SRC-09-011",
+            "SRC-09-017"
+          ],
+          "method": "Synthesis inference based on the linked historical findings and their explicitly recorded relationships; not a new technical test.",
+          "scope": "Domain 01 FW-01-006; Domain 02 FW-02-002/FW-02-005; Domain 03 FW-03-005; Domain 04 FW-04-006; Domain 07 FW-07-005, linked through SRC-09-008..011 and SRC-09-017.",
+          "evidenceStatus": "INFERRED",
+          "confidence": "MEDIUM"
+        }
+      ],
+      "observation": "Both FW-02-002 and FW-04-006 document AGENTS.md drift from README.md and package.json. Domain 01 (FW-01-006) and Domain 02 (FW-02-005) document 7 open PRs, and FW-03-005 records PR #45 superseding PR #43.",
+      "inference": "Without a deduplicated registry and explicit PR supersession notes, downstream teams risk duplicate work or rebasing onto superseded branches.",
+      "proposedChangeOrAlternative": "Consolidate AGENTS.md reconciliation and archive/reconcile stale docs (FW-07-005) and PRs while preserving distinct audit scopes.",
+      "benefit": "Single source of truth for repository architecture and PR disposition.",
+      "cost": "LOW",
+      "dependencies": [
+        "FW-01-006",
+        "FW-02-005"
+      ],
+      "risks": [
+        "Closing stale PRs without owner review could drop unmerged context."
+      ],
+      "counterarguments": [
+        "Dated review docs in source/docs/ provide historical provenance if clearly labeled as archived."
+      ],
+      "independentVerification": [
+        "Cross-checked across Packages 01, 02, 03, 04, and 07."
+      ],
+      "licensing": "NOT_APPLICABLE",
+      "applicability": "Applies to repository governance and onboarding documentation.",
+      "limitations": [
+        "Point-in-time snapshot at baseline commit 843dcdb4798126bd9f04c006ac994943386138be. The original HIGH confidence rating is retained as a Swarm-reported value and was not independently rescored by this publication review."
+      ]
+    },
+    {
+      "id": "FW-09-004",
+      "category": "09",
+      "title": "Local security, locking, and audit-completeness gaps require bounded hardening before multi-user or automated exposure",
+      "type": "IMPROVEMENT",
+      "status": "HISTORICAL",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-09-012",
+          "kind": "primary-document",
+          "title": "Domain 05 Blind Spot Discovery Verified Package (FW-05-008)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/05-blind-spot-discovery/FINDINGS.json",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:FW-05-008"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-013",
+          "kind": "primary-document",
+          "title": "Domain 06 Quality & Verification Gaps Verified Package (FW-06-001..006)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/06-quality-verification-gaps/FINDINGS.json",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:FW-06-001",
+            "observation:FW-06-002",
+            "observation:FW-06-003",
+            "observation:FW-06-004",
+            "observation:FW-06-005",
+            "observation:FW-06-006"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "LocalArtifactStore.audit() omits report dir, LocalPairing.pair() lacks rate limits/sweeping/type guards, backups lack encryption/signing, and locking is single-process cooperative.",
+          "sourceIds": [
+            "SRC-09-012",
+            "SRC-09-013"
+          ],
+          "method": "Cross-package document synthesis from the referenced SWARM-AUDIT-01 finding records; no current code execution or native InDesign test.",
+          "scope": "Domain 05 FW-05-008 and Domain 06 FW-06-001..006, linked through SRC-09-012..013.",
+          "evidenceStatus": "HISTORICAL",
+          "confidence": "MEDIUM"
+        },
+        {
+          "claim": "inference",
+          "sourceIds": [
+            "SRC-09-012",
+            "SRC-09-013"
+          ],
+          "method": "Synthesis inference based on the linked historical findings and their explicitly recorded relationships; not a new technical test.",
+          "scope": "Domain 05 FW-05-008 and Domain 06 FW-06-001..006, linked through SRC-09-012..013.",
+          "evidenceStatus": "INFERRED",
+          "confidence": "MEDIUM"
+        }
+      ],
+      "observation": "Domains 05 and 06 converge on single-user local-only trust boundaries (FW-05-008, FW-06-001, FW-06-002, FW-06-003, FW-06-005, FW-06-006).",
+      "inference": "Current architecture is acceptable only for single-user local operation, not multi-user, networked, or high-assurance workflows.",
+      "proposedChangeOrAlternative": "Address bounded defects (FW-06-001, FW-06-002) first; keep encryption/RBAC scoped to explicit multi-user requirements.",
+      "benefit": "Reduces local failure modes without over-engineering single-user flows.",
+      "cost": "LOW",
+      "dependencies": [
+        "FW-06-001",
+        "FW-06-002"
+      ],
+      "risks": [
+        "Over-engineering RBAC for single-user shops could add unnecessary friction."
+      ],
+      "counterarguments": [
+        "Owner-controlled local single-user deployment mitigates external network exposure."
+      ],
+      "independentVerification": [
+        "Verified in Packages 05 and 06 (both PASS)."
+      ],
+      "licensing": "NOT_APPLICABLE",
+      "applicability": "Applies to local server, artifact store, pairing, and backup subsystems.",
+      "limitations": [
+        "Static inspection only; no dynamic penetration or multi-process fuzzing performed. The original HIGH confidence rating is retained as a Swarm-reported value and was not independently rescored by this publication review."
+      ]
+    },
+    {
+      "id": "FW-09-005",
+      "category": "09",
+      "title": "Historical Domain 09 final-verification statements conflict; publication assessment is unresolved",
+      "type": "IMPROVEMENT",
+      "status": "CONTRADICTED",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-09-014",
+          "kind": "repository",
+          "title": "Pinned Centaurioun/FolioWeave Baseline",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/commit/843dcdb4798126bd9f04c006ac994943386138be",
+          "license": "not documented in source record",
+          "supports": [
+            "observation:pinned-baseline-identity"
+          ],
+          "limitations": [
+            "A pinned baseline reference alone does not independently verify substantive SWARM-AUDIT-01 claims."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-015",
+          "kind": "primary-document",
+          "title": "Domain 01 Final Verification Report (PASS, 8.25-9.40/10)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/01-problem-discovery/FINAL-VERIFICATION.md",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:Domain-01-final-verification-verdict"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-016",
+          "kind": "primary-document",
+          "title": "Domain 02 Final Verification Report (PASS, 8.25-9.375/10)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/02-improvement-discovery/FINAL-VERIFICATION.md",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:Domain-02-final-verification-verdict"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-018",
+          "kind": "primary-document",
+          "title": "Domain 03 Final Verification Report (PASS, 8.00-9.25/10)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/03-innovation-discovery/FINAL-VERIFICATION.md",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:Domain-03-final-verification-verdict"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-019",
+          "kind": "primary-document",
+          "title": "Domain 04 Final Verification Report (PASS, 8.175-9.275/10)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/04-alternative-solutions/FINAL-VERIFICATION.md",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:Domain-04-final-verification-verdict"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-020",
+          "kind": "primary-document",
+          "title": "Domain 05 Final Verification Report (PASS, 8.535-9.05/10)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/05-blind-spot-discovery/FINAL-VERIFICATION.md",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:Domain-05-final-verification-verdict"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-021",
+          "kind": "primary-document",
+          "title": "Domain 06 Final Verification Report (PASS, 8.825-9.15/10)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/06-quality-verification-gaps/FINAL-VERIFICATION.md",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:Domain-06-final-verification-verdict"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-022",
+          "kind": "primary-document",
+          "title": "Domain 07 Final Verification Report (PASS, 8.315-9.175/10)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/07-simplification-tech-debt/FINAL-VERIFICATION.md",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:Domain-07-final-verification-verdict"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-023",
+          "kind": "primary-document",
+          "title": "Domain 08 Final Verification Report (PASS, 8.200-8.825/10)",
+          "accessedDate": "2026-12-23",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "undated",
+          "versionOrCommit": "not recorded in source artifact",
+          "urlOrDoi": "docs/research/swarm-audit-01/08-scientific-industry-research/FINAL-VERIFICATION.md",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:Domain-08-final-verification-verdict"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-024",
+          "kind": "primary-document",
+          "title": "Domain 09 Consolidated Assessment Report (v7; states Final Verification PENDING)",
+          "accessedDate": "2026-12-23",
+          "versionOrCommit": "v7",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "2026-12-23",
+          "urlOrDoi": "docs/research/swarm-audit-01/09-consolidated-assessment/REPORT.md",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:Domain-09-report-status-PENDING"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        },
+        {
+          "sourceId": "SRC-09-025",
+          "kind": "primary-document",
+          "title": "Domain 09 Final Verification Gate (states PASS)",
+          "accessedDate": "2026-12-23",
+          "versionOrCommit": "not recorded in source artifact",
+          "publisherOrRepository": "Centaurioun/FolioWeave — SWARM-AUDIT-01 publication candidate",
+          "revisionOrPublicationDate": "2026-12-23",
+          "urlOrDoi": "docs/research/swarm-audit-01/09-consolidated-assessment/FINAL-VERIFICATION.md",
+          "license": "not documented in source artifact",
+          "supports": [
+            "observation:Domain-09-final-verification-verdict-PASS"
+          ],
+          "limitations": [
+            "The original source record does not document a separate license; no license determination was added.",
+            "This repository-relative locator names a proposed campaign candidate and is not a live public URL before publication."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "47 findings across Packages 01-08 achieved 8/8 PASS Final Verification verdicts with 6-cycle critic scores ranging from 8.00/10 to 9.40/10.",
+          "sourceIds": [
+            "SRC-09-014",
+            "SRC-09-015",
+            "SRC-09-016",
+            "SRC-09-018",
+            "SRC-09-019",
+            "SRC-09-020",
+            "SRC-09-021",
+            "SRC-09-022",
+            "SRC-09-023"
+          ],
+          "method": "Read and cross-checked the eight cited upstream final-verification documents; this verifies their recorded historical verdicts only.",
+          "scope": "Historical verification records for Domains 01–08 via SRC-09-015..016 and SRC-09-018..023; Domain 09 status conflict between REPORT.md and FINAL-VERIFICATION.md via SRC-09-024..025.",
+          "evidenceStatus": "HISTORICAL",
+          "confidence": "MEDIUM"
+        },
+        {
+          "claim": "observation",
+          "sourceIds": [
+            "SRC-09-024",
+            "SRC-09-025"
+          ],
+          "method": "Direct textual comparison of Domain 09 REPORT.md status with Domain 09 FINAL-VERIFICATION.md verdict.",
+          "scope": "Domain 09 REPORT.md states PENDING; Domain 09 FINAL-VERIFICATION.md states PASS. Both dates are 2026-12-23; authoring order is not available.",
+          "evidenceStatus": "CONTRADICTED",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "Wave 1 (Domains 01-04) and Wave 2 (Domains 05-08) completed 6 Builder-Critic cycles each (>= 8.0/10) and independent PASS verification.",
+      "inference": "The consolidated assessment is evidence-complete for current v6 review, with runtime isolation disclosed as UNVERIFIED — OWNER_CONTROLLED and builder-critic-quality noted as not installed locally.",
+      "proposedChangeOrAlternative": "Proceed to 6 Builder-Critic cycles and independent Final Verification for Domain 09.",
+      "benefit": "Completes campaign-wide traceability without prematurely declaring Domain 09 final.",
+      "cost": "LOW",
+      "dependencies": [],
+      "risks": [
+        "Procedural (non-plugin) quality gates rely on explicit critic rigor."
+      ],
+      "counterarguments": [
+        "Procedural (non-plugin) quality gates cannot provide automated or cryptographic attestation comparable to tooling-enforced gates."
+      ],
+      "independentVerification": [
+        "The Swarm artifacts record upstream 8/8 PASS. Domain 09 REPORT.md says PENDING while its separate FINAL-VERIFICATION.md says PASS. R1 cannot establish chronology; publication assessment is FINAL_VERIFICATION_STATUS_UNRESOLVED."
+      ],
+      "licensing": "NOT_APPLICABLE",
+      "applicability": "Applies to SWARM-AUDIT-01 campaign closure.",
+      "limitations": [
+        "Runtime isolation UNVERIFIED — OWNER_CONTROLLED; builder-critic-quality NOT installed locally. Historical PENDING and PASS statements are both preserved; no contemporaneous chronology establishes which followed the consolidated report. Independent publication assessment: FINAL_VERIFICATION_STATUS_UNRESOLVED. The original HIGH confidence rating is retained as a Swarm-reported value and was not independently rescored by this publication review."
+      ]
+    }
+  ]
+}
