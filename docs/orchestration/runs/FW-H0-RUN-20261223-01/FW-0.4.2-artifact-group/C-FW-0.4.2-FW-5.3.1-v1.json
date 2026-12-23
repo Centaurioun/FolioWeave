@@ -1,0 +1,186 @@
+{
+  "contractId": "C:FW-0.4.2>FW-5.3.1",
+  "contractVersion": "1.0.0-draft.1",
+  "authority": {
+    "governanceReference": "PR #73 pinned ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "decisionReference": "EXCHANGE-0024 RUL-114–116",
+    "state": "PROPOSED_FOR_CRITIC_REVIEW",
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-5.3.1",
+    "productBaseline": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f"
+  },
+  "serialization": {
+    "encoding": "UTF-8",
+    "format": "JSON",
+    "canonicalization": "UTF-8 bytes exactly as committed; two-space indentation; LF line endings; one final LF; no BOM; object keys in stored order",
+    "digestAlgorithm": "SHA-256",
+    "digestScope": "complete byte sequence of this file, including final LF"
+  },
+  "sourceContracts": {
+    "metadata": {
+      "schema": "NativeArtifactMetadataSchema",
+      "sourcePath": "packages/contracts/src/index.ts",
+      "schemaVersion": 1,
+      "fields": [
+        "artifactId",
+        "kind",
+        "sha256",
+        "sizeBytes",
+        "createdAt",
+        "projectId",
+        "sourceArtifactId?",
+        "jobId?",
+        "validationStatus",
+        "cleanupState?",
+        "cleanupEligible",
+        "materializations?"
+      ],
+      "kindValues": [
+        "source",
+        "derivative",
+        "proof",
+        "report"
+      ]
+    },
+    "manifest": {
+      "sourcePath": "src/server/artifact-store.ts",
+      "fileName": "artifact-manifest-v1.json",
+      "envelope": {
+        "schemaVersion": 1,
+        "artifacts": "NativeArtifactMetadataSchema[]"
+      }
+    },
+    "auditResult": {
+      "sourcePath": "src/server/artifact-store.ts",
+      "shape": {
+        "orphanFileIds": "string[]",
+        "missingArtifactIds": "string[]",
+        "corruptArtifactIds": "string[]"
+      },
+      "consumerPath": "src/server/local-backup.ts",
+      "consumerRule": "Reject restore when any result array is nonempty; restore also checks object filenames per artifact kind."
+    }
+  },
+  "producerConsumerPredicate": {
+    "producer": "FW-0.4.2 freezes the metadata, manifest and audit-result definitions and their compatibility fixtures.",
+    "consumer": "FW-5.3.1 implements manifest/audit behavior against this exact digest and preserves existing result-array semantics.",
+    "admission": "Consumer work is contract-blocked until this contract is independently accepted and the consumer records the same digest.",
+    "compatibility": "Existing consumers must continue to parse the v1 manifest and treat any nonempty orphanFileIds, missingArtifactIds or corruptArtifactIds array as a rejection condition.",
+    "nonDestructive": "Audit reports findings only and never deletes or rewrites source, derivative, proof or report objects."
+  },
+  "cases": [
+    {
+      "id": "AC01",
+      "name": "valid source and report records retain schema-v1 identity",
+      "command": "/Users/yusuf/.bun/bin/bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Create source and report through LocalArtifactStore; parse manifest records with NativeArtifactMetadataSchema.",
+      "assertions": [
+        "metadata schemaVersion is 1",
+        "manifest envelope schemaVersion is 1",
+        "report sourceArtifactId and projectId match source"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION"
+    },
+    {
+      "id": "AC02",
+      "name": "valid referenced report audits cleanly",
+      "command": "/Users/yusuf/.bun/bin/bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Persist a report with putReport and leave its bytes unchanged.",
+      "assertions": [
+        "orphanFileIds is empty",
+        "missingArtifactIds is empty",
+        "corruptArtifactIds is empty"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION"
+    },
+    {
+      "id": "AC03",
+      "name": "missing referenced report is classified missing",
+      "command": "/Users/yusuf/.bun/bin/bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Persist report then remove its blob while retaining manifest entry.",
+      "assertions": [
+        "report artifactId occurs in missingArtifactIds",
+        "report artifactId does not occur in corruptArtifactIds"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION"
+    },
+    {
+      "id": "AC04",
+      "name": "tampered referenced report is classified corrupt",
+      "command": "/Users/yusuf/.bun/bin/bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Persist report then alter bytes without updating manifest digest/size.",
+      "assertions": [
+        "report artifactId occurs in corruptArtifactIds",
+        "audit leaves altered bytes untouched"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION"
+    },
+    {
+      "id": "AC05",
+      "name": "unreferenced source object is reported and preserved",
+      "command": "/Users/yusuf/.bun/bin/bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Create a source-kind object with generated artifact filename but no manifest record.",
+      "assertions": [
+        "object ID occurs in orphanFileIds",
+        "object bytes remain unchanged after audit"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION"
+    },
+    {
+      "id": "AC06",
+      "name": "unreferenced derivative object is reported and preserved",
+      "command": "/Users/yusuf/.bun/bin/bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Create a derivative-kind object with generated artifact filename but no manifest record.",
+      "assertions": [
+        "object ID occurs in orphanFileIds",
+        "object bytes remain unchanged after audit"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION"
+    },
+    {
+      "id": "AC07",
+      "name": "unreferenced report object is reported and preserved",
+      "command": "/Users/yusuf/.bun/bin/bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Create a report-kind object with generated artifact filename but no manifest record.",
+      "assertions": [
+        "object ID occurs in orphanFileIds",
+        "object bytes remain unchanged after audit"
+      ],
+      "currentStatus": "PASS_CHARACTERIZATION_EXPECTED_REPORT_ORPHAN_GAP"
+    },
+    {
+      "id": "AC08",
+      "name": "restore consumer rejects each nonempty audit result class",
+      "command": "/Users/yusuf/.bun/bin/bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Provide restore payloads yielding one orphan, missing or corrupt ID in turn.",
+      "assertions": [
+        "each case rejects restore",
+        "consumer does not require extra result fields"
+      ],
+      "currentStatus": "PASS_STATIC_COMPATIBILITY_SHAPE_ONLY"
+    },
+    {
+      "id": "AC09",
+      "name": "result shape remains compatible while report orphan scope is added",
+      "command": "/Users/yusuf/.bun/bin/bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Audit a report orphan and consume result through existing local-backup predicate.",
+      "assertions": [
+        "three established arrays remain present",
+        "report ID is represented in orphanFileIds",
+        "restore rejects payload"
+      ],
+      "currentStatus": "PASS_CHARACTERIZATION_EXPECTED_REPORT_ORPHAN_GAP"
+    },
+    {
+      "id": "AC10",
+      "name": "audit is read-only for valid, corrupt and orphan report bytes",
+      "command": "/Users/yusuf/.bun/bin/bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
+      "setup": "Snapshot report object bytes before audit for all three report states.",
+      "assertions": [
+        "audit performs no deletion or rewrite",
+        "before/after object bytes match"
+      ],
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION"
+    }
+  ]
+}

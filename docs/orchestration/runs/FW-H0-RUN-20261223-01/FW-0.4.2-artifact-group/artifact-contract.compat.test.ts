@@ -1,0 +1,96 @@
+import { test } from 'bun:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { readFile as readText } from 'node:fs/promises';
+import { LocalArtifactStore } from '../../../../../src/server/artifact-store.ts';
+
+async function fixture() {
+  const root = await mkdtemp(join(tmpdir(), 'fw-artifact-contract-'));
+  const store = new LocalArtifactStore(root);
+  await store.load();
+  return { root, store, close: () => rm(root, { recursive: true, force: true }) };
+}
+const id = () => `art_${crypto.randomUUID()}`;
+const object = (root: string, kind: string, artifactId: string) => join(root, 'objects', kind, `${artifactId}.blob`);
+
+// AC01: schema-v1 manifest and metadata identity remain readable.
+test('AC01 valid source and report records retain schema-v1 identity', async () => {
+  const f = await fixture(); try {
+    const source = await f.store.putSource({ projectId: 'p', bytes: Buffer.from('source') });
+    const report = await f.store.putReport({ projectId: 'p', sourceArtifactId: source.artifactId, jobId: 'j', bytes: Buffer.from('report') });
+    const manifest = JSON.parse(await readFile(join(f.root, 'artifact-manifest-v1.json'), 'utf8'));
+    assert.equal(manifest.schemaVersion, 1); assert.equal(report.schemaVersion, 1); assert.equal(report.kind, 'report');
+    assert.equal(report.sourceArtifactId, source.artifactId); assert.equal(report.projectId, source.projectId);
+  } finally { await f.close(); }
+});
+// AC02: referenced unchanged report is clean.
+test('AC02 valid referenced report audits cleanly', async () => {
+  const f = await fixture(); try {
+    const s = await f.store.putSource({ projectId: 'p', bytes: Buffer.from('s') });
+    await f.store.putReport({ projectId: 'p', sourceArtifactId: s.artifactId, jobId: 'j', bytes: Buffer.from('r') });
+    assert.deepEqual(await f.store.audit(), { orphanFileIds: [], missingArtifactIds: [], corruptArtifactIds: [] });
+  } finally { await f.close(); }
+});
+// AC03: a missing report is classified as missing.
+test('AC03 missing referenced report is classified missing', async () => {
+  const f = await fixture(); try {
+    const s = await f.store.putSource({ projectId: 'p', bytes: Buffer.from('s') });
+    const r = await f.store.putReport({ projectId: 'p', sourceArtifactId: s.artifactId, jobId: 'j', bytes: Buffer.from('r') });
+    await unlink(object(f.root, 'report', r.artifactId));
+    const a = await f.store.audit(); assert.deepEqual(a.missingArtifactIds, [r.artifactId]); assert.deepEqual(a.corruptArtifactIds, []);
+  } finally { await f.close(); }
+});
+// AC04: tampered report is classified corrupt and bytes are retained.
+test('AC04 tampered referenced report is classified corrupt', async () => {
+  const f = await fixture(); try {
+    const s = await f.store.putSource({ projectId: 'p', bytes: Buffer.from('s') });
+    const r = await f.store.putReport({ projectId: 'p', sourceArtifactId: s.artifactId, jobId: 'j', bytes: Buffer.from('r') });
+    const p = object(f.root, 'report', r.artifactId); await writeFile(p, Buffer.from('bad'));
+    const a = await f.store.audit(); assert.deepEqual(a.corruptArtifactIds, [r.artifactId]); assert.deepEqual(await readFile(p), Buffer.from('bad'));
+  } finally { await f.close(); }
+});
+// AC05/06: source and derivative orphan classification/preservation.
+for (const kind of ['source', 'derivative']) test(`AC0${kind === 'source' ? '5' : '6'} unreferenced ${kind} object is reported and preserved`, async () => {
+  const f = await fixture(); try {
+    const artifactId = id(); const p = object(f.root, kind, artifactId); await writeFile(p, Buffer.from('orphan'));
+    const a = await f.store.audit(); assert.deepEqual(a.orphanFileIds, [artifactId]); assert.deepEqual(await readFile(p), Buffer.from('orphan'));
+  } finally { await f.close(); }
+});
+// AC07: characterization of currently unsupported report-orphan enumeration.
+test('AC07 unreferenced report object is currently omitted and preserved', async () => {
+  const f = await fixture(); try {
+    const artifactId = id(); const p = object(f.root, 'report', artifactId); await writeFile(p, Buffer.from('orphan-report'));
+    const a = await f.store.audit(); assert.deepEqual(a.orphanFileIds, []); assert.deepEqual(await readFile(p), Buffer.from('orphan-report'));
+  } finally { await f.close(); }
+});
+// AC08: verify the exact existing result shape and restore consumer predicate text; semantic restore fixture remains a separate gap.
+test('AC08 current audit shape and restore consumer array predicate are compatible', async () => {
+  const f = await fixture(); try {
+    const a = await f.store.audit(); assert.deepEqual(Object.keys(a).sort(), ['corruptArtifactIds', 'missingArtifactIds', 'orphanFileIds']);
+    const consumer = await readText(new URL('../../../../../src/server/local-backup.ts', import.meta.url), 'utf8');
+    assert.match(consumer, /audit\.missingArtifactIds\.length \|\| audit\.corruptArtifactIds\.length \|\| audit\.orphanFileIds\.length/);
+  } finally { await f.close(); }
+});
+// AC09: same-shape report orphan gap is reproduced against the current store.
+test('AC09 report orphan is not represented in existing orphanFileIds', async () => {
+  const f = await fixture(); try {
+    const artifactId = id(); await writeFile(object(f.root, 'report', artifactId), Buffer.from('orphan'));
+    const a = await f.store.audit(); assert.equal(a.orphanFileIds.includes(artifactId), false);
+  } finally { await f.close(); }
+});
+// AC10: audit has no destructive effect on report bytes.
+test('AC10 audit leaves valid, corrupt and orphan report bytes unchanged', async () => {
+  const f = await fixture(); try {
+    const s = await f.store.putSource({ projectId: 'p', bytes: Buffer.from('s') });
+    const valid = await f.store.putReport({ projectId: 'p', sourceArtifactId: s.artifactId, jobId: 'j', bytes: Buffer.from('valid') });
+    const corrupt = await f.store.putReport({ projectId: 'p', sourceArtifactId: s.artifactId, jobId: 'j', bytes: Buffer.from('before') });
+    const orphanId = id(); const orphanPath = object(f.root, 'report', orphanId); await writeFile(orphanPath, Buffer.from('orphan'));
+    await writeFile(object(f.root, 'report', corrupt.artifactId), Buffer.from('changed'));
+    const paths = [object(f.root, 'report', valid.artifactId), object(f.root, 'report', corrupt.artifactId), orphanPath];
+    const before = await Promise.all(paths.map(p => readFile(p))); await f.store.audit();
+    const after = await Promise.all(paths.map(p => readFile(p)));
+    assert.deepEqual(after.map(x => [...x]), before.map(x => [...x]));
+  } finally { await f.close(); }
+});
