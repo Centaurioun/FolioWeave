@@ -81,3 +81,25 @@ The bounded incident investigation is administratively concluded as `INVESTIGATI
 - **Independent evidence review:** Critic `01a2a316-436f-7413-91ff-5bfe71a1cec8`, turn `01a2a342-e099-7422-9e23-3261412708f5`, returned PASS after comparing the preserved matrix with the exact baseline source and tests. The Critic did not rerun the matrix.
 - **Interpretation:** The report-directory enumeration gap is reproduced as behavior. Whether orphan reports must be reported, retained, ignored, or handled elsewhere is still a contract question; do not label it a product defect or authorize deletion until the audit contract is established.
 - **Scope and disposition:** No product files changed, no dependencies installed, and no product tests were run. This does not satisfy all of FW-5.3.1's catalog exit (hash, provenance and reviewer records with tamper-negative evidence) and does not discharge its FW-0.4.2/FW-5.1.1 contract edges.
+
+## P-008 — FW-4.1.2 → FW-5.1.1 consumed contract not fingerprinted
+
+- **Symptom:** Catalog declares `C:FW-4.1.2>FW-5.1.1`, but existing source separates native inspection geometry/story envelope from QC audit taxonomy, and no paired producer/consumer receipt with a common digest and compatibility fixture was found.
+- **Evidence:** H0 read-only assessment at current baseline `ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f`, exact catalog pin from PR #73, and independent Critic PASS of the bounded assessment.
+- **Impact:** RUL-104 static taxonomy deliverable remains accepted, but RUL-105 dependency-qualified H3 acceptance cannot be closed on this edge.
+- **Disposition:** keep edge OPEN; ask Co-Owner whether to define a narrow shared artifact contract or revise the catalog edge. No implementation or waiver.
+
+## P-009 — FW-0.4.2 report-object inventory contract unresolved
+
+- **Symptom:** Existing artifact-store orphan enumeration scans source/derivative blobs; report/reviewer object ownership and a frozen compatible inventory contract are not established.
+- **Evidence:** FW-0.4.2 receipt commit `8cbd40a57a7380314584abeb6c6b16a8b59b3a3e`, FW-5.3.1 proposal and independent Critic review. Existing evidence distinguishes known-artifact byte validation from orphan enumeration and restore-payload checks.
+- **Impact:** FW-5.3.1 implementation could target the wrong store/API or duplicate the accepted QC contract.
+- **Disposition:** retain `C:FW-0.4.2>FW-5.3.1` OPEN; require exact owner/schema/digest plus consumer compatibility fixture before any product write.
+
+
+## P-010 — Ledger reconciliation requires final consistency pass
+
+- **Symptom:** Independent review found RUL-102 absent from a claimed RUL-101–113 range, stale FW-5.3.1 Critic status, and a proposal event without a final review event.
+- **Evidence:** Critic review of the ledger delta from `2069597ff6340e923ffda13fc2d14335be32fd00`.
+- **Impact:** A durable checkpoint could overstate ruling continuity or leave the current review state ambiguous.
+- **Disposition:** RUL-102 added explicitly; D-039 corrected after final proposal PASS; final proposal-review event appended. A successor review is required before push.

@@ -112,3 +112,39 @@ Run: `FW-H0-RUN-20261223-01`
 - **D-035 — Post-merge workflow:** main workflow run 51366728977 was in progress at the first post-merge retrieval. Final workflow disposition remains pending.
 - **D-036 — Hosted release verification:** main workflow run 51366728977 / job 158700742879 completed successfully after the merge; all listed typecheck, test, build and editorial browser regression steps concluded success.
 - **D-037 — Publication reconciliation:** after post-merge review, PR #75 and PR #77 bodies were corrected to match their merged statuses and the verified release; PR #74 body will be updated after the next independently reviewed ledger commit is published.
+
+## Co-Owner rulings and H0 decisions after EXCHANGE-0022
+
+- **RUL-101:** FW-0.3.2 is accepted, integrated and released.
+- **RUL-102:** New product baseline is `ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f`, tree `22e5184b7b4050c44fa3399fd584ad46e877cb4e`.
+- **RUL-103:** FW-0.4.1 read-only preflight accepted at `36c3e2b04d9f65f6da5f1dc6a9cc1fdc5cb158bf`; its HARD predecessor for FW-0.4.2 is discharged. PR #79 is not to be merged.
+- **RUL-104:** FW-5.1.1 static taxonomy/severity design deliverable accepted at original candidate `06828f3cdbef32b210d4a8a8e83569f624640b3a`.
+- **RUL-105:** Full dependency-qualified FW-5.1.1 H3 acceptance remains pending FW-0.4.2 and FW-4.1.2 consumed-contract reconciliation. No broad taxonomy redo.
+- **RUL-106–108:** Prioritize FW-0.4.2 as consumed by FW-5.3.1; assess FW-4.1.2 consumed contract read-only; prepare an implementation-ready FW-5.3.1 proposal with source/test scope and negative criteria. No product writes until dependency receipts and Critic PASS.
+- **RUL-109–110:** Prioritize FW-1.1.1 preflight and continue FW-1.1.2 authority design/threat-negative fixture work separately; no product implementation or native dispatch.
+- **RUL-111:** Maintain a rolling dependency-qualified frontier; do not waive unresolved dependencies.
+- **RUL-112:** Reconcile PR publication metadata through description updates or successor commits; do not amend/force-push reviewed commits.
+- **RUL-113:** No extra main merge, unrestricted product implementation, native InDesign, deletion, or Antigravity access.
+- **D-038 — Receipt disposition:** FW-0.4.2 and FW-1.1.1 receipts are accepted for evidence sufficiency as read-only preflight artifacts after independent Critic PASS; this does not accept their H3 exits. FW-4.1.2 is accepted as a bounded read-only assessment only. Both relevant CONTRACT gates remain open until exact paired receipts/fingerprints or Co-Owner catalog ruling.
+- **D-039 — FW-5.3.1:** Corrected proposal received independent Critic PASS; that review predicate is satisfied. Product implementation remains blocked on exact FW-0.4.2 and FW-5.1.1 contract fingerprints, paired consumer receipts, and an implementation-specific bounded authorization.
+
+
+## Co-Owner rulings and H0 decisions after EXCHANGE-0024
+
+- **RUL-114:** FW-0.4.2 preliminary artifact contract evidence is recognized; its edge remains open.
+- **RUL-115:** Individual contract-edge qualification is permitted under the pinned architecture.
+- **RUL-116:** Executable FW-0.4.2 artifact contract qualification receives immediate priority.
+- **RUL-117:** FW-4.1.2 → FW-5.1.1 remains open for complete FW-5.1.1 acceptance.
+- **RUL-118:** A narrow FW-5.1.1 dependency refinement proposal is authorized for offline artifact integrity.
+- **RUL-119:** FW-5.3.1 proposal is preliminary design evidence; implementation remains unreleased.
+- **RUL-120:** FW-1.1.1 exact preflight receipt is released for publication and direct Co-Owner review.
+- **RUL-121:** An isolated FW-1.1.2 authority design and executable threat-negative fixture package is authorized.
+- **RUL-122:** Fixture success must not be represented as production enforcement.
+- **RUL-123:** Durable publication of independently reviewed evidence is authorized.
+- **RUL-124:** Prioritize closure-producing work over repeated static assessment.
+- **RUL-125:** No additional main merge, native dispatch, unrestricted product implementation or destructive cleanup is authorized.
+- **D-040 — Artifact edge:** Execute one acceptance-ready FW-0.4.2→FW-5.3.1 contract edge package with exact immutable version/digest, paired consumer receipt, named executable compatibility cases and independent executable Critic. Do not restart source inventory or alter product code to make fixtures pass.
+- **D-041 — Dependency refinement:** Prepare a separate three-alternative proposal for FW-4.1.2→FW-5.1.1 (A qualify current layout contract subset; B qualify a narrower artifact-integrity policy interface; C revise graph). Assess actual source imports/semantic use, effects and graph implications. Preferred starting point B; no catalog edit or edge removal authorized.
+- **D-042 — FW-5.3.1:** Keep narrow remediation distinct from full H3 acceptance. Report-object coverage can be implemented independently only after applicable predicates and its exact package are accepted; full H3 still requires hash/provenance/reviewer records and tamper-negative tests.
+- **D-043 — FW-1.1.2:** Produce lifecycle design plus TN01–TN12 and positive controls, identifying production-component, proposed-design, integration and missing-enforcement classes. Isolated docs/fixtures only; no production approval/API/native writes or InDesign.
+- **D-044 — Publication:** Publish exact Critic-reviewed FW-0.4.2, FW-4.1.2, FW-5.3.1 and FW-1.1.1 evidence via dedicated branches/Draft PRs or an appropriate existing branch after exact identity verification; publication is not acceptance.

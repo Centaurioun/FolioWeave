@@ -1,6 +1,6 @@
 {
   "runId": "FW-H0-RUN-20261223-01",
-  "updatedAtUtc": "2026-12-23T15:24:34+00:00",
+  "updatedAtUtc": "2026-12-23T15:51:43+00:00",
   "state": "parallel-frontier-execution-active",
   "productBaseline": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
   "proposalReference": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
@@ -33,29 +33,43 @@
       "FW-0.3.2 controlled integration merge candidate created locally; exact candidate tree retained and actual-checkout default test gate passed 727/727",
       "FW-0.3.2 integration candidate published and verified as PR #77; main baseline unchanged and merge held",
       "PR #74 ledger body and PR #75/#76 status descriptions reconciled after EXCHANGE-0018",
-      "EXCHANGE-0020 RUL-089\u2013100 recorded; PR #77 integration-specific hosted workflow 51363246313 independently retrieved as successful",
-      "FW-MAIN-RELEASE-01 MR01\u2013MR10 satisfied; PR #77 merged via standard merge commit ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f with exact authorized tree",
+      "EXCHANGE-0020 RUL-089–100 recorded; PR #77 integration-specific hosted workflow 51363246313 independently retrieved as successful",
+      "FW-MAIN-RELEASE-01 MR01–MR10 satisfied; PR #77 merged via standard merge commit ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f with exact authorized tree",
       "GitHub marked accepted PR #75 merged when its accepted commit became reachable from main; PR #76 remains open/Draft/unmerged",
       "Post-merge main workflow 51366728977 / job 158700742879 completed success: typecheck, unit/contract/security tests, production build and editorial browser regression suite",
-      "Stale post-release PR #75 and PR #77 descriptions corrected to record actual merged status and exact release commit"
+      "Stale post-release PR #75 and PR #77 descriptions corrected to record actual merged status and exact release commit",
+      "EXCHANGE-0022 RUL-101–113 applied; current baseline and no-write limits reconciled",
+      "FW-0.4.2 artifact-group receipt committed locally and independently reviewed PASS as preliminary evidence; contract edge remains open",
+      "FW-1.1.1 approval preflight receipt committed locally and independently reviewed PASS as preflight only",
+      "FW-4.1.2 consumed-contract assessment independently reviewed PASS; FW-4.1.2→FW-5.1.1 contract edge remains open",
+      "FW-5.3.1 remediation proposal independently reviewed PASS after restore-path wording correction",
+      "EXCHANGE-0024 RUL-114–125 applied; executable edge qualification, dependency refinement, publication and FW-1.1.2 lifecycle and TN01–TN12 fixture work authorized; package not yet completed"
     ],
     "active": [
-      "complete exact FW-0.4.1 prerequisite receipt and targeted FW-5.1.1 taxonomy qualification",
-      "prepare narrow FW-5.3.1 report-object audit coverage proposal; product implementation remains separately gated",
-      "continue FW-1.1.1/.2 exact authority-chain preflight and threat-negative fixture design"
+      "FW-0.4.2 R1 executable edge qualification: freeze exact artifact contract, install dependencies only under admitted storage conditions, run named compatibility fixtures and seek executable Critic disposition",
+      "prepare FW-4.1.2→FW-5.1.1 three-alternative dependency refinement proposal; no catalog edits",
+      "prepare isolated FW-1.1.2 lifecycle design with TN01–TN12 and positive controls; no production writes or native dispatch",
+      "publish independently reviewed exact evidence and update PR #74 ledger after Critic PASS"
     ],
     "blockedOrUnsupported": [
       "FW-0.5.2 bounded operational recommendation awaits Co-Owner acceptance; Q08 partial and Q09 not qualified; canary worktree quarantined because external outstanding-operation status is unknown",
       "safe worker resource release, global cooperative pause, controller succession, and general forced cancellation are not verified",
-      "shared clone root has 385 staged deletions; state is QUARANTINED \u2014 ROOT CAUSE UNKNOWN \u2014 RECOVERY DEFERRED",
+      "shared clone root has 385 staged deletions; state is QUARANTINED — ROOT CAUSE UNKNOWN — RECOVERY DEFERRED",
       "canonical incident investigation closed administratively; prior origin remains PRIOR_REMOTE_CONFIGURATION_UNKNOWN; no restoration attempted",
-      "no other main merge, unrestricted implementation, native mutation or destructive cleanup is authorized"
+      "no other main merge, unrestricted implementation, native mutation or destructive cleanup is authorized",
+      "C:FW-0.4.2>FW-5.3.1 remains open pending exact report/manifest owner, fingerprint and compatibility receipt",
+      "C:FW-4.1.2>FW-5.1.1 remains open pending Co-Owner ruling and paired geometry/story/QC contract receipts",
+      "FW-5.1.1 dependency-qualified H3 acceptance remains pending; RUL-104 static deliverable acceptance is narrower",
+      "C:FW-0.4.2>FW-5.3.1 remains open until R1 executable contract receipt and paired same-digest consumer receipt are reviewed",
+      "C:FW-4.1.2>FW-5.1.1 remains open for complete FW-5.1.1 acceptance; only a refinement proposal is authorized",
+      "narrow FW-5.3.1 product remediation and full H3 acceptance are distinct; no product write currently authorized",
+      "FW-1.1.2 fixtures can establish only their exact class of behavior, not production enforcement"
     ],
     "next": [
-      "publish the independently reviewed post-merge release receipt and exact new baseline",
-      "complete exact FW-0.4.1 prerequisite receipt and targeted FW-5.1.1 taxonomy qualification",
-      "prepare narrow FW-5.3.1 report-object audit coverage proposal; product implementation remains separately gated",
-      "continue FW-1.1.1/.2 exact authority-chain preflight and threat-negative fixture design"
+      "FW-0.4.2 R1 executable edge qualification: freeze exact artifact contract, install dependencies only under admitted storage conditions, run named compatibility fixtures and seek executable Critic disposition",
+      "prepare FW-4.1.2→FW-5.1.1 three-alternative dependency refinement proposal; no catalog edits",
+      "prepare isolated FW-1.1.2 lifecycle design with TN01–TN12 and positive controls; no production writes or native dispatch",
+      "publish independently reviewed exact evidence and update PR #74 ledger after Critic PASS"
     ]
   },
   "resourceSnapshot": {
@@ -68,7 +82,7 @@
   },
   "productTests": "Accepted candidate d21c5f9cd6a036a6f048659b80e2a928dd6b98ac and integration candidate ec5c6adcbfc6d9bd2f024c503c303807fa0892a4 have identical tree 22e5184b7b4050c44fa3399fd584ad46e877cb4e. Actual integration checkout default test gate passed 727/727, 0 failed/0 skipped. Hosted integration workflow 51363246313 / job 158688745036 completed success with dependency install, pinned Chromium, typecheck, unit/contract/security tests, production build and editorial browser regression suite. Critic did not rerun product tests. No native InDesign was run. Post-merge main workflow 51366728977 / job 158700742879 also completed success with all listed checks.",
   "nativeHost": "not accessed",
-  "remotePublication": "PR #77 merged by standard merge commit ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f; exact authorized tree 22e5184b7b4050c44fa3399fd584ad46e877cb4e, parents baseline 843dcdb4798126bd9f04c006ac994943386138be and integration ec5c6adcbfc6d9bd2f024c503c303807fa0892a4. PR #75 automatically closed/merged through reachability; its body now records that accurately. PR #77 body now records the completed merge and workflow. Main workflow 51366728977 completed success. PR #76 remains open/Draft/unmerged. Ledger PR #74 is published at baaff0a32ba2dae3ba35ec9906e9b2d126132f72; its post-release body update remains pending.",
+  "remotePublication": "Main remains ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f. FW-0.4.2 and FW-1.1.1 receipts are local commits only; FW-4.1.2 and FW-5.3.1 documents are local uncommitted candidates. No new branch/PR publication has occurred. PR #74 metadata reconciliation remains pending.",
   "checkpoint0006IndependentReview": {
     "threadId": "01a2a31f-f516-73a3-af57-124be20bca19",
     "turnId": "01a2a31f-f5fc-7a61-ab04-a419d215ca3d",
@@ -107,7 +121,7 @@
     "repair": "EVIDENCE INVENTORY VERIFIED WITH MAPPING GAPS; H3 ACCEPTANCE WITHHELD",
     "finalDisposition": "PASS",
     "scope": "checkpoint 0005, foundation receipts, H3 receipts, H0 map, current-state, decision and event ledgers, pinned catalog, Audit Lab count/digest evidence, D1/D2 reports, test outputs, sensitive-content scan",
-    "limitations": "Critic could not directly retrieve Co-Owner EXCHANGE-0008 transcript; recorded RUL-027\u2013035 were checked",
+    "limitations": "Critic could not directly retrieve Co-Owner EXCHANGE-0008 transcript; recorded RUL-027–035 were checked",
     "intermediateFinding": "CURRENT-STATE.frontier.next retained stale Critic-review action after PASS",
     "intermediateRepair": "replaced with EXCHANGE-0009 send and Co-Owner wait actions",
     "finalReviewNote": "latest Critic follow-up confirmed the correction and found no contradiction"
