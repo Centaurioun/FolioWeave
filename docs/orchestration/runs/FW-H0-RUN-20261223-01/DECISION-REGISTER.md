@@ -103,3 +103,12 @@ Run: `FW-H0-RUN-20261223-01`
 - **RUL-100:** No other main merge, unrestricted product implementation, native mutation or destructive cleanup is authorized.
 - **D-030 — Conditional release:** execute MR01–MR10 immediately before standard merge of PR #77; stop on any failed or unverified gate. Verify resulting commit/tree/parents, PR statuses and hosted checks afterward.
 - **D-031 — Rolling frontier:** prioritize closure receipts for FW-0.4.1 and FW-5.1.1, then consumer-driven contract evidence; continue FW-5.3.1 proposal and FW-1.1.1/.2 independently.
+
+## H0 disposition after FW-MAIN-RELEASE-01
+
+- **D-032 — Release executed:** MR01–MR10 were rechecked immediately before the GitHub merge operation; all passed. PR #77 was merged with the standard merge-commit method under RUL-091. No protection bypass was used.
+- **D-033 — Baseline advancement:** the historical evidence baseline remains 843dcdb4798126bd9f04c006ac994943386138be. The current product baseline is now ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f, whose tree exactly equals the authorized tree 22e5184b7b4050c44fa3399fd584ad46e877cb4e. Its ordered parents are the previous baseline and integration commit ec5c6adcbfc6d9bd2f024c503c303807fa0892a4.
+- **D-034 — PR #75 status:** GitHub automatically marked PR #75 merged because accepted candidate d21c5f9cd6a036a6f048659b80e2a928dd6b98ac became reachable from main through PR #77. No separate merge operation was performed on PR #75.
+- **D-035 — Post-merge workflow:** main workflow run 51366728977 was in progress at the first post-merge retrieval. Final workflow disposition remains pending.
+- **D-036 — Hosted release verification:** main workflow run 51366728977 / job 158700742879 completed successfully after the merge; all listed typecheck, test, build and editorial browser regression steps concluded success.
+- **D-037 — Publication reconciliation:** after post-merge review, PR #75 and PR #77 bodies were corrected to match their merged statuses and the verified release; PR #74 body will be updated after the next independently reviewed ledger commit is published.
