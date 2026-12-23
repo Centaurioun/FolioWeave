@@ -1,0 +1,48 @@
+{
+  "policyId": "FW-5.3.1-ARTIFACT-INTEGRITY-ALTERNATIVE-B",
+  "policyVersion": "1.0.0-draft.1",
+  "policyPath": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/ALTERNATIVE-B-ARTIFACT-INTEGRITY-POLICY-v1.0.0-draft.1.json",
+  "policyBytes": 6238,
+  "policySha256": "8780d3648ba0fe9ef7bb50e6f85133f49e474b9cd6ffaf109459506920f7b576",
+  "serialization": {
+    "encoding": "UTF-8",
+    "format": "JSON",
+    "canonicalization": "exact committed bytes, two-space indentation, LF line endings, one final LF, no BOM",
+    "digestAlgorithm": "SHA-256",
+    "digestScope": "complete file bytes including final LF"
+  },
+  "generation": {
+    "branch": "fw/v2/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group",
+    "productBaseline": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
+    "generationCommit": "accea427d91b1b2d02eac293632c9ec744d8373a",
+    "generationTree": "e9332ce3057b48f17b8e8526f7b83aa36f2a76fd"
+  },
+  "authority": "EXCHANGE-0026 / RUL-127–132",
+  "state": "BOUNDED_IMPLEMENTATION_ELIGIBLE_INTEGRATION_PENDING",
+  "receiptKind": "CONSUMER",
+  "consumerTask": "FW-5.3.1",
+  "consumedPolicySha256": "8780d3648ba0fe9ef7bb50e6f85133f49e474b9cd6ffaf109459506920f7b576",
+  "exactSourceConsumptionBoundary": {
+    "allowedSourceInputs": [
+      "configured LocalArtifactStore root",
+      "artifact-manifest-v1.json parsed as schemaVersion 1 NativeArtifactMetadata records",
+      "objects/source/*.blob",
+      "objects/derivative/*.blob",
+      "objects/report/*.blob under artifact-shaped managed filenames"
+    ],
+    "allowedInterpretation": [
+      "integrity failures are existing missingArtifactIds/corruptArtifactIds arrays",
+      "orphan observations are the existing orphanFileIds array",
+      "manifest-entry sha256 and sizeBytes validate referenced bytes"
+    ],
+    "forbiddenInterpretation": [
+      "layout, geometry, story, visual, print, native proof, or editorial correctness",
+      "finding severity or priority",
+      "unmanaged paths or arbitrary recursive filesystem scan"
+    ],
+    "resultShape": "Exactly existing orphanFileIds, missingArtifactIds, corruptArtifactIds arrays; report orphan IDs extend orphanFileIds only.",
+    "restoreGate": "Preserve restore rejection if any existing array is nonempty."
+  },
+  "integrationState": "PENDING until AC08 desired behavior and full executable restore-compatibility gate pass plus independent Critic review.",
+  "broaderDependency": "Does not discharge or close C:FW-4.1.2>FW-5.1.1 for full QC taxonomy."
+}

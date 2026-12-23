@@ -1,0 +1,30 @@
+{
+  "contractId": "C:FW-0.4.2>FW-5.3.1",
+  "contractVersion": "1.0.0-draft.2",
+  "contractPath": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/C-FW-0.4.2-FW-5.3.1-v1.0.0-draft.2.json",
+  "contractBytes": 14433,
+  "contractSha256": "646d49943c18b1a2524ce167ce6caf335d87b94a2105496ab9cb3b3ed90e00ce",
+  "serialization": {
+    "encoding": "UTF-8",
+    "format": "JSON",
+    "canonicalization": "exact committed bytes, two-space indentation, LF line endings, one final LF, no BOM",
+    "digestAlgorithm": "SHA-256",
+    "digestScope": "complete file bytes including final LF"
+  },
+  "generation": {
+    "branch": "fw/v2/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group",
+    "productBaseline": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
+    "generationCommit": "accea427d91b1b2d02eac293632c9ec744d8373a",
+    "generationTree": "e9332ce3057b48f17b8e8526f7b83aa36f2a76fd"
+  },
+  "authority": "EXCHANGE-0026 / RUL-127–132",
+  "state": "BOUNDED_IMPLEMENTATION_ELIGIBLE_INTEGRATION_PENDING",
+  "receiptKind": "CONSUMER",
+  "consumerTask": "FW-5.3.1",
+  "consumedContractSha256": "646d49943c18b1a2524ce167ce6caf335d87b94a2105496ab9cb3b3ed90e00ce",
+  "consumerDisposition": "Bounded implementation eligible; integration and acceptance pending.",
+  "sourceConsumptionBoundary": "Consume only artifact identity, manifest references, managed object existence/safety and bytes vs per-entry sha256/size. Do not interpret this policy as geometry/story/layout/native/visual/print/editorial correctness.",
+  "compatibilityBoundary": "Retain the current three result arrays. Report orphan IDs go into orphanFileIds; existing restore rejects nonempty orphanFileIds, missingArtifactIds or corruptArtifactIds. No new severity enum or top-level audit-result field.",
+  "failedCurrentPredicate": "Current source omits report files from orphan enumeration; AC08 characterizes this failure. AC09 consumer evidence remains static only.",
+  "integrationGate": "Executable desired AC08 and full restore compatibility evidence, exact same-digest receipts, and independent Critic acceptance required before integration."
+}

@@ -1,0 +1,28 @@
+{
+  "contractId": "C:FW-0.4.2>FW-5.3.1",
+  "contractVersion": "1.0.0-draft.2",
+  "contractPath": "docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/C-FW-0.4.2-FW-5.3.1-v1.0.0-draft.2.json",
+  "contractBytes": 14433,
+  "contractSha256": "646d49943c18b1a2524ce167ce6caf335d87b94a2105496ab9cb3b3ed90e00ce",
+  "serialization": {
+    "encoding": "UTF-8",
+    "format": "JSON",
+    "canonicalization": "exact committed bytes, two-space indentation, LF line endings, one final LF, no BOM",
+    "digestAlgorithm": "SHA-256",
+    "digestScope": "complete file bytes including final LF"
+  },
+  "generation": {
+    "branch": "fw/v2/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group",
+    "productBaseline": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
+    "generationCommit": "accea427d91b1b2d02eac293632c9ec744d8373a",
+    "generationTree": "e9332ce3057b48f17b8e8526f7b83aa36f2a76fd"
+  },
+  "authority": "EXCHANGE-0026 / RUL-127–132",
+  "state": "BOUNDED_IMPLEMENTATION_ELIGIBLE_INTEGRATION_PENDING",
+  "receiptKind": "PRODUCER",
+  "producerTask": "FW-0.4.2",
+  "publishedContractSha256": "646d49943c18b1a2524ce167ce6caf335d87b94a2105496ab9cb3b3ed90e00ce",
+  "producerDisposition": "Contract versioned and bound; independent Critic review pending; no product implementation authorization is asserted by this receipt.",
+  "casesIncluded": "Stable AC01–AC10 preserved without ID reuse; AC11–AC15 added for invalid metadata, unsupported versions, manifest-entry digest mismatch, deterministic enumeration and manifest immutability.",
+  "implementationBoundary": "Permits only bounded FW-5.3.1 work under this digest; integration remains pending."
+}
