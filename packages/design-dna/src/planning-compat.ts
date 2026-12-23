@@ -65,6 +65,10 @@ export interface OfflinePlanningLibraryProjection {
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
+const UncalibratedBundleArchetypeSchema = ProvenanceRichLayoutArchetypeSchema.extend({
+  calibratedNativeMeasurement: z.literal(false).optional(),
+});
+
 export const DesignDnaConstraintBundleBodySchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
   bundleId: z.string().min(1),
@@ -74,7 +78,7 @@ export const DesignDnaConstraintBundleBodySchema = z.object({
   calibrationStatus: DesignDnaCalibrationStatusSchema,
   calibratedNativeMeasurement: z.literal(false),
   sourceCorpusHashes: z.array(z.string().regex(SHA256_HEX_RE)).min(1),
-  archetypes: z.array(ProvenanceRichLayoutArchetypeSchema),
+  archetypes: z.array(UncalibratedBundleArchetypeSchema),
   rules: z.array(SynthesizedDesignRuleSchema),
   roleStyleMappings: z.array(IssueCompositionRoleStyleMappingSchema).default([]),
   heldOutCalibrationEvidence: DesignDnaHeldOutCalibrationEvidenceSchema.optional(),
@@ -224,7 +228,7 @@ export function buildDesignDnaConstraintBundle(
     (params.corpusOrigin === 'synthetic' ? 'synthetic-output' : 'local-analysis');
 
   const admittedHashes: string[] = [];
-  if (params.corpusEntries) {
+  if (params.corpusEntries !== undefined) {
     for (const rawEntry of params.corpusEntries) {
       const admitted = assertAdmittedDesignDnaCorpusSource(rawEntry, {
         targetEraId: params.designEraId,
@@ -239,6 +243,31 @@ export function buildDesignDnaConstraintBundle(
         );
       }
       admittedHashes.push(admitted.entry.sourceSha256.toLowerCase());
+    }
+
+    const admittedHashSet = new Set(admittedHashes);
+    for (const arch of params.archetypes) {
+      const hash = arch.provenance.sourceSha256.toLowerCase();
+      if (!admittedHashSet.has(hash)) {
+        throw new Error(
+          `CORPUS_ADMISSION_DENIED [UNADMITTED_SOURCE_HASH]: Archetype "${arch.archetypeId}" references sourceSha256 "${arch.provenance.sourceSha256}" which is not present in admitted corpusEntries.`
+        );
+      }
+    }
+    for (const rule of params.rules) {
+      const hash = rule.provenance.sourceSha256.toLowerCase();
+      if (!admittedHashSet.has(hash)) {
+        throw new Error(
+          `CORPUS_ADMISSION_DENIED [UNADMITTED_SOURCE_HASH]: Rule "${rule.ruleId}" references sourceSha256 "${rule.provenance.sourceSha256}" which is not present in admitted corpusEntries.`
+        );
+      }
+    }
+    for (const declaredHash of params.sourceCorpusHashes ?? []) {
+      if (!admittedHashSet.has(declaredHash.toLowerCase())) {
+        throw new Error(
+          `CORPUS_ADMISSION_DENIED [UNADMITTED_SOURCE_HASH]: sourceCorpusHashes entry "${declaredHash}" is not present in admitted corpusEntries.`
+        );
+      }
     }
   }
 

@@ -440,6 +440,7 @@ export function assertNoPrivateCorpusLeakageToSyntheticOutput(
     referencedSourceHashes?: ReadonlyArray<string>;
   } = {}
 ): void {
+  const admittedEntries: DesignDnaCorpusEntry[] = [];
   for (const entry of syntheticSourceEntries) {
     const result = admitDesignDnaCorpusSource(entry, { targetUsage: 'synthetic-output' });
     if (!result.admitted) {
@@ -447,9 +448,10 @@ export function assertNoPrivateCorpusLeakageToSyntheticOutput(
         `PRIVATE_CORPUS_SYNTHETIC_LEAKAGE_PREVENTED [${result.reasons.join(', ')}]: ${result.messages.join(' | ')}`
       );
     }
+    admittedEntries.push(result.entry);
   }
 
-  if (options.privateCorpusRegistry && options.referencedSourceHashes) {
+  if (options.privateCorpusRegistry) {
     const blockedHashes = new Set(
       options.privateCorpusRegistry
         .filter(
@@ -462,11 +464,21 @@ export function assertNoPrivateCorpusLeakageToSyntheticOutput(
         .map((entry) => entry.sourceSha256.toLowerCase())
     );
 
-    for (const hash of options.referencedSourceHashes) {
-      if (blockedHashes.has(hash.toLowerCase())) {
+    for (const entry of admittedEntries) {
+      if (blockedHashes.has(entry.sourceSha256.toLowerCase())) {
         throw new Error(
-          `PRIVATE_CORPUS_SYNTHETIC_LEAKAGE_PREVENTED: Referenced sourceSha256 "${hash}" belongs to a non-redistributable private corpus entry.`
+          `PRIVATE_CORPUS_SYNTHETIC_LEAKAGE_PREVENTED: Synthetic source entry "${entry.entryId}" references sourceSha256 "${entry.sourceSha256}" belonging to a non-redistributable private corpus entry.`
         );
+      }
+    }
+
+    if (options.referencedSourceHashes) {
+      for (const hash of options.referencedSourceHashes) {
+        if (blockedHashes.has(hash.toLowerCase())) {
+          throw new Error(
+            `PRIVATE_CORPUS_SYNTHETIC_LEAKAGE_PREVENTED: Referenced sourceSha256 "${hash}" belongs to a non-redistributable private corpus entry.`
+          );
+        }
       }
     }
   }

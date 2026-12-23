@@ -1,7 +1,7 @@
 # FW-3.1.1 / FW-3.1.2 / FW-3.2.1 / FW-3.3.1 — Design DNA Corpus Consent, Lineage, Era Isolation & Constraint Representation
 
-**Scope:** Milestone D (`FW-3.1.1`, `FW-3.1.2`, `FW-3.2.1`, `FW-3.3.1`)  
-**Upstream Contract Edges:** `C:FW-0.4.2>FW-3.1.1`, `C:FW-0.4.2>FW-3.1.2`, `C:FW-0.4.2>FW-3.3.1` (addresses GAP-09 and GAP-10 within `@folioweave/design-dna`)  
+**Scope:** Milestone D (`FW-3.1.1`, `FW-3.1.2`, `FW-3.2.1`, `FW-3.3.1`)
+**Upstream Contract Edges:** `C:FW-0.4.2>FW-3.1.1`, `C:FW-0.4.2>FW-3.1.2`, `C:FW-0.4.2>FW-3.3.1` (addresses GAP-09 and GAP-10 within `@folioweave/design-dna`)
 **Implementing Surfaces:**
 - `packages/design-dna/src/corpus/admission.ts` (`DesignDnaCorpusEntrySchema`, `DesignDnaCorpusManifestSchema`, `admitDesignDnaCorpusSource`, `assertAdmittedDesignDnaCorpusSource`, `admitDesignDnaCorpusManifest`, `assertNoPrivateCorpusLeakageToSyntheticOutput`)
 - `packages/design-dna/src/canonical.ts` & `packages/design-dna/src/determinism.ts` (`canonicalizeDesignDnaValue`, `computeDesignDnaSha256`, `extractDeterministicDesignDnaGrammar`)

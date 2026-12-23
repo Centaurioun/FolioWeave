@@ -314,6 +314,18 @@ test('FW-3.1.1/3.1.2 negative: fails closed on missing/invalid SHA-256, missing/
     /PRIVATE_CORPUS_SYNTHETIC_LEAKAGE_PREVENTED/
   );
 
+  // Runtime synthetic leakage guard checks admittedEntries even when referencedSourceHashes is omitted
+  assert.throws(
+    () =>
+      assertNoPrivateCorpusLeakageToSyntheticOutput(
+        [makeSyntheticCorpusEntry({ sourceSha256: priv.sourceSha256 })],
+        {
+          privateCorpusRegistry: [priv],
+        }
+      ),
+    /PRIVATE_CORPUS_SYNTHETIC_LEAKAGE_PREVENTED/
+  );
+
   // Manifest rejects duplicate chronology order in the same publication
   const manifestRes = admitDesignDnaCorpusManifest(
     [
@@ -935,5 +947,60 @@ test('FW-3.3.1: DesignDnaConstraintBundle validates calibration labeling, tamper
       roleStyleMappings: [{ role: 'body' }],
     }).valid,
     false
+  );
+
+  // 11. When corpusEntries is provided, archetype, rule, and sourceCorpusHashes must match admitted entries
+  assert.throws(
+    () =>
+      buildDesignDnaConstraintBundle({
+        bundleId: 'bad-empty-corpus-entries',
+        designEraId: 'era-synth-2026',
+        publicationName: 'FolioWeave Synthetic',
+        corpusOrigin: 'synthetic',
+        archetypes: snap.archetypes,
+        rules: snap.rules,
+        corpusEntries: [],
+      }),
+    /CORPUS_ADMISSION_DENIED \[UNADMITTED_SOURCE_HASH\]/
+  );
+  assert.throws(
+    () =>
+      buildDesignDnaConstraintBundle({
+        bundleId: 'bad-undeclared-corpus-hash',
+        designEraId: 'era-synth-2026',
+        publicationName: 'FolioWeave Synthetic',
+        corpusOrigin: 'synthetic',
+        archetypes: snap.archetypes,
+        rules: snap.rules,
+        corpusEntries: [synthEntry],
+        sourceCorpusHashes: ['f'.repeat(64)],
+      }),
+    /CORPUS_ADMISSION_DENIED \[UNADMITTED_SOURCE_HASH\]/
+  );
+  const unadmittedRule: SynthesizedDesignRule = {
+    ruleId: 'rule-unadmitted-hash',
+    designEraId: 'era-synth-2026',
+    category: 'typography',
+    title: 'Unadmitted Hash Rule',
+    rationale: 'Regression test for admitted corpus hash check on rules',
+    enforcement: 'soft',
+    predicate: { metricName: 'bodyLeadingPt', operator: 'equals', expectedValue: 14, unit: 'pt' },
+    provenance: { ...synthBundle.archetypes[0].provenance, sourceSha256: 'e'.repeat(64) },
+    supportCount: 1,
+    confidenceAvailability: 'uncalibrated',
+    status: 'inferred-candidate',
+  };
+  assert.throws(
+    () =>
+      buildDesignDnaConstraintBundle({
+        bundleId: 'bad-rule-unadmitted-hash',
+        designEraId: 'era-synth-2026',
+        publicationName: 'FolioWeave Synthetic',
+        corpusOrigin: 'synthetic',
+        archetypes: snap.archetypes,
+        rules: [unadmittedRule],
+        corpusEntries: [synthEntry],
+      }),
+    /CORPUS_ADMISSION_DENIED \[UNADMITTED_SOURCE_HASH\]/
   );
 });
