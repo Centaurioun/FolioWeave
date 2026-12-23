@@ -1,9 +1,12 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { copyFile, lstat, mkdir, open, readFile, realpath, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, open, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import type { SemanticDocumentContext } from '../../contracts/src/index.ts';
+import {
+  canonicalizeUtf8NfcJson,
+  type SemanticDocumentContext,
+} from '../../contracts/src/index.ts';
 import {
   createOsascriptAppleEventRunner,
   DEFAULT_HOST_RUNTIME_JSX_PATH,
@@ -42,9 +45,48 @@ import {
   type NativeDocxPlacementReceipt,
 } from './story-placement-service.ts';
 
+export interface AdmissionClaimBinding {
+  readonly claimId: string;
+  readonly jobId: string;
+  readonly approvalId: string;
+  readonly actorId: string;
+  readonly operationId: string;
+  readonly requestDigest: string;
+  readonly bindingDigest: string;
+  readonly operationDigest: string;
+  readonly resolvedTargetDigest: string;
+  readonly sourceArtifactId: string;
+  readonly sourceSha256: string;
+  readonly documentFingerprint: string;
+  readonly targetStoryId: string;
+  readonly expectedVersion: number;
+  readonly planVersion: number;
+  readonly outputScope: string;
+  readonly state: 'job_admitted';
+}
+
+export interface AdmissionClaimVerificationContext {
+  readonly jobId: string;
+  readonly actorId: string;
+  readonly operationId: string;
+  readonly sourceDocxSha256: string;
+  readonly templateInddSha256: string | null;
+  readonly documentFingerprint: string;
+  readonly targetStoryId: string;
+  readonly expectedVersion: number;
+  readonly planVersion: number;
+  readonly outputScope: string;
+}
+
+export type AdmissionClaimVerifier = (
+  binding: AdmissionClaimBinding,
+  context: AdmissionClaimVerificationContext,
+) => Promise<void> | void;
+
 export interface NativePublishingEngineOptions {
   readonly workspaceRoot?: string;
   readonly outputDir?: string;
+  readonly authorizedOutputRoot?: string;
   readonly runId?: string;
   readonly hostRuntimeJsxPath?: string;
   readonly runner?: AppleEventScriptRunner;
@@ -52,6 +94,8 @@ export interface NativePublishingEngineOptions {
   readonly timeoutMs?: number;
   readonly durableLockOptions?: DurableHostLockOptions;
   readonly recoveryStore?: DurableRecoveryStore;
+  readonly admissionClaimVerifier?: AdmissionClaimVerifier;
+  readonly verifyReopen?: boolean;
 }
 
 export interface NativePublishingRequest {
@@ -65,37 +109,137 @@ export interface NativePublishingRequest {
   readonly templateInddPath?: string;
   readonly approvedOperationId?: string;
   readonly approval?: NativePublishingApproval;
+  readonly admissionClaim?: AdmissionClaimBinding;
   readonly options?: NativePublishingEngineOptions;
 }
 
+export const MAX_APPROVAL_LIFETIME_MS = 15 * 60_000;
+const SAFE_RUN_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
 export interface NativePublishingApproval {
+  readonly jobId: string;
+  readonly actorId: string;
   readonly operationId: string;
+  readonly operation: string;
+  readonly sourceDocxSha256: string;
+  readonly templateInddSha256: string | null;
   readonly documentFingerprint: string;
   readonly targetStoryId: string;
   readonly expectedVersion: number;
   readonly planVersion: number;
+  readonly outputScope: string;
   readonly approvedAt: string;
+  readonly expiresAt: string;
   readonly signature: string;
 }
 
 function approvalScope(approval: Omit<NativePublishingApproval, 'signature'>): string {
-  return JSON.stringify({ operationId: approval.operationId, documentFingerprint: approval.documentFingerprint,
-    targetStoryId: approval.targetStoryId, expectedVersion: approval.expectedVersion,
-    planVersion: approval.planVersion, approvedAt: approval.approvedAt });
+  return canonicalizeUtf8NfcJson({
+    jobId: approval.jobId,
+    actorId: approval.actorId,
+    operationId: approval.operationId,
+    operation: approval.operation,
+    sourceDocxSha256: approval.sourceDocxSha256,
+    templateInddSha256: approval.templateInddSha256,
+    documentFingerprint: approval.documentFingerprint,
+    targetStoryId: approval.targetStoryId,
+    expectedVersion: approval.expectedVersion,
+    planVersion: approval.planVersion,
+    outputScope: approval.outputScope,
+    approvedAt: approval.approvedAt,
+    expiresAt: approval.expiresAt,
+  });
 }
 
-function verifyNativePublishingApproval(approval: NativePublishingApproval | undefined, request: NativePublishingRequest): boolean {
+function verifyNativePublishingApproval(
+  approval: NativePublishingApproval | undefined,
+  request: NativePublishingRequest,
+  sourceDocxSha256: string,
+  templateInddSha256: string | null,
+  outputScope: string,
+): boolean {
   const key = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
   if (!key || !approval) return false;
   const fingerprint = request.expectedDocumentFingerprint ?? request.semanticContext.fingerprint;
-  if (approval.operationId !== request.approvedOperationId || approval.documentFingerprint !== fingerprint ||
-      approval.targetStoryId !== request.targetStoryId || approval.expectedVersion !== request.expectedVersion ||
-      approval.planVersion !== request.currentPlanVersion) return false;
-  const approvedAt = Date.parse(approval.approvedAt);
-  if (!Number.isFinite(approvedAt) || approvedAt > Date.now() || Date.now() - approvedAt > 15 * 60_000) return false;
-  const expected = Buffer.from(createHmac('sha256', key).update(approvalScope(approval)).digest('hex'), 'hex');
+  if (
+    approval.jobId !== request.jobId ||
+    typeof approval.actorId !== 'string' ||
+    approval.actorId.trim().length === 0 ||
+    approval.operationId !== request.approvedOperationId ||
+    approval.operation !== 'native-publish' ||
+    approval.sourceDocxSha256 !== sourceDocxSha256 ||
+    approval.templateInddSha256 !== templateInddSha256 ||
+    approval.documentFingerprint !== fingerprint ||
+    approval.targetStoryId !== request.targetStoryId ||
+    approval.expectedVersion !== request.expectedVersion ||
+    approval.planVersion !== request.currentPlanVersion ||
+    approval.outputScope !== outputScope
+  ) {
+    return false;
+  }
+  const approvedAtMs = Date.parse(approval.approvedAt);
+  const expiresAtMs = Date.parse(approval.expiresAt);
+  const nowMs = Date.now();
+  if (
+    !Number.isFinite(approvedAtMs) ||
+    !Number.isFinite(expiresAtMs) ||
+    expiresAtMs <= approvedAtMs ||
+    expiresAtMs - approvedAtMs > MAX_APPROVAL_LIFETIME_MS ||
+    nowMs < approvedAtMs ||
+    nowMs >= expiresAtMs
+  ) {
+    return false;
+  }
+  if (typeof approval.signature !== 'string' || !/^[0-9a-f]{64}$/i.test(approval.signature)) {
+    return false;
+  }
+  let payload: string;
+  try {
+    payload = approvalScope(approval);
+  } catch {
+    return false;
+  }
+  const expected = Buffer.from(createHmac('sha256', key).update(payload).digest('hex'), 'hex');
   const supplied = Buffer.from(approval.signature, 'hex');
   return supplied.length === expected.length && timingSafeEqual(supplied, expected);
+}
+
+async function verifyAdmissionClaimBinding(
+  binding: AdmissionClaimBinding | undefined,
+  verifier: AdmissionClaimVerifier | undefined,
+  context: AdmissionClaimVerificationContext,
+): Promise<void> {
+  if (!binding || !verifier) {
+    throw new Error(
+      'ERR_ADMISSION_CLAIM_REQUIRED: live native execution requires a verified server-issued AdmissionClaimBinding and verifier',
+    );
+  }
+  if (
+    binding.state !== 'job_admitted' ||
+    !binding.claimId ||
+    !binding.approvalId ||
+    !binding.requestDigest ||
+    !binding.bindingDigest ||
+    !binding.operationDigest ||
+    !binding.resolvedTargetDigest ||
+    !binding.sourceArtifactId
+  ) {
+    throw new Error('ERR_ADMISSION_CLAIM_MISMATCH: admission claim is missing required digest fields or is not in job_admitted state');
+  }
+  if (
+    binding.jobId !== context.jobId ||
+    binding.actorId !== context.actorId ||
+    binding.operationId !== context.operationId ||
+    binding.sourceSha256 !== context.sourceDocxSha256 ||
+    binding.documentFingerprint !== context.documentFingerprint ||
+    binding.targetStoryId !== context.targetStoryId ||
+    binding.expectedVersion !== context.expectedVersion ||
+    binding.planVersion !== context.planVersion ||
+    binding.outputScope !== context.outputScope
+  ) {
+    throw new Error('ERR_ADMISSION_CLAIM_MISMATCH: admission claim binding does not match invocation scope');
+  }
+  await verifier(binding, context);
 }
 
 export interface NativePublishingEngineReceipt {
@@ -127,6 +271,7 @@ export interface NativePublishingEngineReceipt {
     readonly sha256: string;
     readonly sizeBytes: number;
     readonly saved: boolean;
+    readonly reopenVerified: boolean;
   };
   readonly pdfProof: {
     readonly path: string;
@@ -154,36 +299,182 @@ export interface NativePublishingEngineReceipt {
   readonly capturedAt: string;
 }
 
-async function claimDurableNativeInvocation(jobId: string, operationId: string, requestDigest: string): Promise<void> {
-  const lockDirectoryPath = path.dirname(resolveMachineWideLockFilePath());
-  await mkdir(lockDirectoryPath, { recursive: true, mode: 0o700 });
-  const claimsDirectoryPath = path.join(lockDirectoryPath, 'native-job-claims');
-  await mkdir(claimsDirectoryPath, { recursive: true, mode: 0o700 });
-  const claimsDirectory = await lstat(claimsDirectoryPath);
-  if (!claimsDirectory.isDirectory() || claimsDirectory.isSymbolicLink() || (claimsDirectory.mode & 0o077) !== 0) {
-    throw new Error('NATIVE_JOB_CLAIM_STORE_UNSAFE: claims directory must be private and non-symlink');
+function assertValidRunId(runId: string): void {
+  if (
+    typeof runId !== 'string' ||
+    !SAFE_RUN_ID_REGEX.test(runId) ||
+    runId.includes('..')
+  ) {
+    throw new Error(
+      `PUBLISHING_RUN_ID_INVALID: runId must match ${SAFE_RUN_ID_REGEX.source} and contain no traversal or separator characters`,
+    );
+  }
+}
+
+async function assertPrivateNonSymlinkDirectory(dirPath: string, errorCode: string): Promise<void> {
+  const st = await lstat(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`${errorCode}: directory must exist, be a real directory, and not be a symlink (${dirPath})`);
+  }
+  const currentUid = typeof process.getuid === 'function' ? process.getuid() : null;
+  if (currentUid !== null && st.uid !== currentUid) {
+    throw new Error(`${errorCode}: directory must be owned by the current user (${dirPath})`);
+  }
+  if ((st.mode & 0o077) !== 0) {
+    throw new Error(`${errorCode}: directory permissions must not allow group/other access (${dirPath})`);
+  }
+}
+
+async function isAllowedSystemDirSymlink(candidatePath: string, uid: number): Promise<boolean> {
+  if (process.platform !== 'darwin') return false;
+  const expectedTarget =
+    candidatePath === '/tmp' ? '/private/tmp' :
+    candidatePath === '/var' ? '/private/var' :
+    null;
+  if (!expectedTarget) return false;
+  if (typeof process.getuid === 'function' && uid !== 0) return false;
+  const resolved = await realpath(candidatePath).catch(() => null);
+  return resolved === expectedTarget;
+}
+
+async function assertNoSymlinkAncestors(dirPath: string, errorCode: string): Promise<void> {
+  const resolved = path.resolve(dirPath);
+  const { root } = path.parse(resolved);
+  const relative = path.relative(root, resolved);
+  if (!relative) return;
+  let current = root;
+  for (const segment of relative.split(path.sep)) {
+    current = path.join(current, segment);
+    const st = await lstat(current).catch((err: NodeJS.ErrnoException) => {
+      if (err?.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (!st) break;
+    if (st.isSymbolicLink() && !(await isAllowedSystemDirSymlink(current, st.uid))) {
+      throw new Error(`${errorCode}: symlink ancestor is forbidden (${current})`);
+    }
+  }
+}
+
+async function resolveConfinedOutputPath(
+  workspaceRoot: string,
+  outputDir: string | undefined,
+  runId: string,
+  authorizedOutputRoot?: string,
+): Promise<{ canonicalAuthorizedRoot: string; targetDir: string; rel: string; usingDefaultPublishingRoot: boolean }> {
+  assertValidRunId(runId);
+  const resolvedWorkspace = await realpath(path.resolve(workspaceRoot));
+  let canonicalAuthorizedRoot: string;
+  let usingDefaultPublishingRoot = false;
+  if (authorizedOutputRoot) {
+    const resolvedAuth = path.resolve(authorizedOutputRoot);
+    const existingAuth = await lstat(resolvedAuth).catch((err: NodeJS.ErrnoException) => {
+      if (err?.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (existingAuth) {
+      await assertPrivateNonSymlinkDirectory(resolvedAuth, 'PUBLISHING_DIR_UNSAFE');
+    }
+    canonicalAuthorizedRoot = existingAuth ? await realpath(resolvedAuth) : resolvedAuth;
+  } else {
+    usingDefaultPublishingRoot = true;
+    canonicalAuthorizedRoot = path.join(resolvedWorkspace, '.local', 'artifacts', 'publishing');
   }
 
-  for (const [claimType, claimValue] of [['job', jobId], ['approval', operationId]] as const) {
-    const claimPath = path.join(claimsDirectoryPath, `${claimType}-${createHash('sha256').update(claimValue).digest('hex')}.json`);
-    let handle: Awaited<ReturnType<typeof open>>;
+  const targetDir = outputDir
+    ? path.resolve(outputDir)
+    : path.join(canonicalAuthorizedRoot, runId);
+  const rel = path.relative(canonicalAuthorizedRoot, targetDir);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(
+      `PUBLISHING_DIR_OUT_OF_BOUNDS: target output directory (${targetDir}) must be strictly inside authorized publishing root (${canonicalAuthorizedRoot})`,
+    );
+  }
+  return { canonicalAuthorizedRoot, targetDir, rel, usingDefaultPublishingRoot };
+}
+
+async function rollbackCreatedClaims(
+  createdClaims: ReadonlyArray<{ claimPath: string; dev: number; ino: number; requestDigest: string }>,
+): Promise<void> {
+  for (let i = createdClaims.length - 1; i >= 0; i -= 1) {
+    const entry = createdClaims[i];
     try {
-      handle = await open(claimPath,
-        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') {
-        throw new Error(`NATIVE_JOB_REPLAY_REFUSED: durable ${claimType} claim already exists`);
+      const lst = await lstat(entry.claimPath);
+      if (
+        lst.isSymbolicLink() ||
+        !lst.isFile() ||
+        Number(lst.dev) !== entry.dev ||
+        Number(lst.ino) !== entry.ino ||
+        lst.nlink !== 1
+      ) {
+        continue;
       }
-      throw error;
+      const fh = await open(entry.claimPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      try {
+        const fst = await fh.stat();
+        if (Number(fst.dev) !== entry.dev || Number(fst.ino) !== entry.ino || fst.nlink !== 1) {
+          continue;
+        }
+        const raw = await fh.readFile('utf8');
+        const parsed = JSON.parse(raw) as { requestDigest?: unknown };
+        if (parsed.requestDigest !== entry.requestDigest) {
+          continue;
+        }
+      } finally {
+        await fh.close();
+      }
+      await unlink(entry.claimPath);
+    } catch {
+      // Never mask the original claim failure with a best-effort rollback error.
     }
-    try {
-      await handle.writeFile(`${JSON.stringify({ claimType, claimValue, requestDigest, claimedAt: new Date().toISOString() })}\n`, 'utf8');
-      await handle.sync();
-    } finally {
-      await handle.close();
+  }
+}
+
+async function claimDurableNativeInvocation(jobId: string, operationId: string, requestDigest: string): Promise<void> {
+  const lockDirectoryPath = path.dirname(resolveMachineWideLockFilePath());
+  await assertNoSymlinkAncestors(lockDirectoryPath, 'NATIVE_JOB_CLAIM_STORE_UNSAFE');
+  await mkdir(lockDirectoryPath, { recursive: true, mode: 0o700 });
+  await assertPrivateNonSymlinkDirectory(lockDirectoryPath, 'NATIVE_JOB_CLAIM_STORE_UNSAFE');
+
+  const claimsDirectoryPath = path.join(lockDirectoryPath, 'native-job-claims');
+  await mkdir(claimsDirectoryPath, { recursive: true, mode: 0o700 });
+  await assertPrivateNonSymlinkDirectory(claimsDirectoryPath, 'NATIVE_JOB_CLAIM_STORE_UNSAFE');
+
+  const createdClaims: Array<{ claimPath: string; dev: number; ino: number; requestDigest: string }> = [];
+  try {
+    for (const [claimType, claimValue] of [['job', jobId], ['approval', operationId]] as const) {
+      const claimPath = path.join(claimsDirectoryPath, `${claimType}-${createHash('sha256').update(claimValue).digest('hex')}.json`);
+      let handle: Awaited<ReturnType<typeof open>>;
+      try {
+        handle = await open(claimPath,
+          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') {
+          throw new Error(`NATIVE_JOB_REPLAY_REFUSED: durable ${claimType} claim already exists`);
+        }
+        throw error;
+      }
+      try {
+        await handle.writeFile(`${JSON.stringify({ claimType, claimValue, requestDigest, claimedAt: new Date().toISOString() })}\n`, 'utf8');
+        await handle.sync();
+        const st = await handle.stat();
+        createdClaims.push({
+          claimPath,
+          dev: Number(st.dev),
+          ino: Number(st.ino),
+          requestDigest,
+        });
+      } finally {
+        await handle.close();
+      }
+      const directory = await open(claimsDirectoryPath, fsConstants.O_RDONLY);
+      try { await directory.sync(); } finally { await directory.close(); }
     }
-    const directory = await open(claimsDirectoryPath, fsConstants.O_RDONLY);
-    try { await directory.sync(); } finally { await directory.close(); }
+  } catch (error) {
+    if (createdClaims.length > 0) {
+      await rollbackCreatedClaims(createdClaims);
+    }
+    throw error;
   }
 }
 
@@ -191,35 +482,108 @@ export async function ensureSafePublishingDirectory(
   workspaceRoot: string,
   outputDir?: string,
   runId?: string,
+  authorizedOutputRoot?: string,
 ): Promise<string> {
+  const effectiveRunId = runId ?? `publish-${Date.now().toString(16)}-${randomUUID().slice(0, 8)}`;
+  const { canonicalAuthorizedRoot, targetDir, rel, usingDefaultPublishingRoot } = await resolveConfinedOutputPath(
+    workspaceRoot,
+    outputDir,
+    effectiveRunId,
+    authorizedOutputRoot,
+  );
+
   const resolvedRoot = await realpath(path.resolve(workspaceRoot));
-  const publishingRoot = path.join(resolvedRoot, '.local', 'artifacts', 'publishing');
-  const ancestors = [
-    path.join(resolvedRoot, '.local'),
-    path.join(resolvedRoot, '.local', 'artifacts'),
-    publishingRoot,
-  ];
-  for (const dir of ancestors) {
-    await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (usingDefaultPublishingRoot) {
+    const ancestors = [
+      path.join(resolvedRoot, '.local'),
+      path.join(resolvedRoot, '.local', 'artifacts'),
+      canonicalAuthorizedRoot,
+    ];
+    for (const dir of ancestors) {
+      await mkdir(dir, { mode: 0o700 }).catch((err: NodeJS.ErrnoException) => {
+        if (err?.code !== 'EEXIST') throw err;
+      });
+      await assertPrivateNonSymlinkDirectory(dir, 'PUBLISHING_DIR_UNSAFE');
+    }
+  } else {
+    await mkdir(canonicalAuthorizedRoot, { mode: 0o700 }).catch((err: NodeJS.ErrnoException) => {
+      if (err?.code !== 'EEXIST') throw err;
+    });
+    await assertPrivateNonSymlinkDirectory(canonicalAuthorizedRoot, 'PUBLISHING_DIR_UNSAFE');
   }
 
-  const effectiveRunId = runId ?? `publish-${Date.now().toString(16)}-${randomUUID().slice(0, 8)}`;
-  const targetDir = outputDir ? path.resolve(outputDir) : path.join(publishingRoot, effectiveRunId);
+  let current = canonicalAuthorizedRoot;
+  for (const segment of rel.split(path.sep)) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') {
+      throw new Error(`PUBLISHING_DIR_OUT_OF_BOUNDS: traversal segment rejected in output directory (${targetDir})`);
+    }
+    current = path.join(current, segment);
+    await mkdir(current, { mode: 0o700 }).catch((err: NodeJS.ErrnoException) => {
+      if (err?.code !== 'EEXIST') throw err;
+    });
+    await assertPrivateNonSymlinkDirectory(current, 'PUBLISHING_DIR_UNSAFE');
+  }
 
-  await mkdir(targetDir, { recursive: true, mode: 0o700 });
-  return await realpath(targetDir);
+  const canonicalTarget = await realpath(targetDir);
+  if (canonicalTarget !== targetDir) {
+    throw new Error(`PUBLISHING_DIR_UNSAFE: target directory resolved through a symlink or alias (${targetDir} -> ${canonicalTarget})`);
+  }
+  const canonicalRel = path.relative(canonicalAuthorizedRoot, canonicalTarget);
+  if (!canonicalRel || canonicalRel.startsWith('..') || path.isAbsolute(canonicalRel)) {
+    throw new Error(`PUBLISHING_DIR_OUT_OF_BOUNDS: canonical target directory escaped authorized publishing root (${canonicalTarget})`);
+  }
+  return canonicalTarget;
 }
 
 export async function executeNativePublishingPipeline(
   request: NativePublishingRequest,
 ): Promise<NativePublishingEngineReceipt> {
-  if (!verifyNativePublishingApproval(request.approval, request)) {
+  if (!request.approval) {
     throw new Error('ONAY_GEREKLI: missing, unverifiable, expired, or scope-mismatched native publishing approval');
   }
   const startTotalMs = performance.now();
   const workspaceRoot = await realpath(path.resolve(request.options?.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT));
   const runId = request.options?.runId ?? `pub-${Date.now().toString(16)}-${randomUUID().slice(0, 8)}`;
-  const runDir = await ensureSafePublishingDirectory(workspaceRoot, request.options?.outputDir, runId);
+  const { targetDir: expectedOutputScope } = await resolveConfinedOutputPath(
+    workspaceRoot,
+    request.options?.outputDir,
+    runId,
+    request.options?.authorizedOutputRoot,
+  );
+
+  // 1. Verify and hash source DOCX (and optional template INDD) BEFORE approval verification
+  const docxStat = await verifyAndHashRegularFile(request.docxPath);
+  let templateStatBefore: FileDigestAndStat | null = null;
+  if (request.templateInddPath) {
+    templateStatBefore = await verifyAndHashRegularFile(request.templateInddPath);
+  }
+  const templateInddSha256 = templateStatBefore ? templateStatBefore.sha256 : null;
+
+  if (!verifyNativePublishingApproval(request.approval, request, docxStat.sha256, templateInddSha256, expectedOutputScope)) {
+    throw new Error('ONAY_GEREKLI: missing, unverifiable, expired, or scope-mismatched native publishing approval');
+  }
+
+  const fingerprint = request.expectedDocumentFingerprint ?? request.semanticContext.fingerprint;
+  await verifyAdmissionClaimBinding(request.admissionClaim, request.options?.admissionClaimVerifier, {
+    jobId: request.jobId,
+    actorId: request.approval.actorId,
+    operationId: request.approval.operationId,
+    sourceDocxSha256: docxStat.sha256,
+    templateInddSha256,
+    documentFingerprint: fingerprint,
+    targetStoryId: request.targetStoryId,
+    expectedVersion: request.expectedVersion,
+    planVersion: request.currentPlanVersion,
+    outputScope: expectedOutputScope,
+  });
+
+  const runDir = await ensureSafePublishingDirectory(
+    workspaceRoot,
+    request.options?.outputDir,
+    runId,
+    request.options?.authorizedOutputRoot,
+  );
   const plannedWorkingInddPath = path.join(runDir, request.templateInddPath ? `template-working-${runId}.indd` : `fixture-${runId}.indd`);
   const plannedDerivativeInddPath = path.join(runDir, `derivative-${runId}.indd`);
   const plannedProofPdfPath = path.join(runDir, `proof-${runId}.pdf`);
@@ -227,26 +591,30 @@ export async function executeNativePublishingPipeline(
   const hostRuntimeJsxPath = path.resolve(request.options?.hostRuntimeJsxPath ?? DEFAULT_HOST_RUNTIME_JSX_PATH);
   const runner = request.options?.runner ?? createOsascriptAppleEventRunner({ hostRuntimeJsxPath });
 
-  // 1. Verify and hash source DOCX file
-  const docxStat = await verifyAndHashRegularFile(request.docxPath);
   const docxBuffer = await readFile(docxStat.canonicalPath);
 
   const recoveryStore = request.options?.recoveryStore ?? new DurableRecoveryStore(workspaceRoot);
   if (await recoveryStore.getJobRecord(request.jobId)) {
     throw new Error('NATIVE_JOB_REPLAY_REFUSED: this job ID already has a durable recovery record');
   }
-  const invocationDigest = createHash('sha256').update(JSON.stringify({
+  const invocationDigest = createHash('sha256').update(canonicalizeUtf8NfcJson({
     jobId: request.jobId,
-    operationId: request.approval!.operationId,
+    actorId: request.approval.actorId,
+    operationId: request.approval.operationId,
+    operation: request.approval.operation,
     sourceDocxSha256: docxStat.sha256,
+    templateInddSha256,
     templateInddPath: request.templateInddPath ?? null,
     targetStoryId: request.targetStoryId,
     expectedVersion: request.expectedVersion,
     planVersion: request.currentPlanVersion,
-    documentFingerprint: request.approval!.documentFingerprint,
-    approvalSignature: request.approval!.signature,
+    documentFingerprint: request.approval.documentFingerprint,
+    outputScope: expectedOutputScope,
+    expiresAt: request.approval.expiresAt,
+    approvalSignature: request.approval.signature,
+    claimId: request.admissionClaim!.claimId,
   }), 'utf8').digest('hex');
-  await claimDurableNativeInvocation(request.jobId, request.approval!.operationId, invocationDigest);
+  await claimDurableNativeInvocation(request.jobId, request.approval.operationId, invocationDigest);
   await recoveryStore.recordTransition(request.jobId, 'PENDING', {
     runId,
     runDir,
@@ -256,6 +624,11 @@ export async function executeNativePublishingPipeline(
     targetStoryId: request.targetStoryId,
     docxSha256: docxStat.sha256,
     expectedVersion: request.expectedVersion,
+    details: {
+      requestDigest: invocationDigest,
+      operationId: request.approval.operationId,
+      claimId: request.admissionClaim!.claimId,
+    },
   });
 
   // 2. Wrap execution inside durable cross-process host lock
@@ -301,12 +674,10 @@ export async function executeNativePublishingPipeline(
       let nativeDocId: number;
       let workingInddPath: string;
       let effectiveStoryId = request.targetStoryId;
-      let templateStatBefore: FileDigestAndStat | null = null;
 
       try {
-      if (request.templateInddPath) {
-        // Source Immutability: hash template before and copy to runDir so source template is never opened for write
-        templateStatBefore = await verifyAndHashRegularFile(request.templateInddPath);
+      if (request.templateInddPath && templateStatBefore) {
+        // Source Immutability: template was hashed before approval verification; copy to runDir so source template is never opened for write
         const templateWorkingCopy = plannedWorkingInddPath;
         await copyFile(templateStatBefore.canonicalPath, templateWorkingCopy);
 
@@ -388,11 +759,27 @@ export async function executeNativePublishingPipeline(
       let placementReceipt: NativeDocxPlacementReceipt | null = null;
       let derivativeReceipt: InddDerivativeReceipt | null = null;
       let pdfReceipt: NativePdfProofReceipt | null = null;
+      const reopenedHandleRef: { current: { nativeDocumentId: number; filePath: string } | null } = { current: null };
       let placementMs = 0;
       let derivativeSaveMs = 0;
       let pdfExportMs = 0;
       let postCloseCount = 0;
       let closeMs = 0;
+
+      const verifyReopen = request.options?.verifyReopen ?? true;
+      const derivativeRunner: AppleEventScriptRunner = async (input) => {
+        const result = await runner(input);
+        if (input.stepName === 'reopen-indd-derivative' && result.parsedResult?.ok) {
+          const docId = Number(result.parsedResult.documentId);
+          if (Number.isFinite(docId)) {
+            reopenedHandleRef.current = {
+              nativeDocumentId: docId,
+              filePath: String(result.parsedResult.filePath ?? plannedDerivativeInddPath),
+            };
+          }
+        }
+        return result;
+      };
 
       let pipelineThrew = false;
       try {
@@ -433,9 +820,9 @@ export async function executeNativePublishingPipeline(
           sourceFilesToProtect: request.templateInddPath
             ? [docxStat.canonicalPath, request.templateInddPath]
             : [docxStat.canonicalPath],
-          runner,
+          runner: derivativeRunner,
           timeoutMs: request.options?.timeoutMs,
-          verifyReopen: false,
+          verifyReopen,
         });
         derivativeSaveMs = Math.round((performance.now() - startDerivative) * 100) / 100;
 
@@ -486,6 +873,16 @@ export async function executeNativePublishingPipeline(
             timeoutMs: 10_000,
           });
           postCloseCount = closeReceipt.remainingDocumentCount;
+          if (reopenedHandleRef.current && postCloseCount > 0) {
+            const reopenCloseReceipt = await safeCloseTargetDocument({
+              runDir,
+              runner,
+              expectedNativeDocumentId: reopenedHandleRef.current.nativeDocumentId,
+              expectedPath: reopenedHandleRef.current.filePath,
+              timeoutMs: 10_000,
+            });
+            postCloseCount = reopenCloseReceipt.remainingDocumentCount;
+          }
         } catch (closeErr) {
           closeError = closeErr;
         }
@@ -574,6 +971,7 @@ export async function executeNativePublishingPipeline(
           sha256: derivativeReceipt.derivativeSha256,
           sizeBytes: derivativeReceipt.derivativeSizeBytes,
           saved: derivativeReceipt.savedStateVerified,
+          reopenVerified: derivativeReceipt.reopenVerified,
         },
         pdfProof: {
           path: pdfReceipt.pdfPath,

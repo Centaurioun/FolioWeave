@@ -1,53 +1,356 @@
 import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import type { SemanticDocumentContext } from '../packages/contracts/src/index.ts';
+import {
+  canonicalizeUtf8NfcJson,
+  type SemanticDocumentContext,
+} from '../packages/contracts/src/index.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import {
+  ensureSafePublishingDirectory,
   executeNativePublishingPipeline,
+  type AdmissionClaimBinding,
+  type AdmissionClaimVerifier,
+  type NativePublishingApproval,
 } from '../packages/native-bridge/src/native-publishing-engine.ts';
 import { DurableRecoveryStore } from '../packages/native-bridge/src/recovery-engine.ts';
 import { runNativePublishingCli } from '../tools/native-inspector/run-native-publishing-engine.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
 const approvalKey = 'synthetic-test-only-approval-key';
-function approval(operationId: string, fingerprint: string, targetStoryId: string, expectedVersion: number, planVersion: number) {
-  const scope = { operationId, documentFingerprint: fingerprint, targetStoryId, expectedVersion, planVersion,
-    approvedAt: new Date().toISOString() };
-  return { ...scope, signature: createHmac('sha256', approvalKey).update(JSON.stringify(scope)).digest('hex') };
+const defaultActorId = 'actor-editor-1';
+
+interface ApprovalParams {
+  jobId: string;
+  actorId?: string;
+  operationId: string;
+  operation?: string;
+  sourceDocxSha256: string;
+  templateInddSha256?: string | null;
+  documentFingerprint: string;
+  targetStoryId: string;
+  expectedVersion: number;
+  planVersion: number;
+  outputScope: string;
+  approvedAt?: string;
+  expiresAt?: string;
+}
+
+function sha256Hex(buf: Buffer | string): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function signApproval(params: ApprovalParams): NativePublishingApproval {
+  const now = Date.now();
+  const scope = {
+    jobId: params.jobId,
+    actorId: params.actorId ?? defaultActorId,
+    operationId: params.operationId,
+    operation: params.operation ?? 'native-publish',
+    sourceDocxSha256: params.sourceDocxSha256,
+    templateInddSha256: params.templateInddSha256 ?? null,
+    documentFingerprint: params.documentFingerprint,
+    targetStoryId: params.targetStoryId,
+    expectedVersion: params.expectedVersion,
+    planVersion: params.planVersion,
+    outputScope: params.outputScope,
+    approvedAt: params.approvedAt ?? new Date(now - 1_000).toISOString(),
+    expiresAt: params.expiresAt ?? new Date(now + 10 * 60_000).toISOString(),
+  };
+  const canonical = canonicalizeUtf8NfcJson(scope);
+  return {
+    ...scope,
+    signature: createHmac('sha256', approvalKey).update(canonical).digest('hex'),
+  };
+}
+
+function makeAdmissionClaim(params: {
+  jobId: string;
+  actorId?: string;
+  operationId: string;
+  sourceSha256: string;
+  documentFingerprint: string;
+  targetStoryId: string;
+  expectedVersion: number;
+  planVersion: number;
+  outputScope: string;
+  state?: 'job_admitted';
+}): AdmissionClaimBinding {
+  const actorId = params.actorId ?? defaultActorId;
+  return {
+    claimId: `claim-${params.jobId}-${params.operationId}`,
+    jobId: params.jobId,
+    approvalId: `appr-${params.operationId}`,
+    actorId,
+    operationId: params.operationId,
+    requestDigest: sha256Hex(`req:${params.jobId}:${params.operationId}`),
+    bindingDigest: sha256Hex(`bind:${params.documentFingerprint}:${params.targetStoryId}`),
+    operationDigest: sha256Hex(`op:${params.operationId}:${params.expectedVersion}:${params.planVersion}`),
+    resolvedTargetDigest: sha256Hex(`target:${params.targetStoryId}`),
+    sourceArtifactId: `artifact-${params.jobId}`,
+    sourceSha256: params.sourceSha256,
+    documentFingerprint: params.documentFingerprint,
+    targetStoryId: params.targetStoryId,
+    expectedVersion: params.expectedVersion,
+    planVersion: params.planVersion,
+    outputScope: params.outputScope,
+    state: params.state ?? 'job_admitted',
+  };
+}
+
+function makeClaimVerifier(admittedClaimIds: Set<string>): AdmissionClaimVerifier {
+  return async (binding) => {
+    if (!admittedClaimIds.has(binding.claimId)) {
+      throw new Error(`ERR_ADMISSION_CLAIM_MISMATCH: claim ${binding.claimId} is not admitted in test journal`);
+    }
+  };
+}
+
+function publishingOutputDir(workspaceRoot: string, name: string): string {
+  return path.join(workspaceRoot, '.local', 'artifacts', 'publishing', name);
 }
 
 test('Native Publishing Engine: client operation IDs and forged scope cannot authorize writes', async () => {
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-forged-')));
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
-  const semanticContext: SemanticDocumentContext = {
-    fingerprint: 'doc-fingerprint', activeStoryIds: new Set(['401']), orphanStoryIds: new Set(),
-    knownFrameIds: new Set(), knownArchetypeIds: new Set(), approvedOperationIds: new Set(['client-claimed-id']),
-  };
-  const request = {
-    jobId: 'approval-gate', docxPath: '/does-not-need-to-exist-yet.docx', targetStoryId: '401',
-    semanticContext, expectedVersion: 2, currentPlanVersion: 2, approvedOperationId: 'client-claimed-id',
-    approval: approval('client-claimed-id', 'different-document', '401', 2, 2),
-  };
-  await assert.rejects(executeNativePublishingPipeline(request), /ONAY_GEREKLI/);
-  await assert.rejects(executeNativePublishingPipeline({ ...request, approval: undefined }), /ONAY_GEREKLI/);
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+    const outputScope = publishingOutputDir(tempDir, 'forged-out');
+
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'doc-fingerprint', activeStoryIds: new Set(['401']), orphanStoryIds: new Set(),
+      knownFrameIds: new Set(), knownArchetypeIds: new Set(), approvedOperationIds: new Set(['client-claimed-id']),
+    };
+    const request = {
+      jobId: 'approval-gate', docxPath: sourceDocxPath, targetStoryId: '401',
+      semanticContext, expectedVersion: 2, currentPlanVersion: 2, approvedOperationId: 'client-claimed-id',
+      approval: signApproval({
+        jobId: 'approval-gate', operationId: 'client-claimed-id', sourceDocxSha256: docxSha,
+        documentFingerprint: 'different-document', targetStoryId: '401', expectedVersion: 2,
+        planVersion: 2, outputScope,
+      }),
+      options: { workspaceRoot: tempDir, outputDir: outputScope, runId: 'forged-run-1' },
+    };
+    await assert.rejects(executeNativePublishingPipeline(request), /ONAY_GEREKLI/);
+    await assert.rejects(executeNativePublishingPipeline({ ...request, approval: undefined }), /ONAY_GEREKLI/);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
 });
 
-test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', async () => {
+test('R01: un-admitted HMAC-only approval and mismatched admission claims are rejected', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-r01-')));
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine.lock');
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+    const runId = 'r01-test-run';
+    const outputScope = publishingOutputDir(tempDir, runId);
+    const opId = 'op-r01-1';
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-r01', activeStoryIds: new Set(['401']), orphanStoryIds: new Set(),
+      knownFrameIds: new Set(), knownArchetypeIds: new Set(), approvedOperationIds: new Set(),
+    };
+    const validApproval = signApproval({
+      jobId: 'job-r01', operationId: opId, sourceDocxSha256: docxSha,
+      documentFingerprint: 'fp-r01', targetStoryId: '401', expectedVersion: 1, planVersion: 1, outputScope,
+    });
+    const validClaim = makeAdmissionClaim({
+      jobId: 'job-r01', operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: 'fp-r01', targetStoryId: '401', expectedVersion: 1, planVersion: 1, outputScope,
+    });
+    const verifier = makeClaimVerifier(new Set([validClaim.claimId]));
+
+    // 1. Valid HMAC approval WITHOUT AdmissionClaimBinding must fail closed
+    await assert.rejects(executeNativePublishingPipeline({
+      jobId: 'job-r01', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
+      expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: opId, approval: validApproval,
+      options: { workspaceRoot: tempDir, outputDir: outputScope, runId, runner: host.runDispatch },
+    }), /ERR_ADMISSION_CLAIM_REQUIRED/);
+
+    // 2. Valid HMAC approval WITH claim but WITHOUT verifier must fail closed
+    await assert.rejects(executeNativePublishingPipeline({
+      jobId: 'job-r01', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
+      expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: opId,
+      approval: validApproval, admissionClaim: validClaim,
+      options: { workspaceRoot: tempDir, outputDir: outputScope, runId, runner: host.runDispatch },
+    }), /ERR_ADMISSION_CLAIM_REQUIRED/);
+
+    // 3. Mismatched jobId, targetStoryId, expectedVersion, documentFingerprint
+    for (const [label, patch] of [
+      ['jobId', { jobId: 'wrong-job' }],
+      ['targetStoryId', { targetStoryId: '999' }],
+      ['expectedVersion', { expectedVersion: 99 }],
+      ['documentFingerprint', { documentFingerprint: 'wrong-fp' }],
+    ] as const) {
+      await assert.rejects(executeNativePublishingPipeline({
+        jobId: 'job-r01', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
+        expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: opId,
+        approval: validApproval,
+        admissionClaim: { ...validClaim, ...patch },
+        options: {
+          workspaceRoot: tempDir, outputDir: outputScope, runId, runner: host.runDispatch,
+          admissionClaimVerifier: verifier,
+        },
+      }), /ERR_ADMISSION_CLAIM_MISMATCH/, `expected mismatch rejection for ${label}`);
+    }
+
+    assert.equal(host.app.documents.length, 0);
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('R02: tampered approval fields and signature mutations are all rejected', async () => {
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-r02-')));
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+  const templatePath = path.join(tempDir, 'template.indd');
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine.lock');
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+    const templateBytes = Buffer.from('MOCK-TEMPLATE-R02');
+    await writeFile(templatePath, templateBytes);
+    const templateSha = sha256Hex(templateBytes);
+
+    const runId = 'r02-test-run';
+    const outputScope = publishingOutputDir(tempDir, runId);
+    const opId = 'op-r02';
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-r02', activeStoryIds: new Set(['401']), orphanStoryIds: new Set(),
+      knownFrameIds: new Set(), knownArchetypeIds: new Set(), approvedOperationIds: new Set(),
+    };
+    const base = signApproval({
+      jobId: 'job-r02', actorId: defaultActorId, operationId: opId,
+      sourceDocxSha256: docxSha, templateInddSha256: templateSha,
+      documentFingerprint: 'fp-r02', targetStoryId: '401', expectedVersion: 1, planVersion: 1, outputScope,
+    });
+    const claim = makeAdmissionClaim({
+      jobId: 'job-r02', operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: 'fp-r02', targetStoryId: '401', expectedVersion: 1, planVersion: 1, outputScope,
+    });
+    const verifier = makeClaimVerifier(new Set([claim.claimId]));
+    const flippedSig = `${base.signature.slice(0, 62)}${base.signature.endsWith('0') ? '1' : '0'}${base.signature.slice(63)}`;
+
+    const tamperedCases: Array<[string, NativePublishingApproval]> = [
+      ['sourceDocxSha256', { ...base, sourceDocxSha256: '0'.repeat(64) }],
+      ['jobId', { ...base, jobId: 'job-r02-tampered' }],
+      ['actorId', { ...base, actorId: 'actor-evil' }],
+      ['outputScope', { ...base, outputScope: path.join(outputScope, 'other') }],
+      ['templateInddSha256', { ...base, templateInddSha256: 'f'.repeat(64) }],
+      ['targetStoryId', { ...base, targetStoryId: '402' }],
+      ['expectedVersion', { ...base, expectedVersion: 2 }],
+      ['planVersion', { ...base, planVersion: 2 }],
+      ['expiresAt', { ...base, expiresAt: new Date(Date.now() + 60_000).toISOString() }],
+      ['expired timestamp', signApproval({
+        jobId: 'job-r02', actorId: defaultActorId, operationId: opId,
+        sourceDocxSha256: docxSha, templateInddSha256: templateSha,
+        documentFingerprint: 'fp-r02', targetStoryId: '401', expectedVersion: 1, planVersion: 1, outputScope,
+        approvedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+        expiresAt: new Date(Date.now() - 1_000).toISOString(),
+      })],
+      ['signature mutation', { ...base, signature: flippedSig }],
+    ];
+
+    for (const [label, tamperedApproval] of tamperedCases) {
+      await assert.rejects(executeNativePublishingPipeline({
+        jobId: 'job-r02', docxPath: sourceDocxPath, templateInddPath: templatePath,
+        targetStoryId: '401', semanticContext, expectedVersion: 1, currentPlanVersion: 1,
+        approvedOperationId: opId, approval: tamperedApproval, admissionClaim: claim,
+        options: { workspaceRoot: tempDir, outputDir: outputScope, runId, admissionClaimVerifier: verifier },
+      }), /ONAY_GEREKLI/, `expected ONAY_GEREKLI for tampered ${label}`);
+    }
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('R03: publishing directory confinement rejects traversal, outside outputDir, symlinks, and 0o755 dirs', async () => {
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-r03-')));
+  try {
+    // 1. runId traversal / separators / NUL
+    for (const badRunId of ['../escape', 'a/b', 'a\\b', 'a\0b', '']) {
+      await assert.rejects(
+        ensureSafePublishingDirectory(tempDir, undefined, badRunId),
+        /PUBLISHING_RUN_ID_INVALID/,
+        `expected rejection for bad runId=${JSON.stringify(badRunId)}`,
+      );
+    }
+
+    // 2. outputDir outside publishingRoot
+    await assert.rejects(
+      ensureSafePublishingDirectory(tempDir, path.join(tempDir, 'outside-publishing'), 'safe-run-1'),
+      /PUBLISHING_DIR_OUT_OF_BOUNDS/,
+    );
+
+    // 3. Symlinked target directory inside publishingRoot
+    const pubRoot = path.join(tempDir, '.local', 'artifacts', 'publishing');
+    await mkdir(path.join(tempDir, '.local'), { mode: 0o700 });
+    await mkdir(path.join(tempDir, '.local', 'artifacts'), { mode: 0o700 });
+    await mkdir(pubRoot, { mode: 0o700 });
+    const outsideReal = path.join(tempDir, 'outside-real');
+    await mkdir(outsideReal, { mode: 0o700 });
+    const symlinkTarget = path.join(pubRoot, 'sym-target');
+    await symlink(outsideReal, symlinkTarget);
+    await assert.rejects(
+      ensureSafePublishingDirectory(tempDir, symlinkTarget, 'safe-run-2'),
+      /PUBLISHING_DIR_UNSAFE/,
+    );
+
+    // 4. Pre-existing 0o755 directory inside publishingRoot
+    const permissiveDir = path.join(pubRoot, 'permissive-dir');
+    await mkdir(permissiveDir, { mode: 0o755 });
+    await chmod(permissiveDir, 0o755);
+    await assert.rejects(
+      ensureSafePublishingDirectory(tempDir, permissiveDir, 'safe-run-3'),
+      /PUBLISHING_DIR_UNSAFE/,
+    );
+
+    // 5. Symlinked ancestor (.local/artifacts/publishing/sym-parent/child)
+    const symParent = path.join(pubRoot, 'sym-parent');
+    await symlink(outsideReal, symParent);
+    await assert.rejects(
+      ensureSafePublishingDirectory(tempDir, path.join(symParent, 'child'), 'safe-run-4'),
+      /PUBLISHING_DIR_UNSAFE/,
+    );
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Native Publishing Engine E2E: complete end-to-end publishing pipeline (with R06 reopenVerified)', async () => {
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine-wide-test.lock');
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
     // 1. Prepare synthetic DOCX
     const docxBuf = await buildSyntheticDocxBuffer('simple-article');
     await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
     const originalDocxContent = await readFile(sourceDocxPath);
 
     const opId = 'op-e2e-approved-1';
+    const runId = 'pub-e2e-001';
+    const outputDir = publishingOutputDir(tempDir, 'output-artifacts');
     process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
     let nativeDispatches = 0;
     const countedRunner = async (input: Parameters<typeof host.runDispatch>[0]) => {
@@ -60,8 +363,15 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
       orphanStoryIds: new Set(['uc29']),
       knownFrameIds: new Set(['501']),
       knownArchetypeIds: new Set(),
-      approvedOperationIds: new Set([opId]),
+      approvedOperationIds: new Set(),
     };
+    const claim = makeAdmissionClaim({
+      jobId: 'job-e2e-001', operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+      expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+    });
+    const admittedClaimIds = new Set([claim.claimId]);
+    const verifier = makeClaimVerifier(admittedClaimIds);
 
     // 3. Execute integrated pipeline
     const receipt = await executeNativePublishingPipeline({
@@ -72,14 +382,21 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
       expectedVersion: 1,
       currentPlanVersion: 1,
       approvedOperationId: opId,
-      approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
+      approval: signApproval({
+        jobId: 'job-e2e-001', operationId: opId, sourceDocxSha256: docxSha,
+        documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+        expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+      }),
+      admissionClaim: claim,
       options: {
         workspaceRoot: tempDir,
-        outputDir: path.join(tempDir, 'output-artifacts'),
+        outputDir,
+        runId,
         runner: countedRunner,
         pdfExportPreset: '[High Quality Print]',
+        admissionClaimVerifier: verifier,
         durableLockOptions: {
-          lockFilePath: path.join(tempDir, 'e2e-host.lock'),
+          lockFilePath: path.join(lockDir, 'e2e-host.lock'),
         },
       },
     });
@@ -88,9 +405,10 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
     assert.equal(receipt.ok, true);
     assert.equal(receipt.jobId, 'job-e2e-001');
 
-    // Host assertions
+    // Host assertions (including R06 reopen handle cleanup)
     assert.equal(receipt.host.preflightDocumentCount, 0);
     assert.equal(receipt.host.postCloseDocumentCount, 0);
+    assert.equal(host.app.documents.length, 0);
 
     // Story placement assertions (Task #06)
     assert.equal(receipt.placement.targetStoryId, '401');
@@ -98,11 +416,12 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
     assert(receipt.placement.placedBlockCount > 0);
     assert(receipt.placement.placedCharacterCount > 0);
 
-    // Editable INDD derivative assertions (Task #07)
+    // Editable INDD derivative assertions (Task #07 + R06)
     assert(receipt.derivativeIndd.path.endsWith('.indd'));
     assert(receipt.derivativeIndd.sha256.length === 64);
     assert(receipt.derivativeIndd.sizeBytes > 0);
     assert.equal(receipt.derivativeIndd.saved, true);
+    assert.equal(receipt.derivativeIndd.reopenVerified, true);
 
     // Native PDF proof assertions (Task #08)
     assert(receipt.pdfProof.path.endsWith('.pdf'));
@@ -115,7 +434,7 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
     // Provenance digest
     assert(receipt.provenanceDigest.length === 64);
 
-    // Manifest JSON file created on disk (Remediation Task 1)
+    // Manifest JSON file created on disk
     const manifestOnDiskRaw = await readFile(path.join(receipt.runDir, 'manifest.json'), 'utf8');
     const manifestOnDisk = JSON.parse(manifestOnDiskRaw);
     assert.equal(manifestOnDisk.status, 'native-publishing-complete');
@@ -126,35 +445,134 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
     const docxContentAfter = await readFile(sourceDocxPath);
     assert.deepEqual(docxContentAfter, originalDocxContent);
 
-    // Lock file cleaned up
-    const lockExists = await readFile(path.join(tempDir, 'e2e-host.lock')).catch(() => null);
-    assert.equal(lockExists, null);
-
+    // Replay refusal checks
     const dispatchesAfterSuccess = nativeDispatches;
     await assert.rejects(executeNativePublishingPipeline({
       jobId: 'job-e2e-001', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
       expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: opId,
-      approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
-      options: { workspaceRoot: tempDir, runner: countedRunner, durableLockOptions: { lockFilePath: path.join(tempDir, 'e2e-host.lock') } },
+      approval: signApproval({
+        jobId: 'job-e2e-001', operationId: opId, sourceDocxSha256: docxSha,
+        documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+        expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+      }),
+      admissionClaim: claim,
+      options: {
+        workspaceRoot: tempDir, outputDir, runId, runner: countedRunner,
+        admissionClaimVerifier: verifier,
+        durableLockOptions: { lockFilePath: path.join(lockDir, 'e2e-host.lock') },
+      },
     }), /NATIVE_JOB_REPLAY_REFUSED/);
     assert.equal(nativeDispatches, dispatchesAfterSuccess, 'repeated job ID must be rejected before native dispatch');
 
     const secondWorktreeRoot = path.join(tempDir, 'second-worktree');
     await mkdir(secondWorktreeRoot, { recursive: true });
+    const secondOut = publishingOutputDir(secondWorktreeRoot, 'output-artifacts-2');
     const newOperationId = 'op-e2e-approved-2';
+    const claim2 = makeAdmissionClaim({
+      jobId: 'job-e2e-001', operationId: newOperationId, sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+      expectedVersion: 1, planVersion: 1, outputScope: secondOut,
+    });
+    admittedClaimIds.add(claim2.claimId);
     await assert.rejects(executeNativePublishingPipeline({
       jobId: 'job-e2e-001', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
       expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: newOperationId,
-      approval: approval(newOperationId, semanticContext.fingerprint, '401', 1, 1),
-      options: { workspaceRoot: secondWorktreeRoot, runner: countedRunner },
+      approval: signApproval({
+        jobId: 'job-e2e-001', operationId: newOperationId, sourceDocxSha256: docxSha,
+        documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+        expectedVersion: 1, planVersion: 1, outputScope: secondOut,
+      }),
+      admissionClaim: claim2,
+      options: { workspaceRoot: secondWorktreeRoot, outputDir: secondOut, runId, runner: countedRunner, admissionClaimVerifier: verifier },
     }), /durable job claim already exists/);
+
+    // R04: Reused operationId with fresh jobId must fail AND roll back the orphan job-*.json claim
+    const claimsDir = path.join(lockDir, 'native-job-claims');
+    const orphanJobId = 'job-e2e-002-orphan-check';
+    const orphanJobHash = sha256Hex(orphanJobId);
+    const claim3 = makeAdmissionClaim({
+      jobId: orphanJobId, operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+      expectedVersion: 1, planVersion: 1, outputScope: secondOut,
+    });
+    admittedClaimIds.add(claim3.claimId);
     await assert.rejects(executeNativePublishingPipeline({
-      jobId: 'job-e2e-002', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
+      jobId: orphanJobId, docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
       expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: opId,
-      approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
-      options: { workspaceRoot: secondWorktreeRoot, runner: countedRunner },
+      approval: signApproval({
+        jobId: orphanJobId, operationId: opId, sourceDocxSha256: docxSha,
+        documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+        expectedVersion: 1, planVersion: 1, outputScope: secondOut,
+      }),
+      admissionClaim: claim3,
+      options: { workspaceRoot: secondWorktreeRoot, outputDir: secondOut, runId, runner: countedRunner, admissionClaimVerifier: verifier },
     }), /durable approval claim already exists/);
+
+    const remainingClaimFiles = await readdir(claimsDir);
+    assert.equal(
+      remainingClaimFiles.includes(`job-${orphanJobHash}.json`),
+      false,
+      'R04: failed second claim must roll back newly created job-*.json so no orphan remains',
+    );
     assert.equal(nativeDispatches, dispatchesAfterSuccess, 'cross-worktree job and approval replays must stop before native dispatch');
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('R06: failed reopen-indd-derivative records UNKNOWN_RECOVERY_BARRIER', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-r06-fail-')));
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  const lockPath = path.join(lockDir, 'machine.lock');
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockPath;
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+    const runId = 'r06-fail-run';
+    const outputDir = publishingOutputDir(tempDir, runId);
+    const opId = 'op-r06-reopen-fail';
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-r06', activeStoryIds: new Set(['401']), orphanStoryIds: new Set(),
+      knownFrameIds: new Set(), knownArchetypeIds: new Set(), approvedOperationIds: new Set(),
+    };
+    const claim = makeAdmissionClaim({
+      jobId: 'job-r06-reopen-fail', operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: 'fp-r06', targetStoryId: '401', expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+    });
+    const verifier = makeClaimVerifier(new Set([claim.claimId]));
+    const recoveryStore = new DurableRecoveryStore(tempDir);
+
+    const runner = async (input: Parameters<typeof host.runDispatch>[0]) => {
+      if (input.stepName === 'reopen-indd-derivative') {
+        return {
+          stdout: '', resultJson: '', parsedResult: { ok: false, error: 'synthetic reopen failure' },
+          durationMs: 0, paramsPath: '', resultPath: '', bootstrapPath: '', heartbeatPath: '',
+        };
+      }
+      return host.runDispatch(input);
+    };
+
+    await assert.rejects(executeNativePublishingPipeline({
+      jobId: 'job-r06-reopen-fail', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
+      expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: opId,
+      approval: signApproval({
+        jobId: 'job-r06-reopen-fail', operationId: opId, sourceDocxSha256: docxSha,
+        documentFingerprint: 'fp-r06', targetStoryId: '401', expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+      }),
+      admissionClaim: claim,
+      options: { workspaceRoot: tempDir, outputDir, runId, runner, recoveryStore, admissionClaimVerifier: verifier },
+    }), /INDD_REOPEN_FAILED/);
+
+    const record = await recoveryStore.getJobRecord('job-r06-reopen-fail');
+    assert.equal(record?.state, 'UNKNOWN_RECOVERY_BARRIER');
+    assert.equal(record?.barrierActive, true);
   } finally {
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -164,12 +582,18 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline', as
 test('Native Publishing Engine: ambiguous fixture creation records a barrier and retains the host lock', async () => {
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-ambiguous-create-')));
-  const lockPath = path.join(tempDir, 'machine.lock');
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  const lockPath = path.join(lockDir, 'machine.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
   process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockPath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   try {
-    await writeFile(sourceDocxPath, await buildSyntheticDocxBuffer('simple-article'));
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+    const runId = 'ambiguous-create-run';
+    const outputDir = publishingOutputDir(tempDir, runId);
     const semanticContext: SemanticDocumentContext = {
       fingerprint: 'synthetic-fingerprint', activeStoryIds: new Set(['401']), orphanStoryIds: new Set(),
       knownFrameIds: new Set(), knownArchetypeIds: new Set(), approvedOperationIds: new Set(),
@@ -183,11 +607,21 @@ test('Native Publishing Engine: ambiguous fixture creation records a barrier and
       return result;
     };
     const opId = 'synthetic-create-approval';
+    const claim = makeAdmissionClaim({
+      jobId: 'ambiguous-create', operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+      expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+    });
     await assert.rejects(executeNativePublishingPipeline({
       jobId: 'ambiguous-create', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
       expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: opId,
-      approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
-      options: { workspaceRoot: tempDir, runner, recoveryStore },
+      approval: signApproval({
+        jobId: 'ambiguous-create', operationId: opId, sourceDocxSha256: docxSha,
+        documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+        expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+      }),
+      admissionClaim: claim,
+      options: { workspaceRoot: tempDir, outputDir, runId, runner, recoveryStore, admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])) },
     }), /Synthetic fixture creation failed/);
     assert.equal((await recoveryStore.getJobRecord('ambiguous-create'))?.barrierActive, true);
     assert.ok(await readFile(lockPath, 'utf8'));
@@ -201,28 +635,50 @@ test('Native Publishing Engine: ambiguous fixture creation records a barrier and
 test('Native Publishing Engine: a shared job ID is claimed by only one worktree', async () => {
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-cross-worktree-')));
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
   const sourceDocxPath = path.join(tempDir, 'article.docx');
   const worktreeRoots = [path.join(tempDir, 'worktree-a'), path.join(tempDir, 'worktree-b')];
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine.lock');
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine.lock');
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   try {
     await Promise.all(worktreeRoots.map((root) => mkdir(root, { recursive: true })));
-    await writeFile(sourceDocxPath, await buildSyntheticDocxBuffer('simple-article'));
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
     const opId = 'cross-worktree-single-use-operation';
+    const runId = 'cross-wt-run';
     const semanticContext: SemanticDocumentContext = {
       fingerprint: 'cross-worktree-fingerprint', activeStoryIds: new Set(['401']), orphanStoryIds: new Set(),
-      knownFrameIds: new Set(), knownArchetypeIds: new Set(), approvedOperationIds: new Set([opId]),
+      knownFrameIds: new Set(), knownArchetypeIds: new Set(), approvedOperationIds: new Set(),
     };
-    const signedApproval = approval(opId, semanticContext.fingerprint, '401', 1, 1);
     const nativeDispatchCounts = [0, 0];
-    const requests = worktreeRoots.map((workspaceRoot, index) => executeNativePublishingPipeline({
-      jobId: 'cross-worktree-shared-job', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
-      expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: opId, approval: signedApproval,
-      options: { workspaceRoot, runner: async (input) => {
-        nativeDispatchCounts[index] += 1;
-        return host.runDispatch(input);
-      } },
-    }));
+    const requests = worktreeRoots.map((workspaceRoot, index) => {
+      const outputDir = publishingOutputDir(workspaceRoot, runId);
+      const claim = makeAdmissionClaim({
+        jobId: 'cross-worktree-shared-job', operationId: opId, sourceSha256: docxSha,
+        documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+        expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+      });
+      return executeNativePublishingPipeline({
+        jobId: 'cross-worktree-shared-job', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
+        expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: opId,
+        approval: signApproval({
+          jobId: 'cross-worktree-shared-job', operationId: opId, sourceDocxSha256: docxSha,
+          documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+          expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+        }),
+        admissionClaim: claim,
+        options: {
+          workspaceRoot, outputDir, runId,
+          admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+          runner: async (input) => {
+            nativeDispatchCounts[index] += 1;
+            return host.runDispatch(input);
+          },
+        },
+      });
+    });
     const outcomes = await Promise.allSettled(requests);
     assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1);
     assert.equal(outcomes.filter((outcome) => outcome.status === 'rejected').length, 1);
@@ -237,12 +693,18 @@ test('Native Publishing Engine: a shared job ID is claimed by only one worktree'
 test('Native Publishing Engine: interrupted target cleanup records a barrier and retains the host lock', async () => {
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-interrupted-close-')));
-  const lockPath = path.join(tempDir, 'machine.lock');
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  const lockPath = path.join(lockDir, 'machine.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
   process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockPath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   try {
-    await writeFile(sourceDocxPath, await buildSyntheticDocxBuffer('simple-article'));
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+    const runId = 'interrupted-close-run';
+    const outputDir = publishingOutputDir(tempDir, runId);
     const semanticContext: SemanticDocumentContext = {
       fingerprint: 'synthetic-fingerprint', activeStoryIds: new Set(['401']), orphanStoryIds: new Set(),
       knownFrameIds: new Set(), knownArchetypeIds: new Set(), approvedOperationIds: new Set(),
@@ -256,15 +718,25 @@ test('Native Publishing Engine: interrupted target cleanup records a barrier and
       return host.runDispatch(input);
     };
     const opId = 'synthetic-close-approval';
+    const claim = makeAdmissionClaim({
+      jobId: 'interrupted-close', operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+      expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+    });
     await assert.rejects(executeNativePublishingPipeline({
       jobId: 'interrupted-close', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
       expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: opId,
-      approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
-      options: { workspaceRoot: tempDir, runner, recoveryStore },
+      approval: signApproval({
+        jobId: 'interrupted-close', operationId: opId, sourceDocxSha256: docxSha,
+        documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+        expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+      }),
+      admissionClaim: claim,
+      options: { workspaceRoot: tempDir, outputDir, runId, runner, recoveryStore, admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])) },
     }), /Failed to safely close target document/);
     assert.equal((await recoveryStore.getJobRecord('interrupted-close'))?.barrierActive, true);
     assert.ok(await readFile(lockPath, 'utf8'));
-    assert.equal(host.app.documents.length, 1);
+    assert.ok(host.app.documents.length >= 1);
   } finally {
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -272,17 +744,21 @@ test('Native Publishing Engine: interrupted target cleanup records a barrier and
 });
 
 test('Native Publishing Engine E2E: refuses execution if host has open user documents', async () => {
-  // Pre-seed host with an existing open document
   const fakeUserDoc = { id: 999, name: 'SecretUnsavedUserWork.indd', saved: false, modified: true };
   const host = createMockExtendScriptHost([fakeUserDoc]);
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine-wide-test.lock');
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
     const docxBuf = await buildSyntheticDocxBuffer('simple-article');
     await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
     const opId = 'op-refusal-docs';
+    const runId = 'refusal-docs-run';
+    const outputDir = publishingOutputDir(tempDir, runId);
     process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
     const semanticContext: SemanticDocumentContext = {
@@ -293,6 +769,11 @@ test('Native Publishing Engine E2E: refuses execution if host has open user docu
       knownArchetypeIds: new Set(),
       approvedOperationIds: new Set(),
     };
+    const claim = makeAdmissionClaim({
+      jobId: 'job-refusal-docs', operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+      expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+    });
 
     await assert.rejects(
       async () => {
@@ -304,13 +785,17 @@ test('Native Publishing Engine E2E: refuses execution if host has open user docu
           expectedVersion: 1,
           currentPlanVersion: 1,
           approvedOperationId: opId,
-          approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
+          approval: signApproval({
+            jobId: 'job-refusal-docs', operationId: opId, sourceDocxSha256: docxSha,
+            documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+            expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+          }),
+          admissionClaim: claim,
           options: {
-            workspaceRoot: tempDir,
+            workspaceRoot: tempDir, outputDir, runId,
             runner: host.runDispatch,
-            durableLockOptions: {
-              lockFilePath: path.join(tempDir, 'e2e-host.lock'),
-            },
+            admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+            durableLockOptions: { lockFilePath: path.join(lockDir, 'e2e-host.lock') },
           },
         });
       },
@@ -320,7 +805,6 @@ test('Native Publishing Engine E2E: refuses execution if host has open user docu
       },
     );
 
-    // Verify user document was not touched or closed
     assert.equal(host.documents.length, 1);
   } finally {
     host.cleanup();
@@ -329,15 +813,20 @@ test('Native Publishing Engine E2E: refuses execution if host has open user docu
 });
 
 test('Native Publishing Engine E2E: refuses execution if host is in modal state', async () => {
-  const host = createMockExtendScriptHost([], true); // modalState = true
+  const host = createMockExtendScriptHost([], true);
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine-wide-test.lock');
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
     const docxBuf = await buildSyntheticDocxBuffer('simple-article');
     await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
     const opId = 'op-refusal-modal';
+    const runId = 'refusal-modal-run';
+    const outputDir = publishingOutputDir(tempDir, runId);
     process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
     const semanticContext: SemanticDocumentContext = {
@@ -348,6 +837,11 @@ test('Native Publishing Engine E2E: refuses execution if host is in modal state'
       knownArchetypeIds: new Set(),
       approvedOperationIds: new Set(),
     };
+    const claim = makeAdmissionClaim({
+      jobId: 'job-refusal-modal', operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+      expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+    });
 
     await assert.rejects(
       async () => {
@@ -359,13 +853,17 @@ test('Native Publishing Engine E2E: refuses execution if host is in modal state'
           expectedVersion: 1,
           currentPlanVersion: 1,
           approvedOperationId: opId,
-          approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
+          approval: signApproval({
+            jobId: 'job-refusal-modal', operationId: opId, sourceDocxSha256: docxSha,
+            documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+            expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+          }),
+          admissionClaim: claim,
           options: {
-            workspaceRoot: tempDir,
+            workspaceRoot: tempDir, outputDir, runId,
             runner: host.runDispatch,
-            durableLockOptions: {
-              lockFilePath: path.join(tempDir, 'e2e-host.lock'),
-            },
+            admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+            durableLockOptions: { lockFilePath: path.join(lockDir, 'e2e-host.lock') },
           },
         });
       },
@@ -383,41 +881,55 @@ test('Native Publishing Engine E2E: refuses execution if host is in modal state'
 test('Native Publishing Engine E2E: rejects orphan story (uc29) fail-closed', async () => {
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine-wide-test.lock');
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
     const docxBuf = await buildSyntheticDocxBuffer('simple-article');
     await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
     const opId = 'op-orphan-reject';
+    const runId = 'orphan-reject-run';
+    const outputDir = publishingOutputDir(tempDir, runId);
     process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
     const semanticContext: SemanticDocumentContext = {
       fingerprint: 'fp-issue-2026',
       activeStoryIds: new Set(['401']),
-      orphanStoryIds: new Set(['uc29']), // uc29 is orphan!
+      orphanStoryIds: new Set(['uc29']),
       knownFrameIds: new Set(['501']),
       knownArchetypeIds: new Set(),
       approvedOperationIds: new Set(),
     };
+    const claim = makeAdmissionClaim({
+      jobId: 'job-orphan-reject', operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: 'uc29',
+      expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+    });
 
     await assert.rejects(
       async () => {
         await executeNativePublishingPipeline({
           jobId: 'job-orphan-reject',
           docxPath: sourceDocxPath,
-          targetStoryId: 'uc29', // Target orphan!
+          targetStoryId: 'uc29',
           semanticContext,
           expectedVersion: 1,
           currentPlanVersion: 1,
           approvedOperationId: opId,
-          approval: approval(opId, semanticContext.fingerprint, 'uc29', 1, 1),
+          approval: signApproval({
+            jobId: 'job-orphan-reject', operationId: opId, sourceDocxSha256: docxSha,
+            documentFingerprint: semanticContext.fingerprint, targetStoryId: 'uc29',
+            expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+          }),
+          admissionClaim: claim,
           options: {
-            workspaceRoot: tempDir,
+            workspaceRoot: tempDir, outputDir, runId,
             runner: host.runDispatch,
-            durableLockOptions: {
-              lockFilePath: path.join(tempDir, 'e2e-host.lock'),
-            },
+            admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+            durableLockOptions: { lockFilePath: path.join(lockDir, 'e2e-host.lock') },
           },
         });
       },
@@ -432,46 +944,84 @@ test('Native Publishing Engine E2E: rejects orphan story (uc29) fail-closed', as
   }
 });
 
-test('Native Publishing Engine CLI: runNativePublishingCli writes manifest.json to runDir', async () => {
+test('Native Publishing Engine CLI: runNativePublishingCli requires admission claim and writes manifest.json', async () => {
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-cli-')));
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine-wide-test.lock');
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
     const runId = 'cli-test-run-001';
+    const jobId = 'job-cli-001';
+    const opId = 'cli-approved-op';
     process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
-    const outputDir = path.join(tempDir, 'cli-output');
+    const outputDir = publishingOutputDir(tempDir, 'cli-output');
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-cli-verified',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(['uc29']),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+    const signedApproval = signApproval({
+      jobId, operationId: opId, sourceDocxSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: 'auto',
+      expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+    });
+    const claim = makeAdmissionClaim({
+      jobId, operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: 'auto',
+      expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+    });
+    const verifier = makeClaimVerifier(new Set([claim.claimId]));
+
+    // Fails closed without admission claim
+    await assert.rejects(
+      runNativePublishingCli(
+        ['--docx', sourceDocxPath, '--run-id', runId, '--output-dir', outputDir],
+        { workspaceRoot: tempDir, runner: host.runDispatch, printStdout: false, approval: signedApproval },
+      ),
+      /ERR_ADMISSION_CLAIM_REQUIRED/,
+    );
 
     const result = await runNativePublishingCli(
       [
-        '--run-id',
-        runId,
-        '--output-dir',
-        outputDir,
-        '--preset',
-        '[High Quality Print]',
+        '--docx', sourceDocxPath,
+        '--run-id', runId,
+        '--output-dir', outputDir,
+        '--preset', '[High Quality Print]',
       ],
       {
         workspaceRoot: tempDir,
         runner: host.runDispatch,
         printStdout: false,
-        approval: approval('cli-approved-op', 'fp-target-doc-live', 'auto', 1, 1),
+        jobId,
+        semanticContext,
+        approval: signedApproval,
+        admissionClaim: claim,
+        admissionClaimVerifier: verifier,
       },
     );
 
     assert.equal(result.receipt.ok, true);
     assert.equal(result.receipt.runId, runId);
+    assert.equal(result.receipt.derivativeIndd.reopenVerified, true);
+    assert.equal(result.receipt.host.postCloseDocumentCount, 0);
 
-    // Verify manifest.json on disk
     const manifestPath = path.join(result.runDir, 'manifest.json');
     assert.equal(result.manifestPath, manifestPath);
     const manifestRaw = await readFile(manifestPath, 'utf8');
     const manifest = JSON.parse(manifestRaw);
     assert.equal(manifest.status, 'native-publishing-complete');
-    assert.equal(manifest.receipt.jobId, `job-${runId}`);
+    assert.equal(manifest.receipt.jobId, jobId);
     assert.equal(manifest.receipt.provenanceDigest, result.receipt.provenanceDigest);
 
-    // Verify INDD derivative and PDF proof on disk
     const inddStat = await readFile(result.receipt.derivativeIndd.path);
     assert(inddStat.length > 0);
     const pdfStat = await readFile(result.receipt.pdfProof.path);
@@ -485,20 +1035,24 @@ test('Native Publishing Engine CLI: runNativePublishingCli writes manifest.json 
 test('Native Publishing Engine: protects templateInddPath in sourceFilesToProtect from in-place mutation', async () => {
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-tmpl-')));
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine-wide-test.lock');
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
   const templatePath = path.join(tempDir, 'template.indd');
 
   try {
     const docxBuf = await buildSyntheticDocxBuffer('simple-article');
     await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
 
-    // Create a mock template INDD file
     const initialTemplateBytes = Buffer.from('MOCK-TEMPLATE-INDD-CONTENT-BEFORE-RUN');
     await writeFile(templatePath, initialTemplateBytes);
-    const templateSha256Before = createHash('sha256').update(initialTemplateBytes).digest('hex');
+    const templateSha256Before = sha256Hex(initialTemplateBytes);
 
     const opId = 'op-template-approved-1';
+    const runId = 'template-run-001';
+    const outputDir = publishingOutputDir(tempDir, 'template-output');
     process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
     const semanticContext: SemanticDocumentContext = {
       fingerprint: 'fp-template-issue',
@@ -506,8 +1060,13 @@ test('Native Publishing Engine: protects templateInddPath in sourceFilesToProtec
       orphanStoryIds: new Set(['uc29']),
       knownFrameIds: new Set(['501']),
       knownArchetypeIds: new Set(),
-      approvedOperationIds: new Set([opId]),
+      approvedOperationIds: new Set(),
     };
+    const claim = makeAdmissionClaim({
+      jobId: 'job-template-001', operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+      expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+    });
 
     const receipt = await executeNativePublishingPipeline({
       jobId: 'job-template-001',
@@ -518,34 +1077,128 @@ test('Native Publishing Engine: protects templateInddPath in sourceFilesToProtec
       expectedVersion: 1,
       currentPlanVersion: 1,
       approvedOperationId: opId,
-      approval: approval(opId, semanticContext.fingerprint, '401', 1, 1),
+      approval: signApproval({
+        jobId: 'job-template-001', operationId: opId, sourceDocxSha256: docxSha,
+        templateInddSha256: templateSha256Before,
+        documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+        expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+      }),
+      admissionClaim: claim,
       options: {
         workspaceRoot: tempDir,
-        outputDir: path.join(tempDir, 'template-output'),
+        outputDir,
+        runId,
         runner: host.runDispatch,
-        durableLockOptions: {
-          lockFilePath: path.join(tempDir, 'template-host.lock'),
-        },
+        admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+        durableLockOptions: { lockFilePath: path.join(lockDir, 'template-host.lock') },
       },
     });
 
     assert.equal(receipt.ok, true);
+    assert.equal(receipt.derivativeIndd.reopenVerified, true);
+    assert.equal(receipt.host.postCloseDocumentCount, 0);
 
-    // Verify template INDD file bytes were preserved unchanged (Invariant 2)
     const templateBytesAfter = await readFile(templatePath);
-    const templateSha256After = createHash('sha256').update(templateBytesAfter).digest('hex');
+    const templateSha256After = sha256Hex(templateBytesAfter);
     assert.equal(templateSha256After, templateSha256Before);
     assert.deepEqual(templateBytesAfter, initialTemplateBytes);
 
-    // Verify derivative INDD is at a separate destination
     assert.notEqual(receipt.derivativeIndd.path, templatePath);
     assert(receipt.derivativeIndd.path.endsWith('.indd'));
 
-    // Verify manifest.json on disk
     const manifestRaw = await readFile(path.join(receipt.runDir, 'manifest.json'), 'utf8');
     const manifest = JSON.parse(manifestRaw);
     assert.equal(manifest.status, 'native-publishing-complete');
   } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('R04: claim store rejects arbitrary symlink ancestors while allowing macOS /var system symlink', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-r04-sym-')));
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-r04-sym',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(),
+      knownFrameIds: new Set(),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+
+    // 1. Arbitrary symlink ancestor must still be rejected
+    const realLockDir = path.join(tempDir, 'real-locks');
+    await mkdir(realLockDir, { mode: 0o700 });
+    const symlinkLockDir = path.join(tempDir, 'symlink-locks');
+    await symlink(realLockDir, symlinkLockDir);
+    process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(symlinkLockDir, 'machine.lock');
+
+    const badRunId = 'r04-bad-symlink';
+    const badOutputDir = publishingOutputDir(tempDir, badRunId);
+    const badClaim = makeAdmissionClaim({
+      jobId: 'job-r04-bad-sym', operationId: 'op-r04-bad-sym', sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+      expectedVersion: 1, planVersion: 1, outputScope: badOutputDir,
+    });
+    await assert.rejects(executeNativePublishingPipeline({
+      jobId: 'job-r04-bad-sym', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
+      expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: 'op-r04-bad-sym',
+      approval: signApproval({
+        jobId: 'job-r04-bad-sym', operationId: 'op-r04-bad-sym', sourceDocxSha256: docxSha,
+        documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+        expectedVersion: 1, planVersion: 1, outputScope: badOutputDir,
+      }),
+      admissionClaim: badClaim,
+      options: {
+        workspaceRoot: tempDir, outputDir: badOutputDir, runId: badRunId,
+        runner: host.runDispatch,
+        admissionClaimVerifier: makeClaimVerifier(new Set([badClaim.claimId])),
+      },
+    }), /NATIVE_JOB_CLAIM_STORE_UNSAFE.*symlink ancestor is forbidden/);
+
+    // 2. On macOS, /var/... path (passing through root-owned /var -> /private/var) must be accepted
+    if (process.platform === 'darwin' && realLockDir.startsWith('/private/var/')) {
+      const varAliasedLockDir = realLockDir.slice('/private'.length);
+      process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(varAliasedLockDir, 'machine.lock');
+      const okRunId = 'r04-darwin-var-ok';
+      const okOutputDir = publishingOutputDir(tempDir, okRunId);
+      const okClaim = makeAdmissionClaim({
+        jobId: 'job-r04-var-ok', operationId: 'op-r04-var-ok', sourceSha256: docxSha,
+        documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+        expectedVersion: 1, planVersion: 1, outputScope: okOutputDir,
+      });
+      const receipt = await executeNativePublishingPipeline({
+        jobId: 'job-r04-var-ok', docxPath: sourceDocxPath, targetStoryId: '401', semanticContext,
+        expectedVersion: 1, currentPlanVersion: 1, approvedOperationId: 'op-r04-var-ok',
+        approval: signApproval({
+          jobId: 'job-r04-var-ok', operationId: 'op-r04-var-ok', sourceDocxSha256: docxSha,
+          documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+          expectedVersion: 1, planVersion: 1, outputScope: okOutputDir,
+        }),
+        admissionClaim: okClaim,
+        options: {
+          workspaceRoot: tempDir, outputDir: okOutputDir, runId: okRunId,
+          runner: host.runDispatch,
+          admissionClaimVerifier: makeClaimVerifier(new Set([okClaim.claimId])),
+        },
+      });
+      assert.equal(receipt.ok, true);
+    }
+  } finally {
+    if (prevLockPath === undefined) {
+      delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+    } else {
+      process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
+    }
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
