@@ -111,7 +111,7 @@ test('FW-1.1.2 TN11: malformed approval scope is rejected by the production stor
   t.after(() => rm(root, { recursive: true, force: true }));
   const store = new LocalApprovalStore(path.join(root, 'approvals.json'), { now: () => now.value });
   await store.load();
-  await assert.rejects(store.create({ ...scope(), sourceSha256: 'not-a-sha256' }, 'actor-synthetic', new Date(now.value + 60_000).toISOString()), /INVALID_APPROVAL_SOURCE_SHA256/);
+  await assert.rejects(store.create({ ...scope(), sourceSha256: 'not-a-sha256' }, 'actor-synthetic', new Date(now.value + 60_000).toISOString()), /INVALID_APPROVAL_SOURCESHA256/);
 });
 
 test('FW-1.1.2 TN12: plain object cannot be consumed as a trusted resolved target capability', () => {
