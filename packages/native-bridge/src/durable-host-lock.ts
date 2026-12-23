@@ -573,6 +573,10 @@ export async function acquireDurableHostLock(
     if (readErr instanceof HostLockStateError) {
       throw readErr;
     }
+    if ((readErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      // Race: lock file was unlinked between lstat() and open(); retry acquisition cleanly.
+      return acquireDurableHostLock(jobId, options);
+    }
     if ((readErr as NodeJS.ErrnoException)?.code === 'ELOOP') {
       throw new HostLockStateError(
         `UNSAFE_HOST_LOCK_FILE: existing lock at ${lockFilePath} is a symlink; refusing to follow.`,
