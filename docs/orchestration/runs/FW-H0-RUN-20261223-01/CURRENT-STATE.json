@@ -1,6 +1,6 @@
 {
   "runId": "FW-H0-RUN-20261223-01",
-  "updatedAtUtc": "2026-12-23T15:05:06+00:00",
+  "updatedAtUtc": "2026-12-23T15:10:18+00:00",
   "state": "parallel-frontier-execution-active",
   "productBaseline": "843dcdb4798126bd9f04c006ac994943386138be",
   "proposalReference": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
@@ -32,7 +32,8 @@
       "FW-0.3.2 hosted Actions job independently inspected: frozen install, lint, tests, build and E2E all successful",
       "FW-0.3.2 controlled integration merge candidate created locally; exact candidate tree retained and actual-checkout default test gate passed 727/727",
       "FW-0.3.2 integration candidate published and verified as PR #77; main baseline unchanged and merge held",
-      "PR #74 ledger body and PR #75/#76 status descriptions reconciled after EXCHANGE-0018"
+      "PR #74 ledger body and PR #75/#76 status descriptions reconciled after EXCHANGE-0018",
+      "EXCHANGE-0020 RUL-089–100 recorded; PR #77 integration-specific hosted workflow 51363246313 independently retrieved as successful"
     ],
     "active": [
       "complete exact FW-0.4.1 prerequisite receipt and targeted FW-5.1.1 taxonomy qualification",
@@ -40,15 +41,16 @@
       "continue FW-1.1.1/.2 exact authority-chain preflight and threat-negative fixture design"
     ],
     "blockedOrUnsupported": [
-      "FW-0.3.2 controlled integration authorized; main merge remains unauthorized",
+      "FW-MAIN-RELEASE-01 conditionally authorized for PR #77 only; execution remains gated on MR01–MR10",
       "FW-0.5.2 bounded operational recommendation awaits Co-Owner acceptance; Q08 partial and Q09 not qualified; canary worktree quarantined because external outstanding-operation status is unknown",
       "safe worker resource release, global cooperative pause, controller succession, and general forced cancellation are not verified",
       "shared clone root has 385 staged deletions; state is QUARANTINED — ROOT CAUSE UNKNOWN — RECOVERY DEFERRED",
       "canonical incident investigation closed administratively; prior origin remains PRIOR_REMOTE_CONFIGURATION_UNKNOWN; no restoration attempted",
-      "no downstream product implementation is authorized; FW-5.3.1, FW-1.1.2, FW-0.4.2 and FW-5.1.1 qualification/acceptance remain distinct"
+      "no other main merge, unrestricted implementation, native mutation or destructive cleanup is authorized"
     ],
     "next": [
-      "send EXCHANGE-0019 with integration PR, exact-tree checks, and bounded contract/security frontier status",
+      "publish the independently reviewed ledger record for EXCHANGE-0020 and integration workflow 51363246313",
+      "satisfy MR01–MR10 and execute the conditionally authorized PR #77 standard merge-commit release",
       "complete exact FW-0.4.1 prerequisite receipt and targeted FW-5.1.1 taxonomy qualification",
       "prepare narrow FW-5.3.1 report-object audit coverage proposal; product implementation remains separately gated",
       "continue FW-1.1.1/.2 exact authority-chain preflight and threat-negative fixture design"
@@ -62,9 +64,9 @@
     "diskUsedPercentAtSnapshot": 96,
     "capacityConclusion": "two lightweight native workers plus one independent verifier are the initial cap; current full-volume state is 96%, so expensive jobs require per-operation storage admission"
   },
-  "productTests": "FW-0.3.2-R1 exact candidate d21c5f9cd6a036a6f048659b80e2a928dd6b98ac/tree 22e5184b7b4050c44fa3399fd584ad46e877cb4e, parent 0923f129e9fa97773471e3691baa297ba610e60c. Bun 1.4.0 focused regression 8/8; default bun run test 727/727, 0 failed/0 skipped; bun run lint (tsc --noEmit) passed; diff-check passed; clean worktree. Independent Critic PASS and Co-Owner task ACCEPTED. GitHub Actions run 51351781496 completed with success. No build, E2E, or native InDesign was run locally.",
+  "productTests": "Accepted candidate d21c5f9cd6a036a6f048659b80e2a928dd6b98ac and integration candidate ec5c6adcbfc6d9bd2f024c503c303807fa0892a4 have identical tree 22e5184b7b4050c44fa3399fd584ad46e877cb4e. Actual integration checkout default test gate passed 727/727, 0 failed/0 skipped. Hosted integration workflow 51363246313 / job 158688745036 completed success with dependency install, pinned Chromium, typecheck, unit/contract/security tests, production build and editorial browser regression suite. Critic did not rerun product tests. No native InDesign was run.",
   "nativeHost": "not accessed",
-  "remotePublication": "PR #74 remains open/Draft/unmerged with current body updated to ledger commit 9a603d711cece2fbc64a7895f30d12c1b26f6599. PR #75 and PR #76 remain open/Draft/unmerged with EXCHANGE-0018 status corrections in their bodies. PR #77 remains open/Draft/unmerged at integration head ec5c6adcbfc6d9bd2f024c503c303807fa0892a4. Main is baseline and main merge remains unauthorized.",
+  "remotePublication": "Ledger branch and PR #74 head f9fb611e4b50f36bf5b851e3198c64e062cf9e16/tree 2e731da7877a9613653020e6d1f60dd7cf4e2f56 are published; PR #74 body points to this candidate. PR #75 accepted candidate d21c5f9cd6a036a6f048659b80e2a928dd6b98ac and PR #76 partial evidence candidate cdfb5d7c83209e6b13668187af0a55471b3d8d83 remain open/Draft/unmerged. PR #77 integration head ec5c6adcbfc6d9bd2f024c503c303807fa0892a4 is open/Draft/unmerged and conditionally authorized for main release only after MR01–MR10.",
   "checkpoint0006IndependentReview": {
     "threadId": "01a2a31f-f516-73a3-af57-124be20bca19",
     "turnId": "01a2a31f-f5fc-7a61-ab04-a419d215ca3d",

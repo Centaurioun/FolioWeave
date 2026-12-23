@@ -86,3 +86,20 @@ Run: `FW-H0-RUN-20261223-01`
 - **D-027 — H3 scope:** D1 returned 26 and D2 returned 28 proposed H3 recommendations; no H3 is accepted. D2's initial 27 count was corrected to 28 and its table contains all IDs.
 - **D-028 — FW-0.6.1 scope:** target only relevant test-discovery lineage; unrelated search hits do not block this bounded change.
 - **D-029 — FW-0.3.2:** despite assembled prerequisite evidence, no Builder dispatch occurs until independent Critic and Co-Owner dispositions plus task-specific writer/resource leases.
+
+## Co-Owner rulings and H0 decisions after EXCHANGE-0018
+
+- **RUL-089:** Integration candidate ec5c6adcbfc6d9bd2f024c503c303807fa0892a4 receives conditional integration acceptance.
+- **RUL-090:** Integration-specific hosted workflow run 51363246313 is independently recognized as SUCCESS.
+- **RUL-091:** Conditional main-release authorization is granted exclusively for PR #77, subject to MR01–MR10; no extra routine authorization exchange is required if every gate passes.
+- **RUL-092:** Preserve the accepted product history and exact candidate tree through a standard merge commit; do not squash, rebase, force-push or bypass protection.
+- **RUL-093:** The corrected ledger delta may be published after verifying exact reviewed content matches the proposed commit.
+- **RUL-094:** Prioritize the exact FW-0.4.1 prerequisite-closure receipt and independent review.
+- **RUL-095:** Prioritize bounded FW-5.1.1 QC taxonomy and severity-policy qualification.
+- **RUL-096:** Prioritize FW-0.4.2 contract groups consumed by FW-5.3.1 and FW-1.1.2; maintain contract definition and implementation evidence separately.
+- **RUL-097:** Advance FW-5.3.1 artifact audit correction to an implementation-ready proposal; product implementation remains gated by accepted dependencies.
+- **RUL-098:** Continue FW-1.1.1 preflight and FW-1.1.2 identity/approval/job/target threat design in existing scopes.
+- **RUL-099:** After main advances, reconcile historical evidence baseline and current product baseline explicitly; do not automatically rebase active branches.
+- **RUL-100:** No other main merge, unrestricted product implementation, native mutation or destructive cleanup is authorized.
+- **D-030 — Conditional release:** execute MR01–MR10 immediately before standard merge of PR #77; stop on any failed or unverified gate. Verify resulting commit/tree/parents, PR statuses and hosted checks afterward.
+- **D-031 — Rolling frontier:** prioritize closure receipts for FW-0.4.1 and FW-5.1.1, then consumer-driven contract evidence; continue FW-5.3.1 proposal and FW-1.1.1/.2 independently.
