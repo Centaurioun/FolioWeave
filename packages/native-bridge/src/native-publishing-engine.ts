@@ -56,7 +56,10 @@ export interface AdmissionClaimBinding {
   readonly operationDigest: string;
   readonly resolvedTargetDigest: string;
   readonly sourceArtifactId: string;
+  /** Admitted document/IDML SHA-256 matching approval.scope.sourceSha256 and job.sourceSha256. */
   readonly sourceSha256: string;
+  /** Optional explicit DOCX manuscript SHA-256 when bound at admission time. */
+  readonly sourceDocxSha256?: string;
   readonly documentFingerprint: string;
   readonly targetStoryId: string;
   readonly expectedVersion: number;
@@ -83,6 +86,13 @@ export type AdmissionClaimVerifier = (
   context: AdmissionClaimVerificationContext,
 ) => Promise<void> | void;
 
+export interface NativeJobLifecycleHooks {
+  readonly onBeforeDispatch?: (info: { jobId: string; hostLockId: string; runDir: string }) => Promise<void> | void;
+  readonly onSucceeded?: (info: { jobId: string; hostLockId: string; runDir: string }) => Promise<void> | void;
+  readonly onFailed?: (info: { jobId: string; error: string; stage: string }) => Promise<void> | void;
+  readonly onUnknownOutcome?: (info: { jobId: string; error: string; stage: string }) => Promise<void> | void;
+}
+
 export interface NativePublishingEngineOptions {
   readonly workspaceRoot?: string;
   readonly outputDir?: string;
@@ -95,6 +105,7 @@ export interface NativePublishingEngineOptions {
   readonly durableLockOptions?: DurableHostLockOptions;
   readonly recoveryStore?: DurableRecoveryStore;
   readonly admissionClaimVerifier?: AdmissionClaimVerifier;
+  readonly jobLifecycleHooks?: NativeJobLifecycleHooks;
   readonly verifyReopen?: boolean;
 }
 
@@ -253,7 +264,8 @@ async function verifyAdmissionClaimBinding(
     binding.jobId !== context.jobId ||
     binding.actorId !== context.actorId ||
     binding.operationId !== context.operationId ||
-    binding.sourceSha256 !== context.sourceDocxSha256 ||
+    !binding.sourceSha256 ||
+    (binding.sourceDocxSha256 !== undefined && binding.sourceDocxSha256 !== context.sourceDocxSha256) ||
     binding.documentFingerprint !== context.documentFingerprint ||
     binding.targetStoryId !== context.targetStoryId ||
     binding.expectedVersion !== context.expectedVersion ||
@@ -529,7 +541,8 @@ export async function ensureSafePublishingDirectory(
       await assertPrivateNonSymlinkDirectory(dir, 'PUBLISHING_DIR_UNSAFE');
     }
   } else {
-    await mkdir(canonicalAuthorizedRoot, { mode: 0o700 }).catch((err: NodeJS.ErrnoException) => {
+    await assertNoSymlinkAncestors(canonicalAuthorizedRoot, 'PUBLISHING_DIR_UNSAFE');
+    await mkdir(canonicalAuthorizedRoot, { recursive: true, mode: 0o700 }).catch((err: NodeJS.ErrnoException) => {
       if (err?.code !== 'EEXIST') throw err;
     });
     await assertPrivateNonSymlinkDirectory(canonicalAuthorizedRoot, 'PUBLISHING_DIR_UNSAFE');
@@ -664,6 +677,8 @@ export async function executeNativePublishingPipeline(
         hostLockId: lock.payload.lockId,
       });
 
+      const jobLifecycleHooks = request.options?.jobLifecycleHooks;
+
       // Step A: Host Preflight (verify idle, responsive, modalState === false, documentCount === 0)
       const startPreflight = performance.now();
       let hostCheck: Awaited<ReturnType<typeof assertHostIdleAndClean>>;
@@ -672,6 +687,11 @@ export async function executeNativePublishingPipeline(
       } catch (error) {
         await recoveryStore.recordTransition(request.jobId, 'FAILED', {
           details: { dispatchEvidence: 'no-native-command-dispatched', step: 'host-preflight', error: String(error) },
+        });
+        await jobLifecycleHooks?.onFailed?.({
+          jobId: request.jobId,
+          error: String(error),
+          stage: 'host-preflight',
         });
         throw error;
       }
@@ -682,6 +702,20 @@ export async function executeNativePublishingPipeline(
         modalState: hostCheck.modalState,
         documentCount: hostCheck.openDocCount,
       };
+
+      // Transition durable job state (queued -> running) inside the host lock BEFORE first dispatch
+      try {
+        await jobLifecycleHooks?.onBeforeDispatch?.({
+          jobId: request.jobId,
+          hostLockId: lock.payload.lockId,
+          runDir,
+        });
+      } catch (error) {
+        await recoveryStore.recordTransition(request.jobId, 'FAILED', {
+          details: { dispatchEvidence: 'no-native-command-dispatched', step: 'before-dispatch-hook', error: String(error) },
+        });
+        throw error;
+      }
 
       // Transition lock state to dispatched and record EXECUTING state
       await lock.transitionState('dispatched', { runId, step: 'creating-fixture' });
@@ -753,6 +787,11 @@ export async function executeNativePublishingPipeline(
           destinationInddPath: plannedDerivativeInddPath,
           destinationPdfPath: plannedProofPdfPath,
           details: { error: String(fixtureError), step: 'fixture-dispatch-outcome-ambiguous' },
+        });
+        await jobLifecycleHooks?.onUnknownOutcome?.({
+          jobId: request.jobId,
+          error: String(fixtureError),
+          stage: 'fixture-dispatch-outcome-ambiguous',
         });
         throw fixtureError;
       }
@@ -881,6 +920,11 @@ export async function executeNativePublishingPipeline(
           destinationPdfPath: pdfReceipt?.pdfPath ?? plannedProofPdfPath,
           details: { error: String(pipelineErr) },
         });
+        await jobLifecycleHooks?.onUnknownOutcome?.({
+          jobId: request.jobId,
+          error: String(pipelineErr),
+          stage: 'publishing-pipeline',
+        });
         throw pipelineErr;
       } finally {
         await lock.heartbeat({ step: 'closing-host-document' });
@@ -919,6 +963,11 @@ export async function executeNativePublishingPipeline(
             destinationPdfPath: pdfReceipt?.pdfPath,
             details: { error: String(closeError), step: 'target-cleanup-outcome-ambiguous' },
           });
+          await jobLifecycleHooks?.onUnknownOutcome?.({
+            jobId: request.jobId,
+            error: String(closeError),
+            stage: 'target-cleanup-outcome-ambiguous',
+          });
         }
         if (closeError && !pipelineThrew) {
           throw closeError;
@@ -940,6 +989,11 @@ export async function executeNativePublishingPipeline(
           nativeDocId,
           workingInddPath,
           details: { error: `${postCloseCount} document(s) remained open after close.`, step: 'target-cleanup-incomplete' },
+        });
+        await jobLifecycleHooks?.onUnknownOutcome?.({
+          jobId: request.jobId,
+          error: `${postCloseCount} document(s) remained open after close.`,
+          stage: 'target-cleanup-incomplete',
         });
         throw new Error(`Host cleanup failed: ${postCloseCount} document(s) remained open after close.`);
       }
@@ -1037,6 +1091,11 @@ export async function executeNativePublishingPipeline(
         details: { status: 'complete', runId },
       });
       await lock.transitionState('response-received', { runId, status: 'complete' });
+      await jobLifecycleHooks?.onSucceeded?.({
+        jobId: request.jobId,
+        hostLockId: lock.payload.lockId,
+        runDir,
+      });
 
       return receipt;
     },

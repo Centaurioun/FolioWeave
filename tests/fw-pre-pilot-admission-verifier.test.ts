@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
+import { createServer } from 'node:http';
 import { mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,11 +24,13 @@ import {
   assertApprovedPdfExportPreset,
   APPROVED_PDF_EXPORT_PRESETS,
   DEFAULT_PDF_EXPORT_PRESET,
+  ensureSafePublishingDirectory,
   executeNativePublishingPipeline,
   type AdmissionClaimBinding,
   type AdmissionClaimVerificationContext,
   type NativePublishingApproval,
 } from '../packages/native-bridge/src/native-publishing-engine.ts';
+import { createAppServer } from '../server.ts';
 import {
   admitApprovedNativeOperation,
   ApprovalClaimJournal,
@@ -39,11 +42,13 @@ import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import {
   createDurableAdmissionClaimVerifier,
+  createDurableJobLifecycleHooks,
   DurableAdmissionVerificationError,
 } from '../src/server/native-admission-verifier.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { runNativePublishingCli } from '../tools/native-inspector/run-native-publishing-engine.ts';
+import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
 const PAIRING_SECRET = 'pre-pilot-synthetic-pairing-secret-0123456789abcdef';
 const APPROVAL_KEY = 'pre-pilot-synthetic-approval-hmac-key';
@@ -370,9 +375,15 @@ test('createDurableAdmissionClaimVerifier accepts valid admitted record and reje
     (err: unknown) => err instanceof DurableAdmissionVerificationError && err.code === 'ERR_DURABLE_CLAIM_STATE_INVALID',
   );
 
-  // Tampered sourceSha256
+  // Tampered admitted document sourceSha256
   await assert.rejects(
-    () => verifier({ ...f.binding, sourceSha256: '0'.repeat(64) }, { ...f.context, sourceDocxSha256: '0'.repeat(64) }),
+    () => verifier({ ...f.binding, sourceSha256: '0'.repeat(64) }, f.context),
+    (err: unknown) => err instanceof DurableAdmissionVerificationError && err.code === 'ERR_DURABLE_APPROVAL_MISMATCH',
+  );
+
+  // Tampered optional sourceDocxSha256 mismatch
+  await assert.rejects(
+    () => verifier({ ...f.binding, sourceDocxSha256: '1'.repeat(64) }, f.context),
     (err: unknown) => err instanceof DurableAdmissionVerificationError && err.code === 'ERR_DURABLE_APPROVAL_MISMATCH',
   );
 
@@ -592,4 +603,378 @@ test('pdfExportPreset policy rejects unapproved presets and CLI creates zero dir
   // Assert zero .local directory was created on disk!
   const rootEntries = await readdir(root);
   assert.deepEqual(rootEntries, ['article.docx']);
+});
+
+test('Integrated HTTP admit (IDML) + distinct DOCX + durable verifier + lifecycle hooks + concurrent reload + nested authorizedOutputRoot', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-pr91-integrated-')));
+  const host = createMockExtendScriptHost();
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(root, 'machine.lock');
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = APPROVAL_KEY;
+  t.after(async () => {
+    host.cleanup();
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  });
+
+  // Gap #4: ensureSafePublishingDirectory creates non-existent explicit authorizedOutputRoot recursively
+  const nestedAuthRoot = path.join(root, 'new-auth-parent', 'publishing-root');
+  const createdRunDir = await ensureSafePublishingDirectory(root, undefined, 'nested-init-01', nestedAuthRoot);
+  assert.equal(createdRunDir, path.join(nestedAuthRoot, 'nested-init-01'));
+
+  const now = () => Date.now();
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  await repository.ensureInitialized();
+  const project = repository.listProjects()[0]!;
+  const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;
+  const idmlBytes = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const ingested = await repository.ingestBuffer(project.projectId, 'integrated.idml', idmlBytes, true);
+  const file = ingested.file;
+  const report = repository.getIdmlReport(file.fileId)!;
+  const activeStory = report.stories.find((s) => s.isActive && s.editSafety === 'safe-editable')!;
+  const activeFrame = report.textFrames.find((f) => f.parentStoryId === activeStory.storyId && f.isVisible)!;
+
+  const basePlan = snapshot.issuePlans[0]!;
+  const article = basePlan.articles[0]!;
+  const confirmedPlan: VersionedIssuePlan = {
+    ...basePlan,
+    version: basePlan.version + 1,
+    articles: basePlan.articles.map((item) =>
+      item.articleId === article.articleId
+        ? {
+            ...item,
+            targetIssueFileId: file.fileId,
+            targetStoryId: activeStory.storyId,
+            bindingStatus: 'confirmed' as const,
+          }
+        : item,
+    ),
+  };
+  repository.saveIssuePlan(confirmedPlan);
+
+  const artifactStore = new LocalArtifactStore(path.join(root, 'artifacts-v1'), { now });
+  await artifactStore.load();
+  await artifactStore.putSource({ projectId: project.projectId, bytes: idmlBytes });
+
+  const approvalStorePath = path.join(root, 'approval-records-v1.json');
+  const approvalStore = new LocalApprovalStore(approvalStorePath, { now });
+  await approvalStore.load();
+
+  const jobStoreRoot = path.join(root, 'native-jobs-v1');
+  const jobStore = new NativeJobStore(jobStoreRoot, { now });
+  await jobStore.load();
+
+  const claimJournalRoot = path.join(root, 'approval-claims-v1');
+  const claimJournal = new ApprovalClaimJournal(claimJournalRoot, { now, approvalStorePath });
+  await claimJournal.load();
+
+  const app = await createAppServer({
+    dataRoot: root,
+    projectRepository: repository,
+    approvalStore,
+    jobStore,
+    artifactStore,
+    claimJournal,
+    pairingSecret: PAIRING_SECRET,
+    now,
+  });
+  const server = createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  t.after(async () => {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  });
+
+  const post = async (route: string, body: unknown, cookie?: string) => {
+    const response = await fetch(`${baseUrl}${route}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: baseUrl,
+        ...(cookie ? { Cookie: cookie } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+    return { response, body: (await response.json()) as Record<string, any> };
+  };
+
+  const pairedRes = await post('/api/local-identity/pair', { pairingSecret: PAIRING_SECRET });
+  assert.equal(pairedRes.response.status, 200);
+  const cookie = pairedRes.response.headers.get('set-cookie')!.split(';', 1)[0]!;
+
+  // Distinct real DOCX manuscript (different SHA-256 from IDML)
+  const docxPath = path.join(root, 'distinct-manuscript.docx');
+  const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+  await writeFile(docxPath, docxBuf);
+  const docxSha = sha256Hex(docxBuf);
+  assert.notEqual(docxSha, file.sha256);
+
+  const admitViaHttp = async (opId: string, idemKey: string) => {
+    const operation: EditOperation = {
+      schemaVersion: SCHEMA_VERSION,
+      operationId: opId,
+      documentFingerprint: report.documentFingerprint,
+      operation: 'replace_story_content',
+      target: { storyId: activeStory.storyId, frameId: activeFrame.frameId },
+      sourceArticleId: article.articleId,
+      bindingState: 'confirmed',
+      preconditions: [{ field: 'document.sha256', operator: 'unchanged-hash', value: file.sha256 }],
+      preserve: [],
+      requiresApproval: true,
+    };
+    const created = await post(
+      '/api/operations/approvals',
+      {
+        fileId: file.fileId,
+        operation,
+        planId: confirmedPlan.planId,
+        expectedVersion: confirmedPlan.version,
+      },
+      cookie,
+    );
+    assert.equal(created.response.status, 201);
+    const approvalId = created.body.approval.approvalId as string;
+    const admitted = await post(
+      '/api/operations/admit',
+      {
+        contractId: APPROVAL_CONSUMPTION_CONTRACT_ID,
+        contractVersion: APPROVAL_CONSUMPTION_CONTRACT_VERSION,
+        schemaFingerprint: APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+        fileId: file.fileId,
+        planId: confirmedPlan.planId,
+        expectedVersion: confirmedPlan.version,
+        approvalId,
+        idempotencyKey: idemKey,
+        operation,
+      },
+      cookie,
+    );
+    assert.equal(admitted.response.status, 201);
+    const job = admitted.body.job as { jobId: string; sourceSha256: string; approvalId: string; state: string };
+    const claim = admitted.body.claim as {
+      claimId: string;
+      actorId: string;
+      requestDigest: string;
+      bindingDigest: string;
+      operationDigest: string;
+      resolvedTargetDigest: string;
+      sourceArtifactId: string;
+    };
+    return { job, claim, operation };
+  };
+
+  const makeSigningApproval = (jobId: string, actorId: string, opId: string, outputScope: string): NativePublishingApproval => {
+    const ts = Date.now();
+    const scope = {
+      jobId,
+      actorId,
+      operationId: opId,
+      operation: 'native-publish',
+      sourceDocxSha256: docxSha,
+      templateInddSha256: null,
+      documentFingerprint: report.documentFingerprint,
+      targetStoryId: activeStory.storyId,
+      expectedVersion: confirmedPlan.version,
+      planVersion: confirmedPlan.version,
+      outputScope,
+      approvedAt: new Date(ts - 1_000).toISOString(),
+      expiresAt: new Date(ts + 10 * 60_000).toISOString(),
+    };
+    return {
+      ...scope,
+      signature: createHmac('sha256', APPROVAL_KEY).update(canonicalizeUtf8NfcJson(scope)).digest('hex'),
+    };
+  };
+
+  // --- Scenario 1: Happy path (distinct DOCX + IDML HTTP admit -> queued -> running -> succeeded) ---
+  const happy = await admitViaHttp('op-pr91-happy', 'idem-pr91-happy');
+  const happyRunId = 'pr91-happy-run';
+  const happyOutputRoot = path.join(root, 'happy-auth-root');
+  const happyOutputDir = path.join(happyOutputRoot, happyRunId);
+  const happyClaim: AdmissionClaimBinding = {
+    claimId: happy.claim.claimId,
+    jobId: happy.job.jobId,
+    approvalId: happy.job.approvalId,
+    actorId: happy.claim.actorId,
+    operationId: happy.operation.operationId,
+    requestDigest: happy.claim.requestDigest,
+    bindingDigest: happy.claim.bindingDigest,
+    operationDigest: happy.claim.operationDigest,
+    resolvedTargetDigest: happy.claim.resolvedTargetDigest,
+    sourceArtifactId: happy.claim.sourceArtifactId,
+    sourceSha256: happy.job.sourceSha256,
+    sourceDocxSha256: docxSha,
+    documentFingerprint: report.documentFingerprint,
+    targetStoryId: activeStory.storyId,
+    expectedVersion: confirmedPlan.version,
+    planVersion: confirmedPlan.version,
+    outputScope: happyOutputDir,
+    state: 'job_admitted',
+  };
+
+  const verifier = createDurableAdmissionClaimVerifier({
+    claimJournal,
+    approvalStore,
+    jobStore,
+    authorizedOutputRoot: happyOutputRoot,
+    now,
+  });
+
+  // Gap #3: Concurrent dual calls to createDurableAdmissionClaimVerifier do NOT throw unloaded error
+  await Promise.all([
+    verifier(happyClaim, {
+      jobId: happy.job.jobId,
+      actorId: happy.claim.actorId,
+      operationId: happy.operation.operationId,
+      sourceDocxSha256: docxSha,
+      templateInddSha256: null,
+      documentFingerprint: report.documentFingerprint,
+      targetStoryId: activeStory.storyId,
+      expectedVersion: confirmedPlan.version,
+      planVersion: confirmedPlan.version,
+      outputScope: happyOutputDir,
+    }),
+    verifier(happyClaim, {
+      jobId: happy.job.jobId,
+      actorId: happy.claim.actorId,
+      operationId: happy.operation.operationId,
+      sourceDocxSha256: docxSha,
+      templateInddSha256: null,
+      documentFingerprint: report.documentFingerprint,
+      targetStoryId: activeStory.storyId,
+      expectedVersion: confirmedPlan.version,
+      planVersion: confirmedPlan.version,
+      outputScope: happyOutputDir,
+    }),
+  ]);
+
+  const semanticContext = buildSemanticContext(
+    report,
+    file.sha256,
+    new Set(snapshot.archetypes.map((a) => a.archetypeId)),
+  );
+  // Map admitted IDML storyId (u310) onto the mock VM fixture's synthetic storyId (401).
+  let mockFixtureStoryId = '401';
+  const mappedRunner: typeof host.runDispatch = async (input) => {
+    const params =
+      input.stepName === 'place-docx-target-story' && input.params.targetStoryId === activeStory.storyId
+        ? { ...input.params, targetStoryId: mockFixtureStoryId }
+        : input.params;
+    const res = await host.runDispatch({ ...input, params });
+    if (input.stepName === '02-create-fixture' && res.parsedResult?.ok) {
+      const receipt = res.parsedResult.receipt as { storyId?: string } | undefined;
+      if (receipt?.storyId) mockFixtureStoryId = receipt.storyId;
+    }
+    return res;
+  };
+  const receipt = await executeNativePublishingPipeline({
+    jobId: happy.job.jobId,
+    docxPath,
+    targetStoryId: activeStory.storyId,
+    semanticContext,
+    expectedVersion: confirmedPlan.version,
+    currentPlanVersion: confirmedPlan.version,
+    approvedOperationId: happy.operation.operationId,
+    approval: makeSigningApproval(happy.job.jobId, happy.claim.actorId, happy.operation.operationId, happyOutputDir),
+    admissionClaim: happyClaim,
+    options: {
+      workspaceRoot: root,
+      authorizedOutputRoot: happyOutputRoot,
+      outputDir: happyOutputDir,
+      runId: happyRunId,
+      runner: mappedRunner,
+      admissionClaimVerifier: verifier,
+      jobLifecycleHooks: createDurableJobLifecycleHooks(jobStore),
+    },
+  });
+  assert.equal(receipt.ok, true);
+  assert.equal((await jobStore.get(happy.job.jobId))?.state, 'succeeded');
+
+  // --- Scenario 2: Post-dispatch failure transitions job to unknown-outcome & blocks replay after restart ---
+  const failing = await admitViaHttp('op-pr91-fail', 'idem-pr91-fail');
+  const failRunId = 'pr91-fail-run';
+  const failOutputDir = path.join(happyOutputRoot, failRunId);
+  const failClaim: AdmissionClaimBinding = {
+    claimId: failing.claim.claimId,
+    jobId: failing.job.jobId,
+    approvalId: failing.job.approvalId,
+    actorId: failing.claim.actorId,
+    operationId: failing.operation.operationId,
+    requestDigest: failing.claim.requestDigest,
+    bindingDigest: failing.claim.bindingDigest,
+    operationDigest: failing.claim.operationDigest,
+    resolvedTargetDigest: failing.claim.resolvedTargetDigest,
+    sourceArtifactId: failing.claim.sourceArtifactId,
+    sourceSha256: failing.job.sourceSha256,
+    sourceDocxSha256: docxSha,
+    documentFingerprint: report.documentFingerprint,
+    targetStoryId: activeStory.storyId,
+    expectedVersion: confirmedPlan.version,
+    planVersion: confirmedPlan.version,
+    outputScope: failOutputDir,
+    state: 'job_admitted',
+  };
+  const failingRunner: typeof host.runDispatch = async (input) => {
+    if (input.stepName === '02-create-fixture') {
+      throw new Error('SIMULATED_POST_DISPATCH_TIMEOUT');
+    }
+    return host.runDispatch(input);
+  };
+  await assert.rejects(
+    () =>
+      executeNativePublishingPipeline({
+        jobId: failing.job.jobId,
+        docxPath,
+        targetStoryId: activeStory.storyId,
+        semanticContext,
+        expectedVersion: confirmedPlan.version,
+        currentPlanVersion: confirmedPlan.version,
+        approvedOperationId: failing.operation.operationId,
+        approval: makeSigningApproval(failing.job.jobId, failing.claim.actorId, failing.operation.operationId, failOutputDir),
+        admissionClaim: failClaim,
+        options: {
+          workspaceRoot: root,
+          authorizedOutputRoot: happyOutputRoot,
+          outputDir: failOutputDir,
+          runId: failRunId,
+          runner: failingRunner,
+          admissionClaimVerifier: verifier,
+          jobLifecycleHooks: createDurableJobLifecycleHooks(jobStore),
+        },
+      }),
+    /SIMULATED_POST_DISPATCH_TIMEOUT/,
+  );
+
+  // Reload fresh stores simulating restart -> job is in unknown-outcome, replay MUST be refused
+  const restartedJobs = new NativeJobStore(jobStoreRoot, { now });
+  await restartedJobs.load();
+  const restartedApprovals = new LocalApprovalStore(approvalStorePath, { now });
+  await restartedApprovals.load();
+  const restartedClaims = new ApprovalClaimJournal(claimJournalRoot, { now, approvalStorePath });
+  await restartedClaims.load();
+  assert.equal((await restartedJobs.get(failing.job.jobId))?.state, 'unknown-outcome');
+
+  const restartedVerifier = createDurableAdmissionClaimVerifier({
+    claimJournal: restartedClaims,
+    approvalStore: restartedApprovals,
+    jobStore: restartedJobs,
+    authorizedOutputRoot: happyOutputRoot,
+    now,
+  });
+  await assert.rejects(
+    () =>
+      restartedVerifier(failClaim, {
+        jobId: failing.job.jobId,
+        actorId: failing.claim.actorId,
+        operationId: failing.operation.operationId,
+        sourceDocxSha256: docxSha,
+        templateInddSha256: null,
+        documentFingerprint: report.documentFingerprint,
+        targetStoryId: activeStory.storyId,
+        expectedVersion: confirmedPlan.version,
+        planVersion: confirmedPlan.version,
+        outputScope: failOutputDir,
+      }),
+    (err: unknown) => err instanceof DurableAdmissionVerificationError && err.code === 'ERR_DURABLE_JOB_NOT_ADMITTED',
+  );
 });

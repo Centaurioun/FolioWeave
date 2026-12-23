@@ -320,12 +320,18 @@ export class NativeJobStore {
   async reload(): Promise<void> {
     const work = async () => {
       if (this.poisoned) throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
+      const staging = new NativeJobStore(this.root, this.options);
+      await staging.load();
+      // Swap projection synchronously after disk replay completes so concurrent
+      // readers never observe an unloaded or partially cleared store.
       this.jobs.clear();
+      for (const [jobId, job] of staging.jobs) this.jobs.set(jobId, job);
       this.idempotency.clear();
-      this.sequence = 0;
-      this.lastDigest = ZERO_DIGEST;
-      this.loaded = false;
-      await this.load();
+      for (const [key, jobId] of staging.idempotency) this.idempotency.set(key, jobId);
+      this.diagnostics = [...staging.diagnostics];
+      this.sequence = staging.sequence;
+      this.lastDigest = staging.lastDigest;
+      this.loaded = true;
     };
     const result = this.writeQueue.then(work);
     this.writeQueue = result.catch(() => undefined);

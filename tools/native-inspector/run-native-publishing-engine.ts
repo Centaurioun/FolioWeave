@@ -8,14 +8,23 @@ import {
   executeNativePublishingPipeline,
   type AdmissionClaimBinding,
   type AdmissionClaimVerifier,
+  type NativeJobLifecycleHooks,
   type NativePublishingEngineReceipt,
   type NativePublishingApproval,
 } from '../../packages/native-bridge/src/native-publishing-engine.ts';
+import { ApprovalClaimJournal } from '../../src/server/approval-claim-journal.ts';
+import { LocalApprovalStore } from '../../src/server/approval-store.ts';
+import {
+  createDurableAdmissionClaimVerifier,
+  createDurableJobLifecycleHooks,
+} from '../../src/server/native-admission-verifier.ts';
+import { NativeJobStore } from '../../src/server/native-job-store.ts';
 
 interface CliArgs {
   readonly docxPath?: string;
   readonly targetStoryId?: string;
   readonly outputDir?: string;
+  readonly authorizedOutputRoot?: string;
   readonly runId?: string;
   readonly preset?: string;
   readonly help?: boolean;
@@ -23,6 +32,10 @@ interface CliArgs {
   readonly claimPath?: string;
   readonly contextPath?: string;
   readonly jobId?: string;
+  readonly dataRoot?: string;
+  readonly claimsDir?: string;
+  readonly approvalsFile?: string;
+  readonly jobsDir?: string;
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -87,6 +100,36 @@ function parseArgs(argv: string[]): CliArgs {
       out.jobId = val;
       continue;
     }
+    if (arg === '--authorized-output-root') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error('--authorized-output-root requires a path value.');
+      out.authorizedOutputRoot = path.resolve(val);
+      continue;
+    }
+    if (arg === '--data-root') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error('--data-root requires a path value.');
+      out.dataRoot = path.resolve(val);
+      continue;
+    }
+    if (arg === '--claims-dir') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error('--claims-dir requires a path value.');
+      out.claimsDir = path.resolve(val);
+      continue;
+    }
+    if (arg === '--approvals-file') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error('--approvals-file requires a path value.');
+      out.approvalsFile = path.resolve(val);
+      continue;
+    }
+    if (arg === '--jobs-dir' || arg === '--jobs-file') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error(`${arg} requires a path value.`);
+      out.jobsDir = path.resolve(val);
+      continue;
+    }
     throw new Error(`Unknown option: ${arg}`);
   }
   return out as CliArgs;
@@ -122,6 +165,7 @@ export interface RunNativePublishingCliOptions {
   readonly approval?: NativePublishingApproval;
   readonly admissionClaim?: AdmissionClaimBinding;
   readonly admissionClaimVerifier?: AdmissionClaimVerifier;
+  readonly jobLifecycleHooks?: NativeJobLifecycleHooks;
   readonly semanticContext?: SemanticDocumentContext;
   readonly jobId?: string;
   readonly expectedVersion?: number;
@@ -150,6 +194,10 @@ export async function runNativePublishingCli(
         '  --claim <path>       Server-issued admission claim JSON (required)\n' +
         '  --context <path>     Verified semantic document context JSON (required)\n' +
         '  --job-id <id>        Admitted job ID matching approval and claim\n' +
+        '  --data-root <path>   Server durable store root (claims, approvals, jobs)\n' +
+        '  --claims-dir <path>  Override ApprovalClaimJournal directory\n' +
+        '  --approvals-file <p> Override LocalApprovalStore JSON file path\n' +
+        '  --jobs-dir <path>    Override NativeJobStore directory path\n' +
         '  --help, -h           Show this help message\n',
     );
     return { runDir: '', receipt: null as any, manifestPath: '' };
@@ -170,9 +218,36 @@ export async function runNativePublishingCli(
     throw new Error('ERR_ADMISSION_CLAIM_REQUIRED: live CLI dispatch requires a server-issued admission claim (--claim <path>).');
   }
 
-  const admissionClaimVerifier = options?.admissionClaimVerifier;
+  const workspaceRoot = options?.workspaceRoot ?? process.cwd();
+  const runId = args.runId ?? `publish-${Date.now().toString(16)}`;
+  const authorizedOutputRoot =
+    args.authorizedOutputRoot ??
+    path.join(path.resolve(workspaceRoot), '.local', 'artifacts', 'publishing');
+
+  let admissionClaimVerifier = options?.admissionClaimVerifier;
+  let jobLifecycleHooks = options?.jobLifecycleHooks;
   if (!admissionClaimVerifier) {
-    throw new Error('ERR_ADMISSION_CLAIM_REQUIRED: live CLI dispatch requires a verified admissionClaimVerifier.');
+    const claimsDir = args.claimsDir ?? (args.dataRoot ? path.join(args.dataRoot, 'approval-claims-v1') : undefined);
+    const approvalsFile = args.approvalsFile ?? (args.dataRoot ? path.join(args.dataRoot, 'approval-records-v1.json') : undefined);
+    const jobsDir = args.jobsDir ?? (args.dataRoot ? path.join(args.dataRoot, 'native-jobs-v1') : undefined);
+    if (!claimsDir || !approvalsFile || !jobsDir) {
+      throw new Error(
+        'ERR_ADMISSION_CLAIM_REQUIRED: live CLI dispatch requires --data-root <path> (or explicit --claims-dir, --approvals-file, --jobs-dir) or a verified admissionClaimVerifier.',
+      );
+    }
+    const approvalStore = new LocalApprovalStore(approvalsFile);
+    await approvalStore.load();
+    const jobStore = new NativeJobStore(jobsDir);
+    await jobStore.load();
+    const claimJournal = new ApprovalClaimJournal(claimsDir, { approvalStorePath: approvalsFile });
+    await claimJournal.load();
+    admissionClaimVerifier = createDurableAdmissionClaimVerifier({
+      claimJournal,
+      approvalStore,
+      jobStore,
+      authorizedOutputRoot,
+    });
+    jobLifecycleHooks = jobLifecycleHooks ?? createDurableJobLifecycleHooks(jobStore);
   }
 
   if (!args.docxPath) {
@@ -199,9 +274,6 @@ export async function runNativePublishingCli(
 
   const approvedPdfExportPreset = assertApprovedPdfExportPreset(args.preset);
 
-  const workspaceRoot = options?.workspaceRoot ?? process.cwd();
-  const runId = args.runId ?? `publish-${Date.now().toString(16)}`;
-
   // Delegate directory creation to executeNativePublishingPipeline so zero filesystem
   // side effects occur if approval, admission claim, or preset policy verification fails.
   const receipt = await executeNativePublishingPipeline({
@@ -217,10 +289,12 @@ export async function runNativePublishingCli(
     options: {
       workspaceRoot,
       outputDir: args.outputDir,
+      authorizedOutputRoot: args.authorizedOutputRoot,
       runId,
       runner: options?.runner,
       pdfExportPreset: approvedPdfExportPreset,
       admissionClaimVerifier,
+      jobLifecycleHooks,
       verifyReopen: options?.verifyReopen,
     },
   });

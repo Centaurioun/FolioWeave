@@ -2,6 +2,7 @@ import path from 'node:path';
 import type {
   AdmissionClaimBinding,
   AdmissionClaimVerificationContext,
+  NativeJobLifecycleHooks,
 } from '../../packages/native-bridge/src/native-publishing-engine.ts';
 import type { ApprovalClaimJournal } from './approval-claim-journal.ts';
 import type { LocalApprovalStore } from './approval-store.ts';
@@ -192,7 +193,7 @@ export function createDurableAdmissionClaimVerifier(
     if (
       approval.scope.projectId !== claim.projectId ||
       approval.scope.sourceSha256 !== binding.sourceSha256 ||
-      approval.scope.sourceSha256 !== context.sourceDocxSha256 ||
+      (binding.sourceDocxSha256 !== undefined && binding.sourceDocxSha256 !== context.sourceDocxSha256) ||
       approval.scope.documentFingerprint !== binding.documentFingerprint ||
       approval.scope.documentFingerprint !== context.documentFingerprint ||
       approval.scope.operationDigest !== claim.operationDigest ||
@@ -236,7 +237,6 @@ export function createDurableAdmissionClaimVerifier(
       job.operationDigest !== claim.operationDigest ||
       job.sourceArtifactId !== claim.sourceArtifactId ||
       job.sourceSha256 !== binding.sourceSha256 ||
-      job.sourceSha256 !== context.sourceDocxSha256 ||
       job.issuePlanVersion !== binding.planVersion ||
       job.issuePlanVersion !== context.planVersion
     ) {
@@ -245,5 +245,50 @@ export function createDurableAdmissionClaimVerifier(
         `durable native job ${binding.jobId} identity does not match durable claim and execution context`,
       );
     }
+  };
+}
+
+/**
+ * Creates durable `NativeJobLifecycleHooks` backed by `NativeJobStore`.
+ * Transitions:
+ * - `onBeforeDispatch`: `queued -> running` (inside host lock before first host dispatch)
+ * - `onSucceeded`: `running -> succeeded`
+ * - `onFailed`: `queued -> failed` (pre-dispatch failure after admission)
+ * - `onUnknownOutcome`: `running -> unknown-outcome` (post-dispatch error/ambiguous outcome)
+ */
+export function createDurableJobLifecycleHooks(jobStore: NativeJobStore): NativeJobLifecycleHooks {
+  return {
+    async onBeforeDispatch({ jobId }) {
+      await jobStore.reload();
+      const job = await jobStore.get(jobId);
+      if (!job || job.state !== 'queued') {
+        throw new DurableAdmissionVerificationError(
+          'ERR_DURABLE_JOB_NOT_ADMITTED',
+          `durable native job ${jobId} is in state "${job?.state ?? 'missing'}", expected "queued" before dispatch`,
+        );
+      }
+      await jobStore.transition(jobId, 'running');
+    },
+    async onSucceeded({ jobId }) {
+      await jobStore.reload();
+      const job = await jobStore.get(jobId);
+      if (job && job.state === 'running') {
+        await jobStore.transition(jobId, 'succeeded');
+      }
+    },
+    async onFailed({ jobId, stage }) {
+      await jobStore.reload();
+      const job = await jobStore.get(jobId);
+      if (job && job.state === 'queued') {
+        await jobStore.transition(jobId, 'failed', { failureCode: stage });
+      }
+    },
+    async onUnknownOutcome({ jobId, stage }) {
+      await jobStore.reload();
+      const job = await jobStore.get(jobId);
+      if (job && job.state === 'running') {
+        await jobStore.transition(jobId, 'unknown-outcome', { failureCode: stage });
+      }
+    },
   };
 }
