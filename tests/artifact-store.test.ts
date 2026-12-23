@@ -79,6 +79,65 @@ test('audit reports missing, corrupt, and orphan objects without deleting them',
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test('audit preserves a valid referenced report and verifies its persisted bytes', async () => {
+  const root = await temporaryRoot();
+  try {
+    const store = new LocalArtifactStore(root);
+    await store.load();
+    const source = await store.putSource({ projectId: 'p', bytes: Buffer.from('source') });
+    const report = await store.putReport({ projectId: 'p', sourceArtifactId: source.artifactId, jobId: 'j', bytes: Buffer.from('report') });
+    assert.deepEqual(await store.audit(), { orphanFileIds: [], missingArtifactIds: [], corruptArtifactIds: [] });
+    assert.deepEqual(await store.read(report.artifactId), Buffer.from('report'));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('audit reports managed report orphans in sorted order without mutating objects or manifest', async () => {
+  const root = await temporaryRoot();
+  try {
+    const store = new LocalArtifactStore(root);
+    await store.load();
+    const manifestPath = join(root, 'artifact-manifest-v1.json');
+    const manifestBefore = await readFile(manifestPath);
+    const ids = [
+      'art_00000000-0000-4000-8000-000000000002',
+      'art_00000000-0000-4000-8000-000000000001',
+    ];
+    const bytes = new Map<string, Buffer>();
+    for (const artifactId of ids) {
+      const value = Buffer.from(`report-${artifactId}`);
+      bytes.set(artifactId, value);
+      await writeFile(join(root, 'objects', 'report', `${artifactId}.blob`), value);
+    }
+    const result = await store.audit();
+    assert.deepEqual(result.orphanFileIds, [...ids].sort());
+    assert.deepEqual(result.missingArtifactIds, []);
+    assert.deepEqual(result.corruptArtifactIds, []);
+    for (const [artifactId, value] of bytes) {
+      assert.deepEqual(await readFile(join(root, 'objects', 'report', `${artifactId}.blob`)), value);
+    }
+    assert.deepEqual(await readFile(manifestPath), manifestBefore);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('audit classifies corrupt and missing referenced report bytes without changing the manifest', async () => {
+  const root = await temporaryRoot();
+  try {
+    const store = new LocalArtifactStore(root);
+    await store.load();
+    const source = await store.putSource({ projectId: 'p', bytes: Buffer.from('source') });
+    const corrupt = await store.putReport({ projectId: 'p', sourceArtifactId: source.artifactId, jobId: 'j', bytes: Buffer.from('expected') });
+    const missing = await store.putReport({ projectId: 'p', sourceArtifactId: source.artifactId, jobId: 'j', bytes: Buffer.from('missing') });
+    const manifestPath = join(root, 'artifact-manifest-v1.json');
+    const manifestBefore = await readFile(manifestPath);
+    await writeFile(join(root, 'objects', 'report', `${corrupt.artifactId}.blob`), Buffer.from('changed'));
+    await rm(join(root, 'objects', 'report', `${missing.artifactId}.blob`));
+    const result = await store.audit();
+    assert.deepEqual(result.corruptArtifactIds, [corrupt.artifactId]);
+    assert.deepEqual(result.missingArtifactIds, [missing.artifactId]);
+    assert.deepEqual(await readFile(manifestPath), manifestBefore);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test('fails closed on symlinked artifact leaves and rejects unrelated hard links', async () => {
   const root = await temporaryRoot();
   try {

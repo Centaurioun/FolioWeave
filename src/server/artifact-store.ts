@@ -141,7 +141,7 @@ export class LocalArtifactStore {
     this.requireLoaded();
     const known = new Set(this.artifacts.keys());
     const orphanFileIds: string[] = [];
-    for (const kind of ['source', 'derivative'] as const) {
+    for (const kind of ['source', 'derivative', 'report'] as const) {
       const entries = await readdir(join(this.root, 'objects', kind), { withFileTypes: true });
       for (const entry of entries) {
         const match = /^(art_[a-f0-9-]{36})\.blob$/.exec(entry.name);
