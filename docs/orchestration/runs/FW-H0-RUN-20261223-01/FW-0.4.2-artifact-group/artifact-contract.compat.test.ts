@@ -21,8 +21,10 @@ test('AC01 valid source and report records retain schema-v1 identity', async () 
     const source = await f.store.putSource({ projectId: 'p', bytes: Buffer.from('source') });
     const report = await f.store.putReport({ projectId: 'p', sourceArtifactId: source.artifactId, jobId: 'j', bytes: Buffer.from('report') });
     const manifest = JSON.parse(await readFile(join(f.root, 'artifact-manifest-v1.json'), 'utf8'));
-    assert.equal(manifest.schemaVersion, 1); assert.equal(report.schemaVersion, 1); assert.equal(report.kind, 'report');
-    assert.equal(report.sourceArtifactId, source.artifactId); assert.equal(report.projectId, source.projectId);
+    const reopened = new LocalArtifactStore(f.root); await reopened.load();
+    const parsedReport = await reopened.get(report.artifactId);
+    assert.equal(manifest.schemaVersion, 1); assert.equal(parsedReport?.schemaVersion, 1); assert.equal(parsedReport?.kind, 'report');
+    assert.equal(parsedReport?.sourceArtifactId, source.artifactId); assert.equal(parsedReport?.projectId, source.projectId);
   } finally { await f.close(); }
 });
 // AC02: referenced unchanged report is clean.

@@ -73,11 +73,11 @@
       "id": "AC01",
       "name": "valid source and report records retain schema-v1 identity",
       "command": "/Users/yusuf/.bun/bin/bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
-      "setup": "Create source and report through LocalArtifactStore; parse manifest records with NativeArtifactMetadataSchema.",
+      "setup": "Persist source and report records, then instantiate a fresh LocalArtifactStore and load the persisted manifest so NativeArtifactMetadataSchema is applied by readManifest.",
       "assertions": [
-        "metadata schemaVersion is 1",
         "manifest envelope schemaVersion is 1",
-        "report sourceArtifactId and projectId match source"
+        "reloaded report metadata is parsed and has schemaVersion 1",
+        "reloaded report kind, sourceArtifactId and projectId match expected values"
       ],
       "currentStatus": "PASS_CURRENT_IMPLEMENTATION"
     },
@@ -182,5 +182,11 @@
       ],
       "currentStatus": "PASS_CURRENT_IMPLEMENTATION"
     }
-  ]
+  ],
+  "edgeDisposition": {
+    "state": "BLOCKED_WITH_EXACT_FAILED_PREDICATE",
+    "failedPredicate": "For an unreferenced report object with an artifact-shaped filename in objects/report, audit().orphanFileIds must include its artifact ID; current implementation returns no such ID.",
+    "additionalGate": "AC09 only establishes current result shape and inspects the consumer predicate; full restoreApplicationBackup execution is not present in this package evidence.",
+    "release": "Do not release the CONTRACT edge until report-orphan detection is implemented, AC08 passes as required behavior, AC09 has adequate executable consumer compatibility evidence, and an independent Critic accepts the exact candidate."
+  }
 }
