@@ -139,37 +139,37 @@
     },
     {
       "id": "AC07",
-      "name": "unreferenced report object is reported and preserved",
+      "name": "preserve existing source and derivative orphan enumeration",
       "command": "/Users/yusuf/.bun/bin/bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
-      "setup": "Create a report-kind object with generated artifact filename but no manifest record.",
+      "setup": "Create source-kind and derivative-kind objects with generated artifact filenames but no manifest records.",
       "assertions": [
-        "object ID occurs in orphanFileIds",
-        "object bytes remain unchanged after audit"
+        "both object IDs occur in orphanFileIds",
+        "both object byte sequences remain unchanged after audit"
       ],
-      "currentStatus": "PASS_CHARACTERIZATION_EXPECTED_REPORT_ORPHAN_GAP"
+      "currentStatus": "PASS_CURRENT_IMPLEMENTATION"
     },
     {
       "id": "AC08",
-      "name": "restore consumer rejects each nonempty audit result class",
+      "name": "reproduce current omission of unreferenced report object",
       "command": "/Users/yusuf/.bun/bin/bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
-      "setup": "Provide restore payloads yielding one orphan, missing or corrupt ID in turn.",
+      "setup": "Create a report-kind object with generated artifact filename but no manifest record.",
       "assertions": [
-        "each case rejects restore",
-        "consumer does not require extra result fields"
+        "report object ID is currently absent from orphanFileIds",
+        "report bytes remain unchanged after audit"
       ],
-      "currentStatus": "PASS_STATIC_COMPATIBILITY_SHAPE_ONLY"
+      "currentStatus": "PASS_CHARACTERIZATION_EXPECTED_REPORT_ORPHAN_GAP"
     },
     {
       "id": "AC09",
-      "name": "result shape remains compatible while report orphan scope is added",
+      "name": "evaluate existing audit result contract and consumer compatibility",
       "command": "/Users/yusuf/.bun/bin/bun test docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-0.4.2-artifact-group/artifact-contract.compat.test.ts",
-      "setup": "Audit a report orphan and consume result through existing local-backup predicate.",
+      "setup": "Inspect actual audit result keys and existing restore consumer predicate; full restore fixture remains separate.",
       "assertions": [
         "three established arrays remain present",
-        "report ID is represented in orphanFileIds",
-        "restore rejects payload"
+        "consumer rejects a nonempty value in any established result array",
+        "new report orphan ID can fit existing orphanFileIds without new result field"
       ],
-      "currentStatus": "PASS_CHARACTERIZATION_EXPECTED_REPORT_ORPHAN_GAP"
+      "currentStatus": "PASS_STATIC_COMPATIBILITY_SHAPE_ONLY"
     },
     {
       "id": "AC10",

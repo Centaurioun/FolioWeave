@@ -51,33 +51,38 @@ test('AC04 tampered referenced report is classified corrupt', async () => {
     const a = await f.store.audit(); assert.deepEqual(a.corruptArtifactIds, [r.artifactId]); assert.deepEqual(await readFile(p), Buffer.from('bad'));
   } finally { await f.close(); }
 });
-// AC05/06: source and derivative orphan classification/preservation.
-for (const kind of ['source', 'derivative']) test(`AC0${kind === 'source' ? '5' : '6'} unreferenced ${kind} object is reported and preserved`, async () => {
+// AC05/06: source and derivative orphan classification.
+for (const kind of ['source', 'derivative']) test(`AC0${kind === 'source' ? '5' : '6'} unreferenced ${kind} object is reported`, async () => {
   const f = await fixture(); try {
     const artifactId = id(); const p = object(f.root, kind, artifactId); await writeFile(p, Buffer.from('orphan'));
     const a = await f.store.audit(); assert.deepEqual(a.orphanFileIds, [artifactId]); assert.deepEqual(await readFile(p), Buffer.from('orphan'));
   } finally { await f.close(); }
 });
-// AC07: characterization of currently unsupported report-orphan enumeration.
-test('AC07 unreferenced report object is currently omitted and preserved', async () => {
+// AC07: existing source and derivative enumeration both preserve object bytes.
+test('AC07 preserves existing source and derivative orphan enumeration', async () => {
   const f = await fixture(); try {
-    const artifactId = id(); const p = object(f.root, 'report', artifactId); await writeFile(p, Buffer.from('orphan-report'));
-    const a = await f.store.audit(); assert.deepEqual(a.orphanFileIds, []); assert.deepEqual(await readFile(p), Buffer.from('orphan-report'));
+    const sourceId = id(); const derivativeId = id();
+    const sourcePath = object(f.root, 'source', sourceId); const derivativePath = object(f.root, 'derivative', derivativeId);
+    await writeFile(sourcePath, Buffer.from('source-orphan')); await writeFile(derivativePath, Buffer.from('derivative-orphan'));
+    const a = await f.store.audit();
+    assert.deepEqual(a.orphanFileIds, [sourceId, derivativeId].sort());
+    assert.deepEqual(await readFile(sourcePath), Buffer.from('source-orphan'));
+    assert.deepEqual(await readFile(derivativePath), Buffer.from('derivative-orphan'));
   } finally { await f.close(); }
 });
-// AC08: verify the exact existing result shape and restore consumer predicate text; semantic restore fixture remains a separate gap.
-test('AC08 current audit shape and restore consumer array predicate are compatible', async () => {
+// AC08: characterization of currently unsupported report-orphan enumeration.
+test('AC08 unreferenced report object is currently omitted and preserved', async () => {
+  const f = await fixture(); try {
+    const artifactId = id(); const p = object(f.root, 'report', artifactId); await writeFile(p, Buffer.from('orphan-report'));
+    const a = await f.store.audit(); assert.deepEqual(a.orphanFileIds, []); assert.equal(a.orphanFileIds.includes(artifactId), false); assert.deepEqual(await readFile(p), Buffer.from('orphan-report'));
+  } finally { await f.close(); }
+});
+// AC09: verify the exact existing result shape and restore consumer predicate text; semantic restore fixture remains a separate gap.
+test('AC09 current audit shape and restore consumer array predicate are compatible', async () => {
   const f = await fixture(); try {
     const a = await f.store.audit(); assert.deepEqual(Object.keys(a).sort(), ['corruptArtifactIds', 'missingArtifactIds', 'orphanFileIds']);
     const consumer = await readText(new URL('../../../../../src/server/local-backup.ts', import.meta.url), 'utf8');
     assert.match(consumer, /audit\.missingArtifactIds\.length \|\| audit\.corruptArtifactIds\.length \|\| audit\.orphanFileIds\.length/);
-  } finally { await f.close(); }
-});
-// AC09: same-shape report orphan gap is reproduced against the current store.
-test('AC09 report orphan is not represented in existing orphanFileIds', async () => {
-  const f = await fixture(); try {
-    const artifactId = id(); await writeFile(object(f.root, 'report', artifactId), Buffer.from('orphan'));
-    const a = await f.store.audit(); assert.equal(a.orphanFileIds.includes(artifactId), false);
   } finally { await f.close(); }
 });
 // AC10: audit has no destructive effect on report bytes.
