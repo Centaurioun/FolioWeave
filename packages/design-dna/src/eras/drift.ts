@@ -5,7 +5,11 @@ import {
   StyleDriftReportSchema,
 } from '../../../contracts/src/index.ts';
 
-export function calculateStyleDrift(eraA: DesignEra, eraB: DesignEra): StyleDriftReport {
+export function calculateStyleDrift(
+  eraA: DesignEra,
+  eraB: DesignEra,
+  options: { calculatedAt?: string } = {}
+): StyleDriftReport {
   const warnings: string[] = [];
 
   const geomA = eraA.baselineGeometry;
@@ -104,7 +108,7 @@ export function calculateStyleDrift(eraA: DesignEra, eraB: DesignEra): StyleDrif
     reportId: `drift-${eraA.eraId}-to-${eraB.eraId}`,
     fromEraId: eraA.eraId,
     toEraId: eraB.eraId,
-    calculatedAt: new Date().toISOString(),
+    calculatedAt: options.calculatedAt ?? '1970-01-01T00:00:00.000Z',
     classification,
     geometricDrift,
     typographicDrift,

@@ -1,14 +1,15 @@
 import { SCHEMA_VERSION, EditorialContentRole, ProvenanceRichLayoutArchetype, ProvenanceRichLayoutArchetypeSchema, ArchetypeSlot, LayoutProvenance } from '../../../contracts/src/index.ts';
 import { ExtractedPublicationFeatures, ExtractedSpreadFeatures } from '../extractor/types.ts';
+import { DETERMINISTIC_EXTRACTION_TIMESTAMP } from '../canonical.ts';
 
-export function deriveLayoutArchetypes(features:ExtractedPublicationFeatures,eraId='era-default'):ProvenanceRichLayoutArchetype[]{
- return features.spreads.map((spread,index)=>deriveArchetypeFromSpread(spread,features.issueId,features.fileName,features.sha256,eraId,index)).filter((item):item is ProvenanceRichLayoutArchetype=>item!==null);
+export function deriveLayoutArchetypes(features:ExtractedPublicationFeatures,eraId='era-default',options:{extractedAt?:string}={}):ProvenanceRichLayoutArchetype[]{
+ return features.spreads.map((spread,index)=>deriveArchetypeFromSpread(spread,features.issueId,features.fileName,features.sha256,eraId,index,options)).filter((item):item is ProvenanceRichLayoutArchetype=>item!==null);
 }
-export function deriveArchetypeFromSpread(spread:ExtractedSpreadFeatures,issueId:string,fileName:string,sha256:string,eraId:string,spreadIndex:number):ProvenanceRichLayoutArchetype|null{
+export function deriveArchetypeFromSpread(spread:ExtractedSpreadFeatures,issueId:string,fileName:string,sha256:string,eraId:string,spreadIndex:number,options:{extractedAt?:string}={}):ProvenanceRichLayoutArchetype|null{
  if(spread.pages.length===0||spread.pages.length>2)return null;
  const primary=spread.pages[0];const isSpread=spread.pages.length>=2;
  const frameIds=[spread.titleZone.titleFrameId,...spread.threads.flatMap(t=>t.frameIdsOrdered),...spread.occupancy.frames.map(f=>f.frameId)].filter((id):id is string=>Boolean(id));
- const uniqueFrameIds=[...new Set(frameIds)];
+ const uniqueFrameIds=[...new Set(frameIds)].sort();
  if(!primary.pageBounds||uniqueFrameIds.length===0)return null;
  const contentRole:EditorialContentRole=spread.occupancy.imageOccupancyRatio!==null&&spread.occupancy.imageOccupancyRatio>=0.45?'photo-essay':spread.occupancy.hasHeroImage&&spread.threads.length>=2?'interview':!isSpread?'column':spread.threads.some(t=>t.estimatedWordCapacity>1500)?'dossier':'essay';
  const slots:ArchetypeSlot[]=[];
@@ -26,7 +27,7 @@ export function deriveArchetypeFromSpread(spread:ExtractedSpreadFeatures,issueId
  }
  const capacity=spread.threads.reduce((sum,t)=>sum+t.estimatedWordCapacity,0);
  const wordCapacityEstimate=capacity>0?capacity:null;
- const provenance:LayoutProvenance={issueId,issueFileName:fileName,sourceSha256:sha256,spreadId:spread.spreadId,pageId:spread.titleZone.pageId??primary.pageId,storyId:spread.threads[0]?.storyId,frameIds:uniqueFrameIds,extractedAt:new Date().toISOString(),reviewLifecycleStatus:'inferred'};
+ const provenance:LayoutProvenance={issueId,issueFileName:fileName,sourceSha256:sha256,spreadId:spread.spreadId,pageId:spread.titleZone.pageId??primary.pageId,storyId:spread.threads[0]?.storyId,frameIds:uniqueFrameIds,extractedAt:options.extractedAt??DETERMINISTIC_EXTRACTION_TIMESTAMP,reviewLifecycleStatus:'inferred'};
  const positive=(value:number|null)=>value!==null&&value>0?value:undefined;
  const ratio=(value:number|null)=>value===null?undefined:Math.max(0,Math.min(1,value));
  const typographyFieldsPresent=[spread.typography.primaryBodyFontFamily!==null,spread.typography.primaryBodyPointSizePt!==null,spread.typography.primaryBodyLeadingPt!==null].filter(Boolean).length;
