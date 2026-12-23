@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, readFile, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { DEFAULT_INDESIGN_APP_NAME, DEFAULT_WORKSPACE_ROOT } from './appleevent-runner.ts';
+import { DEFAULT_INDESIGN_APP_NAME } from './appleevent-runner.ts';
 
 export type ReservationState =
   | 'unreserved'
@@ -29,12 +29,29 @@ export interface HostLockPayload {
   readonly details?: Record<string, unknown>;
 }
 
+export type ProcessProbeState = 'alive' | 'dead' | 'unknown';
+
+export type HostLockConflictReason =
+  | 'active-owner'
+  | 'stale-dead-pid-barrier'
+  | 'stale-heartbeat-barrier'
+  | 'dispatched-recovery-barrier'
+  | 'corrupt-lock-file'
+  | 'unsafe-lock-file'
+  | 'host-identity-mismatch';
+
 export class HostLockConflictError extends Error {
   readonly existingLock: HostLockPayload;
-  constructor(message: string, existingLock: HostLockPayload) {
+  readonly reason: HostLockConflictReason;
+  constructor(
+    message: string,
+    existingLock: HostLockPayload,
+    reason: HostLockConflictReason = 'active-owner',
+  ) {
     super(message);
     this.name = 'HostLockConflictError';
     this.existingLock = existingLock;
+    this.reason = reason;
   }
 }
 
@@ -51,6 +68,8 @@ export interface DurableHostLockOptions {
   readonly heartbeatIntervalMs?: number;
   readonly staleTimeoutMs?: number;
   readonly hostIdentity?: string;
+  /** Optional allowlist of approved host identities (fail-closed when supplied). */
+  readonly allowedHostIdentities?: readonly string[];
   readonly reconcileStaleLock?: (existing: HostLockPayload) => Promise<boolean>;
 }
 
@@ -166,12 +185,24 @@ export class DurableHostLockHandle {
   }
 
   private async _writeLockFile(): Promise<void> {
+    const before = await lstat(this._lockFilePath).catch(() => null);
+    if (!before || !before.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
+      throw new HostLockStateError(
+        `Refusing to update lock file at ${this._lockFilePath}: file is missing, symlinked, or multi-linked`,
+      );
+    }
     const serialized = `${JSON.stringify(this._payload, null, 2)}\n`;
     const handle = await open(
       this._lockFilePath,
       fsConstants.O_WRONLY | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0),
     );
     try {
+      const opened = await handle.stat();
+      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== 1) {
+        throw new HostLockStateError(
+          `Refusing to update lock file at ${this._lockFilePath}: lock file identity changed during open`,
+        );
+      }
       await handle.writeFile(serialized, { encoding: 'utf8' });
       await handle.sync();
     } finally {
@@ -180,14 +211,70 @@ export class DurableHostLockHandle {
   }
 }
 
-export function isProcessRunning(pid: number): boolean {
-  if (pid <= 0 || !Number.isInteger(pid)) return false;
+export function validateHostIdentity(
+  hostIdentity: string,
+  allowedHostIdentities?: readonly string[],
+): string {
+  if (
+    typeof hostIdentity !== 'string' ||
+    hostIdentity.trim().length === 0 ||
+    hostIdentity.length > 256 ||
+    /[\u0000-\u001f\u007f]/.test(hostIdentity)
+  ) {
+    throw new HostLockStateError('Invalid hostIdentity: must be a non-empty printable string (max 256 chars).');
+  }
+  const normalized = hostIdentity.trim();
+  if (allowedHostIdentities && !allowedHostIdentities.includes(normalized)) {
+    throw new HostLockStateError(
+      `HOST_IDENTITY_NOT_ALLOWLISTED: "${normalized}" is not in the approved host allowlist.`,
+    );
+  }
+  return normalized;
+}
+
+export function probeProcessState(pid: number): ProcessProbeState {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return 'dead';
   try {
     process.kill(pid, 0);
-    return true;
+    return 'alive';
   } catch (err: any) {
-    return err?.code === 'EPERM'; // running under another user or restricted
+    if (err?.code === 'ESRCH') return 'dead';
+    if (err?.code === 'EPERM') return 'alive';
+    return 'unknown';
   }
+}
+
+export function isProcessRunning(pid: number): boolean {
+  const probe = probeProcessState(pid);
+  // Fail closed: treat 'unknown' as running so we never steal an uncertain lock.
+  return probe !== 'dead';
+}
+
+function isValidHostLockPayload(value: unknown): value is HostLockPayload {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  const validStates = new Set<ReservationState>([
+    'unreserved',
+    'reserved',
+    'dispatched',
+    'response-received',
+    'released',
+    'unknown-outcome',
+    'reconciliation-required',
+    'reconciled',
+  ]);
+  return (
+    typeof candidate.lockId === 'string' && candidate.lockId.length > 0 &&
+    typeof candidate.pid === 'number' && Number.isSafeInteger(candidate.pid) && candidate.pid > 0 &&
+    typeof candidate.worktreePath === 'string' &&
+    typeof candidate.sessionId === 'string' && candidate.sessionId.length > 0 &&
+    typeof candidate.hostIdentity === 'string' && candidate.hostIdentity.trim().length > 0 &&
+    !/[\u0000-\u001f\u007f]/.test(candidate.hostIdentity) &&
+    typeof candidate.jobId === 'string' && candidate.jobId.length > 0 &&
+    typeof candidate.acquiredAt === 'string' && Number.isFinite(Date.parse(candidate.acquiredAt)) &&
+    typeof candidate.heartbeatAt === 'string' && Number.isFinite(Date.parse(candidate.heartbeatAt)) &&
+    typeof candidate.state === 'string' && validStates.has(candidate.state as ReservationState)
+  );
 }
 
 export function resolveMachineWideLockFilePath(): string {
@@ -208,13 +295,28 @@ export async function acquireDurableHostLock(
   jobId: string,
   options?: DurableHostLockOptions,
 ): Promise<DurableHostLockHandle> {
+  if (typeof jobId !== 'string' || jobId.trim().length === 0 || /[\u0000-\u001f\u007f]/.test(jobId)) {
+    throw new HostLockStateError('Invalid jobId: must be a non-empty printable string.');
+  }
   const lockFilePath = options?.lockFilePath ?? resolveDefaultLockFilePath(options?.workspaceRoot);
+  if (/[\u0000-\u001f\u007f]/.test(lockFilePath) || !path.isAbsolute(lockFilePath)) {
+    throw new HostLockStateError(`Invalid lockFilePath: must be an absolute printable path.`);
+  }
   const lockDir = path.dirname(lockFilePath);
   const staleTimeoutMs = options?.staleTimeoutMs ?? 60_000;
   const heartbeatIntervalMs = options?.heartbeatIntervalMs ?? 5_000;
-  const hostIdentity = options?.hostIdentity ?? DEFAULT_INDESIGN_APP_NAME;
+  const hostIdentity = validateHostIdentity(
+    options?.hostIdentity ?? DEFAULT_INDESIGN_APP_NAME,
+    options?.allowedHostIdentities,
+  );
 
   await mkdir(lockDir, { recursive: true, mode: 0o700 });
+  const dirStat = await lstat(lockDir);
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+    throw new HostLockStateError(
+      `UNSAFE_HOST_LOCK_DIRECTORY: ${lockDir} must be a real non-symlink directory.`,
+    );
+  }
 
   const now = new Date().toISOString();
   const initialPayload: HostLockPayload = {
@@ -237,6 +339,12 @@ export async function acquireDurableHostLock(
       0o600,
     );
     try {
+      const opened = await handle.stat();
+      if (!opened.isFile() || opened.nlink !== 1) {
+        throw new HostLockStateError(
+          `UNSAFE_HOST_LOCK_FILE: newly created lock at ${lockFilePath} is not a single-link regular file.`,
+        );
+      }
       await handle.writeFile(`${JSON.stringify(initialPayload, null, 2)}\n`, { encoding: 'utf8' });
       await handle.sync();
     } finally {
@@ -251,30 +359,63 @@ export async function acquireDurableHostLock(
     }
   }
 
-  // File exists: inspect existing lock
+  // File exists: strictly verify it is a single-link regular non-symlink file before reading.
+  const before = await lstat(lockFilePath).catch(() => null);
+  if (!before) {
+    // Race: deleted right now, retry acquisition once
+    return acquireDurableHostLock(jobId, options);
+  }
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
+    throw new HostLockStateError(
+      `UNSAFE_HOST_LOCK_FILE: existing lock at ${lockFilePath} is a symlink, special file, or multi-linked (nlink=${before.nlink}); refusing to acquire or reclaim.`,
+    );
+  }
+
   let existingPayload: HostLockPayload | null = null;
+  let corruptDetail: string | null = null;
   try {
-    const raw = await readFile(lockFilePath, 'utf8');
-    existingPayload = JSON.parse(raw) as HostLockPayload;
-  } catch (_readErr) {
-    // Corrupted lockfile: check stat
-    const st = await lstat(lockFilePath).catch(() => null);
-    if (!st) {
-      // Race: deleted right now, retry acquisition once
-      return acquireDurableHostLock(jobId, options);
+    const handle = await open(lockFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    try {
+      const opened = await handle.stat();
+      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== 1) {
+        throw new HostLockStateError(
+          `UNSAFE_HOST_LOCK_FILE: existing lock at ${lockFilePath} changed during inspection.`,
+        );
+      }
+      const raw = await handle.readFile('utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (!isValidHostLockPayload(parsed)) {
+        corruptDetail = 'lock payload failed schema validation';
+      } else {
+        existingPayload = parsed;
+      }
+    } finally {
+      await handle.close();
     }
+  } catch (readErr) {
+    if (readErr instanceof HostLockStateError) {
+      throw readErr;
+    }
+    if ((readErr as NodeJS.ErrnoException)?.code === 'ELOOP') {
+      throw new HostLockStateError(
+        `UNSAFE_HOST_LOCK_FILE: existing lock at ${lockFilePath} is a symlink; refusing to follow.`,
+      );
+    }
+    corruptDetail = readErr instanceof SyntaxError ? 'lock payload is not valid JSON' : String(readErr);
   }
 
   if (existingPayload) {
-    const pidAlive = isProcessRunning(existingPayload.pid);
+    const probe = probeProcessState(existingPayload.pid);
+    const pidAlive = probe !== 'dead';
     const lastHeartbeatMs = Date.parse(existingPayload.heartbeatAt);
     const elapsedSinceHeartbeat = Number.isFinite(lastHeartbeatMs) ? Date.now() - lastHeartbeatMs : Infinity;
-    const isStale = !pidAlive || elapsedSinceHeartbeat > staleTimeoutMs;
+    const isStale = probe === 'dead' || elapsedSinceHeartbeat > staleTimeoutMs;
 
     if (!isStale) {
       throw new HostLockConflictError(
-        `Host lock currently held by PID ${existingPayload.pid} (job: ${existingPayload.jobId}, state: ${existingPayload.state}, heartbeat: ${existingPayload.heartbeatAt})`,
+        `Host lock currently held by PID ${existingPayload.pid} (job: ${existingPayload.jobId}, state: ${existingPayload.state}, host: ${existingPayload.hostIdentity}, heartbeat: ${existingPayload.heartbeatAt})`,
         existingPayload,
+        'active-owner',
       );
     }
 
@@ -284,12 +425,21 @@ export async function acquireDurableHostLock(
     if (existingPayload.state === 'dispatched' || existingPayload.state === 'unknown-outcome' ||
         existingPayload.state === 'reconciliation-required') {
       throw new HostLockConflictError(
-        `Stale host lock retained by durable recovery barrier (job: ${existingPayload.jobId}, state: ${existingPayload.state}); caller callbacks cannot clear uncertain outcomes, explicit reconciliation is required.`,
+        `Stale host lock retained by durable recovery barrier (job: ${existingPayload.jobId}, state: ${existingPayload.state}, pidState: ${probe}); caller callbacks cannot clear uncertain outcomes, explicit reconciliation is required.`,
         existingPayload,
+        'dispatched-recovery-barrier',
       );
     }
 
-    // Stale lock detected: requires reconciliation
+    if (existingPayload.hostIdentity !== hostIdentity) {
+      throw new HostLockConflictError(
+        `Stale host lock belongs to a different host identity (existing: "${existingPayload.hostIdentity}", requested: "${hostIdentity}"); explicit reconciliation is required.`,
+        existingPayload,
+        'host-identity-mismatch',
+      );
+    }
+
+    // Stale lock detected: requires explicit reconciler (never auto-steals)
     if (options?.reconcileStaleLock) {
       const reconciled = await options.reconcileStaleLock(existingPayload);
       if (reconciled) {
@@ -297,20 +447,24 @@ export async function acquireDurableHostLock(
         return acquireDurableHostLock(jobId, options);
       }
       throw new HostLockConflictError(
-        `Stale host lock reclamation refused by reconciler (previous job: ${existingPayload.jobId}, PID: ${existingPayload.pid}, state: ${existingPayload.state})`,
+        `Stale host lock reclamation refused by reconciler (previous job: ${existingPayload.jobId}, PID: ${existingPayload.pid}, pidState: ${probe}, state: ${existingPayload.state})`,
         existingPayload,
+        probe === 'dead' ? 'stale-dead-pid-barrier' : 'stale-heartbeat-barrier',
       );
     }
 
     // MANDATORY RECOVERY BARRIER:
-    // A dead PID or expired heartbeat alone NEVER authorizes lock reclamation or command replay.
+    // A dead PID (ESRCH) or expired heartbeat alone NEVER authorizes lock reclamation or command replay.
     throw new HostLockConflictError(
-      `Stale host lock retained by durable recovery barrier (PID ${existingPayload.pid} is ${pidAlive ? 'alive' : 'dead'}, heartbeat age: ${Math.round(elapsedSinceHeartbeat / 1000)}s, state: ${existingPayload.state}). A dead PID or expired heartbeat alone never authorizes automatic lock reclamation; explicit reconciliation is required.`,
+      `Stale host lock retained by durable recovery barrier (PID ${existingPayload.pid} is ${pidAlive ? probe : 'dead/ESRCH'}, heartbeat age: ${Math.round(elapsedSinceHeartbeat / 1000)}s, state: ${existingPayload.state}). A dead PID or expired heartbeat alone never authorizes automatic lock reclamation; explicit reconciliation is required.`,
       existingPayload,
+      probe === 'dead' ? 'stale-dead-pid-barrier' : 'stale-heartbeat-barrier',
     );
   }
 
-  throw new Error(`Unable to acquire host lock at ${lockFilePath}: lock file in unreadable state`);
+  throw new HostLockStateError(
+    `CORRUPT_HOST_LOCK_FILE: Unable to acquire host lock at ${lockFilePath}: ${corruptDetail ?? 'unreadable state'}. Corrupt locks are never auto-reclaimed; explicit inspection is required.`,
+  );
 }
 
 export async function withDurableHostLock<T>(

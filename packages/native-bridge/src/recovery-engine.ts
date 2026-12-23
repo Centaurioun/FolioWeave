@@ -10,6 +10,7 @@ import {
 import { safeCloseTargetDocument } from './cleanup.ts';
 import {
   isProcessRunning,
+  probeProcessState,
   resolveMachineWideLockFilePath,
   type HostLockPayload,
 } from './durable-host-lock.ts';
@@ -129,12 +130,33 @@ async function readMatchingStoppedLock(lockFilePath: string, jobId: string, lock
   } finally {
     await handle.close();
   }
-  if (!payload || typeof payload !== 'object' || !Number.isSafeInteger(payload.pid) || payload.pid <= 0 || payload.jobId !== jobId || payload.lockId !== lockId ||
+  if (!payload || typeof payload !== 'object' || !Number.isSafeInteger(payload.pid) || payload.pid <= 0 ||
+      typeof payload.hostIdentity !== 'string' || payload.hostIdentity.trim().length === 0 ||
+      /[\u0000-\u001f\u007f]/.test(payload.hostIdentity) ||
+      payload.jobId !== jobId || payload.lockId !== lockId ||
       !Number.isFinite(Date.parse(payload.acquiredAt)) || !Number.isFinite(Date.parse(payload.heartbeatAt))) {
     throw new Error('HOST_LOCK_IDENTITY_MISMATCH: lock payload does not match the requested job and lock');
   }
-  if (isProcessRunning(payload.pid)) throw new Error('HOST_LOCK_OWNER_STILL_RUNNING: original lock owner is active or its PID was reused');
+  const pidProbe = probeProcessState(payload.pid);
+  if (pidProbe !== 'dead') {
+    throw new Error(
+      `HOST_LOCK_OWNER_STILL_RUNNING: original lock owner is active, restricted, or unverifiable (probe=${pidProbe})`,
+    );
+  }
   return payload;
+}
+
+/**
+ * Guarantees that jobs in an uncertain or active recovery-barrier state
+ * NEVER auto-retry a potentially completed mutation.
+ */
+export function assertNoAutoRetryAllowed(record: DurableJobRecord | null | undefined): void {
+  if (!record) return;
+  if (record.barrierActive || record.state === 'UNKNOWN_RECOVERY_BARRIER') {
+    throw new Error(
+      `AUTO_RETRY_FORBIDDEN_RECOVERY_BARRIER: job ${record.jobId} is in ${record.state} (barrierActive=${record.barrierActive}); explicit reconciliation is required before any new attempt.`,
+    );
+  }
 }
 
 export class DurableRecoveryStore {
@@ -163,6 +185,12 @@ export class DurableRecoveryStore {
     let record: DurableJobRecord | null = await this.getJobRecord(jobId);
     const creatingRecord = record === null;
     if (state === 'PENDING' && record) throw new Error('NATIVE_JOB_REPLAY_REFUSED: a durable job record already exists for this job ID');
+    if (record && (record.barrierActive || record.state === 'UNKNOWN_RECOVERY_BARRIER') &&
+        (state === 'PENDING' || state === 'ACQUIRED' || state === 'EXECUTING')) {
+      throw new Error(
+        `AUTO_RETRY_FORBIDDEN_RECOVERY_BARRIER: cannot transition job ${jobId} from ${record.state} back to ${state} without explicit reconciliation.`,
+      );
+    }
     const now = new Date().toISOString();
     if (state === 'RECONCILED' && metadata?.details) {
       const { evidenceDigest: _oldDigest, ...detailsWithoutDigest } = metadata.details;
@@ -256,11 +284,23 @@ export class DurableRecoveryStore {
 
   async getJobRecord(jobId: string): Promise<DurableJobRecord | null> {
     const filePath = this.getJobFilePath(jobId);
+    let raw: string;
     try {
-      const raw = await readFile(filePath, 'utf8');
-      return JSON.parse(raw) as DurableJobRecord;
-    } catch {
-      return null;
+      raw = await readFile(filePath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return null;
+      }
+      throw new Error(`CORRUPT_RECOVERY_RECORD: unable to read recovery record for job ${jobId}: ${String(error)}`);
+    }
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('recovery record is not a JSON object');
+      }
+      return parsed as DurableJobRecord;
+    } catch (error) {
+      throw new Error(`CORRUPT_RECOVERY_RECORD: invalid recovery record for job ${jobId}: ${String(error)}`);
     }
   }
 
@@ -269,18 +309,27 @@ export class DurableRecoveryStore {
       const rec = await this.getJobRecord(jobId);
       return rec?.barrierActive ? rec : null;
     }
+    let files: string[];
     try {
-      const files = await readdir(this.storeDir);
-      for (const file of files) {
-        if (!file.startsWith('job-') || !file.endsWith('.json')) continue;
-        const raw = await readFile(path.join(this.storeDir, file), 'utf8');
-        const rec = JSON.parse(raw) as DurableJobRecord;
-        if (rec.barrierActive) {
-          return rec;
-        }
+      files = await readdir(this.storeDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return null;
       }
-    } catch {
-      // dir might not exist yet
+      throw new Error(`CORRUPT_RECOVERY_STORE: unable to scan recovery store: ${String(error)}`);
+    }
+    for (const file of files) {
+      if (!file.startsWith('job-') || !file.endsWith('.json')) continue;
+      const raw = await readFile(path.join(this.storeDir, file), 'utf8');
+      let rec: DurableJobRecord;
+      try {
+        rec = JSON.parse(raw) as DurableJobRecord;
+      } catch (error) {
+        throw new Error(`CORRUPT_RECOVERY_RECORD: invalid JSON in ${file}: ${String(error)}`);
+      }
+      if (rec.barrierActive) {
+        return rec;
+      }
     }
     return null;
   }
