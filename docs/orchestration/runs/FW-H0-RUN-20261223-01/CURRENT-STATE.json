@@ -1,6 +1,6 @@
 {
   "runId": "FW-H0-RUN-20261223-01",
-  "updatedAtUtc": "2026-12-23T17:20:00+00:00",
+  "updatedAtUtc": "2026-12-23T17:17:32+00:00",
   "state": "parallel-frontier-execution-active",
   "productBaseline": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
   "proposalReference": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
@@ -54,13 +54,17 @@
       "R2 artifact contract and Alternative B policy Critic PASS, published PR #83; full restore compatibility still integration gate",
       "FW-1.1.2 focused test Candidate updated and published PR #81 after Builder/Critic 15/15",
       "FW-1.1.1 correction note Critic PASS and published PR #80; accepted receipt unchanged",
-      "BA05 exact three-path scope addendum Critic PASS and published PR #85"
+      "BA05 exact three-path scope addendum Critic PASS and published PR #85",
+      "Ledger checkpoint 0014 independently reviewed PASS and published on PR #74 as de987fbc1e712cedc4edea22906ea681789908ec / tree c7d833e5b015548df348e18a0715cb147525d4ac",
+      "FW-INTEGRATION-02 candidate 7fed8f013b3b92f4c73f01f2086d3766405e09be created with baseline-first ordered parents and exact f495 tree; Critic PASS, published as Draft PR #87; hosted workflow 51391129957 / job 158785748767 completed success",
+      "FW-1.1.2 TN01–TN12 and three positive controls independently executed on exact test source 432162e5fd2639f21122febffe150b6e53199fcf: Builder and Critic each 15/15; durable execution receipt published at PR #81 head 702f9b308bd204abca9dbfb36cab8c0c4df5434d"
     ],
     "active": [
-      "PR #86 final test candidate tree 0f3e3c01ca41a998467c8d9aba058f918b30ad0d: independent Critic PASS, focused suites 26/26; default suite/typecheck PASS; current-head hosted workflow 51388773702 completed/success; RC07 satisfied",
-      "FW-1.1.2 corrected receipt published at PR #81 head 4c4eb80c82128a6932c670506dbbe3fda93316dd; proposed/unaccepted",
+      "PR #86 product candidate f495bfd9ac6d094f809021c4bc9d45c622361422 / tree 0f3e3c01ca41a998467c8d9aba058f918b30ad0d: RC01–RC08 evidence assembled; independent focused tests 26/26; default suite 736/736; typecheck PASS; hosted run 51388773702 completed success; functional implementation remains pending Co-Owner disposition",
+      "FW-INTEGRATION-02 Draft PR #87: commit 7fed8f013b3b92f4c73f01f2086d3766405e09be, tree identical to f495, Critic PASS, hosted workflow 51391129957 / job 158785748767 completed success; no merge",
+      "FW-1.1.2 Draft PR #81: corrected contract receipt plus execution receipt at 702f9b308bd204abca9dbfb36cab8c0c4df5434d; proposed/unaccepted, acceptance request pending Co-Owner ruling on TN01 title/assertion mismatch",
       "FW-NATIVE-FOUNDATION-SUCCESSOR-PREFLIGHT-01: four successors identified; none DAG-ready; exact line anchors recorded",
-      "Ledger checkpoint 0014: final review/publish after evidence settles"
+      "Next: send EXCHANGE-0029 with exact candidates, evidence and request FW-1.1.2 disposition/next bounded directive"
     ],
     "blockedOrUnsupported": [
       "FW-0.5.2 bounded operational recommendation awaits Co-Owner acceptance; Q08 partial and Q09 not qualified; canary worktree quarantined because external outstanding-operation status is unknown",
@@ -70,22 +74,21 @@
       "no main merge, native InDesign dispatch, production approval-system implementation, automatic artifact deletion, or destructive cleanup authorized",
       "FW-4.1.2→FW-5.1.1 remains open for complete taxonomy acceptance",
       "FW-1.1.2 test fixtures passed 15/15 in Builder and Critic runs; production end-to-end authority chain remains unimplemented and unverified",
-      "FW-0.4.2→FW-1.1.2 receipt remains proposed/unaccepted pending fingerprint/sourceArtifactId correction and Critic review",
       "older PR history in #80/#81/#83 retains user-local paths; read-only scan found no credential-like content, and history was not rewritten",
-      "FW-5.3.1 narrow acceptance remains conditional on RC01–RC08, independent executable Critic, exact contract/policy receipts, and hosted workflow evidence; PR #86 remains open Draft/unmerged.",
-      "No integration candidate/main merge until FW-INTEGRATION-02 IG01–IG08 are satisfied; no native dispatch or destructive cleanup.",
       "FW-1.2.1, FW-1.2.2, FW-1.3.1 and FW-1.3.2 are not DAG-ready: FW-1.1.2 remains proposed/unaccepted and exact FW-0.4.2 contract receipts for each edge are absent.",
-      "RC08 exact contract/policy conformance receipt still needs final independent review; Co-Owner narrow acceptance and conditional integration gates remain pending."
+      "FW-5.3.1 full H3 and FW-0.4.2 contract-edge acceptance remain open; PR #86 and PR #87 are Draft/open/unmerged; no main merge authorized.",
+      "FW-1.1.2 receipt and 15/15 component fixture evidence are published but unaccepted; TN01 title/assertion mismatch needs Co-Owner disposition; no composed authenticated host chain or native compatibility established.",
+      "FW-1.2.1, FW-1.2.2, FW-1.3.1 and FW-1.3.2 remain not DAG-ready because FW-1.1.2 and exact FW-0.4.2 contract acceptance are unresolved.",
+      "Integration workflow and PR metadata are terminal success/open Draft as observed; mergeability remains volatile and does not imply acceptance."
     ],
     "next": [
-      "Finish independent ledger review of latest checkpoint 0014 snapshot",
-      "Close RC08 with exact contract/policy receipt mapping and review",
-      "If IG01–IG08 all pass, prepare FW-INTEGRATION-02 in fresh isolated worktree under exclusive writer lease",
-      "Submit EXCHANGE-0029 with final candidate, RC dispositions, current CI and durable ledger publication"
+      "Submit FW-ORCH-EXCHANGE-0029 through the verified Co-Owner conversation with current candidate/RC dispositions, ledger publication, PR #87 and CI, FW-1.1.2 execution receipt and TN01 gap",
+      "Request Co-Owner disposition for narrow product acceptance/integration candidate and FW-1.1.2 TN01 fixture precision; keep full H3/edge acceptance separate",
+      "No main merge or native operation; continue only upon the next Co-Owner directive or already-authorized bounded evidence work"
     ],
     "writerLease": {
       "taskId": "FW-ARTIFACT-AUDIT-REMEDIATION-01",
-      "status": "ACTIVE_EXCLUSIVE_IMPLEMENTATION",
+      "status": "CANDIDATE_PUBLISHED_INTEGRATION_PREPARED",
       "branch": "fw/v2/FW-H0-RUN-20261223-01/FW-ARTIFACT-AUDIT-REMEDIATION-01",
       "baseline": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
       "permittedWritePaths": [
@@ -94,7 +97,7 @@
         "tests/local-application-backup.test.ts"
       ],
       "readOnlyConsumer": "src/server/local-backup.ts",
-      "integrationAuthorized": false,
+      "integrationAuthorized": true,
       "mergeAuthorized": false,
       "productSourceModified": "yes; staged candidate tree 6e7cbfd56cc5c18e9c6ee34bd52fb4920bf93fd6",
       "testsModified": [
@@ -111,9 +114,9 @@
     "diskUsedPercentAtSnapshot": 96,
     "capacityConclusion": "two lightweight native workers plus one independent verifier are the initial cap; current full-volume state is 96%, so expensive jobs require per-operation storage admission"
   },
-  "productTests": "Accepted candidate d21c5f9cd6a036a6f048659b80e2a928dd6b98ac and integration candidate ec5c6adcbfc6d9bd2f024c503c303807fa0892a4 have identical tree 22e5184b7b4050c44fa3399fd584ad46e877cb4e. Actual integration checkout default test gate passed 727/727, 0 failed/0 skipped. Hosted integration workflow 51363246313 / job 158688745036 completed success with dependency install, pinned Chromium, typecheck, unit/contract/security tests, production build and editorial browser regression suite. Critic did not rerun product tests. No native InDesign was run. Post-merge main workflow 51366728977 / job 158700742879 also completed success with all listed checks.",
+  "productTests": "Accepted candidate d21c5f9cd6a036a6f048659b80e2a928dd6b98ac and integration candidate ec5c6adcbfc6d9bd2f024c503c303807fa0892a4 have identical tree 22e5184b7b4050c44fa3399fd584ad46e877cb4e. Actual integration checkout default test gate passed 727/727, 0 failed/0 skipped. Hosted integration workflow 51363246313 / job 158688745036 completed success with dependency install, pinned Chromium, typecheck, unit/contract/security tests, production build and editorial browser regression suite. Critic did not rerun product tests. No native InDesign was run. Post-merge main workflow 51366728977 / job 158700742879 also completed success with all listed checks. Current narrow report candidate f495 tree 0f3e3c01ca41a998467c8d9aba058f918b30ad0d: focused Critic 26/26; Builder default suite 736/736; typecheck PASS; hosted workflow 51388773702 completed success. FW-INTEGRATION-02 commit 7fed8f013b3b92f4c73f01f2086d3766405e09be has identical tree, baseline-first ordered parents, independent structural Critic PASS, and hosted workflow 51391129957 / job 158785748767 completed success; no extra tests were run at the merge commit.",
   "nativeHost": "not accessed",
-  "remotePublication": "Latest public ledger remains checkpoint 0013 on PR #74 at b50124e04957f9be388952a97eab632063429c6b. Verified open Draft/unmerged successor heads: #80 7e4a85d08683509374f789027cbaa4faa4dc2c0c; #81 432162e5fd2639f21122febffe150b6e53199fcf; #83 815098b5acb6832c773215e5859b18d5bb858bc5; #85 4f82f11f7253cf05e02d098fb8909f3593295fd3; #82 8e1bd070cfff44b3d785479f52bd3373ce4e3f52 and #84 e5838d409da4174c762c5103696af9facdb11b6d unchanged. No force update/main merge. D-055 admission passed; worker has started the authorized source change; staged candidate tree 6e7cbfd56cc5c18e9c6ee34bd52fb4920bf93fd6 contains exactly the three permitted tracked paths (artifact-store.ts and the two tests); .trail/cache/ remains untracked and excluded. Candidate passed independent Critic review and is published as commit d1d44a7d3b27c5752f147076bf5d9d07d583fa2a in open Draft PR #86 (https://github.com/Centaurioun/FolioWeave/pull/86), three files +144/-1. Latest live PR metadata at 16:49 UTC reports mergeable=true; earlier 16:46 observation reported false. PR #86 remains open Draft/unmerged; mergeability is volatile. Hosted workflow run 51385875473 is completed/success. No integration/main merge.",
+  "remotePublication": "Ledger checkpoint 0014: commit de987fbc1e712cedc4edea22906ea681789908ec / tree c7d833e5b015548df348e18a0715cb147525d4ac / parent b50124e04957f9be388952a97eab632063429c6b; remote exact-ref verified; PR #74 open Draft/unmerged. PR #86 head f495bfd9ac6d094f809021c4bc9d45c622361422 open Draft/unmerged, base ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f. PR #87 FW-INTEGRATION-02 head 7fed8f013b3b92f4c73f01f2086d3766405e09be / tree 0f3e3c01ca41a998467c8d9aba058f918b30ad0d, base ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f, open Draft/unmerged; run 51391129957 and job 158785748767 completed success. PR #81 corrected proposed receipt plus execution receipt head 702f9b308bd204abca9dbfb36cab8c0c4df5434d / tree 39946c71a84257fcc7b0e4cac0d0004a432e652b, open Draft/unmerged. No PR merged and main remains the authorized baseline.",
   "checkpoint0006IndependentReview": {
     "threadId": "01a2a31f-f516-73a3-af57-124be20bca19",
     "turnId": "01a2a31f-f5fc-7a61-ab04-a419d215ca3d",
@@ -157,5 +160,6 @@
     "intermediateRepair": "replaced with EXCHANGE-0009 send and Co-Owner wait actions",
     "finalReviewNote": "latest Critic follow-up confirmed the correction and found no contradiction"
   },
-  "historicalEvidenceBaseline": "843dcdb4798126bd9f04c006ac994943386138be"
+  "historicalEvidenceBaseline": "843dcdb4798126bd9f04c006ac994943386138be",
+  "clockNote": "Local system UTC clock read 17:17:32 while prior checkpoint 0014 records an observation at 17:20 UTC; appended event order is authoritative and timestamp ordering needs reconciliation."
 }
