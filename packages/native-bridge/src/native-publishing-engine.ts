@@ -56,7 +56,10 @@ export interface AdmissionClaimBinding {
   readonly operationDigest: string;
   readonly resolvedTargetDigest: string;
   readonly sourceArtifactId: string;
+  /** Admitted document/IDML SHA-256 matching approval.scope.sourceSha256 and job.sourceSha256. */
   readonly sourceSha256: string;
+  /** Optional explicit DOCX manuscript SHA-256 when bound at admission time. */
+  readonly sourceDocxSha256?: string;
   readonly documentFingerprint: string;
   readonly targetStoryId: string;
   readonly expectedVersion: number;
@@ -83,6 +86,70 @@ export type AdmissionClaimVerifier = (
   context: AdmissionClaimVerificationContext,
 ) => Promise<void> | void;
 
+export interface NativeJobDispatchTransitionReceipt {
+  readonly jobId: string;
+  readonly previousState: 'queued';
+  readonly nextState: 'running';
+  readonly jobVersion: number;
+  readonly transitionDigest: string;
+  readonly hostLockId: string;
+  readonly committedAt: string;
+}
+
+export interface NativeJobLifecycleHooks {
+  readonly onBeforeDispatch: (info: { jobId: string; hostLockId: string; runDir: string }) => Promise<NativeJobDispatchTransitionReceipt>;
+  readonly onSucceeded: (info: { jobId: string; hostLockId: string; runDir: string }) => Promise<void> | void;
+  readonly onFailed: (info: { jobId: string; error: string; stage: string }) => Promise<void> | void;
+  readonly onUnknownOutcome: (info: { jobId: string; error: string; stage: string }) => Promise<void> | void;
+}
+
+function assertValidJobLifecycleHooks(
+  hooks: NativeJobLifecycleHooks | undefined,
+): asserts hooks is NativeJobLifecycleHooks {
+  if (
+    !hooks ||
+    typeof hooks.onBeforeDispatch !== 'function' ||
+    typeof hooks.onSucceeded !== 'function' ||
+    typeof hooks.onFailed !== 'function' ||
+    typeof hooks.onUnknownOutcome !== 'function'
+  ) {
+    throw new Error(
+      'ERR_DURABLE_JOB_LIFECYCLE_REQUIRED: live native execution requires complete jobLifecycleHooks (onBeforeDispatch, onSucceeded, onFailed, onUnknownOutcome)',
+    );
+  }
+}
+
+function assertValidDispatchTransitionReceipt(
+  receipt: unknown,
+  expectedJobId: string,
+  expectedHostLockId: string,
+): NativeJobDispatchTransitionReceipt {
+  if (!receipt || typeof receipt !== 'object') {
+    throw new Error(
+      'ERR_DURABLE_JOB_LIFECYCLE_RECEIPT_INVALID: onBeforeDispatch must return a durable NativeJobDispatchTransitionReceipt object',
+    );
+  }
+  const r = receipt as Record<string, unknown>;
+  if (
+    r.jobId !== expectedJobId ||
+    r.previousState !== 'queued' ||
+    r.nextState !== 'running' ||
+    typeof r.jobVersion !== 'number' ||
+    !Number.isSafeInteger(r.jobVersion) ||
+    r.jobVersion < 2 ||
+    typeof r.transitionDigest !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(r.transitionDigest) ||
+    r.hostLockId !== expectedHostLockId ||
+    typeof r.committedAt !== 'string' ||
+    !Number.isFinite(Date.parse(r.committedAt))
+  ) {
+    throw new Error(
+      'ERR_DURABLE_JOB_LIFECYCLE_RECEIPT_INVALID: onBeforeDispatch returned an invalid or scope-mismatched transition receipt',
+    );
+  }
+  return r as unknown as NativeJobDispatchTransitionReceipt;
+}
+
 export interface NativePublishingEngineOptions {
   readonly workspaceRoot?: string;
   readonly outputDir?: string;
@@ -95,6 +162,7 @@ export interface NativePublishingEngineOptions {
   readonly durableLockOptions?: DurableHostLockOptions;
   readonly recoveryStore?: DurableRecoveryStore;
   readonly admissionClaimVerifier?: AdmissionClaimVerifier;
+  readonly jobLifecycleHooks?: NativeJobLifecycleHooks;
   readonly verifyReopen?: boolean;
 }
 
@@ -114,6 +182,25 @@ export interface NativePublishingRequest {
 }
 
 export const MAX_APPROVAL_LIFETIME_MS = 15 * 60_000;
+export const DEFAULT_PDF_EXPORT_PRESET = '[High Quality Print]';
+export const APPROVED_PDF_EXPORT_PRESETS: readonly string[] = Object.freeze([
+  '[High Quality Print]',
+  '[Press Quality]',
+  '[PDF/X-4:2008]',
+  '[PDF/X-1a:2001]',
+]);
+const APPROVED_PDF_EXPORT_PRESET_SET = new Set<string>(APPROVED_PDF_EXPORT_PRESETS);
+
+export function assertApprovedPdfExportPreset(preset: string | undefined): string {
+  const effective = preset ?? DEFAULT_PDF_EXPORT_PRESET;
+  if (typeof effective !== 'string' || !APPROVED_PDF_EXPORT_PRESET_SET.has(effective)) {
+    throw new Error(
+      `ERR_PDF_EXPORT_PRESET_UNAPPROVED: "${String(effective)}" is not in the approved PDF export preset allowlist`,
+    );
+  }
+  return effective;
+}
+
 const SAFE_RUN_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export interface NativePublishingApproval {
@@ -128,6 +215,7 @@ export interface NativePublishingApproval {
   readonly expectedVersion: number;
   readonly planVersion: number;
   readonly outputScope: string;
+  readonly pdfExportPreset?: string;
   readonly approvedAt: string;
   readonly expiresAt: string;
   readonly signature: string;
@@ -146,6 +234,7 @@ function approvalScope(approval: Omit<NativePublishingApproval, 'signature'>): s
     expectedVersion: approval.expectedVersion,
     planVersion: approval.planVersion,
     outputScope: approval.outputScope,
+    ...(approval.pdfExportPreset !== undefined ? { pdfExportPreset: approval.pdfExportPreset } : {}),
     approvedAt: approval.approvedAt,
     expiresAt: approval.expiresAt,
   });
@@ -157,6 +246,7 @@ function verifyNativePublishingApproval(
   sourceDocxSha256: string,
   templateInddSha256: string | null,
   outputScope: string,
+  approvedPdfExportPreset: string,
 ): boolean {
   const key = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
   if (!key || !approval) return false;
@@ -173,7 +263,8 @@ function verifyNativePublishingApproval(
     approval.targetStoryId !== request.targetStoryId ||
     approval.expectedVersion !== request.expectedVersion ||
     approval.planVersion !== request.currentPlanVersion ||
-    approval.outputScope !== outputScope
+    approval.outputScope !== outputScope ||
+    (approval.pdfExportPreset ?? DEFAULT_PDF_EXPORT_PRESET) !== approvedPdfExportPreset
   ) {
     return false;
   }
@@ -230,7 +321,8 @@ async function verifyAdmissionClaimBinding(
     binding.jobId !== context.jobId ||
     binding.actorId !== context.actorId ||
     binding.operationId !== context.operationId ||
-    binding.sourceSha256 !== context.sourceDocxSha256 ||
+    !binding.sourceSha256 ||
+    (binding.sourceDocxSha256 !== undefined && binding.sourceDocxSha256 !== context.sourceDocxSha256) ||
     binding.documentFingerprint !== context.documentFingerprint ||
     binding.targetStoryId !== context.targetStoryId ||
     binding.expectedVersion !== context.expectedVersion ||
@@ -287,6 +379,7 @@ export interface NativePublishingEngineReceipt {
     };
   };
   readonly provenanceDigest: string;
+  readonly jobDispatchReceipt?: NativeJobDispatchTransitionReceipt;
   readonly timingsMs: {
     readonly preflightMs: number;
     readonly fixtureMs: number;
@@ -506,7 +599,8 @@ export async function ensureSafePublishingDirectory(
       await assertPrivateNonSymlinkDirectory(dir, 'PUBLISHING_DIR_UNSAFE');
     }
   } else {
-    await mkdir(canonicalAuthorizedRoot, { mode: 0o700 }).catch((err: NodeJS.ErrnoException) => {
+    await assertNoSymlinkAncestors(canonicalAuthorizedRoot, 'PUBLISHING_DIR_UNSAFE');
+    await mkdir(canonicalAuthorizedRoot, { recursive: true, mode: 0o700 }).catch((err: NodeJS.ErrnoException) => {
       if (err?.code !== 'EEXIST') throw err;
     });
     await assertPrivateNonSymlinkDirectory(canonicalAuthorizedRoot, 'PUBLISHING_DIR_UNSAFE');
@@ -542,6 +636,7 @@ export async function executeNativePublishingPipeline(
   if (!request.approval) {
     throw new Error('ONAY_GEREKLI: missing, unverifiable, expired, or scope-mismatched native publishing approval');
   }
+  const approvedPdfExportPreset = assertApprovedPdfExportPreset(request.options?.pdfExportPreset);
   const startTotalMs = performance.now();
   const workspaceRoot = await realpath(path.resolve(request.options?.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT));
   const runId = request.options?.runId ?? `pub-${Date.now().toString(16)}-${randomUUID().slice(0, 8)}`;
@@ -560,7 +655,7 @@ export async function executeNativePublishingPipeline(
   }
   const templateInddSha256 = templateStatBefore ? templateStatBefore.sha256 : null;
 
-  if (!verifyNativePublishingApproval(request.approval, request, docxStat.sha256, templateInddSha256, expectedOutputScope)) {
+  if (!verifyNativePublishingApproval(request.approval, request, docxStat.sha256, templateInddSha256, expectedOutputScope, approvedPdfExportPreset)) {
     throw new Error('ONAY_GEREKLI: missing, unverifiable, expired, or scope-mismatched native publishing approval');
   }
 
@@ -577,6 +672,11 @@ export async function executeNativePublishingPipeline(
     planVersion: request.currentPlanVersion,
     outputScope: expectedOutputScope,
   });
+
+  // R07: Refuse execution before creating directories, claiming invocation, or dispatching
+  // to the host when mandatory durable job lifecycle hooks are absent or incomplete.
+  assertValidJobLifecycleHooks(request.options?.jobLifecycleHooks);
+  const jobLifecycleHooks = request.options.jobLifecycleHooks;
 
   const runDir = await ensureSafePublishingDirectory(
     workspaceRoot,
@@ -649,6 +749,11 @@ export async function executeNativePublishingPipeline(
         await recoveryStore.recordTransition(request.jobId, 'FAILED', {
           details: { dispatchEvidence: 'no-native-command-dispatched', step: 'host-preflight', error: String(error) },
         });
+        await jobLifecycleHooks.onFailed({
+          jobId: request.jobId,
+          error: String(error),
+          stage: 'host-preflight',
+        });
         throw error;
       }
       const preflightMs = Math.round((performance.now() - startPreflight) * 100) / 100;
@@ -658,6 +763,27 @@ export async function executeNativePublishingPipeline(
         modalState: hostCheck.modalState,
         documentCount: hostCheck.openDocCount,
       };
+
+      // R07: Transition durable job state (queued -> running) inside the host lock BEFORE first dispatch
+      // and strictly validate the returned durable transition receipt.
+      let jobDispatchReceipt: NativeJobDispatchTransitionReceipt;
+      try {
+        const rawDispatchReceipt = await jobLifecycleHooks.onBeforeDispatch({
+          jobId: request.jobId,
+          hostLockId: lock.payload.lockId,
+          runDir,
+        });
+        jobDispatchReceipt = assertValidDispatchTransitionReceipt(
+          rawDispatchReceipt,
+          request.jobId,
+          lock.payload.lockId,
+        );
+      } catch (error) {
+        await recoveryStore.recordTransition(request.jobId, 'FAILED', {
+          details: { dispatchEvidence: 'no-native-command-dispatched', step: 'before-dispatch-hook', error: String(error) },
+        });
+        throw error;
+      }
 
       // Transition lock state to dispatched and record EXECUTING state
       await lock.transitionState('dispatched', { runId, step: 'creating-fixture' });
@@ -729,6 +855,11 @@ export async function executeNativePublishingPipeline(
           destinationInddPath: plannedDerivativeInddPath,
           destinationPdfPath: plannedProofPdfPath,
           details: { error: String(fixtureError), step: 'fixture-dispatch-outcome-ambiguous' },
+        });
+        await jobLifecycleHooks?.onUnknownOutcome?.({
+          jobId: request.jobId,
+          error: String(fixtureError),
+          stage: 'fixture-dispatch-outcome-ambiguous',
         });
         throw fixtureError;
       }
@@ -839,7 +970,7 @@ export async function executeNativePublishingPipeline(
           },
           destinationPdfPath,
           allowedFolder: runDir,
-          pdfExportPreset: request.options?.pdfExportPreset ?? '[High Quality Print]',
+          pdfExportPreset: approvedPdfExportPreset,
           jobId: request.jobId,
           sourceSha256: docxStat.sha256,
           derivativeSha256: derivativeReceipt.derivativeSha256,
@@ -856,6 +987,11 @@ export async function executeNativePublishingPipeline(
           destinationInddPath: derivativeReceipt?.derivativeInddPath ?? plannedDerivativeInddPath,
           destinationPdfPath: pdfReceipt?.pdfPath ?? plannedProofPdfPath,
           details: { error: String(pipelineErr) },
+        });
+        await jobLifecycleHooks?.onUnknownOutcome?.({
+          jobId: request.jobId,
+          error: String(pipelineErr),
+          stage: 'publishing-pipeline',
         });
         throw pipelineErr;
       } finally {
@@ -895,6 +1031,11 @@ export async function executeNativePublishingPipeline(
             destinationPdfPath: pdfReceipt?.pdfPath,
             details: { error: String(closeError), step: 'target-cleanup-outcome-ambiguous' },
           });
+          await jobLifecycleHooks?.onUnknownOutcome?.({
+            jobId: request.jobId,
+            error: String(closeError),
+            stage: 'target-cleanup-outcome-ambiguous',
+          });
         }
         if (closeError && !pipelineThrew) {
           throw closeError;
@@ -916,6 +1057,11 @@ export async function executeNativePublishingPipeline(
           nativeDocId,
           workingInddPath,
           details: { error: `${postCloseCount} document(s) remained open after close.`, step: 'target-cleanup-incomplete' },
+        });
+        await jobLifecycleHooks?.onUnknownOutcome?.({
+          jobId: request.jobId,
+          error: `${postCloseCount} document(s) remained open after close.`,
+          stage: 'target-cleanup-incomplete',
         });
         throw new Error(`Host cleanup failed: ${postCloseCount} document(s) remained open after close.`);
       }
@@ -982,6 +1128,7 @@ export async function executeNativePublishingPipeline(
           preflightSummary: pdfReceipt.preflightSummary,
         },
         provenanceDigest,
+        jobDispatchReceipt,
         timingsMs: {
           preflightMs,
           fixtureMs,
@@ -1013,6 +1160,11 @@ export async function executeNativePublishingPipeline(
         details: { status: 'complete', runId },
       });
       await lock.transitionState('response-received', { runId, status: 'complete' });
+      await jobLifecycleHooks?.onSucceeded?.({
+        jobId: request.jobId,
+        hostLockId: lock.payload.lockId,
+        runDir,
+      });
 
       return receipt;
     },
