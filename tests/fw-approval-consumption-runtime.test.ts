@@ -1623,3 +1623,61 @@ test('HTTP POST /api/operations/admit enforces single-use, idempotency, NC01-NC1
   assert.equal(conflict.response.status, 409);
   assert.equal(conflict.body.code, 'ERR_IDEMPOTENCY_CONFLICT');
 });
+
+test('AC-NATIVE-05 regression: idempotent replay by a different paired actor without bindingDigest fails closed with 403', async (t) => {
+  const h = await createRuntimeHarness(t);
+  const { approval } = await h.createScopedApproval();
+  const idempotencyKey = 'ac-native-05-cross-actor-replay';
+
+  // Actor A admits the operation
+  const first = await admitApprovedNativeOperation({
+    claimJournal: h.claimJournal,
+    approvalStore: h.approvalStore,
+    jobStore: h.jobStore,
+    sessionIdentity: h.paired.identity,
+    contractId: APPROVAL_CONSUMPTION_CONTRACT_ID,
+    contractVersion: APPROVAL_CONSUMPTION_CONTRACT_VERSION,
+    schemaFingerprint: APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+    projectId: h.project.projectId,
+    fileId: h.file.fileId,
+    planId: h.confirmedPlan.planId,
+    expectedVersion: h.confirmedPlan.version,
+    approvalId: approval.approvalId,
+    idempotencyKey,
+    operation: h.operation,
+    resolveCurrentState: h.resolveCurrentState,
+  });
+  assert.equal(first.outcome, 'admitted');
+
+  // Actor B (separately paired with a distinct secret, distinct actorId) replays the same idempotencyKey WITHOUT expectedBindingDigest
+  const actorBSecret = `${PAIRING_SECRET}-actor-b`;
+  const actorB = new LocalPairing(actorBSecret, { now: h.now }).pair(actorBSecret)!;
+  assert.notEqual(actorB.identity.actorId, h.paired.identity.actorId);
+
+  await assert.rejects(
+    admitApprovedNativeOperation({
+      claimJournal: h.claimJournal,
+      approvalStore: h.approvalStore,
+      jobStore: h.jobStore,
+      sessionIdentity: actorB.identity,
+      contractId: APPROVAL_CONSUMPTION_CONTRACT_ID,
+      contractVersion: APPROVAL_CONSUMPTION_CONTRACT_VERSION,
+      schemaFingerprint: APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+      projectId: h.project.projectId,
+      fileId: h.file.fileId,
+      planId: h.confirmedPlan.planId,
+      expectedVersion: h.confirmedPlan.version,
+      approvalId: approval.approvalId,
+      idempotencyKey,
+      operation: h.operation,
+      resolveCurrentState: h.resolveCurrentState,
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof ApprovalAdmissionError);
+      assert.equal(err.httpStatus, 403);
+      assert.equal(err.code, 'ERR_UNAUTHENTICATED_OR_ACTOR_OVERRIDE');
+      assert.equal(err.reason, 'APPROVAL_ACTOR_MISMATCH');
+      return true;
+    },
+  );
+});

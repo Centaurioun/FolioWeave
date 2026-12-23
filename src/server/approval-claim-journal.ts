@@ -764,6 +764,13 @@ export class ApprovalClaimJournal {
               'RESTORE_AUTHORIZATION_RESET_REQUIRED',
             );
           }
+          if (existingClaim.actorId !== params.actorId) {
+            throw new ApprovalAdmissionError(
+              'ERR_UNAUTHENTICATED_OR_ACTOR_OVERRIDE',
+              403,
+              'APPROVAL_ACTOR_MISMATCH',
+            );
+          }
           if (existingClaim.requestDigest !== params.requestDigest) {
             throw new IdempotencyConflictError();
           }
