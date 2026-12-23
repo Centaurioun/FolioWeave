@@ -48,7 +48,7 @@ The relevant proposal dependency edges identify FW-0.4.2 and FW-4.1.2 as contrac
 
 ## Qualification disposition requested
 
-Request independent review of whether this static evidence sufficiently qualifies the proposed taxonomy boundary and severity policy. Do not mark FW-5.1.1 accepted unless the Co-Owner accepts the receipt and all applicable contract inputs and consumer obligations are reconciled. No product behavior or taxonomy implementation is authorized by this receipt.
+**Historical request (superseded by EXCHANGE-0022):** the initial request asked the Co-Owner to review whether this static evidence sufficiently qualified the taxonomy boundary and severity policy. Under RUL-104, the static taxonomy and severity-policy deliverable is accepted. Under RUL-105, full dependency-qualified H3 task acceptance remains gated on applicable contract inputs and consumer obligations. No product behavior or taxonomy implementation is authorized by this receipt.
 
 ## Limitations
 
