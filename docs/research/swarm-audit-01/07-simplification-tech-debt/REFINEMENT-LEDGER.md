@@ -1,0 +1,15 @@
+# Domain 07 — Refinement Ledger (`SWARM-AUDIT-01`)
+
+- **Package:** `07-simplification-tech-debt`
+- **Owner:** `pkg07-builder`
+- **Baseline:** `Centaurioun/FolioWeave` @ `843dcdb4798126bd9f04c006ac994943386138be`
+- **Quality Gate Note:** `builder-critic-quality` is NOT installed locally.
+
+| Cycle | Date | Status | Summary | Evidence / Validation |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | 2026-12-23 | complete | **v1 -> v2** (Critic: `w2-critic-1`, #63): PASS, weighted **8.315/10** (Tech 8.4, Evidence 8.2, Coverage 8.3, Feasibility 8.6, Critical 8.1, Originality 7.8, Clarity 8.6). Issues: P3 reproducible read-only check commands (`EVIDENCE.md`) applied; P2 cross-package schema variance noted for Wave 3 synthesis (`FINDINGS.json` uses top-level `sources` + singular `evidenceLinks` + lowercase enums rather than `REPORTING-STANDARD.md` nested `sources`/`sourceIds`/uppercase enums). `REPORT.md` bumped to v2. | Python `json` schema & referential-integrity OK |
+| 2 | 2026-12-23 | complete | **v2 -> v3** (Critic: `w2-critic-2`, #70): PASS, weighted **8.725/10** (Tech 9.0, Evid 9.0, Cov 8.0, Feas 9.0, Crit 8.5, Orig 7.5, Clar 9.0). Applied P2 fix (Decomposition Failure Modes, Rollback Risks & Stakeholders table in `REPORT.md`, bumped to v3) **and** normalized `FINDINGS.json` to exact canonical `REPORTING-STANDARD.md` schema (4 top-level keys, 21 exact finding keys, embedded `sources[]`, `evidenceLinks[].sourceIds[]`, uppercase enums). | Python `json` canonical schema & referential-integrity OK |
+| 3 | 2026-12-23 | complete | **v3 -> v4** (Critic: `w2-critic-3`, #79): CANONICAL PASS, weighted **9.175/10** (Tech 9.0, Evid 9.5, Cov 9.0, Feas 9.5, Crit 9.0, Orig 8.0, Clar 9.5). Zero P0/P1/P2. P3 note applied: added explicit note in `REPORT.md` that `P1`/`P2`/`P3` prioritization reflects engineering judgment rather than measured git churn. | Python canonical schema & referential-integrity OK |
+| 4 | 2026-12-23 | complete | **v4 -> v5** (Critic: `w2-critic-4`, #86): CANONICAL PASS, weighted **8.675/10** (Tech 9.0, Evid 8.5, Cov 8.5, Feas 9.0, Crit 8.5, Orig 7.5, Clar 9.0). Zero P0/P1. P2 applied: added sequencing note in `REPORT.md` to execute `FW-07-001` router extraction before `FW-07-002` package manifest standardization; bumped to v5. | Python canonical schema & referential-integrity OK |
+| 5 | 2026-12-23 | complete | **v5 -> v6** (Critic: `w2-critic-5`, #93): **APPROVED**, CANONICAL PASS, weighted **8.675/10** (Tech 8.5, Evid 9.0, Cov 8.5, Feas 9.0, Crit 8.5, Orig 7.5, Clar 9.0). Zero P0/P1/P2 for pkg07; P3 synthesis note on citing `REPORTING-STANDARD.md` pinned path logged. `REPORT.md` bumped to v6. | Python canonical schema & referential-integrity OK |
+| 6 | 2026-12-23 | complete | **v6 final** (Critic: `w2-critic-6`, #100): **PASS**, execution-ready, weighted **8.825/10** (Tech 9.0, Evid 9.0, Cov 8.5, Feas 9.0, Crit 8.5, Orig 8.0, Clar 9.0). Zero P0/P1/P2; P3 judgment-based priority note already disclosed. Ready for Final Verification. | Python canonical schema & referential-integrity OK |

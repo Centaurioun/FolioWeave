@@ -1,0 +1,366 @@
+{
+  "schemaVersion": "1.0",
+  "campaign": "SWARM-AUDIT-01",
+  "baseline": {
+    "repository": "Centaurioun/FolioWeave",
+    "commit": "843dcdb4798126bd9f04c006ac994943386138be"
+  },
+  "findings": [
+    {
+      "id": "FW-07-001",
+      "category": "07",
+      "title": "Monolithic server.ts composition root mixes routing, uploads, dev hosting, and domain orchestration",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "SRC-07-001",
+          "kind": "repository",
+          "title": "source/server.ts line count and Express registrations",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/server.ts",
+          "accessedDate": "2026-12-23",
+          "license": "repository-internal",
+          "supports": [
+            "1,626 lines and 48 Express app.get/post/put/patch/delete/use registrations in server.ts"
+          ],
+          "limitations": [
+            "Static read-only inspection; runtime middleware order not executed"
+          ]
+        },
+        {
+          "sourceId": "SRC-07-002",
+          "kind": "repository",
+          "title": "source/server.ts top-level imports",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/server.ts#L1-L62",
+          "accessedDate": "2026-12-23",
+          "license": "repository-internal",
+          "supports": [
+            "Direct imports of repository, approval store, pairing, artifact store, local backup lease, native job store, IDML inspector/composer, native channel/discovery, issue composition, AI consent, story flow, Vite, and multer"
+          ],
+          "limitations": [
+            "Import list only; call-graph depth not dynamically profiled"
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "source/server.ts is 1,626 lines with 48 Express registrations and directly imports 15+ domain, transport, and dev-server modules.",
+          "sourceIds": [
+            "SRC-07-001",
+            "SRC-07-002"
+          ],
+          "method": "static-read-only-inspection",
+          "scope": "source/server.ts",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "source/server.ts is 1,626 lines with 48 Express route/middleware registrations (app.get/post/put/patch/delete/use) and directly imports repository, approval store, pairing, artifact store, local backup lease, native job store, IDML inspector/composer, native channel/discovery, issue composition, AI consent, story flow, and Vite dev server.",
+      "inference": "A single 1,626-line HTTP entrypoint raises change risk, slows review and onboarding, and couples transport concerns (multer, origin checks, Vite hosting) directly to core domain services.",
+      "proposedChangeOrAlternative": "Extract route groups into cohesive Express Router modules (native-host, issue-composition, story-flow, backup-and-pairing, library) behind a thin server bootstrap that only wires dependencies and mounts routers.",
+      "benefit": "Smaller diff surface, clearer separation of transport vs. domain orchestration, and easier targeted testing/review.",
+      "cost": "Medium effort (one-router-per-PR incremental refactor with zero API contract changes).",
+      "dependencies": [],
+      "risks": [
+        "Middleware ordering regressions (e.g., CORS/origin checks, multer, or Vite catch-all mounted out of order) during extraction."
+      ],
+      "counterarguments": [
+        "No-change baseline avoids immediate refactor churn while Express 4.21.2 works today; however, every new API surface enlarges the merge-conflict and regression zone."
+      ],
+      "independentVerification": [
+        "Read-only line/route count audit after extraction confirming server.ts < 250 lines and unchanged API route registration order."
+      ],
+      "licensing": "N/A (internal refactor using existing Express 4.21.2 dependency).",
+      "applicability": "Applies to FolioWeave local backend server contributors and operators.",
+      "limitations": [
+        "Did not execute FolioWeave server, tests, or e2e suite."
+      ]
+    },
+    {
+      "id": "FW-07-002",
+      "category": "07",
+      "title": "Inconsistent package boundaries: only 2 of 10 packages/* directories declare a package.json",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "SRC-07-003",
+          "kind": "repository",
+          "title": "source/packages/ directory listing",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/tree/843dcdb4798126bd9f04c006ac994943386138be/packages",
+          "accessedDate": "2026-12-23",
+          "license": "repository-internal",
+          "supports": [
+            "10 directories under source/packages/: ai-provider, contracts, design-dna, docx-core, fixtures, idml-core, issue-planner, native-bridge, renderer-contracts, story-flow"
+          ],
+          "limitations": [
+            "Directory listing only"
+          ]
+        },
+        {
+          "sourceId": "SRC-07-004",
+          "kind": "repository",
+          "title": "source/packages/*/package.json manifest count",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/tree/843dcdb4798126bd9f04c006ac994943386138be/packages",
+          "accessedDate": "2026-12-23",
+          "license": "repository-internal",
+          "supports": [
+            "Only design-dna/package.json and story-flow/package.json exist (2 of 10 packages)"
+          ],
+          "limitations": [
+            "Static manifest check only"
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Only 2 of 10 directories under source/packages/ (design-dna, story-flow) declare a package.json; the remaining 8 are imported via deep relative paths.",
+          "sourceIds": [
+            "SRC-07-003",
+            "SRC-07-004"
+          ],
+          "method": "static-read-only-inspection",
+          "scope": "source/packages/",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "Out of 10 directories under source/packages/, only design-dna and story-flow contain a package.json. The other 8 are imported via deep relative paths (e.g., ./packages/idml-core/src/index.ts).",
+      "inference": "Without uniform package manifests and declared entrypoints, internal files become de facto public APIs, preventing dependency-graph hygiene and making refactors brittle.",
+      "proposedChangeOrAlternative": "Standardize package boundaries by adding minimal private package.json manifests with explicit exports to the remaining 8 packages (do not introduce Turborepo/Nx before boundaries exist).",
+      "benefit": "Uniform module contracts across all 10 packages and safer future refactoring.",
+      "cost": "Medium effort; incremental, high reversibility.",
+      "dependencies": [],
+      "risks": [
+        "Path/workspace alias breakage or tsx/Vite resolution drift if relative entrypoints are removed prematurely."
+      ],
+      "counterarguments": [
+        "No-change baseline works today under relative imports; however, deep imports continue spreading across server.ts, src/server/, and tests/."
+      ],
+      "independentVerification": [
+        "Confirm all 10 packages/* directories declare private package.json manifests with explicit exports and zero bypassed cross-package imports."
+      ],
+      "licensing": "N/A (internal workspace metadata).",
+      "applicability": "Applies to all contributors and build/CI maintainers.",
+      "limitations": [
+        "Did not run TypeScript compilation or Vite bundling."
+      ]
+    },
+    {
+      "id": "FW-07-003",
+      "category": "07",
+      "title": "Oversized monolithic barrel and god modules concentrate unrelated responsibilities",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-07-005",
+          "kind": "repository",
+          "title": "Line counts across packages/, src/server/, src/components/, tools/native-inspector/",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/packages/contracts/src/index.ts",
+          "accessedDate": "2026-12-23",
+          "license": "repository-internal",
+          "supports": [
+            "35,889 total lines across inspected files; top files include contracts/src/index.ts (2,842), idml-core/src/index.ts (1,505), docx-core/src/index.ts (1,128), fixtures/src/index.ts (977), LayoutWorkspaceView.tsx (923), IssuePlannerView.tsx (876), repository.ts (848), DesignDnaAndQualityViews.tsx (778), IdmlInspectorView.tsx (706)"
+          ],
+          "limitations": [
+            "Line counts include comments/types and do not measure cyclomatic complexity"
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Multiple core modules and React views exceed 700-2,842 lines in single files across 35,889 total lines inspected.",
+          "sourceIds": [
+            "SRC-07-005"
+          ],
+          "method": "static-read-only-inspection",
+          "scope": "source/packages/, source/src/server/, source/src/components/, source/tools/native-inspector/",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "Single-file modules include packages/contracts/src/index.ts (2,842 lines), packages/idml-core/src/index.ts (1,505), packages/docx-core/src/index.ts (1,128), packages/fixtures/src/index.ts (977), src/server/repository.ts (848), and four UI views between 706 and 923 lines.",
+      "inference": "Large single-file barrels and god modules inflate context cost for humans and coding agents, hinder targeted code review, and obscure dead code.",
+      "proposedChangeOrAlternative": "Split oversized files by domain sub-feature opportunistically when actively modified, preserving top-level barrel re-exports.",
+      "benefit": "Lower cognitive load and smaller, safer PR diffs.",
+      "cost": "Medium effort spread over normal feature work (avoid big-bang split).",
+      "dependencies": [
+        "FW-07-002"
+      ],
+      "risks": [
+        "Circular imports or lost re-exports when splitting barrels or large React components."
+      ],
+      "counterarguments": [
+        "No-change baseline avoids churn on stable modules; speculative splitting of untouched files adds little value."
+      ],
+      "independentVerification": [
+        "Track max file line count per directory and confirm re-export compatibility."
+      ],
+      "licensing": "N/A (internal refactor).",
+      "applicability": "Applies to contributors and AI coding agents working in core packages and UI views.",
+      "limitations": [
+        "No AST or cyclomatic complexity metric run."
+      ]
+    },
+    {
+      "id": "FW-07-004",
+      "category": "07",
+      "title": "Proliferation of 5 side-by-side UXP native-inspector plugin bundles and a 1,133-line ExtendScript runtime",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-07-006",
+          "kind": "repository",
+          "title": "source/tools/native-inspector/ directory listing",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/tree/843dcdb4798126bd9f04c006ac994943386138be/tools/native-inspector",
+          "accessedDate": "2026-12-23",
+          "license": "repository-internal",
+          "supports": [
+            "5 UXP plugin bundles (a4-read-only-candidate, channel-candidate, discovery-candidate, pilot, synthetic-fixture-creator) and 4 CLI scripts"
+          ],
+          "limitations": [
+            "Does not confirm live InDesign installation state"
+          ]
+        },
+        {
+          "sourceId": "SRC-07-007",
+          "kind": "repository",
+          "title": "UXP main.js and ExtendScript runtime line counts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/tools/native-inspector/extendscript/folioweave-host-runtime.jsx",
+          "accessedDate": "2026-12-23",
+          "license": "repository-internal",
+          "supports": [
+            "5 main.js files (194, 160, 59, 61, 157 lines) plus 1,133-line ExtendScript host runtime (1,764 lines total)"
+          ],
+          "limitations": [
+            "Static line count only"
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "source/tools/native-inspector/ maintains 5 separate UXP plugin bundles alongside a 1,133-line ExtendScript runtime.",
+          "sourceIds": [
+            "SRC-07-006",
+            "SRC-07-007"
+          ],
+          "method": "static-read-only-inspection",
+          "scope": "source/tools/native-inspector/",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "source/tools/native-inspector/ holds 5 separate UXP plugin bundles (a4-read-only-candidate, channel-candidate, discovery-candidate, pilot, synthetic-fixture-creator) totaling 631 lines of main.js, plus extendscript/folioweave-host-runtime.jsx (1,133 lines) and 4 CLI runner scripts.",
+      "inference": "Keeping multiple historical candidate bundles live in the active tooling tree creates ambiguity about which plugin is canonical and invites drift across manifest.json/main.js pairs.",
+      "proposedChangeOrAlternative": "Classify every candidate bundle as active vs. superseded/archived and verify zero dangling script references in package.json before archiving superseded bundles.",
+      "benefit": "Clear canonical host-integration surface and lower audit/review burden.",
+      "cost": "Small effort; high reversibility.",
+      "dependencies": [],
+      "risks": [
+        "Removing a *-candidate directory still referenced by a pilot script or operator runbook."
+      ],
+      "counterarguments": [
+        "No-change baseline preserves all historical candidates in place, at the cost of ongoing ambiguity for operators and auditors."
+      ],
+      "independentVerification": [
+        "Confirm README/status classification for every subdirectory under source/tools/native-inspector/ and zero dangling references."
+      ],
+      "licensing": "N/A (internal tooling).",
+      "applicability": "Applies to native InDesign operators and security auditors.",
+      "limitations": [
+        "No live Adobe InDesign host inspection performed."
+      ]
+    },
+    {
+      "id": "FW-07-005",
+      "category": "07",
+      "title": "Documentation sprawl: 114 files under source/docs/ mix active specs with dated point-in-time reviews",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P3",
+      "sources": [
+        {
+          "sourceId": "SRC-07-008",
+          "kind": "repository",
+          "title": "source/docs/ file count",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/tree/843dcdb4798126bd9f04c006ac994943386138be/docs",
+          "accessedDate": "2026-12-23",
+          "license": "repository-internal",
+          "supports": [
+            "114 files under source/docs/ spanning dated reviews, plans, specs, reports, roadmaps, and security notes"
+          ],
+          "limitations": [
+            "File count only; did not read all 114 documents in full"
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "source/docs/ contains 114 files mixing active specifications with dated point-in-time reviews and plans.",
+          "sourceIds": [
+            "SRC-07-008"
+          ],
+          "method": "static-read-only-inspection",
+          "scope": "source/docs/",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "source/docs/ holds 114 files spanning dated reviews (2026-10-*), superpowers plans/specs/reports, integration notes (2026-11-07), roadmaps, and security docs, while source/package.json version is 0.1.5-phase-a5.",
+      "inference": "High ratio of historical planning artifacts to active product code makes it harder to distinguish current authoritative architecture from superseded milestone notes.",
+      "proposedChangeOrAlternative": "Add a concise single-page current-architecture index in source/docs/README.md and clearly label dated plans/reports as historical snapshots without deleting historical evidence.",
+      "benefit": "Faster onboarding and clearer audit traceability.",
+      "cost": "Small effort; completely reversible.",
+      "dependencies": [],
+      "risks": [
+        "Deleting historical evidence would destroy audit traceability (explicitly a non-goal)."
+      ],
+      "counterarguments": [
+        "No-change baseline preserves all history untouched with zero effort, but leaves engineers scanning dozens of dated files."
+      ],
+      "independentVerification": [
+        "Check presence of a single authoritative index distinguishing active specs from historical records."
+      ],
+      "licensing": "N/A (internal documentation).",
+      "applicability": "Applies to contributors, architects, and auditors.",
+      "limitations": [
+        "Did not audit content staleness across all 114 files."
+      ]
+    }
+  ]
+}
