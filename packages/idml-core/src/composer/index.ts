@@ -110,6 +110,81 @@ const UNSUPPORTED_STORY_LOCAL_TAGS = new Set([
   'Story',
 ]);
 
+export type ComposerGuardReasonCode =
+  | 'FW-05-006:UNSUPPORTED_TABLE'
+  | 'FW-05-006:UNSUPPORTED_FOOTNOTE'
+  | 'FW-05-006:UNSUPPORTED_NOTE'
+  | 'FW-05-006:UNSUPPORTED_HYPERLINK'
+  | 'FW-05-006:UNSUPPORTED_NESTED_FRAME'
+  | 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT'
+  | 'FW-05-006:UNSUPPORTED_TEXT_VARIABLE'
+  | 'FW-05-006:UNSUPPORTED_XML_ELEMENT'
+  | 'FW-05-006:UNSUPPORTED_HIDDEN_TEXT'
+  | 'FW-05-006:UNSUPPORTED_CHANGE_TRACKING'
+  | 'FW-05-006:UNSUPPORTED_NESTED_STORY'
+  | 'FW-05-006:UNSUPPORTED_RICH_CONSTRUCT';
+
+export interface IdmlRichObjectGuardEntry {
+  elementName: string;
+  localName: string;
+  reasonCode: ComposerGuardReasonCode;
+  disposition: 'unsupported';
+  nativePlacement: 'blocked-goal-a';
+}
+
+export interface IdmlRichObjectGuardReport {
+  contractId: 'FW-05-006';
+  safeToCompose: boolean;
+  unsupportedEntries: IdmlRichObjectGuardEntry[];
+  lossAccounting: {
+    unsupportedConstructCount: number;
+    silentDrops: 0;
+  };
+}
+
+const UNSUPPORTED_TAG_REASON_MAP: Record<string, ComposerGuardReasonCode> = {
+  Table: 'FW-05-006:UNSUPPORTED_TABLE',
+  Footnote: 'FW-05-006:UNSUPPORTED_FOOTNOTE',
+  Note: 'FW-05-006:UNSUPPORTED_NOTE',
+  HyperlinkTextSource: 'FW-05-006:UNSUPPORTED_HYPERLINK',
+  TextFrame: 'FW-05-006:UNSUPPORTED_NESTED_FRAME',
+  Rectangle: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
+  AnchoredObjectSetting: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
+  TextVariable: 'FW-05-006:UNSUPPORTED_TEXT_VARIABLE',
+  XMLElement: 'FW-05-006:UNSUPPORTED_XML_ELEMENT',
+  HiddenText: 'FW-05-006:UNSUPPORTED_HIDDEN_TEXT',
+  Change: 'FW-05-006:UNSUPPORTED_CHANGE_TRACKING',
+  Story: 'FW-05-006:UNSUPPORTED_NESTED_STORY',
+};
+
+export function classifyUnsupportedStoryTag(localName: string): ComposerGuardReasonCode {
+  return UNSUPPORTED_TAG_REASON_MAP[localName] ?? 'FW-05-006:UNSUPPORTED_RICH_CONSTRUCT';
+}
+
+export class ComposerRichObjectGuardError extends Error {
+  public readonly contractId = 'FW-05-006' as const;
+  public readonly reasonCode: ComposerGuardReasonCode;
+  public readonly elementName: string;
+  public readonly lossAccounting: IdmlRichObjectGuardEntry[];
+
+  constructor(tagName: string, localName: string) {
+    const reasonCode = classifyUnsupportedStoryTag(localName);
+    super(`Target Story uses unsupported or ambiguous XML structure (${tagName}); no edit was made.`);
+    this.name = 'ComposerRichObjectGuardError';
+    this.reasonCode = reasonCode;
+    this.elementName = tagName;
+    this.lossAccounting = [
+      {
+        elementName: tagName,
+        localName,
+        reasonCode,
+        disposition: 'unsupported',
+        nativePlacement: 'blocked-goal-a',
+      },
+    ];
+  }
+}
+
 const STORY_METADATA_LOCAL_TAGS = new Set([
   'Properties',
   'StoryPreference',
@@ -156,7 +231,7 @@ function assertNoUnsupportedRichDescendants(nodes: OrderedXmlNode[], disallowSto
       UNSUPPORTED_STORY_LOCAL_TAGS.has(localName) ||
       (disallowStoryStructure && (localName === 'ParagraphStyleRange' || localName === 'CharacterStyleRange' || localName === 'Content'))
     ) {
-      throw new Error(`Target Story uses unsupported or ambiguous XML structure (${tagName}); no edit was made.`);
+      throw new ComposerRichObjectGuardError(tagName, localName);
     }
     assertNoUnsupportedRichDescendants(getOrderedChildren(node, tagName), disallowStoryStructure);
   }
@@ -194,7 +269,7 @@ function validateCharacterStyleRangeNode(node: OrderedXmlNode, tagName: string):
     if (!childTag) throw new Error('Target Story character range is malformed.');
     const localName = getLocalName(childTag);
     if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
-      throw new Error(`Target Story uses unsupported or ambiguous XML structure (${childTag}); no edit was made.`);
+      throw new ComposerRichObjectGuardError(childTag, localName);
     }
     if (localName === 'Content') {
       validateContentNode(child, childTag);
@@ -225,7 +300,7 @@ function validateParagraphStyleRangeNode(node: OrderedXmlNode, tagName: string):
     if (!childTag) throw new Error('Target Story paragraph structure is unsupported.');
     const localName = getLocalName(childTag);
     if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
-      throw new Error(`Target Story uses unsupported or ambiguous XML structure (${childTag}); no edit was made.`);
+      throw new ComposerRichObjectGuardError(childTag, localName);
     }
     if (localName === 'CharacterStyleRange') {
       validateCharacterStyleRangeNode(child, childTag);
@@ -350,7 +425,7 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
       }
       assertNoUnsupportedRichDescendants(getOrderedChildren(child, childTag), true);
     } else if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
-      throw new Error(`Target Story uses unsupported or ambiguous XML structure (${childTag}); no edit was made.`);
+      throw new ComposerRichObjectGuardError(childTag, localName);
     } else {
       throw new Error(`Target Story has non-paragraph direct children (${childTag}).`);
     }
@@ -468,4 +543,52 @@ export async function composeIdmlStory(request: ComposeIdmlStoryRequest): Promis
     storyId: request.storyId, paragraphs: normalizeParagraphs(request),
   }] });
   return { ...result, changedStoryId: request.storyId };
+}
+
+/**
+ * Inspects an IDML Story XML document for unsupported rich-object constructs
+ * (`FW-05-006`) without mutating the source XML. Always accounts for every
+ * detected construct with a structured reason code and zero silent drops.
+ */
+export function inspectStoryRichObjectGuards(sourceXml: string): IdmlRichObjectGuardReport {
+  assertXmlSafeNoEntities(sourceXml, 'Story.xml');
+  const validation = XMLValidator.validate(sourceXml, { allowBooleanAttributes: false });
+  if (validation !== true) {
+    throw new Error(`Target Story XML is malformed: ${validation.err.msg}`);
+  }
+
+  const ast = storyXmlParser.parse(sourceXml) as OrderedXmlNode[];
+  const { storyNode, storyTagName } = locateSingleStoryNode(ast);
+  const unsupportedEntries: IdmlRichObjectGuardEntry[] = [];
+
+  const scan = (nodes: OrderedXmlNode[]): void => {
+    for (const node of nodes) {
+      if ('#text' in node || '__cdata' in node || '__comment' in node) continue;
+      const tagName = getOrderedTagName(node);
+      if (!tagName || tagName.startsWith('?')) continue;
+      const localName = getLocalName(tagName);
+      if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
+        unsupportedEntries.push({
+          elementName: tagName,
+          localName,
+          reasonCode: classifyUnsupportedStoryTag(localName),
+          disposition: 'unsupported',
+          nativePlacement: 'blocked-goal-a',
+        });
+      }
+      scan(getOrderedChildren(node, tagName));
+    }
+  };
+
+  scan(getOrderedChildren(storyNode, storyTagName));
+
+  return {
+    contractId: 'FW-05-006',
+    safeToCompose: unsupportedEntries.length === 0,
+    unsupportedEntries,
+    lossAccounting: {
+      unsupportedConstructCount: unsupportedEntries.length,
+      silentDrops: 0,
+    },
+  };
 }
