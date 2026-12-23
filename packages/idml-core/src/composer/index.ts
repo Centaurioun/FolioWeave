@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
-import { inspectIdmlBuffer, loadAndValidateZipArchive, type ZipSecurityLimits } from '../index.ts';
+import { XMLBuilder, XMLParser, XMLValidator } from 'fast-xml-parser';
+import {
+  assertXmlSafeNoEntities,
+  inspectIdmlBuffer,
+  loadAndValidateZipArchive,
+  type ZipSecurityLimits,
+} from '../index.ts';
 
 /** Supported offline operation: replace all text in one simple active Story with plain text. */
 export interface ComposeIdmlParagraph {
@@ -64,9 +70,184 @@ function toIdmlText(value: string): string {
   return value.replace(/\r\n?|\n/g, '\u2028');
 }
 
+const storyXmlParser = new XMLParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  preserveOrder: true,
+  processEntities: false,
+  trimValues: false,
+  parseTagValue: false,
+  cdataPropName: '__cdata',
+  commentPropName: '__comment',
+  ignorePiTags: false,
+});
+
+const storyXmlBuilder = new XMLBuilder({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  preserveOrder: true,
+  processEntities: false,
+  cdataPropName: '__cdata',
+  commentPropName: '__comment',
+  suppressEmptyNode: true,
+});
+
+type OrderedXmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
+
+const UNSUPPORTED_STORY_LOCAL_TAGS = new Set([
+  'Table',
+  'Footnote',
+  'Note',
+  'HyperlinkTextSource',
+  'TextFrame',
+  'Rectangle',
+  'AnchoredObjectSetting',
+  'ContentType',
+  'TextVariable',
+  'XMLElement',
+  'HiddenText',
+  'Change',
+  'Story',
+]);
+
+const STORY_METADATA_LOCAL_TAGS = new Set([
+  'Properties',
+  'StoryPreference',
+  'InCopyExportOption',
+]);
+
+function getOrderedTagName(node: OrderedXmlNode): string | null {
+  for (const key of Object.keys(node)) {
+    if (key !== ':@' && key !== '#text' && key !== '__cdata' && key !== '__comment') {
+      return key;
+    }
+  }
+  return null;
+}
+
+function getLocalName(tagName: string): string {
+  const colonIdx = tagName.indexOf(':');
+  return colonIdx >= 0 ? tagName.slice(colonIdx + 1) : tagName;
+}
+
+function getOrderedChildren(node: OrderedXmlNode, tagName: string): OrderedXmlNode[] {
+  const value = node[tagName];
+  return Array.isArray(value) ? (value as OrderedXmlNode[]) : [];
+}
+
+function isWhitespaceTextNode(node: OrderedXmlNode): boolean {
+  return '#text' in node && typeof node['#text'] === 'string' && node['#text'].trim() === '';
+}
+
+function isTriviaNode(node: OrderedXmlNode): boolean {
+  if (isWhitespaceTextNode(node)) return true;
+  if ('__comment' in node) return true;
+  const tagName = getOrderedTagName(node);
+  return tagName !== null && tagName.startsWith('?');
+}
+
+function assertNoUnsupportedRichDescendants(nodes: OrderedXmlNode[], disallowStoryStructure = true): void {
+  for (const node of nodes) {
+    if ('#text' in node || '__cdata' in node || '__comment' in node) continue;
+    const tagName = getOrderedTagName(node);
+    if (!tagName || tagName.startsWith('?')) continue;
+    const localName = getLocalName(tagName);
+    if (
+      UNSUPPORTED_STORY_LOCAL_TAGS.has(localName) ||
+      (disallowStoryStructure && (localName === 'ParagraphStyleRange' || localName === 'CharacterStyleRange' || localName === 'Content'))
+    ) {
+      throw new Error(`Target Story uses unsupported or ambiguous XML structure (${tagName}); no edit was made.`);
+    }
+    assertNoUnsupportedRichDescendants(getOrderedChildren(node, tagName), disallowStoryStructure);
+  }
+}
+
+function validateBrNode(node: OrderedXmlNode, tagName: string): void {
+  const children = getOrderedChildren(node, tagName);
+  for (const child of children) {
+    if (!isTriviaNode(child)) {
+      throw new Error('Target Story Br element contains unsupported child content.');
+    }
+  }
+}
+
+function validateContentNode(node: OrderedXmlNode, tagName: string): void {
+  const children = getOrderedChildren(node, tagName);
+  for (const child of children) {
+    if ('#text' in child || '__cdata' in child || '__comment' in child) continue;
+    const childTag = getOrderedTagName(child);
+    if (childTag) {
+      throw new Error(`Target Story character range contains unsupported content (${childTag}).`);
+    }
+  }
+}
+
+function validateCharacterStyleRangeNode(node: OrderedXmlNode, tagName: string): void {
+  const children = getOrderedChildren(node, tagName);
+  let hasContentOrBr = false;
+  for (const child of children) {
+    if (isTriviaNode(child)) continue;
+    if ('#text' in child || '__cdata' in child) {
+      throw new Error('Target Story character range contains uncontained text outside Content.');
+    }
+    const childTag = getOrderedTagName(child);
+    if (!childTag) throw new Error('Target Story character range is malformed.');
+    const localName = getLocalName(childTag);
+    if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
+      throw new Error(`Target Story uses unsupported or ambiguous XML structure (${childTag}); no edit was made.`);
+    }
+    if (localName === 'Content') {
+      validateContentNode(child, childTag);
+      hasContentOrBr = true;
+    } else if (localName === 'Br') {
+      validateBrNode(child, childTag);
+      hasContentOrBr = true;
+    } else if (localName === 'Properties') {
+      assertNoUnsupportedRichDescendants(getOrderedChildren(child, childTag), true);
+    } else {
+      throw new Error(`Target Story character range contains unsupported content (${childTag}).`);
+    }
+  }
+  if (!hasContentOrBr) {
+    throw new Error('Target Story character range contains no Content or Br nodes.');
+  }
+}
+
+function validateParagraphStyleRangeNode(node: OrderedXmlNode, tagName: string): void {
+  const children = getOrderedChildren(node, tagName);
+  let charRangeCount = 0;
+  for (const child of children) {
+    if (isTriviaNode(child)) continue;
+    if ('#text' in child || '__cdata' in child) {
+      throw new Error('Target Story paragraph has unsupported direct text.');
+    }
+    const childTag = getOrderedTagName(child);
+    if (!childTag) throw new Error('Target Story paragraph structure is unsupported.');
+    const localName = getLocalName(childTag);
+    if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
+      throw new Error(`Target Story uses unsupported or ambiguous XML structure (${childTag}); no edit was made.`);
+    }
+    if (localName === 'CharacterStyleRange') {
+      validateCharacterStyleRangeNode(child, childTag);
+      charRangeCount++;
+    } else if (localName === 'Properties') {
+      assertNoUnsupportedRichDescendants(getOrderedChildren(child, childTag), true);
+    } else if (localName === 'Br') {
+      validateBrNode(child, childTag);
+    } else {
+      throw new Error(`Target Story paragraph has unsupported child markup (${childTag}).`);
+    }
+  }
+  if (charRangeCount === 0) {
+    throw new Error('Target Story paragraph has no character runs.');
+  }
+}
+
 /**
- * Replace exactly one simple Story's single Content node. The intentionally narrow lexical
- * subset retains all surrounding XML bytes and fails closed on markup or ambiguous content.
+ * Replace an active simple Story's paragraphs using an order-preserving XML AST.
+ * Preserves XML declarations, processing instructions, root/Story attributes,
+ * and Story metadata siblings (Properties, StoryPreference, InCopyExportOption),
+ * while strictly failing closed on DOCTYPE/ENTITY or unsupported rich markup.
  */
 function normalizeParagraphs(request: Pick<ComposeIdmlStoryRequest, 'text' | 'paragraphs' | 'paragraphStyleId' | 'characterStyleId'>): ComposeIdmlParagraph[] {
   if (request.text !== undefined && request.paragraphs !== undefined) throw new Error('Provide either text or paragraphs, not both.');
@@ -79,50 +260,140 @@ function normalizeParagraphs(request: Pick<ComposeIdmlStoryRequest, 'text' | 'pa
       return { text: item, paragraphStyleId: request.paragraphStyleId, characterStyleId: request.characterStyleId };
     }
     if (!item || typeof item !== 'object' || typeof item.text !== 'string' || !item.paragraphStyleId) throw new Error('Mapped paragraphs require text and paragraphStyleId.');
-    return { ...item, characterStyleId: item.characterStyleId ?? request.characterStyleId };
+    if ('runs' in item && (item as { runs?: unknown }).runs !== undefined) {
+      throw new Error('Partial multi-run formatting is not supported by the offline Story composer.');
+    }
+    return { text: item.text, paragraphStyleId: item.paragraphStyleId, characterStyleId: item.characterStyleId ?? request.characterStyleId };
   });
   if (paragraphs.some(({ text }) => /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(text))) throw new Error('Text contains XML-invalid control characters.');
   return paragraphs;
 }
 
-function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagraph[]): string {
-  let xml = sourceXml;
-  if (/<(?:Table|Footnote|Note|Br|HyperlinkTextSource|TextFrame|Rectangle|ContentType|TextVariable)\b/.test(xml) || /<!\[CDATA\[|<!--/.test(xml)) {
-    throw new Error('Target Story uses unsupported or ambiguous XML structure; no edit was made.');
-  }
-  const storyTags = [...xml.matchAll(/<Story\b[^>]*>|<\/Story>/g)];
-  if (storyTags.length !== 2 || !storyTags[0][0].startsWith('<Story') || storyTags[1][0] !== '</Story>') throw new Error('Target Story XML boundaries are ambiguous.');
-  const bodyStart = storyTags[0].index! + storyTags[0][0].length;
-  const bodyEnd = storyTags[1].index!;
-  const storyBody = xml.slice(bodyStart, bodyEnd);
-  const paragraphBlocks = [...storyBody.matchAll(/<ParagraphStyleRange\b[^>]*>[\s\S]*?<\/ParagraphStyleRange>/g)];
-  if (paragraphBlocks.length === 0) throw new Error('Target Story contains no supported paragraph runs.');
-  let betweenParagraphs = storyBody;
-  for (const block of paragraphBlocks) betweenParagraphs = betweenParagraphs.replace(block[0], '');
-  if (betweenParagraphs.trim() !== '') throw new Error('Target Story has non-paragraph direct children.');
-  for (const paragraphBlock of paragraphBlocks) {
-    const pBodyMatch = paragraphBlock[0].match(/^<ParagraphStyleRange\b[^>]*>([\s\S]*)<\/ParagraphStyleRange>$/);
-    if (!pBodyMatch) throw new Error('Target Story paragraph structure is unsupported.');
-    const pBody = pBodyMatch[1];
-    const ranges = [...pBody.matchAll(/<CharacterStyleRange\b[^>]*>[\s\S]*?<\/CharacterStyleRange>/g)];
-    if (!ranges.length) throw new Error('Target Story paragraph has no character runs.');
-    let pRemainder = pBody;
-    for (const range of ranges) {
-      const innerMatch = range[0].match(/^<CharacterStyleRange\b[^>]*>([\s\S]*)<\/CharacterStyleRange>$/);
-      if (!innerMatch) throw new Error('Target Story character range is malformed.');
-      const contentNodes = [...innerMatch[1].matchAll(/<Content(?:\s[^>]*)?>([^<]*)<\/Content>/g)];
-      if (contentNodes.length !== 1 || innerMatch[1].replace(contentNodes[0][0], '').trim() !== '') throw new Error('Target Story character range contains unsupported content.');
-      const content = contentNodes[0][1];
-      if (/[<&]/.test(content.replace(/&(?:amp|lt|gt|quot|apos|#\d+|#x[\da-f]+);/gi, ''))) throw new Error('Target Story content contains malformed XML text.');
-      pRemainder = pRemainder.replace(range[0], '');
+function locateSingleStoryNode(ast: OrderedXmlNode[]): { storyNode: OrderedXmlNode; storyTagName: string } {
+  const rootElements: Array<{ node: OrderedXmlNode; tagName: string }> = [];
+  for (const node of ast) {
+    if (isTriviaNode(node)) continue;
+    if ('#text' in node || '__cdata' in node) {
+      throw new Error('Target Story XML boundaries are ambiguous.');
     }
-    if (pRemainder.trim() !== '') throw new Error('Target Story paragraph has unsupported child markup.');
+    const tagName = getOrderedTagName(node);
+    if (!tagName) throw new Error('Target Story XML boundaries are ambiguous.');
+    rootElements.push({ node, tagName });
   }
-  const replacement = paragraphs.map((paragraph) => {
-    const characterStyleAttribute = paragraph.characterStyleId ? ` AppliedCharacterStyle="${escapeXml(paragraph.characterStyleId)}"` : '';
-    return `<ParagraphStyleRange AppliedParagraphStyle="${escapeXml(paragraph.paragraphStyleId)}"><CharacterStyleRange${characterStyleAttribute}><Content>${escapeXml(toIdmlText(paragraph.text))}</Content></CharacterStyleRange></ParagraphStyleRange>`;
-  }).join('');
-  return xml.slice(0, bodyStart) + replacement + xml.slice(bodyEnd);
+  if (rootElements.length !== 1) {
+    throw new Error('Target Story XML boundaries are ambiguous.');
+  }
+
+  const root = rootElements[0]!;
+  if (root.tagName === 'idPkg:Story') {
+    const pkgChildren = getOrderedChildren(root.node, root.tagName);
+    const storyElements: Array<{ node: OrderedXmlNode; tagName: string }> = [];
+    for (const child of pkgChildren) {
+      if (isTriviaNode(child)) continue;
+      if ('#text' in child || '__cdata' in child) {
+        throw new Error('Target Story XML boundaries are ambiguous.');
+      }
+      const childTag = getOrderedTagName(child);
+      if (!childTag || childTag !== 'Story') {
+        throw new Error('Target Story XML boundaries are ambiguous.');
+      }
+      storyElements.push({ node: child, tagName: childTag });
+    }
+    if (storyElements.length !== 1) {
+      throw new Error('Target Story XML boundaries are ambiguous.');
+    }
+    return { storyNode: storyElements[0]!.node, storyTagName: storyElements[0]!.tagName };
+  }
+
+  if (root.tagName === 'Story') {
+    return { storyNode: root.node, storyTagName: root.tagName };
+  }
+
+  throw new Error('Target Story XML boundaries are ambiguous.');
+}
+
+export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagraph[]): string {
+  assertXmlSafeNoEntities(sourceXml, 'Story.xml');
+  const validation = XMLValidator.validate(sourceXml, { allowBooleanAttributes: false });
+  if (validation !== true) {
+    throw new Error(`Target Story XML is malformed: ${validation.err.msg}`);
+  }
+
+  const ast = storyXmlParser.parse(sourceXml) as OrderedXmlNode[];
+  const { storyNode, storyTagName } = locateSingleStoryNode(ast);
+  const storyChildren = getOrderedChildren(storyNode, storyTagName);
+
+  let firstParagraphIdx = -1;
+  let lastParagraphIdx = -1;
+  let seenNonParagraphAfterParagraph = false;
+
+  for (let i = 0; i < storyChildren.length; i++) {
+    const child = storyChildren[i]!;
+    if (isTriviaNode(child)) continue;
+    if ('#text' in child || '__cdata' in child) {
+      throw new Error('Target Story has non-paragraph direct text.');
+    }
+    const childTag = getOrderedTagName(child);
+    if (!childTag) throw new Error('Target Story XML boundaries are ambiguous.');
+    const localName = getLocalName(childTag);
+
+    if (localName === 'ParagraphStyleRange') {
+      if (seenNonParagraphAfterParagraph) {
+        throw new Error('Target Story has interleaved non-paragraph elements between paragraphs.');
+      }
+      validateParagraphStyleRangeNode(child, childTag);
+      if (firstParagraphIdx === -1) firstParagraphIdx = i;
+      lastParagraphIdx = i;
+    } else if (STORY_METADATA_LOCAL_TAGS.has(localName)) {
+      if (firstParagraphIdx !== -1) {
+        seenNonParagraphAfterParagraph = true;
+      }
+      assertNoUnsupportedRichDescendants(getOrderedChildren(child, childTag), true);
+    } else if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
+      throw new Error(`Target Story uses unsupported or ambiguous XML structure (${childTag}); no edit was made.`);
+    } else {
+      throw new Error(`Target Story has non-paragraph direct children (${childTag}).`);
+    }
+  }
+
+  if (firstParagraphIdx === -1) {
+    throw new Error('Target Story contains no supported paragraph runs.');
+  }
+
+  const replacementNodes: OrderedXmlNode[] = paragraphs.map((paragraph) => {
+    const charAttrs: Record<string, string> = {};
+    if (paragraph.characterStyleId) {
+      charAttrs['@_AppliedCharacterStyle'] = escapeXml(paragraph.characterStyleId);
+    }
+    const charNode: OrderedXmlNode = {
+      CharacterStyleRange: [
+        {
+          Content: [{ '#text': escapeXml(toIdmlText(paragraph.text)) }],
+        },
+      ],
+      ...(Object.keys(charAttrs).length > 0 ? { ':@': charAttrs } : {}),
+    };
+    return {
+      ParagraphStyleRange: [charNode],
+      ':@': {
+        '@_AppliedParagraphStyle': escapeXml(paragraph.paragraphStyleId),
+      },
+    };
+  });
+
+  const updatedChildren: OrderedXmlNode[] = [
+    ...storyChildren.slice(0, firstParagraphIdx),
+    ...replacementNodes,
+    ...storyChildren.slice(lastParagraphIdx + 1),
+  ];
+  storyNode[storyTagName] = updatedChildren;
+
+  const built = storyXmlBuilder.build(ast);
+  const builtValidation = XMLValidator.validate(built, { allowBooleanAttributes: false });
+  if (builtValidation !== true) {
+    throw new Error(`Composed Story XML failed validation: ${builtValidation.err.msg}`);
+  }
+  return built;
 }
 
 /** Validate and compose a set of active Stories from the same immutable source archive. */
