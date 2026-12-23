@@ -49,3 +49,13 @@
 - **Evidence:** read-only `git status --short --branch` in the shared root; `git worktree list --porcelain` confirmed distinct worktree paths. The state is not explained.
 - **Impact:** shared clone root is not safe for task work. No worker was directed to write there.
 - **Disposition:** preserve state. No `restore`, reset, cleanup, or worktree administration. Escalate for provenance review; continue only in individually verified task worktrees.
+# Problem FW-0 — Canonical Checkout Routing Incident
+
+- **Symptom:** During FW-0.3.2 setup, H0 issued Git commands without an explicit `git -C` and briefly created a local worktree/branch under the canonical checkout. H0 removed only the worktree and branch it created. It also set the canonical `origin` to `https://github.com/Centaurioun/FolioWeave.git`.
+- **Reproduction/evidence:** Shell history for this run plus subsequent exact `git worktree list`, branch and `git remote -v` checks; current origin value is verified. The pre-operation origin value was not captured.
+- **Affected task/generation:** FW-0.3.2 setup; no product source edits and no remote publication from the canonical checkout.
+- **Root cause:** H0 failed to scope Git administration commands explicitly to the assigned execution repository.
+- **Failed approaches:** None; no source recovery was needed. Prior origin value is unavailable, so restoration cannot be verified.
+- **Recovery:** Removed H0-created worktree and branch; preserved the canonical checkout's pre-existing dirty/unpublished content. Switched candidate and ledger operations to fresh direct GitHub clones with separate Git common directories.
+- **Downstream impact:** Prior canonical `origin` configuration is unknown. Do not claim it was unchanged or restored. Co-Owner disclosure required. Quarantined shared lab root remains separately quarantined.
+- **Disposition:** Incident remains open for Co-Owner awareness; no further canonical Git administration.
