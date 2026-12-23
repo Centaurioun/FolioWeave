@@ -690,16 +690,18 @@ export async function releaseReconciledHostLock(
   }
 
   const lockFilePath = options?.lockFilePath ?? resolveMachineWideLockFilePath();
+  const lockDir = path.dirname(lockFilePath);
   const before = await lstat(lockFilePath).catch(() => null);
   if (!before?.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
     throw new Error('HOST_LOCK_IDENTITY_MISMATCH: expected regular single-link host lock is missing or unsafe');
   }
-  const file = await open(lockFilePath, fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0));
+  const file = await open(lockFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
   try {
     const opened = await file.stat();
     if (opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== 1) {
       throw new Error('HOST_LOCK_IDENTITY_MISMATCH: lock file identity changed during reconciliation release');
     }
+    let currentIdentity = { dev: opened.dev, ino: opened.ino };
     const payload = JSON.parse(await file.readFile('utf8')) as HostLockPayload;
     const isPreDispatchFailure = terminalOutcome === 'failure-cleaned' &&
       details?.dispatchEvidence === 'durable-state-before-EXECUTING-and-reserved-lock' && !details?.operatorQuiescence;
@@ -715,6 +717,11 @@ export async function releaseReconciledHostLock(
       throw new Error('HOST_LOCK_OWNER_STILL_RUNNING: stop the original lock owner before operator release');
     }
 
+    const syncLockDirectory = async () => {
+      const lockDirectory = await open(lockDir, fsConstants.O_RDONLY);
+      try { await lockDirectory.sync(); } finally { await lockDirectory.close(); }
+    };
+
     const writeState = async (state: HostLockPayload['state']) => {
       const updated: HostLockPayload = {
         ...payload,
@@ -723,20 +730,54 @@ export async function releaseReconciledHostLock(
         details: { ...payload.details, reconciliationJobId: jobId, reconciliationLockId: expectedLockId },
       };
       const serialized = `${JSON.stringify(updated, null, 2)}\n`;
-      await file.truncate(0);
-      await file.write(serialized, 0, 'utf8');
-      await file.sync();
+      const tempPath = path.join(lockDir, `.${path.basename(lockFilePath)}.tmp-${process.pid}-${randomUUID()}`);
+      let renamed = false;
+      try {
+        const tempHandle = await open(
+          tempPath,
+          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
+          0o600,
+        );
+        let nextIdentity: { dev: number; ino: number };
+        try {
+          const tempStat = await tempHandle.stat();
+          if (!tempStat.isFile() || tempStat.nlink !== 1) {
+            throw new Error('HOST_LOCK_IDENTITY_MISMATCH: temporary lock file is not a regular single-link file');
+          }
+          nextIdentity = { dev: tempStat.dev, ino: tempStat.ino };
+          await tempHandle.writeFile(serialized, { encoding: 'utf8' });
+          await tempHandle.sync();
+        } finally {
+          await tempHandle.close();
+        }
+
+        const currentBeforeRename = await lstat(lockFilePath).catch(() => null);
+        if (!currentBeforeRename || !currentBeforeRename.isFile() || currentBeforeRename.isSymbolicLink() ||
+            currentBeforeRename.dev !== currentIdentity.dev || currentBeforeRename.ino !== currentIdentity.ino ||
+            currentBeforeRename.nlink !== 1) {
+          throw new Error('HOST_LOCK_IDENTITY_MISMATCH: lock path was replaced before state update');
+        }
+        await rename(tempPath, lockFilePath);
+        renamed = true;
+        currentIdentity = nextIdentity;
+        await syncLockDirectory();
+      } catch (err) {
+        if (!renamed) {
+          await unlink(tempPath).catch(() => undefined);
+        }
+        throw err;
+      }
     };
     if (payload.state !== 'reconciled' && payload.state !== 'released') await writeState('reconciled');
     if (payload.state !== 'released') await writeState('released');
 
     const current = await lstat(lockFilePath).catch(() => null);
-    if (!current || current.dev !== opened.dev || current.ino !== opened.ino || current.nlink !== 1) {
+    if (!current || !current.isFile() || current.isSymbolicLink() ||
+        current.dev !== currentIdentity.dev || current.ino !== currentIdentity.ino || current.nlink !== 1) {
       throw new Error('HOST_LOCK_IDENTITY_MISMATCH: lock path was replaced before release');
     }
     await unlink(lockFilePath);
-    const lockDirectory = await open(path.dirname(lockFilePath), fsConstants.O_RDONLY);
-    try { await lockDirectory.sync(); } finally { await lockDirectory.close(); }
+    await syncLockDirectory();
     return { jobId, lockId: expectedLockId, released: true };
   } finally {
     await file.close();

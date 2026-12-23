@@ -468,9 +468,19 @@ export function resolveDefaultLockFilePath(workspaceRoot?: string): string {
   return resolveMachineWideLockFilePath();
 }
 
+const DEFAULT_LOCK_RACE_RETRIES = 4;
+
 export async function acquireDurableHostLock(
   jobId: string,
   options?: DurableHostLockOptions,
+): Promise<DurableHostLockHandle> {
+  return acquireDurableHostLockInternal(jobId, options, DEFAULT_LOCK_RACE_RETRIES);
+}
+
+async function acquireDurableHostLockInternal(
+  jobId: string,
+  options: DurableHostLockOptions | undefined,
+  raceRetriesRemaining: number,
 ): Promise<DurableHostLockHandle> {
   if (typeof jobId !== 'string' || jobId.trim().length === 0 || /[\u0000-\u001f\u007f]/.test(jobId)) {
     throw new HostLockStateError('Invalid jobId: must be a non-empty printable string.');
@@ -537,8 +547,13 @@ export async function acquireDurableHostLock(
   // File exists: strictly verify it is a single-link regular non-symlink file before reading.
   const before = await lstat(lockFilePath).catch(() => null);
   if (!before) {
-    // Race: deleted right now, retry acquisition once
-    return acquireDurableHostLock(jobId, options);
+    if (raceRetriesRemaining > 0) {
+      // Race: deleted right now, retry acquisition within bounded budget
+      return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1);
+    }
+    throw new HostLockStateError(
+      `UNSAFE_HOST_LOCK_FILE: existing lock at ${lockFilePath} disappeared repeatedly during acquisition.`,
+    );
   }
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
     throw new HostLockStateError(
@@ -553,7 +568,15 @@ export async function acquireDurableHostLock(
     const handle = await open(lockFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
     try {
       const opened = await handle.stat();
-      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== 1) {
+      if (!opened.isFile() || opened.nlink !== 1) {
+        throw new HostLockStateError(
+          `UNSAFE_HOST_LOCK_FILE: existing lock at ${lockFilePath} is not a single-link regular file.`,
+        );
+      }
+      if (opened.dev !== before.dev || opened.ino !== before.ino) {
+        if (raceRetriesRemaining > 0) {
+          return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1);
+        }
         throw new HostLockStateError(
           `UNSAFE_HOST_LOCK_FILE: existing lock at ${lockFilePath} changed during inspection.`,
         );
@@ -574,8 +597,13 @@ export async function acquireDurableHostLock(
       throw readErr;
     }
     if ((readErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      // Race: lock file was unlinked between lstat() and open(); retry acquisition cleanly.
-      return acquireDurableHostLock(jobId, options);
+      if (raceRetriesRemaining > 0) {
+        // Race: lock file was unlinked between lstat() and open(); retry acquisition cleanly.
+        return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1);
+      }
+      throw new HostLockStateError(
+        `UNSAFE_HOST_LOCK_FILE: existing lock at ${lockFilePath} disappeared repeatedly during inspection.`,
+      );
     }
     if ((readErr as NodeJS.ErrnoException)?.code === 'ELOOP') {
       throw new HostLockStateError(
@@ -639,7 +667,12 @@ export async function acquireDurableHostLock(
         await unlink(lockFilePath).catch((err: any) => {
           if (err?.code !== 'ENOENT') throw err;
         });
-        return acquireDurableHostLock(jobId, options);
+        if (raceRetriesRemaining > 0) {
+          return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1);
+        }
+        throw new HostLockStateError(
+          `UNSAFE_HOST_LOCK_FILE: exhausted retries reclaiming stale lock at ${lockFilePath}.`,
+        );
       }
       throw new HostLockConflictError(
         `Stale host lock reclamation refused by reconciler (previous job: ${existingPayload.jobId}, PID: ${existingPayload.pid}, pidState: ${probe}, state: ${existingPayload.state})`,
