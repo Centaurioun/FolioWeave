@@ -38,15 +38,20 @@ All approved executable local and synthetic engineering, contract qualification 
 | --- | --- |
 | **Repository** | `Centaurioun/FolioWeave` |
 | **Draft Integration PR** | `https://github.com/Centaurioun/FolioWeave/pull/89` (PR `#89`) |
-| **Base Branch / Commit** | `main` (`9888ea27c6b87924d98a30f2cc9e477c3ed92a1d`) |
-| **Integration Branch / Head Commit** | `fw/tw/integration-wave3` (`380404b8c1fba36e65ee890216dbe8538456df1d`) |
-| **Integration Tree SHA** | `659c50f2b767ab6a1137d5ea775eeb408af9746b` |
+| **Base Branch / Commit** | `main` (`9888ea27c6b87924d98a30f2cc9e477c3ed92a1d`, tree `0f3e3c01ca41a998467c8d9aba058f918b30ad0d`) |
+| **Integration Branch / Final CI-Green Head** | `fw/tw/integration-wave3` (`76ed8aa5dd1556d0f75b4d718b04256ab266532f`, tree `81ec1701c9a4dd7f350ff569006f2caeff7edf4f`) |
+| **Prior Candidate (preserved in ancestry)** | `380404b8c1fba36e65ee890216dbe8538456df1d` (tree `659c50f2b767ab6a1137d5ea775eeb408af9746b`) |
 | **Prior Audited Commit** | `1301374b616569757dbdb15160e09425fad5215d` (tree `de29b121ad9375e271f1d01f39ce972ab6597a18`) |
+| **Hosted CI (`380404b8`, initial)** | `FAILURE` — [`runs/51432157592`](https://github.com/Centaurioun/FolioWeave/actions/runs/51432157592) (`4/877` clock TTL drift in `tests/fw-approval-consumption-runtime.test.ts`) |
+| **Hosted CI (`76ed8aa5`, `pull_request`)** | **`SUCCESS`** (`3m18s`) — [`runs/51433238359/job/158931349749`](https://github.com/Centaurioun/FolioWeave/actions/runs/51433238359/job/158931349749) |
+| **Hosted CI (`76ed8aa5`, `push`)** | **`SUCCESS`** — [`runs/51433229052/job/158931317602`](https://github.com/Centaurioun/FolioWeave/actions/runs/51433229052/job/158931317602) |
 | **Wave 1 Gate (`964a9b24`)** | `PASS` (`789/789` tests) — [`GATE_RESULT_WAVE1.md`](GATE_RESULT_WAVE1.md) |
 | **Wave 2 Gate (`6a9768ad`)** | `PASS` (`836/836` tests) — [`GATE_RESULT_WAVE2.md`](GATE_RESULT_WAVE2.md) |
 | **Wave 3 / Final Gate (`380404b8`)** | `PASS` (`877/877` tests, `0` warnings) — [`GATE_RESULT_FINAL.md`](GATE_RESULT_FINAL.md) |
 | **Browser E2E & Accessibility (`380404b8`)** | `PASS` (`24/24` Playwright E2E, `7/7` axe checks with `0` violations) — [`GATE_RESULT_E2E.md`](GATE_RESULT_E2E.md) |
 | **Delta Review (`1301374..380404b8`)** | `PASS` — [`DELTA_REVIEW_1301374_380404b8.md`](DELTA_REVIEW_1301374_380404b8.md) |
+| **Delta Review (`380404b8..76ed8aa5`)** | `PASS` — [`DELTA_REVIEW_380404b8_76ed8aa5.md`](DELTA_REVIEW_380404b8_76ed8aa5.md) |
+| **Co-Owner Review Package** | [`CO_OWNER_REVIEW_PACKAGE.md`](CO_OWNER_REVIEW_PACKAGE.md) |
 | **Main Merge Posture** | **UNMERGED** — paused at independent Co-Owner review gate |
 | **Adobe InDesign / Private Corpora** | **UNTOUCHED** — awaiting separate explicit Owner grants |
 | **Next Step After Co-Owner Approval** | Owner decides on PR `#89` merge to `main`, live native InDesign pilot grant (`FW-1.6.1`/`FW-6.4.2`), and representative corpus / designer evaluation supply (`FW-6.1.1`/`FW-6.4.1`/`FW-6.6.1`) |
