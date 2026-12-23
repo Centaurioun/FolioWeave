@@ -1,0 +1,56 @@
+{
+  "schemaVersion": "1.0",
+  "campaignId": "SWARM-AUDIT-01",
+  "directive": "FW-SWARM-PREP-01C",
+  "title": "FolioWeave Independent Research, Audit & Innovation Campaign",
+  "status": "protocol-draft-owner-launch-required",
+  "baseline": {
+    "repository": "Centaurioun/FolioWeave",
+    "commit": "843dcdb4798126bd9f04c006ac994943386138be"
+  },
+  "ownerExclusiveAntigravityControl": true,
+  "runtimeIsolation": "UNVERIFIED — OWNER_CONTROLLED",
+  "skillInvocation": "UNVERIFIED — OWNER_CONTROLLED",
+  "researchOnly": true,
+  "domains": [
+    {"id": "01", "name": "Problem Discovery"},
+    {"id": "02", "name": "Improvement Discovery"},
+    {"id": "03", "name": "Innovation Discovery"},
+    {"id": "04", "name": "Alternative Solutions"},
+    {"id": "05", "name": "Blind Spot Discovery"},
+    {"id": "06", "name": "Quality & Verification Gaps"},
+    {"id": "07", "name": "Simplification & Technical Debt"},
+    {"id": "08", "name": "Scientific & Industry Research"},
+    {"id": "09", "name": "Consolidated Assessment"}
+  ],
+  "builderCritic": {
+    "cycles": 6,
+    "minimumScore": 8.0,
+    "finalVerificationRequired": true,
+    "rubric": {
+      "technicalCorrectness": 25,
+      "evidenceReliability": 25,
+      "coverage": 15,
+      "feasibilityAndValue": 15,
+      "criticalEvaluation": 10,
+      "originality": 5,
+      "clarityAndTraceability": 5
+    }
+  },
+  "publication": {
+    "draftOnly": true,
+    "controlledPublisherRequired": true,
+    "mergeAuthorized": false,
+    "implementationAuthorized": false
+  },
+  "documents": [
+    "RESEARCH-PROTOCOL.md",
+    "RESEARCH-SCOPE.md",
+    "EXECUTION-BOUNDARIES.md",
+    "QUALITY-PROTOCOL.md",
+    "REPORTING-STANDARD.md",
+    "PUBLICATION-PROTOCOL.md",
+    "OWNER-LAUNCH-CHECKLIST.md",
+    "campaign-manifest.json"
+  ]
+}
