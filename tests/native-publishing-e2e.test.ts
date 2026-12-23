@@ -266,7 +266,8 @@ test('R02: tampered approval fields and signature mutations are all rejected', a
       documentFingerprint: 'fp-r02', targetStoryId: '401', expectedVersion: 1, planVersion: 1, outputScope,
     });
     const verifier = makeClaimVerifier(new Set([claim.claimId]));
-    const flippedSig = `${base.signature.slice(0, 62)}${base.signature.endsWith('0') ? '1' : '0'}${base.signature.slice(63)}`;
+    const flippedSig = `${base.signature.slice(0, 62)}${base.signature[62] === '0' ? '1' : '0'}${base.signature.slice(63)}`;
+    assert.notEqual(flippedSig, base.signature);
 
     const tamperedCases: Array<[string, NativePublishingApproval]> = [
       ['sourceDocxSha256', { ...base, sourceDocxSha256: '0'.repeat(64) }],
