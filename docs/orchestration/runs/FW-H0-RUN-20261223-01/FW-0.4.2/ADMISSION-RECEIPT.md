@@ -42,4 +42,4 @@ Repository-required Trail lookups created the untracked repository-root file `.t
 
 The matrix lists all 16 direct catalog CONTRACT edges from FW-0.4.2. Four groups have substantive baseline inventory, and the matrix marks each remaining edge `NOT_QUALIFIED`, `STATICALLY_INSPECTED` or `PARTIALLY_QUALIFIED` with a reason. FW-0.4.1 prerequisite evidence is described in the qualification document; its independent Critic disposition remains pending. FW-5.3.1 audit behavior, FW-1.1.1/FW-1.1.2 threat model and FW-5.1.1 complete contract are not accepted by this receipt.
 
-Independent Critic review disposition: pending after H0 remediation. No commit, publication, task acceptance or downstream contract release is claimed.
+Independent Critic disposition: `PASS` for this bounded evidence package after H0 remediation; the Critic did not run tests. H0 ran the exact harness command recorded above. This documentation-only candidate is published as Draft PR #76. No FW-0.4.2 task acceptance or downstream contract release is claimed.

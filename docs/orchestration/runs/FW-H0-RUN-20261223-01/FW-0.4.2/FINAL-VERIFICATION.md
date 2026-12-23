@@ -39,4 +39,4 @@ Correction: the cache-resolution statement above was not reproducible from this 
 
 ## Review status
 
-H0 identified and corrected unsupported execution wording and the supplemental harness's invalid consumer import/field shape. Independent Critic review is pending. No publication or acceptance claim is made.
+H0 identified and corrected unsupported execution wording and the supplemental harness's invalid consumer import/field shape. Independent Critic review returned `PASS` for this bounded evidence package; the Critic did not execute tests. The package is published as Draft PR #76. Full FW-0.4.2 task acceptance remains pending, as do FW-0.4.1 independent disposition and downstream contract acceptance.
