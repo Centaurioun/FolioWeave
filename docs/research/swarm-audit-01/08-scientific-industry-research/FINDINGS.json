@@ -1,0 +1,446 @@
+{
+  "schemaVersion": "1.0",
+  "campaign": "SWARM-AUDIT-01",
+  "baseline": {
+    "repository": "Centaurioun/FolioWeave",
+    "commit": "843dcdb4798126bd9f04c006ac994943386138be"
+  },
+  "findings": [
+    {
+      "id": "FW-08-001",
+      "category": "08",
+      "title": "IDML is a proprietary Adobe open XML package specification, not an ISO standard, with no native PDF/INDD rendering outside InDesign",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "SRC-08-IDML-SPEC-NOTE",
+          "kind": "primary-document",
+          "title": "Adobe InDesign Markup Language (IDML) Specification and Package Overview",
+          "publisherOrRepository": "Adobe Inc.",
+          "revisionOrPublicationDate": "CS6 / v8.0 baseline",
+          "versionOrCommit": "IDML 8.0",
+          "urlOrDoi": "https://developer.adobe.com/indesign/uxp/",
+          "accessedDate": "2026-12-23",
+          "license": "Proprietary open format specification (Adobe)",
+          "supports": [
+            "Confirms IDML is a ZIP archive of structured XML files (designmap.xml, Stories/, Spreads/, MasterSpreads/, Resources/) documented by Adobe rather than an ISO standard."
+          ],
+          "limitations": [
+            "Legacy CS4-CS6 PDF specifications are not formally updated as an ISO standard; newer InDesign features may extend schema elements undocumentedly."
+          ]
+        },
+        {
+          "sourceId": "SRC-08-FW-README",
+          "kind": "repository",
+          "title": "README.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/README.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "States explicitly that Adobe InDesign compatibility is NOT TESTED and FolioWeave produces structural IDML derivatives rather than native INDD or PDF exports."
+          ],
+          "limitations": [
+            "Static documentation inspection only."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "FolioWeave relies on IDML as its layout interchange format without an ISO conformance suite or live InDesign verification.",
+          "sourceIds": [
+            "SRC-08-IDML-SPEC-NOTE",
+            "SRC-08-FW-README"
+          ],
+          "method": "standards-and-docs-review",
+          "scope": "README.md#L1-L30 and Adobe IDML format baseline",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "IDML is a proprietary open XML-in-ZIP format maintained by Adobe Inc. (CS4-CS6 baseline), not an ISO standard. FolioWeave's README explicitly notes that Adobe InDesign compatibility is untested and no native PDF/INDD rendering is produced.",
+      "inference": "Without a conformance test suite executed against a real InDesign instance or an independent standards-based rendering target, structural QC alone cannot detect silent layout breakage, overset text, or font-metric divergence.",
+      "proposedChangeOrAlternative": "Establish a documented IDML conformance checklist mapped to Adobe UXP DOM APIs for optional local verification, while maintaining strict fail-closed handling for unmapped XML elements.",
+      "benefit": "Separates structural XML validity from visual typesetting correctness and reduces unexpected breakage when opening derivatives in InDesign.",
+      "cost": "Medium (requires a local InDesign UXP verification harness or licensed operator test pass).",
+      "dependencies": [
+        "Optional Adobe InDesign desktop license and UXP Developer Tool (UDT)."
+      ],
+      "risks": [
+        "Proprietary schema drift across Creative Cloud versions may invalidate static assumptions."
+      ],
+      "counterarguments": [
+        "Keeping offline IDML composition decoupled from InDesign avoids licensing lock-in and server-side automation restrictions."
+      ],
+      "independentVerification": [
+        "Open generated IDML derivatives in a licensed InDesign version using a UXP validation script checking overset frames and missing links."
+      ],
+      "licensing": "IDML format readable/writable without license; InDesign runtime requires commercial Adobe license.",
+      "applicability": "packages/idml-core structural composer and QC reporting.",
+      "limitations": [
+        "No live InDesign binary was executed during this audit."
+      ]
+    },
+    {
+      "id": "FW-08-002",
+      "category": "08",
+      "title": "Adobe InDesign UXP DOM versioning (require('indesign')) supersedes legacy ExtendScript/CEP",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-08-ADOBE-UXP-INDD",
+          "kind": "primary-document",
+          "title": "UXP for Adobe InDesign Overview and DOM Versioning",
+          "publisherOrRepository": "Adobe Developer",
+          "revisionOrPublicationDate": "2025-2026",
+          "versionOrCommit": "InDesign UXP (v18.4+)",
+          "urlOrDoi": "https://developer.adobe.com/indesign/uxp/dom/",
+          "accessedDate": "2026-12-23",
+          "license": "Adobe Developer Documentation",
+          "supports": [
+            "Documents require('indesign') and pinned DOM versioning require('indesign-18.0') for forward-compatible modern JS (ES6+) automation replacing legacy ExtendScript (ES3) and CEP."
+          ],
+          "limitations": [
+            "Web documentation summary; specific endpoint behavior depends on installed InDesign version."
+          ]
+        },
+        {
+          "sourceId": "SRC-08-ADOBE-UXP-API",
+          "kind": "primary-document",
+          "title": "UXP API Reference Hub",
+          "publisherOrRepository": "Adobe Developer",
+          "revisionOrPublicationDate": "2025-2026",
+          "versionOrCommit": "UXP API",
+          "urlOrDoi": "https://developer.adobe.com/uxp/api/",
+          "accessedDate": "2026-12-23",
+          "license": "Adobe Developer Documentation",
+          "supports": [
+            "Confirms modern JavaScript, HTML5/CSS3, and Spectrum UXP components managed through UXP Developer Tool (UDT)."
+          ],
+          "limitations": [
+            "Does not cover headless server-side PDF rendering."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Modern InDesign extensibility uses module-scoped UXP DOM APIs with explicit version pinning rather than global ExtendScript objects.",
+          "sourceIds": [
+            "SRC-08-ADOBE-UXP-INDD",
+            "SRC-08-ADOBE-UXP-API"
+          ],
+          "method": "primary-documentation-review",
+          "scope": "Adobe UXP for InDesign ecosystem",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "Since InDesign v18.4, Adobe UXP requires explicit module loading (`require('indesign')` or version-pinned `require('indesign-18.0')`) and replaces legacy ExtendScript (ES3) and C++ CEP workflows with asynchronous ES6+ plugins.",
+      "inference": "Any future FolioWeave companion bridge or verification script targeting Adobe InDesign should target UXP with pinned DOM versioning rather than legacy ExtendScript to remain maintainable across Creative Cloud upgrades.",
+      "proposedChangeOrAlternative": "Standardize future InDesign companion/verification tooling specifications on UXP APIs with explicit DOM version pinning.",
+      "benefit": "Ensures forward compatibility across InDesign releases and aligns with Adobe's supported plugin architecture.",
+      "cost": "Low (architectural guideline now; medium if/when companion plugin is built).",
+      "dependencies": [
+        "UXP Developer Tool (UDT) for development and testing."
+      ],
+      "risks": [
+        "UXP runs locally inside InDesign desktop; it cannot execute inside headless CI runners without InDesign Server."
+      ],
+      "counterarguments": [
+        "Pure offline IDML generation requires zero Adobe runtime dependencies."
+      ],
+      "independentVerification": [
+        "Review any future InDesign bridge PR for `require('indesign-<ver>')` usage and absence of legacy ES3/CEP APIs."
+      ],
+      "licensing": "Adobe Developer SDK terms; commercial license required for InDesign host.",
+      "applicability": "Future optional InDesign verification bridge and operator workflow.",
+      "limitations": [
+        "FolioWeave currently contains no UXP plugin code to inspect."
+      ]
+    },
+    {
+      "id": "FW-08-003",
+      "category": "08",
+      "title": "Print/accessibility standards have moved to PDF 2.0 via PDF/X-6 (ISO 15930-9) and PDF/UA-2 (ISO 14289-2)",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-08-ISO-PDFX6",
+          "kind": "standard",
+          "title": "ISO 15930-7:2010 (PDF/X-4) and ISO 15930-9:2020 (PDF/X-6) Graphic Arts Exchange",
+          "publisherOrRepository": "ISO / PDF Association",
+          "revisionOrPublicationDate": "2010 / 2020",
+          "versionOrCommit": "PDF/X-4 (PDF 1.6), PDF/X-6 (PDF 2.0)",
+          "urlOrDoi": "https://pdfa.org/",
+          "accessedDate": "2026-12-23",
+          "license": "ISO copyrighted standards; overview published by PDF Association",
+          "supports": [
+            "Documents PDF/X-4 live transparency and color-managed workflows and PDF/X-6 alignment with PDF 2.0 (ISO 32000-2) including output intents and n-colorant ICC profiles."
+          ],
+          "limitations": [
+            "Full ISO normative text requires purchase; summary sourced via PDF Association."
+          ]
+        },
+        {
+          "sourceId": "SRC-08-ISO-PDFUA2",
+          "kind": "standard",
+          "title": "ISO 14289-1:2014 (PDF/UA-1) and ISO 14289-2:2024 (PDF/UA-2) Universal Accessibility",
+          "publisherOrRepository": "ISO / PDF/UA World",
+          "revisionOrPublicationDate": "2014 / 2024",
+          "versionOrCommit": "PDF/UA-1 (PDF 1.7), PDF/UA-2 (PDF 2.0)",
+          "urlOrDoi": "https://pdfua.world/",
+          "accessedDate": "2026-12-23",
+          "license": "ISO copyrighted standards; overview published by PDF/UA World",
+          "supports": [
+            "Documents PDF/UA-2 built on PDF 2.0 with stricter tag nesting, Title/Aside elements, improved intra-document linking, and native MathML integration rules."
+          ],
+          "limitations": [
+            "Full ISO normative text requires purchase."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Modern print and accessible publishing converge on PDF 2.0 (ISO 32000-2) via PDF/X-6 and PDF/UA-2.",
+          "sourceIds": [
+            "SRC-08-ISO-PDFX6",
+            "SRC-08-ISO-PDFUA2"
+          ],
+          "method": "standards-review",
+          "scope": "Export and archival target roadmap",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "Print exchange and accessibility standards have converged on PDF 2.0 (ISO 32000-2) through PDF/X-6 (ISO 15930-9:2020) and PDF/UA-2 (ISO 14289-2:2024), superseding PDF/X-4 (PDF 1.6) and PDF/UA-1 (PDF 1.7).",
+      "inference": "FolioWeave's semantic heading/paragraph/alt-text model should preserve structural metadata needed for eventual PDF/UA-2 tagging and color-profile metadata needed for PDF/X-4/X-6 export.",
+      "proposedChangeOrAlternative": "Document target metadata preservation fields (document title, reading order, alt text, color intent) in FolioWeave's issue-plan/export schema without claiming current PDF export compliance.",
+      "benefit": "Future-proofs FolioWeave's internal representation for both print production and legal accessibility mandates.",
+      "cost": "Low (schema documentation and metadata passthrough planning).",
+      "dependencies": [
+        "Future PDF rendering engine selection (InDesign, CSS Paged Media, or Typst)."
+      ],
+      "risks": [
+        "Over-engineering PDF metadata before a rendering backend is chosen."
+      ],
+      "counterarguments": [
+        "FolioWeave currently stops at structural IDML derivatives and does not emit PDFs."
+      ],
+      "independentVerification": [
+        "Validate any future exported PDFs against veraPDF (PDF/UA) and preflight tools (PDF/X-4/X-6)."
+      ],
+      "licensing": "Standards texts are commercial ISO documents; open validators like veraPDF exist separately.",
+      "applicability": "Editorial pipeline metadata schema and future export roadmap.",
+      "limitations": [
+        "No PDF export exists in commit 843dcdb4798126bd9f04c006ac994943386138be."
+      ]
+    },
+    {
+      "id": "FW-08-004",
+      "category": "08",
+      "title": "Scholarly XML publishing uses ANSI/NISO Z39.96-2024 (JATS 1.4) while authoring uses ISO/IEC 29500 (OOXML)",
+      "type": "INNOVATION",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-08-NISO-JATS14",
+          "kind": "standard",
+          "title": "ANSI/NISO Z39.96-2024 (JATS 1.4) Journal Article Tag Suite",
+          "publisherOrRepository": "NISO",
+          "revisionOrPublicationDate": "2024-10",
+          "versionOrCommit": "JATS 1.4 (supersedes 1.3 / 2021)",
+          "urlOrDoi": "https://www.niso.org/standards-committees/jats",
+          "accessedDate": "2026-12-23",
+          "license": "Openly published NISO standard",
+          "supports": [
+            "Defines the semantic XML vocabulary for scholarly articles (article-meta, contrib-group, abstract, kwd-group) used by PubMed Central, Crossref, and SciELO."
+          ],
+          "limitations": [
+            "Designed for scholarly journals; general consumer magazines require looser editorial schemas."
+          ]
+        },
+        {
+          "sourceId": "SRC-08-ISO-OOXML",
+          "kind": "standard",
+          "title": "ISO/IEC 29500 Office Open XML (OOXML)",
+          "publisherOrRepository": "ISO/IEC",
+          "revisionOrPublicationDate": "ISO/IEC 29500",
+          "versionOrCommit": "Part 1 WordprocessingML",
+          "urlOrDoi": "https://standards.iteh.ai/catalog/standards/iso/29500",
+          "accessedDate": "2026-12-23",
+          "license": "Open specification / ISO standard",
+          "supports": [
+            "Defines the ZIP-packaged WordprocessingML (.docx) format used for authoring, revisions, footnotes, and styles."
+          ],
+          "limitations": [
+            "Presentation-oriented markup requires semantic normalization for multi-channel publishing."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Professional publishing pipelines bridge presentation-oriented OOXML authoring into semantic XML (JATS 1.4) before multi-format typesetting.",
+          "sourceIds": [
+            "SRC-08-NISO-JATS14",
+            "SRC-08-ISO-OOXML"
+          ],
+          "method": "standards-review",
+          "scope": "packages/docx-core ingestion and intermediate representation",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "FolioWeave ingests ISO/IEC 29500 OOXML (`.docx`) directly and maps paragraphs to IDML styles. Meanwhile, scholarly publishing relies on ANSI/NISO Z39.96-2024 (JATS 1.4) as the canonical semantic intermediate format.",
+      "inference": "A clean, backend-agnostic semantic IR inspired by JATS metadata/content separation would decouple DOCX parsing quirks (track changes, footnotes, inline runs) from IDML output constraints.",
+      "proposedChangeOrAlternative": "Evaluate an optional semantic IR contract (inspired by JATS 1.4 core blocks: title, metadata, sections, paragraphs, footnotes, tables, figures) between `docx-core` and layout backends.",
+      "benefit": "Decouples authoring format quirks from layout targets and enables future multi-channel outputs (web, ePub, JATS archival, Typst, CSS Paged Media).",
+      "cost": "Medium (IR design and adapter mapping).",
+      "dependencies": [
+        "Existing `packages/docx-core` parser output."
+      ],
+      "risks": [
+        "Premature abstraction if FolioWeave serves only single-channel magazine IDML workflows."
+      ],
+      "counterarguments": [
+        "Direct DOCX-to-IDML mapping is simpler for narrow paragraph-only editorial workflows."
+      ],
+      "independentVerification": [
+        "Round-trip a reference scholarly DOCX article through the IR and verify zero silent content loss."
+      ],
+      "licensing": "JATS 1.4 is openly available; compatible with open-source tooling.",
+      "applicability": "packages/docx-core and issue-planner architecture.",
+      "limitations": [
+        "No JATS adapter currently exists in the pinned baseline."
+      ]
+    },
+    {
+      "id": "FW-08-005",
+      "category": "08",
+      "title": "Modern programmable typesetting (CSS Paged Media / Paged.js, Typst, Knuth-Plass) offers open alternatives to proprietary preview",
+      "type": "RESEARCH_HYPOTHESIS",
+      "status": "PRIMARY_SOURCE_SUPPORTED",
+      "confidence": "HIGH",
+      "priority": "P3",
+      "sources": [
+        {
+          "sourceId": "SRC-08-KNUTH-PLASS",
+          "kind": "peer-reviewed",
+          "title": "Breaking Paragraphs into Lines",
+          "publisherOrRepository": "Software: Practice and Experience (Vol. 11, Issue 11, pp. 1119-1184)",
+          "revisionOrPublicationDate": "1981-11",
+          "versionOrCommit": "DOI 10.1002/spe.4380111102",
+          "urlOrDoi": "https://doi.org/10.1002/spe.4380111102",
+          "accessedDate": "2026-12-23",
+          "license": "Copyrighted academic journal article",
+          "supports": [
+            "Foundational dynamic-programming algorithm for globally optimal line breaking in digital typesetting."
+          ],
+          "limitations": [
+            "Addresses paragraph line breaking rather than full multi-column magazine spread composition."
+          ]
+        },
+        {
+          "sourceId": "SRC-08-W3C-PAGED",
+          "kind": "standard",
+          "title": "W3C CSS Paged Media Module Level 3",
+          "publisherOrRepository": "W3C",
+          "revisionOrPublicationDate": "2025-2026 working spec",
+          "versionOrCommit": "Level 3",
+          "urlOrDoi": "https://www.w3.org/TR/css-page-3/",
+          "accessedDate": "2026-12-23",
+          "license": "W3C Document License",
+          "supports": [
+            "Defines @page rules, margin boxes, page selectors (:first, :left, :right, :blank), and fragmentation controls for turning HTML/CSS into paginated print layouts."
+          ],
+          "limitations": [
+            "Native browser support remains fragmented, often requiring polyfills like Paged.js."
+          ]
+        },
+        {
+          "sourceId": "SRC-08-PAGEDJS",
+          "kind": "industry",
+          "title": "Paged.js Open-Source CSS Paged Media Polyfill",
+          "publisherOrRepository": "Paged.js",
+          "revisionOrPublicationDate": "2025-2026",
+          "versionOrCommit": "pagedjs",
+          "urlOrDoi": "https://pagedjs.org/",
+          "accessedDate": "2026-12-23",
+          "license": "MIT",
+          "supports": [
+            "Implements W3C CSS Paged Media chunker/polisher pipeline in browsers and headless Chromium/Puppeteer for automated PDF generation and visual inspection."
+          ],
+          "limitations": [
+            "Does not produce native Adobe INDD/IDML or full CMYK PDF/X-6 print prepress without post-processing."
+          ]
+        },
+        {
+          "sourceId": "SRC-08-TYPST-IJIMAI",
+          "kind": "peer-reviewed",
+          "title": "Typst as a Modern Programmable Typesetting Engine for Science (IJIMAI)",
+          "publisherOrRepository": "International Journal of Interactive Multimedia and Artificial Intelligence",
+          "revisionOrPublicationDate": "2025",
+          "versionOrCommit": "2025 review",
+          "urlOrDoi": "https://www.ijimai.org/",
+          "accessedDate": "2026-12-23",
+          "license": "Open-access journal (verify specific article license before quoting)",
+          "supports": [
+            "Evaluates Typst's incremental compilation, scripting language, and justification algorithms as an emerging alternative to LaTeX for scholarly publishing."
+          ],
+          "limitations": [
+            "Major preprint servers like arXiv do not yet natively accept .typ source bundles."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Open typesetting engines (W3C CSS Paged Media + Paged.js, Typst) build on classical line-breaking research (Knuth-Plass 1981) and provide fast, scriptable previews without Adobe licensing.",
+          "sourceIds": [
+            "SRC-08-KNUTH-PLASS",
+            "SRC-08-W3C-PAGED",
+            "SRC-08-PAGEDJS",
+            "SRC-08-TYPST-IJIMAI"
+          ],
+          "method": "literature-and-industry-review",
+          "scope": "Structural preview and non-InDesign rendering alternatives",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "FolioWeave's current preview draws approximate structural boxes from IDML coordinates. Meanwhile, open typesetting ecosystems—W3C CSS Paged Media + Paged.js (MIT) and Typst—offer deterministic pagination previews grounded in classical line-breaking algorithms (Knuth-Plass 1981).",
+      "inference": "If FolioWeave needs real paginated proofing without requiring a local Adobe InDesign license, an optional Paged.js or Typst preview backend could supplement (not replace) IDML derivative output.",
+      "proposedChangeOrAlternative": "Treat Paged.js (for web-native proofing) and Typst (for fast incremental programmatic PDFs) as optional future proofing targets behind a shared IR, clearly labeled as non-InDesign proofs.",
+      "benefit": "Provides real typography and pagination feedback offline without Adobe runtime licensing.",
+      "cost": "High (building a secondary layout backend and CSS/Typst style mapper).",
+      "dependencies": [
+        "Semantic intermediate representation (see FW-08-004)."
+      ],
+      "risks": [
+        "Two layout engines introduce visual drift between the preview proof and the final InDesign render."
+      ],
+      "counterarguments": [
+        "Editors targeting print magazines ultimately require InDesign's Adobe Paragraph Composer and prepress pipeline."
+      ],
+      "independentVerification": [
+        "Benchmark pagination speed and line-break parity on a synthetic multi-column article against InDesign."
+      ],
+      "licensing": "Paged.js is MIT; Typst compiler is Apache-2.0 (verify exact version license prior to bundling).",
+      "applicability": "Long-term architectural roadmap for proofing and multi-channel publishing.",
+      "limitations": [
+        "Does not guarantee pixel-exact parity with Adobe's proprietary Paragraph Composer."
+      ]
+    }
+  ]
+}
