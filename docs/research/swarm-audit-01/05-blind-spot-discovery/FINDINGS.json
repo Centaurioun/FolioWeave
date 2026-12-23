@@ -1,0 +1,729 @@
+{
+  "schemaVersion": "1.0",
+  "campaign": "SWARM-AUDIT-01",
+  "baseline": {
+    "repository": "Centaurioun/FolioWeave",
+    "commit": "843dcdb4798126bd9f04c006ac994943386138be"
+  },
+  "findings": [
+    {
+      "id": "FW-05-001",
+      "category": "05",
+      "title": "No RTL/BiDi Script Support or Directionality Metadata",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "FW05-001-S01",
+          "kind": "repository",
+          "title": "FolioWeave README.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/README.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Phase A/A.5 feature scope, unsupported DOCX subset, single-user 127.0.0.1 limit, and untested InDesign compatibility."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        },
+        {
+          "sourceId": "FW05-001-S02",
+          "kind": "repository",
+          "title": "Issue Planner Article Classification",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/packages/issue-planner/src/article-classification.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Uses toLocaleLowerCase('tr-TR') and ISBN regex only; no hyphenation or BiDi handling."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        },
+        {
+          "sourceId": "FW05-001-S03",
+          "kind": "repository",
+          "title": "Remote Baseline Verification Record",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "local-artifact:<AUDIT_LAB>/evidence/remote-baseline/BASELINE.json (not included in publication candidate)",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Confirms exact repository, commit, and tree SHA matching accepted baseline."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "FolioWeave contains no right-to-left (RTL), BiDi, Arabic, Hebrew, or Persian directionality metadata, mirrored spread logic, or script detection across parsers, contracts, preview, or composer.",
+          "sourceIds": [
+            "FW05-001-S01",
+            "FW05-001-S02",
+            "FW05-001-S03"
+          ],
+          "method": "read-only static source and historical doc inspection",
+          "scope": "packages/contracts, packages/docx-core, packages/idml-core, packages/issue-planner",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "FolioWeave contains no right-to-left (RTL), BiDi, Arabic, Hebrew, or Persian directionality metadata, mirrored spread logic, or script detection across parsers, contracts, preview, or composer.",
+      "inference": "Domain model and UI assume left-to-right (LTR) Latin-script editorial workflows exclusively. Multilingual magazines or scholarly journals with Arabic, Ottoman Turkish, Hebrew, or Persian excerpts risk silent directional corruption or unusable previews.",
+      "proposedChangeOrAlternative": "Add writingDirection metadata (ltr/rtl/mixed) and fail-closed RTL Unicode block detection in DOCX/IDML parsers before composing. (Alternatives: no-change-baseline, metadata-and-warning-only, full-bidi-shaping-and-mirrored-spreads)",
+      "benefit": "Addresses blind spot: Multilingual magazines or scholarly journals with Arabic, Ottoman Turkish, Hebrew, or Persian excerpts risk silent directional corruption or unusable previews.",
+      "cost": "Effort band M; read-only audit does not price engineering hours.",
+      "dependencies": [
+        "packages/contracts"
+      ],
+      "risks": [
+        "RTL paragraphs placed into LTR Story frames render in reversed order or break punctuation/reading flow without warning."
+      ],
+      "counterarguments": [
+        "Scope creep if implemented before core single-user LTR editorial workflows and native InDesign verification stabilize."
+      ],
+      "independentVerification": [
+        "Add synthetic DOCX/IDML fixtures containing Arabic/Hebrew runs and verify parser flags RTL directionality without silent reversal."
+      ],
+      "licensing": "No third-party binaries committed; any new dictionaries/fonts/libraries require license review.",
+      "applicability": "FolioWeave baseline 843dcdb4798126bd9f04c006ac994943386138be; historical coverage: uncovered",
+      "limitations": [
+        "Read-only inspection only; builder-critic-quality NOT installed locally."
+      ]
+    },
+    {
+      "id": "FW-05-002",
+      "category": "05",
+      "title": "No Turkish Hyphenation, Justification, or Diacritic-Glyph Verification",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "FW05-002-S01",
+          "kind": "repository",
+          "title": "FolioWeave DESIGN.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/DESIGN.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Warm paper UI design system, Turkish I/i capitalization note, and unverified WCAG contrast QA checklist."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        },
+        {
+          "sourceId": "FW05-002-S02",
+          "kind": "repository",
+          "title": "Issue Planner Article Classification",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/packages/issue-planner/src/article-classification.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Uses toLocaleLowerCase('tr-TR') and ISBN regex only; no hyphenation or BiDi handling."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        },
+        {
+          "sourceId": "FW05-002-S03",
+          "kind": "repository",
+          "title": "Integration Candidate 12: DesignCraft",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/reviews/2026-10-23-integration-evaluation/candidates/12-designcraft.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Historical doc mentioning hyphenation/line-wrap/overset only for an external engine evaluation."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Turkish locale awareness is limited to toLocaleLowerCase('tr-TR') in article classification and a DESIGN.md note on İ/ı; there is no Turkish hyphenation engine, justification rule check, or font diacritic-glyph coverage audit.",
+          "sourceIds": [
+            "FW05-002-S01",
+            "FW05-002-S02",
+            "FW05-002-S03"
+          ],
+          "method": "read-only static source and historical doc inspection",
+          "scope": "packages/issue-planner, packages/idml-core, packages/design-dna",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "Turkish locale awareness is limited to toLocaleLowerCase('tr-TR') in article classification and a DESIGN.md note on İ/ı; there is no Turkish hyphenation engine, justification rule check, or font diacritic-glyph coverage audit.",
+      "inference": "Historical focus prioritized structural Story/frame extraction over language-specific typesetting fidelity. Turkish print publications risk incorrect line breaks, missing glyphs (ğ, ş, ı, İ, ö, ü, ç), and inaccurate page-fit estimates.",
+      "proposedChangeOrAlternative": "Add Turkish diacritic glyph-coverage verification metadata and integrate a documented Turkish hyphenation dictionary for estimation. (Alternatives: no-change-baseline, glyph-audit-only, bundled-hyph-tr-pattern-engine)",
+      "benefit": "Addresses blind spot: Turkish print publications risk incorrect line breaks, missing glyphs (ğ, ş, ı, İ, ö, ü, ç), and inaccurate page-fit estimates.",
+      "cost": "Effort band M; read-only audit does not price engineering hours.",
+      "dependencies": [
+        "packages/idml-core",
+        "packages/issue-planner"
+      ],
+      "risks": [
+        "Heuristic page-fit and layout previews misestimate Turkish word lengths and line breaks without flagging font/dictionary mismatches."
+      ],
+      "counterarguments": [
+        "Scope creep if implemented before core single-user LTR editorial workflows and native InDesign verification stabilize."
+      ],
+      "independentVerification": [
+        "Validate Turkish agglutinative word samples and diacritic-heavy headings against declared IDML font capabilities."
+      ],
+      "licensing": "No third-party binaries committed; any new dictionaries/fonts/libraries require license review.",
+      "applicability": "FolioWeave baseline 843dcdb4798126bd9f04c006ac994943386138be; historical coverage: partial-external-only",
+      "limitations": [
+        "Read-only inspection only; builder-critic-quality NOT installed locally."
+      ]
+    },
+    {
+      "id": "FW-05-003",
+      "category": "05",
+      "title": "No PDF/UA, Tagged PDF, Alt-Text Export, or Automated WCAG Contrast Verification",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "FW05-003-S01",
+          "kind": "repository",
+          "title": "FolioWeave README.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/README.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Phase A/A.5 feature scope, unsupported DOCX subset, single-user 127.0.0.1 limit, and untested InDesign compatibility."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        },
+        {
+          "sourceId": "FW05-003-S02",
+          "kind": "repository",
+          "title": "FolioWeave DESIGN.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/DESIGN.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Warm paper UI design system, Turkish I/i capitalization note, and unverified WCAG contrast QA checklist."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "FolioWeave lacks any PDF/UA, Tagged PDF, reading-order tree, or image alt-text export pipeline; UI accessibility relies on unverified manual contrast QA guidance in DESIGN.md.",
+          "sourceIds": [
+            "FW05-003-S01",
+            "FW05-003-S02"
+          ],
+          "method": "read-only static source and historical doc inspection",
+          "scope": "DESIGN.md, src/components, packages/docx-core, packages/renderer-contracts",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "FolioWeave lacks any PDF/UA, Tagged PDF, reading-order tree, or image alt-text export pipeline; UI accessibility relies on unverified manual contrast QA guidance in DESIGN.md.",
+      "inference": "Accessibility was scoped as a proposed manual UI checklist rather than a first-class export and CI verification requirement. Published outputs cannot satisfy institutional, academic, or statutory accessibility mandates (e.g., WCAG 2.1 AA, EU Accessibility Act, PDF/UA).",
+      "proposedChangeOrAlternative": "Automate WCAG contrast checks for UI tokens in CI and preserve DOCX alt-text/role metadata in the immutable content ledger for future PDF/UA export. (Alternatives: no-change-baseline, ci-wcag-and-alt-text-preservation, full-pdf-ua-tag-tree-validator)",
+      "benefit": "Addresses blind spot: Published outputs cannot satisfy institutional, academic, or statutory accessibility mandates (e.g., WCAG 2.1 AA, EU Accessibility Act, PDF/UA).",
+      "cost": "Effort band M; read-only audit does not price engineering hours.",
+      "dependencies": [
+        "packages/docx-core",
+        "packages/renderer-contracts"
+      ],
+      "risks": [
+        "Exported packages drop or fail to surface image alt-text and semantic tag order; UI token regressions go undetected."
+      ],
+      "counterarguments": [
+        "Scope creep if implemented before core single-user LTR editorial workflows and native InDesign verification stabilize."
+      ],
+      "independentVerification": [
+        "Run automated contrast assertions on DESIGN.md tokens and verify alt-text round-trip fidelity from synthetic DOCX fixtures."
+      ],
+      "licensing": "No third-party binaries committed; any new dictionaries/fonts/libraries require license review.",
+      "applicability": "FolioWeave baseline 843dcdb4798126bd9f04c006ac994943386138be; historical coverage: partial-ui-proposal-only",
+      "limitations": [
+        "Read-only inspection only; builder-critic-quality NOT installed locally."
+      ]
+    },
+    {
+      "id": "FW-05-004",
+      "category": "05",
+      "title": "No CMYK/Pantone/ICC Color Space, Bleed, Slug, or Overprint Preflight",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "FW05-004-S01",
+          "kind": "repository",
+          "title": "IDML Swatch Parser",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/packages/idml-core/src/index.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Parses Resources/Graphic.xml swatches as string names only; no color space, ICC, ink, or overprint extraction."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        },
+        {
+          "sourceId": "FW05-004-S02",
+          "kind": "repository",
+          "title": "Integration Candidate 02: InDesign Audit MCP",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/reviews/2026-10-23-integration-evaluation/candidates/02-indesign-audit-mcp.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Historical doc identifying ink/CMYK/bleed/resolution checks as an optional native plugin/adapter."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "packages/idml-core parses Resources/Graphic.xml swatches as raw string names only, without extracting color space (CMYK/RGB/Lab/Pantone), ICC profiles, ink coverage, overprint settings, or bleed/slug geometry.",
+          "sourceIds": [
+            "FW05-004-S01",
+            "FW05-004-S02"
+          ],
+          "method": "read-only static source and historical doc inspection",
+          "scope": "packages/idml-core, packages/contracts, packages/renderer-contracts",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "packages/idml-core parses Resources/Graphic.xml swatches as raw string names only, without extracting color space (CMYK/RGB/Lab/Pantone), ICC profiles, ink coverage, overprint settings, or bleed/slug geometry.",
+      "inference": "Color and print preflight were deferred to a future optional native InDesign plugin (candidate 02-indesign-audit-mcp). RGB assets, uncalibrated spot inks, or missing bleeds can reach commercial printers undetected if users rely on FolioWeave preflight.",
+      "proposedChangeOrAlternative": "Extend IDML Graphic.xml and Spread XML parsers to extract color spaces, spot flags, and bleed/slug bounds before native plugin integration. (Alternatives: no-change-baseline, idml-xml-color-and-bleed-extraction, native-indesign-preflight-adapter)",
+      "benefit": "Addresses blind spot: RGB assets, uncalibrated spot inks, or missing bleeds can reach commercial printers undetected if users rely on FolioWeave preflight.",
+      "cost": "Effort band M; read-only audit does not price engineering hours.",
+      "dependencies": [
+        "packages/idml-core",
+        "packages/contracts"
+      ],
+      "risks": [
+        "Structural inspection reports swatches present without distinguishing RGB web colors from CMYK print inks."
+      ],
+      "counterarguments": [
+        "Scope creep if implemented before core single-user LTR editorial workflows and native InDesign verification stabilize."
+      ],
+      "independentVerification": [
+        "Test with synthetic IDML fixtures containing mixed RGB/CMYK/spot swatches and non-zero bleed dimensions."
+      ],
+      "licensing": "No third-party binaries committed; any new dictionaries/fonts/libraries require license review.",
+      "applicability": "FolioWeave baseline 843dcdb4798126bd9f04c006ac994943386138be; historical coverage: deferred-roadmap",
+      "limitations": [
+        "Read-only inspection only; builder-critic-quality NOT installed locally."
+      ]
+    },
+    {
+      "id": "FW-05-005",
+      "category": "05",
+      "title": "No Font Licensing, EULA, or fsType Embedding-Permission Governance",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "FW05-005-S01",
+          "kind": "repository",
+          "title": "FolioWeave AGENTS.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/AGENTS.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Core invariants, Turkish default communication, font binary prohibition, and Story safety guard."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        },
+        {
+          "sourceId": "FW05-005-S02",
+          "kind": "repository",
+          "title": "FolioWeave README.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/README.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Phase A/A.5 feature scope, unsupported DOCX subset, single-user 127.0.0.1 limit, and untested InDesign compatibility."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "AGENTS.md forbids committing licensed font binaries to Git, but FolioWeave has no runtime license tracking, EULA attestation record, or OS/2 fsType embedding-permission check for fonts referenced in IDML files.",
+          "sourceIds": [
+            "FW05-005-S01",
+            "FW05-005-S02"
+          ],
+          "method": "read-only static source and historical doc inspection",
+          "scope": "AGENTS.md, packages/idml-core, packages/contracts",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "AGENTS.md forbids committing licensed font binaries to Git, but FolioWeave has no runtime license tracking, EULA attestation record, or OS/2 fsType embedding-permission check for fonts referenced in IDML files.",
+      "inference": "Governance focused on Git hygiene rather than print/PDF distribution rights for third-party commercial fonts. Teams may inadvertently distribute PDFs or packages embedding restricted fonts, creating legal and preflight risks.",
+      "proposedChangeOrAlternative": "Add operator-attested license status fields to IDML font inventory records and optionally inspect local font fsType bits with consent. (Alternatives: no-change-baseline, operator-attestation-fields, local-fstype-bit-inspector)",
+      "benefit": "Addresses blind spot: Teams may inadvertently distribute PDFs or packages embedding restricted fonts, creating legal and preflight risks.",
+      "cost": "Effort band S; read-only audit does not price engineering hours.",
+      "dependencies": [
+        "packages/contracts",
+        "packages/idml-core"
+      ],
+      "risks": [
+        "IDML font inventory lists families without indicating missing licenses or restricted embedding permissions."
+      ],
+      "counterarguments": [
+        "Scope creep if implemented before core single-user LTR editorial workflows and native InDesign verification stabilize."
+      ],
+      "independentVerification": [
+        "Verify font inventory schema captures licenseStatus and embeddingPermission without storing font binaries."
+      ],
+      "licensing": "No third-party binaries committed; any new dictionaries/fonts/libraries require license review.",
+      "applicability": "FolioWeave baseline 843dcdb4798126bd9f04c006ac994943386138be; historical coverage: uncovered",
+      "limitations": [
+        "Read-only inspection only; builder-critic-quality NOT installed locally."
+      ]
+    },
+    {
+      "id": "FW-05-006",
+      "category": "05",
+      "title": "Composer Fails Closed on Tables, Footnotes, Hyperlinks, Nested Objects, and Partial Inline Runs",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "FW05-006-S01",
+          "kind": "repository",
+          "title": "FolioWeave README.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/README.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Phase A/A.5 feature scope, unsupported DOCX subset, single-user 127.0.0.1 limit, and untested InDesign compatibility."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        },
+        {
+          "sourceId": "FW05-006-S02",
+          "kind": "repository",
+          "title": "IDML Composer rewriteStoryXml",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/packages/idml-core/src/composer/index.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Explicitly throws on Table, Footnote, Note, Br, HyperlinkTextSource, TextFrame, Rectangle, ContentType, TextVariable, CDATA, and comments."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "rewriteStoryXml in packages/idml-core rejects any Story containing Table, Footnote, Note, Br, HyperlinkTextSource, TextFrame, Rectangle, ContentType, TextVariable, CDATA, or comments, preventing real-world academic and magazine articles from composing.",
+          "sourceIds": [
+            "FW05-006-S01",
+            "FW05-006-S02"
+          ],
+          "method": "read-only static source and historical doc inspection",
+          "scope": "packages/idml-core/src/composer, packages/docx-core, src/server/issue-composition-service.ts",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "rewriteStoryXml in packages/idml-core rejects any Story containing Table, Footnote, Note, Br, HyperlinkTextSource, TextFrame, Rectangle, ContentType, TextVariable, CDATA, or comments, preventing real-world academic and magazine articles from composing.",
+      "inference": "Intentional conservative fail-closed design to prevent silent XML corruption before round-trip QC exists for complex constructs. Most academic papers and feature magazine articles (which routinely include footnotes, tables, hyperlinks, or inline italics) cannot use the Editable Issue Composer.",
+      "proposedChangeOrAlternative": "Deliver phased composer support with round-trip structural QC starting with partial inline character runs and hyperlinks, then footnotes and tables. (Alternatives: no-change-baseline, richer-per-block-diagnostics, phased-complex-story-composer)",
+      "benefit": "Addresses blind spot: Most academic papers and feature magazine articles (which routinely include footnotes, tables, hyperlinks, or inline italics) cannot use the Editable Issue Composer.",
+      "cost": "Effort band L; read-only audit does not price engineering hours.",
+      "dependencies": [
+        "packages/idml-core",
+        "packages/docx-core"
+      ],
+      "risks": [
+        "Composition aborts cleanly with an unsupported-structure error, forcing manual copy-paste in Adobe InDesign."
+      ],
+      "counterarguments": [
+        "Scope creep if implemented before core single-user LTR editorial workflows and native InDesign verification stabilize."
+      ],
+      "independentVerification": [
+        "Create round-trip XML/QC test fixtures for inline runs, hyperlinks, footnotes, and simple tables."
+      ],
+      "licensing": "No third-party binaries committed; any new dictionaries/fonts/libraries require license review.",
+      "applicability": "FolioWeave baseline 843dcdb4798126bd9f04c006ac994943386138be; historical coverage: explicitly-documented-limitation",
+      "limitations": [
+        "Read-only inspection only; builder-critic-quality NOT installed locally."
+      ]
+    },
+    {
+      "id": "FW-05-007",
+      "category": "05",
+      "title": "No Multi-Format Publishing Targets (EPUB, HTML5, JATS XML, LaTeX/BibTeX/CSL) or Academic Identifiers (DOI/ORCID)",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "FW05-007-S01",
+          "kind": "repository",
+          "title": "FolioWeave README.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/README.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Phase A/A.5 feature scope, unsupported DOCX subset, single-user 127.0.0.1 limit, and untested InDesign compatibility."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        },
+        {
+          "sourceId": "FW05-007-S02",
+          "kind": "repository",
+          "title": "Issue Planner Article Classification",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/packages/issue-planner/src/article-classification.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Uses toLocaleLowerCase('tr-TR') and ISBN regex only; no hyphenation or BiDi handling."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        },
+        {
+          "sourceId": "FW05-007-S03",
+          "kind": "repository",
+          "title": "Contracts and App Metadata Fields",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/packages/contracts/src/index.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Only issnOrCode metadata field present; no DOI, ORCID, BibTeX, CSL, JATS, or EPUB schemas."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "FolioWeave targets only IDML structural derivatives and ZIP review packages; metadata contains only issnOrCode with no DOI, ORCID, CSL/BibTeX citation management, EPUB, HTML5, or JATS XML export.",
+          "sourceIds": [
+            "FW05-007-S01",
+            "FW05-007-S02",
+            "FW05-007-S03"
+          ],
+          "method": "read-only static source and historical doc inspection",
+          "scope": "packages/contracts, src/App.tsx, src/server/production-output.ts",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "FolioWeave targets only IDML structural derivatives and ZIP review packages; metadata contains only issnOrCode with no DOI, ORCID, CSL/BibTeX citation management, EPUB, HTML5, or JATS XML export.",
+      "inference": "Product scope was narrowly framed around print-oriented magazine IDML inspection and planning. Academic and digital-first publishers cannot reuse FolioWeave's immutable content ledger for indexing, web publishing, or archival deposit.",
+      "proposedChangeOrAlternative": "Extend project/article contracts with optional DOI/ORCID fields first, then add deterministic HTML5/JATS/EPUB export adapters from the content ledger. (Alternatives: no-change-baseline, academic-id-metadata-fields, multi-format-export-adapters)",
+      "benefit": "Addresses blind spot: Academic and digital-first publishers cannot reuse FolioWeave's immutable content ledger for indexing, web publishing, or archival deposit.",
+      "cost": "Effort band M; read-only audit does not price engineering hours.",
+      "dependencies": [
+        "packages/contracts",
+        "src/server/production-output.ts"
+      ],
+      "risks": [
+        "Teams must re-key metadata and convert manuscripts separately for web, EPUB, and scholarly indexing."
+      ],
+      "counterarguments": [
+        "Scope creep if implemented before core single-user LTR editorial workflows and native InDesign verification stabilize."
+      ],
+      "independentVerification": [
+        "Validate optional DOI/ORCID fields in Zod schemas and verify deterministic export serialization from synthetic content ledgers."
+      ],
+      "licensing": "No third-party binaries committed; any new dictionaries/fonts/libraries require license review.",
+      "applicability": "FolioWeave baseline 843dcdb4798126bd9f04c006ac994943386138be; historical coverage: uncovered",
+      "limitations": [
+        "Read-only inspection only; builder-critic-quality NOT installed locally."
+      ]
+    },
+    {
+      "id": "FW-05-008",
+      "category": "05",
+      "title": "Single-User Local-Only Trust Boundary Without Application-Layer Encryption or Multi-User RBAC",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "FW05-008-S01",
+          "kind": "repository",
+          "title": "FolioWeave README.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/README.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "Phase A/A.5 feature scope, unsupported DOCX subset, single-user 127.0.0.1 limit, and untested InDesign compatibility."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        },
+        {
+          "sourceId": "FW05-008-S02",
+          "kind": "repository",
+          "title": "Local Data Protection Specification",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/security/local-data-protection.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "States applicationEncryptionAtRest is not-implemented; relies on OS-level volume encryption."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        },
+        {
+          "sourceId": "FW05-008-S03",
+          "kind": "repository",
+          "title": "MCP Services Security Note",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/security/mcp-services.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-audit-only",
+          "supports": [
+            "States MCP does not claim user authentication, tenant isolation, or RBAC."
+          ],
+          "limitations": [
+            "Read-only static inspection; no runtime test or native InDesign execution."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "FolioWeave binds strictly to 127.0.0.1 with no general API authentication, RBAC, tenant isolation, multi-process approval locking, or application-layer encryption at rest (applicationEncryptionAtRest: 'not-implemented').",
+          "sourceIds": [
+            "FW05-008-S01",
+            "FW05-008-S02",
+            "FW05-008-S03"
+          ],
+          "method": "read-only static source and historical doc inspection",
+          "scope": "src/server, src/server/local-backup.ts, docs/security/local-data-protection.md",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "FolioWeave binds strictly to 127.0.0.1 with no general API authentication, RBAC, tenant isolation, multi-process approval locking, or application-layer encryption at rest (applicationEncryptionAtRest: 'not-implemented').",
+      "inference": "Explicit architectural decision scoping v1 to a single-user local workstation backed by OS-level volume encryption (FileVault). Multi-person editorial teams cannot safely collaborate over a network or share portable backups on unencrypted storage without external controls.",
+      "proposedChangeOrAlternative": "Retain single-user loopback mode for v1 with explicit OS encryption reminders; design RBAC and envelope encryption only as a gated multi-user phase. (Alternatives: no-change-baseline, os-encryption-reminder-only, rbac-and-keychain-envelope-encryption)",
+      "benefit": "Addresses blind spot: Multi-person editorial teams cannot safely collaborate over a network or share portable backups on unencrypted storage without external controls.",
+      "cost": "Effort band L; read-only audit does not price engineering hours.",
+      "dependencies": [
+        "src/server/local-backup.ts",
+        "src/server/approval-store.ts"
+      ],
+      "risks": [
+        "Concurrent operators or unencrypted external backups expose unpublished manuscripts and break approval assumptions."
+      ],
+      "counterarguments": [
+        "Scope creep if implemented before core single-user LTR editorial workflows and native InDesign verification stabilize."
+      ],
+      "independentVerification": [
+        "Verify backup CLI documentation and UI notices accurately reflect OS-encryption dependency and single-user limits."
+      ],
+      "licensing": "No third-party binaries committed; any new dictionaries/fonts/libraries require license review.",
+      "applicability": "FolioWeave baseline 843dcdb4798126bd9f04c006ac994943386138be; historical coverage: explicitly-documented-limitation",
+      "limitations": [
+        "Read-only inspection only; builder-critic-quality NOT installed locally."
+      ]
+    }
+  ]
+}
