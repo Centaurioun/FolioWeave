@@ -1,0 +1,179 @@
+{
+  "receiptVersion": "1.0.0",
+  "role": "consumer",
+  "taskId": "FW-1.1.2",
+  "contractId": "C:FW-0.4.2>FW-1.1.2",
+  "contractVersion": 1,
+  "productBaselineSha": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
+  "canonicalizationAlgorithm": "folioweave-canonical-json-utf8-nfc-v1",
+  "digestAlgorithm": "sha256",
+  "schemaFingerprint": "86a1c8372beee339ff99e92e84245b12f0d9ccc1949ae2e1342078ceb85811bf",
+  "positiveControlBindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926",
+  "positiveControlOperationDigest": "5050b2c3ea508a2e6060e866d43bacc29442c574276265b0f8cf8d06bcf45506",
+  "positiveControlResolvedTargetDigest": "29a262bd1a788f7efcb0deeb5718a0ce07baeabc2950042196779a60af88752d",
+  "vectorDigests": [
+    {
+      "vectorId": "PC-01",
+      "predicate": "POSITIVE_CONTROL",
+      "expectedDecision": "ADMIT_PENDING_AUTHENTICATED_HOST",
+      "expectedErrorCode": null,
+      "bindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926"
+    },
+    {
+      "vectorId": "NC01a",
+      "predicate": "NC01",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_CONTRACT_IDENTITY_UNSUPPORTED",
+      "bindingDigest": "d1f81745312d99f724f613c672c7aad266337b15be37242f0115dbb4de54ce28"
+    },
+    {
+      "vectorId": "NC01b",
+      "predicate": "NC01",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_CONTRACT_IDENTITY_UNSUPPORTED",
+      "bindingDigest": "c737e4b7487d64756174eda3a89efa073f41dadd2d9e76fbf728cdf6000df648"
+    },
+    {
+      "vectorId": "NC02",
+      "predicate": "NC02",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_SCHEMA_FINGERPRINT_MISMATCH",
+      "bindingDigest": "e547133f57b9a1cbb8678e57ccf1bb901920d9a4042a03b29247faff5de2a4eb"
+    },
+    {
+      "vectorId": "NC03a",
+      "predicate": "NC03",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_SCHEMA_FIELD_VIOLATION",
+      "bindingDigest": null
+    },
+    {
+      "vectorId": "NC03b",
+      "predicate": "NC03",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_SCHEMA_FIELD_VIOLATION",
+      "bindingDigest": null
+    },
+    {
+      "vectorId": "NC04a",
+      "predicate": "NC04",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_BINDING_DIGEST_OR_CANONICALIZATION_FAILED",
+      "bindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926"
+    },
+    {
+      "vectorId": "NC04b",
+      "predicate": "NC04",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_BINDING_DIGEST_OR_CANONICALIZATION_FAILED",
+      "bindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926"
+    },
+    {
+      "vectorId": "NC05a",
+      "predicate": "NC05",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_UNAUTHENTICATED_OR_ACTOR_OVERRIDE",
+      "bindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926"
+    },
+    {
+      "vectorId": "NC05b",
+      "predicate": "NC05",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_UNAUTHENTICATED_OR_ACTOR_OVERRIDE",
+      "bindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926"
+    },
+    {
+      "vectorId": "NC06a",
+      "predicate": "NC06",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_STALE_SOURCE_OR_PLAN_IDENTITY",
+      "bindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926"
+    },
+    {
+      "vectorId": "NC06b",
+      "predicate": "NC06",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_STALE_SOURCE_OR_PLAN_IDENTITY",
+      "bindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926"
+    },
+    {
+      "vectorId": "NC07a",
+      "predicate": "NC07",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_TARGET_BINDING_OR_RESOLUTION_FAILED",
+      "bindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926"
+    },
+    {
+      "vectorId": "NC07b",
+      "predicate": "NC07",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_TARGET_BINDING_OR_RESOLUTION_FAILED",
+      "bindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926"
+    },
+    {
+      "vectorId": "NC08a",
+      "predicate": "NC08",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_APPROVAL_NOT_ACTIVE",
+      "bindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926"
+    },
+    {
+      "vectorId": "NC08b",
+      "predicate": "NC08",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_APPROVAL_NOT_ACTIVE",
+      "bindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926"
+    },
+    {
+      "vectorId": "NC08c",
+      "predicate": "NC08",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_APPROVAL_NOT_ACTIVE",
+      "bindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926"
+    },
+    {
+      "vectorId": "NC09",
+      "predicate": "NC09",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_IDEMPOTENCY_CONFLICT",
+      "bindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926"
+    },
+    {
+      "vectorId": "NC10a",
+      "predicate": "NC10",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_HOST_UNAUTHENTICATED_OR_RECONCILIATION_REQUIRED",
+      "bindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926"
+    },
+    {
+      "vectorId": "NC10b",
+      "predicate": "NC10",
+      "expectedDecision": "REJECT_FAIL_CLOSED",
+      "expectedErrorCode": "ERR_HOST_UNAUTHENTICATED_OR_RECONCILIATION_REQUIRED",
+      "bindingDigest": "ae055b73aef32ffc8717470becc90b7e39bbf9e132e469005bba603987764926"
+    }
+  ],
+  "acNativeDispositionsVerified": [
+    "AC-NATIVE-01",
+    "AC-NATIVE-02",
+    "AC-NATIVE-03",
+    "AC-NATIVE-04",
+    "AC-NATIVE-05"
+  ],
+  "negativePredicatesVerified": [
+    "NC01",
+    "NC02",
+    "NC03",
+    "NC04",
+    "NC05",
+    "NC06",
+    "NC07",
+    "NC08",
+    "NC09",
+    "NC10"
+  ],
+  "receiptMetadata": {
+    "validatedAt": "2026-12-23T19:16:00.000Z",
+    "excludedFromAllDigests": true
+  }
+}
