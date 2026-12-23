@@ -22,31 +22,54 @@ All AI coding agents working in FolioWeave must use Turkish (Türkiye Türkçesi
 ## 2. Module Boundaries
 
 - `packages/contracts/src/index.ts` — Versioned domain types (`schemaVersion: '1.0.0'`), Zod schemas, `EditOperation`, and `validateStoryTarget`.
-- `packages/idml-core/src/index.ts` — Deterministic IDML ZIP/XML inspector, `designmap.xml`, `Spreads/*`, `Stories/*`, `Resources/*` parser, active/orphan Story resolver, and thread cycle detector.
-- `packages/docx-core/src/index.ts` — Deterministic DOCX ZIP/XML parser preserving paragraph/table/footnote order (`sourceBlockId`) and generating loss-accounting reports.
-- `packages/issue-planner/src/index.ts` — Heuristic page range estimator (`heuristic-unmeasured`), `VersionedIssuePlan` validator, and `expectedVersion` concurrency guard.
-- `packages/renderer-contracts/src/index.ts` — `RendererAdapter` implementations (`DryRunStructuralRendererAdapter` and `AdobeInDesignUxpRendererAdapter`).
+- `packages/idml-core/src/index.ts` (with `src/composer/*`, `src/geometry.ts`, `src/geometry/*`, `src/structural-preview.ts`) — Deterministic IDML ZIP/XML inspector, `designmap.xml`, `Spreads/*`, `MasterSpreads/*`, `Stories/*`, `Resources/*` parser, active/orphan Story resolver, thread cycle detector, affine geometry extraction, approximate structural preview, and derivative IDML composer.
+- `packages/docx-core/src/index.ts` (with `src/compiler/*`, `src/content-ledger.ts`, `src/fidelity.ts`, `src/run-fidelity.ts`, `src/table-preparation.ts`, `src/note-preparation.ts`, `src/media-preparation.ts`, `src/reference-preparation.ts`) — Deterministic DOCX ZIP/XML parser and offline fidelity compiler preserving paragraph/table/footnote order (`sourceBlockId`), run/note/media/reference preparation, and loss-accounting reports.
+- `packages/issue-planner/src/index.ts` (with `src/article-classification.ts`, `src/budget-optimizer.ts`, `src/design-dna-adapter.ts`, `src/page-fit.ts`, `src/whole-issue-planner.ts`) — Heuristic page range estimator (`heuristic-unmeasured`), article classification, budget optimization, persistent section constraints, `VersionedIssuePlan` validator, and `expectedVersion` concurrency guard.
+- `packages/design-dna/src/index.ts` (`src/extractor/*`, `src/archetypes/*`, `src/eras/*`, `src/retrieval/*`, `src/planning-compat.ts`) — Source-backed Design DNA extractor, era lineage isolation, archetype library store, and offline-safe planning compatibility adapter (`isVerifiedRealProvenance` fails closed offline).
+- `packages/story-flow/src/index.ts` (`src/graph.ts`, `src/planning.ts`) — Read-only structural Story Flow graph analyzer and bounded hypothetical continuation planner.
+- `packages/renderer-contracts/src/index.ts` (with `src/native-audit.ts`, `src/native-inspection.ts`, `src/native-inspector-report-normalizer.ts`, `src/proof-attestation.ts`) — `RendererAdapter` implementations (`DryRunStructuralRendererAdapter` and `AdobeInDesignUxpRendererAdapter`), native inspection schema/normalizer, audit taxonomy, and proof attestation evaluator.
+- `packages/native-bridge/src/*` (`appleevent-runner.ts`, `target-resolver.ts`, `host-channel-protocol.ts`, `host-discovery-protocol.ts`, `durable-host-lock.ts`, `host-lock.ts`, `idml-indd-lineage.ts`, `indd-derivative-service.ts`, `pdf-proof-service.ts`, `story-placement-service.ts`, `native-publishing-engine.ts`, `recovery-engine.ts`, `pilot-preflight.ts`, `pilot-protocol.ts`, `preflight.ts`, `local-inspector.ts`, `mock-readonly.ts`, `synthetic-readiness-worker.ts`, `cleanup.ts`) — Gated AppleEvent/UXP host bridge contracts, synthetic readiness worker, single-writer host locks, IDML–INDD lineage, and crash-recovery engine (live Adobe InDesign execution remains gated/untested unless explicitly authorized).
 - `packages/ai-provider/src/index.ts` — Opt-in server-side `@google/genai` adapter. Never imported in client code; never called automatically on startup.
 - `packages/fixtures/src/index.ts` — Synthetic redistributable binary fixture builders for unit/integration tests and interactive parser verification.
-- `src/server/repository.ts` & `server.ts` — Ephemeral in-memory project repository and Express API routes.
-- `src/App.tsx` & `src/components/*` — Turkish editorial workbench UI.
+- `server.ts` & `src/server/repository.ts` — Loopback (`127.0.0.1`) Express API + Vite middleware and durable local project repository (`projects-v1`) under `FOLIOWEAVE_DATA_DIR` (`~/.local/share/folioweave` by default).
+- `src/server/local-pairing.ts` & `src/server/request-origin.ts` — Same-origin loopback guard and `FOLIOWEAVE_LOCAL_PAIRING_SECRET` local operator pairing.
+- `src/server/approval-store.ts` — Atomic `0600` local approval ledger (`approval-records-v1.json`) with TTL, revocation, scope-digest matching, and single-use consumption.
+- `src/server/artifact-store.ts` — Immutable `artifacts-v1` manifest and content-addressed source/derivative/report blob store with integrity auditing.
+- `src/server/native-job-store.ts` & `src/server/native-derivative-materializer.ts` — Authoritative `native-jobs-v1` snapshot, hash-chained journal, recovery-tail sidecars, and derivative materializer.
+- `src/server/native-channel-service.ts`, `src/server/native-channel-session.ts`, `src/server/native-discovery-session.ts`, `src/server/trusted-native-catalog.ts`, `src/server/strict-json-object.ts` — Gated native host channel/discovery sessions, strict JSON parser, and trusted source catalog checks.
+- `src/server/local-backup.ts` — Offline cold application backup/restore (`projects-v1`, `artifacts-v1`, `native-jobs-v1`) coordinated by an exclusive data-root lease.
+- `src/server/issue-composition-service.ts`, `src/server/issue-composition-qc.ts`, `src/server/production-output.ts`, `src/server/story-flow-service.ts`, `src/server/ai-consent.ts` — Multi-article IDML composition and structural QC, production delivery ZIP builder, Story Flow service, and volatile single-use minimized AI consent grants.
+- `src/server/mcp/server.ts` & `src/server/mcp/stdio.ts` — Optional read-only STDIO MCP facade (`list_projects`, `get_project_overview`) with `FOLIOWEAVE_DATA_DIR` preflight verification.
+- `src/App.tsx`, `src/hooks/useFolioWeaveWorkbench.ts`, `src/lib/api.ts`, & `src/components/*` — Turkish editorial workbench UI and workspace state controller.
+- `docs/INDEX.md` — Active contract/specification index vs. historical point-in-time reviews, plans, and roadmaps.
 
 ## 3. Commands
 
-```bash
-# Run development server (Express + Vite middleware on port 3000)
-npm run dev
+FolioWeave uses **`bun@1.4.0`** (`packageManager: "bun@1.4.0"`) with `bun.lock` as the authoritative lockfile:
 
-# Run deterministic unit & contract tests (IDML, DOCX, Issue Plan, Security)
-npm test
-# or directly:
+```bash
+# Install dependencies deterministically from bun.lock
+bun install --frozen-lockfile
+
+# Run development server (Express + Vite middleware on port 3000)
+bun run dev
+
+# Typecheck (tsc --noEmit)
+bun run lint
+
+# Run all discovered deterministic unit, contract & security tests (tsx scripts/run-unit-tests.ts)
+bun run test
+# or target a single test file directly:
 ./node_modules/.bin/tsx --test tests/core.test.ts
 
-# Typecheck
-npm run lint
+# Build production frontend bundle (vite build)
+bun run build
 
-# Build production frontend bundle
-npm run build
+# Run Playwright end-to-end tests (node tests/e2e/run.mjs)
+bun run e2e
+
+# Run optional read-only STDIO MCP server (tsx src/server/mcp/stdio.ts)
+bun run mcp:stdio
 ```
 
 ## 4. Local Research Source Boundary (Stage 0 and Future Stages)

@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -12,19 +12,16 @@ import {
   Layers,
   LayoutGrid,
   Settings,
-  Sparkles,
   Upload,
 } from 'lucide-react';
 import {
-  AIArticleProposal,
-  EditOperation,
-  IssueCompositionRequest,
-  IssuePlanArticleItem,
-  ProjectRecord,
-  VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
-import { api, HealthResponse, WorkspaceSnapshot } from './lib/api.ts';
-import type { DesignerWorkspaceSelection } from './components/DesignerContextSummary.tsx';
+  NAV_SECTIONS,
+  SYNTHETIC_FIXTURES,
+  TOP_NAV_LINKS,
+  buildProductionSteps,
+  useFolioWeaveWorkbench,
+  type NavSectionId,
+} from './hooks/useFolioWeaveWorkbench.ts';
 
 const IdmlInspectorView = lazy(() => import('./components/IdmlInspectorView.tsx').then((module) => ({ default: module.IdmlInspectorView })));
 const ManuscriptLibraryView = lazy(() => import('./components/ManuscriptLibraryView.tsx').then((module) => ({ default: module.ManuscriptLibraryView })));
@@ -35,359 +32,60 @@ const QualityControlView = lazy(() => import('./components/DesignDnaAndQualityVi
 const ExportView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.ExportView })));
 const SettingsView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.SettingsView })));
 
-type NavSectionId =
-  | 'kontrol-merkezi'
-  | 'dergi-arsivi'
-  | 'tasarim-dnasi'
-  | 'icerik-kutuphanesi'
-  | 'sayi-planlayici'
-  | 'mizanpaj-calisma-alani'
-  | 'kalite-kontrol'
-  | 'disa-aktarim'
-  | 'ayarlar';
-
-const NAV_ITEMS: Array<{
-  id: NavSectionId;
-  code: string;
-  label: string;
-  icon: React.ComponentType<{ className?: string }>;
-}> = [
-  { id: 'kontrol-merkezi', code: '01', label: 'Kontrol Merkezi', icon: LayoutGrid },
-  { id: 'dergi-arsivi', code: '02', label: 'Dergi Arşivi (IDML)', icon: FileArchive },
-  { id: 'tasarim-dnasi', code: '03', label: "Tasarım DNA'sı", icon: Compass },
-  { id: 'icerik-kutuphanesi', code: '04', label: 'İçerik Kütüphanesi (DOCX)', icon: FileText },
-  { id: 'sayi-planlayici', code: '05', label: 'Sayı Planlayıcı', icon: BookOpen },
-  { id: 'mizanpaj-calisma-alani', code: '06', label: 'Mizanpaj Çalışma Alanı', icon: Layers },
-  { id: 'kalite-kontrol', code: '07', label: 'Kalite Kontrol', icon: ClipboardCheck },
-  { id: 'disa-aktarim', code: '08', label: 'Dışa Aktarım', icon: Download },
-  { id: 'ayarlar', code: '09', label: 'Ayarlar', icon: Settings },
-];
-
-const SYNTHETIC_FIXTURES = [
-  {
-    key: 'two-stories.idml',
-    label: 'two-stories.idml (Aktif u310/u320 + Yetim uc29)',
-    desc: 'Yetim öykü (Self="uc29") tespiti ve aktif çerçeve çözümleme testi.',
-  },
-  {
-    key: 'threaded-story.idml',
-    label: 'threaded-story.idml (Zincirli 3 Çerçeve)',
-    desc: 'İki forma (spread) boyunca 3 TextFrame üzerinden akan tek öykü testi.',
-  },
-  {
-    key: 'broken-ref.idml',
-    label: 'broken-ref.idml (Kırık ParentStory & Zincir)',
-    desc: 'Mevcut olmayan ParentStory ve NextTextFrame hata yakalama testi.',
-  },
-  {
-    key: 'simple-article.docx',
-    label: 'simple-article.docx (Başlık + Altbaşlık + Alıntı)',
-    desc: 'Sıralı kaynak blok (block-1..block-8) ve semantik rol çıkarımı.',
-  },
-  {
-    key: 'plain-article.docx',
-    label: 'plain-article.docx (Düzenlenebilir metin denemesi)',
-    desc: 'Biçimlendirme run’ı veya desteklenmeyen OOXML nesnesi içermeyen çok paragraflı sentetik makale.',
-  },
-  {
-    key: 'complex-article.docx',
-    label: 'complex-article.docx (Söyleşi + Tablo + Dipnot)',
-    desc: 'Tablo, dipnot ve gömülü görsel içeren karmaşık DOCX kayıp muhasebesi.',
-  },
-  {
-    key: 'non-idml.zip',
-    label: 'non-idml.zip (Reddedilen Standart ZIP)',
-    desc: 'designmap.xml içermeyen sıradan bir ZIP arşivinin reddedilmesini doğrular.',
-  },
-  {
-    key: 'xxe-attack.idml',
-    label: 'xxe-attack.idml (Reddedilen XXE/DOCTYPE Saldırısı)',
-    desc: 'XML varlık genişletme (ENTITY/DOCTYPE) güvenlik engellemesini doğrular.',
-  },
-];
+const NAV_ICONS: Record<NavSectionId, React.ComponentType<{ className?: string }>> = {
+  'kontrol-merkezi': LayoutGrid,
+  'dergi-arsivi': FileArchive,
+  'tasarim-dnasi': Compass,
+  'icerik-kutuphanesi': FileText,
+  'sayi-planlayici': BookOpen,
+  'mizanpaj-calisma-alani': Layers,
+  'kalite-kontrol': ClipboardCheck,
+  'disa-aktarim': Download,
+  ayarlar: Settings,
+};
 
 export default function App() {
-  const [activeNav, setActiveNav] = useState<NavSectionId>('kontrol-merkezi');
-  const [hasUnsavedIssuePlanChanges, setHasUnsavedIssuePlanChanges] = useState(false);
-  const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [projects, setProjects] = useState<ProjectRecord[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<string>(() => {
-    try {
-      return window.localStorage.getItem('folioweave.activeProjectId') ?? '';
-    } catch {
-      return '';
-    }
-  });
-  const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
-  const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
-  const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
-  const [designerSelection, setDesignerSelection] = useState<DesignerWorkspaceSelection | null>(null);
-  const [aiProposals, setAiProposals] = useState<Record<string, AIArticleProposal>>({});
-
-  // UI states
-  const [isBusy, setIsBusy] = useState<boolean>(false);
-  const [statusBanner, setStatusBanner] = useState<{
-    type: 'success' | 'error' | 'info';
-    text: string;
-  } | null>(null);
-
-  const requestNavigation = (destination: NavSectionId) => {
-    if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges && destination !== activeNav) {
-      setStatusBanner({ type: 'info', text: 'Kaydedilmemiş sayı planı taslağı var. Taslağı kaydedin veya güncel planı yükleyip taslağı bırakın; diğer bölümlere geçiş bu sırada engellendi.' });
-      return;
-    }
-    setStatusBanner(null);
-    setActiveNav(destination);
-  };
-
-  // New project form state
-  const [showNewProjectForm, setShowNewProjectForm] = useState(false);
-  const [newProjName, setNewProjName] = useState('');
-  const [newPubTitle, setNewPubTitle] = useState('');
-  const [newIssn, setNewIssn] = useState('');
-
-  const refreshWorkspace = useCallback(async (projectId: string) => {
-    if (!projectId) {
-      try {
-        const [healthData, projList] = await Promise.all([api.getHealth(), api.listProjects()]);
-        setHealth(healthData);
-        setProjects(projList.projects);
-        setSnapshot(null);
-        const preferred = window.localStorage.getItem('folioweave.activeProjectId');
-        setSelectedProjectId((current) =>
-          projList.projects.some((project) => project.projectId === current)
-            ? current
-            : projList.projects.some((project) => project.projectId === preferred)
-              ? preferred!
-              : projList.projects[0]?.projectId ?? ''
-        );
-      } catch (err) {
-        setStatusBanner({ type: 'error', text: (err as Error).message });
-      }
-      return;
-    }
-    setIsBusy(true);
-    try {
-      const [healthData, projList] = await Promise.all([api.getHealth(), api.listProjects()]);
-      setHealth(healthData);
-      setProjects(projList.projects);
-      if (!projList.projects.some((project) => project.projectId === projectId)) {
-        setSnapshot(null);
-        setSelectedProjectId(projList.projects[0]?.projectId ?? '');
-        return;
-      }
-      const snap = await api.getProjectSnapshot(projectId);
-      setSnapshot(snap);
-    } catch (err) {
-      setStatusBanner({
-        type: 'error',
-        text: (err as Error).message,
-      });
-    } finally {
-      setIsBusy(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshWorkspace(selectedProjectId);
-  }, [refreshWorkspace, selectedProjectId]);
-
-  useEffect(() => {
-    if (!selectedProjectId) return;
-    try {
-      window.localStorage.setItem('folioweave.activeProjectId', selectedProjectId);
-    } catch {
-      // The application remains usable when browser storage is unavailable.
-    }
-  }, [selectedProjectId]);
-
-  const handleUploadFile = async (file: File) => {
-    setIsBusy(true);
-    setStatusBanner(null);
-    try {
-      const res = await api.uploadFile(selectedProjectId, file);
-      await refreshWorkspace(selectedProjectId);
-      setSelectedFileId(res.file.fileId);
-      if (res.article) {
-        setSelectedArticleId(res.article.articleId);
-      }
-      setStatusBanner({
-        type: res.file.status === 'unsupported' ? 'info' : 'success',
-        text: `"${res.file.originalName}" işlendi (${res.file.status}): ${res.file.statusMessage ?? ''}`,
-      });
-    } catch (err) {
-      await refreshWorkspace(selectedProjectId);
-      setStatusBanner({
-        type: 'error',
-        text: `Dosya Reddedildi: ${(err as Error).message}`,
-      });
-    } finally {
-      setIsBusy(false);
-    }
-  };
-
-  const handleLoadFixture = async (fixtureKey: string) => {
-    setIsBusy(true);
-    setStatusBanner(null);
-    try {
-      const res = await api.loadSyntheticFixture(selectedProjectId, fixtureKey);
-      await refreshWorkspace(selectedProjectId);
-      setSelectedFileId(res.file.fileId);
-      if (res.article) {
-        setSelectedArticleId(res.article.articleId);
-      }
-      setStatusBanner({
-        type: 'success',
-        text: `Sentetik test fikstürü "${fixtureKey}" gerçek sunucu ayrıştırıcısından geçirildi (SHA-256: ${res.file.sha256.slice(0, 10)}…).`,
-      });
-    } catch (err) {
-      await refreshWorkspace(selectedProjectId);
-      setStatusBanner({
-        type: 'error',
-        text: `Beklenen Güvenlik/Yapı Reddi (${fixtureKey}): ${(err as Error).message}`,
-      });
-    } finally {
-      setIsBusy(false);
-    }
-  };
-
-  const handleCreateProject = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newProjName.trim() || !newPubTitle.trim()) {
-      setStatusBanner({
-        type: 'error',
-        text: 'Yeni proje oluşturmak için Proje Adı ve Dergi/Yayın Adı alanları zorunludur.',
-      });
-      return;
-    }
-    setIsBusy(true);
-    try {
-      const res = await api.createProject({
-        name: newProjName,
-        publicationTitle: newPubTitle,
-        issnOrCode: newIssn,
-      });
-      setNewProjName('');
-      setNewPubTitle('');
-      setNewIssn('');
-      setShowNewProjectForm(false);
-      setSelectedProjectId(res.project.projectId);
-      setStatusBanner({
-        type: 'success',
-        text: `"${res.project.name}" oluşturuldu (Örnek veriden bağımsız temiz çalışma alanı).`,
-      });
-    } catch (err) {
-      setStatusBanner({
-        type: 'error',
-        text: (err as Error).message,
-      });
-    } finally {
-      setIsBusy(false);
-    }
-  };
-
-  const handleSaveIssuePlan = async (
-    planId: string,
-    payload: {
-      expectedVersion: number;
-      issueTitle: string;
-      issueNumber: string;
-      targetPageBudget: number;
-      status: VersionedIssuePlan['status'];
-      articles: IssuePlanArticleItem[];
-      sectionConstraints?: VersionedIssuePlan['sectionConstraints'];
-    }
-  ) => {
-    const res = await api.updateIssuePlan(planId, payload);
-    setStatusBanner(null);
-    await refreshWorkspace(selectedProjectId);
-    return { warnings: res.warnings, plan: res.plan };
-  };
-
-  const handleComposeIssue = async (input: IssueCompositionRequest) => {
-    if (!snapshot || snapshot.project.isSampleData) throw new Error('Gerçek bir yayın projesi seçilmelidir; örnek proje salt okunurdur.');
-    const plan = activeIssuePlan;
-    const layout = snapshot.files.find((file) => file.fileId === input.idmlSourceFileId && file.kind === 'idml');
-    if (!plan || plan.projectId !== selectedProjectId || plan.planId !== input.planId || plan.version !== input.planVersion || input.projectId !== selectedProjectId || !layout || layout.sha256 !== input.idmlSourceSha256) {
-      throw new Error('Proje, kaynak IDML veya sayı planı onaylanan tekliften sonra değişti.');
-    }
-    for (const item of input.articles) {
-      const article = snapshot.articles.find((candidate) => candidate.articleId === item.articleId);
-      const docx = snapshot.files.find((file) => file.fileId === item.docxFileId && file.kind === 'docx');
-      if (!article || !docx || article.sourceFileId !== item.docxFileId || article.sourceSha256 !== item.docxSha256 || docx.sha256 !== item.docxSha256) {
-        throw new Error(`Makale ${item.articleId} kaynağı onaylanan tekliften sonra değişti.`);
-      }
-    }
-    const result = await api.composeIdml(input);
-    await refreshWorkspace(selectedProjectId);
-    return result;
-  };
-
-  const handleValidateOperation = async (payload: {
-    fileId: string;
-    operation: EditOperation;
-  }) => {
-    return api.validateEditOperation(payload);
-  };
-
-  const openDesignerSelection = (target: DesignerWorkspaceSelection) => {
-    if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
-      setStatusBanner({ type: 'info', text: 'Kaydedilmemiş sayı planı taslağı varken Story Flow ve mizanpaj incelemesine geçilemez.' });
-      return;
-    }
-    if (!snapshot) return;
-    const file = snapshot.files.find((candidate) => candidate.fileId === target.fileId && candidate.kind === 'idml');
-    const report = snapshot.idmlReports[target.fileId];
-    if (!file || !report) return;
-    const frame = target.frameId ? [...report.textFrames, ...report.imageFrames].find((candidate) => candidate.frameId === target.frameId) : undefined;
-    const spread = target.spreadId ? report.spreads.find((candidate) => candidate.spreadId === target.spreadId) : undefined;
-    if (target.frameId && (!frame || !report.spreads.some((candidate) => candidate.spreadId === frame.spreadId))) return;
-    if (target.spreadId && !spread && !frame) return;
-    const story = target.storyId ? report.stories.find((candidate) => candidate.storyId === target.storyId) : undefined;
-    const article = target.articleId ? snapshot.articles.find((candidate) => candidate.articleId === target.articleId) : undefined;
-    const targetStoryMatches = !frame || ('parentStoryId' in frame && frame.parentStoryId === story?.storyId);
-    const safeStoryId = targetStoryMatches && story?.isActive && story.storyContext === 'document-active' && story.editSafety === 'safe-editable' ? story.storyId : undefined;
-    const matchingSpreadId = frame?.spreadId ?? spread?.spreadId;
-    setDesignerSelection({ fileId: file.fileId, ...(matchingSpreadId ? { spreadId: matchingSpreadId } : {}), ...(frame ? { frameId: frame.frameId } : {}), ...(safeStoryId ? { storyId: safeStoryId } : {}), ...(article ? { articleId: article.articleId } : {}) });
-    if (article) setSelectedArticleId(article.articleId);
-    setSelectedFileId(file.fileId);
-    requestNavigation('mizanpaj-calisma-alani');
-  };
-
-  const handleRequestAISuggestion = async (articleId: string) => {
-    setIsBusy(true);
-    setStatusBanner(null);
-    try {
-      const { grant } = await api.consentToAISuggestion({ projectId: selectedProjectId, articleId });
-      const res = await api.suggestArticleWithAI({
-        projectId: selectedProjectId,
-        articleId,
-        grant,
-      });
-      setAiProposals((prev) => ({
-        ...prev,
-        [articleId]: res.proposal,
-      }));
-      setStatusBanner({
-        type: 'success',
-        text: `Gemini (${health?.aiProvider.configuredModel}) makale için mizanpaj arketipi önerisini üretti.`,
-      });
-    } catch (err) {
-      if ((err as Error).message === 'AI_CONSENT_CANCELLED') {
-        setStatusBanner({ type: 'info', text: 'Gemini isteği iptal edildi; hiçbir makale verisi gönderilmedi.' });
-        setIsBusy(false);
-        return;
-      }
-      setStatusBanner({
-        type: 'info',
-        text: (err as Error).message,
-      });
-    } finally {
-      setIsBusy(false);
-    }
-  };
-
-  const activeIssuePlan = snapshot?.issuePlans[0] ?? null;
+  const {
+    activeNav,
+    setHasUnsavedIssuePlanChanges,
+    health,
+    projects,
+    selectedProjectId,
+    snapshot,
+    selectedFileId,
+    setSelectedFileId,
+    selectedArticleId,
+    setSelectedArticleId,
+    designerSelection,
+    setDesignerSelection,
+    aiProposals,
+    isBusy,
+    statusBanner,
+    clearStatusBanner,
+    showNewProjectForm,
+    setShowNewProjectForm,
+    newProjName,
+    setNewProjName,
+    newPubTitle,
+    setNewPubTitle,
+    newIssn,
+    setNewIssn,
+    activeIssuePlan,
+    requestNavigation,
+    selectProject,
+    openNewProjectPanel,
+    handleUploadFile,
+    handleLoadFixture,
+    handleCreateProject,
+    handleSaveIssuePlan,
+    handleComposeIssue,
+    handleValidateOperation,
+    openDesignerSelection,
+    handleRequestAISuggestion,
+    runRenderJob,
+    generateProductionOutput,
+    loadJobHistory,
+  } = useFolioWeaveWorkbench();
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F7F4EE] text-[#1C1917]">
@@ -416,67 +114,25 @@ export default function App() {
           aria-label="Üst Hızlı Gezinme"
           className="hidden 2xl:flex items-center gap-6 text-xs font-medium text-[#57534E]"
         >
-          <button
-            type="button"
-            onClick={() => requestNavigation('kontrol-merkezi')}
-            className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
-              activeNav === 'kontrol-merkezi' ? 'text-[#9A3412] underline underline-offset-4' : ''
-            }`}
-          >
-            Kontrol Merkezi
-          </button>
-          <button
-            type="button"
-            onClick={() => requestNavigation('dergi-arsivi')}
-            className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
-              activeNav === 'dergi-arsivi' ? 'text-[#9A3412] underline underline-offset-4' : ''
-            }`}
-          >
-            Dergi Arşivi
-          </button>
-          <button
-            type="button"
-            onClick={() => requestNavigation('icerik-kutuphanesi')}
-            className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
-              activeNav === 'icerik-kutuphanesi' ? 'text-[#9A3412] underline underline-offset-4' : ''
-            }`}
-          >
-            İçerik Kütüphanesi
-          </button>
-          <button
-            type="button"
-            onClick={() => requestNavigation('sayi-planlayici')}
-            className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
-              activeNav === 'sayi-planlayici' ? 'text-[#9A3412] underline underline-offset-4' : ''
-            }`}
-          >
-            Sayı Planlayıcı
-          </button>
-          <button
-            type="button"
-            onClick={() => requestNavigation('mizanpaj-calisma-alani')}
-            className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
-              activeNav === 'mizanpaj-calisma-alani'
-                ? 'text-[#9A3412] underline underline-offset-4'
-                : ''
-            }`}
-          >
-            Mizanpaj Alanı
-          </button>
+          {TOP_NAV_LINKS.map((link) => (
+            <button
+              key={link.id}
+              type="button"
+              onClick={() => requestNavigation(link.id)}
+              className={`hover:text-[#1C1917] transition-colors whitespace-nowrap shrink-0 ${
+                activeNav === link.id ? 'text-[#9A3412] underline underline-offset-4' : ''
+              }`}
+            >
+              {link.label}
+            </button>
+          ))}
         </nav>
 
         {/* Zone 3: 1 primary action */}
         <div className="flex items-center shrink-0">
           <button
             type="button"
-            onClick={() => {
-              if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
-                requestNavigation('kontrol-merkezi');
-                return;
-              }
-              requestNavigation('kontrol-merkezi');
-              setShowNewProjectForm((v) => !v);
-            }}
+            onClick={() => openNewProjectPanel('toggle')}
             className="px-3.5 py-1.5 text-xs font-medium text-white bg-[#1C1917] hover:bg-[#292524] rounded-md transition-colors whitespace-nowrap shrink-0"
           >
             Yeni Yayın Projesi
@@ -501,11 +157,7 @@ export default function App() {
                 id="active-project-select"
                 value={selectedProjectId}
                 onChange={(e) => {
-                  if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
-                    setStatusBanner({ type: 'info', text: 'Kaydedilmemiş sayı planı taslağı var. Proje değiştirmeden önce taslağı kaydedin veya güncel planı yükleyip taslağı bırakın.' });
-                    return;
-                  }
-                  setSelectedProjectId(e.target.value);
+                  selectProject(e.target.value);
                 }}
                 className="w-full px-2.5 py-2 text-xs font-medium bg-white border border-[#D6CEBE] rounded-md text-[#1C1917] focus:outline-none focus:border-[#9A3412]"
               >
@@ -524,8 +176,8 @@ export default function App() {
 
             {/* 9 Editorial Navigation Items */}
             <nav aria-label="Ana Çalışma Alanı Bölümleri" className="-mx-4 flex gap-1.5 overflow-x-auto px-4 pb-2 lg:mx-0 lg:flex-col lg:overflow-visible lg:px-0 lg:pb-0">
-              {NAV_ITEMS.map((item) => {
-                const Icon = item.icon;
+              {NAV_SECTIONS.map((item) => {
+                const Icon = NAV_ICONS[item.id];
                 const isActive = activeNav === item.id;
                 return (
                   <button
@@ -572,14 +224,7 @@ export default function App() {
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
-                    requestNavigation('kontrol-merkezi');
-                    return;
-                  }
-                  requestNavigation('kontrol-merkezi');
-                  setShowNewProjectForm(true);
-                }}
+                onClick={() => openNewProjectPanel('open')}
                 className="px-3 py-1.5 text-xs font-medium text-[#92400E] border border-[#D97706] bg-white hover:bg-[#FEF3C7] rounded whitespace-nowrap shrink-0"
               >
                 Temiz Proje Oluştur
@@ -610,7 +255,7 @@ export default function App() {
               </div>
               <button
                 type="button"
-                onClick={() => setStatusBanner(null)}
+                onClick={clearStatusBanner}
                 className="text-xs underline whitespace-nowrap shrink-0"
               >
                 Kapat
@@ -733,32 +378,7 @@ export default function App() {
 
               {/* Connected production path: each step opens the existing working section. */}
               <section aria-label="Sayı üretim akışı" className="grid grid-cols-2 xl:grid-cols-4 gap-3">
-                {[
-                  {
-                    label: '1 · Kaynakları içe aktar',
-                    detail: `${snapshot.files.filter((file) => file.kind === 'idml').length} IDML · ${snapshot.articles.length} DOCX`,
-                    section: 'dergi-arsivi' as NavSectionId,
-                    ready: snapshot.files.length > 0,
-                  },
-                  {
-                    label: '2 · Yapıyı ve içeriği incele',
-                    detail: `${Object.keys(snapshot.idmlReports).length} mizanpaj raporu · ${snapshot.articles.length} yazma`,
-                    section: 'tasarim-dnasi' as NavSectionId,
-                    ready: Object.keys(snapshot.idmlReports).length > 0 && snapshot.articles.length > 0,
-                  },
-                  {
-                    label: '3 · Sayıyı planla ve bağla',
-                    detail: `${activeIssuePlan?.articles.length ?? 0} makale · v${activeIssuePlan?.version ?? '—'}`,
-                    section: 'sayi-planlayici' as NavSectionId,
-                    ready: Boolean(activeIssuePlan?.articles.length),
-                  },
-                  {
-                    label: '4 · Kontrol et ve çıktı al',
-                    detail: activeIssuePlan?.status ?? 'Plan oluşturulmadı',
-                    section: 'disa-aktarim' as NavSectionId,
-                    ready: Boolean(activeIssuePlan?.articles.length),
-                  },
-                ].map((step) => (
+                {buildProductionSteps(snapshot, activeIssuePlan).map((step) => (
                   <button
                     key={step.label}
                     type="button"
@@ -1003,25 +623,9 @@ export default function App() {
               plan={activeIssuePlan}
               idmlReports={snapshot.idmlReports}
               files={snapshot.files}
-              onRunRenderJob={(adapterId, sourceFileId, idempotencyKey) =>
-                api.runRenderJob({
-                  adapterId,
-                  projectId: selectedProjectId,
-                  issuePlanId: activeIssuePlan?.planId ?? 'plan-demo-01',
-                  sourceFileId,
-                  idempotencyKey,
-                })
-              }
-              onGenerateProductionOutput={(layoutFileId, idempotencyKey) => {
-                if (!activeIssuePlan) return Promise.reject(new Error('Aktif sayı planı bulunamadı.'));
-                return api.generateProductionOutput({
-                  projectId: selectedProjectId,
-                  planId: activeIssuePlan.planId,
-                  layoutFileId,
-                  idempotencyKey,
-                });
-              }}
-              onLoadJobHistory={async (projectId) => (await api.listRenderJobs(projectId)).jobs}
+              onRunRenderJob={runRenderJob}
+              onGenerateProductionOutput={generateProductionOutput}
+              onLoadJobHistory={loadJobHistory}
               isBusy={isBusy}
             /></Suspense>
           )}
