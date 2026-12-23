@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import type { SemanticDocumentContext } from '../../packages/contracts/src/index.ts';
 import type { AppleEventScriptRunner } from '../../packages/native-bridge/src/appleevent-runner.ts';
 import {
-  ensureSafePublishingDirectory,
+  assertApprovedPdfExportPreset,
   executeNativePublishingPipeline,
   type AdmissionClaimBinding,
   type AdmissionClaimVerifier,
@@ -197,10 +197,13 @@ export async function runNativePublishingCli(
     throw new Error('ONAY_GEREKLI: --story <id> is required.');
   }
 
+  const approvedPdfExportPreset = assertApprovedPdfExportPreset(args.preset);
+
   const workspaceRoot = options?.workspaceRoot ?? process.cwd();
   const runId = args.runId ?? `publish-${Date.now().toString(16)}`;
-  const runDir = await ensureSafePublishingDirectory(workspaceRoot, args.outputDir, runId);
 
+  // Delegate directory creation to executeNativePublishingPipeline so zero filesystem
+  // side effects occur if approval, admission claim, or preset policy verification fails.
   const receipt = await executeNativePublishingPipeline({
     jobId,
     docxPath,
@@ -213,15 +216,16 @@ export async function runNativePublishingCli(
     admissionClaim,
     options: {
       workspaceRoot,
-      outputDir: runDir,
+      outputDir: args.outputDir,
       runId,
       runner: options?.runner,
-      pdfExportPreset: args.preset ?? '[High Quality Print]',
+      pdfExportPreset: approvedPdfExportPreset,
       admissionClaimVerifier,
       verifyReopen: options?.verifyReopen,
     },
   });
 
+  const runDir = receipt.runDir;
   const manifestPath = path.join(runDir, 'manifest.json');
   const manifestContent = JSON.stringify(
     {

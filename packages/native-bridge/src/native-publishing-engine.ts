@@ -114,6 +114,25 @@ export interface NativePublishingRequest {
 }
 
 export const MAX_APPROVAL_LIFETIME_MS = 15 * 60_000;
+export const DEFAULT_PDF_EXPORT_PRESET = '[High Quality Print]';
+export const APPROVED_PDF_EXPORT_PRESETS: readonly string[] = Object.freeze([
+  '[High Quality Print]',
+  '[Press Quality]',
+  '[PDF/X-4:2008]',
+  '[PDF/X-1a:2001]',
+]);
+const APPROVED_PDF_EXPORT_PRESET_SET = new Set<string>(APPROVED_PDF_EXPORT_PRESETS);
+
+export function assertApprovedPdfExportPreset(preset: string | undefined): string {
+  const effective = preset ?? DEFAULT_PDF_EXPORT_PRESET;
+  if (typeof effective !== 'string' || !APPROVED_PDF_EXPORT_PRESET_SET.has(effective)) {
+    throw new Error(
+      `ERR_PDF_EXPORT_PRESET_UNAPPROVED: "${String(effective)}" is not in the approved PDF export preset allowlist`,
+    );
+  }
+  return effective;
+}
+
 const SAFE_RUN_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export interface NativePublishingApproval {
@@ -128,6 +147,7 @@ export interface NativePublishingApproval {
   readonly expectedVersion: number;
   readonly planVersion: number;
   readonly outputScope: string;
+  readonly pdfExportPreset?: string;
   readonly approvedAt: string;
   readonly expiresAt: string;
   readonly signature: string;
@@ -146,6 +166,7 @@ function approvalScope(approval: Omit<NativePublishingApproval, 'signature'>): s
     expectedVersion: approval.expectedVersion,
     planVersion: approval.planVersion,
     outputScope: approval.outputScope,
+    ...(approval.pdfExportPreset !== undefined ? { pdfExportPreset: approval.pdfExportPreset } : {}),
     approvedAt: approval.approvedAt,
     expiresAt: approval.expiresAt,
   });
@@ -157,6 +178,7 @@ function verifyNativePublishingApproval(
   sourceDocxSha256: string,
   templateInddSha256: string | null,
   outputScope: string,
+  approvedPdfExportPreset: string,
 ): boolean {
   const key = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
   if (!key || !approval) return false;
@@ -173,7 +195,8 @@ function verifyNativePublishingApproval(
     approval.targetStoryId !== request.targetStoryId ||
     approval.expectedVersion !== request.expectedVersion ||
     approval.planVersion !== request.currentPlanVersion ||
-    approval.outputScope !== outputScope
+    approval.outputScope !== outputScope ||
+    (approval.pdfExportPreset ?? DEFAULT_PDF_EXPORT_PRESET) !== approvedPdfExportPreset
   ) {
     return false;
   }
@@ -542,6 +565,7 @@ export async function executeNativePublishingPipeline(
   if (!request.approval) {
     throw new Error('ONAY_GEREKLI: missing, unverifiable, expired, or scope-mismatched native publishing approval');
   }
+  const approvedPdfExportPreset = assertApprovedPdfExportPreset(request.options?.pdfExportPreset);
   const startTotalMs = performance.now();
   const workspaceRoot = await realpath(path.resolve(request.options?.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT));
   const runId = request.options?.runId ?? `pub-${Date.now().toString(16)}-${randomUUID().slice(0, 8)}`;
@@ -560,7 +584,7 @@ export async function executeNativePublishingPipeline(
   }
   const templateInddSha256 = templateStatBefore ? templateStatBefore.sha256 : null;
 
-  if (!verifyNativePublishingApproval(request.approval, request, docxStat.sha256, templateInddSha256, expectedOutputScope)) {
+  if (!verifyNativePublishingApproval(request.approval, request, docxStat.sha256, templateInddSha256, expectedOutputScope, approvedPdfExportPreset)) {
     throw new Error('ONAY_GEREKLI: missing, unverifiable, expired, or scope-mismatched native publishing approval');
   }
 
@@ -839,7 +863,7 @@ export async function executeNativePublishingPipeline(
           },
           destinationPdfPath,
           allowedFolder: runDir,
-          pdfExportPreset: request.options?.pdfExportPreset ?? '[High Quality Print]',
+          pdfExportPreset: approvedPdfExportPreset,
           jobId: request.jobId,
           sourceSha256: docxStat.sha256,
           derivativeSha256: derivativeReceipt.derivativeSha256,
