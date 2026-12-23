@@ -1,0 +1,90 @@
+{
+  "qualification": "FW-0.4.2",
+  "baseline": {
+    "commit": "843dcdb4798126bd9f04c006ac994943386138be",
+    "tree": "7ed4b1e2d476e771062e96b17f4266901d6f7252"
+  },
+  "proposal": {
+    "commit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "catalog_blob": "4b3198db82134bd52ecb6a82852c67a923fc024d"
+  },
+  "rows": [
+    {
+      "contract_id": "C:FW-0.4.2>FW-5.3.1",
+      "version": "NativeArtifactMetadata schemaVersion 1; artifact-manifest schemaVersion 1",
+      "producer": ["src/server/artifact-store.ts: LocalArtifactStore.putSource/putDerivative/putReport", "src/server/issue-composition-service.ts: ensureSourceArtifact/getOrPutArtifact"],
+      "consumer": ["LocalArtifactStore.load/list/read", "packages/native-bridge/src/target-resolver.ts: resolveNativeTarget", "composition records"],
+      "schema_authority": "packages/contracts/src/index.ts:1223-1257 NativeArtifactMetadataSchema; artifact-store.ts:8-10 defines the persisted manifest envelope",
+      "fields_and_invariants": ["schemaVersion=1", "artifactId/kind/sha256/size/createdAt/projectId", "optional sourceArtifactId/jobId/validationStatus/cleanupState/materializations", "lowercase 64-hex digest", "project/source/job identity is checked at store and consumer boundaries", "new writes cannot claim native-app-verified"],
+      "validation_and_persistence": "Zod validates metadata and manifest on read/write; bytes are hashed and verified; manifest persistence uses atomic replacement and fail-closed recovery handling (artifact-store.ts:213-331).",
+      "compatibility_and_migration": "Strict v1 metadata and manifest. Legacy optional cleanup/materialization fields remain parseable; no version migration mechanism was found. Unknown schema versions reject.",
+      "failure_behavior": "Reject invalid metadata, digest/size mismatch, unsafe identity, corrupt manifest and ambiguous persistence; store may require reconciliation after ambiguous post-rename failure.",
+      "existing_tests": ["tests/artifact-store.test.ts", "tests/artifact-manifest-recovery.test.ts", "tests/artifact-cleanup-safety.test.ts", "tests/artifact-proof-classification.test.ts", "tests/native-targeting.test.ts"],
+      "gap_and_disposition": "The schema includes kind=proof, but LocalArtifactStore objectPath/put supports source, derivative and report only. Disposition: record as unsupported by this persistence API; do not imply proof objects can be stored there. No migration is evidenced."
+    },
+    {
+      "contract_id": "C:FW-5.1.1>FW-5.3.1",
+      "version": "editable-idml-structural-qc payload schemaVersion 1.0.0; NativeAuditReport and NativeProofAttestation schemaVersion 1.0.0",
+      "producer": ["src/server/issue-composition-service.ts: buildQc emits editable-idml-structural-qc JSON", "NativeAuditReport producer not located in baseline"],
+      "consumer": ["LocalArtifactStore persists report bytes", "packages/renderer-contracts/src/proof-attestation.ts validates NativeAuditReport and proof attestation"],
+      "schema_authority": "The QC report is currently an inline object in issue-composition-service.ts:378-386, not a shared Zod schema. NativeAuditReportSchema is packages/renderer-contracts/src/native-audit.ts:173-229; NativeProofAttestationSchema is proof-attestation.ts:22-45.",
+      "fields_and_invariants": ["QC report identifies kind/version, request/project/plan, source and derivative digest, structural report, and explicitly unmeasured/unverified native state", "Native audit binds source and derivative IDs/hashes, required check categories, evidence identity, unique checks and reviewer/output hash", "proof classification and promotion are gated by host/artifact/audit/reviewer verifiers"],
+      "validation_and_persistence": "Artifact storage validates metadata and bytes, not the JSON payload's QC shape. Audit/proof schemas validate runtime values when those APIs are called; no stored audit producer/consumer path was found.",
+      "compatibility_and_migration": "Native audit/proof schemas use literal 1.0.0 and strict validation. QC JSON labels itself 1.0.0 but has no dedicated shared validator or migration path found.",
+      "failure_behavior": "Audit/proof evaluation fails closed on invalid shape or untrusted evidence. Stored QC report payload can be byte-integrity checked as an artifact, but shape validation at storage/consumer boundary is not evidenced.",
+      "existing_tests": ["tests/native-audit-contract.test.ts", "tests/native-proof-attestation.test.ts", "tests/artifact-proof-classification.test.ts", "tests/artifact-store.test.ts"],
+      "gap_and_disposition": "Do not treat inline QC object or inferred TypeScript types as runtime schema validation. Record missing persisted-QC validator and missing first-party NativeAuditReport producer as open integration gaps."
+    },
+    {
+      "contract_id": "C:FW-0.4.2>FW-1.1.2",
+      "version": "approval file schemaVersion 1; NativeJobRecord/NativeJobEvent schemaVersion 1; IDML/INDD lineage record schemaVersion 1",
+      "producer": ["LocalApprovalStore.create/consume API in src/server/approval-store.ts", "NativeJobStore creates/transitions NativeJobRecord and NativeJobEvent"],
+      "consumer": ["NativeJobStore lineage attachment verifies consumed approval binding", "packages/native-bridge/src/target-resolver.ts binds artifacts, plan and native target evidence"],
+      "schema_authority": "ApprovalScope/ApprovalRecord are TypeScript interfaces plus hand-written validators in approval-store.ts:6-130; persisted envelope is checked at :301 onward. NativeJobRecordSchema/EventSchema and lineage Zod schemas are packages/contracts/src/index.ts:1111-1221.",
+      "fields_and_invariants": ["approval binds project/document/source hash/fingerprint/operation digest/plan/version/capabilities and optional lineage scope digest", "approval verification binds actor, exact scope, expiry, revocation and single-use consumption", "job binds project/idempotency/request/mode/document/source/plan/approval and versioned state", "lineage and target evidence bind exact output path/document, source/derivative and approval digests"],
+      "validation_and_persistence": "Approval store performs hand-written runtime validation and atomic snapshot persistence; job store validates Zod schemas and appends versioned journal events with replay/torn-tail checks.",
+      "compatibility_and_migration": "Approval envelope and job/event/lineage use v1. No migration mechanism found; unsupported versions fail closed. ApprovalScope itself has no schemaVersion field.",
+      "failure_behavior": "Invalid scope, actor/scope mismatch, expiry/replay or persistence uncertainty rejects; job journal corruption, stale head or invalid transition fails closed.",
+      "existing_tests": ["tests/server-approval.test.ts", "tests/approval-gates.test.ts", "tests/native-job-contracts.test.ts", "tests/native-job-store.test.ts", "tests/idml-indd-lineage-contract.test.ts", "tests/idml-indd-lineage-approval.test.ts", "tests/idml-indd-lineage-journal.test.ts", "tests/native-targeting.test.ts"],
+      "gap_and_disposition": "No production caller of LocalApprovalStore.create/consume was located under src in the pinned baseline; consumer-level tests do not prove an end-to-end pairing/human-approval flow. Keep FW-1.1.1 identity prerequisites explicit."
+    },
+    {
+      "contract_id": "C:FW-0.4.2>FW-5.1.1",
+      "version": "NativeAuditReport schemaVersion 1.0.0; NATIVE_AUDIT_REQUIRED_CHECKS and severity enum at baseline",
+      "producer": ["No persisted QC taxonomy producer contract beyond inline structural QC payload was located"],
+      "consumer": ["NativeAuditReportSchema and evaluateNativeAuditReport", "NativeProofAttestationSchema/evaluateProofAttestation"],
+      "schema_authority": "packages/renderer-contracts/src/native-audit.ts:6-8,64-83,173-229",
+      "fields_and_invariants": ["fixed required check category set", "check ID/category uniqueness", "severity info|warning|major|critical", "complete evidence identities and reviewer output hash binding"],
+      "validation_and_persistence": "Zod runtime schema and evaluator exist; persisted QC taxonomy consumption was not located.",
+      "compatibility_and_migration": "Audit schema is strict and literal version 1.0.0; no migration path found.",
+      "failure_behavior": "Malformed, contradictory or untrusted evidence does not produce a trusted preflight disposition.",
+      "existing_tests": ["tests/native-audit-contract.test.ts", "tests/native-proof-attestation.test.ts"],
+      "gap_and_disposition": "Treat as FW-5.1.1 consumer dependency and taxonomy evidence; do not claim visual/print or native execution coverage from structural QC."
+    }
+  ],
+  "catalog_dependencies": {
+    "catalog_ref": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "all_direct_contract_edges": [
+      { "contract_id": "C:FW-0.4.2>FW-0.8.1", "status": "NOT_QUALIFIED", "reason": "Outside this package's four prioritized contract groups; no fixture or complete producer-consumer receipt is claimed." },
+      { "contract_id": "C:FW-0.4.2>FW-1.1.1", "status": "NOT_QUALIFIED", "reason": "FW-1.1.1 preflight remains active; approval authority evidence is scoped to the FW-1.1.2 matrix row and does not complete this edge." },
+      { "contract_id": "C:FW-0.4.2>FW-1.1.2", "status": "PARTIALLY_QUALIFIED", "reason": "Static approval/job/lineage inventory and synthetic target project-mismatch fixture; complete approval-to-execution producer/consumer chain remains unproven." },
+      { "contract_id": "C:FW-0.4.2>FW-1.2.1", "status": "NOT_QUALIFIED", "reason": "Bounded runner preflight contract not inventoried or executed here." },
+      { "contract_id": "C:FW-0.4.2>FW-1.2.2", "status": "NOT_QUALIFIED", "reason": "Runner contract and synthetic timeout/path cases not inventoried or executed here." },
+      { "contract_id": "C:FW-0.4.2>FW-1.3.1", "status": "NOT_QUALIFIED", "reason": "Approval consumption preflight contract not inventoried here." },
+      { "contract_id": "C:FW-0.4.2>FW-1.3.2", "status": "NOT_QUALIFIED", "reason": "Approval consumption lifecycle contract and regression fixtures not inventoried or executed here." },
+      { "contract_id": "C:FW-0.4.2>FW-2.1.1", "status": "NOT_QUALIFIED", "reason": "Manuscript preservation contract is outside the prioritized native artifact and approval groups." },
+      { "contract_id": "C:FW-0.4.2>FW-3.1.1", "status": "NOT_QUALIFIED", "reason": "Corpus consent preflight contract not inventoried here." },
+      { "contract_id": "C:FW-0.4.2>FW-3.1.2", "status": "NOT_QUALIFIED", "reason": "Corpus consent and lineage contract not inventoried or executed here." },
+      { "contract_id": "C:FW-0.4.2>FW-3.3.1", "status": "NOT_QUALIFIED", "reason": "Style constraints contract is outside this qualification scope." },
+      { "contract_id": "C:FW-0.4.2>FW-4.1.1", "status": "NOT_QUALIFIED", "reason": "Canonical layout preflight contract not inventoried here." },
+      { "contract_id": "C:FW-0.4.2>FW-4.1.2", "status": "NOT_QUALIFIED", "reason": "Canonical layout model contract is outside the prioritized native artifact and approval groups." },
+      { "contract_id": "C:FW-0.4.2>FW-5.1.1", "status": "STATICALLY_INSPECTED", "reason": "Structural QC and native audit/proof surfaces inventoried; no QC semantic or persisted audit producer fixture ran." },
+      { "contract_id": "C:FW-0.4.2>FW-5.3.1", "status": "PARTIALLY_QUALIFIED", "reason": "Metadata schema and source-artifact LocalArtifactStore round trip executed; manifest audit, report-object audit and orphan policy are not covered by this harness." },
+      { "contract_id": "C:FW-0.4.2>FW-6.1.1", "status": "NOT_QUALIFIED", "reason": "Production corpus protocol contract is outside this qualification scope." }
+    ],
+    "predecessors": ["FW-0.1.2 --hard--> FW-0.4.1", "FW-0.1.2 --hard--> FW-0.4.2", "FW-0.2.1 --acceptance--> FW-0.4.1", "FW-0.2.1 --acceptance--> FW-0.4.2", "FW-0.4.1 --hard--> FW-0.4.2"],
+    "prioritized_contract_edges": ["C:FW-0.4.2>FW-5.3.1", "C:FW-0.4.2>FW-1.1.2", "C:FW-0.4.2>FW-5.1.1", "C:FW-5.1.1>FW-5.3.1"],
+    "other_direct_consumers_exist": true
+  },
+  "disposition": "Baseline contract evidence only. No source/schema/API/storage/approval changes are authorized by this qualification artifact."
+}
