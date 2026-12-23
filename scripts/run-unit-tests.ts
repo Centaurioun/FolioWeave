@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const excludedPath = /(?:^|\/)(?:node_modules|dist|build|coverage|\.cache|cache|generated|fixtures|helpers|e2e|playwright)(?:\/|$)/i;
@@ -20,7 +21,13 @@ export function discoverUnitTestFiles(repositoryRoot: string): string[] {
 
   return tracked
     .filter((path) => !excludedPath.test(path) && isIntendedUnitTestPath(path))
+    .filter((path) => existsSync(join(repositoryRoot, path)))
     .sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
+}
+
+export function runTestProcess(command: string, args: string[], cwd: string): number {
+  const result = spawnSync(command, args, { cwd, stdio: 'inherit' });
+  return result.status ?? 1;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === runnerPath) {
@@ -29,11 +36,10 @@ if (process.argv[1] && resolve(process.argv[1]) === runnerPath) {
     console.error('No tracked unit test files were discovered.');
     process.exitCode = 1;
   } else {
-    const result = spawnSync(
+    process.exitCode = runTestProcess(
       process.execPath,
       ['--import', 'tsx', '--test', ...testFiles],
-      { cwd: root, stdio: 'inherit' },
+      root,
     );
-    process.exitCode = result.status ?? 1;
   }
 }
