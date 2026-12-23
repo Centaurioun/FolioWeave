@@ -30,23 +30,29 @@ async function approvalFixture(t: test.TestContext, now: { value: number }) {
   return { store, record };
 }
 
-test('FW-1.1.2 TN01: pairing is disabled without a configured valid-length secret', () => {
+test('FW-1.1.2 current component case: pairing is disabled without any configured secret', () => {
   const pairing = new LocalPairing(undefined, { now: () => 1_000 });
   assert.equal(pairing.enabled, false);
   assert.equal(pairing.pair(pairingSecret), null);
 });
 
-test('FW-1.1.2 TN02: incorrect pairing secret does not issue a session', () => {
+test('FW-1.1.2 current component case: configured invalid-length secret fails closed', () => {
+  const pairing = new LocalPairing('short-synthetic-secret', { now: () => 1_000 });
+  assert.equal(pairing.enabled, false);
+  assert.equal(pairing.pair('short-synthetic-secret'), null);
+});
+
+test('FW-1.1.2 historical fixture TN02: incorrect pairing secret does not issue a session', () => {
   const pairing = new LocalPairing(pairingSecret, { now: () => 1_000 });
   assert.equal(pairing.pair('wrong-synthetic-secret'), null);
 });
 
-test('FW-1.1.2 TN03: unknown session token cannot authenticate', () => {
+test('FW-1.1.2 historical fixture TN03: unknown session token cannot authenticate', () => {
   const pairing = new LocalPairing(pairingSecret, { now: () => 1_000 });
   assert.equal(pairing.authenticate('forged-session-token'), null);
 });
 
-test('FW-1.1.2 TN04: expired paired session is rejected', () => {
+test('FW-1.1.2 historical fixture TN04: expired paired session is rejected', () => {
   let now = 1_000;
   const pairing = new LocalPairing(pairingSecret, { now: () => now, sessionTtlMs: 100 });
   const paired = pairing.pair(pairingSecret);
@@ -55,19 +61,19 @@ test('FW-1.1.2 TN04: expired paired session is rejected', () => {
   assert.equal(pairing.authenticate(paired.sessionToken), null);
 });
 
-test('FW-1.1.2 TN05: approval cannot be verified by a different actor', async (t) => {
+test('FW-1.1.2 historical fixture TN05: approval cannot be verified by a different actor', async (t) => {
   const now = { value: 1_700_000_000_000 };
   const { store, record } = await approvalFixture(t, now);
   assert.equal(await store.verify(record.approvalId, scope(), 'other-actor'), false);
 });
 
-test('FW-1.1.2 TN06: approval scope mismatch is rejected', async (t) => {
+test('FW-1.1.2 historical fixture TN06: approval scope mismatch is rejected', async (t) => {
   const now = { value: 1_700_000_000_000 };
   const { store, record } = await approvalFixture(t, now);
   assert.equal(await store.verify(record.approvalId, { ...scope(), operationDigest: digest('c') }, 'actor-synthetic'), false);
 });
 
-test('FW-1.1.2 TN07: expired approval cannot be verified or consumed', async (t) => {
+test('FW-1.1.2 historical fixture TN07: expired approval cannot be verified or consumed', async (t) => {
   const now = { value: 1_700_000_000_000 };
   const { store, record } = await approvalFixture(t, now);
   now.value += 60_000;
@@ -75,7 +81,7 @@ test('FW-1.1.2 TN07: expired approval cannot be verified or consumed', async (t)
   await assert.rejects(store.consume(record.approvalId, scope(), 'actor-synthetic'), /APPROVAL_EXPIRED/);
 });
 
-test('FW-1.1.2 TN08: revoked approval cannot be verified or consumed', async (t) => {
+test('FW-1.1.2 historical fixture TN08: revoked approval cannot be verified or consumed', async (t) => {
   const now = { value: 1_700_000_000_000 };
   const { store, record } = await approvalFixture(t, now);
   await store.revoke(record.approvalId, 'actor-synthetic');
@@ -83,7 +89,7 @@ test('FW-1.1.2 TN08: revoked approval cannot be verified or consumed', async (t)
   await assert.rejects(store.consume(record.approvalId, scope(), 'actor-synthetic'), /APPROVAL_REVOKED/);
 });
 
-test('FW-1.1.2 TN09: consumed approval cannot be consumed a second time', async (t) => {
+test('FW-1.1.2 historical fixture TN09: consumed approval cannot be consumed a second time', async (t) => {
   const now = { value: 1_700_000_000_000 };
   const { store, record } = await approvalFixture(t, now);
   const consumed = await store.consume(record.approvalId, scope(), 'actor-synthetic');
@@ -91,7 +97,7 @@ test('FW-1.1.2 TN09: consumed approval cannot be consumed a second time', async 
   await assert.rejects(store.consume(record.approvalId, scope(), 'actor-synthetic'), /APPROVAL_ALREADY_CONSUMED/);
 });
 
-test('FW-1.1.2 TN10: job idempotency key rejects a different request digest', async (t) => {
+test('FW-1.1.2 historical fixture TN10: job idempotency key rejects a different request digest', async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'folioweave-job-threat-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const jobs = new NativeJobStore(root);
@@ -105,7 +111,7 @@ test('FW-1.1.2 TN10: job idempotency key rejects a different request digest', as
   await assert.rejects(jobs.create({ ...input, requestDigest: digest('d') }), (error: unknown) => error instanceof IdempotencyConflictError);
 });
 
-test('FW-1.1.2 TN11: malformed approval scope is rejected by the production store', async (t) => {
+test('FW-1.1.2 historical fixture TN11: malformed approval scope is rejected by the production store', async (t) => {
   const now = { value: 1_700_000_000_000 };
   const root = await mkdtemp(path.join(tmpdir(), 'folioweave-scope-threat-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -114,7 +120,7 @@ test('FW-1.1.2 TN11: malformed approval scope is rejected by the production stor
   await assert.rejects(store.create({ ...scope(), sourceSha256: 'not-a-sha256' }, 'actor-synthetic', new Date(now.value + 60_000).toISOString()), /INVALID_APPROVAL_SOURCESHA256/);
 });
 
-test('FW-1.1.2 TN12: plain object cannot be consumed as a trusted resolved target capability', () => {
+test('FW-1.1.2 historical fixture TN12: plain object cannot be consumed as a trusted resolved target capability', () => {
   assert.equal(consumeTrustedResolvedNativeTarget({ request: {}, target: {} }), false);
 });
 
