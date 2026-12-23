@@ -1,0 +1,392 @@
+{
+  "schemaVersion": "1.0",
+  "campaign": "SWARM-AUDIT-01",
+  "baseline": {
+    "repository": "Centaurioun/FolioWeave",
+    "commit": "843dcdb4798126bd9f04c006ac994943386138be"
+  },
+  "findings": [
+    {
+      "id": "FW-02-001",
+      "category": "02",
+      "title": "Decompose monolithic server.ts (1,626 lines, 48 routes) and App.tsx (1,035 lines) into domain-scoped modules",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "SRC-02-01",
+          "kind": "repository",
+          "title": "server.ts line count and Express route registration count",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/server.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Confirms server.ts is 1,626 lines (91,310 bytes) with 48 app.get/post/put/patch/delete/use registrations."
+          ],
+          "limitations": [
+            "Static count only; does not measure cyclomatic complexity or runtime latency."
+          ]
+        },
+        {
+          "sourceId": "SRC-02-02",
+          "kind": "repository",
+          "title": "src/App.tsx and src/server/repository.ts line counts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/src/App.tsx",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Confirms src/App.tsx is 1,035 lines and src/server/repository.ts is 848 lines."
+          ],
+          "limitations": [
+            "Line counts alone do not prove defects; they indicate high change-collision risk."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Core HTTP entrypoint and top-level UI shell concentrate many responsibilities in single files.",
+          "sourceIds": [
+            "SRC-02-01",
+            "SRC-02-02"
+          ],
+          "method": "static-inspection",
+          "scope": "source/server.ts, source/src/App.tsx, source/src/server/repository.ts",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "source/server.ts is 1,626 lines (91,310 bytes) containing 48 Express route/middleware registrations; source/src/App.tsx is 1,035 lines; source/src/server/repository.ts is 848 lines.",
+      "inference": "Concentrating route registration, validation, orchestration, and UI shell state in monolithic files increases merge-conflict risk across parallel feature branches and slows security/code review.",
+      "proposedChangeOrAlternative": "Extract domain-scoped Express Router modules (projects, imports, planning, composer, native-discovery, approvals) under src/server/routes/ and extract shell navigation/state hooks out of src/App.tsx, keeping behavior unchanged.",
+      "benefit": "Smaller review diffs, clearer module boundaries, lower merge conflict frequency, easier targeted testing.",
+      "cost": "Moderate refactoring effort; requires running unit and E2E suites in an execution-permitted task.",
+      "dependencies": [
+        "Existing tests/e2e/ and tests/*.test.ts coverage must remain green."
+      ],
+      "risks": [
+        "Subtle middleware ordering regressions (e.g., loopback same-origin checks) if route mounting order changes."
+      ],
+      "counterarguments": [
+        "A single-file server makes global route discovery trivial via grep and avoids extra indirection."
+      ],
+      "independentVerification": [
+        "Critic can re-run wc -l and grep count on source/server.ts, source/src/App.tsx, and source/src/server/repository.ts."
+      ],
+      "licensing": "Internal repository refactor; no third-party code introduced.",
+      "applicability": "Applies directly to Centaurioun/FolioWeave main branch.",
+      "limitations": [
+        "No tests or runtime benchmarks were executed in this audit."
+      ]
+    },
+    {
+      "id": "FW-02-002",
+      "category": "02",
+      "title": "Reconcile stale AGENTS.md instructions with current README.md, package.json, and persistent repository architecture",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-02-03",
+          "kind": "repository",
+          "title": "source/AGENTS.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/AGENTS.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "States src/server/repository.ts is an 'Ephemeral in-memory project repository', lists only 7 packages, and documents npm run commands."
+          ],
+          "limitations": [
+            "Static doc comparison only."
+          ]
+        },
+        {
+          "sourceId": "SRC-02-04",
+          "kind": "repository",
+          "title": "source/README.md and source/package.json",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/README.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Documents bun@1.4.0, persistent local storage at ~/.local/share/folioweave, and 10 packages under source/packages/."
+          ],
+          "limitations": [
+            "Does not confirm CI runner behavior."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "AGENTS.md module boundary list, storage description, and command examples lag behind README.md, package.json, and source/packages/.",
+          "sourceIds": [
+            "SRC-02-03",
+            "SRC-02-04"
+          ],
+          "method": "static-comparison",
+          "scope": "source/AGENTS.md, source/README.md, source/package.json, source/packages/",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "AGENTS.md describes src/server/repository.ts as an 'Ephemeral in-memory project repository', omits design-dna, native-bridge, and story-flow from its Module Boundaries list, and uses npm commands, whereas README.md and package.json specify bun@1.4.0 and persistent local storage.",
+      "inference": "Autonomous coding agents following AGENTS.md may make incorrect assumptions about persistence semantics, package layout, or package-manager commands.",
+      "proposedChangeOrAlternative": "Update AGENTS.md sections 2 and 3 to match current package.json scripts (bun), all 10 packages/, and persistent local storage semantics.",
+      "benefit": "Reduces agent confusion and prevents erroneous in-memory assumptions or lockfile drift.",
+      "cost": "Very low (single markdown doc PR).",
+      "dependencies": [
+        "None."
+      ],
+      "risks": [
+        "Minimal; must preserve all non-negotiable invariants in AGENTS.md."
+      ],
+      "counterarguments": [
+        "npm scripts can still work if Node/npm are installed, though bun.lock is the authoritative lockfile."
+      ],
+      "independentVerification": [
+        "Compare source/AGENTS.md lines 24-47 against source/README.md, source/package.json, and ls source/packages/."
+      ],
+      "licensing": "Internal documentation update.",
+      "applicability": "Applies to all agents working in Centaurioun/FolioWeave.",
+      "limitations": [
+        "Does not audit every doc file in source/docs/ for similar drift."
+      ]
+    },
+    {
+      "id": "FW-02-003",
+      "category": "02",
+      "title": "Add explicit FOLIOWEAVE_DATA_DIR / data-root preflight check to the read-only MCP STDIO entrypoint",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "MEDIUM",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-02-05",
+          "kind": "repository",
+          "title": "source/src/server/mcp/stdio.ts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/src/server/mcp/stdio.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Shows 7-line entrypoint calling projectRepository.ensureInitialized() with no env/data-root check."
+          ],
+          "limitations": [
+            "Did not inspect ProjectRepository.ensureInitialized() internals."
+          ]
+        },
+        {
+          "sourceId": "SRC-02-06",
+          "kind": "repository",
+          "title": "source/docs/integration/readonly-mcp-2026-11-07.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/integration/readonly-mcp-2026-11-07.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Explicitly documents configuration caveat: launcher env is inherited, web .env is not read, and explicit FOLIOWEAVE_DATA_DIR plus project identity verification are required."
+          ],
+          "limitations": [
+            "Historical integration note; not independently re-tested."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "MCP STDIO entrypoint relies on inherited env without explicit preflight validation of FOLIOWEAVE_DATA_DIR.",
+          "sourceIds": [
+            "SRC-02-05",
+            "SRC-02-06"
+          ],
+          "method": "static-inspection",
+          "scope": "source/src/server/mcp/stdio.ts and docs/integration/readonly-mcp-2026-11-07.md",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "MEDIUM"
+        }
+      ],
+      "observation": "src/server/mcp/stdio.ts (7 lines) directly initializes projectRepository and connects StdioServerTransport without validating or warning about FOLIOWEAVE_DATA_DIR.",
+      "inference": "Operators launching MCP STDIO without setting FOLIOWEAVE_DATA_DIR may silently inspect the wrong or empty default workspace instead of failing fast.",
+      "proposedChangeOrAlternative": "Add an opt-in strict mode or explicit stderr diagnostic warning (never writing to stdout to keep JSON-RPC framing clean) when FOLIOWEAVE_DATA_DIR is unset or points to an uninitialized directory.",
+      "benefit": "Safer local operator experience and clearer failure diagnostics for MCP clients.",
+      "cost": "Low.",
+      "dependencies": [
+        "Must never write non-JSON-RPC output to stdout."
+      ],
+      "risks": [
+        "Could break callers expecting silent default ~/.local/share/folioweave fallback if made hard-fail without a flag."
+      ],
+      "counterarguments": [
+        "Defaulting to ~/.local/share/folioweave matches the web server default."
+      ],
+      "independentVerification": [
+        "Read source/src/server/mcp/stdio.ts and source/docs/integration/readonly-mcp-2026-11-07.md."
+      ],
+      "licensing": "Internal change.",
+      "applicability": "Local MCP STDIO operators.",
+      "limitations": [
+        "Not runtime-tested."
+      ]
+    },
+    {
+      "id": "FW-02-004",
+      "category": "02",
+      "title": "Expose recorded PID and read-only inspection diagnostics when acquireLocalDataLease hits EEXIST",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "MEDIUM",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-02-07",
+          "kind": "repository",
+          "title": "source/src/server/local-backup.ts (acquireLocalDataLease)",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/src/server/local-backup.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Lines 81-125 show lock file stores process.pid and throws a generic EEXIST error without including lockPath or recorded PID."
+          ],
+          "limitations": [
+            "Lines 201-675 of local-backup.ts were not fully read."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "acquireLocalDataLease writes PID to the lock file but discards it in the EEXIST error message.",
+          "sourceIds": [
+            "SRC-02-07"
+          ],
+          "method": "static-inspection",
+          "scope": "source/src/server/local-backup.ts#L81-L125",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "MEDIUM"
+        }
+      ],
+      "observation": "In src/server/local-backup.ts, acquireLocalDataLease writes `${process.pid}\\n` to `.${basename(canonicalRoot)}.folioweave-active.lock`, and on EEXIST throws a generic error message without reporting the lock path or recorded PID.",
+      "inference": "After an unclean exit, operators must manually locate and inspect the hidden dotfile lock before removing it safely.",
+      "proposedChangeOrAlternative": "On EEXIST, safely read a bounded prefix (e.g. 64 bytes, O_NOFOLLOW) of the lock file and include the lock path and recorded PID (if numeric) in the error message, while continuing to refuse automatic lock reclamation.",
+      "benefit": "Faster, safer manual recovery after crashes without weakening lock safety.",
+      "cost": "Low.",
+      "dependencies": [
+        "Must retain O_NOFOLLOW and bounded read to avoid symlink/DoS issues."
+      ],
+      "risks": [
+        "Minimal if read is strictly bounded and errors during diagnostic read fall back to the existing generic message."
+      ],
+      "counterarguments": [
+        "Exposing local filesystem paths in API responses should be avoided; keep path details in local CLI/server logs."
+      ],
+      "independentVerification": [
+        "Inspect source/src/server/local-backup.ts lines 81-125."
+      ],
+      "licensing": "Internal change.",
+      "applicability": "Local persistence and backup/restore operators.",
+      "limitations": [
+        "Lines beyond 200 of local-backup.ts were not inspected."
+      ]
+    },
+    {
+      "id": "FW-02-005",
+      "category": "02",
+      "title": "Reconcile 7 open PRs (mostly on stale bases) and historical O-01..O-16 opportunities against current code",
+      "type": "RESEARCH_HYPOTHESIS",
+      "status": "HISTORICAL",
+      "confidence": "MEDIUM",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-02-08",
+          "kind": "repository",
+          "title": "evidence/open-pull-requests/OPEN-PRS.json",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "local-artifact:<AUDIT_LAB>/evidence/open-pull-requests/OPEN-PRS.json (not included in publication candidate)",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Lists 7 open PRs (#62, #45, #43, #34, #33, #16, #10); only PR #62 targets base_sha 843dcdb4798126bd9f04c006ac994943386138be."
+          ],
+          "limitations": [
+            "Does not include PR bodies, comments, or diff contents."
+          ]
+        },
+        {
+          "sourceId": "SRC-02-09",
+          "kind": "repository",
+          "title": "source/docs/reviews/2026-10-23-improvement-opportunities.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-10-23",
+          "versionOrCommit": "2cc7a4310b423a43cf208dbba2dd69a55dec2259",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/reviews/2026-10-23-improvement-opportunities.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Catalogs O-01..O-16 from 2026-10-23 baseline, several of which (O-14 MCP, O-15 durable storage) now have partial implementations on main."
+          ],
+          "limitations": [
+            "Historical document from an earlier baseline."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "6 of 7 open PRs target older base SHAs than 843dcdb4798126bd9f04c006ac994943386138be, creating drift against the 2026-10-23 opportunity catalog.",
+          "sourceIds": [
+            "SRC-02-08",
+            "SRC-02-09"
+          ],
+          "method": "evidence-reconciliation",
+          "scope": "evidence/open-pull-requests/OPEN-PRS.json and docs/reviews/2026-10-23-improvement-opportunities.md",
+          "evidenceStatus": "HISTORICAL",
+          "confidence": "MEDIUM"
+        }
+      ],
+      "observation": "OPEN-PRS.json records 7 open PRs (#62, #45, #43, #34, #33, #16, #10); only #62 is based on 843dcdb4798126bd9f04c006ac994943386138be. Meanwhile, historical opportunities O-14 (MCP) and O-15 (durable storage) now have implementations in src/server/mcp/ and src/server/local-backup.ts.",
+      "inference": "Maintaining an outdated opportunity catalog alongside 6 stale-base PRs risks duplicate implementation or accidental rebase regressions.",
+      "proposedChangeOrAlternative": "Conduct a maintainer triage pass to mark each O-01..O-16 item as done/partial/planned/superseded and decide close/rebase/merge disposition for PRs #10, #16, #33, #34, #43, #45, #62.",
+      "benefit": "Clearer roadmap signal and reduced duplicate effort.",
+      "cost": "Low to moderate maintainer review time.",
+      "dependencies": [
+        "Access to full PR diffs and maintainer product priorities."
+      ],
+      "risks": [
+        "Closing or merging PRs prematurely without inspecting diffs could drop valuable fixes (e.g. PR #10 approval binding)."
+      ],
+      "counterarguments": [
+        "Historical docs are intentionally immutable snapshots; create a new reconciliation ledger rather than rewriting 2026-10-23 docs."
+      ],
+      "independentVerification": [
+        "Check evidence/open-pull-requests/OPEN-PRS.json base_sha fields against 843dcdb4798126bd9f04c006ac994943386138be."
+      ],
+      "licensing": "Process/documentation improvement.",
+      "applicability": "Centaurioun/FolioWeave governance and roadmap.",
+      "limitations": [
+        "PR diffs and comments were not included in OPEN-PRS.json."
+      ]
+    }
+  ]
+}
