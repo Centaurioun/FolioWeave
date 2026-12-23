@@ -38,10 +38,16 @@ All approved executable local and synthetic engineering, contract qualification 
 | --- | --- |
 | **Repository** | `Centaurioun/FolioWeave` |
 | **Draft Integration PR** | `https://github.com/Centaurioun/FolioWeave/pull/89` (PR `#89`) |
+| **Draft Evidence PR** | `https://github.com/Centaurioun/FolioWeave/pull/90` (PR `#90`) |
 | **Base Branch / Commit** | `main` (`9888ea27c6b87924d98a30f2cc9e477c3ed92a1d`, tree `0f3e3c01ca41a998467c8d9aba058f918b30ad0d`) |
-| **Integration Branch / Final CI-Green Head** | `fw/tw/integration-wave3` (`76ed8aa5dd1556d0f75b4d718b04256ab266532f`, tree `81ec1701c9a4dd7f350ff569006f2caeff7edf4f`) |
+| **Integration Branch / Final CI-Green Head** | `fw/tw/integration-wave3` (`f90253ffc26bf670edab30a0d8b662c7b9f79f9e`, tree `f04d7f92e90317a6953ed320241616ff26715feb`) |
+| **Prior Ruling 01 Baseline (preserved in ancestry)** | `76ed8aa5dd1556d0f75b4d718b04256ab266532f` (tree `81ec1701c9a4dd7f350ff569006f2caeff7edf4f`) |
 | **Prior Candidate (preserved in ancestry)** | `380404b8c1fba36e65ee890216dbe8538456df1d` (tree `659c50f2b767ab6a1137d5ea775eeb408af9746b`) |
 | **Prior Audited Commit** | `1301374b616569757dbdb15160e09425fad5215d` (tree `de29b121ad9375e271f1d01f39ce972ab6597a18`) |
+| **Hosted CI (`f90253f`, `push`)** | **`SUCCESS`** (`2m59s`) — [`runs/51440191489/job/158955219978`](https://github.com/Centaurioun/FolioWeave/actions/runs/51440191489/job/158955219978) |
+| **Hosted CI (`f90253f`, `pull_request`)** | **`SUCCESS`** — [`runs/51440201144/job/158955254857`](https://github.com/Centaurioun/FolioWeave/actions/runs/51440201144/job/158955254857) |
+| **Local Gate 1 (Ruling 01)** | **`PASS`** (`887/887` tests, `lint` exit `0`, `build` exit `0` / `0` warnings) — [`GATE_RESULT_RULING_01_LOCAL.md`](GATE_RESULT_RULING_01_LOCAL.md) |
+| **Ruling 01 Remediation (R01–R06)** | Commits `5766002`, `db3ecf4`, `6298476`, `f90253f` — Critic **`PASS` across R01–R06** ([`RULING_01_DISPOSITION_AND_SPEC.md`](RULING_01_DISPOSITION_AND_SPEC.md), [`CRITIC_REVIEW_RULING_01.md`](CRITIC_REVIEW_RULING_01.md)) |
 | **Hosted CI (`380404b8`, initial)** | `FAILURE` — [`runs/51432157592`](https://github.com/Centaurioun/FolioWeave/actions/runs/51432157592) (`4/877` clock TTL drift in `tests/fw-approval-consumption-runtime.test.ts`) |
 | **Hosted CI (`76ed8aa5`, `pull_request`)** | **`SUCCESS`** (`3m18s`) — [`runs/51433238359/job/158931349749`](https://github.com/Centaurioun/FolioWeave/actions/runs/51433238359/job/158931349749) |
 | **Hosted CI (`76ed8aa5`, `push`)** | **`SUCCESS`** — [`runs/51433229052/job/158931317602`](https://github.com/Centaurioun/FolioWeave/actions/runs/51433229052/job/158931317602) |

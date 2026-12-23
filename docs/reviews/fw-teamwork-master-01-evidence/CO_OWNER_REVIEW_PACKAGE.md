@@ -13,14 +13,17 @@ This package consolidates all Section 4 review items required for independent Co
 | --- | --- |
 | **Repository** | `Centaurioun/FolioWeave` |
 | **Draft Integration PR** | [`#89`](https://github.com/Centaurioun/FolioWeave/pull/89) — `https://github.com/Centaurioun/FolioWeave/pull/89` |
+| **Draft Evidence PR** | [`#90`](https://github.com/Centaurioun/FolioWeave/pull/90) — `https://github.com/Centaurioun/FolioWeave/pull/90` |
 | **Base Branch / Commit** | `main` @ [`9888ea27c6b87924d98a30f2cc9e477c3ed92a1d`](https://github.com/Centaurioun/FolioWeave/commit/9888ea27c6b87924d98a30f2cc9e477c3ed92a1d) (PR `#87` merged) |
 | **Base Tree SHA** | `0f3e3c01ca41a998467c8d9aba058f918b30ad0d` |
-| **Head Branch / Final CI-Green Commit** | `fw/tw/integration-wave3` @ [`76ed8aa5dd1556d0f75b4d718b04256ab266532f`](https://github.com/Centaurioun/FolioWeave/commit/76ed8aa5dd1556d0f75b4d718b04256ab266532f) |
-| **Head Tree SHA** | `81ec1701c9a4dd7f350ff569006f2caeff7edf4f` |
+| **Head Branch / Final CI-Green Commit** | `fw/tw/integration-wave3` @ [`f90253ffc26bf670edab30a0d8b662c7b9f79f9e`](https://github.com/Centaurioun/FolioWeave/commit/f90253ffc26bf670edab30a0d8b662c7b9f79f9e) |
+| **Head Tree SHA** | `f04d7f92e90317a6953ed320241616ff26715feb` |
+| **Prior Ruling 01 Baseline (preserved in ancestry)** | [`76ed8aa5dd1556d0f75b4d718b04256ab266532f`](https://github.com/Centaurioun/FolioWeave/commit/76ed8aa5dd1556d0f75b4d718b04256ab266532f) (tree `81ec1701c9a4dd7f350ff569006f2caeff7edf4f`) |
 | **Prior Candidate (preserved in ancestry)** | [`380404b8c1fba36e65ee890216dbe8538456df1d`](https://github.com/Centaurioun/FolioWeave/commit/380404b8c1fba36e65ee890216dbe8538456df1d) (tree `659c50f2b767ab6a1137d5ea775eeb408af9746b`) |
 | **Prior Audited Commit** | `1301374b616569757dbdb15160e09425fad5215d` (tree `de29b121ad9375e271f1d01f39ce972ab6597a18`) |
 | **Evidence Bundle Branch** | `fw/tw/co-owner-evidence-bundle` (docs-only, branched from `9888ea27c6b87924d98a30f2cc9e477c3ed92a1d`) |
-| **Diff Stat (`9888ea27..76ed8aa5`)** | **`130 files changed, 40948 insertions(+), 807 deletions(-)`** |
+| **Diff Stat (`9888ea27..f90253f`)** | **`133 files changed, 42781 insertions(+), 1020 deletions(-)`** |
+| **Ruling 01 Remediation Delta (`76ed8aa5..f90253f`)** | **`6 files changed, 1844 insertions(+), 224 deletions(-)`** |
 
 ## 2. Commit Ancestry Summary (`9888ea27..76ed8aa5`)
 
@@ -37,8 +40,24 @@ This package consolidates all Section 4 review items required for independent Co
 - Post-audit scoped polish & CI fix:
   - `380404b8` — `fix(wave3): drop node:crypto re-exports from issue-planner barrel and trim doc whitespace` (`5 files changed, +20/-45`)
   - `76ed8aa5` — `fix(test): pass deterministic harness clock (now: h.now) to admitApprovedNativeOperation` (`tests/fw-approval-consumption-runtime.test.ts`, `+29/-0`, zero production code changes)
+- **Co-Owner Ruling 01 (R01–R06) Remediation (`76ed8aa5..f90253f`):**
+  - `5766002` — `fix(native): remediate Co-Owner Ruling 01 R01-R04 & R06 (auth claim binding, signed scope, dir confinement, rollback, reopen)` (`native-publishing-engine.ts`, `run-native-publishing-engine.ts`, `tests/native-publishing-e2e.test.ts`)
+  - `db3ecf4` — `fix(native): remediate Co-Owner Ruling 01 R05 (host lock dir checks, inode-verified release/reclaim, error preservation)` (`durable-host-lock.ts`, `tests/native-durable-host-lock.test.ts`)
+  - `6298476` — `fix(native): retry lock acquisition when lock file unlinks between lstat and open (ENOENT TOCTOU)` (`durable-host-lock.ts`)
+  - `f90253f` — `fix(native): replace in-place truncate with atomic rename in releaseReconciledHostLock and bound lock race retries` (`recovery-engine.ts`, `durable-host-lock.ts`)
 
 Full changed-file inventory is directly inspectable via GitHub PR `#89` Files Changed tab: [`https://github.com/Centaurioun/FolioWeave/pull/89/files`](https://github.com/Centaurioun/FolioWeave/pull/89/files).
+
+### Co-Owner Ruling 01 (R01–R06) Resolution Matrix
+
+| Ruling | Finding Scope | Remediation Commit(s) | Critic Verdict |
+| --- | --- | --- | --- |
+| **R01** | Authority claim binding | `5766002` | **`PASS`** |
+| **R02** | Signed execution scope | `5766002` | **`PASS`** |
+| **R03** | Output directory confinement | `5766002` | **`PASS`** |
+| **R04** | Rollback & macOS `isAllowedSystemDirSymlink` safety | `5766002` | **`PASS`** |
+| **R05** | Host lock dir checks, inode-verified release/reclaim, error preservation, `ENOENT` TOCTOU, atomic temp+`fsync`+`rename` & bounded race retries | `db3ecf4`, `6298476`, `f90253f` | **`PASS`** |
+| **R06** | Reopen verification | `5766002` | **`PASS`** |
 
 ## 3. Major Architectural, Product & Security-Sensitive Changes
 
@@ -61,9 +80,12 @@ Full changed-file inventory is directly inspectable via GitHub PR `#89` Files Ch
 
 | Check / Suite | Evaluated Commit | Result | Evidence / Link |
 | --- | --- | --- | --- |
+| **Hosted CI (`pull_request`)** — Ruling 01 final | **`f90253f`** | **`SUCCESS`** | [`runs/51440201144/job/158955254857`](https://github.com/Centaurioun/FolioWeave/actions/runs/51440201144/job/158955254857) |
+| **Hosted CI (`push`)** — Ruling 01 final | **`f90253f`** | **`SUCCESS`** (`2m59s`) | [`runs/51440191489/job/158955219978`](https://github.com/Centaurioun/FolioWeave/actions/runs/51440191489/job/158955219978) |
+| **Local Gate 1 (Ruling 01)** (`lint` + `test` + `build` + `diff --check`) | Ruling 01 working tree | **`PASS`** (`lint` exit `0`, **`887/887`** unit/contract/security tests, `build` exit `0` / `0` warnings, `git diff --check` exit `0`) | [`GATE_RESULT_RULING_01_LOCAL.md`](GATE_RESULT_RULING_01_LOCAL.md) |
+| **Hosted CI (`pull_request`)** — prior baseline | `76ed8aa5` | `SUCCESS` (`3m18s`) | [`runs/51433238359/job/158931349749`](https://github.com/Centaurioun/FolioWeave/actions/runs/51433238359/job/158931349749) |
+| **Hosted CI (`push`)** — prior baseline | `76ed8aa5` | `SUCCESS` | [`runs/51433229052/job/158931317602`](https://github.com/Centaurioun/FolioWeave/actions/runs/51433229052/job/158931317602) |
 | **Hosted CI (`pull_request`)** — initial | `380404b8` | `FAILURE` (`4/877` failed in `tests/fw-approval-consumption-runtime.test.ts` due to hardcoded `2026-12-23T20:00:00.000Z` 30-min pairing TTL without `now: h.now`) | [`runs/51432157592`](https://github.com/Centaurioun/FolioWeave/actions/runs/51432157592) |
-| **Hosted CI (`pull_request`)** — final | **`76ed8aa5`** | **`SUCCESS`** (`3m18s`) | [`runs/51433238359/job/158931349749`](https://github.com/Centaurioun/FolioWeave/actions/runs/51433238359/job/158931349749) |
-| **Hosted CI (`push`)** — final | **`76ed8aa5`** | **`SUCCESS`** | [`runs/51433229052/job/158931317602`](https://github.com/Centaurioun/FolioWeave/actions/runs/51433229052/job/158931317602) |
 | **Local Gate 1** (`lint` + `test` + `build` + `diff --check`) | `380404b8` | **`PASS`** (`lint` exit `0`, `877/877` unit tests, `build` exit `0` / `0` warnings, `git diff --check` exit `0`) | [`GATE_RESULT_FINAL.md`](GATE_RESULT_FINAL.md) |
 | **Local Scoped Verification** (`fw-approval-consumption-runtime.test.ts`, `lint`, `diff --check`) | **`76ed8aa5`** | **`PASS`** (`6/6` PASS, `lint` exit `0`, `git diff --check` exit `0`) | Reported in PR `#89` remediation |
 | **Local Browser E2E & Accessibility** (`bun run e2e`, zero app code diff to `76ed8aa5`) | `380404b8` | **`PASS`** (`24/24` Playwright E2E in `42.2s`, `7/7` `@axe-core/playwright` checks with `0` violations) | [`GATE_RESULT_E2E.md`](GATE_RESULT_E2E.md) |
@@ -76,6 +98,8 @@ Full changed-file inventory is directly inspectable via GitHub PR `#89` Files Ch
 - **Independent Final Success Audit (`1301374`):** [`FINAL_SUCCESS_AUDIT.md`](FINAL_SUCCESS_AUDIT.md) — `PARTIAL — SYNTHETICALLY COMPLETE, NOT PRODUCTION-CLOSED` (`61` core H3: `5` on `main`, `2` equivalent, `36` synthetic-verified unmerged, `14` partially qualified, `4` externally blocked; `6` optional `H1.7` quarantined; `168` edges acyclic; `52` Swarm findings reconciled).
 - **Independent Delta Review (`1301374..380404b8`):** [`DELTA_REVIEW_1301374_380404b8.md`](DELTA_REVIEW_1301374_380404b8.md) — **`PASS`**.
 - **Independent Delta Review (`380404b8..76ed8aa5`):** [`DELTA_REVIEW_380404b8_76ed8aa5.md`](DELTA_REVIEW_380404b8_76ed8aa5.md) — **`PASS`** (`35/35` `admitApprovedNativeOperation` call sites pass `now:`).
+- **Co-Owner Ruling 01 (R01–R06) Disposition & Spec:** [`RULING_01_DISPOSITION_AND_SPEC.md`](RULING_01_DISPOSITION_AND_SPEC.md).
+- **Independent Security Critic Review — Ruling 01 (`R01–R06`, `6298476`, `f90253f`):** [`CRITIC_REVIEW_RULING_01.md`](CRITIC_REVIEW_RULING_01.md) — **`PASS` across R01–R06**, `Test Integrity PASS`, `ENOENT TOCTOU (6298476) PASS`, `Atomic rename + bounded retry (f90253f) PASS`.
 
 ## 6. Immutable GitHub Links to Material Evidence
 
@@ -86,8 +110,9 @@ Full changed-file inventory is directly inspectable via GitHub PR `#89` Files Ch
 - **Approval Consumption & Recovery Contract (`FW-1.3.1`):** [`C-FW-0.4.2-FW-1.3.1-v1.json`](https://github.com/Centaurioun/FolioWeave/blob/76ed8aa5dd1556d0f75b4d718b04256ab266532f/docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.3.1/C-FW-0.4.2-FW-1.3.1-v1.json) · [`OPTIONS-ABC-EVALUATION.md`](https://github.com/Centaurioun/FolioWeave/blob/76ed8aa5dd1556d0f75b4d718b04256ab266532f/docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.3.1/OPTIONS-ABC-EVALUATION.md) · [`CRASH-WINDOW-RECOVERY-TABLE.md`](https://github.com/Centaurioun/FolioWeave/blob/76ed8aa5dd1556d0f75b4d718b04256ab266532f/docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.3.1/CRASH-WINDOW-RECOVERY-TABLE.md) · [`TEST-VECTORS-v1.json`](https://github.com/Centaurioun/FolioWeave/blob/76ed8aa5dd1556d0f75b4d718b04256ab266532f/docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.3.1/TEST-VECTORS-v1.json)
 - **Security, Host Lock & Performance:** [`FW-1.2.1/RUNNER-PREFLIGHT-RECEIPT.md`](https://github.com/Centaurioun/FolioWeave/blob/76ed8aa5dd1556d0f75b4d718b04256ab266532f/docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.2.1/RUNNER-PREFLIGHT-RECEIPT.md) · [`FW-1.4.1/HOST-COMPATIBILITY-AND-RECOVERY-PREFLIGHT.md`](https://github.com/Centaurioun/FolioWeave/blob/76ed8aa5dd1556d0f75b4d718b04256ab266532f/docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.4.1/HOST-COMPATIBILITY-AND-RECOVERY-PREFLIGHT.md) · [`FW-6.5.1/PERFORMANCE-BASELINE.md`](https://github.com/Centaurioun/FolioWeave/blob/76ed8aa5dd1556d0f75b4d718b04256ab266532f/docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-6.5.1/PERFORMANCE-BASELINE.md) · [`scripts/benchmark-synthetic-issue.ts`](https://github.com/Centaurioun/FolioWeave/blob/76ed8aa5dd1556d0f75b4d718b04256ab266532f/scripts/benchmark-synthetic-issue.ts) · [`tests/fw-approval-consumption-runtime.test.ts`](https://github.com/Centaurioun/FolioWeave/blob/76ed8aa5dd1556d0f75b4d718b04256ab266532f/tests/fw-approval-consumption-runtime.test.ts)
 
-### Sanitized Evidence Bundle (`fw/tw/co-owner-evidence-bundle`)
+### Sanitized Evidence Bundle (`fw/tw/co-owner-evidence-bundle` — Draft PR [`#90`](https://github.com/Centaurioun/FolioWeave/pull/90))
 - [`README.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/README.md) · [`SPEC.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/SPEC.md) · [`FINAL_SUCCESS_AUDIT.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/FINAL_SUCCESS_AUDIT.md)
+- [`RULING_01_DISPOSITION_AND_SPEC.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/RULING_01_DISPOSITION_AND_SPEC.md) · [`CRITIC_REVIEW_RULING_01.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/CRITIC_REVIEW_RULING_01.md) · [`GATE_RESULT_RULING_01_LOCAL.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/GATE_RESULT_RULING_01_LOCAL.md)
 - [`GATE_RESULT_WAVE1.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/GATE_RESULT_WAVE1.md) · [`GATE_RESULT_WAVE2.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/GATE_RESULT_WAVE2.md) · [`GATE_RESULT_WAVE3.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/GATE_RESULT_WAVE3.md) · [`GATE_RESULT_FINAL.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/GATE_RESULT_FINAL.md) · [`GATE_RESULT_E2E.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/GATE_RESULT_E2E.md)
 - [`DELTA_REVIEW_1301374_380404b8.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/DELTA_REVIEW_1301374_380404b8.md) · [`DELTA_REVIEW_380404b8_76ed8aa5.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/DELTA_REVIEW_380404b8_76ed8aa5.md)
 - [`CRITIC_REVIEW_RECORDS.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/CRITIC_REVIEW_RECORDS.md) · [`SENTINEL_HANDOFF_AND_CHECKPOINT.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/SENTINEL_HANDOFF_AND_CHECKPOINT.md) · [`REMAINING_QUALIFICATION_REQUIREMENTS.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/REMAINING_QUALIFICATION_REQUIREMENTS.md)
@@ -103,5 +128,5 @@ Full changed-file inventory is directly inspectable via GitHub PR `#89` Files Ch
 
 - Following independent Co-Owner review and **explicit Owner release authorization** (no blanket merge authority exists):
   1. Transition **Draft PR `#89`** to ready-for-review.
-  2. Merge `fw/tw/integration-wave3` (`76ed8aa5dd1556d0f75b4d718b04256ab266532f`) into `main` (`9888ea27c6b87924d98a30f2cc9e477c3ed92a1d`) using a **standard history-preserving merge commit** (no squash, no rebase) so Wave 1–3 ancestry and contract receipts stay intact.
+  2. Merge `fw/tw/integration-wave3` (`f90253ffc26bf670edab30a0d8b662c7b9f79f9e`) into `main` (`9888ea27c6b87924d98a30f2cc9e477c3ed92a1d`) using a **standard history-preserving merge commit** (no squash, no rebase) so Wave 1–3 and Ruling 01 ancestry and contract receipts stay intact.
   3. Verify the resulting `main` commit/tree, monitor post-merge hosted CI, and separately decide on `fw/tw/co-owner-evidence-bundle` merge/retention and any subsequent native pilot grant (`FW-1.6.1`/`FW-6.4.2`).

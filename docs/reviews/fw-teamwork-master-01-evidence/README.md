@@ -2,7 +2,9 @@
 
 This directory contains the privacy-clean, sanitized supporting evidence bundle for independent Co-Owner review of **Draft Integration PR `#89`** (`https://github.com/Centaurioun/FolioWeave/pull/89`).
 
-- **Final CI-Green Integration Candidate (PR `#89`):** `fw/tw/integration-wave3` @ [`76ed8aa5dd1556d0f75b4d718b04256ab266532f`](https://github.com/Centaurioun/FolioWeave/commit/76ed8aa5dd1556d0f75b4d718b04256ab266532f) (tree `81ec1701c9a4dd7f350ff569006f2caeff7edf4f`) — Hosted CI `SUCCESS` ([`pull_request`](https://github.com/Centaurioun/FolioWeave/actions/runs/51433238359/job/158931349749), [`push`](https://github.com/Centaurioun/FolioWeave/actions/runs/51433229052/job/158931317602))
+- **Draft Evidence PR:** [`#90`](https://github.com/Centaurioun/FolioWeave/pull/90) (`fw/tw/co-owner-evidence-bundle`)
+- **Final CI-Green Integration Candidate (PR `#89`):** `fw/tw/integration-wave3` @ [`f90253ffc26bf670edab30a0d8b662c7b9f79f9e`](https://github.com/Centaurioun/FolioWeave/commit/f90253ffc26bf670edab30a0d8b662c7b9f79f9e) (tree `f04d7f92e90317a6953ed320241616ff26715feb`) — Hosted CI `SUCCESS` ([`push`](https://github.com/Centaurioun/FolioWeave/actions/runs/51440191489/job/158955219978), [`pull_request`](https://github.com/Centaurioun/FolioWeave/actions/runs/51440201144/job/158955254857))
+- **Prior Ruling 01 Baseline (preserved in ancestry):** [`76ed8aa5dd1556d0f75b4d718b04256ab266532f`](https://github.com/Centaurioun/FolioWeave/commit/76ed8aa5dd1556d0f75b4d718b04256ab266532f) (tree `81ec1701c9a4dd7f350ff569006f2caeff7edf4f`) — Hosted CI `SUCCESS` ([`pull_request`](https://github.com/Centaurioun/FolioWeave/actions/runs/51433238359/job/158931349749), [`push`](https://github.com/Centaurioun/FolioWeave/actions/runs/51433229052/job/158931317602))
 - **Prior Candidate (preserved in ancestry):** [`380404b8c1fba36e65ee890216dbe8538456df1d`](https://github.com/Centaurioun/FolioWeave/commit/380404b8c1fba36e65ee890216dbe8538456df1d) (tree `659c50f2b767ab6a1137d5ea775eeb408af9746b`; initial CI [`runs/51432157592`](https://github.com/Centaurioun/FolioWeave/actions/runs/51432157592) failed 4/877 tests due to hardcoded clock TTL, fixed in `76ed8aa5`)
 - **Base (`origin/main`):** [`9888ea27c6b87924d98a30f2cc9e477c3ed92a1d`](https://github.com/Centaurioun/FolioWeave/commit/9888ea27c6b87924d98a30f2cc9e477c3ed92a1d) (tree `0f3e3c01ca41a998467c8d9aba058f918b30ad0d`)
 - **Consolidated Co-Owner Review Package:** [`CO_OWNER_REVIEW_PACKAGE.md`](CO_OWNER_REVIEW_PACKAGE.md)
@@ -35,3 +37,6 @@ All local user paths, scratch state roots, and runtime identifiers in this direc
 | 18 | Sentinel handoff & continuation checkpoint | [`SENTINEL_HANDOFF_AND_CHECKPOINT.md`](SENTINEL_HANDOFF_AND_CHECKPOINT.md) |
 | 19 | Remaining native, corpus & human qualification requirements | [`REMAINING_QUALIFICATION_REQUIREMENTS.md`](REMAINING_QUALIFICATION_REQUIREMENTS.md) |
 | 20 | Consolidated Section 4 Co-Owner review package | [`CO_OWNER_REVIEW_PACKAGE.md`](CO_OWNER_REVIEW_PACKAGE.md) |
+| 21 | Co-Owner Ruling 01 (R01–R06) disposition & specification | [`RULING_01_DISPOSITION_AND_SPEC.md`](RULING_01_DISPOSITION_AND_SPEC.md) |
+| 22 | Independent Security Critic review — Ruling 01 (R01–R06, `6298476`, `f90253f`) | [`CRITIC_REVIEW_RULING_01.md`](CRITIC_REVIEW_RULING_01.md) |
+| 23 | Local Gate 1 receipt — Ruling 01 remediation (`887/887` PASS) | [`GATE_RESULT_RULING_01_LOCAL.md`](GATE_RESULT_RULING_01_LOCAL.md) |
