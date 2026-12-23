@@ -1,0 +1,227 @@
+{
+  "contractId": "C:FW-0.4.2>FW-1.3.1",
+  "contractVersion": "1.0.0",
+  "schemaFingerprint": "14a6c9c95401cfab49a559f94ad9152db946202f41eb3b96218e244c37d63303",
+  "canonicalization": "FW-CANON-JSON-v1",
+  "vectors": [
+    {
+      "vectorId": "V-POS-01",
+      "kind": "positive",
+      "description": "Valid single-use approval consumption and job admission envelope under C:FW-0.4.2>FW-1.3.1",
+      "expectedOutcome": "ADMIT_NEW_JOB",
+      "operation": {
+        "schemaVersion": "1.0.0",
+        "operationId": "op-fw131-vec-01",
+        "documentFingerprint": "docfp-synthetic-idml-01",
+        "operation": "replace_story_content",
+        "target": {
+          "storyId": "u1a2",
+          "frameId": "f101"
+        },
+        "sourceArticleId": "article-1",
+        "bindingState": "confirmed",
+        "preconditions": [
+          {
+            "field": "document.sha256",
+            "operator": "unchanged-hash",
+            "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "preserve": [
+          "frame:f101.parentStoryId"
+        ],
+        "requiresApproval": true
+      },
+      "targetSafetyFacts": {
+        "storyActive": true,
+        "storyContext": "document-active",
+        "editSafety": "safe-editable",
+        "frameKnown": true,
+        "frameParentStoryId": "u1a2",
+        "articleBindingStatus": "confirmed"
+      },
+      "envelope": {
+        "contractRef": {
+          "contractId": "C:FW-0.4.2>FW-1.3.1",
+          "contractVersion": "1.0.0",
+          "schemaFingerprint": "14a6c9c95401cfab49a559f94ad9152db946202f41eb3b96218e244c37d63303",
+          "bindingDigest": "24af734cc16e14852d20ac4cafa6a2c7e94084a3689f5c6bfa4eb697022ccfac"
+        },
+        "approvalBinding": {
+          "approvalId": "appr-11111111-1111-4111-8111-111111111111",
+          "actorId": "local-operator-paired-01",
+          "createdAt": "2026-12-23T20:00:00.000Z",
+          "expiresAt": "2026-12-23T20:05:00.000Z",
+          "revokedAt": null,
+          "consumedAt": null,
+          "scope": {
+            "projectId": "proj-1",
+            "documentId": "file-idml-1",
+            "sourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "documentFingerprint": "docfp-synthetic-idml-01",
+            "operationDigest": "ca868b2104be51feebfd2ae64ae0a57305886a636ca64db17be6805f7e8425ea",
+            "planId": "plan-1",
+            "planVersion": 2,
+            "capabilities": [
+              "replace-story-content"
+            ]
+          }
+        },
+        "admissionTarget": {
+          "sourceArtifactId": "art-src-1",
+          "sourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "documentFingerprint": "docfp-synthetic-idml-01",
+          "planId": "plan-1",
+          "planVersion": 2,
+          "operationDigest": "ca868b2104be51feebfd2ae64ae0a57305886a636ca64db17be6805f7e8425ea",
+          "resolvedTargetDigest": "bb9b71926518098f89e250fde22eca990973e2529d725ccedfb47c0c11edb0f5"
+        },
+        "jobAdmission": {
+          "projectId": "proj-1",
+          "idempotencyKey": "idem-fw131-001",
+          "requestDigest": "c372d954f6fe15f52c8e717ef1b5c3b095115263d8968b9467f24d60e27ce14e",
+          "mode": "mutate",
+          "documentId": "file-idml-1",
+          "issuePlanId": "plan-1",
+          "issuePlanVersion": 2
+        },
+        "claimLifecyclePolicy": {
+          "claimId": "claim-00000001-0000-4000-8000-000000000001",
+          "claimState": "claim_pending",
+          "singleUseRequired": true,
+          "unknownOutcomeHaltRequired": true
+        }
+      },
+      "expectedDigests": {
+        "operationDigest": "ca868b2104be51feebfd2ae64ae0a57305886a636ca64db17be6805f7e8425ea",
+        "resolvedTargetDigest": "bb9b71926518098f89e250fde22eca990973e2529d725ccedfb47c0c11edb0f5",
+        "requestDigest": "c372d954f6fe15f52c8e717ef1b5c3b095115263d8968b9467f24d60e27ce14e",
+        "bindingDigest": "24af734cc16e14852d20ac4cafa6a2c7e94084a3689f5c6bfa4eb697022ccfac"
+      }
+    },
+    {
+      "vectorId": "V-POS-02",
+      "kind": "positive",
+      "description": "Idempotent retry with identical (projectId, idempotencyKey, requestDigest, bindingDigest) converges on existing job without re-consuming approval",
+      "expectedOutcome": "CONVERGE_EXISTING_JOB",
+      "basedOn": "V-POS-01",
+      "override": {
+        "claimState": "job_admitted",
+        "approvalConsumedAt": "2026-12-23T20:00:05.000Z"
+      }
+    },
+    {
+      "vectorId": "V-NEG-01",
+      "negativeCaseId": "AC-CONSUME-01",
+      "kind": "negative",
+      "description": "Cross-edge substitution using C:FW-0.4.2>FW-1.1.2 or wrong contractVersion must fail closed",
+      "expectedError": "CONTRACT_ID_MISMATCH",
+      "mutation": {
+        "path": "contractRef.contractId",
+        "value": "C:FW-0.4.2>FW-1.1.2"
+      }
+    },
+    {
+      "vectorId": "V-NEG-02",
+      "negativeCaseId": "AC-CONSUME-02",
+      "kind": "negative",
+      "description": "Mismatched schemaFingerprint must fail closed",
+      "expectedError": "SCHEMA_FINGERPRINT_MISMATCH",
+      "mutation": {
+        "path": "contractRef.schemaFingerprint",
+        "value": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      }
+    },
+    {
+      "vectorId": "V-NEG-03",
+      "negativeCaseId": "AC-CONSUME-03",
+      "kind": "negative",
+      "description": "Unknown extra authority field in admission envelope must fail closed",
+      "expectedError": "UNKNOWN_AUTHORITY_FIELD",
+      "mutation": {
+        "path": "contractRef.bypassConsumption",
+        "value": true
+      }
+    },
+    {
+      "vectorId": "V-NEG-04",
+      "negativeCaseId": "AC-CONSUME-04",
+      "kind": "negative",
+      "description": "Tampered bindingDigest fails closed",
+      "expectedError": "BINDING_DIGEST_MISMATCH",
+      "mutation": {
+        "path": "contractRef.bindingDigest",
+        "value": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    {
+      "vectorId": "V-NEG-05",
+      "negativeCaseId": "AC-CONSUME-05",
+      "kind": "negative",
+      "description": "Caller actorId differs from authenticated LocalPairing session actorId",
+      "expectedError": "APPROVAL_ACTOR_MISMATCH",
+      "sessionActorId": "different-paired-actor-02"
+    },
+    {
+      "vectorId": "V-NEG-06",
+      "negativeCaseId": "AC-CONSUME-06",
+      "kind": "negative",
+      "description": "Stale planVersion or sourceSha256 mismatch fails closed before consume",
+      "expectedError": "STALE_PLAN_OR_SOURCE_MISMATCH",
+      "currentPlanVersion": 3
+    },
+    {
+      "vectorId": "V-NEG-07",
+      "negativeCaseId": "AC-CONSUME-07",
+      "kind": "negative",
+      "description": "Expired, revoked, or already-consumed approval fails closed at admission",
+      "expectedError": "APPROVAL_REVOKED_EXPIRED_OR_CONSUMED",
+      "subcases": [
+        "expired",
+        "revoked",
+        "already-consumed"
+      ]
+    },
+    {
+      "vectorId": "V-NEG-08",
+      "negativeCaseId": "AC-CONSUME-08",
+      "kind": "negative",
+      "description": "Same (projectId, idempotencyKey) with different operationDigest/requestDigest raises IdempotencyConflictError",
+      "expectedError": "IDEMPOTENCY_CONFLICT",
+      "conflictingOperationId": "op-fw131-vec-02",
+      "conflictingDigests": {
+        "operationDigest": "13d0a08fcee6479a6b6aa08c6bf685d45bb7c4973d91f2b99a162954e0ab4446",
+        "resolvedTargetDigest": "2eeebcc020ab89a898209c2bebb9cea6e8b9f6212df45f3a7f579d2e981eed6a",
+        "requestDigest": "a78f672449ccf64061276d1995a034e357b326529a9ab065d162700a2bac7027"
+      }
+    },
+    {
+      "vectorId": "V-NEG-09",
+      "negativeCaseId": "AC-CONSUME-09",
+      "kind": "negative",
+      "description": "Revocation racing concurrent claim/consume produces at most one terminal state (revoked XOR consumed)",
+      "expectedError": "APPROVAL_REVOKED_OR_ALREADY_CONSUMED"
+    },
+    {
+      "vectorId": "V-NEG-10",
+      "negativeCaseId": "AC-CONSUME-10",
+      "kind": "negative",
+      "description": "Crash after approval.consume() before job.create() reconciles to reconciled_aborted without second consume or blind dispatch",
+      "expectedError": "RECONCILED_ABORTED_APPROVAL_EXHAUSTED"
+    },
+    {
+      "vectorId": "V-NEG-11",
+      "negativeCaseId": "AC-CONSUME-11",
+      "kind": "negative",
+      "description": "Unknown-outcome / reconciliation-required claim or job refuses blind retry",
+      "expectedError": "RECONCILIATION_REQUIRED"
+    },
+    {
+      "vectorId": "V-NEG-12",
+      "negativeCaseId": "AC-CONSUME-12",
+      "kind": "negative",
+      "description": "Torn journal tail or hash-chain tamper halts writes fail-closed without silent replay",
+      "expectedError": "JOURNAL_CORRUPT_OR_TORN_TAIL_QUARANTINED"
+    }
+  ]
+}
