@@ -1,18 +1,20 @@
 # Final Verification
 
-Status: **PENDING**
+Status: **VERIFIED WITH QUALIFICATION LIMITATIONS**
 
-This file is the final closeout gate for `FW-H0-RUN-20261223-01`. Do not mark complete until all authorized evidence is independently reviewed and remote publication is verified.
+This file records the final publication and verification state for `FW-H0-RUN-20261223-01`. Overall qualification remains PARTIAL because Q08 is partial and Q09 is not qualified.
 
 Required final checks:
 
-1. Record the independent verifier's per-gate Q01–Q12 disposition and remaining uncertainty.
-2. Record nested Mode A or Mode B evidence, or mark Q07 unqualified.
-3. Recheck the canonical checkout branch, HEAD, tree, and exact initial dirty/unpublished state; report any drift without cleaning it.
-4. Validate ledger JSON/JSONL syntax and inspect the staged diff for only sanitized files under this run directory.
-5. Commit the docs-only ledger on `fw/v2/orchestration-ledger/FW-H0-RUN-20261223-01`; record exact commit/tree and parent.
-6. Push the new authorized branch; verify remote branch commit, tree, parent, and diff.
-7. Create a Draft PR only after the evidence package is complete; verify PR number, head branch/SHA/tree, base, status, and no auto-merge.
-8. Record exact immutable GitHub links, actual local checks, independent review, limitations, and final disposition.
+1. Independent verifier completed Q01–Q12 review; corrected Q05 overlap to 29.241533 seconds.
+2. Canonical checkout before/current HEAD, tree, and exact dirty inventory matched.
+3. All run JSON/JSONL parsed; `git diff --check` and `trail check` passed; only sanitized files under this run directory were committed.
+4. Remote branch `fw/v2/orchestration-ledger/FW-H0-RUN-20261223-01` resolves to the final candidate; its SHA/tree/parent and changed-file list were verified.
+5. Draft PR #74 is open, unmerged, has auto-merge unset, and points to the verified remote head.
+6. A separate native verifier independently checked PR #74 state, base, head SHA/tree/parent, exact 12-file scope, title, and body.
+
+Final candidate before this verification-state update: `69dc2762bebc2ade9f81e2045e4d86519f092d0b`, tree `2e22ae9519a58291472d487d83ce08d4933a6328`. The follow-up commit records PR #74 and must be rechecked at its own exact final head before Q12 closeout.
+
+Remaining limitations: Q08 remains partial while H0 is active; Q09 controlled interruption recovery is not qualified. No product tests/builds, production operation, native InDesign, Antigravity, or measured throughput were part of this qualification.
 
 No product tests were requested or run. No product change is contained in this ledger branch.
