@@ -1,0 +1,472 @@
+{
+  "schemaVersion": "1.0",
+  "campaign": "SWARM-AUDIT-01",
+  "baseline": {
+    "repository": "Centaurioun/FolioWeave",
+    "commit": "843dcdb4798126bd9f04c006ac994943386138be"
+  },
+  "findings": [
+    {
+      "id": "FW-01-001",
+      "category": "01",
+      "title": "Offline IDML Story Composer uses regex-based XML parsing and rejects rich editorial markup",
+      "type": "CONFIRMED_DEFECT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "SRC-01-IDML-COMPOSER",
+          "kind": "repository",
+          "title": "packages/idml-core/src/composer/index.ts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/packages/idml-core/src/composer/index.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Direct code inspection of rewriteStoryXml showing regex-based XML tag matching and explicit rejection of Table, Footnote, Note, Br, HyperlinkTextSource, TextFrame, Rectangle, ContentType, TextVariable, CDATA, and XML comments."
+          ],
+          "limitations": [
+            "Static inspection only; no runtime test executed."
+          ]
+        },
+        {
+          "sourceId": "SRC-01-README-001",
+          "kind": "repository",
+          "title": "README.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/README.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Documents the intentionally narrow supported DOCX/IDML subset and confirms tables, footnotes, links, tracked changes, images, and partial inline formatting are rejected."
+          ],
+          "limitations": [
+            "Documentation statement; may lag future branches."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "rewriteStoryXml uses regex matchAll calls on XML strings and fails closed on rich markup.",
+          "sourceIds": [
+            "SRC-01-IDML-COMPOSER",
+            "SRC-01-README-001"
+          ],
+          "method": "static-code-inspection",
+          "scope": "packages/idml-core/src/composer/index.ts#L86-L120",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "In packages/idml-core/src/composer/index.ts (lines 86-120), rewriteStoryXml parses Story XML using regular expressions (matchAll) and rejects any Story containing Table, Footnote, Note, Br, HyperlinkTextSource, TextFrame, Rectangle, ContentType, TextVariable, CDATA, or XML comments.",
+      "inference": "Regex-based XML manipulation is fragile for real-world academic and magazine IDML archives and blocks partial inline formatting, tables, footnotes, and embedded frames from offline composition. For non-developer editors, fail-closed rejections without actionable block-level remediation or Turkish casing/soft-hyphen edge-case handling (İ/ı, U+00AD) create opaque dead ends.",
+      "proposedChangeOrAlternative": "Replace regex parsing in rewriteStoryXml with an order-preserving XML AST/DOM rewriter (reusing fast-xml-parser with preserveOrder) while maintaining strict fail-closed rejection for unmapped nodes.",
+      "benefit": "Eliminates regex parsing fragility and enables incremental support for richer editorial structures.",
+      "cost": "Medium engineering effort (refactor + XML round-trip tests).",
+      "dependencies": [
+        "Existing fast-xml-parser dependency in package.json."
+      ],
+      "risks": [
+        "Subtle whitespace or attribute-ordering diffs could alter untouched IDML bytes if serialization is not canonicalized."
+      ],
+      "counterarguments": [
+        "The current narrow lexical subset intentionally guarantees untouched surrounding XML bytes and fails closed safely."
+      ],
+      "independentVerification": [
+        "Run round-trip XML byte/semantic comparison tests on synthetic Stories with comments, attributes, and nested ranges."
+      ],
+      "licensing": "Compatible with existing repository dependency fast-xml-parser.",
+      "applicability": "Offline Editable Issue Composer and IDML derivative generation.",
+      "limitations": [
+        "Did not test against real commercial magazine IDML files or Adobe InDesign."
+      ]
+    },
+    {
+      "id": "FW-01-002",
+      "category": "01",
+      "title": "Package test glob (tests/*.test.ts) silently excludes in-package regression tests",
+      "type": "CONFIRMED_DEFECT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "SRC-01-PACKAGE-JSON",
+          "kind": "repository",
+          "title": "package.json",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/package.json",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Shows scripts.test is configured as 'tsx --test tests/*.test.ts', matching only top-level tests/*.test.ts files."
+          ],
+          "limitations": [
+            "Static inspection; CI workflow files were not executed."
+          ]
+        },
+        {
+          "sourceId": "SRC-01-DESIGN-DNA-TEST",
+          "kind": "repository",
+          "title": "packages/design-dna/src/correctness-regression.test.ts",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/packages/design-dna/src/correctness-regression.test.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Demonstrates an existing *.test.ts file located outside tests/ that is skipped by the default test script."
+          ],
+          "limitations": [
+            "File contents were not executed."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "scripts.test runs only tests/*.test.ts and omits packages/design-dna/src/correctness-regression.test.ts.",
+          "sourceIds": [
+            "SRC-01-PACKAGE-JSON",
+            "SRC-01-DESIGN-DNA-TEST"
+          ],
+          "method": "static-config-inspection",
+          "scope": "package.json#L20",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "package.json defines \"test\": \"tsx --test tests/*.test.ts\" (99 files in tests/), while packages/design-dna/src/correctness-regression.test.ts resides under packages/ and is not matched by that glob.",
+      "inference": "Developers and CI relying on npm test / bun run test may believe all regression suites passed when in-package tests were silently skipped.",
+      "proposedChangeOrAlternative": "Expand scripts.test to include packages/**/*.test.ts (or relocate package tests under tests/ consistently).",
+      "benefit": "Restores visibility and execution of Design DNA regression tests with minimal effort.",
+      "cost": "Low (one-line script change plus verification run).",
+      "dependencies": [
+        "None."
+      ],
+      "risks": [
+        "If the skipped test is currently stale or failing, enabling it may surface immediate failures that require fixes."
+      ],
+      "counterarguments": [
+        "CI might invoke packages/design-dna tests via a separate step (not verified in this read-only audit)."
+      ],
+      "independentVerification": [
+        "Run bun run test in an authorized sandbox and confirm total discovered test file count includes packages/design-dna/src/correctness-regression.test.ts."
+      ],
+      "licensing": "N/A (internal repository configuration).",
+      "applicability": "All local and CI test runs.",
+      "limitations": [
+        "Test suite was not executed per hard prohibition."
+      ]
+    },
+    {
+      "id": "FW-01-003",
+      "category": "01",
+      "title": "Native InDesign compatibility, calibration, and live host transport remain unverified in baseline",
+      "type": "SUSPECTED_DEFECT",
+      "status": "HISTORICAL",
+      "confidence": "MEDIUM",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-01-README",
+          "kind": "repository",
+          "title": "README.md",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/README.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Explicitly states Adobe InDesign compatibility is NOT TESTED and no native PDF/INDD export is produced by the app."
+          ],
+          "limitations": [
+            "Reflects baseline documentation, not live host testing."
+          ]
+        },
+        {
+          "sourceId": "SRC-01-RECON-68",
+          "kind": "repository",
+          "title": "FW-RECON-04-roadmap-ledger-68.md",
+          "publisherOrRepository": "FolioWeave-Audit-Lab/evidence",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/roadmap/FolioWeave_Roadmap_2026-10-26.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Shows Goal A (#01, #03, #04, #05, #06, #07), Goal B (#11), and Goal F (#39) are PARTIALLY_IMPLEMENTED, NOT_IMPLEMENTED, or ACCEPTED_HISTORICAL without current qualification."
+          ],
+          "limitations": [
+            "Reconciliation ledger summarizes historical worktrees rather than live execution."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Baseline explicitly disclaims tested Adobe InDesign compatibility and current native host qualification is outstanding.",
+          "sourceIds": [
+            "SRC-01-README",
+            "SRC-01-RECON-68"
+          ],
+          "method": "documentation-and-ledger-reconciliation",
+          "scope": "README.md; Goal A #01-#09, Goal B #11, Goal F #39",
+          "evidenceStatus": "HISTORICAL",
+          "confidence": "MEDIUM"
+        }
+      ],
+      "observation": "README.md states Adobe InDesign compatibility is untested, and FW-RECON-04 marks native placement, host ADR, and geometry calibration as partial/not implemented/historical despite 19 files under packages/native-bridge/src/.",
+      "inference": "Until a live, identity-verified, approval-gated pilot runs against the pinned baseline, generated IDML derivatives cannot be trusted as press-ready or guaranteed to open cleanly in Adobe InDesign.",
+      "proposedChangeOrAlternative": "Execute an approved, isolated Goal A pilot (#01/#03/#04/#05) with derivative copies, exact SHA-256 verification, and explicit operator approval before enabling native dispatch in the UI.",
+      "benefit": "Closes the largest gap between structural prototypes and real publishing utility.",
+      "cost": "High (requires licensed Adobe InDesign host, controlled fixtures, and ADR sign-off).",
+      "dependencies": [
+        "Licensed InDesign environment and approved transport ADR."
+      ],
+      "risks": [
+        "Host crashes, modal dialogs, partial writes, stale front-document locks, or wrong-target mutations if guardrails are bypassed."
+      ],
+      "counterarguments": [
+        "Offline structural QC and approximate previews already provide safe value without live InDesign automation."
+      ],
+      "independentVerification": [
+        "Open a baseline-generated IDML derivative in InDesign and record warnings, overset state, and source/derivative SHA-256 hashes."
+      ],
+      "licensing": "Requires valid Adobe InDesign license for live testing.",
+      "applicability": "Native publishing pipeline and press-ready proof workflows.",
+      "limitations": [
+        "No live InDesign instance was executed during this audit."
+      ]
+    },
+    {
+      "id": "FW-01-004",
+      "category": "01",
+      "title": "Monolithic server.ts (1,626 LOC) and src/App.tsx (1,035 LOC) increase change risk",
+      "type": "IMPROVEMENT",
+      "status": "OBSERVED_CURRENT",
+      "confidence": "HIGH",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-01-SERVER-TS",
+          "kind": "repository",
+          "title": "server.ts (1,626 lines)",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/server.ts",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Line-count measurement showing server.ts is 1,626 LOC alongside extracted modules in src/server/."
+          ],
+          "limitations": [
+            "Line count alone does not measure cyclomatic complexity."
+          ]
+        },
+        {
+          "sourceId": "SRC-01-APP-TSX",
+          "kind": "repository",
+          "title": "src/App.tsx (1,035 lines)",
+          "publisherOrRepository": "Centaurioun/FolioWeave",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/src/App.tsx",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Line-count measurement showing src/App.tsx is 1,035 LOC coordinating all 9 workspace sections."
+          ],
+          "limitations": [
+            "Static size metric only."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Core orchestration entrypoints server.ts (1,626 LOC), idml-core/src/index.ts (1,505 LOC), docx-core/src/index.ts (1,128 LOC), and src/App.tsx (1,035 LOC) are large monoliths.",
+          "sourceIds": [
+            "SRC-01-SERVER-TS",
+            "SRC-01-APP-TSX"
+          ],
+          "method": "static-file-metrics",
+          "scope": "server.ts, src/App.tsx, packages/idml-core/src/index.ts, packages/docx-core/src/index.ts",
+          "evidenceStatus": "OBSERVED_CURRENT",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "Four core files exceed 1,000 lines each: server.ts (1,626 LOC), packages/idml-core/src/index.ts (1,505 LOC), packages/docx-core/src/index.ts (1,128 LOC), and src/App.tsx (1,035 LOC).",
+      "inference": "Large multi-responsibility entrypoints increase merge conflict probability across parallel branches and complicate security auditing of route handlers and state transitions.",
+      "proposedChangeOrAlternative": "Incrementally decompose server.ts into Express routers by domain under src/server/routes/ and extract App.tsx view orchestration into hooks/contexts.",
+      "benefit": "Smaller blast radius for edits, clearer audit boundaries, fewer PR merge conflicts.",
+      "cost": "Medium (incremental refactoring PRs).",
+      "dependencies": [
+        "Coordinate with open PR triage (FW-01-006) to avoid churning active branches."
+      ],
+      "risks": [
+        "Refactors without full E2E coverage could introduce regressions in UI state or route wiring."
+      ],
+      "counterarguments": [
+        "Colocated handlers in server.ts make top-to-bottom reading of middleware order straightforward for a single-user local app."
+      ],
+      "independentVerification": [
+        "Compare diff conflict rates and module line counts before and after extraction."
+      ],
+      "licensing": "N/A.",
+      "applicability": "Maintainability and security reviewability.",
+      "limitations": [
+        "No automated complexity or coupling analyzer was run."
+      ]
+    },
+    {
+      "id": "FW-01-005",
+      "category": "01",
+      "title": "Lack of authorized real-magazine golden corpus blocks Design DNA calibration and benchmarks",
+      "type": "RESEARCH_HYPOTHESIS",
+      "status": "INFERRED",
+      "confidence": "MEDIUM",
+      "priority": "P2",
+      "sources": [
+        {
+          "sourceId": "SRC-01-RECON-68-005",
+          "kind": "repository",
+          "title": "FW-RECON-04-roadmap-ledger-68.md",
+          "publisherOrRepository": "FolioWeave-Audit-Lab/evidence",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/blob/843dcdb4798126bd9f04c006ac994943386138be/docs/roadmap/FolioWeave_Roadmap_2026-10-26.md",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Marks Goal B #12 (3-5 real IDML/PDF pairs), Goal C #21 (~50 issues), and Goal J #68 (held-out multi-issue evaluation) as BLOCKED_EXTERNAL due to missing authorized corpus."
+          ],
+          "limitations": [
+            "Does not rule out private local corpora outside this audit workspace."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Real-corpus-dependent validation tasks (#12, #21, #68) are explicitly blocked externally.",
+          "sourceIds": [
+            "SRC-01-RECON-68-005"
+          ],
+          "method": "ledger-reconciliation",
+          "scope": "Goal B #12, Goal C #20-#21, Goal J #66-#68",
+          "evidenceStatus": "INFERRED",
+          "confidence": "MEDIUM"
+        }
+      ],
+      "observation": "Synthetic fixtures verify parser invariants, but no authorized real-magazine IDML/PDF golden corpus exists in Git or the audit lab.",
+      "inference": "Heuristic page-range estimation, Design DNA era separation, and archetype scoring cannot be empirically validated for real academic/magazine publishing quality without a permitted, out-of-Git corpus.",
+      "proposedChangeOrAlternative": "Assemble an authorized, private, out-of-Git golden corpus (3-5 IDML/PDF issue pairs across design eras) under tests/fixtures/local-private/ and define a blind designer-agreement protocol.",
+      "benefit": "Enables empirical calibration of heuristics, Design DNA extraction, and era modeling without violating copyright or privacy.",
+      "cost": "External/operational (rights clearance, corpus curation, designer time).",
+      "dependencies": [
+        "Publication rights / permission for test issues."
+      ],
+      "risks": [
+        "Privacy/licensing exposure if real files are accidentally committed to Git."
+      ],
+      "counterarguments": [
+        "No-change to Git tracking rules is strictly required; synthetic tests remain valuable for structural invariants."
+      ],
+      "independentVerification": [
+        "Verify corpus stays strictly ignored via git check-ignore and run local-corpus structural audit."
+      ],
+      "licensing": "Requires explicit publisher authorization for private local use.",
+      "applicability": "Design DNA, Issue Planner calibration, and academic publishing evaluation.",
+      "limitations": [
+        "Audit lab does not contain private corpora."
+      ]
+    },
+    {
+      "id": "FW-01-006",
+      "category": "01",
+      "title": "Seven open PRs and divergent local branches create integration drift against main",
+      "type": "IMPROVEMENT",
+      "status": "PRIMARY_SOURCE_SUPPORTED",
+      "confidence": "HIGH",
+      "priority": "P1",
+      "sources": [
+        {
+          "sourceId": "SRC-01-OPEN-PRS",
+          "kind": "repository",
+          "title": "OPEN-PRS.json",
+          "publisherOrRepository": "FolioWeave-Audit-Lab/evidence",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/pulls",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Lists 7 open PRs (#10, #16, #33, #34, #43, #45, #62) targeting different base branches and commits."
+          ],
+          "limitations": [
+            "PR body text and review comments are not included in OPEN-PRS.json."
+          ]
+        },
+        {
+          "sourceId": "SRC-01-BRANCH-REG",
+          "kind": "repository",
+          "title": "FW-RECON-05-branch-register.md",
+          "publisherOrRepository": "FolioWeave-Audit-Lab/evidence",
+          "revisionOrPublicationDate": "2026-12-23",
+          "versionOrCommit": "843dcdb4798126bd9f04c006ac994943386138be",
+          "urlOrDoi": "https://github.com/Centaurioun/FolioWeave/branches",
+          "accessedDate": "2026-12-23",
+          "license": "private-repository-unspecified",
+          "supports": [
+            "Documents dozens of local branches marked UNIQUE_PATCHES_SEMANTIC_REVIEW that are 89-116 commits behind origin/main."
+          ],
+          "limitations": [
+            "Snapshot based on local ref database without remote fetch."
+          ]
+        }
+      ],
+      "evidenceLinks": [
+        {
+          "claim": "Seven open PRs target multiple bases (#43 -> goal/d-fidelity-parallel, #45 -> feat/docx-fidelity-parallel, #10/#16/#33/#34/#62 -> main) and numerous legacy branches carry unreviewed unique patches.",
+          "sourceIds": [
+            "SRC-01-OPEN-PRS",
+            "SRC-01-BRANCH-REG"
+          ],
+          "method": "metadata-and-branch-reconciliation",
+          "scope": "OPEN-PRS.json; FW-RECON-05-branch-register.md",
+          "evidenceStatus": "PRIMARY_SOURCE_SUPPORTED",
+          "confidence": "HIGH"
+        }
+      ],
+      "observation": "OPEN-PRS.json records 7 open PRs (#10, #16, #33 draft, #34, #43, #45, #62), several anchored to stale main SHAs (e.g., 9b35a443, 1ab5b96a, 4603287c) or non-main bases, while FW-RECON-05 lists many UNIQUE_PATCHES_SEMANTIC_REVIEW branches 89-116 commits behind main.",
+      "inference": "Unresolved stacked PRs and long-lived branches risk silently dropping security/fidelity fixes (such as PR #10 approval binding or PR #45 omitted placement formatting accounting) or duplicating effort.",
+      "proposedChangeOrAlternative": "Conduct a structured triage pass: close/archive superseded refs, explicitly decide PR #10 and #45/#43/#34/#62, and keep PR #33 parked until a remote MCP threat model is approved.",
+      "benefit": "Eliminates hidden drift, reduces cognitive load, and ensures security/fidelity fixes reach main.",
+      "cost": "Low-to-medium (maintainer review time).",
+      "dependencies": [
+        "Repository maintainer decisions."
+      ],
+      "risks": [
+        "Accidentally closing a branch that contains a unique unmerged security fix."
+      ],
+      "counterarguments": [
+        "Preserving historical branches as read-only archive refs costs almost nothing."
+      ],
+      "independentVerification": [
+        "Audit each PR diff against current main (843dcdb4) before closing or rebasing."
+      ],
+      "licensing": "N/A.",
+      "applicability": "Engineering governance and release hygiene.",
+      "limitations": [
+        "PR comments/bodies were not included in the evidence JSON."
+      ]
+    }
+  ]
+}
