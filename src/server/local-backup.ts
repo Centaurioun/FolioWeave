@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, unlinkSync, writeSync } from 'node:fs';
 import type { Stats } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, hostname as osHostname } from 'node:os';
 import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
@@ -18,11 +18,12 @@ const HASH = /^[a-f0-9]{64}$/;
 const DEFAULT_MAX_BYTES = 1024 * 1024 * 1024;
 const DEFAULT_MAX_FILES = 20_000;
 const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
+const MAX_LEASE_LOCK_BYTES = 4096;
 const APPLICATION_MANIFEST = 'application-backup-manifest-v1.json';
 const APPLICATION_FORMAT = 'folioweave-application-backup-v1';
 const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
 const APP_STORE_ROOTS = ['projects-v1', 'artifacts-v1', 'native-jobs-v1'] as const;
-const APP_DISPOSITIONS = [
+export const APP_DISPOSITIONS = [
   { id: 'projects', disposition: 'included-and-validated' },
   { id: 'artifacts', disposition: 'included-and-validated' },
   { id: 'native-jobs', disposition: 'included-recovered-no-replay' },
@@ -35,8 +36,16 @@ const APP_DISPOSITIONS = [
   { id: 'other-data-root-entries', disposition: 'excluded-unclassified' },
 ] as const;
 
+export const LOCAL_DATA_LEASE_BOUNDARY = {
+  isolationModel: 'single-user-local-os-account',
+  filesystemRequirement: 'local-posix-o-excl-non-network',
+  networkFilesystemsSupported: false,
+  autoBreakStaleLocks: false,
+  encryptionAtRest: 'os-volume-and-destination-required',
+} as const;
+
 const BackupFileSchema = z.object({ path: z.string().min(1).max(160), sha256: z.string().regex(HASH), sizeBytes: z.number().int().nonnegative().max(DEFAULT_MAX_BYTES) }).strict();
-const BackupManifestSchema = z.object({
+export const BackupManifestSchema = z.object({
   schemaVersion: z.literal(1),
   format: z.literal('folioweave-local-backup-v1'),
   backupId: z.string().uuid(),
@@ -45,7 +54,7 @@ const BackupManifestSchema = z.object({
   totalBytes: z.number().int().nonnegative().max(DEFAULT_MAX_BYTES),
   files: z.array(BackupFileSchema).min(1).max(DEFAULT_MAX_FILES),
 }).strict();
-const ApplicationManifestSchema = z.object({
+export const ApplicationManifestSchema = z.object({
   schemaVersion: z.literal(1),
   format: z.literal(APPLICATION_FORMAT),
   backupId: z.string().uuid(),
@@ -75,13 +84,108 @@ export interface LocalDataLease {
   releaseSync(): void;
 }
 
+export interface LocalDataLeaseDiagnostics {
+  readonly code: 'EEXIST';
+  readonly lockPath: string;
+  readonly pid: number | null;
+  readonly hostname: string | null;
+  readonly acquiredAt: string | null;
+  readonly status: 'parsed-json' | 'legacy-pid' | 'malformed-or-unrecognized' | 'symlink-or-nonregular' | 'unreadable';
+}
+
+export class LocalDataLeaseConflictError extends Error {
+  readonly code = 'EEXIST' as const;
+  readonly diagnostics: LocalDataLeaseDiagnostics;
+
+  constructor(diagnostics: LocalDataLeaseDiagnostics) {
+    super(
+      `FolioWeave data root is active or has a stale lease at ${diagnostics.lockPath} ` +
+      `(pid=${diagnostics.pid ?? 'unknown'}, hostname=${diagnostics.hostname ?? 'unknown'}, ` +
+      `acquiredAt=${diagnostics.acquiredAt ?? 'unknown'}, status=${diagnostics.status}); ` +
+      'stop all writers and inspect the lease before retrying',
+    );
+    this.name = 'LocalDataLeaseConflictError';
+    this.diagnostics = diagnostics;
+  }
+}
+
+/**
+ * Read-only, symlink-safe inspection of an existing lease lock file.
+ * Never modifies, breaks, unlinks, or steals the lock.
+ */
+export function inspectLocalDataLeaseLockFile(lockPath: string): LocalDataLeaseDiagnostics {
+  const base = {
+    code: 'EEXIST' as const,
+    lockPath,
+    pid: null,
+    hostname: null,
+    acquiredAt: null,
+  };
+  let fd: number | undefined;
+  try {
+    const stat = lstatSync(lockPath);
+    if (!stat.isFile() || stat.isSymbolicLink() || !ownedByCurrentUser(stat.uid) || stat.size > MAX_LEASE_LOCK_BYTES) {
+      return { ...base, status: 'symlink-or-nonregular' };
+    }
+    fd = openSync(lockPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const openedStat = fstatSync(fd);
+    if (!openedStat.isFile() || openedStat.dev !== stat.dev || openedStat.ino !== stat.ino || openedStat.size > MAX_LEASE_LOCK_BYTES) {
+      return { ...base, status: 'symlink-or-nonregular' };
+    }
+    const buf = Buffer.allocUnsafe(MAX_LEASE_LOCK_BYTES);
+    const bytesRead = readSync(fd, buf, 0, MAX_LEASE_LOCK_BYTES, 0);
+    const raw = buf.subarray(0, bytesRead).toString('utf8').trim();
+    if (!raw) return { ...base, status: 'malformed-or-unrecognized' };
+
+    if (/^\d{1,10}$/.test(raw)) {
+      const pid = Number(raw);
+      return Number.isSafeInteger(pid) && pid > 0
+        ? { ...base, pid, status: 'legacy-pid' }
+        : { ...base, status: 'malformed-or-unrecognized' };
+    }
+
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const pid = typeof parsed.pid === 'number' && Number.isSafeInteger(parsed.pid) && parsed.pid > 0 ? parsed.pid : null;
+        const host = typeof parsed.hostname === 'string' && parsed.hostname.length > 0 && parsed.hostname.length <= 255
+          ? parsed.hostname
+          : null;
+        const acquiredAt = typeof parsed.acquiredAt === 'string' && !Number.isNaN(Date.parse(parsed.acquiredAt))
+          ? parsed.acquiredAt
+          : null;
+        if (pid !== null || host !== null || acquiredAt !== null) {
+          return { ...base, pid, hostname: host, acquiredAt, status: 'parsed-json' };
+        }
+      }
+    } catch {
+      // Fall through to malformed-or-unrecognized.
+    }
+    return { ...base, status: 'malformed-or-unrecognized' };
+  } catch {
+    return { ...base, status: 'unreadable' };
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore close errors during read-only inspection */ }
+    }
+  }
+}
+
 /**
  * Cross-process cold-snapshot lease shared by the server entrypoint and backup/restore
- * CLI. Existing locks are never reclaimed automatically: after an unclean exit the
- * owner must inspect the PID/process and remove the stale lock deliberately.
+ * CLI.
+ *
+ * Security & consistency boundary (`FW-06-005`, `FW-05-008`):
+ * - Single-user local workstation model: `0700`/`0600` owner-only permissions do not
+ *   isolate same-OS-account processes, privileged users, or filesystem snapshots.
+ * - Local POSIX filesystem coordination only: relies on atomic `O_CREAT | O_EXCL | O_NOFOLLOW`.
+ *   Network filesystems (NFS/SMB) or external writers ignoring this lease are unsupported.
+ * - Existing locks are never broken or reclaimed automatically: on `EEXIST`, inspect the
+ *   structured PID/hostname/timestamp/lockPath diagnostics before removing a stale lock.
  */
 export async function acquireLocalDataLease(dataRoot: string, options: { createRoot?: boolean; adjustRootPermissions?: boolean } = {}): Promise<LocalDataLease> {
   const root = requireAbsolute(dataRoot, 'data root');
+  if (!basename(root)) throw new Error('Data root must not be the filesystem root');
   let parent: string;
   try { parent = await realpath(dirname(root)); }
   catch (error) {
@@ -105,12 +209,21 @@ export async function acquireLocalDataLease(dataRoot: string, options: { createR
   let fd: number;
   try { fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('FolioWeave data root is active or has a stale lease; stop all writers and inspect the lease before retrying');
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new LocalDataLeaseConflictError(inspectLocalDataLeaseLockFile(lockPath));
+    }
     throw error;
   }
   const identity = fstatSync(fd);
   try {
-    writeSync(fd, `${process.pid}\n`);
+    const leaseMetadata = JSON.stringify({
+      schemaVersion: 1,
+      pid: process.pid,
+      hostname: osHostname() || 'unknown',
+      acquiredAt: new Date().toISOString(),
+      lockPath,
+    });
+    writeSync(fd, `${leaseMetadata}\n`);
     fsyncSync(fd);
     await chmod(lockPath, 0o600);
   } catch (error) {
@@ -278,7 +391,9 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
     await new ProjectRepository(staged).ensureInitialized();
     const finalParent = await realpath(parent);
     if (finalParent !== parent || await exists(target)) throw new Error('Restore destination changed or already exists');
-    await rename(staged, target);
+    const reservation = await reserveNewDirectory(target);
+    try { await rename(staged, target); }
+    catch (error) { await removeOwnedEmptyDirectory(target, reservation).catch(() => undefined); throw error; }
     await chmod(target, 0o700);
     await syncDirectory(parent);
     return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes: manifest.totalBytes, manifestPath: join(backup, BACKUP_MANIFEST) };
@@ -371,7 +486,7 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
   const seen = new Set<string>();
   let totalBytes = 0;
   for (const item of manifest.files) {
-    validateApplicationPath(item.path);
+    validateApplicationFilePath(item.path);
     if (seen.has(item.path)) throw new Error('Application backup manifest contains duplicate paths');
     seen.add(item.path); totalBytes += item.sizeBytes;
   }
@@ -572,13 +687,9 @@ async function removeOwnedEmptyDirectory(target: string, identity: { dev: number
   if (current.isDirectory() && !current.isSymbolicLink() && current.dev === identity.dev && current.ino === identity.ino && (await readdir(target)).length === 0) await rm(target);
 }
 
-function validateApplicationPath(value: string): void {
-  if (value.includes('\\') || value.includes('\0') || value.startsWith('/') || value.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('Application backup contains an unsafe path');
+function validateApplicationFilePath(value: string): void {
+  if (typeof value !== 'string' || value.includes('\\') || value.includes('\0') || value.startsWith('/') || value.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('Application backup contains an unsafe path');
   const [store, ...parts] = value.split('/');
-  if (APP_STORE_ROOTS.includes(store as typeof APP_STORE_ROOTS[number]) && parts.length === 0) return;
-  if (store === 'projects-v1' && parts.length === 1 && parts[0] === SOURCES) return;
-  if (store === 'artifacts-v1' && parts.length === 1 && parts[0] === 'objects') return;
-  if (store === 'artifacts-v1' && parts.length === 2 && parts[0] === 'objects' && ['source', 'derivative', 'report'].includes(parts[1]!)) return;
   if (store === 'projects-v1') {
     if (parts.length === 1 && parts[0] === WORKSPACE) return;
     if (parts.length === 2 && parts[0] === SOURCES && SOURCE_ID.test(parts[1]!.slice(0, -5)) && parts[1]!.endsWith('.blob')) return;
@@ -592,6 +703,16 @@ function validateApplicationPath(value: string): void {
     if (parts.length === 1 && /^jobs\.recovery-tail\.[a-f0-9-]{36}$/.test(parts[0]!)) return;
   }
   throw new Error('Application backup contains an unsupported store path');
+}
+
+function validateApplicationPath(value: string): void {
+  if (typeof value !== 'string' || value.includes('\\') || value.includes('\0') || value.startsWith('/') || value.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('Application backup contains an unsafe path');
+  const [store, ...parts] = value.split('/');
+  if (APP_STORE_ROOTS.includes(store as typeof APP_STORE_ROOTS[number]) && parts.length === 0) return;
+  if (store === 'projects-v1' && parts.length === 1 && parts[0] === SOURCES) return;
+  if (store === 'artifacts-v1' && parts.length === 1 && parts[0] === 'objects') return;
+  if (store === 'artifacts-v1' && parts.length === 2 && parts[0] === 'objects' && ['source', 'derivative', 'report'].includes(parts[1]!)) return;
+  validateApplicationFilePath(value);
 }
 
 function parseWorkspace(bytes: Buffer): { files: Array<{ fileId: string; sizeBytes: number; sha256: string }> } {
@@ -620,7 +741,7 @@ function checkedLimit(value: number, ceiling: number, label: string): number {
 }
 
 function requireAbsolute(value: string, label: string): string {
-  if (!value || !isAbsolute(value)) throw new Error(`${label} must be absolute`);
+  if (typeof value !== 'string' || !value || value.includes('\0') || !isAbsolute(value)) throw new Error(`${label} must be absolute`);
   const resolved = resolve(value);
   if (resolved !== value) throw new Error(`${label} must not contain traversal or noncanonical segments`);
   return resolved;

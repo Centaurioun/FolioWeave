@@ -1,31 +1,107 @@
 import { randomBytes } from 'node:crypto';
 
 export const AI_CONSENT_TTL_MS = 2 * 60 * 1000;
+export const AI_CONSENT_DISCLOSURE_VERSION = 'gemini-minimized-v1';
 export const AI_CONSENT_PURPOSE = 'Suggest a layout archetype from minimized structural article metadata.';
 export const AI_CONSENT_SCOPE = 'Gemini receives editorial role, word/segment/table/footnote/image counts, segment roles, archetype content roles, and expected layout slot tokens only when they match a fixed FolioWeave allowlist (headline, subtitle, byline, heroImage, lead, heading, body, pullQuote, table, footnote, caption). Unknown slot labels are omitted. It does not receive source text, names, filenames, IDs, media, or source hashes.';
 export const AI_CONSENT_RETENTION = 'Google Gemini API terms vary by billing status and region. Unpaid service content may be used to improve Google products and reviewed by humans. Paid service prompts are not used for product improvement, but Google may retain prompts/responses for a limited period for abuse monitoring and legal requirements. Current official terms: https://ai.google.dev/gemini-api/terms ; https://ai.google.dev/gemini-api/docs/zdr';
 
-interface Grant { projectId: string; articleId: string; sourceSha256: string; expiresAt: number; }
+const MAX_SCOPE_ID_LENGTH = 256;
+const MAX_TOKEN_LENGTH = 256;
+const MAX_ACTIVE_GRANTS = 1024;
+const SHA256_HEX = /^[a-f0-9]{64}$/;
+const CONTROL_OR_WHITESPACE = /[\x00-\x1f\x7f\s]/;
 
-/** Volatile, single use only. Grants are intentionally process-local and never persisted. */
+export interface AIConsentOptIn {
+  confirmed: boolean;
+  disclosureVersion: string;
+}
+
+interface Grant {
+  projectId: string;
+  articleId: string;
+  sourceSha256: string;
+  expiresAt: number;
+}
+
+function isValidScopeId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_SCOPE_ID_LENGTH && !CONTROL_OR_WHITESPACE.test(value);
+}
+
+function isValidSha256(value: unknown): value is string {
+  return typeof value === 'string' && SHA256_HEX.test(value);
+}
+
+function isValidToken(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_TOKEN_LENGTH && !CONTROL_OR_WHITESPACE.test(value);
+}
+
+export function validateAIConsentOptIn(optIn: unknown): optIn is AIConsentOptIn {
+  if (!optIn || typeof optIn !== 'object' || Array.isArray(optIn)) return false;
+  const candidate = optIn as Record<string, unknown>;
+  return candidate.confirmed === true && candidate.disclosureVersion === AI_CONSENT_DISCLOSURE_VERSION;
+}
+
+/**
+ * Volatile, single-use-only AI consent grant registry.
+ * Grants are intentionally process-local, never persisted, and never call external APIs.
+ */
 export class AIConsentGrants {
   private readonly grants = new Map<string, Grant>();
   constructor(private readonly now: () => number = Date.now) {}
 
-  issue(projectId: string, articleId: string, sourceSha256: string): string {
+  get activeGrantCount(): number {
     this.sweep();
+    return this.grants.size;
+  }
+
+  issue(projectId: string, articleId: string, sourceSha256: string, optIn?: AIConsentOptIn): string {
+    if (optIn !== undefined && !validateAIConsentOptIn(optIn)) {
+      throw new Error('AI_DISCLOSURE_CONFIRMATION_REQUIRED');
+    }
+    if (!isValidScopeId(projectId) || !isValidScopeId(articleId) || !isValidSha256(sourceSha256)) {
+      throw new Error('INVALID_AI_CONSENT_SCOPE');
+    }
+    const now = this.now();
+    this.sweep(now);
+    if (this.grants.size >= MAX_ACTIVE_GRANTS) {
+      throw new Error('AI_CONSENT_CAPACITY_REACHED');
+    }
     const token = randomBytes(32).toString('base64url');
-    this.grants.set(token, { projectId, articleId, sourceSha256, expiresAt: this.now() + AI_CONSENT_TTL_MS });
+    this.grants.set(token, { projectId, articleId, sourceSha256, expiresAt: now + AI_CONSENT_TTL_MS });
     return token;
   }
 
-  revoke(token: string): boolean { return this.grants.delete(token); }
-
-  consume(token: string, projectId: string, articleId: string, sourceSha256: string): boolean {
-    const grant = this.grants.get(token);
-    this.grants.delete(token);
-    return Boolean(grant && grant.expiresAt > this.now() && grant.projectId === projectId && grant.articleId === articleId && grant.sourceSha256 === sourceSha256);
+  revoke(token: string): boolean {
+    this.sweep();
+    if (!isValidToken(token)) return false;
+    return this.grants.delete(token);
   }
 
-  private sweep() { for (const [token, grant] of this.grants) if (grant.expiresAt <= this.now()) this.grants.delete(token); }
+  consume(token: string, projectId: string, articleId: string, sourceSha256: string): boolean {
+    const now = this.now();
+    if (!isValidToken(token)) {
+      this.sweep(now);
+      return false;
+    }
+    const grant = this.grants.get(token);
+    this.grants.delete(token);
+    this.sweep(now);
+    return Boolean(
+      grant &&
+      grant.expiresAt > now &&
+      isValidScopeId(projectId) &&
+      isValidScopeId(articleId) &&
+      isValidSha256(sourceSha256) &&
+      grant.projectId === projectId &&
+      grant.articleId === articleId &&
+      grant.sourceSha256 === sourceSha256,
+    );
+  }
+
+  private sweep(now: number = this.now()) {
+    for (const [token, grant] of this.grants) {
+      if (grant.expiresAt <= now) this.grants.delete(token);
+    }
+  }
 }
