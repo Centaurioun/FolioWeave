@@ -9,6 +9,10 @@ import multer from 'multer';
 import { z } from 'zod';
 import { createServer as createViteServer } from 'vite';
 import {
+  APPROVAL_CONSUMPTION_CONTRACT_ID,
+  APPROVAL_CONSUMPTION_CONTRACT_VERSION,
+  APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+  buildResolvedTargetProjection,
   EditOperation,
   EditOperationSchema,
   IssuePlanArticleItemSchema,
@@ -40,6 +44,13 @@ import {
 } from './packages/fixtures/src/index.ts';
 import { ProjectRepository, projectRepository } from './src/server/repository.ts';
 import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
+import {
+  admitApprovedNativeOperation,
+  ApprovalAdmissionError,
+  ApprovalClaimJournal,
+  computeTargetSafetyFacts,
+  sha256Utf8NfcJson,
+} from './src/server/approval-claim-journal.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore } from './src/server/artifact-store.ts';
 import { acquireLocalDataLease } from './src/server/local-backup.ts';
@@ -96,6 +107,7 @@ const IssuePlanPatchRequestSchema = z.object({
 
 export interface AppServerOptions {
   approvalStore?: LocalApprovalStore;
+  claimJournal?: ApprovalClaimJournal;
   artifactStore?: LocalArtifactStore;
   jobStore?: NativeJobStore;
   pairingSecret?: string;
@@ -258,6 +270,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
     now: options.now,
   });
   await approvalStore.load();
+  const claimJournal = options.claimJournal ?? new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
+    ...(options.now ? { now: options.now } : {}),
+    approvalStorePath: approvalStore.getStoragePath(),
+  });
+  await claimJournal.load();
+  await claimJournal.reconcileApprovalClaims({ approvalStore, jobStore });
   const localPairing = new LocalPairing(options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET, {
     now: options.now,
   });
@@ -429,7 +447,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
     return result.status === 'accepted-untrusted' ? res.status(200).json({ ...result, transportObserved: true, hostVersionEvidence: 'CLAIMED', nativeDocumentInspection: 'NOT PERFORMED', nativeProof: 'NOT AVAILABLE' })
       : res.status(409).json({ error: 'NATIVE_DISCOVERY_REPORT_REFUSED', reason: result.reason, ...discoveryDisabled });
   });
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({
+    limit: '5mb',
+    verify: (req, _res, buf) => {
+      (req as express.Request & { rawBodyText?: string }).rawBodyText = buf.toString('utf8');
+    },
+  }));
   app.get('/api/ai/disclosure', (_req, res) => res.json({ provider: 'Google Gemini API', purpose: AI_CONSENT_PURPOSE, scope: AI_CONSENT_SCOPE, retention: AI_CONSENT_RETENTION, disclosureVersion: 'gemini-minimized-v1' }));
   app.post('/api/native-discovery/activation', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -680,6 +703,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       localPairingEnabled: localPairing.enabled,
       nativeMutationEnabled: false,
       jobRecoveryDiagnostics: jobStore.getRecoveryDiagnostics(),
+      approvalClaimDiagnostics: claimJournal.getRecoveryDiagnostics(),
       securityNotice:
         'Yerel eşleştirme sırrı yalnızca bu iş istasyonunda açıkça yapılandırıldığında onay kaydı oluşturabilir. Yerel belge değişikliği bu sürümde devre dışıdır.',
       aiProvider: aiStatus,
@@ -1206,12 +1230,32 @@ export async function createAppServer(options: AppServerOptions = {}) {
     return res.json({ paired: false });
   });
 
+  const ensureSourceArtifactForFile = async (
+    file: NonNullable<ReturnType<typeof repository.getFile>>,
+  ) => {
+    const existing = (await artifactStore.list()).find(
+      (item) => item.kind === 'source' && item.projectId === file.projectId && item.sha256 === file.sha256,
+    );
+    if (existing) return existing;
+    const bytes = repository.getFileBuffer(file.fileId);
+    if (!bytes) throw new Error('SOURCE_ARTIFACT_NOT_FOUND');
+    const created = await artifactStore.putSource({ projectId: file.projectId, bytes });
+    if (created.sha256 !== file.sha256) throw new Error('SOURCE_ARTIFACT_IDENTITY_MISMATCH');
+    return created;
+  };
+
   const buildApprovalScope = (
     fileId: string,
     planId: string,
     expectedVersion: number,
-    effectiveOperation: ReturnType<typeof EditOperationSchema.parse>
-  ): { scope: ApprovalScope; report: NonNullable<ReturnType<typeof repository.getIdmlReport>> } => {
+    effectiveOperation: ReturnType<typeof EditOperationSchema.parse>,
+    admissionBinding?: { sourceArtifactId: string },
+  ): {
+    scope: ApprovalScope;
+    report: NonNullable<ReturnType<typeof repository.getIdmlReport>>;
+    plan: NonNullable<ReturnType<typeof repository.getIssuePlan>>;
+    file: NonNullable<ReturnType<typeof repository.getFile>>;
+  } => {
     const file = repository.getFile(fileId);
     const report = repository.getIdmlReport(fileId);
     if (!file || file.kind !== 'idml' || !report) throw new Error('IDML_DOCUMENT_NOT_FOUND');
@@ -1228,17 +1272,46 @@ export async function createAppServer(options: AppServerOptions = {}) {
     }
     const capability = mutatingOperationCapabilities[effectiveOperation.operation];
     if (!capability) throw new Error('OPERATION_CAPABILITY_UNSUPPORTED');
+    const operationDigest = digestOperation(effectiveOperation);
+    let resolvedTargetDigest: string | undefined;
+    if (admissionBinding) {
+      const targetSafetyFacts = computeTargetSafetyFacts(report, plan, effectiveOperation);
+      resolvedTargetDigest = sha256Utf8NfcJson(
+        buildResolvedTargetProjection({
+          projectId: file.projectId,
+          documentId: file.fileId,
+          documentFingerprint: report.documentFingerprint,
+          sourceArtifactId: admissionBinding.sourceArtifactId,
+          sourceSha256: file.sha256,
+          planId: plan.planId,
+          planVersion: plan.version,
+          operationDigest,
+          operation: effectiveOperation.operation,
+          target: effectiveOperation.target,
+          ...(effectiveOperation.sourceArticleId !== undefined
+            ? { sourceArticleId: effectiveOperation.sourceArticleId }
+            : {}),
+          ...(effectiveOperation.bindingState !== undefined
+            ? { bindingState: effectiveOperation.bindingState }
+            : {}),
+          targetSafetyFacts,
+        }),
+      );
+    }
     return {
+      file,
+      plan,
       report,
       scope: {
         projectId: file.projectId,
         documentId: file.fileId,
         sourceSha256: file.sha256,
         documentFingerprint: report.documentFingerprint,
-        operationDigest: digestOperation(effectiveOperation),
+        operationDigest,
         planId: plan.planId,
         planVersion: plan.version,
         capabilities: [capability],
+        ...(admissionBinding ? { sourceArtifactId: admissionBinding.sourceArtifactId, resolvedTargetDigest } : {}),
       },
     };
   };
@@ -1259,10 +1332,20 @@ export async function createAppServer(options: AppServerOptions = {}) {
       if (typeof planId !== 'string' || !Number.isSafeInteger(expectedVersion)) {
         return res.status(400).json({ error: 'ISSUE_PLAN_VERSION_REQUIRED' });
       }
+      const targetFile = repository.getFile(String(fileId || ''));
+      if (!targetFile || targetFile.kind !== 'idml') {
+        throw new Error('IDML_DOCUMENT_NOT_FOUND');
+      }
+      const sourceArtifact = await ensureSourceArtifactForFile(targetFile);
       const effectiveOperation = { ...parsedOperation, requiresApproval: true };
-      const { scope, report } = buildApprovalScope(String(fileId || ''), planId, expectedVersion, effectiveOperation);
-      const file = repository.getFile(String(fileId));
-      const snapshot = repository.getWorkspaceSnapshot(file!.projectId);
+      const { scope, report } = buildApprovalScope(
+        String(fileId || ''),
+        planId,
+        expectedVersion,
+        effectiveOperation,
+        { sourceArtifactId: sourceArtifact.artifactId },
+      );
+      const snapshot = repository.getWorkspaceSnapshot(targetFile.projectId);
       const semanticContext = getOperationContext(
         report,
         scope.sourceSha256,
@@ -1280,7 +1363,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
         identity.actorId,
         new Date((options.now ?? Date.now)() + requestedTtl * 1000).toISOString()
       );
-      return res.status(201).json({ approval, nativeMutationEnabled: false });
+      return res.status(201).json({
+        approval,
+        contractRef: {
+          contractId: APPROVAL_CONSUMPTION_CONTRACT_ID,
+          contractVersion: APPROVAL_CONSUMPTION_CONTRACT_VERSION,
+          schemaFingerprint: APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+        },
+        nativeMutationEnabled: false,
+      });
     } catch (error) {
       return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled: false });
     }
@@ -1338,7 +1429,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
           });
         }
         const approvalOperation = { ...parsedOp, requiresApproval: true };
-        const { scope } = buildApprovalScope(file.fileId, planId, expectedVersion, approvalOperation);
+        const storedApproval = await approvalStore.get(approvalId);
+        const admissionBinding = storedApproval?.scope.sourceArtifactId !== undefined
+          ? { sourceArtifactId: storedApproval.scope.sourceArtifactId }
+          : undefined;
+        const { scope } = buildApprovalScope(file.fileId, planId, expectedVersion, approvalOperation, admissionBinding);
         const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
         const approvalVerified = identity
           ? await approvalStore.verify(approvalId, scope, identity.actorId)
@@ -1367,6 +1462,171 @@ export async function createAppServer(options: AppServerOptions = {}) {
         authorizationStatus: 'denied',
         nativeMutationEnabled: false,
         error: (err as Error).message,
+      });
+    }
+  });
+
+  // Atomic single-use approval consumption + durable queued job admission (Option B).
+  // Preserves nativeMutationEnabled: false and never dispatches to live InDesign.
+  app.post('/api/operations/admit', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const disabled = { nativeMutationEnabled: false, nativeCommandDispatches: 0 as const };
+    if (!hasSameOriginLoopbackRequest(req)) {
+      return res.status(403).json({ error: 'LOCAL_ADMISSION_ORIGIN_REQUIRED', ...disabled });
+    }
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return res.status(400).json({ error: 'ERR_SCHEMA_FIELD_VIOLATION', code: 'ERR_SCHEMA_FIELD_VIOLATION', ...disabled });
+    }
+    const record = body as Record<string, unknown>;
+    if (Object.hasOwn(record, 'actorId')) {
+      return res.status(403).json({ error: 'ERR_UNAUTHENTICATED_OR_ACTOR_OVERRIDE', code: 'ERR_UNAUTHENTICATED_OR_ACTOR_OVERRIDE', ...disabled });
+    }
+    const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
+    if (!identity) {
+      return res.status(401).json({ error: 'ERR_UNAUTHENTICATED_OR_ACTOR_OVERRIDE', code: 'ERR_UNAUTHENTICATED_OR_ACTOR_OVERRIDE', ...disabled });
+    }
+
+    const allowedAdmissionBodyKeys = new Set([
+      'contractId',
+      'contractVersion',
+      'schemaFingerprint',
+      'projectId',
+      'fileId',
+      'planId',
+      'expectedVersion',
+      'approvalId',
+      'idempotencyKey',
+      'mode',
+      'operation',
+      'bindingDigest',
+      'operationDigest',
+      'resolvedTargetDigest',
+      'sourceSha256',
+      'sourceArtifactId',
+      'documentFingerprint',
+      'hostObservation',
+      'allowSyntheticHostClaimPromotion',
+    ]);
+    for (const key of Object.keys(record)) {
+      if (!allowedAdmissionBodyKeys.has(key)) {
+        return res.status(422).json({
+          error: 'ERR_SCHEMA_FIELD_VIOLATION',
+          code: 'ERR_SCHEMA_FIELD_VIOLATION',
+          message: `Unrecognized admission field: ${key}`,
+          ...disabled,
+        });
+      }
+    }
+
+    try {
+      const fileId = typeof record.fileId === 'string' ? record.fileId : '';
+      const resolvedFile = fileId ? repository.getFile(fileId) : undefined;
+      const projectId = typeof record.projectId === 'string'
+        ? record.projectId
+        : (resolvedFile?.projectId ?? '');
+      const rawBodyJson = (req as express.Request & { rawBodyText?: string }).rawBodyText;
+
+      const result = await admitApprovedNativeOperation({
+        claimJournal,
+        approvalStore,
+        jobStore,
+        sessionIdentity: identity,
+        callerSuppliedActorId: record.actorId,
+        contractId: record.contractId,
+        contractVersion: record.contractVersion,
+        schemaFingerprint: record.schemaFingerprint,
+        projectId,
+        fileId,
+        planId: typeof record.planId === 'string' ? record.planId : '',
+        expectedVersion: record.expectedVersion as number,
+        approvalId: typeof record.approvalId === 'string' ? record.approvalId : '',
+        idempotencyKey: typeof record.idempotencyKey === 'string' ? record.idempotencyKey : '',
+        mode: (record.mode as 'mutate' | 'inspect' | 'compose-idml' | undefined) ?? 'mutate',
+        operation: record.operation,
+        rawBodyJson,
+        expectedBindingDigest: record.bindingDigest,
+        expectedOperationDigest: record.operationDigest,
+        expectedResolvedTargetDigest: record.resolvedTargetDigest,
+        expectedSourceSha256: record.sourceSha256,
+        expectedSourceArtifactId: record.sourceArtifactId,
+        expectedDocumentFingerprint: record.documentFingerprint,
+        hostObservation: record.hostObservation,
+        allowSyntheticHostClaimPromotion: record.allowSyntheticHostClaimPromotion,
+        now: options.now,
+        resolveCurrentState: async () => {
+          const file = repository.getFile(fileId);
+          const report = repository.getIdmlReport(fileId);
+          const plan = repository.getIssuePlan(typeof record.planId === 'string' ? record.planId : '');
+          if (!file || file.kind !== 'idml' || !report || !plan) {
+            throw new ApprovalAdmissionError(
+              'ERR_STALE_SOURCE_OR_PLAN_IDENTITY',
+              404,
+              'IDML_DOCUMENT_OR_PLAN_NOT_FOUND',
+            );
+          }
+          const sourceArtifact = (await artifactStore.list()).find(
+            (item) => item.kind === 'source' && item.projectId === file.projectId && item.sha256 === file.sha256,
+          );
+          if (!sourceArtifact) {
+            throw new ApprovalAdmissionError(
+              'ERR_STALE_SOURCE_OR_PLAN_IDENTITY',
+              409,
+              'SOURCE_ARTIFACT_NOT_FOUND',
+            );
+          }
+          const snapshot = repository.getWorkspaceSnapshot(file.projectId);
+          const semanticContext = getOperationContext(
+            report,
+            file.sha256,
+            new Set((snapshot?.archetypes ?? []).map((archetype) => archetype.archetypeId)),
+            new Set(),
+          );
+          return { file, report, plan, sourceArtifact, semanticContext };
+        },
+      });
+
+      if (result.outcome === 'reconciled-aborted') {
+        return res.status(409).json({
+          error: 'RECONCILED_ABORTED_APPROVAL_EXHAUSTED',
+          code: 'RECONCILED_ABORTED_APPROVAL_EXHAUSTED',
+          status: result.outcome,
+          claim: result.claim,
+          digests: result.digests,
+          ...disabled,
+        });
+      }
+
+      return res.status(result.outcome === 'admitted' ? 201 : 200).json({
+        status: result.outcome,
+        jobId: result.job?.jobId,
+        job: result.job,
+        claim: result.claim,
+        digests: result.digests,
+        ...disabled,
+      });
+    } catch (err) {
+      if (err instanceof IdempotencyConflictError) {
+        return res.status(409).json({
+          error: 'ERR_IDEMPOTENCY_CONFLICT',
+          code: 'ERR_IDEMPOTENCY_CONFLICT',
+          message: err.message,
+          ...disabled,
+        });
+      }
+      if (err instanceof ApprovalAdmissionError) {
+        return res.status(err.httpStatus).json({
+          error: err.code,
+          code: err.code,
+          reason: err.reason,
+          message: err.message,
+          ...disabled,
+        });
+      }
+      return res.status(422).json({
+        error: 'ERR_ADMISSION_FAILED',
+        message: (err as Error).message,
+        ...disabled,
       });
     }
   });

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readFile, rename, rm, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
 export interface ApprovalScope {
@@ -14,6 +14,10 @@ export interface ApprovalScope {
   capabilities: string[];
   /** Optional strict binding for a future IDML-to-INDD lineage approval. */
   idmlInddLineageScopeDigest?: string;
+  /** Optional server-owned LocalArtifactStore source artifact identity (required at atomic admission). */
+  sourceArtifactId?: string;
+  /** Optional admission-time resolved target projection digest (required at atomic admission). */
+  resolvedTargetDigest?: string;
 }
 
 export interface ApprovalRecord {
@@ -48,6 +52,9 @@ const SCOPE_KEYS = [
   'operationDigest', 'planId', 'planVersion', 'capabilities',
 ];
 const LINEAGE_SCOPE_KEY = 'idmlInddLineageScopeDigest';
+const SOURCE_ARTIFACT_ID_KEY = 'sourceArtifactId';
+const RESOLVED_TARGET_DIGEST_KEY = 'resolvedTargetDigest';
+const OPTIONAL_SCOPE_KEYS = [LINEAGE_SCOPE_KEY, SOURCE_ARTIFACT_ID_KEY, RESOLVED_TARGET_DIGEST_KEY] as const;
 
 function requireNonEmpty(value: unknown, name: string): asserts value is string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`INVALID_APPROVAL_${name.toUpperCase()}`);
@@ -71,8 +78,11 @@ function validateScope(input: unknown): ApprovalScope {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('INVALID_APPROVAL_SCOPE');
   const value = input as Record<string, unknown>;
   const keys = Object.keys(value);
-  const hasLineageDigest = keys.includes(LINEAGE_SCOPE_KEY);
-  exactKeys(value, hasLineageDigest ? [...SCOPE_KEYS, LINEAGE_SCOPE_KEY] : SCOPE_KEYS, 'SCOPE');
+  const optionalPresent = OPTIONAL_SCOPE_KEYS.filter((optionalKey) => keys.includes(optionalKey));
+  const hasLineageDigest = optionalPresent.includes(LINEAGE_SCOPE_KEY);
+  const hasSourceArtifactId = optionalPresent.includes(SOURCE_ARTIFACT_ID_KEY);
+  const hasResolvedTargetDigest = optionalPresent.includes(RESOLVED_TARGET_DIGEST_KEY);
+  exactKeys(value, [...SCOPE_KEYS, ...optionalPresent], 'SCOPE');
   for (const key of ['projectId', 'documentId', 'documentFingerprint', 'planId']) {
     requireNonEmpty(value[key], key);
   }
@@ -92,6 +102,12 @@ function validateScope(input: unknown): ApprovalScope {
   if (hasLineageDigest && (typeof value[LINEAGE_SCOPE_KEY] !== 'string' || !HEX_SHA256.test(value[LINEAGE_SCOPE_KEY] as string))) {
     throw new Error('INVALID_APPROVAL_IDML_INDD_LINEAGE_SCOPE_DIGEST');
   }
+  if (hasSourceArtifactId) {
+    requireNonEmpty(value[SOURCE_ARTIFACT_ID_KEY], 'source_artifact_id');
+  }
+  if (hasResolvedTargetDigest && (typeof value[RESOLVED_TARGET_DIGEST_KEY] !== 'string' || !HEX_SHA256.test(value[RESOLVED_TARGET_DIGEST_KEY] as string))) {
+    throw new Error('INVALID_APPROVAL_RESOLVED_TARGET_DIGEST');
+  }
   return {
     projectId: value.projectId as string,
     documentId: value.documentId as string,
@@ -102,6 +118,8 @@ function validateScope(input: unknown): ApprovalScope {
     planVersion: value.planVersion as number,
     capabilities: [...value.capabilities] as string[],
     ...(hasLineageDigest ? { idmlInddLineageScopeDigest: (value[LINEAGE_SCOPE_KEY] as string).toLowerCase() } : {}),
+    ...(hasSourceArtifactId ? { sourceArtifactId: value[SOURCE_ARTIFACT_ID_KEY] as string } : {}),
+    ...(hasResolvedTargetDigest ? { resolvedTargetDigest: (value[RESOLVED_TARGET_DIGEST_KEY] as string).toLowerCase() } : {}),
   };
 }
 
@@ -140,7 +158,9 @@ function sameScope(a: ApprovalScope, b: ApprovalScope): boolean {
     a.operationDigest === b.operationDigest && a.planId === b.planId &&
     a.planVersion === b.planVersion && a.capabilities.length === b.capabilities.length &&
     a.capabilities.every((capability, index) => capability === b.capabilities[index]) &&
-    a.idmlInddLineageScopeDigest === b.idmlInddLineageScopeDigest;
+    a.idmlInddLineageScopeDigest === b.idmlInddLineageScopeDigest &&
+    a.sourceArtifactId === b.sourceArtifactId &&
+    a.resolvedTargetDigest === b.resolvedTargetDigest;
 }
 
 type PersistenceHook = (commitSnapshot: () => Promise<void>) => Promise<void>;
@@ -150,7 +170,9 @@ type AfterRenameHook = () => Promise<void>;
  * Stores approval events; this class does not authenticate actors. Callers must pass
  * an actorId established by a separately verified local pairing flow. A persisted
  * actorId is audit data, never evidence that a caller is currently authenticated.
- * Writes are serialized within this instance; multi-process access is unsupported.
+ * Mutations serialize both in-process (`writeQueue`) and across local processes via
+ * `O_CREAT | O_EXCL | O_NOFOLLOW` lock fencing (`approval.writer-lock`), reloading
+ * authoritative disk state before applying any state transition.
  */
 export class LocalApprovalStore {
   private records: ApprovalRecord[] = [];
@@ -161,15 +183,33 @@ export class LocalApprovalStore {
   private readonly now: () => number;
   private readonly persistenceHook?: PersistenceHook;
   private readonly afterRenameHook?: AfterRenameHook;
+  private readonly lockPath: string;
+  private readonly lockTimeoutMs: number;
 
   constructor(
     private readonly storagePath: string,
-    options: { now?: () => number; persistenceHook?: PersistenceHook; afterRenameHook?: AfterRenameHook } = {}
+    options: {
+      now?: () => number;
+      persistenceHook?: PersistenceHook;
+      afterRenameHook?: AfterRenameHook;
+      lockPath?: string;
+      lockTimeoutMs?: number;
+    } = {}
   ) {
     if (!path.isAbsolute(storagePath)) throw new Error('APPROVAL_STORE_PATH_MUST_BE_ABSOLUTE');
     this.now = options.now ?? Date.now;
     this.persistenceHook = options.persistenceHook;
     this.afterRenameHook = options.afterRenameHook;
+    this.lockPath = options.lockPath ? path.resolve(options.lockPath) : `${this.storagePath}.writer-lock`;
+    this.lockTimeoutMs = options.lockTimeoutMs ?? 3000;
+  }
+
+  getStoragePath(): string {
+    return this.storagePath;
+  }
+
+  isPoisoned(): boolean {
+    return this.poisoned;
   }
 
   async load(): Promise<ApprovalRecord[]> {
@@ -182,24 +222,35 @@ export class LocalApprovalStore {
     return this.records.map(cloneRecord);
   }
 
+  async reload(): Promise<ApprovalRecord[]> {
+    return this.serialized(async () => {
+      if (this.poisoned) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
+      this.records = await this.readStore();
+      this.loaded = true;
+      return this.records.map(cloneRecord);
+    });
+  }
+
   async create(scopeInput: ApprovalScope, actorId: string, expiresAt: string): Promise<ApprovalRecord> {
     return this.serialized(async () => {
-      const scope = validateScope(scopeInput);
-      requireNonEmpty(actorId, 'actor_id');
-      requireTimestamp(expiresAt, 'expires_at');
-      const createdAt = new Date(this.now()).toISOString();
-      if (Date.parse(expiresAt) <= Date.parse(createdAt)) throw new Error('INVALID_APPROVAL_EXPIRY');
-      const record: ApprovalRecord = {
-        approvalId: crypto.randomUUID(),
-        scope,
-        actorId: actorId.trim(),
-        createdAt,
-        expiresAt: new Date(expiresAt).toISOString(),
-        revokedAt: null,
-        consumedAt: null,
-      };
-      await this.commitSnapshot([...this.records.map(cloneRecord), record]);
-      return cloneRecord(record);
+      return this.withWriterLock(async () => {
+        const scope = validateScope(scopeInput);
+        requireNonEmpty(actorId, 'actor_id');
+        requireTimestamp(expiresAt, 'expires_at');
+        const createdAt = new Date(this.now()).toISOString();
+        if (Date.parse(expiresAt) <= Date.parse(createdAt)) throw new Error('INVALID_APPROVAL_EXPIRY');
+        const record: ApprovalRecord = {
+          approvalId: crypto.randomUUID(),
+          scope,
+          actorId: actorId.trim(),
+          createdAt,
+          expiresAt: new Date(expiresAt).toISOString(),
+          revokedAt: null,
+          consumedAt: null,
+        };
+        await this.commitSnapshot([...this.records.map(cloneRecord), record]);
+        return cloneRecord(record);
+      });
     });
   }
 
@@ -212,16 +263,18 @@ export class LocalApprovalStore {
 
   async revoke(approvalId: string, actorId: string): Promise<ApprovalRecord> {
     return this.serialized(async () => {
-      requireNonEmpty(actorId, 'actor_id');
-      const record = this.findRecord(approvalId);
-      if (record.actorId !== actorId) throw new Error('APPROVAL_ACTOR_MISMATCH');
-      if (record.revokedAt) throw new Error('APPROVAL_ALREADY_REVOKED');
-      if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
-      const nextRecords = this.records.map(cloneRecord);
-      const nextRecord = nextRecords.find((row) => row.approvalId === approvalId)!;
-      nextRecord.revokedAt = new Date(this.now()).toISOString();
-      await this.commitSnapshot(nextRecords);
-      return cloneRecord(nextRecord);
+      return this.withWriterLock(async () => {
+        requireNonEmpty(actorId, 'actor_id');
+        const record = this.findRecord(approvalId);
+        if (record.actorId !== actorId) throw new Error('APPROVAL_ACTOR_MISMATCH');
+        if (record.revokedAt) throw new Error('APPROVAL_ALREADY_REVOKED');
+        if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
+        const nextRecords = this.records.map(cloneRecord);
+        const nextRecord = nextRecords.find((row) => row.approvalId === approvalId)!;
+        nextRecord.revokedAt = new Date(this.now()).toISOString();
+        await this.commitSnapshot(nextRecords);
+        return cloneRecord(nextRecord);
+      });
     });
   }
 
@@ -266,20 +319,92 @@ export class LocalApprovalStore {
 
   async consume(approvalId: string, expectedScope: ApprovalScope, actorId: string): Promise<ApprovalRecord> {
     return this.serialized(async () => {
-      const scope = validateScope(expectedScope);
-      requireNonEmpty(actorId, 'actor_id');
-      const record = this.findRecord(approvalId);
-      if (record.actorId !== actorId) throw new Error('APPROVAL_ACTOR_MISMATCH');
-      if (!sameScope(record.scope, scope)) throw new Error('APPROVAL_SCOPE_MISMATCH');
-      if (Date.parse(record.expiresAt) <= this.now()) throw new Error('APPROVAL_EXPIRED');
-      if (record.revokedAt) throw new Error('APPROVAL_REVOKED');
-      if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
-      const nextRecords = this.records.map(cloneRecord);
-      const nextRecord = nextRecords.find((row) => row.approvalId === approvalId)!;
-      nextRecord.consumedAt = new Date(this.now()).toISOString();
-      await this.commitSnapshot(nextRecords);
-      return cloneRecord(nextRecord);
+      return this.withWriterLock(async () => {
+        const scope = validateScope(expectedScope);
+        requireNonEmpty(actorId, 'actor_id');
+        const record = this.findRecord(approvalId);
+        if (record.actorId !== actorId) throw new Error('APPROVAL_ACTOR_MISMATCH');
+        if (!sameScope(record.scope, scope)) throw new Error('APPROVAL_SCOPE_MISMATCH');
+        if (Date.parse(record.expiresAt) <= this.now()) throw new Error('APPROVAL_EXPIRED');
+        if (record.revokedAt) throw new Error('APPROVAL_REVOKED');
+        if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
+        const nextRecords = this.records.map(cloneRecord);
+        const nextRecord = nextRecords.find((row) => row.approvalId === approvalId)!;
+        nextRecord.consumedAt = new Date(this.now()).toISOString();
+        await this.commitSnapshot(nextRecords);
+        return cloneRecord(nextRecord);
+      });
     });
+  }
+
+  private async withWriterLock<T>(action: () => Promise<T>): Promise<T> {
+    const lockHandle = await this.acquireWriterLock();
+    try {
+      this.records = await this.readStore();
+      this.loaded = true;
+      return await action();
+    } finally {
+      await lockHandle.close().catch(() => undefined);
+      await rm(this.lockPath, { force: true }).catch(() => undefined);
+    }
+  }
+
+  private async acquireWriterLock() {
+    await mkdir(path.dirname(this.lockPath), { recursive: true, mode: 0o700 });
+    const deadline = Date.now() + this.lockTimeoutMs;
+    while (true) {
+      try {
+        const handle = await open(
+          this.lockPath,
+          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
+          0o600
+        );
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0) {
+          await handle.close().catch(() => undefined);
+          throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
+        }
+        await handle.writeFile(`${process.pid}\n`);
+        await handle.sync();
+        return handle;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'EEXIST') {
+          if (error instanceof Error && error.message.startsWith('APPROVAL_WRITER_LOCK_')) throw error;
+          throw new Error('APPROVAL_WRITER_LOCK_UNAVAILABLE');
+        }
+        const lockInfo = await lstat(this.lockPath).catch(() => null);
+        if (!lockInfo) continue;
+        if (!lockInfo.isFile() || lockInfo.isSymbolicLink() || lockInfo.nlink !== 1 || (lockInfo.mode & 0o077) !== 0) {
+          throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
+        }
+        const rawPid = await readFile(this.lockPath, 'utf8').catch(() => '');
+        const ownerPid = Number(rawPid.trim());
+        if (rawPid.trim().length > 0 && (!Number.isSafeInteger(ownerPid) || ownerPid <= 0)) {
+          throw new Error('APPROVAL_WRITER_LOCK_INVALID');
+        }
+        if (ownerPid > 0 && ownerPid !== process.pid) {
+          let alive = true;
+          try {
+            process.kill(ownerPid, 0);
+          } catch (probeError) {
+            if ((probeError as NodeJS.ErrnoException).code === 'ESRCH') {
+              alive = false;
+            } else {
+              throw new Error('APPROVAL_WRITER_LOCK_UNVERIFIABLE');
+            }
+          }
+          if (!alive) {
+            await rm(this.lockPath, { force: true }).catch(() => undefined);
+            continue;
+          }
+        }
+        if (Date.now() >= deadline) {
+          throw new Error('APPROVAL_WRITER_LOCK_HELD');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+    }
   }
 
   private async serialized<T>(action: () => Promise<T>): Promise<T> {

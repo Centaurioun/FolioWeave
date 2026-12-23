@@ -313,6 +313,25 @@ export class NativeJobStore {
 
   getRecoveryDiagnostics(): readonly string[] { return Object.freeze([...this.diagnostics]); }
 
+  isPoisoned(): boolean { return this.poisoned; }
+
+  getRoot(): string { return this.root; }
+
+  async reload(): Promise<void> {
+    const work = async () => {
+      if (this.poisoned) throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
+      this.jobs.clear();
+      this.idempotency.clear();
+      this.sequence = 0;
+      this.lastDigest = ZERO_DIGEST;
+      this.loaded = false;
+      await this.load();
+    };
+    const result = this.writeQueue.then(work);
+    this.writeQueue = result.catch(() => undefined);
+    return result;
+  }
+
   private async append(eventType: DiskEvent['eventType'], job: NativeJobRecord): Promise<void> {
     const sequence = this.sequence + 1;
     const base = {
