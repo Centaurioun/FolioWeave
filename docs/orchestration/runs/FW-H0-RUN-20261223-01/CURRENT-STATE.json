@@ -1,6 +1,6 @@
 {
   "runId": "FW-H0-RUN-20261223-01",
-  "updatedAtUtc": "2026-12-23T18:14:54+00:00",
+  "updatedAtUtc": "2026-12-23T18:16:04+00:00",
   "state": "owner-directed-temporary-handoff-prepared-awaiting-publication-verification",
   "productBaseline": "ae2ef2662c6e69b7e5b9811e0cc5644c5bda001f",
   "proposalReference": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
@@ -173,10 +173,15 @@
     "package": "docs/project/handoffs/2026-12-23-antigravity-teamwork-handoff/",
     "checkpoint": "CHECKPOINT-0018.md",
     "releaseAuthorization": "pending explicit decision",
-    "published": false,
+    "published": true,
     "productImplementation": false,
     "mainMerge": false,
     "nativeOperation": false,
-    "workers": "prior registry records completed workers; no active writer observed; verify quiescence before resumption"
+    "workers": "prior registry records completed workers; no active writer observed; verify quiescence before resumption",
+    "draftPr": 88,
+    "publishedCommit": "824efada8b9383854e1274ce5e4ec4053118d9b1",
+    "publishedTree": "7bca895866ad8b607d110037f7b2d5ba297915cc",
+    "draftPrBase": "fw/v2/orchestration-ledger/FW-H0-RUN-20261223-01",
+    "remoteVerified": true
   }
 }
