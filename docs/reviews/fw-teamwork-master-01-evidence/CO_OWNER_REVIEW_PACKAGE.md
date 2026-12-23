@@ -2,7 +2,7 @@
 
 This package consolidates all Section 4 review items required for independent Co-Owner technical review of **Draft Integration PR `#89`** directly through GitHub, without requiring access to any local Teamwork workspace.
 
-- **Status Posture:** `SYNTHETIC COMPLETE / PRODUCTION OPEN` (paused at mandatory Co-Owner review gate)
+- **Status Posture:** `CONDITIONAL INTEGRATION APPROVAL — OWNER MERGE AUTHORIZATION STILL REQUIRED` (Co-Owner Ruling 02: synthetic integration scope approved; PR `#89` remains untouched at `f90253f` pending explicit Owner merge authorization)
 - **Merge / Native Posture:** **UNMERGED** to `main`; Adobe InDesign 2027 and private publication corpora **UNTOUCHED**
 
 ---
@@ -80,9 +80,9 @@ Full changed-file inventory is directly inspectable via GitHub PR `#89` Files Ch
 
 | Check / Suite | Evaluated Commit | Result | Evidence / Link |
 | --- | --- | --- | --- |
-| **Hosted CI (`pull_request`)** — Ruling 01 final | **`f90253f`** | **`SUCCESS`** | [`runs/51440201144/job/158955254857`](https://github.com/Centaurioun/FolioWeave/actions/runs/51440201144/job/158955254857) |
-| **Hosted CI (`push`)** — Ruling 01 final | **`f90253f`** | **`SUCCESS`** (`2m59s`) | [`runs/51440191489/job/158955219978`](https://github.com/Centaurioun/FolioWeave/actions/runs/51440191489/job/158955219978) |
-| **Local Gate 1 (Ruling 01)** (`lint` + `test` + `build` + `diff --check`) | Ruling 01 working tree | **`PASS`** (`lint` exit `0`, **`887/887`** unit/contract/security tests, `build` exit `0` / `0` warnings, `git diff --check` exit `0`) | [`GATE_RESULT_RULING_01_LOCAL.md`](GATE_RESULT_RULING_01_LOCAL.md) |
+| **Hosted CI (`pull_request`)** — Ruling 01 final | **`f90253f`** | **`SUCCESS`** (**`888/888`** unit tests + **`24/24`** E2E in `42.4s`, `0` fail/skip/cancel) | [`runs/51440201144/job/158955254857`](https://github.com/Centaurioun/FolioWeave/actions/runs/51440201144/job/158955254857) |
+| **Hosted CI (`push`)** — Ruling 01 final | **`f90253f`** | **`SUCCESS`** (`2m59s`; **`888/888`** unit tests + **`24/24`** E2E in `42.9s`, `0` fail/skip/cancel) | [`runs/51440191489/job/158955219978`](https://github.com/Centaurioun/FolioWeave/actions/runs/51440191489/job/158955219978) |
+| **Local Gate 1 (Ruling 01)** (`lint` + `test` + `build` + `diff --check`) | Pre-R04-test working tree | **`PASS`** (`lint` exit `0`, **`887/887`** unit tests prior to `+1` R04 macOS symlink regression test, `build` exit `0` / `0` warnings, `git diff --check` exit `0`) | [`GATE_RESULT_RULING_01_LOCAL.md`](GATE_RESULT_RULING_01_LOCAL.md) |
 | **Hosted CI (`pull_request`)** — prior baseline | `76ed8aa5` | `SUCCESS` (`3m18s`) | [`runs/51433238359/job/158931349749`](https://github.com/Centaurioun/FolioWeave/actions/runs/51433238359/job/158931349749) |
 | **Hosted CI (`push`)** — prior baseline | `76ed8aa5` | `SUCCESS` | [`runs/51433229052/job/158931317602`](https://github.com/Centaurioun/FolioWeave/actions/runs/51433229052/job/158931317602) |
 | **Hosted CI (`pull_request`)** — initial | `380404b8` | `FAILURE` (`4/877` failed in `tests/fw-approval-consumption-runtime.test.ts` due to hardcoded `2026-12-23T20:00:00.000Z` 30-min pairing TTL without `now: h.now`) | [`runs/51432157592`](https://github.com/Centaurioun/FolioWeave/actions/runs/51432157592) |
@@ -100,6 +100,7 @@ Full changed-file inventory is directly inspectable via GitHub PR `#89` Files Ch
 - **Independent Delta Review (`380404b8..76ed8aa5`):** [`DELTA_REVIEW_380404b8_76ed8aa5.md`](DELTA_REVIEW_380404b8_76ed8aa5.md) — **`PASS`** (`35/35` `admitApprovedNativeOperation` call sites pass `now:`).
 - **Co-Owner Ruling 01 (R01–R06) Disposition & Spec:** [`RULING_01_DISPOSITION_AND_SPEC.md`](RULING_01_DISPOSITION_AND_SPEC.md).
 - **Independent Security Critic Review — Ruling 01 (`R01–R06`, `6298476`, `f90253f`):** [`CRITIC_REVIEW_RULING_01.md`](CRITIC_REVIEW_RULING_01.md) — **`PASS` across R01–R06**, `Test Integrity PASS`, `ENOENT TOCTOU (6298476) PASS`, `Atomic rename + bounded retry (f90253f) PASS`.
+- **Co-Owner Ruling 02 Record (conditional approval, `887` vs `888` reconciliation, RR10):** [`CO_OWNER_RULING_02_RECORD.md`](CO_OWNER_RULING_02_RECORD.md) — **`CONDITIONAL INTEGRATION APPROVAL — OWNER MERGE AUTHORIZATION STILL REQUIRED`**.
 
 ## 6. Immutable GitHub Links to Material Evidence
 
@@ -112,7 +113,7 @@ Full changed-file inventory is directly inspectable via GitHub PR `#89` Files Ch
 
 ### Sanitized Evidence Bundle (`fw/tw/co-owner-evidence-bundle` — Draft PR [`#90`](https://github.com/Centaurioun/FolioWeave/pull/90))
 - [`README.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/README.md) · [`SPEC.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/SPEC.md) · [`FINAL_SUCCESS_AUDIT.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/FINAL_SUCCESS_AUDIT.md)
-- [`RULING_01_DISPOSITION_AND_SPEC.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/RULING_01_DISPOSITION_AND_SPEC.md) · [`CRITIC_REVIEW_RULING_01.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/CRITIC_REVIEW_RULING_01.md) · [`GATE_RESULT_RULING_01_LOCAL.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/GATE_RESULT_RULING_01_LOCAL.md)
+- [`RULING_01_DISPOSITION_AND_SPEC.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/RULING_01_DISPOSITION_AND_SPEC.md) · [`CRITIC_REVIEW_RULING_01.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/CRITIC_REVIEW_RULING_01.md) · [`GATE_RESULT_RULING_01_LOCAL.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/GATE_RESULT_RULING_01_LOCAL.md) · [`CO_OWNER_RULING_02_RECORD.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/CO_OWNER_RULING_02_RECORD.md)
 - [`GATE_RESULT_WAVE1.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/GATE_RESULT_WAVE1.md) · [`GATE_RESULT_WAVE2.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/GATE_RESULT_WAVE2.md) · [`GATE_RESULT_WAVE3.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/GATE_RESULT_WAVE3.md) · [`GATE_RESULT_FINAL.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/GATE_RESULT_FINAL.md) · [`GATE_RESULT_E2E.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/GATE_RESULT_E2E.md)
 - [`DELTA_REVIEW_1301374_380404b8.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/DELTA_REVIEW_1301374_380404b8.md) · [`DELTA_REVIEW_380404b8_76ed8aa5.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/DELTA_REVIEW_380404b8_76ed8aa5.md)
 - [`CRITIC_REVIEW_RECORDS.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/CRITIC_REVIEW_RECORDS.md) · [`SENTINEL_HANDOFF_AND_CHECKPOINT.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/SENTINEL_HANDOFF_AND_CHECKPOINT.md) · [`REMAINING_QUALIFICATION_REQUIREMENTS.md`](https://github.com/Centaurioun/FolioWeave/blob/fw/tw/co-owner-evidence-bundle/docs/reviews/fw-teamwork-master-01-evidence/REMAINING_QUALIFICATION_REQUIREMENTS.md)
@@ -126,7 +127,7 @@ Full changed-file inventory is directly inspectable via GitHub PR `#89` Files Ch
 
 ## 8. Proposed Release Method
 
-- Following independent Co-Owner review and **explicit Owner release authorization** (no blanket merge authority exists):
+- Following Co-Owner Ruling 02 (**`CONDITIONAL INTEGRATION APPROVAL — OWNER MERGE AUTHORIZATION STILL REQUIRED`**), PR `#89` remains untouched at `f90253ffc26bf670edab30a0d8b662c7b9f79f9e`. Separate explicit Owner merge authorizations are required for PR `#89` and PR `#90` (no blanket merge authority exists):
   1. Transition **Draft PR `#89`** to ready-for-review.
   2. Merge `fw/tw/integration-wave3` (`f90253ffc26bf670edab30a0d8b662c7b9f79f9e`) into `main` (`9888ea27c6b87924d98a30f2cc9e477c3ed92a1d`) using a **standard history-preserving merge commit** (no squash, no rebase) so Wave 1–3 and Ruling 01 ancestry and contract receipts stay intact.
   3. Verify the resulting `main` commit/tree, monitor post-merge hosted CI, and separately decide on `fw/tw/co-owner-evidence-bundle` merge/retention and any subsequent native pilot grant (`FW-1.6.1`/`FW-6.4.2`).

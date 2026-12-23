@@ -9,7 +9,7 @@ This directory contains the privacy-clean, sanitized supporting evidence bundle 
 - **Base (`origin/main`):** [`9888ea27c6b87924d98a30f2cc9e477c3ed92a1d`](https://github.com/Centaurioun/FolioWeave/commit/9888ea27c6b87924d98a30f2cc9e477c3ed92a1d) (tree `0f3e3c01ca41a998467c8d9aba058f918b30ad0d`)
 - **Consolidated Co-Owner Review Package:** [`CO_OWNER_REVIEW_PACKAGE.md`](CO_OWNER_REVIEW_PACKAGE.md)
 - **Prior Audited Commit:** `1301374b616569757dbdb15160e09425fad5215d` (tree `de29b121ad9375e271f1d01f39ce972ab6597a18`)
-- **Status Posture:** `SYNTHETIC COMPLETE / PRODUCTION OPEN` (PR `#89` is unmerged; Adobe InDesign and private corpora untouched)
+- **Status Posture:** `CONDITIONAL INTEGRATION APPROVAL — OWNER MERGE AUTHORIZATION STILL REQUIRED` (Co-Owner Ruling 02; PR `#89` untouched at `f90253ffc26bf670edab30a0d8b662c7b9f79f9e`, PR `#90` separate docs-only candidate; Adobe InDesign and private corpora untouched)
 
 All local user paths, scratch state roots, and runtime identifiers in this directory have been redacted (`<LAB_ROOT>`, `<LAB_WORKTREES>`, `<TEAMWORK_STATE_ROOT>`, `<WORKSPACE_ROOT>`, `<PLAYWRIGHT_CACHE>`, `<CANONICAL_REPO_ROOT>`, `<USER_HOME>`).
 
@@ -39,4 +39,5 @@ All local user paths, scratch state roots, and runtime identifiers in this direc
 | 20 | Consolidated Section 4 Co-Owner review package | [`CO_OWNER_REVIEW_PACKAGE.md`](CO_OWNER_REVIEW_PACKAGE.md) |
 | 21 | Co-Owner Ruling 01 (R01–R06) disposition & specification | [`RULING_01_DISPOSITION_AND_SPEC.md`](RULING_01_DISPOSITION_AND_SPEC.md) |
 | 22 | Independent Security Critic review — Ruling 01 (R01–R06, `6298476`, `f90253f`) | [`CRITIC_REVIEW_RULING_01.md`](CRITIC_REVIEW_RULING_01.md) |
-| 23 | Local Gate 1 receipt — Ruling 01 remediation (`887/887` PASS) | [`GATE_RESULT_RULING_01_LOCAL.md`](GATE_RESULT_RULING_01_LOCAL.md) |
+| 23 | Local Gate 1 receipt — Ruling 01 remediation (`887/887` pre-R04-test; hosted CI `888/888` + `24/24` E2E) | [`GATE_RESULT_RULING_01_LOCAL.md`](GATE_RESULT_RULING_01_LOCAL.md) |
+| 24 | Co-Owner Ruling 02 record (`887` vs `888` reconciliation & refreshed RR10 status) | [`CO_OWNER_RULING_02_RECORD.md`](CO_OWNER_RULING_02_RECORD.md) |
