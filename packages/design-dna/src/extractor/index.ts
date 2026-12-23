@@ -71,7 +71,8 @@ export function extractPublicationLayoutFeatures(
     colCounts.length > 0 && colCounts.every((value) => value !== null)
       ? colCounts.filter((v): v is number => v !== null).sort(
           (a, b) =>
-            colCounts.filter((v) => v === a).length - colCounts.filter((v) => v === b).length
+            colCounts.filter((v) => v === a).length - colCounts.filter((v) => v === b).length ||
+            a - b
         ).pop() ?? null
       : null;
 

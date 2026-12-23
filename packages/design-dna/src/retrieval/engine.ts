@@ -9,6 +9,7 @@ import {
   ProvenanceRichLayoutArchetype,
 } from '../../../contracts/src/index.ts';
 import { ArchetypeLibraryStore } from '../archetypes/library.ts';
+import { assertNoCrossEraContamination, filterByDesignEraStrict } from '../eras/barrier.ts';
 import { evaluateHardConstraints } from './filters.ts';
 import { scoreCandidateArchetype } from './scoring.ts';
 
@@ -28,10 +29,9 @@ export function rankArchetypesForContent(
   const request = ArchetypeRetrievalRequestSchema.parse(rawRequest);
   const allArchetypes = getArchetypesList(library);
 
-  // 1. Filter archetypes belonging to target design era
-  const eraArchetypes = allArchetypes.filter(
-    (a) => a.designEraId === request.targetDesignEraId
-  );
+  // 1. Filter archetypes belonging to target design era via strict barrier (0 cross-era leakage)
+  const eraArchetypes = filterByDesignEraStrict(request.targetDesignEraId, allArchetypes);
+  assertNoCrossEraContamination(request.targetDesignEraId, eraArchetypes);
 
   if (eraArchetypes.length === 0) {
     const noMatchResult: ArchetypeRetrievalResult = {
