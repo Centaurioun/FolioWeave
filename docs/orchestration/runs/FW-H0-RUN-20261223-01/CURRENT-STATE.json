@@ -27,5 +27,5 @@
     "scope": "checkpoint documents, exact task-map attribution/status, JSON/JSONL, sensitive-content scan"
   },
   "nativeHost": "not accessed",
-  "remotePublication": "Draft PR #74 open; final remote head and PR state independently verified"
+  "remotePublication": "Draft PR #74 open and unmerged; checkpoint 0004 at 02320843f96020e1abec1c0acac297cbf6e07a9a remotely verified with 14 documentation-only files"
 }
