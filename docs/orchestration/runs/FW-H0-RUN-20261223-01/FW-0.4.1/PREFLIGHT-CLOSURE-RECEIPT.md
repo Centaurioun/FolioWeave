@@ -33,7 +33,7 @@ The intervening FW-0.3.2 integration changed only package.json, scripts/run-unit
    - Sources: src/server/approval-store.ts:6-130,149-173,228-282,301-393; src/server/native-job-store.ts:19,42-49,85-165,231-276,316-355,410-450; packages/contracts/src/index.ts:1111-1221; packages/native-bridge/src/target-resolver.ts:150-190.
    - Existing: approval store performs hand-written exact scope, actor, expiry/revocation and consumption checks. Job/event/lineage Zod validation, journal/replay checks, approval binding and fail-closed recovery exist. ApprovalScope is an interface; authentication is external to the store.
    - Existing tests: tests/server-approval.test.ts, tests/approval-gates.test.ts, tests/native-job-contracts.test.ts, tests/native-job-store.test.ts, tests/idml-indd-lineage-contract.test.ts, tests/idml-indd-lineage-approval.test.ts, tests/idml-indd-lineage-journal.test.ts and tests/native-targeting.test.ts.
-   - Gap: no production src caller of LocalApprovalStore.create/consume was located in the pinned baseline. Store tests do not establish end-to-end pairing-to-human-approval-to-native-execution. Unsupported versions fail closed; no migration mechanism was found.
+   - Gap: no production `consume()` caller was located in the pinned baseline. `server.ts` does call `LocalApprovalStore.create`, `revoke`, and `verify` (lines 1278, 1297, and 1344); those routes do not establish the complete pairing-to-human-approval-to-native-execution path. Store tests do not establish that end-to-end path. Unsupported versions fail closed; no migration mechanism was found.
 
 ## Proposed successor paths, boundaries and negative cases
 
