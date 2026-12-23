@@ -26,4 +26,6 @@ Run: `FW-H0-RUN-20261223-01`
 ## Pending
 
 - **D-009 — Nested delegation:** Builder A created one genuine native child using `codex_app.create_thread` with Luna Medium; child ID `01a2a2b6-aaec-7811-a338-83864cd56045`. Builder A retrieved its result using `wait_threads` and `read_thread`; child receipt and parent association verified. Mode A qualified for this narrow local canary.
-- **D-010 — Final acceptance:** pending independent verifier's exact evidence-based Q01–Q12 review.
+- **D-010 — Independent disposition:** the verifier completed an exact evidence review with overall PARTIAL; Q01–Q07, Q10, Q11 passed, Q08 partial, Q09 unqualified, and Q12 was not qualified at that review time. It corrected its own initial Q05 arithmetic to 29.241533 seconds.
+- **D-011 — Remote branch:** GitHub branch `fw/v2/orchestration-ledger/FW-H0-RUN-20261223-01` now resolves to candidate `a67541d4d5188b8de8c7c866210f7adc816cbea4`, tree `e8d8a2703c75d8cff8e7d1fc3d1d4add14c9fc80`, parent `843dcdb4798126bd9f04c006994943386138be`. Q12 remains partial pending Draft PR verification.
+- **D-012 — Final acceptance:** remains pending until the Draft PR and exact final remote head are independently verified; Q08 and Q09 limitations remain.

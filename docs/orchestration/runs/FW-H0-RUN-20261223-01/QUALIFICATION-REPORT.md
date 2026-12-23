@@ -25,7 +25,7 @@ Run `FW-H0-RUN-20261223-01` qualifies local native Codex orchestration behavior 
 | Q09 Controlled interruption recovery | NOT QUALIFIED | No controlled interruption/recovery evidence exists; no safe dedicated thread stop/cancel API was found in the exposed tool inventory. |
 | Q10 Canonical preservation | PASS | Independent before/current comparison found identical canonical HEAD `1af2d370c1a67e3c92b360988269557c480e2490`, tree `89e7b441302e45e5d4945cfdf60ca7942f28bf90`, and exact existing dirty inventory. |
 | Q11 Independent verifier | PASS | Separate Luna Medium verifier inspected worktrees, receipts, native thread records, timestamps, and canonical state; it made no writes. It corrected an initial overlap arithmetic error from 9.24 to 29.241533 seconds. |
-| Q12 Durable ledger and remote evidence | IN PROGRESS | Local ledger branch is being prepared. Remote publication and PR verification remain pending. |
+| Q12 Durable ledger and remote evidence | PARTIAL | The ledger commit is pushed and its remote SHA/tree/parent/files are verified. Draft PR creation and PR head/status/no-auto-merge verification remain pending. The verifier's earlier review correctly marked Q12 NOT QUALIFIED before this branch push. |
 
 ## Capacity observation
 
@@ -33,4 +33,4 @@ The host snapshot showed 24 GiB installed memory, 15 CPUs, 39% system-wide memor
 
 ## Disposition
 
-Independent review disposition is **PARTIAL**: Q01–Q07, Q10, and Q11 pass; Q08 is partial while H0 remains active; Q09 is not qualified; Q12 awaits verified remote publication. Evidence is limited to a local synthetic qualification. It does not demonstrate product correctness, hosted assurance, native InDesign compatibility, interruption recovery, or measured throughput.
+Independent review disposition is **PARTIAL**: Q01–Q07, Q10, and Q11 pass; Q08 is partial while H0 remains active; Q09 is not qualified; Q12 is partial because the branch is verified but the Draft PR is not yet created. At the verifier's review time, Q12 was correctly NOT QUALIFIED. Evidence is limited to a local synthetic qualification. It does not demonstrate product correctness, hosted assurance, native InDesign compatibility, interruption recovery, or measured throughput.

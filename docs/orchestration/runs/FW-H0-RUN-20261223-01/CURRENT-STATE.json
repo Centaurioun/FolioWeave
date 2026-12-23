@@ -1,12 +1,12 @@
 {
   "runId": "FW-H0-RUN-20261223-01",
-  "updatedAtUtc": "2026-12-23T11:43:00Z",
-  "state": "qualification-in-progress",
+  "updatedAtUtc": "2026-12-23T11:50:00Z",
+  "state": "publication-in-progress",
   "productBaseline": "843dcdb4798126bd9f04c006ac994943386138be",
   "proposalReference": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
   "frontier": {
     "complete": ["baseline and proposal verification", "two isolated Builder canaries", "timed concurrent Builder round", "Mode A nested child qualification"],
-    "active": ["independent final verifier review"],
+    "active": ["Draft PR creation and remote verification"],
     "blockedOrUnsupported": ["controlled interruption recovery; no stop/cancel native-thread API was exposed in current tool inventory"],
     "next": ["accept or revise Q01-Q12 findings", "recheck canonical preservation", "finalize ledger and Draft PR evidence"]
   },
@@ -20,5 +20,5 @@
   },
   "productTests": "not run; not required for orchestration-only qualification",
   "nativeHost": "not accessed",
-  "remotePublication": "pending"
+  "remotePublication": "ledger branch commit verified on GitHub; Draft PR pending"
 }

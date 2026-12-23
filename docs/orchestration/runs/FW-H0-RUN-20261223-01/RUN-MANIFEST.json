@@ -3,7 +3,7 @@
   "runId": "FW-H0-RUN-20261223-01",
   "appointmentId": "FW-ORCHESTRATOR-APPOINTMENT-20261223-01",
   "architecture": "FolioWeave Throughput-First Orchestration v2",
-  "status": "qualification-in-progress",
+  "status": "publication-in-progress",
   "productBaseline": {
     "commit": "843dcdb4798126bd9f04c006ac994943386138be",
     "tree": "7ed4b1e2d476e771062e96b17f4266901d6f7252",
@@ -32,5 +32,5 @@
   },
   "controllerThreadId": "01a2a2ab-62cb-7a32-9ed5-e068ad13b52b",
   "createdAtUtc": "2026-12-23",
-  "evidenceClassification": "local synthetic qualification; independent review pending"
+  "evidenceClassification": "local synthetic qualification; independent review completed with PARTIAL disposition; remote branch verified; Draft PR pending"
 }
