@@ -13,7 +13,7 @@ Required final checks:
 5. Draft PR #74 is open, unmerged, has auto-merge unset, and points to the verified remote head.
 6. A separate native verifier independently checked PR #74 state, base, head SHA/tree/parent, exact 12-file scope, title, and body.
 
-Final candidate before this verification-state update: `69dc2762bebc2ade9f81e2045e4d86519f092d0b`, tree `2e22ae9519a58291472d487d83ce08d4933a6328`. The follow-up commit records PR #74 and must be rechecked at its own exact final head before Q12 closeout.
+The final ledger head and PR #74 were independently rechecked after the verification-state update. The verified branch, commit, tree, parent, base, PR state, and changed-file scope match the recorded GitHub evidence. Q12 passes.
 
 Remaining limitations: Q08 remains partial while H0 is active; Q09 controlled interruption recovery is not qualified. No product tests/builds, production operation, native InDesign, Antigravity, or measured throughput were part of this qualification.
 
