@@ -1,0 +1,155 @@
+{
+  "schemaDescriptorVersion": "1.0.0",
+  "contractId": "C:FW-0.4.2>FW-3.1.1",
+  "contractVersion": "1.0.0",
+  "status": "QUALIFIED_CONTRACT_FROZEN",
+  "milestoneUnlock": "Milestone D preflight (FW-3.1.1 Preflight: Corpus consent and lineage)",
+  "canonicalization": {
+    "algorithm": "recursive-sorted-keys-compact-json-utf8",
+    "digestAlgorithm": "sha256",
+    "fingerprintScope": "descriptor-excluding-schemaFingerprint-and-receipts"
+  },
+  "authority": {
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-3.1.1",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "baselineTree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "catalogCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "catalogBlob": "4b3198db82134bd52ecb6a82852c67a923fc024d",
+    "priorQualificationRef": "origin/pr-76 (cdfb5d7c83209e6b13668187af0a55471b3d8d83)"
+  },
+  "producer": {
+    "task": "FW-0.4.2",
+    "surfaces": [
+      {
+        "path": "packages/contracts/src/index.ts",
+        "symbols": [
+          "ProvenanceStatusSchema",
+          "ArchetypeSourceEvidenceSchema",
+          "LayoutProvenanceSchema",
+          "DesignEraSchema"
+        ],
+        "role": "Source provenance and design-era lineage contracts"
+      },
+      {
+        "path": "src/server/ai-consent.ts",
+        "symbols": [
+          "AIConsentGrants",
+          "AI_CONSENT_SCOPE",
+          "AI_CONSENT_RETENTION"
+        ],
+        "role": "Minimized AI consent boundary"
+      },
+      {
+        "path": "packages/design-dna/src/eras/barrier.ts",
+        "symbols": [
+          "assertNoCrossEraContamination"
+        ],
+        "role": "Cross-era mixing barrier"
+      }
+    ]
+  },
+  "consumer": {
+    "task": "FW-3.1.1",
+    "title": "Preflight: Corpus consent and lineage",
+    "scope": "read-only",
+    "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+    "surfaces": [
+      {
+        "path": "packages/issue-planner/src/design-dna-adapter.ts",
+        "symbols": [
+          "isVerifiedRealProvenance",
+          "LiveDesignDnaAdapter"
+        ],
+        "role": "Planner provenance verification consumer"
+      },
+      {
+        "path": "tests/local-corpus.test.ts",
+        "symbols": [
+          "LOCAL_PRIVATE_DIR"
+        ],
+        "role": "Local-only gitignored private corpus boundary"
+      }
+    ]
+  },
+  "sourceSchemas": [
+    {
+      "path": "packages/contracts/src/index.ts",
+      "symbol": "LayoutProvenanceSchema & DesignEraSchema",
+      "kind": "zod",
+      "schemaVersion": "1.0.0",
+      "requiredFields": [
+        "issueId",
+        "issueFileName",
+        "sourceSha256",
+        "spreadId",
+        "frameIds",
+        "extractedAt",
+        "reviewLifecycleStatus"
+      ],
+      "optionalFields": [
+        "pageId",
+        "pageNumber",
+        "storyId",
+        "measurementConfidence",
+        "reviewedBy",
+        "reviewNote"
+      ],
+      "invariants": [
+        "sourceSha256 must be 64-char hex.",
+        "reviewLifecycleStatus in [\"inferred\", \"approved\", \"rejected\", \"sample\"].",
+        "DesignEraSchema requires contributingIssueHashes (64-hex[]) and status in [\"active-current\", \"historical-locked\", \"proposed-regime\"]."
+      ],
+      "versionPolicy": "DesignEraSchema requires schemaVersion \"1.0.0\"."
+    }
+  ],
+  "compatibilityRules": {
+    "positiveInvariants": [
+      "LayoutProvenanceSchema binds exact issueId, sourceSha256, spreadId, frameIds, and reviewLifecycleStatus.",
+      "isVerifiedRealProvenance fails closed (returns false) for unauthenticated offline declarations, preserving human-review gating."
+    ],
+    "negativeCases": [
+      "Invalid sourceSha256 (<64 hex) fails LayoutProvenanceSchema and DesignEraSchema.",
+      "Sample, inferred, or unauthenticated offline provenance returns false in isVerifiedRealProvenance.",
+      "Cross-era candidates throw CROSS_ERA_CONTAMINATION_PREVENTED in assertNoCrossEraContamination."
+    ],
+    "failureBehavior": "Fail closed on invalid provenance SHA-256, unapproved/sample provenance, or cross-era contamination.",
+    "migrationPolicy": "Strict schemaVersion \"1.0.0\" on DesignEraSchema."
+  },
+  "compatibilityTestIds": [
+    "FW-3.1.1-provenance-sha256-and-real-approval-gate",
+    "FW-3.1.1-cross-era-barrier"
+  ],
+  "existingTests": [
+    "tests/design-dna.test.ts",
+    "tests/local-corpus.test.ts",
+    "tests/ai-privacy.test.ts"
+  ],
+  "openGaps": [
+    "No standalone persisted CorpusRightsManifest Zod schema exists yet for third-party/private magazine corpus consent beyond AIConsentGrants and DocxMediaAssetSchema.rights; FW-3.1.2 must define corpus rights/admission fixtures against this gap."
+  ],
+  "schemaFingerprint": "0d30a9abacbc32dd98a88bc746b70efc9f70cf375c568f7438c1e559aa4e7383",
+  "producerReceipt": {
+    "receiptKind": "PRODUCER",
+    "producerTask": "FW-0.4.2",
+    "contractId": "C:FW-0.4.2>FW-3.1.1",
+    "contractVersion": "1.0.0",
+    "schemaFingerprint": "0d30a9abacbc32dd98a88bc746b70efc9f70cf375c568f7438c1e559aa4e7383",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
+  },
+  "consumerReceipt": {
+    "receiptKind": "CONSUMER",
+    "consumerTask": "FW-3.1.1",
+    "contractId": "C:FW-0.4.2>FW-3.1.1",
+    "contractVersion": "1.0.0",
+    "consumedSchemaFingerprint": "0d30a9abacbc32dd98a88bc746b70efc9f70cf375c568f7438c1e559aa4e7383",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
+    "compatibilityTestIds": [
+      "FW-3.1.1-provenance-sha256-and-real-approval-gate",
+      "FW-3.1.1-cross-era-barrier"
+    ],
+    "disposition": "Preflight contract qualified and frozen; unblocks FW-3.1.1."
+  }
+}

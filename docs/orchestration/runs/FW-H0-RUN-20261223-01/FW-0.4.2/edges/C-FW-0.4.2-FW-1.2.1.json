@@ -1,0 +1,187 @@
+{
+  "schemaDescriptorVersion": "1.0.0",
+  "contractId": "C:FW-0.4.2>FW-1.2.1",
+  "contractVersion": "1.0.0",
+  "status": "QUALIFIED_CONTRACT_FROZEN",
+  "milestoneUnlock": "Milestone A preflight (FW-1.2.1 Preflight: Bounded runner adapter)",
+  "canonicalization": {
+    "algorithm": "recursive-sorted-keys-compact-json-utf8",
+    "digestAlgorithm": "sha256",
+    "fingerprintScope": "descriptor-excluding-schemaFingerprint-and-receipts"
+  },
+  "authority": {
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-1.2.1",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "baselineTree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "catalogCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "catalogBlob": "4b3198db82134bd52ecb6a82852c67a923fc024d",
+    "priorQualificationRef": "origin/pr-76 (cdfb5d7c83209e6b13668187af0a55471b3d8d83)"
+  },
+  "producer": {
+    "task": "FW-0.4.2",
+    "surfaces": [
+      {
+        "path": "packages/contracts/src/index.ts",
+        "symbols": [
+          "NativeInspectionLimitsSchema",
+          "NativeInspectionBoundedRequestSchema",
+          "NativeHostChannelSessionSchema",
+          "NativeInspectionErrorSchema"
+        ],
+        "role": "Bounded execution limits and host-channel session contracts"
+      },
+      {
+        "path": "packages/native-bridge/src/host-channel-protocol.ts",
+        "symbols": [
+          "HOST_CHANNEL_PROTOCOL_VERSION",
+          "HostChannelTargetSchema",
+          "HostChannelTicketSchema",
+          "HostChannelTransportReportSchema",
+          "validateHostChannelReport"
+        ],
+        "role": "Bounded host-channel protocol and digest bindings"
+      },
+      {
+        "path": "packages/native-bridge/src/host-discovery-protocol.ts",
+        "symbols": [
+          "HOST_DISCOVERY_PROTOCOL_VERSION",
+          "HostDiscoveryTicketSchema",
+          "HostDiscoveryReportSchema",
+          "validateHostDiscoveryReport"
+        ],
+        "role": "Bounded host-discovery ticket and untrusted report contract"
+      }
+    ]
+  },
+  "consumer": {
+    "task": "FW-1.2.1",
+    "title": "Preflight: Bounded runner adapter",
+    "scope": "read-only",
+    "exit": "Pinned baseline evidence; existing-vs-missing disposition; proposed exact path/contract/negative cases and authorization for successor",
+    "surfaces": [
+      {
+        "path": "packages/native-bridge/src/synthetic-readiness-worker.ts",
+        "symbols": [
+          "SyntheticWorkerInput",
+          "SyntheticLifecycleEvent",
+          "SyntheticReadinessReceipt"
+        ],
+        "role": "Synthetic worker preflight specification"
+      },
+      {
+        "path": "packages/native-bridge/src/preflight.ts",
+        "symbols": [
+          "assertHostIdleAndClean",
+          "validateTargetDocument",
+          "HostPreflightError"
+        ],
+        "role": "Host idle and target preflight boundary"
+      }
+    ]
+  },
+  "sourceSchemas": [
+    {
+      "path": "packages/contracts/src/index.ts",
+      "symbol": "NativeInspectionLimitsSchema",
+      "kind": "zod",
+      "schemaVersion": "1.0.0",
+      "requiredFields": [
+        "maxRecords",
+        "maxPayloadBytes",
+        "deadlineMs"
+      ],
+      "optionalFields": [],
+      "invariants": [
+        "maxRecords in [1, 1000] (default 250).",
+        "maxPayloadBytes in [1024, 1048576] (default 262144).",
+        "deadlineMs in [100, 30000] (default 5000)."
+      ],
+      "versionPolicy": "Strict .strict() schema bound inside NativeInspectionBoundedRequestSchema (1.0.0)."
+    },
+    {
+      "path": "packages/native-bridge/src/host-channel-protocol.ts",
+      "symbol": "HostChannelTicketSchema & HostChannelTransportReportSchema",
+      "kind": "zod",
+      "schemaVersion": "folio-native-host-channel-v1",
+      "requiredFields": [
+        "protocolVersion",
+        "sessionId",
+        "requestId",
+        "nonce",
+        "credential",
+        "issuedAt",
+        "expiresAt",
+        "targetScopeDigest",
+        "activationScopeDigest",
+        "expectedHostVersion",
+        "expectedUxpVersion",
+        "pluginSha256",
+        "capabilities",
+        "target"
+      ],
+      "optionalFields": [],
+      "invariants": [
+        "protocolVersion === \"folio-native-host-channel-v1\".",
+        "Ticket lifetime strictly > 0 and <= 60000 ms.",
+        "targetScopeDigest equals sha256(canonicalJson(target)).",
+        "activationScopeDigest equals sha256(canonicalJson({targetScopeDigest, expectedHostVersion, expectedUxpVersion, pluginSha256, capabilities})).",
+        "Transport report classification is \"authenticated-transport-session-report-untrusted\" and never proves Adobe host identity."
+      ],
+      "versionPolicy": "Literal protocolVersion \"folio-native-host-channel-v1\"."
+    }
+  ],
+  "compatibilityRules": {
+    "positiveInvariants": [
+      "Valid HostChannelTicketSchema and HostChannelTransportReportSchema pass validateHostChannelReport within ticket TTL.",
+      "Valid HostDiscoveryTicketSchema and HostDiscoveryReportSchema enforce <=60s lifetime and openDocumentCount === 0.",
+      "NativeInspectionLimitsSchema enforces strict bounds on maxRecords, maxPayloadBytes, and deadlineMs."
+    ],
+    "negativeCases": [
+      "Tampered targetScopeDigest or activationScopeDigest fails HostChannelTicketSchema.",
+      "Ticket lifetime > 60000ms or expiresAt <= issuedAt fails schema validation.",
+      "Report captured outside [issuedAt, expiresAt) or mismatched nonce/sessionId fails validateHostChannelReport.",
+      "Unsupported protocolVersion or deadlineMs > 30000 rejects fail-closed."
+    ],
+    "failureBehavior": "Fail closed on digest mismatch, expired/oversized ticket, unknown fields, or out-of-bounds limits.",
+    "migrationPolicy": "Literal protocolVersion string; version bumps require new protocol identifier."
+  },
+  "compatibilityTestIds": [
+    "FW-1.2.1-host-channel-ticket-digest-bounds",
+    "FW-1.2.1-inspection-limits-bounds",
+    "FW-1.2.1-host-discovery-ticket-ttl"
+  ],
+  "existingTests": [
+    "tests/native-host-channel-protocol.test.ts",
+    "tests/native-host-discovery-protocol.test.ts",
+    "tests/native-inspection-contract.test.ts"
+  ],
+  "openGaps": [
+    "Transport reports remain untrusted session claims until an authenticated host verifier is bound."
+  ],
+  "schemaFingerprint": "0e63eb8a35300b84181c81fd932bf30c87ea45c643ed2bd3d66e04bd055abe48",
+  "producerReceipt": {
+    "receiptKind": "PRODUCER",
+    "producerTask": "FW-0.4.2",
+    "contractId": "C:FW-0.4.2>FW-1.2.1",
+    "contractVersion": "1.0.0",
+    "schemaFingerprint": "0e63eb8a35300b84181c81fd932bf30c87ea45c643ed2bd3d66e04bd055abe48",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
+  },
+  "consumerReceipt": {
+    "receiptKind": "CONSUMER",
+    "consumerTask": "FW-1.2.1",
+    "contractId": "C:FW-0.4.2>FW-1.2.1",
+    "contractVersion": "1.0.0",
+    "consumedSchemaFingerprint": "0e63eb8a35300b84181c81fd932bf30c87ea45c643ed2bd3d66e04bd055abe48",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
+    "compatibilityTestIds": [
+      "FW-1.2.1-host-channel-ticket-digest-bounds",
+      "FW-1.2.1-inspection-limits-bounds",
+      "FW-1.2.1-host-discovery-ticket-ttl"
+    ],
+    "disposition": "Contract qualified and frozen for FW-1.2.1 bounded-runner preflight."
+  }
+}

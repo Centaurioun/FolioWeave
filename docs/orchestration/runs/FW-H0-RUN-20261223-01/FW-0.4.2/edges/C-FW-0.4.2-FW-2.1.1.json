@@ -1,0 +1,204 @@
+{
+  "schemaDescriptorVersion": "1.0.0",
+  "contractId": "C:FW-0.4.2>FW-2.1.1",
+  "contractVersion": "1.0.0",
+  "status": "QUALIFIED_CONTRACT_FROZEN",
+  "milestoneUnlock": "Milestone C (FW-2.1.1 Manuscript preservation contract)",
+  "canonicalization": {
+    "algorithm": "recursive-sorted-keys-compact-json-utf8",
+    "digestAlgorithm": "sha256",
+    "fingerprintScope": "descriptor-excluding-schemaFingerprint-and-receipts"
+  },
+  "authority": {
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-2.1.1",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "baselineTree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "catalogCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "catalogBlob": "4b3198db82134bd52ecb6a82852c67a923fc024d",
+    "priorQualificationRef": "origin/pr-76 (cdfb5d7c83209e6b13668187af0a55471b3d8d83)"
+  },
+  "producer": {
+    "task": "FW-0.4.2",
+    "surfaces": [
+      {
+        "path": "packages/contracts/src/index.ts",
+        "symbols": [
+          "StructuredArticleSchema",
+          "ContentSegmentSchema",
+          "DocxTrackedRevisionSchema",
+          "DocxLossAccountingSchema",
+          "CompositionBlockAccountingSchema"
+        ],
+        "role": "Core DOCX article, segment, revision, and loss accounting schemas"
+      },
+      {
+        "path": "packages/docx-core/src/index.ts",
+        "symbols": [
+          "parseDocxBuffer",
+          "buildArticleEditorialLedger",
+          "compileDocxFidelity",
+          "generateDocxLossReport",
+          "generateDocxNativePlacementPlan"
+        ],
+        "role": "Deterministic DOCX parser, editorial ledger, and fidelity compiler"
+      },
+      {
+        "path": "packages/docx-core/src/content-ledger.ts",
+        "symbols": [
+          "buildDocxContentLedger",
+          "DocxContentLedger"
+        ],
+        "role": "Byte/text/representation-hashed content ledger"
+      },
+      {
+        "path": "packages/docx-core/src/compiler/ir-types.ts",
+        "symbols": [
+          "DocxFidelityIRSchema",
+          "DocxLossAccountingReportSchema",
+          "DocxNativePlacementPlanSchema"
+        ],
+        "role": "Fidelity IR, loss report, and placement plan Zod schemas"
+      }
+    ]
+  },
+  "consumer": {
+    "task": "FW-2.1.1",
+    "title": "Manuscript preservation contract",
+    "scope": "academic-contracts",
+    "exit": "round-trip source text hashes and unsupported content policy",
+    "surfaces": [
+      {
+        "path": "src/server/production-output.ts",
+        "symbols": [
+          "buildIssueProductionOutput",
+          "IssueProductionOutput"
+        ],
+        "role": "Source-preserving handoff bundle consumer"
+      },
+      {
+        "path": "src/server/issue-composition-service.ts",
+        "symbols": [
+          "IssueCompositionService"
+        ],
+        "role": "Block-level composition accounting consumer"
+      }
+    ]
+  },
+  "sourceSchemas": [
+    {
+      "path": "packages/contracts/src/index.ts",
+      "symbol": "StructuredArticleSchema",
+      "kind": "zod",
+      "schemaVersion": "1.0.0",
+      "requiredFields": [
+        "schemaVersion",
+        "articleId",
+        "sourceFileId",
+        "sourceFileName",
+        "sourceSha256",
+        "importedAt",
+        "editorialType",
+        "title",
+        "bylineCandidate",
+        "subtitleCandidate",
+        "segments",
+        "images",
+        "lossAccounting",
+        "classificationMethod",
+        "classificationReviewRequired",
+        "isSampleData"
+      ],
+      "optionalFields": [],
+      "invariants": [
+        "schemaVersion === \"1.0.0\".",
+        "Segments preserve exact source block ordering (orderIndex === index) and un-trimmed character fidelity.",
+        "Tracked deletions are separated into revisions[] and never merged into clean prose.",
+        "Unlinked footnotes and unsupported constructs (oMath, sdt, etc.) are explicitly accounted in lossAccounting."
+      ],
+      "versionPolicy": "Strict SCHEMA_VERSION = \"1.0.0\"."
+    },
+    {
+      "path": "packages/docx-core/src/compiler/ir-types.ts",
+      "symbol": "DocxFidelityIRSchema & DocxLossAccountingReportSchema & DocxNativePlacementPlanSchema",
+      "kind": "zod",
+      "schemaVersion": "1.0.0",
+      "requiredFields": [
+        "schemaVersion/version",
+        "format",
+        "sourceSha256/source",
+        "fingerprints",
+        "blocks/summary/placementBlocks"
+      ],
+      "optionalFields": [],
+      "invariants": [
+        "DocxFidelityIRSchema requires schemaVersion === \"1.0.0\" and format === \"folioweave-docx-fidelity-ir\".",
+        "DocxFidelityIR.fingerprints binds sourceBytesSha256, sourceTextSha256, and representationSha256 (all 64-hex).",
+        "DocxLossAccountingReportSchema requires version === 1 and format === \"folioweave-docx-loss-accounting-report\".",
+        "DocxNativePlacementPlanSchema requires version === 1, expectedCanonicalText, and expectedTextSha256.",
+        "PreparedDocxTable.nativePlacement is fixed to \"blocked-goal-a\"."
+      ],
+      "versionPolicy": "IR uses schemaVersion \"1.0.0\"; loss report and placement plan use version: 1."
+    }
+  ],
+  "compatibilityRules": {
+    "positiveInvariants": [
+      "parseDocxBuffer produces StructuredArticleSchema-valid output preserving leading/trailing whitespace and contiguous block-1..block-N ordering.",
+      "buildArticleEditorialLedger validates contiguous orderIndex and unique sourceBlockId.",
+      "compileDocxFidelity emits schema-valid IR, lossReport, and placementPlan with matching 64-hex sourceSha256 and expectedTextSha256."
+    ],
+    "negativeCases": [
+      "Non-contiguous orderIndex or duplicate sourceBlockId rejects in buildArticleEditorialLedger.",
+      "StructuredArticleSchema rejects unsupported schemaVersion (\"2.0.0\") or missing lossAccounting.",
+      "DOCX ZIP with path traversal or XML DOCTYPE/ENTITY rejects fail closed.",
+      "buildIssueProductionOutput rejects when provided sourceDocxBytes hash mismatches article.sourceSha256."
+    ],
+    "failureBehavior": "Fail closed on ZIP/XML security violations, non-contiguous block order, missing required fields, unsupported schema version, or SHA-256 mismatch.",
+    "migrationPolicy": "Strict schemaVersion \"1.0.0\" and ledger/report version 1; no automatic migration."
+  },
+  "compatibilityTestIds": [
+    "FW-2.1.1-docx-roundtrip-whitespace-fidelity",
+    "FW-2.1.1-editorial-ledger-order-invariant",
+    "FW-2.1.1-fidelity-compiler-hashes",
+    "FW-2.1.1-negative-version-and-missing-fields"
+  ],
+  "existingTests": [
+    "tests/docx-fidelity.test.ts",
+    "tests/docx-fidelity-compiler.test.ts",
+    "tests/docx-note-preparation.test.ts",
+    "tests/docx-table-preparation.test.ts",
+    "tests/docx-references.test.ts",
+    "tests/docx-media-fidelity.test.ts",
+    "tests/docx-run-preparation.test.ts"
+  ],
+  "openGaps": [
+    "DocxContentLedger interface in packages/docx-core/src/content-ledger.ts is TypeScript-typed rather than a standalone exported Zod schema (though DocxFidelityIRSchema wraps the compiled representation).",
+    "Native table placement remains explicitly blocked (\"blocked-goal-a\") pending Milestone A/C native placement authorization."
+  ],
+  "schemaFingerprint": "eda4904e2e125cdf7ffa8ce4c919e1fe392ed1c5b3d747b2daa51b3d419bdd35",
+  "producerReceipt": {
+    "receiptKind": "PRODUCER",
+    "producerTask": "FW-0.4.2",
+    "contractId": "C:FW-0.4.2>FW-2.1.1",
+    "contractVersion": "1.0.0",
+    "schemaFingerprint": "eda4904e2e125cdf7ffa8ce4c919e1fe392ed1c5b3d747b2daa51b3d419bdd35",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
+  },
+  "consumerReceipt": {
+    "receiptKind": "CONSUMER",
+    "consumerTask": "FW-2.1.1",
+    "contractId": "C:FW-0.4.2>FW-2.1.1",
+    "contractVersion": "1.0.0",
+    "consumedSchemaFingerprint": "eda4904e2e125cdf7ffa8ce4c919e1fe392ed1c5b3d747b2daa51b3d419bdd35",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
+    "compatibilityTestIds": [
+      "FW-2.1.1-docx-roundtrip-whitespace-fidelity",
+      "FW-2.1.1-editorial-ledger-order-invariant",
+      "FW-2.1.1-fidelity-compiler-hashes",
+      "FW-2.1.1-negative-version-and-missing-fields"
+    ],
+    "disposition": "Contract qualified and frozen; unblocks Milestone C (FW-2.1.1)."
+  }
+}

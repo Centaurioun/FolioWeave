@@ -1,0 +1,183 @@
+{
+  "schemaDescriptorVersion": "1.0.0",
+  "contractId": "C:FW-0.4.2>FW-1.2.2",
+  "contractVersion": "1.0.0",
+  "status": "QUALIFIED_CONTRACT_FROZEN",
+  "milestoneUnlock": "Milestone A (FW-1.2.2 Bounded runner adapter)",
+  "canonicalization": {
+    "algorithm": "recursive-sorted-keys-compact-json-utf8",
+    "digestAlgorithm": "sha256",
+    "fingerprintScope": "descriptor-excluding-schemaFingerprint-and-receipts"
+  },
+  "authority": {
+    "producerTask": "FW-0.4.2",
+    "consumerTask": "FW-1.2.2",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "baselineTree": "0f3e3c01ca41a998467c8d9aba058f918b30ad0d",
+    "catalogCommit": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
+    "catalogBlob": "4b3198db82134bd52ecb6a82852c67a923fc024d",
+    "priorQualificationRef": "origin/pr-76 (cdfb5d7c83209e6b13668187af0a55471b3d8d83)"
+  },
+  "producer": {
+    "task": "FW-0.4.2",
+    "surfaces": [
+      {
+        "path": "packages/contracts/src/index.ts",
+        "symbols": [
+          "NativeJobRecordSchema",
+          "NativeJobStateSchema",
+          "isAllowedNativeJobTransition"
+        ],
+        "role": "Worker session state and durable job state machine"
+      },
+      {
+        "path": "packages/native-bridge/src/synthetic-readiness-worker.ts",
+        "symbols": [
+          "runSyntheticReadinessWorker",
+          "SyntheticWorkerInput",
+          "SyntheticWorkerOptions",
+          "SyntheticLifecycleEvent",
+          "SyntheticReadinessReceipt"
+        ],
+        "role": "Bounded synthetic child-process readiness runner"
+      }
+    ]
+  },
+  "consumer": {
+    "task": "FW-1.2.2",
+    "title": "Bounded runner adapter",
+    "scope": "native-runner",
+    "exit": "synthetic executable/timeout/path sandbox tests; no native dispatch",
+    "surfaces": [
+      {
+        "path": "packages/native-bridge/src/appleevent-runner.ts",
+        "symbols": [
+          "verifyAndHashRegularFile",
+          "writePrivateFileExclusive",
+          "createSingleFlightQueue",
+          "createOsascriptAppleEventRunner"
+        ],
+        "role": "Path-safe, single-flight, private-IPC runner adapter"
+      },
+      {
+        "path": "packages/native-bridge/src/durable-host-lock.ts",
+        "symbols": [
+          "DurableHostLockHandle",
+          "HostLockPayload",
+          "ReservationState"
+        ],
+        "role": "Exclusive machine lock with unknown-outcome preservation"
+      },
+      {
+        "path": "packages/native-bridge/src/recovery-engine.ts",
+        "symbols": [
+          "ReconciliationOptions",
+          "ReconciliationOutcome"
+        ],
+        "role": "Crash/timeout reconciliation without automatic lock reclaim"
+      }
+    ]
+  },
+  "sourceSchemas": [
+    {
+      "path": "packages/native-bridge/src/synthetic-readiness-worker.ts",
+      "symbol": "runSyntheticReadinessWorker",
+      "kind": "function-boundary",
+      "schemaVersion": "v1",
+      "requiredFields": [
+        "jobId",
+        "scope",
+        "materialization",
+        "deadlineMs"
+      ],
+      "optionalFields": [
+        "onLifecycle",
+        "signal",
+        "timeoutMs"
+      ],
+      "invariants": [
+        "MAX_REQUEST_BYTES = 16384; MAX_RESPONSE_BYTES = 4096; MAX_DEADLINE_MS = 30000.",
+        "materialization.fileName must be basename ending in .idml, resolving exactly inside materialization.workspaceRoot.",
+        "Nonces are single-use (consumedNonces); failed/dispatched nonces cannot be retried.",
+        "On dispatched timeout or cancellation, worker emits cancellation-requested -> termination-acknowledged -> unknown-outcome and preserves lock until reconciliation.",
+        "Receipt always asserts kind: \"mock\" and hostContacted: false."
+      ],
+      "versionPolicy": "Fixed synthetic readiness worker v1 boundary; NativeJobRecordSchema.workerSession schemaVersion 1."
+    },
+    {
+      "path": "packages/native-bridge/src/appleevent-runner.ts",
+      "symbol": "verifyAndHashRegularFile & writePrivateFileExclusive",
+      "kind": "function-boundary",
+      "schemaVersion": "v1",
+      "requiredFields": [
+        "canonicalPath",
+        "sha256",
+        "sizeBytes",
+        "device",
+        "inode",
+        "links"
+      ],
+      "optionalFields": [],
+      "invariants": [
+        "Walks every path component via lstat rejecting symlinks and non-directories.",
+        "Opens with O_RDONLY | O_NOFOLLOW, verifies nlink === 1, and checks dev/ino/size stability before and after read.",
+        "writePrivateFileExclusive uses O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW with 0o600 mode."
+      ],
+      "versionPolicy": "OS-level safety invariant boundary."
+    }
+  ],
+  "compatibilityRules": {
+    "positiveInvariants": [
+      "runSyntheticReadinessWorker completes valid bounded inspection of materialized file with hostContacted: false and cleans lock on normal exit.",
+      "verifyAndHashRegularFile accepts regular single-linked non-symlink file and returns exact sha256/device/inode.",
+      "NativeJobRecordSchema validates workerSession with hostContacted: false and valid state transitions."
+    ],
+    "negativeCases": [
+      "Path traversal, symlink component, or workspaceRoot escape in materialization fails closed.",
+      "deadlineMs > 30000 or <= 0 fails worker validation.",
+      "Dispatched timeout/abort preserves lock and transitions toward unknown-outcome.",
+      "Nonce reuse is rejected; invalid job state transitions (e.g. succeeded -> running) return false."
+    ],
+    "failureBehavior": "Fail closed on path escape, symlink, oversized IPC, expired deadline, or nonce replay; preserve lock on unknown-outcome.",
+    "migrationPolicy": "NativeJobRecordSchema schemaVersion: 1; no workerSession migration."
+  },
+  "compatibilityTestIds": [
+    "FW-1.2.2-synthetic-worker-roundtrip-and-path-bounds",
+    "FW-1.2.2-worker-timeout-preserves-lock",
+    "FW-1.2.2-verify-regular-file-rejects-symlink"
+  ],
+  "existingTests": [
+    "tests/synthetic-readiness-worker.test.ts",
+    "tests/native-appleevent-runner.test.ts",
+    "tests/native-durable-host-lock.test.ts",
+    "tests/native-recovery-engine.test.ts"
+  ],
+  "openGaps": [
+    "Synthetic worker proves process-level isolation and lock semantics only; native AppleEvent execution remains separate host-leased qualification."
+  ],
+  "schemaFingerprint": "00abcca3a705b1660e2bd2f53641c07d40876b9059bb846218430d77f076ab15",
+  "producerReceipt": {
+    "receiptKind": "PRODUCER",
+    "producerTask": "FW-0.4.2",
+    "contractId": "C:FW-0.4.2>FW-1.2.2",
+    "contractVersion": "1.0.0",
+    "schemaFingerprint": "00abcca3a705b1660e2bd2f53641c07d40876b9059bb846218430d77f076ab15",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "disposition": "QUALIFIED_AND_PUBLISHED_ON_MAIN_BASELINE"
+  },
+  "consumerReceipt": {
+    "receiptKind": "CONSUMER",
+    "consumerTask": "FW-1.2.2",
+    "contractId": "C:FW-0.4.2>FW-1.2.2",
+    "contractVersion": "1.0.0",
+    "consumedSchemaFingerprint": "00abcca3a705b1660e2bd2f53641c07d40876b9059bb846218430d77f076ab15",
+    "baselineCommit": "9888ea27c6b87924d98a30f2cc9e477c3ed92a1d",
+    "compatibilityTestFile": "tests/fw-shared-contracts-compat.test.ts",
+    "compatibilityTestIds": [
+      "FW-1.2.2-synthetic-worker-roundtrip-and-path-bounds",
+      "FW-1.2.2-worker-timeout-preserves-lock",
+      "FW-1.2.2-verify-regular-file-rejects-symlink"
+    ],
+    "disposition": "Contract qualified and frozen for FW-1.2.2 bounded runner and sandbox regression."
+  }
+}
