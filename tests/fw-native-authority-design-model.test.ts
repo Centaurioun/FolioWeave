@@ -31,7 +31,7 @@ test('FW-1.1.2 design model: serialized in-memory claim admits only the first re
   assert.equal(concurrent.error, 'RECONCILIATION_REQUIRED');
 });
 
-test('FW-1.1.2 design model: crash after durable claim requires reconciliation', () => {
+test('FW-1.1.2 design model: claimed in-memory state requires reconciliation', () => {
   const afterClaim: Claim = { binding: base, state: 'reconciling' };
   assert.equal(claimOnce(afterClaim, base).error, 'RECONCILIATION_REQUIRED');
 });
