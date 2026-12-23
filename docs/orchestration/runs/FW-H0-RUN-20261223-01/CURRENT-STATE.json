@@ -1,14 +1,40 @@
 {
   "runId": "FW-H0-RUN-20261223-01",
-  "updatedAtUtc": "2026-12-23T15:12:00Z",
-  "state": "parallel-frontier-qualification-active",
+  "updatedAtUtc": "2026-12-23T13:06:51.491301+00:00",
+  "state": "parallel-frontier-execution-active",
   "productBaseline": "843dcdb4798126bd9f04c006ac994943386138be",
   "proposalReference": "ed0cf3ece53c7fbc2cb22d6a50bf8d85ae69365f",
   "frontier": {
-    "complete": ["baseline and proposal verification", "two isolated Builder canaries", "timed concurrent Builder round", "Mode A nested child qualification", "FW-0.5.3 lifecycle follow-up read-only assessment", "FW-BASELINE-QUAL-01 static discovery/resource preflight", "FW-TASK-ADJUDICATION-01 H0 subset 13 H3 / 9 H2 evidence-gap map", "Checkpoint 0004 independent review PASS after one corrected finding"],
-    "active": ["FW-TASK-ADJUDICATION-01 continuation: remaining 54 H3 across H1=1–7 are ready for assignment; no worker currently dispatched and no terminal dispositions"],
-    "blockedOrUnsupported": ["safe worker resource release, global cooperative pause, controller succession, and general forced cancellation are not verified", "dependency install/test/build admission awaits operation-specific storage estimate"],
-    "next": ["continue read-only H3 mapping in disjoint H1 ranges", "retain separate implementation/acceptance dimensions and unknown states", "preserve no-product-implementation release gate"]
+    "complete": [
+      "baseline and proposal verification",
+      "two isolated Builder canaries",
+      "timed concurrent Builder round",
+      "Mode A nested child qualification",
+      "FW-0.5.3 bounded capability investigation (not lifecycle qualification)",
+      "FW-BASELINE-QUAL-01 static discovery/resource preflight",
+      "FW-TASK-ADJUDICATION-01 H1.0 subset 13 H3 / 9 H2 evidence-gap map",
+      "FW-0.1.2 current root and package test execution evidence assembled",
+      "FW-0.3.1 read-only baseline preflight evidence assembled",
+      "FW-0.2.1 52 finding / 68 roadmap structural coverage receipt assembled",
+      "FW-0.5.2 bounded local operational canary completed; Co-Owner acceptance pending",
+      "FW-0.6.1 targeted test-discovery lineage search completed",
+      "FW-TASK-ADJUDICATION-01 D1 26 and D2 28 H3 static recommendation reports complete",
+      "FW-WORKSPACE-INTEGRITY-01 read-only containment",
+      "FW-0.3.2 independent prerequisite review: plan-only"
+    ],
+    "active": [
+      "Co-Owner EXCHANGE-0009 acceptance/disposition request"
+    ],
+    "blockedOrUnsupported": [
+      "FW-0.3.2 product implementation remains plan-only until required receipts are independently reviewed/accepted and exact writer/resource leases are admitted",
+      "FW-0.5.2 bounded operational recommendation awaits Co-Owner acceptance; Q08 partial and Q09 not qualified; canary worktree quarantined because external outstanding-operation status is unknown",
+      "safe worker resource release, global cooperative pause, controller succession, and general forced cancellation are not verified",
+      "shared clone root has 385 staged deletions; state is QUARANTINED \u2014 ROOT CAUSE UNKNOWN \u2014 RECOVERY DEFERRED"
+    ],
+    "next": [
+      "send EXCHANGE-0009 with reviewed prerequisite dispositions, bounded operational recommendation, evidence links, and the FW-0.3.2 release recommendation",
+      "wait for the Co-Owner directive while preserving the 20 GiB reserve, quarantines, and no-product-implementation boundary"
+    ]
   },
   "resourceSnapshot": {
     "memoryGiBInstalled": 24,
@@ -18,14 +44,27 @@
     "diskUsedPercentAtSnapshot": 96,
     "capacityConclusion": "two lightweight native workers plus one independent verifier are the initial cap; current full-volume state is 96%, so expensive jobs require per-operation storage admission"
   },
-  "productTests": "not run; baseline discovery only; dependency tree and Playwright browser cache absent",
-  "lastIndependentReview": {
+  "productTests": "Current pinned synthetic execution: bun run test 704 passed, 0 failed/cancelled/skipped; separate packages/design-dna/src/correctness-regression.test.ts 15 passed, 0 failed/cancelled/skipped. Four E2E specs inventoried but not run.",
+  "nativeHost": "not accessed",
+  "remotePublication": "Draft PR #74 open and unmerged; checkpoint 0004 at 02320843f96020e1abec1c0acac297cbf6e07a9a remotely verified with 14 documentation-only files",
+  "previousIndependentReview": {
     "threadId": "01a2a2d1-c445-7cc2-a061-dd435b4dc7c8",
     "initialDisposition": "NEEDS_WORK",
     "finding": "duplicate frontier.complete key",
     "finalDisposition": "PASS",
     "scope": "checkpoint documents, exact task-map attribution/status, JSON/JSONL, sensitive-content scan"
   },
-  "nativeHost": "not accessed",
-  "remotePublication": "Draft PR #74 open and unmerged; checkpoint 0004 at 02320843f96020e1abec1c0acac297cbf6e07a9a remotely verified with 14 documentation-only files"
+  "lastIndependentReview": {
+    "threadId": "01a2a2d1-c445-7cc2-a061-dd435b4dc7c8",
+    "turnId": "01a2a301-dbcf-7042-aff0-258b8e10686b",
+    "initialDisposition": "NEEDS_WORK",
+    "finding": "FW-0.2.1 phrase EVIDENCE COVERAGE COMPLETE overstated mapping completeness",
+    "repair": "EVIDENCE INVENTORY VERIFIED WITH MAPPING GAPS; H3 ACCEPTANCE WITHHELD",
+    "finalDisposition": "PASS",
+    "scope": "checkpoint 0005, foundation receipts, H3 receipts, H0 map, current-state, decision and event ledgers, pinned catalog, Audit Lab count/digest evidence, D1/D2 reports, test outputs, sensitive-content scan",
+    "limitations": "Critic could not directly retrieve Co-Owner EXCHANGE-0008 transcript; recorded RUL-027\u2013035 were checked",
+    "intermediateFinding": "CURRENT-STATE.frontier.next retained stale Critic-review action after PASS",
+    "intermediateRepair": "replaced with EXCHANGE-0009 send and Co-Owner wait actions",
+    "finalReviewNote": "latest Critic follow-up confirmed the correction and found no contradiction"
+  }
 }

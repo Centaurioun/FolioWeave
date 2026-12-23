@@ -51,3 +51,38 @@ Run: `FW-H0-RUN-20261223-01`
 - **D-016 — Resource admission:** do not install dependencies or run resource-heavy baseline commands until an operation-specific footprint and current disk headroom are established.
 - **D-017 — Lab root discrepancy:** preserve the shared clone root's observed staged deletions and investigate provenance without reset, restore, or cleanup. Task-specific worktree state remains independently checked.
 - **D-018 — H3 classification:** no individual H3 is accepted until the exact proposal catalog/traceability pin and source evidence are reconciled; prior Swarm dispositions remain recommendations.
+
+## Co-Owner rulings and H0 decisions after EXCHANGE-0006
+
+- **RUL-018:** Checkpoint at `b515719023d73cf1141c9555c5b41dad6b0f9da5` accepted; preserve it in branch history.
+- **RUL-019:** FW-0.5.3 closes as a bounded capability investigation with its limitations.
+- **RUL-020:** Forced cancellation remains unqualified; retain cooperative lifecycle compensating controls.
+- **RUL-021:** Investigate and contain the shared lab-root staged deletions without destructive recovery or causal assumptions.
+- **RUL-022:** Establish operation-specific resource bounds; keep the provisional 20 GiB post-peak free-space reserve for this qualification.
+- **RUL-023:** FW-0.3.2 has conditional narrow implementation authorization, gated on its pinned prerequisites and task leases.
+- **RUL-024:** Continue remaining H3 adjudication concurrently.
+- **RUL-025:** No general product implementation release or merge authority.
+- **RUL-026:** Reuse existing technical adjudication where provenance is established; do not start a new broad research campaign.
+- **D-019 — H1.0 naming:** classify the 13 previously mapped items as H1.0 Reliable Foundation; H0 remains the controller role.
+- **D-020 — FW-0.3.2 gate:** independent Critic found hard/acceptance prerequisites unmet and lineage unresolved. Keep product implementation plan-only; do not dispatch a Builder until the predicates and path/resource leases are satisfied and independently reviewed.
+- **D-021 — Workspace containment:** quarantine the shared clone root from writes and Git ref/worktree administration while its 385 physically absent staged-deletion paths remain unexplained. Do not reset, restore, clean, checkout, commit or remove registration.
+- **D-022 — Resource admission:** aggregate Bun cache is not an install peak estimate; do not invoke install/dry-run or product tests until operation footprint is conservatively bounded against the 20 GiB reserve.
+- **D-023 — H3 continuation:** dispatch the two disjoint H1.1–H1.3 and H1.4–H1.7 read-only adjudication lanes; each must return implementation and acceptance recommendations separately.
+
+## Co-Owner rulings and H0 decisions after EXCHANGE-0008
+
+- **RUL-027:** FW-0.3.2 remains plan-only until its mandatory predecessor receipts are accepted.
+- **RUL-028:** distinguish bounded operational write admission from full lifecycle qualification. A bounded FW-0.5.2 recommendation is a separate dimension and requires Co-Owner acceptance.
+- **RUL-029:** examples in the architecture do not automatically create additional hard dependency edges.
+- **RUL-030:** FW-0.6.1 requires targeted lineage clearance for the test-discovery change, not exhaustive PR reconciliation.
+- **RUL-031:** quarantine the shared affected repository from writes and Git administration; record root cause unknown and recovery deferred.
+- **RUL-032:** a separate clean execution repository is authorized after verifying independent Git common dir/index, exact baseline/tree, clean state, origin, and explicit branch/worktree ownership. Shallow clone is acceptable; no cleanup for disk space.
+- **RUL-033:** a conservative resource envelope is acceptable; exact footprint prediction is unnecessary if the bound preserves the reserve.
+- **RUL-034:** H3 adjudication continues independently of foundation remediation.
+- **RUL-035:** no general product implementation or merge authority is granted.
+- **D-024 — Clean execution repo:** use the separately rooted clean clone and dedicated branch for admitted tests and the bounded canary. Keep it separate from the quarantined shared clone root.
+- **D-025 — Resource envelope:** authorize frozen install with scripts disabled and the two bounded test commands under a conservative 4 GiB install envelope, 1 GiB test scratch, and 20 GiB free-space reserve. The observed installed tree was 274,496 KiB; post-test free space remained about 39.2 GiB. Do not generalize this to browser/E2E or builds.
+- **D-026 — Operational canary:** recommend `ACCEPTED_FOR_BOUNDED_LOCAL_PRODUCT_WRITES` for the exact synthetic canary only; worker's outstanding external process status is unknown, so preserve quarantine and do not claim safe release.
+- **D-027 — H3 scope:** D1 returned 26 and D2 returned 28 proposed H3 recommendations; no H3 is accepted. D2's initial 27 count was corrected to 28 and its table contains all IDs.
+- **D-028 — FW-0.6.1 scope:** target only relevant test-discovery lineage; unrelated search hits do not block this bounded change.
+- **D-029 — FW-0.3.2:** despite assembled prerequisite evidence, no Builder dispatch occurs until independent Critic and Co-Owner dispositions plus task-specific writer/resource leases.
