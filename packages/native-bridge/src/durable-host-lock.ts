@@ -60,12 +60,14 @@ async function canonicalLockLocation(filePath: string): Promise<string> {
 }
 
 export async function withCoordinatedHostLockMutation<T>(lockFilePath: string, action: () => Promise<T>): Promise<T> {
-  if (path.basename(lockFilePath) !== path.basename(COORDINATED_HOST_LOCK_PATH)) return action();
+  if (path.basename(lockFilePath).toLowerCase() !== path.basename(COORDINATED_HOST_LOCK_PATH).toLowerCase()) return action();
   // System aliases such as /tmp and /private/tmp refer to the same lease.
   const [actual, coordinated] = await Promise.all([
     canonicalLockLocation(lockFilePath), canonicalLockLocation(COORDINATED_HOST_LOCK_PATH),
   ]);
-  return actual === coordinated ? withHostLockMutationGuard(lockFilePath, action) : action();
+  const sameDomain = path.dirname(actual) === path.dirname(coordinated) &&
+    path.basename(actual).toLowerCase() === path.basename(coordinated).toLowerCase();
+  return sameDomain ? withHostLockMutationGuard(COORDINATED_HOST_LOCK_PATH, action) : action();
 }
 
 export type ReservationState =
