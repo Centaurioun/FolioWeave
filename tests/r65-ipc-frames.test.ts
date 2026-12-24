@@ -122,3 +122,14 @@ test('matches responses and preserves bidirectional SDK messages', async () => {
     await response;
   } finally { await left.close(); await right.close(); }
 });
+
+test('round trips null values in handshake and RPC payloads', async () => {
+  const { client, peer } = await pair();
+  const left = createReadIpcFrameChannel(client);
+  const right = createReadIpcFrameChannel(peer);
+  try {
+    const value = { authorityGeneration: null, result: [null, { value: null }] };
+    await left.send(value);
+    assert.deepEqual(await right.receive(), value);
+  } finally { left.close(); right.close(); }
+});
