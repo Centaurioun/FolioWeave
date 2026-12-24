@@ -60,6 +60,33 @@ export const EditorialFlowBlockSchema = z.object({
 
 export type EditorialFlowBlock = z.infer<typeof EditorialFlowBlockSchema>;
 
+export const BoundsPtSchema = z.object({
+  top: z.number().finite(),
+  left: z.number().finite(),
+  bottom: z.number().finite(),
+  right: z.number().finite(),
+});
+
+export type BoundsPt = z.infer<typeof BoundsPtSchema>;
+
+export const ReservedRegionSchema = z.object({
+  id: z.string().min(1),
+  pageIndex: z.number().int().min(0),
+  boundsPt: BoundsPtSchema,
+  reason: z.string().optional(),
+  locked: z.boolean().optional(),
+});
+
+export type ReservedRegion = z.infer<typeof ReservedRegionSchema>;
+
+export const OccupiedFrameSchema = z.object({
+  frameId: z.string().min(1),
+  pageIndex: z.number().int().min(0),
+  boundsPt: BoundsPtSchema,
+});
+
+export type OccupiedFrame = z.infer<typeof OccupiedFrameSchema>;
+
 export const LayoutFrameGeometrySchema = z.object({
   frameId: z.string().min(1),
   pageIndex: z.number().int().min(0),
@@ -71,6 +98,7 @@ export const LayoutFrameGeometrySchema = z.object({
   columnGutterPt: z.number().finite().min(0),
   topPt: z.number().finite().optional(),
   leftPt: z.number().finite().optional(),
+  pageBoundsPt: BoundsPtSchema.optional(),
 });
 
 export type LayoutFrameGeometry = z.infer<typeof LayoutFrameGeometrySchema>;
@@ -91,6 +119,7 @@ export const OverflowExpansionPolicySchema = z.object({
   }),
   lockedPageIndices: z.array(z.number().int().min(0)).optional(),
   lockedFrameIds: z.array(z.string().min(1)).optional(),
+  continuationFrameGapPt: z.number().finite().min(0).optional(),
 });
 
 export type OverflowExpansionPolicy = z.infer<typeof OverflowExpansionPolicySchema>;
@@ -98,6 +127,7 @@ export type OverflowExpansionPolicy = z.infer<typeof OverflowExpansionPolicySche
 export const OverflowDiagnosticCodeSchema = z.enum([
   'TYPOGRAPHY_MUTATION_FORBIDDEN',
   'OVERSET_CAPACITY_EXHAUSTED',
+  'SAME_PAGE_CAPACITY_EXHAUSTED',
   'PAGE_BUDGET_EXHAUSTED',
   'PAGE_EXPANSION_DISALLOWED',
   'FRAME_EXPANSION_DISALLOWED',
@@ -134,10 +164,10 @@ export const FrameCapacityEstimateSchema = z.object({
   usableHeightPt: z.number().finite(),
   columnWidthPt: z.number().finite(),
   columnCount: z.number().int().min(1),
-  charsPerLine: z.number().int().min(1),
-  linesPerColumn: z.number().int().min(1),
-  totalLines: z.number().int().min(1),
-  approxTotalChars: z.number().int().min(1),
+  charsPerLine: z.number().int().min(0),
+  linesPerColumn: z.number().int().min(0),
+  totalLines: z.number().int().min(0),
+  approxTotalChars: z.number().int().min(0),
   nativeLayoutVerified: z.literal(false),
   proofLabel: z.literal('approximate-structural-idml'),
 });
@@ -162,6 +192,7 @@ export const FrameFlowAssignmentSchema = z.object({
   pageIndex: z.number().int().min(0),
   pageId: z.string(),
   spreadId: z.string(),
+  boundsPt: BoundsPtSchema.optional(),
   isGenerated: z.boolean(),
   previousFrameId: z.string().nullable(),
   nextFrameId: z.string().nullable(),
@@ -173,6 +204,20 @@ export const FrameFlowAssignmentSchema = z.object({
 });
 
 export type FrameFlowAssignment = z.infer<typeof FrameFlowAssignmentSchema>;
+
+export const OverflowLayoutBindingSchema = z.object({
+  storyId: z.string().min(1),
+  sourceDocumentSha256: z.string().min(1).optional(),
+  sourceTextHash: z.string().min(1),
+  blockCount: z.number().int().min(0),
+  planRevision: z.number().int().min(0).optional(),
+  orderedFrameIds: z.array(z.string()),
+  frameAssignmentsHash: z.string().min(1),
+  typographyHash: z.string().min(1),
+  nativeLayoutVerified: z.literal(false),
+});
+
+export type OverflowLayoutBinding = z.infer<typeof OverflowLayoutBindingSchema>;
 
 export const SourceTextFidelityCheckSchema = z.object({
   exactMatch: z.boolean(),
@@ -221,6 +266,7 @@ export const OverflowLayoutResultSchema = z.object({
   remainingText: z.string(),
   totalPagesUsed: z.number().int().min(0),
   totalFramesUsed: z.number().int().min(0),
+  binding: OverflowLayoutBindingSchema,
   diagnostics: z.array(OverflowDiagnosticSchema),
 });
 
@@ -245,6 +291,12 @@ export interface SolveOverflowLayoutInput {
   readonly policy: OverflowExpansionPolicy;
   readonly existingLinks?: readonly ExistingFrameThreadLink[];
   readonly existingTotalPageCount?: number;
+  readonly pageBoundsPt?: BoundsPt;
+  readonly reservedRegions?: readonly ReservedRegion[];
+  readonly occupiedFrames?: readonly OccupiedFrame[];
+  readonly continuationFrameGapPt?: number;
+  readonly planRevision?: number;
+  readonly sourceDocumentSha256?: string;
 }
 
 export const DEFAULT_TURKISH_TYPOGRAPHY_LOCK: TypographyLockSpec = Object.freeze({
@@ -369,7 +421,7 @@ export function estimateFrameCapacity(
   typography: TypographyLockSpec
 ):
   | { ok: true; estimate: FrameCapacityEstimate }
-  | { ok: false; diagnostic: OverflowDiagnostic } {
+  | { ok: false; diagnostic: OverflowDiagnostic; estimate?: FrameCapacityEstimate } {
   if (
     !Number.isFinite(frame.widthPt) ||
     !Number.isFinite(frame.heightPt) ||
@@ -421,8 +473,44 @@ export function estimateFrameCapacity(
     baseCharWidthPt * typography.horizontalScale + trackingAdjustPt
   );
 
-  const charsPerLine = Math.max(1, Math.floor(colW / effectiveCharWidthPt));
-  const linesPerColumn = Math.max(1, Math.floor(usableHeightPt / typography.leadingPt));
+  const rawCharsPerLine = Math.floor(colW / effectiveCharWidthPt);
+  const rawLinesPerColumn = Math.floor(usableHeightPt / typography.leadingPt);
+
+  if (
+    !Number.isFinite(rawCharsPerLine) ||
+    !Number.isFinite(rawLinesPerColumn) ||
+    rawCharsPerLine < 1 ||
+    rawLinesPerColumn < 1
+  ) {
+    return {
+      ok: false,
+      estimate: {
+        frameId: frame.frameId,
+        usableWidthPt,
+        usableHeightPt,
+        columnWidthPt: colW,
+        columnCount: frame.columnCount,
+        charsPerLine: 0,
+        linesPerColumn: 0,
+        totalLines: 0,
+        approxTotalChars: 0,
+        nativeLayoutVerified: false,
+        proofLabel: 'approximate-structural-idml',
+      },
+      diagnostic: {
+        code: 'INVALID_FRAME_GEOMETRY',
+        severity: 'error',
+        message: `Frame "${frame.frameId}" cannot physically fit a complete line or character under locked typography (charsPerLine=${rawCharsPerLine}, linesPerColumn=${rawLinesPerColumn}, colW=${colW.toFixed(2)}pt, usableH=${usableHeightPt.toFixed(2)}pt).`,
+        frameId: frame.frameId,
+        pageIndex: frame.pageIndex,
+        suggestedAction: 'Increase frame dimensions or adjust template frame bounds (do not shrink locked insets or typography).',
+        blockedByConstraint: 'frame-minimum-capacity',
+      },
+    };
+  }
+
+  const charsPerLine = rawCharsPerLine;
+  const linesPerColumn = rawLinesPerColumn;
   const totalLines = linesPerColumn * frame.columnCount;
   const approxTotalChars = charsPerLine * totalLines;
 
@@ -728,15 +816,21 @@ function validateExistingLinks(
   for (const head of heads) {
     const visited = new Set<string>();
     let current: string | null = head.frameId;
+    let hitUnknownFrame = false;
     while (current !== null) {
       if (visited.has(current)) {
         diagnostics.push(`Thread cycle detected revisiting frame "${current}".`);
         break;
       }
+      const node = linkById.get(current);
+      if (!node) {
+        hitUnknownFrame = true;
+        break;
+      }
       visited.add(current);
-      current = linkById.get(current)?.nextFrameId ?? null;
+      current = node.nextFrameId;
     }
-    if (heads.length === 1 && visited.size !== linkById.size) {
+    if (!hitUnknownFrame && heads.length === 1 && visited.size !== linkById.size) {
       diagnostics.push(
         `Disconnected or cyclic thread: reached ${visited.size} of ${linkById.size} linked frames.`
       );
@@ -848,6 +942,261 @@ export function verifySourceTextBijection(
   };
 }
 
+const GEOMETRY_EPS = 1e-6;
+const DEFAULT_CONTINUATION_FRAME_GAP_PT = 12;
+
+function hasAabbOverlap(a: BoundsPt, b: BoundsPt, eps = GEOMETRY_EPS): boolean {
+  return (
+    a.left < b.right - eps &&
+    a.right > b.left + eps &&
+    a.top < b.bottom - eps &&
+    a.bottom > b.top + eps
+  );
+}
+
+function isInsideBounds(inner: BoundsPt, outer: BoundsPt, eps = GEOMETRY_EPS): boolean {
+  return (
+    inner.left >= outer.left - eps &&
+    inner.top >= outer.top - eps &&
+    inner.right <= outer.right + eps &&
+    inner.bottom <= outer.bottom + eps
+  );
+}
+
+function getSafeEditorialBox(
+  pageBounds: BoundsPt,
+  margins: TypographyLockSpec['marginsPt']
+): BoundsPt {
+  return {
+    top: pageBounds.top + margins.top,
+    left: pageBounds.left + margins.left,
+    bottom: pageBounds.bottom - margins.bottom,
+    right: pageBounds.right - margins.right,
+  };
+}
+
+function dedupeSortedCoords(values: number[], eps = GEOMETRY_EPS): number[] {
+  const sorted = [...values].sort((a, b) => a - b);
+  const out: number[] = [];
+  for (const v of sorted) {
+    if (out.length === 0 || Math.abs(v - out[out.length - 1]) > eps) {
+      out.push(v);
+    }
+  }
+  return out;
+}
+
+function findNonOverlappingSlotOnPage(
+  safeBox: BoundsPt,
+  frameWidthPt: number,
+  frameHeightPt: number,
+  obstacles: readonly BoundsPt[],
+  gapPt: number
+): BoundsPt | null {
+  if (
+    safeBox.right - safeBox.left < frameWidthPt - GEOMETRY_EPS ||
+    safeBox.bottom - safeBox.top < frameHeightPt - GEOMETRY_EPS
+  ) {
+    return null;
+  }
+
+  const maxLeft = safeBox.right - frameWidthPt;
+  const maxTop = safeBox.bottom - frameHeightPt;
+
+  const rawXs: number[] = [safeBox.left];
+  const rawYs: number[] = [safeBox.top];
+  for (const obs of obstacles) {
+    rawXs.push(obs.right + gapPt, obs.left - gapPt - frameWidthPt);
+    rawYs.push(obs.bottom + gapPt, obs.top - gapPt - frameHeightPt);
+  }
+
+  const xs = dedupeSortedCoords(
+    rawXs.filter((x) => x >= safeBox.left - GEOMETRY_EPS && x <= maxLeft + GEOMETRY_EPS)
+  );
+  const ys = dedupeSortedCoords(
+    rawYs.filter((y) => y >= safeBox.top - GEOMETRY_EPS && y <= maxTop + GEOMETRY_EPS)
+  );
+
+  for (const y of ys) {
+    const top = Math.max(safeBox.top, Math.min(maxTop, y));
+    for (const x of xs) {
+      const left = Math.max(safeBox.left, Math.min(maxLeft, x));
+      const candidate: BoundsPt = {
+        top,
+        left,
+        bottom: top + frameHeightPt,
+        right: left + frameWidthPt,
+      };
+      if (!isInsideBounds(candidate, safeBox)) continue;
+      const collides = obstacles.some((obs) => hasAabbOverlap(candidate, obs));
+      if (!collides) return candidate;
+    }
+  }
+
+  return null;
+}
+
+function computeSha256Constants(): { h: number[]; k: number[] } {
+  const h: number[] = [];
+  const k: number[] = [];
+  const primes: number[] = [];
+  let candidate = 2;
+  while (primes.length < 64) {
+    let isPrime = true;
+    for (let i = 0; i < primes.length && primes[i] * primes[i] <= candidate; i++) {
+      if (candidate % primes[i] === 0) {
+        isPrime = false;
+        break;
+      }
+    }
+    if (isPrime) {
+      primes.push(candidate);
+      if (h.length < 8) {
+        h.push(Math.floor((Math.sqrt(candidate) % 1) * 0x100000000) >>> 0);
+      }
+      k.push(Math.floor((Math.cbrt(candidate) % 1) * 0x100000000) >>> 0);
+    }
+    candidate += 1;
+  }
+  return { h, k };
+}
+
+const SHA256_CONSTANTS = computeSha256Constants();
+
+/**
+ * Pure browser-safe FIPS 180-4 SHA-256 hex digest over UTF-8 encoded string.
+ * Zero node:* imports, zero Date.now(), zero Math.random().
+ */
+function sha256HexBrowserSafe(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+
+  const view = new DataView(padded.buffer);
+  const highBits = Math.floor(bitLen / 0x100000000);
+  const lowBits = bitLen >>> 0;
+  view.setUint32(paddedLen - 8, highBits, false);
+  view.setUint32(paddedLen - 4, lowBits, false);
+
+  const hash = SHA256_CONSTANTS.h.slice();
+  const k = SHA256_CONSTANTS.k;
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let [a, b, c, d, e, f, g, hh] = hash;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (hh + S1 + ch + k[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      hh = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    hash[0] = (hash[0] + a) >>> 0;
+    hash[1] = (hash[1] + b) >>> 0;
+    hash[2] = (hash[2] + c) >>> 0;
+    hash[3] = (hash[3] + d) >>> 0;
+    hash[4] = (hash[4] + e) >>> 0;
+    hash[5] = (hash[5] + f) >>> 0;
+    hash[6] = (hash[6] + g) >>> 0;
+    hash[7] = (hash[7] + hh) >>> 0;
+  }
+
+  return hash.map((word) => word.toString(16).padStart(8, '0')).join('');
+}
+
+function canonicalizeTypography(spec: TypographyLockSpec): string {
+  return JSON.stringify([
+    spec.fontSizePt,
+    spec.leadingPt,
+    spec.marginsPt.top,
+    spec.marginsPt.right,
+    spec.marginsPt.bottom,
+    spec.marginsPt.left,
+    spec.insetPt.top,
+    spec.insetPt.right,
+    spec.insetPt.bottom,
+    spec.insetPt.left,
+    spec.paragraphSpaceBeforePt,
+    spec.paragraphSpaceAfterPt,
+    spec.tracking,
+    spec.horizontalScale,
+    spec.avgCharWidthRatio,
+  ]);
+}
+
+/**
+ * Deterministic browser-safe SHA-256 hash over exact Unicode codepoints of
+ * block IDs and verbatim block texts (zero `.normalize()`, zero `.trim()`).
+ */
+export function computeOverflowSourceTextHash(
+  blocks: readonly Pick<EditorialFlowBlock, 'sourceBlockId' | 'orderIndex' | 'text'>[]
+): string {
+  const ordered = [...blocks].sort((a, b) => a.orderIndex - b.orderIndex);
+  return sha256HexBrowserSafe(
+    JSON.stringify(ordered.map((b) => [b.orderIndex, b.sourceBlockId, b.text]))
+  );
+}
+
+/**
+ * Deterministic browser-safe SHA-256 hash over a canonical TypographyLockSpec.
+ */
+export function computeOverflowTypographyHash(typography: TypographyLockSpec): string {
+  return sha256HexBrowserSafe(canonicalizeTypography(typography));
+}
+
+export interface OverflowFrameAssignmentHashInput {
+  readonly frameId: string;
+  readonly pageIndex: number;
+  readonly storyId?: string;
+  readonly boundsPt?: BoundsPt;
+}
+
+/**
+ * Deterministic browser-safe SHA-256 hash over ordered frame assignments,
+ * pageIndex, exact boundsPt, storyId, and locked typography.
+ */
+export function computeOverflowFrameAssignmentsHash(
+  frames: readonly OverflowFrameAssignmentHashInput[],
+  typography: TypographyLockSpec,
+  storyId?: string
+): string {
+  const canonicalFrames = frames.map((f) => [
+    f.storyId ?? storyId ?? '',
+    f.frameId,
+    f.pageIndex,
+    f.boundsPt
+      ? [f.boundsPt.top, f.boundsPt.left, f.boundsPt.bottom, f.boundsPt.right]
+      : null,
+  ]);
+  return sha256HexBrowserSafe(
+    JSON.stringify([canonicalFrames, JSON.parse(canonicalizeTypography(typography))])
+  );
+}
+
 interface ActiveFrameState {
   readonly geometry: LayoutFrameGeometry;
   readonly isGenerated: boolean;
@@ -867,6 +1216,32 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
   const diagnostics: OverflowDiagnostic[] = [];
   const snapshot = cloneTypographyLock(input.typography);
   const orderedBlocks = [...input.blocks].sort((a, b) => a.orderIndex - b.orderIndex);
+
+  const sourceTextHash = computeOverflowSourceTextHash(orderedBlocks);
+  const typographyHash = computeOverflowTypographyHash(snapshot);
+
+  const buildBinding = (frameAssignments: FrameFlowAssignment[]): OverflowLayoutBinding => {
+    const orderedFrameIds = frameAssignments.map((f) => f.frameId);
+    const frameAssignmentsHash = computeOverflowFrameAssignmentsHash(
+      frameAssignments,
+      snapshot,
+      input.storyId
+    );
+    const binding: OverflowLayoutBinding = {
+      storyId: input.storyId,
+      ...(input.sourceDocumentSha256 !== undefined
+        ? { sourceDocumentSha256: input.sourceDocumentSha256 }
+        : {}),
+      sourceTextHash,
+      blockCount: orderedBlocks.length,
+      ...(input.planRevision !== undefined ? { planRevision: input.planRevision } : {}),
+      orderedFrameIds,
+      frameAssignmentsHash,
+      typographyHash,
+      nativeLayoutVerified: false,
+    };
+    return binding;
+  };
 
   const buildRefused = (
     remainingBlocks: EditorialFlowBlock[],
@@ -907,6 +1282,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       remainingText,
       totalPagesUsed: pageSet.size,
       totalFramesUsed: frameAssignments.length,
+      binding: buildBinding(frameAssignments),
       diagnostics,
     };
   };
@@ -1054,13 +1430,93 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
   const lockedFrameSet = new Set(input.policy.lockedFrameIds ?? []);
   const generatedFrames: LayoutFrameGeometry[] = [];
   const generatedPages: OverflowLayoutResult['generatedPages'] = [];
+  const continuationFrameGapPt =
+    input.continuationFrameGapPt ??
+    input.policy.continuationFrameGapPt ??
+    DEFAULT_CONTINUATION_FRAME_GAP_PT;
+
+  const occupiedFramesInput = input.occupiedFrames ?? [];
+  const reservedRegionsInput = input.reservedRegions ?? [];
+
+  const getPageBoundsForPage = (pageIndex: number): BoundsPt => {
+    for (const f of frames) {
+      if (f.geometry.pageIndex === pageIndex && f.geometry.pageBoundsPt) {
+        return f.geometry.pageBoundsPt;
+      }
+    }
+    if (input.pageBoundsPt) {
+      return input.pageBoundsPt;
+    }
+    return {
+      top: 0,
+      left: 0,
+      bottom: input.policy.templatePageGeometry.pageHeightPt,
+      right: input.policy.templatePageGeometry.pageWidthPt,
+    };
+  };
+
+  const getObstaclesOnPage = (pageIndex: number, safeBox: BoundsPt): BoundsPt[] => {
+    const obstacles: BoundsPt[] = [];
+    for (const f of frames) {
+      if (f.geometry.pageIndex !== pageIndex) continue;
+      const top =
+        f.geometry.topPt !== undefined && Number.isFinite(f.geometry.topPt)
+          ? f.geometry.topPt
+          : safeBox.top;
+      const left =
+        f.geometry.leftPt !== undefined && Number.isFinite(f.geometry.leftPt)
+          ? f.geometry.leftPt
+          : safeBox.left;
+      obstacles.push({
+        top,
+        left,
+        bottom: top + f.geometry.heightPt,
+        right: left + f.geometry.widthPt,
+      });
+    }
+    for (const occ of occupiedFramesInput) {
+      if (occ.pageIndex === pageIndex) {
+        obstacles.push(occ.boundsPt);
+      }
+    }
+    for (const region of reservedRegionsInput) {
+      if (region.pageIndex === pageIndex) {
+        obstacles.push(region.boundsPt);
+      }
+    }
+    return obstacles;
+  };
+
+  const getFrameBoundsOrFallback = (f: ActiveFrameState): BoundsPt => {
+    if (
+      f.geometry.topPt !== undefined &&
+      f.geometry.leftPt !== undefined &&
+      Number.isFinite(f.geometry.topPt) &&
+      Number.isFinite(f.geometry.leftPt)
+    ) {
+      return {
+        top: f.geometry.topPt,
+        left: f.geometry.leftPt,
+        bottom: f.geometry.topPt + f.geometry.heightPt,
+        right: f.geometry.leftPt + f.geometry.widthPt,
+      };
+    }
+    const pageBounds = getPageBoundsForPage(f.geometry.pageIndex);
+    const safeBox = getSafeEditorialBox(pageBounds, snapshot.marginsPt);
+    return {
+      top: safeBox.top,
+      left: safeBox.left,
+      bottom: safeBox.top + f.geometry.heightPt,
+      right: safeBox.left + f.geometry.widthPt,
+    };
+  };
 
   const initialMaxPageIndex = frames.reduce((max, f) => Math.max(max, f.geometry.pageIndex), 0);
   const baseTotalPages = Math.max(
     input.existingTotalPageCount ?? initialMaxPageIndex + 1,
     initialMaxPageIndex + 1
   );
-  let nextPageIndex = initialMaxPageIndex + 1;
+  let nextPageIndex = Math.max(initialMaxPageIndex + 1, input.existingTotalPageCount ?? 0);
   let totalPagesAvailable = baseTotalPages;
   let generatedFrameCounter = 0;
   let generatedPageCounter = 0;
@@ -1090,6 +1546,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
         pageIndex: f.geometry.pageIndex,
         pageId: f.geometry.pageId,
         spreadId: f.geometry.spreadId,
+        boundsPt: getFrameBoundsOrFallback(f),
         isGenerated: f.isGenerated,
         previousFrameId: prev,
         nextFrameId: next,
@@ -1102,15 +1559,36 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     });
   };
 
-  const tryExpandFrameOnPage = (pageIndex: number, pageId: string, spreadId: string): boolean => {
-    if (!input.policy.allowFrameExpansion) return false;
-    if (generatedFrames.length >= input.policy.maxContinuationFrames) return false;
-    if (lockedPageSet.has(pageIndex)) return false;
+  const tryExpandFrameOnPage = (
+    pageIndex: number,
+    pageId: string,
+    spreadId: string
+  ): { expanded: boolean; exhaustedOnPage: boolean } => {
+    if (!input.policy.allowFrameExpansion) return { expanded: false, exhaustedOnPage: false };
+    if (generatedFrames.length >= input.policy.maxContinuationFrames) {
+      return { expanded: false, exhaustedOnPage: false };
+    }
+    if (lockedPageSet.has(pageIndex)) return { expanded: false, exhaustedOnPage: false };
     if (!templateCapacity) {
       if (!templateCapResult.ok) {
         diagnostics.push({ ...templateCapResult.diagnostic, storyId: input.storyId });
       }
-      return false;
+      return { expanded: false, exhaustedOnPage: false };
+    }
+
+    const pageBounds = getPageBoundsForPage(pageIndex);
+    const safeBox = getSafeEditorialBox(pageBounds, snapshot.marginsPt);
+    const obstacles = getObstaclesOnPage(pageIndex, safeBox);
+    const slot = findNonOverlappingSlotOnPage(
+      safeBox,
+      input.policy.templatePageGeometry.frameWidthPt,
+      input.policy.templatePageGeometry.frameHeightPt,
+      obstacles,
+      continuationFrameGapPt
+    );
+
+    if (!slot) {
+      return { expanded: false, exhaustedOnPage: true };
     }
 
     generatedFrameCounter += 1;
@@ -1124,11 +1602,14 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       heightPt: input.policy.templatePageGeometry.frameHeightPt,
       columnCount: input.policy.templatePageGeometry.columnCount,
       columnGutterPt: input.policy.templatePageGeometry.columnGutterPt,
+      topPt: slot.top,
+      leftPt: slot.left,
+      pageBoundsPt: pageBounds,
     };
     const cap = estimateFrameCapacity(newGeom, snapshot);
     if (!cap.ok) {
       diagnostics.push({ ...cap.diagnostic, storyId: input.storyId });
-      return false;
+      return { expanded: false, exhaustedOnPage: false };
     }
 
     generatedFrames.push(newGeom);
@@ -1139,7 +1620,15 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       usedLines: 0,
       segments: [],
     });
-    return true;
+    return { expanded: true, exhaustedOnPage: false };
+  };
+
+  const getOccupiedPageIndices = (): Set<number> => {
+    const occupied = new Set<number>();
+    for (const f of frames) occupied.add(f.geometry.pageIndex);
+    for (const occ of occupiedFramesInput) occupied.add(occ.pageIndex);
+    for (const region of reservedRegionsInput) occupied.add(region.pageIndex);
+    return occupied;
   };
 
   const tryExpandPage = (): boolean => {
@@ -1153,9 +1642,42 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       return false;
     }
 
+    const pageBounds: BoundsPt = {
+      top: 0,
+      left: 0,
+      bottom: input.policy.templatePageGeometry.pageHeightPt,
+      right: input.policy.templatePageGeometry.pageWidthPt,
+    };
+    const safeBox = getSafeEditorialBox(pageBounds, snapshot.marginsPt);
+    const slot = findNonOverlappingSlotOnPage(
+      safeBox,
+      input.policy.templatePageGeometry.frameWidthPt,
+      input.policy.templatePageGeometry.frameHeightPt,
+      [],
+      continuationFrameGapPt
+    );
+    if (!slot) {
+      diagnostics.push({
+        code: 'INVALID_FRAME_GEOMETRY',
+        severity: 'error',
+        message: `Template continuation frame (${input.policy.templatePageGeometry.frameWidthPt}x${input.policy.templatePageGeometry.frameHeightPt}pt) does not fit inside safe page margins on generated page.`,
+        storyId: input.storyId,
+        suggestedAction: 'Reduce template frame size or adjust page dimensions within Design DNA constraints (do not shrink locked margins).',
+        blockedByConstraint: 'page-margin-bounds',
+      });
+      return false;
+    }
+
+    const occupiedPages = getOccupiedPageIndices();
+    let candidatePageIndex = Math.max(nextPageIndex, input.existingTotalPageCount ?? 0);
+    while (occupiedPages.has(candidatePageIndex)) {
+      candidatePageIndex += 1;
+    }
+    nextPageIndex = candidatePageIndex + 1;
+
     generatedPageCounter += 1;
     generatedFrameCounter += 1;
-    const pageIndex = nextPageIndex++;
+    const pageIndex = candidatePageIndex;
     totalPagesAvailable += 1;
     const pageId = `cont-page-${generatedPageCounter}`;
     const spreadId = `cont-spread-${generatedPageCounter}`;
@@ -1170,6 +1692,9 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       heightPt: input.policy.templatePageGeometry.frameHeightPt,
       columnCount: input.policy.templatePageGeometry.columnCount,
       columnGutterPt: input.policy.templatePageGeometry.columnGutterPt,
+      topPt: slot.top,
+      leftPt: slot.left,
+      pageBoundsPt: pageBounds,
     };
     const cap = estimateFrameCapacity(newGeom, snapshot);
     if (!cap.ok) {
@@ -1384,19 +1909,42 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       frameCursor += 1;
       return true;
     }
-    if (
-      tryExpandFrameOnPage(
-        current.geometry.pageIndex,
-        current.geometry.pageId,
-        current.geometry.spreadId
-      )
-    ) {
+    const frameExpansion = tryExpandFrameOnPage(
+      current.geometry.pageIndex,
+      current.geometry.pageId,
+      current.geometry.spreadId
+    );
+    if (frameExpansion.expanded) {
       frameCursor = frames.length - 1;
       return true;
     }
     if (tryExpandPage()) {
+      if (frameExpansion.exhaustedOnPage) {
+        diagnostics.push({
+          code: 'SAME_PAGE_CAPACITY_EXHAUSTED',
+          severity: 'warning',
+          message: `No non-overlapping in-bounds slot remains on page ${current.geometry.pageIndex + 1}; continuing onto generated page ${frames[frames.length - 1].geometry.pageIndex + 1}.`,
+          storyId: input.storyId,
+          frameId: current.geometry.frameId,
+          pageIndex: current.geometry.pageIndex,
+          suggestedAction: 'Review continuation page placement or free space on the originating page if same-page flow is preferred.',
+          blockedByConstraint: 'same-page-collision-bounds',
+        });
+      }
       frameCursor = frames.length - 1;
       return true;
+    }
+    if (frameExpansion.exhaustedOnPage) {
+      diagnostics.push({
+        code: 'SAME_PAGE_CAPACITY_EXHAUSTED',
+        severity: 'error',
+        message: `No non-overlapping in-bounds slot remains on page ${current.geometry.pageIndex + 1}, and new-page expansion is disallowed or exhausted.`,
+        storyId: input.storyId,
+        frameId: current.geometry.frameId,
+        pageIndex: current.geometry.pageIndex,
+        suggestedAction: 'Enable allowPageExpansion within Design DNA limits or free reserved/occupied space on the page.',
+        blockedByConstraint: 'same-page-collision-bounds',
+      });
     }
     return false;
   };
@@ -1724,6 +2272,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     remainingText: '',
     totalPagesUsed: pageSet.size,
     totalFramesUsed: frameAssignments.length,
+    binding: buildBinding(frameAssignments),
     diagnostics,
   };
 }

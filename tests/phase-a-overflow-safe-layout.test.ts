@@ -7,6 +7,7 @@ import {
   TypographyMutationError,
   analyzeStoryFlows,
   assertTypographyUnchanged,
+  computeOverflowSourceTextHash,
   estimateFrameCapacity,
   segmentGraphemeClusters,
   solveOverflowLayout,
@@ -22,10 +23,12 @@ import {
 import {
   allocateMultiFrameSlots,
   composeIdmlStories,
+  composeMultiFrameIdmlFromOverflowLayout,
   composeMultiFrameIdmlPackage,
   extractStoryParagraphsFromXml,
 } from '../packages/idml-core/src/composer/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+import { buildDocxContentLedger } from '../packages/docx-core/src/index.ts';
 import {
   FIXED_ZIP_DATE,
   buildSyntheticDocxBuffer,
@@ -1428,4 +1431,569 @@ test('native-bridge: validateOverflowLayoutBeforePlacement and placeDocxIntoNati
       err instanceof DocxPlacementError && err.code === 'OVERFLOW_YERLESIM_REDDEDILDI'
   );
   assert.equal(runnerDispatched, false);
+});
+
+// ---------------------------------------------------------------------------
+// R10-01: Physical frame geometry & collision safety
+// ---------------------------------------------------------------------------
+test('R10-01: same-page continuation respects pageBoundsPt, marginsPt, occupiedFrames, reservedRegions, and touching edges', () => {
+  const typography: TypographyLockSpec = {
+    ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    marginsPt: { top: 20, right: 20, bottom: 20, left: 20 },
+    paragraphSpaceAfterPt: 0,
+  };
+  const smallPageBounds = { top: 0, left: 0, bottom: 240, right: 240 };
+  const initialFrame = makeBaseFrame({
+    frameId: 'tf_r10_head',
+    pageIndex: 0,
+    topPt: 20,
+    leftPt: 20,
+    widthPt: 90,
+    heightPt: 84, // 6 lines exact
+    pageBoundsPt: smallPageBounds,
+  });
+
+  // Only room on the 240x240 page (usable 200x200) for one more 90x84 frame at top:20,left:120
+  // because left:20..110 + gap:10 + 90 = 200 <= 220 (margin right 20). Touching edge allowed when gap=0.
+  const blocks: EditorialFlowBlock[] = [
+    {
+      sourceBlockId: 'r10-b1',
+      orderIndex: 0,
+      role: 'body',
+      text: 'Birinci kısa paragraf metni taşma ve çakışma testi için hazırlanmıştır.',
+      styleName: 'Govde_Metin',
+      headingLevel: null,
+    },
+    {
+      sourceBlockId: 'r10-b2',
+      orderIndex: 1,
+      role: 'body',
+      text: 'İkinci kısa paragraf metni aynı sayfa kapasitesi tükendiğinde yeni sayfaya geçer.',
+      styleName: 'Govde_Metin',
+      headingLevel: null,
+    },
+    {
+      sourceBlockId: 'r10-b3',
+      orderIndex: 2,
+      role: 'body',
+      text: 'Üçüncü kısa paragraf metni kilitli alanlarla ve mevcut çerçevelerle çakışmamalıdır.',
+      styleName: 'Govde_Metin',
+      headingLevel: null,
+    },
+  ];
+
+  // Case A: allowPageExpansion=true -> emits SAME_PAGE_CAPACITY_EXHAUSTED warning and continues onto new page
+  const expanded = solveOverflowLayout({
+    storyId: 'u201',
+    blocks,
+    initialFrames: [initialFrame],
+    typography,
+    pageBoundsPt: smallPageBounds,
+    continuationFrameGapPt: 10,
+    reservedRegions: [
+      {
+        id: 'res-bottom-strip',
+        pageIndex: 0,
+        boundsPt: { top: 114, left: 20, bottom: 220, right: 220 },
+        reason: 'Locked advertisement',
+        locked: true,
+      },
+    ],
+    occupiedFrames: [
+      {
+        frameId: 'occ-right-slot',
+        pageIndex: 0,
+        boundsPt: { top: 20, left: 120, bottom: 104, right: 210 },
+      },
+    ],
+    policy: makeBasePolicy({
+      allowFrameExpansion: true,
+      allowPageExpansion: true,
+      maxContinuationFrames: 6,
+      maxContinuationPages: 5,
+      targetPageBudget: 6,
+      templatePageGeometry: {
+        pageWidthPt: 240,
+        pageHeightPt: 240,
+        frameWidthPt: 90,
+        frameHeightPt: 84,
+        columnCount: 1,
+        columnGutterPt: 0,
+      },
+    }),
+  });
+
+  assert.equal(expanded.status, 'fit');
+  assert.equal(expanded.hasOverset, false);
+  assert.ok(expanded.generatedPages.length >= 1);
+  assert.ok(
+    expanded.diagnostics.some(
+      (d) => d.code === 'SAME_PAGE_CAPACITY_EXHAUSTED' && d.severity === 'warning'
+    ),
+    'Expected SAME_PAGE_CAPACITY_EXHAUSTED warning when same-page slots are blocked'
+  );
+  // No generated frame on page 0 may overlap occupied or reserved regions
+  for (const gf of expanded.generatedFrames.filter((f) => f.pageIndex === 0)) {
+    const t = gf.topPt ?? 0;
+    const l = gf.leftPt ?? 0;
+    const b = t + gf.heightPt;
+    const r = l + gf.widthPt;
+    const overlaps = (o: { top: number; left: number; bottom: number; right: number }) =>
+      l < o.right && r > o.left && t < o.bottom && b > o.top;
+    assert.equal(overlaps({ top: 114, left: 20, bottom: 220, right: 220 }), false);
+    assert.equal(overlaps({ top: 20, left: 120, bottom: 104, right: 210 }), false);
+  }
+
+  // Case B: allowPageExpansion=false -> emits SAME_PAGE_CAPACITY_EXHAUSTED error and refuses
+  const refused = solveOverflowLayout({
+    storyId: 'u201',
+    blocks,
+    initialFrames: [initialFrame],
+    typography,
+    pageBoundsPt: smallPageBounds,
+    continuationFrameGapPt: 10,
+    reservedRegions: [
+      {
+        id: 'res-bottom-strip',
+        pageIndex: 0,
+        boundsPt: { top: 114, left: 20, bottom: 220, right: 220 },
+      },
+    ],
+    occupiedFrames: [
+      {
+        frameId: 'occ-right-slot',
+        pageIndex: 0,
+        boundsPt: { top: 20, left: 120, bottom: 104, right: 210 },
+      },
+    ],
+    policy: makeBasePolicy({
+      allowFrameExpansion: true,
+      allowPageExpansion: false,
+      maxContinuationFrames: 6,
+      maxContinuationPages: 0,
+      targetPageBudget: 1,
+      templatePageGeometry: {
+        pageWidthPt: 240,
+        pageHeightPt: 240,
+        frameWidthPt: 90,
+        frameHeightPt: 84,
+        columnCount: 1,
+        columnGutterPt: 0,
+      },
+    }),
+  });
+  assert.equal(refused.status, 'overflow-refused');
+  assert.equal(refused.hasOverset, true);
+  assert.ok(
+    refused.diagnostics.some(
+      (d) => d.code === 'SAME_PAGE_CAPACITY_EXHAUSTED' && d.severity === 'error'
+    )
+  );
+
+  // Case C: Touching edges (gap = 0, occupied ends at left=110 where initial frame ends) are allowed
+  const touching = solveOverflowLayout({
+    storyId: 'u201',
+    blocks: blocks.slice(0, 2),
+    initialFrames: [initialFrame],
+    typography,
+    pageBoundsPt: smallPageBounds,
+    continuationFrameGapPt: 0,
+    occupiedFrames: [
+      {
+        frameId: 'occ-touching-left',
+        pageIndex: 0,
+        boundsPt: { top: 20, left: 0, bottom: 104, right: 20 }, // touches initial left edge at x=20
+      },
+    ],
+    policy: makeBasePolicy({
+      allowFrameExpansion: true,
+      allowPageExpansion: false,
+      maxContinuationFrames: 2,
+      maxContinuationPages: 0,
+      targetPageBudget: 1,
+      templatePageGeometry: {
+        pageWidthPt: 240,
+        pageHeightPt: 240,
+        frameWidthPt: 90,
+        frameHeightPt: 84,
+        columnCount: 1,
+        columnGutterPt: 0,
+      },
+    }),
+  });
+  assert.equal(touching.status, 'fit');
+  assert.equal(touching.hasOverset, false);
+});
+
+// ---------------------------------------------------------------------------
+// R10-02: Solver-to-composer identity & geometry binding (end-to-end + negative)
+// ---------------------------------------------------------------------------
+test('R10-02: composeMultiFrameIdmlFromOverflowLayout binds exact solver output and rejects any tampering/drift', async () => {
+  const sourceIdml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const sourceHash = sha256(sourceIdml);
+  const blocks = makeTurkishFeatureBlocks();
+
+  const layout = solveOverflowLayout({
+    storyId: 'u201',
+    blocks,
+    initialFrames: [
+      makeBaseFrame({
+        frameId: 'tf_headline_12',
+        pageIndex: 0,
+        pageId: 'p12',
+        spreadId: 'u101',
+        topPt: 36,
+        leftPt: 36,
+        widthPt: 220,
+        heightPt: 110,
+      }),
+    ],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    planRevision: 3,
+    sourceDocumentSha256: sourceHash,
+    policy: makeBasePolicy({
+      allowFrameExpansion: false,
+      allowPageExpansion: true,
+      maxContinuationFrames: 0,
+      maxContinuationPages: 5,
+      targetPageBudget: 6,
+      templatePageGeometry: {
+        pageWidthPt: 595,
+        pageHeightPt: 842,
+        frameWidthPt: 220,
+        frameHeightPt: 110,
+        columnCount: 1,
+        columnGutterPt: 12,
+      },
+    }),
+  });
+  assert.equal(layout.status, 'fit');
+  assert.equal(layout.hasOverset, false);
+
+  // Integrated end-to-end composition directly from solver output
+  const composed = await composeMultiFrameIdmlFromOverflowLayout(sourceIdml, layout, {
+    paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+    expectedStoryId: 'u201',
+    expectedSourceTextHash: layout.binding.sourceTextHash,
+    expectedPlanRevision: 3,
+    expectedSourceDocumentSha256: sourceHash,
+    expectedFrameAssignmentsHash: layout.binding.frameAssignmentsHash,
+  });
+
+  assert.equal(composed.storyFlowStatus, 'verified-structural-chain');
+  assert.equal(composed.nativeLayoutVerified, false);
+  assert.equal(composed.proofLabel, 'approximate-structural-idml');
+  assert.deepEqual(composed.orderedFrameIds, layout.binding.orderedFrameIds);
+  assert.deepEqual(composed.extractedParagraphs.map((p) => p.text), blocks.map((b) => b.text));
+
+  const outReport = await inspectIdmlBuffer(composed.buffer, { fileId: 'r10', fileName: 'r10.idml' });
+  const flows = analyzeStoryFlows(outReport);
+  const flow = flows.find((f) => f.storyId === 'u201')!;
+  assert.equal(flow.status, 'verified-structural-chain');
+  assert.deepEqual(flow.orderedFrameIds, layout.binding.orderedFrameIds);
+
+  // Styles.xml byte-identical
+  const beforeZip = await JSZip.loadAsync(sourceIdml);
+  const afterZip = await JSZip.loadAsync(composed.buffer);
+  const beforeStyles = await beforeZip.file('Resources/Styles.xml')!.async('nodebuffer');
+  const afterStyles = await afterZip.file('Resources/Styles.xml')!.async('nodebuffer');
+  assert.ok(beforeStyles.equals(afterStyles));
+
+  // Verify every generated frame has exact GeometricBounds matching solver output
+  for (const assign of layout.frameAssignments.filter((a) => a.isGenerated)) {
+    const tf = outReport.textFrames.find((f) => f.frameId === assign.frameId);
+    assert.ok(tf, `Generated frame ${assign.frameId} must exist in composed IDML`);
+    assert.ok(tf.pageId, `Generated frame ${assign.frameId} must resolve to a page`);
+    assert.ok(assign.boundsPt);
+    const poly = tf.geometry?.polygon;
+    assert.ok(poly && poly.length === 4, `Generated frame ${assign.frameId} must have a 4-point polygon`);
+    const derivedBounds = [
+      Math.min(...poly.map((p) => p.y)),
+      Math.min(...poly.map((p) => p.x)),
+      Math.max(...poly.map((p) => p.y)),
+      Math.max(...poly.map((p) => p.x)),
+    ];
+    assert.deepEqual(derivedBounds, [
+      assign.boundsPt.top,
+      assign.boundsPt.left,
+      assign.boundsPt.bottom,
+      assign.boundsPt.right,
+    ]);
+  }
+
+  // Negative binding checks (every one must fail closed with OVERFLOW_BINDING_MISMATCH)
+  await assert.rejects(
+    () =>
+      composeMultiFrameIdmlFromOverflowLayout(
+        sourceIdml,
+        { ...layout, binding: { ...layout.binding, sourceTextHash: '0'.repeat(64) } },
+        { paragraphStyleId: 'ParagraphStyle/Govde_Metin' }
+      ),
+    /OVERFLOW_BINDING_MISMATCH/
+  );
+  await assert.rejects(
+    () =>
+      composeMultiFrameIdmlFromOverflowLayout(
+        sourceIdml,
+        { ...layout, binding: { ...layout.binding, frameAssignmentsHash: 'f'.repeat(64) } },
+        { paragraphStyleId: 'ParagraphStyle/Govde_Metin' }
+      ),
+    /OVERFLOW_BINDING_MISMATCH/
+  );
+  await assert.rejects(
+    () =>
+      composeMultiFrameIdmlFromOverflowLayout(sourceIdml, layout, {
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+        orderedFrameIds: [...layout.binding.orderedFrameIds].reverse(),
+      }),
+    /OVERFLOW_BINDING_MISMATCH/
+  );
+  await assert.rejects(
+    () =>
+      composeMultiFrameIdmlFromOverflowLayout(sourceIdml, layout, {
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+        targetFrameSpecs: layout.frameAssignments.map((a, i) => ({
+          frameId: a.frameId,
+          spreadId: a.spreadId,
+          pageId: a.pageId,
+          geometricBounds: i === layout.frameAssignments.length - 1 ? [0, 0, 999, 999] : undefined,
+        })),
+      }),
+    /OVERFLOW_BINDING_MISMATCH/
+  );
+  await assert.rejects(
+    () =>
+      composeMultiFrameIdmlFromOverflowLayout(sourceIdml, layout, {
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+        paragraphs: blocks.map((b, i) => (i === 0 ? 'Değiştirilmiş metin' : b.text)),
+      }),
+    /OVERFLOW_BINDING_MISMATCH/
+  );
+  await assert.rejects(
+    () =>
+      composeMultiFrameIdmlFromOverflowLayout(sourceIdml, layout, {
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+        expectedPlanRevision: 99,
+      }),
+    /OVERFLOW_BINDING_MISMATCH/
+  );
+});
+
+// ---------------------------------------------------------------------------
+// R10-03: Page index collision avoidance & zero-fit capacity edge cases
+// ---------------------------------------------------------------------------
+test('R10-03: generated pages start >= existingTotalPageCount and physically inadequate frames fail with zero capacity', () => {
+  const blocks = makeTurkishFeatureBlocks();
+  const res = solveOverflowLayout({
+    storyId: 'u201',
+    blocks,
+    initialFrames: [makeBaseFrame({ pageIndex: 0, widthPt: 220, heightPt: 110 })],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    existingTotalPageCount: 5, // Pages 0..4 already exist in the document
+    policy: makeBasePolicy({
+      allowFrameExpansion: false,
+      allowPageExpansion: true,
+      maxContinuationFrames: 0,
+      maxContinuationPages: 5,
+      targetPageBudget: 10,
+      templatePageGeometry: {
+        pageWidthPt: 595,
+        pageHeightPt: 842,
+        frameWidthPt: 220,
+        frameHeightPt: 110,
+        columnCount: 1,
+        columnGutterPt: 12,
+      },
+    }),
+  });
+
+  assert.equal(res.status, 'fit');
+  assert.ok(res.generatedPages.length >= 1);
+  for (const gp of res.generatedPages) {
+    assert.ok(
+      gp.pageIndex >= 5,
+      `Generated pageIndex ${gp.pageIndex} must be >= existingTotalPageCount (5)`
+    );
+  }
+
+  // Zero-fit capacity: usableHeightPt < leadingPt
+  const tooShort = estimateFrameCapacity(
+    makeBaseFrame({ widthPt: 200, heightPt: 10 }), // leadingPt=14 > 10
+    DEFAULT_TURKISH_TYPOGRAPHY_LOCK
+  );
+  assert.equal(tooShort.ok, false);
+  if (!tooShort.ok) {
+    assert.equal(tooShort.diagnostic.code, 'INVALID_FRAME_GEOMETRY');
+  }
+
+  // Zero-fit capacity: usableWidthPt < effectiveCharWidthPt
+  const tooNarrow = estimateFrameCapacity(
+    makeBaseFrame({ widthPt: 3, heightPt: 200 }), // charWidthPt = 10*0.5 = 5 > 3
+    DEFAULT_TURKISH_TYPOGRAPHY_LOCK
+  );
+  assert.equal(tooNarrow.ok, false);
+  if (!tooNarrow.ok) {
+    assert.equal(tooNarrow.diagnostic.code, 'INVALID_FRAME_GEOMETRY');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// R10-04: Native preflight evidence integrity (stale/unrelated layout rejected)
+// ---------------------------------------------------------------------------
+test('R10-04: validateOverflowLayoutBeforePlacement and placeDocxIntoNativeStory enforce DOCX SHA, text hash, geometry hash, and plan revision', async () => {
+  const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+  const docxHash = sha256(docxBuf);
+  const ledger = await buildDocxContentLedger(docxBuf);
+  const exactBlocks: EditorialFlowBlock[] = ledger.blocks
+    .filter((b) => b.kind === 'paragraph')
+    .map((b) => ({
+      sourceBlockId: b.id,
+      orderIndex: b.sourceOrder,
+      role: 'body',
+      text: b.text,
+      styleName: b.styleName ?? null,
+      headingLevel: null,
+    }));
+  const exactTextHash = computeOverflowSourceTextHash(exactBlocks);
+
+  const boundLayout = solveOverflowLayout({
+    storyId: 'u201',
+    blocks: exactBlocks,
+    initialFrames: [makeBaseFrame({ widthPt: 400, heightPt: 600 })],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    sourceDocumentSha256: docxHash,
+    planRevision: 2,
+    policy: makeBasePolicy(),
+  });
+  assert.equal(boundLayout.status, 'fit');
+
+  // 1. Genuinely bound layout passes pre-flight validation
+  const okCheck = validateOverflowLayoutBeforePlacement(boundLayout, {
+    expectedStoryId: 'u201',
+    expectedBlockCount: exactBlocks.length,
+    expectedSourceDocumentSha256: docxHash,
+    expectedSourceTextHash: exactTextHash,
+    expectedFrameAssignmentsHash: boundLayout.binding.frameAssignmentsHash,
+    expectedPlanRevision: 2,
+  });
+  assert.equal(okCheck.ok, true);
+  assert.equal(okCheck.status, 'eligible');
+
+  // 2. Wrong DOCX SHA-256
+  const badSha = validateOverflowLayoutBeforePlacement(boundLayout, {
+    expectedSourceDocumentSha256: 'a'.repeat(64),
+  });
+  assert.equal(badSha.ok, false);
+  assert.ok(badSha.reasons.some((r) => r.startsWith('SOURCE_DOCUMENT_SHA_MISMATCH')));
+
+  // 3. Wrong exact text hash
+  const badText = validateOverflowLayoutBeforePlacement(boundLayout, {
+    expectedSourceTextHash: 'b'.repeat(64),
+  });
+  assert.equal(badText.ok, false);
+  assert.ok(badText.reasons.some((r) => r.startsWith('SOURCE_TEXT_HASH_MISMATCH')));
+
+  // 4. Wrong geometry / frameAssignmentsHash
+  const badGeom = validateOverflowLayoutBeforePlacement(boundLayout, {
+    expectedFrameAssignmentsHash: 'c'.repeat(64),
+  });
+  assert.equal(badGeom.ok, false);
+  assert.ok(badGeom.reasons.some((r) => r.startsWith('GEOMETRY_BINDING_MISMATCH')));
+
+  // 5. Wrong planRevision
+  const badRev = validateOverflowLayoutBeforePlacement(boundLayout, {
+    expectedPlanRevision: 99,
+  });
+  assert.equal(badRev.ok, false);
+  assert.ok(badRev.reasons.some((r) => r.startsWith('PLAN_REVISION_MISMATCH')));
+
+  // 6. placeDocxIntoNativeStory rejects stale layout with same storyId & block count BEFORE runner dispatch
+  const staleLayout = {
+    ...boundLayout,
+    binding: { ...boundLayout.binding, sourceDocumentSha256: 'd'.repeat(64) },
+  };
+  let dispatched = false;
+  await assert.rejects(
+    () =>
+      placeDocxIntoNativeStory({
+        runDir: '/tmp/nonexistent-fw-r10',
+        docxBuffer: docxBuf,
+        docxSha256: docxHash,
+        targetDocument: { nativeDocumentId: 101, filePath: '/tmp/nonexistent-fw-r10/copy.indd' },
+        targetStoryId: 'u201',
+        semanticContext: {
+          fingerprint: 'fp-r10',
+          activeStoryIds: new Set(['u201']),
+          orphanStoryIds: new Set(),
+          knownFrameIds: new Set(['tf_headline_12']),
+          knownArchetypeIds: new Set(),
+          approvedOperationIds: new Set(['op-r10']),
+        },
+        expectedVersion: 2,
+        currentPlanVersion: 2,
+        operationId: 'op-r10',
+        overflowLayout: staleLayout,
+        runner: async () => {
+          dispatched = true;
+          throw new Error('Runner must not be invoked on stale overflow binding');
+        },
+      }),
+    (err: unknown) =>
+      err instanceof DocxPlacementError && err.code === 'OVERFLOW_YERLESIM_REDDEDILDI'
+  );
+  assert.equal(dispatched, false);
+
+  // 7. Genuinely bound layout passes pre-flight guard inside placeDocxIntoNativeStory and reaches runner
+  let boundDispatched = false;
+  const SENTINEL = new Error('RUNNER_REACHED_AFTER_PREFLIGHT_PASS');
+  await assert.rejects(
+    () =>
+      placeDocxIntoNativeStory({
+        runDir: '/tmp/nonexistent-fw-r10',
+        docxBuffer: docxBuf,
+        docxSha256: docxHash,
+        targetDocument: { nativeDocumentId: 101, filePath: '/tmp/nonexistent-fw-r10/copy.indd' },
+        targetStoryId: 'u201',
+        semanticContext: {
+          fingerprint: 'fp-r10',
+          activeStoryIds: new Set(['u201']),
+          orphanStoryIds: new Set(),
+          knownFrameIds: new Set(['tf_headline_12']),
+          knownArchetypeIds: new Set(),
+          approvedOperationIds: new Set(['op-r10']),
+        },
+        expectedVersion: 2,
+        currentPlanVersion: 2,
+        operationId: 'op-r10',
+        overflowLayout: boundLayout,
+        runner: async () => {
+          boundDispatched = true;
+          throw SENTINEL;
+        },
+      }),
+    (err: unknown) => err === SENTINEL
+  );
+  assert.equal(boundDispatched, true);
+});
+
+// ---------------------------------------------------------------------------
+// Gate 2b nit regression: unknown nextFrameId in existingLinks
+// ---------------------------------------------------------------------------
+test('regression: unknown nextFrameId in existingLinks does not emit misleading "reached 2 of 1 linked frames"', () => {
+  const res = solveOverflowLayout({
+    storyId: 'u201',
+    blocks: makeTurkishFeatureBlocks().slice(0, 1),
+    initialFrames: [makeBaseFrame({ frameId: 'f1' })],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    policy: makeBasePolicy(),
+    existingLinks: [
+      { frameId: 'f1', previousFrameId: null, nextFrameId: 'ghost_frame_99' },
+    ],
+  });
+
+  assert.equal(res.status, 'overflow-refused');
+  assert.equal(res.threadCheck.status, 'invalid');
+  const joined = res.threadCheck.diagnostics.join(' | ');
+  assert.ok(joined.includes('ghost_frame_99'));
+  assert.equal(joined.includes('reached 2 of 1'), false);
 });

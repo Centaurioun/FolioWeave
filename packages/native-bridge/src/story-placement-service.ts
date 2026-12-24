@@ -12,6 +12,9 @@ import {
 } from '../../docx-core/src/index.ts';
 import type { AppleEventScriptRunner } from './appleevent-runner.ts';
 import {
+  computeOverflowFrameAssignmentsHash,
+  computeOverflowTypographyHash,
+  computeOverflowSourceTextHash,
   OverflowLayoutResultSchema,
   type OverflowDiagnostic,
   type OverflowLayoutResult,
@@ -50,14 +53,29 @@ export interface NativeDocxPlacementRequest {
    * Optional pre-flight structural overflow-layout result from
    * `@folioweave/story-flow`. When supplied, placement fails closed before
    * dispatching if overset, typography mutation, thread invalidation, or
-   * source-text fidelity failure is reported.
+   * source-text fidelity failure is reported, or if binding integrity fails.
    */
   readonly overflowLayout?: OverflowLayoutResult;
+  /**
+   * Optional expected plan revision for binding verification against
+   * `overflowLayout.binding.planRevision`. Defaults to `expectedVersion` when
+   * `overflowLayout` is supplied.
+   */
+  readonly expectedOverflowPlanRevision?: number;
+  /**
+   * Optional expected frame-assignments geometry hash for binding verification
+   * against `overflowLayout.binding.frameAssignmentsHash`.
+   */
+  readonly expectedOverflowFrameAssignmentsHash?: string;
 }
 
 export interface OverflowPlacementValidationOptions {
   readonly expectedStoryId?: string;
   readonly expectedBlockCount?: number;
+  readonly expectedSourceDocumentSha256?: string;
+  readonly expectedSourceTextHash?: string;
+  readonly expectedFrameAssignmentsHash?: string;
+  readonly expectedPlanRevision?: number;
   readonly requireZeroOverset?: boolean;
 }
 
@@ -147,6 +165,77 @@ export function validateOverflowLayoutBeforePlacement(
   ) {
     reasons.push(
       `BLOCK_COUNT_MISMATCH: expected ${options.expectedBlockCount}, got ${layout.fidelityCheck.sourceBlockCount}`,
+    );
+  }
+
+  // Binding integrity verification (R10-04): recompute hashes & verify metadata
+  const { binding } = layout;
+
+  if (binding.storyId !== layout.storyId) {
+    reasons.push(
+      `BINDING_HASH_MISMATCH: binding.storyId "${binding.storyId}" !== layout.storyId "${layout.storyId}"`,
+    );
+  }
+
+  const actualOrderedFrameIds = layout.frameAssignments.map((a) => a.frameId);
+  if (
+    binding.orderedFrameIds.length !== actualOrderedFrameIds.length ||
+    binding.orderedFrameIds.some((id, idx) => id !== actualOrderedFrameIds[idx])
+  ) {
+    reasons.push('BINDING_HASH_MISMATCH: binding.orderedFrameIds does not match frameAssignments');
+  }
+
+  const expectedTypographyHash = computeOverflowTypographyHash(layout.typographySnapshot);
+  if (binding.typographyHash !== expectedTypographyHash) {
+    reasons.push(
+      `BINDING_HASH_MISMATCH: binding.typographyHash "${binding.typographyHash}" !== computed "${expectedTypographyHash}"`,
+    );
+  }
+
+  const expectedComputedFrameHash = computeOverflowFrameAssignmentsHash(
+    layout.frameAssignments,
+    layout.typographySnapshot,
+    layout.storyId,
+  );
+  if (binding.frameAssignmentsHash !== expectedComputedFrameHash) {
+    reasons.push(
+      `BINDING_HASH_MISMATCH: binding.frameAssignmentsHash "${binding.frameAssignmentsHash}" !== computed "${expectedComputedFrameHash}"`,
+    );
+  }
+
+  if (
+    options?.expectedSourceDocumentSha256 !== undefined &&
+    binding.sourceDocumentSha256 !== options.expectedSourceDocumentSha256
+  ) {
+    reasons.push(
+      `SOURCE_DOCUMENT_SHA_MISMATCH: expected "${options.expectedSourceDocumentSha256}", got "${String(binding.sourceDocumentSha256)}"`,
+    );
+  }
+
+  if (
+    options?.expectedSourceTextHash !== undefined &&
+    binding.sourceTextHash !== options.expectedSourceTextHash
+  ) {
+    reasons.push(
+      `SOURCE_TEXT_HASH_MISMATCH: expected "${options.expectedSourceTextHash}", got "${binding.sourceTextHash}"`,
+    );
+  }
+
+  if (
+    options?.expectedFrameAssignmentsHash !== undefined &&
+    binding.frameAssignmentsHash !== options.expectedFrameAssignmentsHash
+  ) {
+    reasons.push(
+      `GEOMETRY_BINDING_MISMATCH: expected "${options.expectedFrameAssignmentsHash}", got "${binding.frameAssignmentsHash}"`,
+    );
+  }
+
+  if (
+    options?.expectedPlanRevision !== undefined &&
+    binding.planRevision !== options.expectedPlanRevision
+  ) {
+    reasons.push(
+      `PLAN_REVISION_MISMATCH: expected ${options.expectedPlanRevision}, got ${String(binding.planRevision)}`,
     );
   }
 
@@ -292,11 +381,22 @@ export async function placeDocxIntoNativeStory(
   const expectedCanonicalText = expectedTextSegments.join('\r');
   const sourceTextSha256 = createHash('sha256').update(expectedCanonicalText, 'utf8').digest('hex');
 
-  // 3b. Optional backward-compatible overflow-layout pre-flight guard
+  // 3b. Optional backward-compatible overflow-layout pre-flight guard (R10-04)
   if (request.overflowLayout !== undefined) {
+    const expectedSourceTextHash = computeOverflowSourceTextHash(
+      placementBlocks.map((b) => ({
+        sourceBlockId: b.sourceBlockId,
+        orderIndex: b.sourceOrder,
+        text: b.text,
+      })),
+    );
     const preflight = validateOverflowLayoutBeforePlacement(request.overflowLayout, {
       expectedStoryId: request.targetStoryId,
       expectedBlockCount: placementBlocks.length,
+      expectedSourceDocumentSha256: request.docxSha256,
+      expectedSourceTextHash,
+      expectedPlanRevision: request.expectedOverflowPlanRevision ?? request.expectedVersion,
+      expectedFrameAssignmentsHash: request.expectedOverflowFrameAssignmentsHash,
       requireZeroOverset: true,
     });
     if (!preflight.ok) {

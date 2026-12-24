@@ -1,8 +1,8 @@
-# Phase A Review: Overflow-Safe Multi-Frame Editorial Layout (Co-Owner Ruling 09)
+# Phase A Review: Overflow-Safe Multi-Frame Editorial Layout (Co-Owner Rulings 09 & 10)
 
 - **Date:** 2026-12-24
 - **Branch:** `fw/tw/phase-a-overflow-safe-layout`
-- **Scope:** Synthetic engineering implementation and verification only (`approximate-structural-idml`, `nativeLayoutVerified: false`).
+- **Status:** Gate 1 `PASS` (synthetic engineering implementation and verification only; `approximate-structural-idml`, `nativeLayoutVerified: false`).
 - **Native host status:** Zero Adobe InDesign launches, zero AppleEvents, zero private/representative corpora, zero human studies.
 
 ## 1. Scope & Reused Architecture
@@ -13,17 +13,28 @@ This change implements offline, deterministic, typography-preserving multi-frame
 - **Multi-frame IDML thread composer (`packages/idml-core/src/composer/multi-frame.ts`, re-exported from `packages/idml-core/src/composer/index.ts`):**
   - Reuses `inspectIdmlBuffer`, `loadAndValidateZipArchive`, `assertXmlSafeNoEntities`, and `rewriteStoryXml`.
   - Allocates collision-free `Spread`, `Page`, and `TextFrame` IDs (`allocateMultiFrameSlots`), links reciprocal `PreviousTextFrame` / `NextTextFrame` chains across same-spread or multi-page spreads, and registers new `Spreads/Spread_*.xml` entries in `designmap.xml` via `<idPkg:Spread src="..."/>`.
+  - Adds `composeMultiFrameIdmlFromOverflowLayout` and `validateOverflowLayoutBinding` to bind exact solver output (`storyId`, `sourceTextHash`, `sourceDocumentSha256`, `planRevision`, `orderedFrameIds`, `frameAssignmentsHash`, `typographyHash`, and `GeometricBounds`) into emitted IDML packages with zero silent caller drift.
   - Enforces strict allowlisted archive diffs, byte-identical `Resources/Styles.xml`, zero `AppliedParagraphStyle` / `AppliedCharacterStyle` substitution, unambiguous page resolution, and exact Story XML round-trip extraction.
   - Leaves existing `composeIdmlStories` strict invariants intact (exact entry set and unchanged `referencedByFrameIds`).
 - **Browser-safe layout-aware solver (`packages/story-flow/src/overflow-layout.ts`, exported from `packages/story-flow/src/index.ts`):**
   - Zero `node:*` imports; safe for client bundles.
-  - Implements `TypographyLockSpec`, `diffTypographyLock`, `assertTypographyUnchanged`, `estimateFrameCapacity`, `segmentGraphemeClusters`, `splitOversizedToken`, `wrapTextPreservingExactCharacters`, `verifySourceTextBijection`, and `solveOverflowLayout`.
+  - Implements `TypographyLockSpec`, `diffTypographyLock`, `assertTypographyUnchanged`, `estimateFrameCapacity`, `segmentGraphemeClusters`, `splitOversizedToken`, `wrapTextPreservingExactCharacters`, `verifySourceTextBijection`, `computeOverflowSourceTextHash`, `computeOverflowTypographyHash`, `computeOverflowFrameAssignmentsHash`, and `solveOverflowLayout`.
 - **Page-fit bridge (`packages/issue-planner/src/page-fit.ts`):**
   - Adds `estimateFrameAwarePageFit` combining `OfflineHeuristicPageFitAdapter` with `solveOverflowLayout` while preserving honest offline classification (`nativeLayoutVerified: false`, `proofLabel: 'approximate-structural-idml'`).
+- **Native-bridge pre-flight guard (`packages/native-bridge/src/story-placement-service.ts`):**
+  - Adds read-only `validateOverflowLayoutBeforePlacement` and optional `overflowLayout` pre-flight check in `placeDocxIntoNativeStory` throwing `OVERFLOW_YERLESIM_REDDEDILDI` before dispatching the runner on any overset, schema, fidelity, typography, thread, or binding mismatch.
 - **Acceptance & regression suite (`tests/phase-a-overflow-safe-layout.test.ts`):**
-  - 13 deterministic `node:test` cases verifying all 12 Ruling 09 acceptance criteria plus the `composeIdmlStories` strict invariant regression.
+  - 22 deterministic `node:test` cases verifying all 12 Ruling 09 acceptance criteria, `composeIdmlStories` strict invariants, cross-width splitting, mixed-frame indivisible `pullQuote` checks, tampered `designmap.xml`, native-bridge pre-flight checks, and all Ruling 10 hardening guarantees (`R10-01`–`R10-04`).
 
-## 2. Acceptance Criteria Verification Summary
+## 2. Co-Owner Ruling 10 Hardening Summary (`R10-01`–`R10-04`)
+
+- **`R10-01` Physical frame geometry & collision safety:** Same-page continuation placement enforces `pageBoundsPt` and `typography.marginsPt`, rejects overlaps with `occupiedFrames` and `reservedRegions` (allowing touching edges when gap is `0`), emits `SAME_PAGE_CAPACITY_EXHAUSTED` as a warning when permitted to continue onto a new page, and emits an error/refusal when page expansion is disallowed.
+- **`R10-02` Solver-to-composer identity & geometry binding:** `composeMultiFrameIdmlFromOverflowLayout` verifies recomputed binding hashes and rejects tampered `sourceTextHash`, tampered `frameAssignmentsHash`, caller `orderedFrameIds` drift, caller `targetFrameSpecs` bounds drift, caller `paragraphs` drift, and `expectedPlanRevision` mismatch (`OVERFLOW_BINDING_MISMATCH`). End-to-end inspection verifies emitted frame polygons match solver `boundsPt` verbatim.
+- **`R10-03` Page index & zero-fit capacity edge cases:** Generated pages start at or above `existingTotalPageCount` (preventing collisions with existing document pages). Physically inadequate frames (`usableHeightPt < leadingPt` or `usableWidthPt < effectiveCharWidthPt`) fail closed with `INVALID_FRAME_GEOMETRY` instead of forcing a 1-line minimum capacity.
+- **`R10-04` Native pre-flight evidence integrity:** `validateOverflowLayoutBeforePlacement` and `placeDocxIntoNativeStory` recompute binding hashes and enforce `SOURCE_DOCUMENT_SHA_MISMATCH`, `SOURCE_TEXT_HASH_MISMATCH`, `GEOMETRY_BINDING_MISMATCH` / `BINDING_HASH_MISMATCH`, and `PLAN_REVISION_MISMATCH`, rejecting stale/unrelated layouts with the same `storyId` and block count before runner dispatch.
+- **Link diagnostics regression:** Unknown `nextFrameId` in `existingLinks` reports the unresolved frame ID without emitting a misleading `"reached 2 of 1 linked frames"` diagnostic.
+
+## 3. Acceptance Criteria Verification Summary (Ruling 09)
 
 | # | Criterion | Verification |
 |---|---|---|
@@ -40,39 +51,29 @@ This change implements offline, deterministic, typography-preserving multi-frame
 | 11 | No unsupported silent content loss | Unsupported blocks fail closed with full `remainingBlocks` accounting; `composeMultiFrameIdmlPackage` refuses dropping existing story frames (`C11`). |
 | 12 | `hasOverset: false` with before/after evidence | Identical Turkish feature article transitions honestly from single-frame `overflow-refused` / `hasOverset: true` to multi-frame/multi-page `fit` / `hasOverset: false` (`C12`). |
 
-## 3. Before / After Synthetic Overflow Evidence
+## 4. Before / After Synthetic Overflow Evidence
 
 Run on the same 7-block Turkish editorial feature (`makeTurkishFeatureBlocks`) with locked typography (`fontSizePt: 10`, `leadingPt: 14`, `paragraphSpaceAfterPt: 6`, `avgCharWidthRatio: 0.5`) and initial frame `220×110 pt`:
 
 - **Before (single frame, expansion disallowed):**
-  - `status`: `'overflow-refused'`
-  - `hasOverset`: `true`
-  - `remainingBlocks.length`: `> 0`
-  - `nativeLayoutVerified`: `false`
-  - `proofLabel`: `'approximate-structural-idml'`
+  - `status`: `'overflow-refused'`, `hasOverset`: `true`, `remainingBlocks.length > 0`
+  - `nativeLayoutVerified`: `false`, `proofLabel`: `'approximate-structural-idml'`
 - **After (multi-frame / multi-page expansion enabled within template budget):**
-  - `status`: `'fit'`
-  - `hasOverset`: `false`
-  - `remainingBlocks.length`: `0`, `remainingText`: `''`
-  - `fidelityCheck.exactMatch`: `true`
-  - `typographyCheck.unchanged`: `true`
-  - `threadCheck.status`: `'verified-structural-chain'`
-  - `nativeLayoutVerified`: `false`
-  - `proofLabel`: `'approximate-structural-idml'`
+  - `status`: `'fit'`, `hasOverset`: `false`, `remainingBlocks.length === 0`, `remainingText === ''`
+  - `fidelityCheck.exactMatch`: `true`, `typographyCheck.unchanged`: `true`, `threadCheck.status`: `'verified-structural-chain'`
+  - `nativeLayoutVerified`: `false`, `proofLabel`: `'approximate-structural-idml'`
 
-## 4. Text Fidelity & Geometry Guarantees
+## 5. Final Verification Results (Gate 1)
 
-- **No silent Unicode normalization:** Neither the line wrapper nor the Story XML extractor calls `.normalize()` or `.trim()`.
-- **Grapheme-cluster safety:** Oversized indivisible tokens split strictly at grapheme-cluster boundaries (`Intl.Segmenter('tr-TR', { granularity: 'grapheme' })` with combining-mark fallback) so combining marks and surrogate pairs are never severed.
-- **Collision-free IDs & explicit page mapping:** Generated spreads, pages, and frames use unique `Self` IDs and explicit `GeometricBounds` / `ItemTransform` / `Visible` attributes so `resolveFramePage` avoids ambiguous page assignments.
-
-## 5. Verification Command & Result
-
-```bash
-./node_modules/.bin/tsx --test tests/phase-a-overflow-safe-layout.test.ts
-```
-
-- **Result:** `13 pass, 0 fail` (13 tests total, ~314 ms).
+| Command | Result |
+|---|---|
+| `./node_modules/.bin/tsx --test tests/phase-a-overflow-safe-layout.test.ts` | **PASS** — `22 pass, 0 fail` (`365.33ms`) |
+| `bun run lint` (`tsc --noEmit`) | **PASS** — 0 TypeScript errors |
+| `bun run test` (`tsx scripts/run-unit-tests.ts`) | **PASS** — `917 pass, 0 fail` (`18419.28ms`) |
+| `bun run build` (`vite build`) | **PASS** — `built in 160ms` (1780 modules) |
+| `git diff --check` | **PASS** — clean |
+| `bun run e2e` (`node tests/e2e/run.mjs`) | **PASS** — `24 passed` (`41.2s`) |
+| Path hygiene (local home-directory path scan across added/modified files) | **PASS** — 0 matches |
 
 ## 6. Limitations Requiring Native-Host Qualification
 
