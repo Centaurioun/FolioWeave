@@ -356,6 +356,16 @@ test('Native Recovery: reconcileJob reconciles crashed job to success when artif
       recoveryStore: store, lockFilePath, runner: host.runDispatch,
     }), /RECONCILIATION_PROOF_MISMATCH|ARTIFACT_EVIDENCE_MISMATCH/);
     await writeFile(manifestPath, manifestBytes);
+    const legacyRunner: typeof host.runDispatch = async input => {
+      const result = await host.runDispatch(input);
+      delete result.parsedResult.host.modalObservation;
+      return result;
+    };
+    await assert.rejects(releaseReconciledHostLock('job-crashed-01', hostLockId, {
+      recoveryStore: store, lockFilePath, runner: legacyRunner,
+    }), /HOST_EVIDENCE_MISMATCH/);
+    assert.equal(await readFile(lockFilePath, 'utf8'), lockBytes);
+
     const released = await releaseReconciledHostLock('job-crashed-01', hostLockId, {
       recoveryStore: store, lockFilePath, runner: host.runDispatch,
     });

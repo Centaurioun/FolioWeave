@@ -66,3 +66,37 @@ test('host runtime and preflight reject unavailable, malformed and throwing moda
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('native mutation routes refuse modal or unavailable state before touching documents', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'fw-modal-routes-'));
+  const host = createMockExtendScriptHost();
+  try {
+    for (const state of [true, undefined, null, 'false']) {
+      Object.defineProperty(host.app, 'modalState', { value: state, configurable: true });
+      for (const operation of ['create-synthetic-fixture', 'open-target-document', 'place-docx-target-story',
+        'save-indd-derivative', 'export-pdf-proof', 'close-target-document', 'close-synthetic-fixture']) {
+        const r = await host.runDispatch({ runDir: dir, stepName: operation, params: { operation } });
+        assert.equal(r.parsedResult.ok, false, operation);
+        assert.equal(r.parsedResult.error, 'host-in-modal-state-or-unknown', operation);
+      }
+    }
+    assert.equal(host.documents.length, 0);
+  } finally {
+    host.cleanup();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('unavailable or invalid document collection cannot establish an idle host', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'fw-modal-docs-'));
+  const host = createMockExtendScriptHost();
+  try {
+    for (const documents of [undefined, null, {}, { length: -1 }, { length: '0' }]) {
+      Object.defineProperty(host.app, 'documents', { value: documents, configurable: true });
+      await assert.rejects(assertHostIdleAndClean(host.runDispatch, { runDir: dir }), /HOST_UNAVAILABLE/);
+    }
+  } finally {
+    host.cleanup();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

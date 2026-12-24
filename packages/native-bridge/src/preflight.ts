@@ -68,7 +68,9 @@ export async function assertHostIdleAndClean(
   if (observation.state !== 'clear') {
     throw new HostPreflightError(
       observation.state === 'modal-present' ? 'HOST_MODAL_STATE' : 'HOST_MODAL_UNKNOWN',
-      'Refusing native operation: a fresh, explicit clear modal observation is required.',
+      observation.state === 'modal-present'
+        ? 'Refusing native operation: Adobe InDesign host is currently in a modal state.'
+        : 'Refusing native operation: a fresh, explicit clear modal observation is required.',
       { observation },
     );
   }

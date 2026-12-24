@@ -501,7 +501,10 @@
 
   function handlePreflightHost() {
     var docs = app && app.documents ? app.documents : null;
-    var docCount = docs && isSafeInt(docs.length) ? docs.length : 0;
+    if (!docs || !isSafeInt(docs.length) || docs.length < 0 || docs.length > MAX_ITEMS) {
+      throw new Error("host-document-count-unknown");
+    }
+    var docCount = docs.length;
     var openDocs = [];
     for (var i = 0; i < docCount; i++) {
       var d = typeof docs.item === "function" ? docs.item(i) : docs[i];
@@ -512,6 +515,10 @@
       });
     }
     var modalState = getModalState();
+    // ExtendScript's nested conditional expressions can mis-evaluate.
+    var modalObservationState = "unknown";
+    if (modalState === false) modalObservationState = "clear";
+    else if (modalState === true) modalObservationState = "modal-present";
     return {
       ok: true,
       operation: "preflight-host",
@@ -521,7 +528,7 @@
         version: boundedText(app && app.version),
         modalState: modalState,
         modalObservation: {
-          state: modalState === false ? "clear" : modalState === true ? "modal-present" : "unknown",
+          state: modalObservationState,
           source: "indesign-dom-modal-state"
         },
         documentCount: docCount,
@@ -1650,6 +1657,8 @@
 
       var result = withNeverInteract(function () {
         if (op === "preflight-host") return handlePreflightHost();
+        // Recheck at the native mutation boundary, including recovery close.
+        if (getModalState() !== false) throw new Error("host-in-modal-state-or-unknown");
         if (op === "create-synthetic-fixture") return handleCreateSyntheticFixture(params, heartbeatPath);
         if (op === "inspect-target-document") return handleInspectTargetDocument(params);
         if (op === "inspect-composed-document") return handleInspectComposedDocument(params);
