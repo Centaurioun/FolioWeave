@@ -55,7 +55,7 @@ async function killAtCommit(root: string, action: string, side: 'before' | 'afte
 }
 
 const cases = ['issueApproval', 'admit', 'reserve', 'prepareHostLock', 'beginDispatch', 'retire',
-  'successor', 'completeRecovery', 'completePreIntentRecovery'] as const;
+  'successor', 'successorAdmit', 'completeRecovery', 'completePreIntentRecovery'] as const;
 for (const action of cases) for (const side of ['before', 'after'] as const) {
   test(`${action}: SIGKILL ${side} production commit`, async t => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'fw-r60-crash-')));
@@ -80,13 +80,20 @@ for (const action of cases) for (const side of ['before', 'after'] as const) {
         const reserveInput = { ...base, admissionId: admission.admissionId };
         if (action === 'reserve') {
           args = reserveInput; event = 'reserved'; expectedState = 'reserved';
-        } else if (action === 'retire' || action === 'successor') {
+        } else if (action === 'retire' || action === 'successor' || action === 'successorAdmit') {
           if (action === 'retire') {
             args = reserveInput; event = 'retired'; expectedState = 'retired';
           } else {
             const { retirementDigest } = store.retire(reserveInput);
             const successor = { ...approvalInput, retirementDigest };
-            args = successor; event = 'approval-issued'; expectedState = 'approved';
+            if (action === 'successorAdmit') {
+              const issued = store.issueApproval(successor);
+              args = { ...base, approvalId: issued.approvalId, idempotencyKey: 'successor-key',
+                requestDigest: executionAdmissionRequestDigest(run.runId, run.scopeDigest, issued.approvalId, 'successor-key') };
+              event = 'admitted'; expectedState = 'queued';
+            } else {
+              args = successor; event = 'approval-issued'; expectedState = 'approved';
+            }
           }
         } else {
           const reservation = store.reserve(reserveInput);
@@ -119,7 +126,7 @@ for (const action of cases) for (const side of ['before', 'after'] as const) {
       const repeat = async () => {
         switch (action) {
           case 'issueApproval': case 'successor': return reopened.issueApproval(args as Parameters<typeof reopened.issueApproval>[0]);
-          case 'admit': return reopened.admit(args as Parameters<typeof reopened.admit>[0]);
+          case 'admit': case 'successorAdmit': return reopened.admit(args as Parameters<typeof reopened.admit>[0]);
           case 'reserve': return reopened.reserve(args as Parameters<typeof reopened.reserve>[0]);
           case 'prepareHostLock': return reopened.prepareHostLock(args as Parameters<typeof reopened.prepareHostLock>[0]);
           case 'beginDispatch': return reopened.beginDispatch(args as Parameters<typeof reopened.beginDispatch>[0]);
@@ -145,7 +152,7 @@ for (const action of cases) for (const side of ['before', 'after'] as const) {
         assert.equal(after.audit!.length, before.audit!.length + (action === 'completePreIntentRecovery' ? 2 : 1));
         assert.equal(after.audit!.at(-1)?.event, event);
         assert.equal(reopened.getRun(run.runId, actorId).state, expectedState);
-        if (action === 'admit' || action === 'completeRecovery') await repeat();
+        if (action === 'admit' || action === 'successorAdmit' || action === 'completeRecovery') await repeat();
         else await assert.rejects(repeat);
         assert.deepEqual(snapshot(root), after);
       }

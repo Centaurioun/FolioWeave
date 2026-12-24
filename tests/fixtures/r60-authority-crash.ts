@@ -51,7 +51,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     try {
       switch (action) {
         case 'successor': case 'issueApproval': store.issueApproval(args as Parameters<typeof store.issueApproval>[0]); break;
-        case 'admit': store.admit(args as Parameters<typeof store.admit>[0]); break;
+        case 'admit': case 'successorAdmit': store.admit(args as Parameters<typeof store.admit>[0]); break;
         case 'reserve': store.reserve(args as Parameters<typeof store.reserve>[0]); break;
         case 'prepareHostLock': store.prepareHostLock(args as Parameters<typeof store.prepareHostLock>[0]); break;
         case 'beginDispatch': store.beginDispatch(args as Parameters<typeof store.beginDispatch>[0]); break;
