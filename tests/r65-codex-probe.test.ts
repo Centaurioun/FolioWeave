@@ -16,6 +16,10 @@ function mockChild(mode: string, detached = false) {
     const reply = (id,result) => process.stdout.write(JSON.stringify({id,result})+'\\n');
     rl.on('line', line => {
       const m = JSON.parse(line);
+      if (process.env.MODE === 'stubborn') {
+        setInterval(() => {}, 1000);
+        return;
+      }
       if (process.env.MODE === 'hang') return;
       if (process.env.MODE === 'oversize') return process.stdout.write('x'.repeat(1048577));
       if (process.env.MODE === 'request') return process.stdout.write(JSON.stringify({id:99,method:'account/login/start'})+'\\n');
@@ -189,4 +193,23 @@ test('owned probe stops its process group on timeout', async () => {
     serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], fixture, timeoutMs:200,
   }), /PROBE_PROTOCOL_FAILED/);
   assert.throws(() => process.kill(-pid, 0), /ESRCH/);
+});
+
+test('owned probe preserves an unresponsive group and reports its PID', async () => {
+  const child = mockChild('stubborn', true);
+  const pid = child.pid!;
+  try {
+    await assert.rejects(runOwnedProbeProtocol(child, {
+      serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], fixture, timeoutMs:200,
+    }), new RegExp('PROBE_PROCESS_GROUP_NOT_QUIESCENT.*' + pid));
+    assert.equal(child.exitCode, null);
+    assert.equal(child.signalCode, null);
+  } finally {
+    // This test created and owns this synthetic child.
+    if (child.exitCode === null && child.signalCode === null) {
+      const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+      child.kill('SIGKILL');
+      await closed;
+    }
+  }
 });
