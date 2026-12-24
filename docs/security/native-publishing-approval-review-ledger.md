@@ -57,8 +57,13 @@ Critic: `/root/r29_cycle5_critic` (GPT-6 Luna Medium). Candidate `831bcb37acef59
 
 ## Cycle 6 — final independent release-readiness cycle
 
-Pending exact final candidate. Review must independently verify the complete authorization lifecycle, threat boundaries, no signing oracle, key provisioning, loopback-only actual listener, replay/concurrency/failure recovery, test/build/E2E evidence, docs and residual qualification boundaries. This is separate from the final review below and does not authorize merge or native dispatch.
+Critic: `/root/r29_cycle6_critic` (GPT-6 Luna Medium). Candidate `ed8eb1e53757b60248b7c13353841a9d1a9e2e40`, tree `5124558aaee5036ad400b8edb460dbb6b8abb74b`.
+
+- Disposition: **accepted; no blocking defect found**.
+- Reviewer confirmed that the paired-session route derives signed scope from repository-owned composition, operation, document, plan, source and derivative records; admission binds this to the durable request/claim and checks stored approval before consumption; approval reconstruction uses consumed approval and admitted job. Key loader/initializer fail closed on unsafe/conflicting files; listener binds IPv4 loopback.
+- Residual: automated evidence uses synthetic stores and mock native dispatch. It does not establish live credential setup or Adobe InDesign behavior. No tests or native operations were performed during review.
+- Exact-candidate verification: `bun run test` — 951 passed / 0 failed; `bun run lint` — passed; `bun run build` — passed; `bun run e2e` — 24 passed; `git show --check` — clean.
 
 ## Separate final review
 
-Pending after Cycle 6 and all required verification commands.
+Pending on the exact final candidate that includes the completed six-cycle ledger. This post-cycle independent review remains separate from Cycle 6. Merge, live credential startup, live admission and native dispatch remain unauthorized.
