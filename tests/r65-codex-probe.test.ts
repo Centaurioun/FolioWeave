@@ -16,7 +16,16 @@ function mockChild(mode: string) {
       if (m.method === 'initialize') return reply(m.id,{});
       if (m.method === 'initialized') return;
       if (process.env.MODE === 'bad') return reply(m.id,{secret:'DO_NOT_EMIT'});
-      if (m.method === 'config/read') return reply(m.id,{config:{mcp_servers:{folio:{command:'bridge'}},secret:'DO_NOT_EMIT'}});
+      if (m.method === 'config/read') {
+        const folio = {command:'bridge',args:['shim'],env_vars:['FW_READ_IPC_CONFIG']};
+        const servers = {folio};
+        if (process.env.MODE === 'wrong-env') folio.env_vars = ['FW_R65_BRIDGE_SECRET'];
+        if (process.env.MODE === 'extra-server') servers.other = {command:'evil'};
+        if (process.env.MODE === 'wrong-args') folio.args = ['other'];
+        if (process.env.MODE === 'inline-env') folio.env = {TOKEN:'DO_NOT_EMIT'};
+        if (process.env.MODE === 'http') folio.url = 'http://localhost';
+        return reply(m.id,{config:{mcp_servers:servers,secret:'DO_NOT_EMIT'}});
+      }
       if (m.method === 'thread/start') return reply(m.id,{thread:{id:'thread-1',ephemeral:true}});
       if (m.method === 'mcpServerStatus/list') return reply(m.id,{data:[{name:'folio',tools:{system_status:{name:'system_status'}},authStatus:'none'}],nextCursor:null});
       if (m.method === 'mcpServer/tool/call') return reply(m.id,{content:[],structuredContent:{result:{status:'OK',kind:'system_status',data:{readOnly:true}}}});
@@ -27,14 +36,14 @@ function mockChild(mode: string) {
 }
 
 test('probe uses explicit methods and returns only allowed facts', async () => {
-  const result = await runProbeProtocol(mockChild('good'), {serverName:'folio', expectedCommand:'bridge', timeoutMs:2000});
+  const result = await runProbeProtocol(mockChild('good'), {serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], timeoutMs:2000});
   assert.equal(result.discovery, true);
   assert.equal(result.readOnlyStatus, true);
   assert.doesNotMatch(JSON.stringify(result), /DO_NOT_EMIT/);
 });
 
 test('probe fails closed on unexpected configuration', async () => {
-  await assert.rejects(runProbeProtocol(mockChild('bad'), {serverName:'folio', expectedCommand:'bridge', timeoutMs:2000}));
+  await assert.rejects(runProbeProtocol(mockChild('bad'), {serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], timeoutMs:2000}));
 });
 
 test('isolated launcher requires explicit opt-in', async () => {
@@ -44,7 +53,15 @@ test('isolated launcher requires explicit opt-in', async () => {
 for (const mode of ['hang', 'oversize', 'request']) {
   test('probe rejects ' + mode + ' without returning raw data', async () => {
     await assert.rejects(runProbeProtocol(mockChild(mode), {
-      serverName:'folio', expectedCommand:'bridge', timeoutMs:500,
+      serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], timeoutMs:500,
+    }), /PROBE_PROTOCOL_FAILED/);
+  });
+}
+
+for (const mode of ['wrong-env', 'extra-server', 'wrong-args', 'inline-env', 'http']) {
+  test('rejects effective MCP configuration: ' + mode, async () => {
+    await assert.rejects(runProbeProtocol(mockChild(mode), {
+      serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], timeoutMs:2000,
     }), /PROBE_PROTOCOL_FAILED/);
   });
 }
