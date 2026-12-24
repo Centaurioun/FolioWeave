@@ -441,30 +441,26 @@ function extractBoundsFromGeometry(node: Record<string, any>): {
   bottom: number;
   right: number;
 } | null {
-  if (node['@_GeometricBounds']) {
-    const direct = parseBoundsAttribute(node['@_GeometricBounds']);
-    if (direct) return direct;
-  }
-  const pathGeom = node.Properties?.PathGeometry?.GeometryPathType;
-  const geomTypes = toArray(pathGeom);
-  const xs: number[] = [];
-  const ys: number[] = [];
-  for (const gt of geomTypes) {
-    const points = toArray(gt?.PathPointArray?.PathPointType);
-    for (const pt of points) {
-      const anchor = pt?.['@_Anchor'];
-      if (typeof anchor === 'string') {
-        const [xStr, yStr] = anchor.trim().split(/\s+/);
-        const x = Number(xStr);
-        const y = Number(yStr);
-        if (Number.isFinite(x) && Number.isFinite(y)) {
-          xs.push(x);
-          ys.push(y);
-        }
+  const rawPathGeometry = node.Properties?.PathGeometry;
+  if (rawPathGeometry !== undefined) {
+    const geomTypes = toArray(rawPathGeometry?.GeometryPathType);
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (const gt of geomTypes) {
+      const points = toArray(gt?.PathPointArray?.PathPointType);
+      for (const pt of points) {
+        const anchor = pt?.['@_Anchor'];
+        if (typeof anchor !== 'string') return null;
+        const parts = anchor.trim().split(/\s+/);
+        if (parts.length !== 2) return null;
+        const x = Number(parts[0]);
+        const y = Number(parts[1]);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+        xs.push(x);
+        ys.push(y);
       }
     }
-  }
-  if (xs.length >= 2 && ys.length >= 2) {
+    if (geomTypes.length === 0 || xs.length < 2 || ys.length < 2) return null;
     return {
       top: Math.min(...ys),
       left: Math.min(...xs),
@@ -472,7 +468,7 @@ function extractBoundsFromGeometry(node: Record<string, any>): {
       right: Math.max(...xs),
     };
   }
-  return null;
+  return parseBoundsAttribute(node['@_GeometricBounds']);
 }
 
 function resolveNodeBoundsInSpread(
@@ -1022,6 +1018,7 @@ export async function inspectIdmlBuffer(
     const appliedCStyles = new Set<string>();
     const unsupportedSet = new Set<string>();
     const textChunks: string[] = [];
+    let paragraphMarkCount = 0;
 
     for (const pr of pRanges) {
       if (pr['@_AppliedParagraphStyle']) {
@@ -1047,12 +1044,15 @@ export async function inspectIdmlBuffer(
 
         const contentText = extractTextFromContentNode(cr.Content);
         if (contentText) textChunks.push(contentText);
-        if (cr.Br !== undefined) textChunks.push('\n');
+        if (cr.Br !== undefined) {
+          const marks = toArray(cr.Br);
+          paragraphMarkCount += marks.length;
+          textChunks.push('\n'.repeat(marks.length));
+        }
       }
-      textChunks.push('\n');
     }
 
-    const fullText = textChunks.join('').replace(/\n{3,}/g, '\n\n').trim();
+    const fullText = textChunks.join('');
     const words = fullText ? fullText.split(/\s+/).filter(Boolean) : [];
     const referencedByFrameIds = Array.from(docStoryToFramesMap.get(storyId) ?? []);
     const referencedOnSpreadIds = Array.from(docStoryToSpreadsMap.get(storyId) ?? []);
@@ -1120,7 +1120,7 @@ export async function inspectIdmlBuffer(
       storyTitle: storyNode['@_StoryTitle'] ? String(storyNode['@_StoryTitle']) : undefined,
       characterCount: fullText.length,
       wordCount: words.length,
-      paragraphCount: pRanges.length,
+      paragraphCount: pRanges.length === 0 ? 0 : paragraphMarkCount + 1,
       sampleExcerpt: fullText.slice(0, 260),
       appliedParagraphStyles: Array.from(appliedPStyles),
       appliedCharacterStyles: Array.from(appliedCStyles),

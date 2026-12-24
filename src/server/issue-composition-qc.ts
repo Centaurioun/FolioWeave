@@ -11,6 +11,7 @@ export interface ExpectedStoryParagraph {
   text: string;
   paragraphStyleId: string;
   characterStyleId?: string;
+  characterRuns?: Array<{ text: string; characterStyleId?: string }>;
 }
 
 export interface ExpectedStoryReplacement {
@@ -109,6 +110,11 @@ export async function validateIssueCompositionOutput(
     assertSupportedChildren(story, ['ParagraphStyleRange'], expected.storyId);
     const ranges = list(story?.ParagraphStyleRange);
     if (ranges.length !== expected.paragraphs.length) throw new Error(`QC_PARAGRAPH_BOUNDARY_MISMATCH:${expected.storyId}`);
+    const paragraphMarkCount = ranges.reduce((count: number, range: any) =>
+      count + list(range.CharacterStyleRange).reduce((runCount: number, run: any) => runCount + list(run.Br).length, 0), 0);
+    if (paragraphMarkCount !== Math.max(0, expected.paragraphs.length - 1)) {
+      throw new Error(`QC_PARAGRAPH_MARK_COUNT_MISMATCH:${expected.storyId}`);
+    }
     for (let i = 0; i < ranges.length; i++) {
       assertSupportedChildren(ranges[i], ['CharacterStyleRange'], expected.storyId, false, ['AppliedParagraphStyle']);
       if (attr(ranges[i], 'AppliedParagraphStyle') !== expected.paragraphs[i].paragraphStyleId) {
@@ -118,14 +124,29 @@ export async function validateIssueCompositionOutput(
       if (!paragraphStyleExists) throw new Error(`QC_STYLE_REFERENCE_MISSING:${expected.storyId}:${i}`);
       const characterRanges = list(ranges[i].CharacterStyleRange);
       for (const range of characterRanges) {
-        assertSupportedChildren(range, ['Content'], expected.storyId, false, ['AppliedCharacterStyle']);
+        assertSupportedChildren(range, ['Content', 'Br'], expected.storyId, false, ['AppliedCharacterStyle']);
         for (const content of list(range.Content)) assertSupportedChildren(content, [], expected.storyId, true, []);
       }
-      const text = characterRanges.map((range: any) => decodeContents(range.Content)).join('');
+      const text = characterRanges.map((range: any) => list(range.Content).map(decodeContents).join('')).join('');
       const expectedText = expected.paragraphs[i].text.replace(/\r\n?|\n/g, '\u2028');
       if (text !== expectedText) throw new Error(`QC_TEXT_MISMATCH:${expected.storyId}:${i}`);
-      const allMapped = characterRanges.length > 0 && characterRanges.every((range: any) => attr(range, 'AppliedCharacterStyle') === expected.paragraphs[i].characterStyleId);
-      const characterStyleExists = !expected.paragraphs[i].characterStyleId || outputReport.styles.some((style) => style.kind === 'character' && style.styleId === expected.paragraphs[i].characterStyleId);
+      const expectedRuns = expected.paragraphs[i].characterRuns?.map((run) => ({
+        text: run.text.replace(/\r\n?|\n/g, '\u2028'),
+        characterStyleId: run.characterStyleId ?? expected.paragraphs[i].characterStyleId,
+      }));
+      const actualRuns = characterRanges.map((range: any) => ({
+        text: list(range.Content).map(decodeContents).join(''),
+        characterStyleId: attr(range, 'AppliedCharacterStyle') as string | undefined,
+      }));
+      const allMapped = expectedRuns
+        ? JSON.stringify(actualRuns) === JSON.stringify(expectedRuns)
+        : characterRanges.length > 0 && characterRanges.every((range: any) => attr(range, 'AppliedCharacterStyle') === expected.paragraphs[i].characterStyleId);
+      const expectedCharacterStyles = new Set([
+        ...(expected.paragraphs[i].characterStyleId ? [expected.paragraphs[i].characterStyleId] : []),
+        ...(expectedRuns ?? []).flatMap((run) => run.characterStyleId ? [run.characterStyleId] : []),
+      ]);
+      const characterStyleExists = [...expectedCharacterStyles].every((styleId) =>
+        outputReport.styles.some((style) => style.kind === 'character' && style.styleId === styleId));
       if (!allMapped || !characterStyleExists) throw new Error(`QC_CHARACTER_STYLE_MISMATCH:${expected.storyId}:${i}`);
     }
   }

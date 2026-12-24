@@ -20,6 +20,11 @@ import {
   rewriteStoryXml,
   type ComposeIdmlParagraph,
 } from './index.ts';
+import {
+  composeTransforms,
+  parseAffineTransform,
+  translation,
+} from '../geometry.ts';
 
 /**
  * Deterministic multi-frame / multi-page IDML thread composer (Phase A, Ruling 09).
@@ -156,6 +161,13 @@ const orderedBuilder = new XMLBuilder({
   suppressEmptyNode: true,
 });
 
+const geometryParser = new XMLParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  parseTagValue: false,
+  trimValues: false,
+});
+
 function sha256(value: Buffer | string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
 }
@@ -222,6 +234,110 @@ function formatBounds(bounds: GeometricBoundsTuple): string {
   return `${top} ${left} ${bottom} ${right}`;
 }
 
+interface NativeFrameGeometry {
+  geometricBounds: GeometricBoundsTuple;
+  itemTransform: string;
+  pathBounds: GeometricBoundsTuple;
+  width: number;
+  height: number;
+}
+
+function buildNativeFrameGeometry(slot: MultiFrameSlotSpec, pageTransformRaw: unknown): NativeFrameGeometry {
+  if (!slot.geometricBounds) throw new Error(`Frame "${slot.frameId}" requires page-local geometricBounds.`);
+  const [top, left, bottom, right] = slot.geometricBounds;
+  formatBounds(slot.geometricBounds);
+  const pageResolution = parseAffineTransform(pageTransformRaw);
+  if (pageResolution.status !== 'resolved') {
+    throw new Error(`Page "${slot.pageId}" has no supported ItemTransform (${pageResolution.status}).`);
+  }
+  const frameResolution = slot.itemTransform === undefined
+    ? { status: 'resolved' as const, transform: { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 } }
+    : parseAffineTransform(slot.itemTransform);
+  if (frameResolution.status !== 'resolved') {
+    throw new Error(`Frame "${slot.frameId}" has no supported ItemTransform (${frameResolution.status}).`);
+  }
+  // Path anchors are frame-local. Place that local rectangle at the solver's
+  // page-local origin, then apply the page transform into spread coordinates.
+  const placedInPage = composeTransforms(translation(left, top), frameResolution.transform);
+  const itemTransform = composeTransforms(pageResolution.transform, placedInPage);
+  return {
+    geometricBounds: [0, 0, bottom - top, right - left],
+    itemTransform: [itemTransform.a, itemTransform.b, itemTransform.c, itemTransform.d, itemTransform.e, itemTransform.f]
+      .map((value) => Number(value.toFixed(8)).toString()).join(' '),
+    pathBounds: [0, 0, bottom - top, right - left],
+    width: right - left,
+    height: bottom - top,
+  };
+}
+
+function buildPreservedFrameGeometry(bounds: GeometricBoundsTuple, itemTransformRaw: unknown, frameId: string): NativeFrameGeometry {
+  formatBounds(bounds);
+  const resolution = parseAffineTransform(itemTransformRaw);
+  if (resolution.status !== 'resolved') {
+    throw new Error(`Existing TextFrame "${frameId}" has no supported ItemTransform (${resolution.status}).`);
+  }
+  const [top, left, bottom, right] = bounds;
+  return {
+    geometricBounds: bounds,
+    itemTransform: [resolution.transform.a, resolution.transform.b, resolution.transform.c, resolution.transform.d, resolution.transform.e, resolution.transform.f]
+      .map((value) => Number(value.toFixed(8)).toString()).join(' '),
+    pathBounds: bounds,
+    width: right - left,
+    height: bottom - top,
+  };
+}
+
+function buildPathGeometry(bounds: GeometricBoundsTuple): OrderedXmlNode {
+  const [top, left, bottom, right] = bounds;
+  const points = [[left, top], [left, bottom], [right, bottom], [right, top]].map(([x, y]) => {
+    const point = `${Number(x!.toFixed(6))} ${Number(y!.toFixed(6))}`;
+    return {
+      PathPointType: [],
+      ':@': { '@_Anchor': point, '@_LeftDirection': point, '@_RightDirection': point },
+    };
+  });
+  return {
+    PathGeometry: [
+      {
+        GeometryPathType: [{ PathPointArray: points }],
+        ':@': { '@_PathOpen': 'false' },
+      },
+    ],
+  };
+}
+
+function replacePathGeometry(frameNode: OrderedXmlNode, geometry: NativeFrameGeometry): void {
+  const frameTag = getOrderedTagName(frameNode);
+  if (!frameTag) throw new Error('TextFrame XML node has no element tag.');
+  frameNode[':@'] = {
+    ...(frameNode[':@'] ?? {}),
+    '@_GeometricBounds': formatBounds(geometry.geometricBounds),
+    '@_ItemTransform': geometry.itemTransform,
+  };
+  const frameChildren = getOrderedChildren(frameNode, frameTag);
+  const properties = frameChildren.filter((child) => {
+    const tag = getOrderedTagName(child);
+    return tag !== null && getLocalName(tag) === 'Properties';
+  });
+  if (properties.length > 1) throw new Error('TextFrame has ambiguous Properties nodes.');
+  if (properties.length === 0) {
+    frameChildren.push({ Properties: [buildPathGeometry(geometry.pathBounds)] });
+  } else {
+    const propertyNode = properties[0]!;
+    const propertyTag = getOrderedTagName(propertyNode)!;
+    const propertyChildren = getOrderedChildren(propertyNode, propertyTag);
+    const geometryIndexes = propertyChildren.flatMap((child, index) => {
+      const tag = getOrderedTagName(child);
+      return tag !== null && getLocalName(tag) === 'PathGeometry' ? [index] : [];
+    });
+    if (geometryIndexes.length > 1) throw new Error('TextFrame has ambiguous PathGeometry nodes.');
+    if (geometryIndexes.length === 1) propertyChildren[geometryIndexes[0]!] = buildPathGeometry(geometry.pathBounds);
+    else propertyChildren.push(buildPathGeometry(geometry.pathBounds));
+    propertyNode[propertyTag] = propertyChildren;
+  }
+  frameNode[frameTag] = frameChildren;
+}
+
 function assertSafeId(id: string, label: string): void {
   if (!id || !SAFE_ID_REGEX.test(id)) {
     throw new Error(`Invalid or unsafe ${label} Self ID: "${id}".`);
@@ -246,10 +362,21 @@ function normalizeParagraphs(
     if (!item || typeof item !== 'object' || typeof item.text !== 'string' || !item.paragraphStyleId) {
       throw new Error('Mapped paragraphs require text and paragraphStyleId.');
     }
+    const characterRuns = item.characterRuns?.map((run) => ({
+      text: run.text,
+      ...(run.characterStyleId !== undefined ? { characterStyleId: run.characterStyleId } : {}),
+    }));
+    if (characterRuns && (
+      characterRuns.length === 0 || characterRuns.some((run) => typeof run.text !== 'string') ||
+      characterRuns.map((run) => run.text).join('') !== item.text
+    )) {
+      throw new Error('Character-style runs must be a non-empty ordered partition of paragraph text.');
+    }
     return {
       text: item.text,
       paragraphStyleId: item.paragraphStyleId,
       characterStyleId: item.characterStyleId ?? characterStyleId,
+      ...(characterRuns ? { characterRuns } : {}),
     };
   });
   if (normalized.some(({ text }) => /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(text))) {
@@ -267,6 +394,7 @@ export function extractStoryParagraphsFromXml(storyXml: string): Array<{
   text: string;
   paragraphStyleId: string;
   characterStyleId?: string;
+  characterRuns?: ComposeIdmlParagraph['characterRuns'];
 }> {
   assertXmlSafeNoEntities(storyXml, 'Story.xml');
   const ast = orderedParser.parse(storyXml) as OrderedXmlNode[];
@@ -288,20 +416,39 @@ export function extractStoryParagraphsFromXml(storyXml: string): Array<{
   }
   const storyTag = getOrderedTagName(storyNode)!;
   const paragraphs: Array<{ text: string; paragraphStyleId: string; characterStyleId?: string }> = [];
+  const styleRanges = getOrderedChildren(storyNode, storyTag).filter((child) => {
+    const tag = getOrderedTagName(child);
+    return tag !== null && getLocalName(tag) === 'ParagraphStyleRange';
+  });
+  let pending: { text: string; paragraphStyleId: string; characterStyleId?: string; characterRuns: NonNullable<ComposeIdmlParagraph['characterRuns']> } | null = null;
+  const finishParagraph = (paragraph: NonNullable<typeof pending>) => {
+    const { characterRuns, ...base } = paragraph;
+    paragraphs.push({
+      ...base,
+      ...(characterRuns.length > 1 ? { characterRuns } : {}),
+    });
+  };
+  let previousRangeEndedWithBreak = true;
 
-  for (const child of getOrderedChildren(storyNode, storyTag)) {
+  for (let rangeIndex = 0; rangeIndex < styleRanges.length; rangeIndex++) {
+    const child = styleRanges[rangeIndex]!;
     const childTag = getOrderedTagName(child);
-    if (!childTag || getLocalName(childTag) !== 'ParagraphStyleRange') continue;
+    if (!childTag) continue;
     const pStyle = unescapeXmlEntities(child[':@']?.['@_AppliedParagraphStyle'] ?? '');
-    const chunks: string[] = [];
-    let cStyle: string | undefined;
+    if (!previousRangeEndedWithBreak && pending && rangeIndex > 0) {
+      throw new Error('ParagraphStyleRange boundary is missing the preceding IDML paragraph <Br/> terminator.');
+    }
+    if (!pending || previousRangeEndedWithBreak) {
+      pending = { text: '', paragraphStyleId: pStyle, characterRuns: [] };
+    } else if (pending.paragraphStyleId !== pStyle) {
+      throw new Error('ParagraphStyleRange style changed before an IDML paragraph <Br/> terminator.');
+    }
+    let rangeEndedWithBreak = false;
 
     for (const cr of getOrderedChildren(child, childTag)) {
       const crTag = getOrderedTagName(cr);
       if (!crTag || getLocalName(crTag) !== 'CharacterStyleRange') continue;
-      if (cStyle === undefined && cr[':@']?.['@_AppliedCharacterStyle']) {
-        cStyle = unescapeXmlEntities(cr[':@']['@_AppliedCharacterStyle']);
-      }
+      const cStyle = cr[':@']?.['@_AppliedCharacterStyle'];
       for (const contentNode of getOrderedChildren(cr, crTag)) {
         const contentTag = getOrderedTagName(contentNode);
         if (!contentTag) continue;
@@ -309,21 +456,33 @@ export function extractStoryParagraphsFromXml(storyXml: string): Array<{
         if (local === 'Content') {
           for (const inner of getOrderedChildren(contentNode, contentTag)) {
             if ('#text' in inner && typeof inner['#text'] === 'string') {
-              chunks.push(unescapeXmlEntities(inner['#text']));
+              pending.text += unescapeXmlEntities(inner['#text']);
+              const decodedStyle = cStyle ? unescapeXmlEntities(cStyle) : undefined;
+              if (pending.characterStyleId === undefined && decodedStyle) pending.characterStyleId = decodedStyle;
+              const lastRun = pending.characterRuns[pending.characterRuns.length - 1];
+              if (lastRun && lastRun.characterStyleId === decodedStyle) lastRun.text += unescapeXmlEntities(inner['#text']);
+              else pending.characterRuns.push({
+                text: unescapeXmlEntities(inner['#text']),
+                ...(decodedStyle ? { characterStyleId: decodedStyle } : {}),
+              });
+              if (pending.characterRuns.length === 1 && !decodedStyle && pending.characterStyleId) {
+                pending.characterRuns[0]!.characterStyleId = pending.characterStyleId;
+              }
+              rangeEndedWithBreak = false;
             }
           }
         } else if (local === 'Br') {
-          chunks.push('\n');
+          finishParagraph(pending);
+          pending = { text: '', paragraphStyleId: pStyle, characterRuns: [] };
+          rangeEndedWithBreak = true;
         }
       }
     }
-
-    paragraphs.push({
-      text: chunks.join(''),
-      paragraphStyleId: pStyle,
-      ...(cStyle !== undefined ? { characterStyleId: cStyle } : {}),
-    });
+    previousRangeEndedWithBreak = rangeEndedWithBreak;
+    if (!rangeEndedWithBreak) pending.paragraphStyleId = pStyle;
   }
+
+  if (pending && styleRanges.length > 0) finishParagraph(pending);
 
   return paragraphs;
 }
@@ -427,15 +586,15 @@ function buildTextFrameNode(
   slot: MultiFrameSlotSpec,
   storyId: string,
   prevFrameId: string,
-  nextFrameId: string
+  nextFrameId: string,
+  pageTransformRaw: unknown,
 ): OrderedXmlNode {
-  const bounds = formatBounds(slot.geometricBounds!);
-  const itemTransform = slot.itemTransform ?? '1 0 0 1 0 0';
+  const geometry = buildNativeFrameGeometry(slot, pageTransformRaw);
   const columnCount = slot.columnCount ?? 1;
   if (!Number.isInteger(columnCount) || columnCount < 1) {
     throw new Error(`Invalid columnCount for frame ${slot.frameId}: ${columnCount}`);
   }
-  return {
+  const node: OrderedXmlNode = {
     TextFrame: [
       {
         TextFramePreference: [],
@@ -451,10 +610,12 @@ function buildTextFrameNode(
       '@_NextTextFrame': escapeXml(nextFrameId),
       '@_Name': escapeXml(slot.name ?? slot.frameId),
       '@_Visible': 'true',
-      '@_GeometricBounds': bounds,
-      '@_ItemTransform': itemTransform,
+      '@_GeometricBounds': formatBounds(geometry.geometricBounds),
+      '@_ItemTransform': geometry.itemTransform,
     },
   };
+  replacePathGeometry(node, geometry);
+  return node;
 }
 
 function buildPageNode(slot: MultiFrameSlotSpec): OrderedXmlNode {
@@ -511,7 +672,7 @@ function buildNewSpreadXml(
 
 function updateSpreadXml(
   sourceXml: string,
-  updates: Array<{ frameId: string; prevFrameId: string; nextFrameId: string }>,
+  updates: Array<{ frameId: string; prevFrameId: string; nextFrameId: string; geometry: NativeFrameGeometry }>,
   newPages: OrderedXmlNode[],
   newFrames: OrderedXmlNode[]
 ): string {
@@ -548,6 +709,7 @@ function updateSpreadXml(
             '@_PreviousTextFrame': escapeXml(upd.prevFrameId),
             '@_NextTextFrame': escapeXml(upd.nextFrameId),
           };
+          replacePathGeometry(node, upd.geometry);
           appliedIds.add(selfId);
         }
       }
@@ -748,6 +910,11 @@ export async function composeMultiFrameIdmlPackage(
     ) {
       throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
     }
+    for (const run of paragraph.characterRuns ?? []) {
+      if (run.characterStyleId && !report.styles.some((s) => s.styleId === run.characterStyleId && s.kind === 'character')) {
+        throw new Error(`Character style ID does not resolve to a document character style: ${run.characterStyleId}`);
+      }
+    }
   }
 
   const existingFramesById = new Map(report.textFrames.map((f) => [f.frameId, f]));
@@ -755,6 +922,28 @@ export async function composeMultiFrameIdmlPackage(
   const existingPagesById = new Map(
     report.spreads.flatMap((s) => s.pages.map((p) => [p.pageId, { page: p, spreadId: s.spreadId }]))
   );
+  const pageTransformsById = new Map<string, string>();
+  const frameTransformsById = new Map<string, string>();
+  for (const [entryPath, entry] of sourceEntries) {
+    if (!entryPath.startsWith('Spreads/') || !entryPath.endsWith('.xml')) continue;
+    const parsed = geometryParser.parse(entry.buffer.toString('utf8')) as Record<string, any>;
+    const spreadNode = parsed['idPkg:Spread']?.Spread;
+    const pageNodes = Array.isArray(spreadNode?.Page) ? spreadNode.Page : spreadNode?.Page ? [spreadNode.Page] : [];
+    for (const child of pageNodes) {
+      const pageId = child?.['@_Self'];
+      const pageTransform = child?.['@_ItemTransform'];
+      if (typeof pageId === 'string' && typeof pageTransform === 'string') {
+        if (pageTransformsById.has(pageId)) throw new Error(`Duplicate Page ID in source IDML: ${pageId}`);
+        pageTransformsById.set(pageId, pageTransform);
+      }
+    }
+    const frameNodes = Array.isArray(spreadNode?.TextFrame) ? spreadNode.TextFrame : spreadNode?.TextFrame ? [spreadNode.TextFrame] : [];
+    for (const frame of frameNodes) {
+      const frameId = frame?.['@_Self'];
+      const itemTransform = frame?.['@_ItemTransform'];
+      if (typeof frameId === 'string' && typeof itemTransform === 'string') frameTransformsById.set(frameId, itemTransform);
+    }
+  }
 
   // Every currently linked frame for targetStory must remain explicitly accounted for.
   for (const existingRefId of targetStory.referencedByFrameIds) {
@@ -769,7 +958,7 @@ export async function composeMultiFrameIdmlPackage(
   interface SpreadMutation {
     spreadId: string;
     existingPath: string | null;
-    updates: Array<{ frameId: string; prevFrameId: string; nextFrameId: string }>;
+    updates: Array<{ frameId: string; prevFrameId: string; nextFrameId: string; geometry: NativeFrameGeometry }>;
     newPages: Map<string, OrderedXmlNode>;
     newFrames: OrderedXmlNode[];
   }
@@ -812,7 +1001,30 @@ export async function composeMultiFrameIdmlPackage(
           `Existing TextFrame "${slot.frameId}" belongs to spread "${existingFrame.spreadId}", not "${slot.spreadId}".`
         );
       }
-      mut.updates.push({ frameId: slot.frameId, prevFrameId, nextFrameId });
+      if (existingFrame.nestingDepth > 0) {
+        throw new Error(`TextFrame "${slot.frameId}" is nested; page-local geometry rewrite is unsupported for grouped frames.`);
+      }
+      const pageTransform = pageTransformsById.get(slot.pageId);
+      if (slot.geometricBounds && !pageTransform) {
+        throw new Error(`Existing Page "${slot.pageId}" is missing a source ItemTransform.`);
+      }
+      const existingBounds = existingFrame.rawBounds ?? existingFrame.bounds;
+      if (!slot.geometricBounds && !existingBounds) {
+        throw new Error(`Existing TextFrame "${slot.frameId}" has neither requested nor source bounds.`);
+      }
+      const geometry = slot.geometricBounds
+        ? buildNativeFrameGeometry(slot, pageTransform)
+        : buildPreservedFrameGeometry(
+            [existingBounds!.top, existingBounds!.left, existingBounds!.bottom, existingBounds!.right],
+            frameTransformsById.get(slot.frameId),
+            slot.frameId,
+          );
+      mut.updates.push({
+        frameId: slot.frameId,
+        prevFrameId,
+        nextFrameId,
+        geometry,
+      });
     } else {
       if (!slot.geometricBounds) {
         throw new Error(`New TextFrame "${slot.frameId}" requires geometricBounds.`);
@@ -833,7 +1045,8 @@ export async function composeMultiFrameIdmlPackage(
       } else if (!mut.newPages.has(slot.pageId)) {
         throw new Error(`New Page "${slot.pageId}" collided across multiple spreads.`);
       }
-      mut.newFrames.push(buildTextFrameNode(slot, request.storyId, prevFrameId, nextFrameId));
+      const pageTransform = pageTransformsById.get(slot.pageId) ?? '1 0 0 1 0 0';
+      mut.newFrames.push(buildTextFrameNode(slot, request.storyId, prevFrameId, nextFrameId, pageTransform));
     }
   }
 
@@ -869,6 +1082,25 @@ export async function composeMultiFrameIdmlPackage(
       throw new Error(
         `Character style substitution detected at paragraph ${i}: expected "${paragraphs[i]!.characterStyleId}", got "${extractedParagraphs[i]!.characterStyleId}".`
       );
+    }
+    if (paragraphs[i]!.characterRuns) {
+      const expectedRuns = paragraphs[i]!.characterRuns!.map((run) => ({
+        text: run.text.replace(/\r\n?|\n/g, '\u2028'),
+        characterStyleId: run.characterStyleId ?? paragraphs[i]!.characterStyleId,
+      }));
+      const actualRuns = extractedParagraphs[i]!.characterRuns ?? [{
+        text: extractedParagraphs[i]!.text,
+        characterStyleId: extractedParagraphs[i]!.characterStyleId,
+      }];
+      const compact = (runs: Array<{ text: string; characterStyleId?: string }>) => runs.reduce<Array<{ text: string; characterStyleId?: string }>>((out, run) => {
+        const last = out[out.length - 1];
+        if (last && last.characterStyleId === run.characterStyleId) last.text += run.text;
+        else out.push({ ...run });
+        return out;
+      }, []);
+      if (JSON.stringify(compact(expectedRuns)) !== JSON.stringify(compact(actualRuns))) {
+        throw new Error(`Character-style run substitution detected at paragraph ${i}.`);
+      }
     }
   }
 
