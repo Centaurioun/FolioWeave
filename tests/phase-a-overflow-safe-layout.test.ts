@@ -192,7 +192,15 @@ test('C1: exact Unicode codepoint preservation with zero NFC/NFD rewrite or trim
   assert.equal(placedConcat.includes('I\u0307'), true);
 
   // Round-trip through multi-frame IDML Story XML
-  const sourceIdml = await buildSyntheticIdmlBuffer('minimal-valid');
+  let sourceIdml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const sourceWithCustomPath = await JSZip.loadAsync(sourceIdml);
+  const originalSpreadXml = await sourceWithCustomPath.file('Spreads/Spread_u101.xml')!.async('string');
+  const customPathXml = `<Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="0 124" LeftDirection="0 124" RightDirection="0 124"/><PathPointType Anchor="62 196" LeftDirection="62 196" RightDirection="62 196"/><PathPointType Anchor="124 124" LeftDirection="124 124" RightDirection="124 124"/></PathPointArray></GeometryPathType></PathGeometry></Properties>`;
+  sourceWithCustomPath.file('Spreads/Spread_u101.xml', originalSpreadXml.replace(
+    '<TextFramePreference TextColumnCount="1"/>',
+    `<TextFramePreference TextColumnCount="1"/>${customPathXml}`,
+  ));
+  sourceIdml = await sourceWithCustomPath.generateAsync({ type: 'nodebuffer' });
   const composed = await composeMultiFrameIdmlPackage({
     source: sourceIdml,
     storyId: 'u201',
@@ -208,6 +216,9 @@ test('C1: exact Unicode codepoint preservation with zero NFC/NFD rewrite or trim
   assert.equal(composed.extractedParagraphs[0]?.text, nfdCombined);
   assert.equal(composed.extractedParagraphs[1]?.text, nfcPrecomposed);
   assert.equal(sha256(composed.extractedText), sha256(`${nfdCombined}\n${nfcPrecomposed}`));
+  const outputZip = await JSZip.loadAsync(composed.buffer);
+  const outputSpreadXml = await outputZip.file('Spreads/Spread_u101.xml')!.async('string');
+  assert.ok(outputSpreadXml.includes(customPathXml), 'existing custom PathGeometry remains unchanged when the slot omits geometricBounds');
 });
 
 // ---------------------------------------------------------------------------

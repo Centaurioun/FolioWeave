@@ -270,23 +270,6 @@ function buildNativeFrameGeometry(slot: MultiFrameSlotSpec, pageTransformRaw: un
   };
 }
 
-function buildPreservedFrameGeometry(bounds: GeometricBoundsTuple, itemTransformRaw: unknown, frameId: string): NativeFrameGeometry {
-  formatBounds(bounds);
-  const resolution = parseAffineTransform(itemTransformRaw);
-  if (resolution.status !== 'resolved') {
-    throw new Error(`Existing TextFrame "${frameId}" has no supported ItemTransform (${resolution.status}).`);
-  }
-  const [top, left, bottom, right] = bounds;
-  return {
-    geometricBounds: bounds,
-    itemTransform: [resolution.transform.a, resolution.transform.b, resolution.transform.c, resolution.transform.d, resolution.transform.e, resolution.transform.f]
-      .map((value) => Number(value.toFixed(8)).toString()).join(' '),
-    pathBounds: bounds,
-    width: right - left,
-    height: bottom - top,
-  };
-}
-
 function buildPathGeometry(bounds: GeometricBoundsTuple): OrderedXmlNode {
   const [top, left, bottom, right] = bounds;
   const points = [[left, top], [left, bottom], [right, bottom], [right, top]].map(([x, y]) => {
@@ -675,7 +658,7 @@ function buildNewSpreadXml(
 
 function updateSpreadXml(
   sourceXml: string,
-  updates: Array<{ frameId: string; prevFrameId: string; nextFrameId: string; geometry: NativeFrameGeometry }>,
+  updates: Array<{ frameId: string; prevFrameId: string; nextFrameId: string; geometry: NativeFrameGeometry | null }>,
   newPages: OrderedXmlNode[],
   newFrames: OrderedXmlNode[]
 ): string {
@@ -712,7 +695,7 @@ function updateSpreadXml(
             '@_PreviousTextFrame': escapeXml(upd.prevFrameId),
             '@_NextTextFrame': escapeXml(upd.nextFrameId),
           };
-          replacePathGeometry(node, upd.geometry);
+          if (upd.geometry) replacePathGeometry(node, upd.geometry);
           appliedIds.add(selfId);
         }
       }
@@ -926,7 +909,6 @@ export async function composeMultiFrameIdmlPackage(
     report.spreads.flatMap((s) => s.pages.map((p) => [p.pageId, { page: p, spreadId: s.spreadId }]))
   );
   const pageTransformsById = new Map<string, string>();
-  const frameTransformsById = new Map<string, string>();
   for (const [entryPath, entry] of sourceEntries) {
     if (!entryPath.startsWith('Spreads/') || !entryPath.endsWith('.xml')) continue;
     const parsed = geometryParser.parse(entry.buffer.toString('utf8')) as Record<string, any>;
@@ -939,12 +921,6 @@ export async function composeMultiFrameIdmlPackage(
         if (pageTransformsById.has(pageId)) throw new Error(`Duplicate Page ID in source IDML: ${pageId}`);
         pageTransformsById.set(pageId, pageTransform);
       }
-    }
-    const frameNodes = Array.isArray(spreadNode?.TextFrame) ? spreadNode.TextFrame : spreadNode?.TextFrame ? [spreadNode.TextFrame] : [];
-    for (const frame of frameNodes) {
-      const frameId = frame?.['@_Self'];
-      const itemTransform = frame?.['@_ItemTransform'];
-      if (typeof frameId === 'string' && typeof itemTransform === 'string') frameTransformsById.set(frameId, itemTransform);
     }
   }
 
@@ -961,7 +937,7 @@ export async function composeMultiFrameIdmlPackage(
   interface SpreadMutation {
     spreadId: string;
     existingPath: string | null;
-    updates: Array<{ frameId: string; prevFrameId: string; nextFrameId: string; geometry: NativeFrameGeometry }>;
+    updates: Array<{ frameId: string; prevFrameId: string; nextFrameId: string; geometry: NativeFrameGeometry | null }>;
     newPages: Map<string, OrderedXmlNode>;
     newFrames: OrderedXmlNode[];
   }
@@ -1011,22 +987,11 @@ export async function composeMultiFrameIdmlPackage(
       if (slot.geometricBounds && !pageTransform) {
         throw new Error(`Existing Page "${slot.pageId}" is missing a source ItemTransform.`);
       }
-      const existingBounds = existingFrame.rawBounds ?? existingFrame.bounds;
-      if (!slot.geometricBounds && !existingBounds) {
-        throw new Error(`Existing TextFrame "${slot.frameId}" has neither requested nor source bounds.`);
-      }
-      const geometry = slot.geometricBounds
-        ? buildNativeFrameGeometry(slot, pageTransform)
-        : buildPreservedFrameGeometry(
-            [existingBounds!.top, existingBounds!.left, existingBounds!.bottom, existingBounds!.right],
-            frameTransformsById.get(slot.frameId),
-            slot.frameId,
-          );
       mut.updates.push({
         frameId: slot.frameId,
         prevFrameId,
         nextFrameId,
-        geometry,
+        geometry: slot.geometricBounds ? buildNativeFrameGeometry(slot, pageTransform) : null,
       });
     } else {
       if (!slot.geometricBounds) {
