@@ -8,6 +8,8 @@ type Row = Record<string, string | number | null>;
 type RunState = 'created' | 'approved' | 'queued' | 'reserved' | 'dispatching' | 'succeeded' | 'failed' | 'unknown' | 'retired';
 const fail = (code: string): never => { throw new Error('EXECUTION_AUTHORITY_' + code); };
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
+export const executionAdmissionRequestDigest = (runId: string, scopeDigest: string, approvalId: string, idempotencyKey: string) =>
+  sha(JSON.stringify([runId, scopeDigest, approvalId, idempotencyKey]));
 const id = (value: unknown): string => {
   if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}$/.test(value)) return fail('INVALID_ID');
   return value;
@@ -47,13 +49,13 @@ function canonical(value: unknown, seen = new Set<object>(), depth = 0): string 
 
 const SCHEMA = `
 CREATE TABLE identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL, root TEXT NOT NULL, root_dev TEXT NOT NULL, root_ino TEXT NOT NULL, db_dev TEXT NOT NULL, db_ino TEXT NOT NULL, generation TEXT NOT NULL);
-CREATE TABLE runs (run_id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, scope_json TEXT NOT NULL, scope_digest TEXT NOT NULL, state TEXT NOT NULL, retirement_digest TEXT);
-CREATE TABLE approvals (approval_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), actor_id TEXT NOT NULL, scope_digest TEXT NOT NULL, expires_at INTEGER NOT NULL, retirement_digest TEXT, used INTEGER NOT NULL DEFAULT 0 CHECK(used IN (0,1)));
+CREATE TABLE runs (run_id TEXT PRIMARY KEY, production_run_id TEXT NOT NULL UNIQUE, actor_id TEXT NOT NULL, scope_json TEXT NOT NULL, scope_digest TEXT NOT NULL, state TEXT NOT NULL, retirement_digest TEXT);
+CREATE TABLE approvals (approval_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), actor_id TEXT NOT NULL, scope_digest TEXT NOT NULL, issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, retirement_digest TEXT, used INTEGER NOT NULL DEFAULT 0 CHECK(used IN (0,1)));
 CREATE TABLE admissions (admission_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), approval_id TEXT NOT NULL UNIQUE REFERENCES approvals(approval_id), job_id TEXT NOT NULL UNIQUE, idempotency_key TEXT NOT NULL, request_digest TEXT NOT NULL, state TEXT NOT NULL, UNIQUE(run_id,idempotency_key));
 CREATE TABLE reservations (reservation_id TEXT PRIMARY KEY, admission_id TEXT NOT NULL UNIQUE REFERENCES admissions(admission_id), run_id TEXT NOT NULL REFERENCES runs(run_id), state TEXT NOT NULL, host_slot INTEGER UNIQUE CHECK(host_slot IS NULL OR host_slot=1));
 CREATE TABLE retirements (retirement_digest TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), admission_id TEXT NOT NULL UNIQUE REFERENCES admissions(admission_id), reservation_id TEXT UNIQUE REFERENCES reservations(reservation_id), record_json TEXT NOT NULL);
 CREATE TABLE audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, event TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(run_id), detail TEXT NOT NULL);
-CREATE TRIGGER immutable_scope BEFORE UPDATE OF run_id,actor_id,scope_json,scope_digest ON runs BEGIN SELECT RAISE(ABORT,'IMMUTABLE_SCOPE'); END;
+CREATE TRIGGER immutable_scope BEFORE UPDATE OF run_id,production_run_id,actor_id,scope_json,scope_digest ON runs BEGIN SELECT RAISE(ABORT,'IMMUTABLE_SCOPE'); END;
 CREATE TRIGGER immutable_audit_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT,'IMMUTABLE_AUDIT'); END;
 CREATE TRIGGER immutable_audit_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT,'IMMUTABLE_AUDIT'); END;
 CREATE TRIGGER immutable_retirement_update BEFORE UPDATE ON retirements BEGIN SELECT RAISE(ABORT,'IMMUTABLE_RETIREMENT'); END;
@@ -178,12 +180,13 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
       keys(input, ['actorId', 'scope']);
       const actorId = id(input.actorId);
       if (!input.scope || typeof input.scope !== 'object' || Array.isArray(input.scope)) fail('INVALID_SCOPE');
+      const productionRunId = id((input.scope as Record<string, unknown>).productionRunId);
       const scopeJson = canonical(input.scope);
       if (Buffer.byteLength(scopeJson) > 1024 * 1024) fail('SCOPE_TOO_LARGE');
       const scopeDigest = sha(scopeJson), runId = randomUUID();
       return transaction(() => {
         const at = now();
-        run('INSERT INTO runs VALUES(?,?,?,?,?,NULL)', runId, actorId, scopeJson, scopeDigest, 'created');
+        run('INSERT INTO runs VALUES(?,?,?,?,?,?,NULL)', runId, productionRunId, actorId, scopeJson, scopeDigest, 'created');
         audit('run-created', runId, { actorId, scopeDigest }, at);
         return { runId, scopeDigest };
       });
@@ -198,7 +201,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
         if (row.state !== 'created' && row.state !== 'retired') fail('INVALID_STATE');
         if ((row.retirement_digest ?? null) !== retirementDigest) fail('RETIREMENT_MISMATCH');
         const approvalId = randomUUID();
-        run('INSERT INTO approvals VALUES(?,?,?,?,?,?,0)', approvalId, runId, actorId, row.scope_digest, expiresAt, retirementDigest);
+        run('INSERT INTO approvals VALUES(?,?,?,?,?,?,?,0)', approvalId, runId, actorId, row.scope_digest, at, expiresAt, retirementDigest);
         setRun(runId, 'approved');
         audit('approval-issued', runId, { approvalId, actorId, expiresAt, retirementDigest }, at);
         return { approvalId };
@@ -210,6 +213,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
       const key = id(input.idempotencyKey), requestDigest = digest(input.requestDigest);
       return transaction(() => {
         const at = now(), row = owned(runId, actorId);
+        if (requestDigest !== executionAdmissionRequestDigest(runId, String(row.scope_digest), approvalId, key)) fail('REQUEST_MISMATCH');
         const previous = get('SELECT * FROM admissions WHERE run_id=? AND idempotency_key=?', runId, key);
         if (previous) {
           if (previous.approval_id !== approvalId || previous.request_digest !== requestDigest) fail('REPLAY_MISMATCH');
@@ -298,6 +302,15 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
         return { runId: String(row.run_id), actorId: String(row.actor_id), scope: JSON.parse(String(row.scope_json)) as unknown,
           scopeDigest: String(row.scope_digest), state: String(row.state) as RunState,
           retirementDigest: row.retirement_digest === null ? null : String(row.retirement_digest) };
+      });
+    },
+    getAdmission(runId: string, actorId: string, admissionId: string) {
+      return transaction(() => {
+        owned(runId, actorId);
+        const a = admission(runId, admissionId);
+        const p = get('SELECT * FROM approvals WHERE approval_id=?', a.approval_id!) ?? fail('INVALID_APPROVAL');
+        return { admissionId: String(a.admission_id), jobId: String(a.job_id), approvalId: String(a.approval_id),
+          requestDigest: String(a.request_digest), issuedAt: Number(p.issued_at), expiresAt: Number(p.expires_at), state: String(a.state) };
       });
     },
     close() { if (!closed) { db.close(); closed = true; } }
