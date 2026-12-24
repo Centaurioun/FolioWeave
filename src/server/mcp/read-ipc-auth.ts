@@ -84,7 +84,17 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
 
   const sockets = new Set<Socket>();
   const sessions = new Set<{ close(): Promise<void> }>();
+  // A disconnected socket cannot cancel an arbitrary host resolver. Keep its
+  // slot until it settles, including lookups made during read revalidation.
+  const lookups = new Set<Promise<unknown>>();
   let closing = false;
+  function resolveSession(id: string) {
+    if (closing || lookups.size >= READ_IPC_MAX_CONNECTIONS) return Promise.resolve(null);
+    const work = Promise.resolve().then(() => options.resolveSession(id));
+    lookups.add(work);
+    void work.then(() => lookups.delete(work), () => lookups.delete(work));
+    return work;
+  }
   const server = createServer(socket => {
     socket.on('error', () => {});
     if (closing || sockets.size >= READ_IPC_MAX_CONNECTIONS) { socket.destroy(); return; }
@@ -103,7 +113,8 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
         const hello = Hello.parse(await channel.receive());
         if (!isDeepStrictEqual(hello.binding, binding)) fail();
         sessionId = hello.sessionId;
-        const resolved = await options.resolveSession(sessionId);
+        const resolved = await resolveSession(sessionId);
+        if (socket.destroyed || closing) fail();
         if (!resolved || !Token.safeParse(resolved.secret).success) fail();
         const identity = await options.authority.channel(resolved.readCredential).resolveIdentity();
         if (!identity || !isDeepStrictEqual(identity.binding, binding)) fail();
@@ -123,7 +134,7 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
         channel: (provided: string) => ({
           async resolveIdentity() {
             if (provided !== initialCredential) return null;
-            const current = await options.resolveSession(initialId);
+            const current = await resolveSession(initialId);
             if (!current || current.readCredential !== initialCredential ||
               !equal(current.secret, initialSecret)) return null;
             return options.authority.channel(initialCredential).resolveIdentity();
@@ -167,6 +178,17 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
         const current = await lstat(options.socketPath);
         if (current.dev === own.dev && current.ino === own.ino && current.isSocket()) await unlink(options.socketPath);
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      if (lookups.size) {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            Promise.allSettled([...lookups]),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error('Read IPC shutdown has unresolved session work')), READ_IPC_HANDSHAKE_MS);
+            }),
+          ]);
+        } finally { if (timer) clearTimeout(timer); }
+      }
     })();
   } };
 }
