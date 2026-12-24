@@ -34,7 +34,7 @@ function tree(root: string): unknown[] {
 
 function identity(projectIds: string[]): ReadIdentity {
   return {
-    binding, actorId: 'actor-1', capabilities: ['list_projects', 'get_project_overview', 'get_job_status'],
+    binding, actorId: 'actor-1', capabilities: ['system_status', 'list_projects', 'get_project_overview', 'get_job_status'],
     projectIds, jobIds: ['job-1'],
   };
 }
