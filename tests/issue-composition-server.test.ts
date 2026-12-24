@@ -238,6 +238,13 @@ test('three-article Composer API writes one derivative, reopens after restart, a
     requiresApproval: true,
   };
   const nativeRunId = 'native-authority-integration-run-1';
+  const unauthorizedApproval = await fetch(`${reopenedServer.baseUrl}/api/operations/approvals`, {
+    method: 'POST', headers: { Origin: reopenedServer.baseUrl, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fileId: importedLayout.file.fileId, operation, planId: plan.planId, expectedVersion: plan.version,
+      nativePublish: true, compositionId: body.composition.compositionId, idempotencyKey: nativeRunId }),
+  });
+  assert.equal(unauthorizedApproval.status, 401);
+
   const approvalResponse = await fetch(`${reopenedServer.baseUrl}/api/operations/approvals`, {
     method: 'POST',
     headers: { Origin: reopenedServer.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
@@ -273,6 +280,12 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   const wrongBody = await wrongComposition.json() as { error: string; reason?: string; message?: string };
   assert.equal(wrongBody.error, 'ERR_TARGET_BINDING_OR_RESOLUTION_FAILED');
   assert.equal(wrongBody.reason, 'NATIVE_PUBLISH_SCOPE_MISMATCH');
+
+  const wrongOperation = await fetch(`${reopenedServer.baseUrl}/api/operations/admit`, {
+    method: 'POST', headers: { Origin: reopenedServer.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...admissionBody, operation: { ...operation, operationId: 'native-issuance-forged-operation' } }),
+  });
+  assert.equal(wrongOperation.status, 422);
 
   const admitted = await fetch(`${reopenedServer.baseUrl}/api/operations/admit`, {
     method: 'POST', headers: { Origin: reopenedServer.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },

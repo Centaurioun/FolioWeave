@@ -39,11 +39,16 @@ Critic: `/root/r29_cycle3_critic` (GPT-6 Luna Medium), independent of Builder. T
 
 ## Cycle 4 — replay, concurrency and failure atomicity
 
-Current candidate will be pinned after Cycle 3 remediation and native-scope concurrency/failure-recovery coverage. Review requested from a separate GPT-6 Luna Medium Critic for request-digest replay, concurrent admission, consumed-approval recovery, failure atomicity, journal identity and idempotent retry. No live credentials or native operation are in scope.
+Critic: `/root/r29_cycle4_critic` (GPT-6 Luna Medium). Candidate `6637a13debfdd1d42e87398fc0dc4f2afa9de416`, tree `d865aeda7c4dc8c97fdc42640e2b0402aac6461d`.
+
+- Disposition: **accepted; no blocking defect found** in replay prevention, request/binding digest, consumption, concurrent admission or interrupted-consumption recovery.
+- Evidence reviewed: `nativePublishScope` participates in request and binding digests, is checked against the stored approval before consume and is carried into the durable claim. The native-scope runtime test races two admissions and verifies one durable job; fault injection after approval consumption followed by restart reconciliation yields `reconciled_aborted`, keeps the approval consumed, and creates no second job.
+- Verification on the exact candidate: `bun run test` — 951 passed / 0 failed; `bun run lint` — passed; `bun run build` — passed; `bun run e2e` — 24 passed; `git diff --check` — passed.
+- Residual coverage: native-scope race test uses one journal instance. Cross-instance locking and recovery are covered by generic runtime tests, but not repeated specifically with `nativePublishScope`. No native operation or live credential use.
 
 ## Cycle 5 — end-to-end integration and security regressions
 
-Pending.
+Cycle 5 extends the production-path security regression matrix with unauthenticated issuance and changed-operation rejection before approval consumption. The exact candidate and independent review are pending; no live credential or native operation is in scope.
 
 ## Cycle 6 — final independent release-readiness cycle
 
