@@ -29,10 +29,56 @@ export type SyntheticDocxVariant =
   | 'revisions-and-formatting'
   | 'fidelity-ledger';
 
+/**
+ * Fixed DOS-valid ZIP timestamp matching `corpus-fixtures.ts` so repeated
+ * synthetic fixture builds produce byte-identical archives and SHA-256 hashes.
+ */
+export const FIXED_ZIP_DATE = new Date('2026-01-01T00:00:00.000Z');
+
+interface DeterministicZipEntry {
+  content: string | Buffer;
+  compression: 'STORE' | 'DEFLATE';
+}
+
+function createDeterministicZip() {
+  const entries = new Map<string, DeterministicZipEntry>();
+  return {
+    file(
+      path: string,
+      content: string | Buffer,
+      options?: { compression?: 'STORE' | 'DEFLATE' }
+    ): void {
+      entries.set(path, {
+        content,
+        compression: options?.compression ?? (path === 'mimetype' ? 'STORE' : 'DEFLATE'),
+      });
+    },
+    async generateAsync(options: { type: 'nodebuffer'; mimeType?: string }): Promise<Buffer> {
+      const zip = new JSZip();
+      const ordered = [...entries.entries()].sort(([a], [b]) =>
+        a === 'mimetype' ? -1 : b === 'mimetype' ? 1 : a.localeCompare(b, 'en')
+      );
+      for (const [path, entry] of ordered) {
+        zip.file(path, entry.content, {
+          compression: entry.compression,
+          date: FIXED_ZIP_DATE,
+          createFolders: false,
+        });
+      }
+      return zip.generateAsync({
+        type: options.type,
+        ...(options.mimeType ? { mimeType: options.mimeType } : {}),
+        compression: 'DEFLATE',
+        compressionOptions: { level: 6 },
+      });
+    },
+  };
+}
+
 export async function buildSyntheticIdmlBuffer(
   variant: SyntheticIdmlVariant
 ): Promise<Buffer> {
-  const zip = new JSZip();
+  const zip = createDeterministicZip();
 
   zip.file('mimetype', 'application/vnd.adobe.indesign-idml-package', {
     compression: 'STORE',
@@ -118,7 +164,10 @@ export async function buildSyntheticIdmlBuffer(
 <!DOCTYPE foo [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
 <Document DOMVersion="19.0" Self="d">&xxe;</Document>`
     );
-    return zip.generateAsync({ type: 'nodebuffer' });
+    return zip.generateAsync({
+      type: 'nodebuffer',
+      mimeType: 'application/vnd.adobe.indesign-idml-package',
+    });
   }
 
   if (variant === 'xxe-late-entity') {
@@ -130,7 +179,10 @@ ${paddingComment}
 <!DOCTYPE late [ <!ENTITY late_xxe SYSTEM "file:///etc/hostname"> ]>
 <Document DOMVersion="19.0" Self="d"/>`
     );
-    return zip.generateAsync({ type: 'nodebuffer' });
+    return zip.generateAsync({
+      type: 'nodebuffer',
+      mimeType: 'application/vnd.adobe.indesign-idml-package',
+    });
   }
 
   if (variant === 'minimal-valid') {
@@ -525,11 +577,14 @@ ${paddingComment}
     );
   }
 
-  return zip.generateAsync({ type: 'nodebuffer' });
+  return zip.generateAsync({
+    type: 'nodebuffer',
+    mimeType: 'application/vnd.adobe.indesign-idml-package',
+  });
 }
 
 export async function buildNonIdmlZipBuffer(): Promise<Buffer> {
-  const zip = new JSZip();
+  const zip = createDeterministicZip();
   zip.file('readme.txt', 'Bu standart bir ZIP arşividir, IDML değildir.');
   return zip.generateAsync({ type: 'nodebuffer' });
 }
@@ -537,7 +592,7 @@ export async function buildNonIdmlZipBuffer(): Promise<Buffer> {
 export async function buildSyntheticDocxBuffer(
   variant: SyntheticDocxVariant
 ): Promise<Buffer> {
-  const zip = new JSZip();
+  const zip = createDeterministicZip();
 
   zip.file(
     '[Content_Types].xml',

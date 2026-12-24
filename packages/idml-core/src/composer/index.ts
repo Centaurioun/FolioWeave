@@ -592,3 +592,20 @@ export function inspectStoryRichObjectGuards(sourceXml: string): IdmlRichObjectG
     },
   };
 }
+
+export {
+  allocateMultiFrameSlots,
+  composeMultiFrameIdmlFromOverflowLayout,
+  composeMultiFrameIdmlPackage,
+  extractStoryParagraphsFromXml,
+  validateOverflowLayoutBinding,
+  type AllocateMultiFrameSlotsInput,
+  type ComposeFromOverflowLayoutOptions,
+  type ComposeMultiFrameFromOverflowLayoutResult,
+  type ComposeMultiFrameIdmlRequest,
+  type ComposeMultiFrameIdmlResult,
+  type GeometricBoundsTuple,
+  type MultiFrameSlotSpec,
+  type OverflowLayoutExpectedBinding,
+  type ReconstructedOverflowBlock,
+} from './multi-frame.ts';
