@@ -73,6 +73,8 @@ export interface ReconciliationOptions {
     readonly confirmedAt: string;
     readonly hostName: string;
     readonly hostVersion: string;
+    /** Required for an interrupted read-only preflight before EXECUTING. */
+    readonly hostIdentity?: string;
   };
 }
 
@@ -369,6 +371,13 @@ export async function reconcileJob(
     return { jobId, status: 'reconciliation-blocked', canReclaimLock: false, details: { reason: String(error) } };
   }
   const dispatchStarted = jobRecord.transitions.some((transition) => transition.state === 'EXECUTING');
+  const lastTransition = jobRecord.transitions.at(-1);
+  const preflightOutcomeUnknown = !dispatchStarted && jobRecord.state === 'UNKNOWN_RECOVERY_BARRIER' &&
+    jobRecord.barrierActive && lastTransition?.details?.dispatchEvidence === 'host-preflight-outcome-unknown' &&
+    lastTransition.details.hostIdentity === lockPayload.hostIdentity &&
+    lockPayload.details?.operation === 'preflight-host' &&
+    ((lastTransition.details.step === 'host-preflight' && lockPayload.details?.step === 'preflight-idle-check') ||
+     (lastTransition.details.step === 'dispatch-preflight' && lockPayload.details?.step === 'preflight-dispatch-check'));
   const preDispatch = !dispatchStarted && ['PENDING', 'ACQUIRED'].includes(jobRecord.state) && lockPayload.state === 'reserved';
 
   if (preDispatch) {
@@ -393,7 +402,7 @@ export async function reconcileJob(
   }
 
   const allowedDispatchedLockStates = ['dispatched', 'unknown-outcome', 'reconciliation-required', 'response-received', 'reconciled', 'released'];
-  if (!dispatchStarted || !allowedDispatchedLockStates.includes(lockPayload.state) ||
+  if ((!dispatchStarted && !preflightOutcomeUnknown) || !allowedDispatchedLockStates.includes(lockPayload.state) ||
       (jobRecord.state === 'UNKNOWN_RECOVERY_BARRIER' && !jobRecord.barrierActive) ||
       (!jobRecord.barrierActive && !['EXECUTING', 'COMPLETED'].includes(jobRecord.state))) {
     return { jobId, status: 'reconciliation-blocked', canReclaimLock: false,
@@ -557,7 +566,7 @@ export async function reconcileJob(
   }
 
   // Determine outcome
-  const successConfirmed = inddValid && pdfValid && manifestValid && hostClean;
+  const successConfirmed = !preflightOutcomeUnknown && inddValid && pdfValid && manifestValid && hostClean;
 
   if (successConfirmed) {
     const reconciliationEvidence = {
@@ -585,7 +594,9 @@ export async function reconcileJob(
     typeof operatorProof.hostVersion === 'string' && !!operatorProof.hostVersion && Number.isFinite(confirmationTime) &&
     confirmationTime <= Date.now() && Date.now() - confirmationTime <= 5 * 60_000;
   const executingTransition = jobRecord.transitions.find((transition) => transition.state === 'EXECUTING');
-  const originalHost = (executingTransition?.details?.host ?? {}) as { name?: string; version?: string };
+  const originalHost = (preflightOutcomeUnknown && operatorProof?.hostIdentity === lockPayload.hostIdentity
+    ? { name: operatorProof.hostName, version: operatorProof.hostVersion }
+    : executingTransition?.details?.host ?? {}) as { name?: string; version?: string };
   if (matchingOperatorProof && hostClean && hostObservation?.initialDocumentCount === 0 &&
       !foreignDocsPresent && !successConfirmed && originalHost.name === operatorProof.hostName &&
       originalHost.version === operatorProof.hostVersion && hostObservation.name === operatorProof.hostName &&
@@ -602,6 +613,7 @@ export async function reconcileJob(
     }
     const details = {
       outcome: 'failure-cleaned', lockId: jobRecord.hostLockId, hostObservation,
+      ...(preflightOutcomeUnknown ? { dispatchEvidence: 'host-preflight-outcome-unknown' } : {}),
       operatorQuiescence: { ...operatorProof }, artifactObservations,
       artifactDetails,
     };

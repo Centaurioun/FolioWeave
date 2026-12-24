@@ -1349,7 +1349,7 @@ export async function executeNativePublishingPipeline(
       const recordObservationFailure = async (error: unknown, stage: string) => {
         if (lock.state === 'dispatched') {
           await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-            details: { dispatchEvidence: 'host-preflight-outcome-unknown', step: stage, error: String(error) },
+            details: { dispatchEvidence: 'host-preflight-outcome-unknown', hostIdentity: lock.payload.hostIdentity, step: stage, error: String(error) },
           });
           await jobLifecycleHooks.onUnknownOutcome({ jobId: request.jobId, error: String(error), stage });
         } else {

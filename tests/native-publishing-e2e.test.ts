@@ -17,7 +17,7 @@ import {
   type NativeJobLifecycleHooks,
   type NativePublishingApproval,
 } from '../packages/native-bridge/src/native-publishing-engine.ts';
-import { DurableRecoveryStore } from '../packages/native-bridge/src/recovery-engine.ts';
+import { DurableRecoveryStore, reconcileJob, releaseReconciledHostLock } from '../packages/native-bridge/src/recovery-engine.ts';
 import { runNativePublishingCli } from '../tools/native-inspector/run-native-publishing-engine.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
@@ -1067,6 +1067,24 @@ for (const failingGate of [1, 2]) test(`Native Publishing Engine E2E: retains th
     assert.equal(record?.state, 'UNKNOWN_RECOVERY_BARRIER');
     assert.equal(record?.barrierActive, true);
     assert.equal(host.documents.length, 0);
+    const lockFilePath = path.join(lockDir, 'machine-wide-test.lock');
+    const lockId = lock.lockId as string;
+    // Synthetic stopped-owner fixture. Production requires a real stopped owner.
+    lock.pid = 99999999;
+    await writeFile(lockFilePath, JSON.stringify(lock));
+    const recovery = { recoveryStore: store, lockFilePath, runner: host.runDispatch };
+    assert.equal((await reconcileJob('job-refusal-modal', recovery)).canReclaimLock, false);
+    const operatorQuiescence = {
+      jobId: 'job-refusal-modal', lockId, operatorId: 'synthetic-operator',
+      method: 'manual-quit-and-relaunch' as const, confirmedAt: new Date().toISOString(),
+      hostIdentity: lock.hostIdentity as string, hostName: host.app.name, hostVersion: host.app.version,
+    };
+    assert.equal((await reconcileJob('job-refusal-modal', {
+      ...recovery, operatorQuiescence: { ...operatorQuiescence, hostIdentity: 'wrong-host' },
+    })).canReclaimLock, false);
+    const reconciled = await reconcileJob('job-refusal-modal', { ...recovery, operatorQuiescence });
+    assert.equal(reconciled.status, 'reconciled-failure-cleaned', JSON.stringify(reconciled.details));
+    assert.equal((await releaseReconciledHostLock('job-refusal-modal', lockId, recovery)).released, true);
   } finally {
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
