@@ -1777,13 +1777,22 @@ test('R29 native publishing scope remains single-use across concurrent admission
   };
 
   const concurrent = await createNativeAdmission('r29-native-concurrent');
+  const parallelApprovals = new LocalApprovalStore(h.approvalStorePath, { now: h.now });
+  const parallelJobs = new NativeJobStore(h.jobStoreRoot, { now: h.now });
+  const parallelClaims = new ApprovalClaimJournal(h.claimJournalRoot, { now: h.now, approvalStorePath: h.approvalStorePath });
+  await Promise.all([parallelApprovals.load(), parallelJobs.load(), parallelClaims.load()]);
   const concurrentResults = await Promise.all([
     admitApprovedNativeOperation(concurrent),
-    admitApprovedNativeOperation(concurrent),
+    admitApprovedNativeOperation({
+      ...concurrent,
+      approvalStore: parallelApprovals,
+      jobStore: parallelJobs,
+      claimJournal: parallelClaims,
+    }),
   ]);
   assert.equal(concurrentResults.length, 2);
-  assert.equal((await h.jobStore.list()).length, 1);
-  const concurrentClaim = await h.claimJournal.findByIdempotency(h.project.projectId, concurrent.idempotencyKey);
+  assert.equal((await parallelJobs.list()).length, 1);
+  const concurrentClaim = await parallelClaims.findByIdempotency(h.project.projectId, concurrent.idempotencyKey);
   assert.equal(concurrentClaim?.state, 'job_admitted');
 
   const interrupted = await createNativeAdmission('r29-native-interrupted');

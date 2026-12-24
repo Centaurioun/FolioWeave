@@ -48,11 +48,16 @@ Critic: `/root/r29_cycle4_critic` (GPT-6 Luna Medium). Candidate `6637a13debfdd1
 
 ## Cycle 5 — end-to-end integration and security regressions
 
-Cycle 5 extends the production-path security regression matrix with unauthenticated issuance and changed-operation rejection before approval consumption. The exact candidate and independent review are pending; no live credential or native operation is in scope.
+Critic: `/root/r29_cycle5_critic` (GPT-6 Luna Medium). Candidate `831bcb37acef599c3a471b11950d866e3d802402`, tree `d4a01c2118c8bbf543db91c003c637ef60673a03`.
+
+- Disposition: **accepted; no blocking defect found**.
+- Review confirmed the production route derives scope from trusted completed composition/repository state, verifies operation/composition/document/plan/story/source hashes, rejects invalid key configuration, signs after durable admission and validates native scope against the stored approval before consume. New regression cases reject issuance without pairing authentication (401) and changed operation identity before admission (422); actual loopback binding remains tested through a real socket.
+- Residuals: no wrong-Origin case in this commit (existing suite contains origin-focused tests); native-scope cross-instance concurrency was not yet covered in this review candidate.
+- Builder follow-up: updated the native-scope race test to use two independent store/journal instances sharing the same durable paths. Focused runtime/issuance tests — 8 passed; `bun run lint` — passed; `git diff --check` — passed. This follow-up is part of the next exact candidate for final review. No native or live operation.
 
 ## Cycle 6 — final independent release-readiness cycle
 
-Pending.
+Pending exact final candidate. Review must independently verify the complete authorization lifecycle, threat boundaries, no signing oracle, key provisioning, loopback-only actual listener, replay/concurrency/failure recovery, test/build/E2E evidence, docs and residual qualification boundaries. This is separate from the final review below and does not authorize merge or native dispatch.
 
 ## Separate final review
 
