@@ -285,6 +285,7 @@ export async function buildSyntheticIdmlBuffer(
     <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana">
       <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
         <Content>Başlık Yer Tutucusu</Content>
+        <Br/>
       </CharacterStyleRange>
     </ParagraphStyleRange>
     <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
@@ -383,6 +384,7 @@ ${paddingComment}
     <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana">
       <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
         <Content>Kent Hafızası, Boşluk ve Bakırköy Kıyıları Üzerine Bir Söyleşi</Content>
+        <Br/>
       </CharacterStyleRange>
     </ParagraphStyleRange>
     <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
@@ -441,6 +443,7 @@ ${paddingComment}
     <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana">
       <CharacterStyleRange>
         <Content>Tipografik Ritim ve Basılı Sayfanın Direnci</Content>
+        <Br/>
       </CharacterStyleRange>
     </ParagraphStyleRange>
     <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Spot_Giris">
@@ -460,6 +463,7 @@ ${paddingComment}
     <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
       <CharacterStyleRange>
         <Content>Bir dergi sayfasını açtığınızda göz önce boşlukları, ardından sütunların düşey dengesini ve başlığın ağırlık merkezini algılar. Izgara sistemi tasarımcıyı kısıtlamak için değil, tekrarlayan kararları standartlaştırarak yaratıcı müdahaleye alan açmak için vardır.</Content>
+        <Br/>
       </CharacterStyleRange>
     </ParagraphStyleRange>
     <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">

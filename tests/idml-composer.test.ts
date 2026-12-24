@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { composeIdmlStories, composeIdmlStory } from '../packages/idml-core/src/composer/index.ts';
+import { composeIdmlStories, composeIdmlStory, extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 
 test('composes a single active simple Story and labels structural-only proof', async () => {
@@ -35,8 +35,8 @@ test('refuses orphan Stories and safely replaces supported multi-range Stories',
   });
   const zip = await JSZip.loadAsync(composed.buffer);
   const xml = await zip.file('Stories/Story_u320.xml')!.async('string');
-  assert.match(xml, /<ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle\/Govde_Metin"><CharacterStyleRange><Content>Body paragraph one<\/Content><\/CharacterStyleRange><\/ParagraphStyleRange><ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle\/Govde_Metin"><CharacterStyleRange><Content>Body paragraph two<\/Content>/);
-  assert.equal((xml.match(/<Br\/>/g) ?? []).length, 0);
+  assert.match(xml, /<ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle\/Govde_Metin"><CharacterStyleRange><Content>Body paragraph one<\/Content><Br\/><\/CharacterStyleRange><\/ParagraphStyleRange><ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle\/Govde_Metin"><CharacterStyleRange><Content>Body paragraph two<\/Content>/);
+  assert.equal((xml.match(/<Br\/>/g) ?? []).length, 1);
   const report = await inspectIdmlBuffer(composed.buffer, { fileId: 'reviewed-output', fileName: 'reviewed.idml' });
   const story = report.stories.find((item) => item.storyId === 'u320')!;
   assert.equal(story.paragraphCount, 2);
@@ -58,8 +58,8 @@ test('retains explicit paragraph boundaries as separate IDML paragraph ranges', 
   });
   const zip = await JSZip.loadAsync(result.buffer);
   const xml = await zip.file('Stories/Story_u201.xml')!.async('string');
-  assert.match(xml, /<ParagraphStyleRange[^>]*><CharacterStyleRange[^>]*><Content>First paragraph<\/Content><\/CharacterStyleRange><\/ParagraphStyleRange><ParagraphStyleRange[^>]*><CharacterStyleRange[^>]*><Content>Second paragraph<\/Content>/);
-  assert.equal((xml.match(/<Br\/>/g) ?? []).length, 0);
+  assert.match(xml, /<ParagraphStyleRange[^>]*><CharacterStyleRange[^>]*><Content>First paragraph<\/Content><Br\/><\/CharacterStyleRange><\/ParagraphStyleRange><ParagraphStyleRange[^>]*><CharacterStyleRange[^>]*><Content>Second paragraph<\/Content>/);
+  assert.equal((xml.match(/<Br\/>/g) ?? []).length, 1);
   assert.equal((xml.match(/<Content>/g) ?? []).length, 2);
   const report = await inspectIdmlBuffer(result.buffer, { fileId: 'paragraph-output', fileName: 'paragraphs.idml' });
   const story = report.stories.find((item) => item.storyId === 'u201')!;
@@ -77,8 +77,60 @@ test('applies role-specific paragraph and character styles for mapped paragraphs
   });
   const zip = await JSZip.loadAsync(result.buffer);
   const xml = await zip.file('Stories/Story_u201.xml')!.async('string');
-  assert.match(xml, /<ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle\/Baslik_Ana"><CharacterStyleRange AppliedCharacterStyle="CharacterStyle\/Konusmaci_Kalin"><Content>Headline<\/Content><\/CharacterStyleRange><\/ParagraphStyleRange><ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle\/Govde_Metin"><CharacterStyleRange AppliedCharacterStyle="CharacterStyle\/Vurgu_Italik"><Content>Body<\/Content><\/CharacterStyleRange><\/ParagraphStyleRange>/);
-  assert.equal((xml.match(/<Br\/>/g) ?? []).length, 0);
+  assert.match(xml, /<ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle\/Baslik_Ana"><CharacterStyleRange AppliedCharacterStyle="CharacterStyle\/Konusmaci_Kalin"><Content>Headline<\/Content><Br\/><\/CharacterStyleRange><\/ParagraphStyleRange><ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle\/Govde_Metin"><CharacterStyleRange AppliedCharacterStyle="CharacterStyle\/Vurgu_Italik"><Content>Body<\/Content><\/CharacterStyleRange><\/ParagraphStyleRange>/);
+  assert.equal((xml.match(/<Br\/>/g) ?? []).length, 1);
+});
+
+test('preserves ordered character-style runs while writing a single real paragraph terminator', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  const composed = await composeIdmlStory({
+    source,
+    storyId: 'u201',
+    paragraphs: [
+      {
+        text: 'A bold',
+        paragraphStyleId: 'ParagraphStyle/Baslik_Ana',
+        characterRuns: [
+          { text: 'A ' },
+          { text: 'bold', characterStyleId: 'CharacterStyle/Konusmaci_Kalin' },
+        ],
+      },
+      { text: 'Next', paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+    ],
+  });
+  const zip = await JSZip.loadAsync(composed.buffer);
+  const xml = await zip.file('Stories/Story_u201.xml')!.async('string');
+  assert.match(xml, /<Content>A <\/Content><\/CharacterStyleRange><CharacterStyleRange AppliedCharacterStyle="CharacterStyle\/Konusmaci_Kalin"><Content>bold<\/Content><Br\/><\/CharacterStyleRange>/);
+  assert.equal((xml.match(/<Br\/>/g) ?? []).length, 1);
+  const report = await inspectIdmlBuffer(composed.buffer, { fileId: 'run-output', fileName: 'runs.idml' });
+  assert.equal(report.stories.find((item) => item.storyId === 'u201')?.paragraphCount, 2);
+});
+
+test('rejects empty character style IDs in ordered runs', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  await assert.rejects(() => composeIdmlStory({
+    source,
+    storyId: 'u201',
+    paragraphs: [{
+      text: 'x',
+      paragraphStyleId: 'ParagraphStyle/Baslik_Ana',
+      characterRuns: [{ text: 'x', characterStyleId: '' }],
+    }],
+  }), /Character-style runs must be a non-empty ordered partition/);
+});
+
+test('reads paragraph marks and forced line breaks inside one paragraph style range', async () => {
+  const storyXml = `<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging"><Story Self="u201"><ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin"><CharacterStyleRange><Content>First paragraph</Content><Br/></CharacterStyleRange><CharacterStyleRange><Content>Second\u2028forced line</Content></CharacterStyleRange></ParagraphStyleRange></Story></idPkg:Story>`;
+  const extracted = extractStoryParagraphsFromXml(storyXml);
+  assert.deepEqual(extracted.map((paragraph) => paragraph.text), ['First paragraph', 'Second\u2028forced line']);
+
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  const zip = await JSZip.loadAsync(source);
+  zip.file('Stories/Story_u201.xml', storyXml);
+  const report = await inspectIdmlBuffer(await zip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'paragraph-mark-source', fileName: 'paragraph-mark-source.idml',
+  });
+  assert.equal(report.stories.find((story) => story.storyId === 'u201')?.paragraphCount, 2);
 });
 
 test('preserves tabs and maps forced line breaks to IDML U+2028', async () => {

@@ -192,7 +192,15 @@ test('C1: exact Unicode codepoint preservation with zero NFC/NFD rewrite or trim
   assert.equal(placedConcat.includes('I\u0307'), true);
 
   // Round-trip through multi-frame IDML Story XML
-  const sourceIdml = await buildSyntheticIdmlBuffer('minimal-valid');
+  let sourceIdml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const sourceWithCustomPath = await JSZip.loadAsync(sourceIdml);
+  const originalSpreadXml = await sourceWithCustomPath.file('Spreads/Spread_u101.xml')!.async('string');
+  const customPathXml = `<Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="0 124" LeftDirection="0 124" RightDirection="0 124"/><PathPointType Anchor="62 196" LeftDirection="62 196" RightDirection="62 196"/><PathPointType Anchor="124 124" LeftDirection="124 124" RightDirection="124 124"/></PathPointArray></GeometryPathType></PathGeometry></Properties>`;
+  sourceWithCustomPath.file('Spreads/Spread_u101.xml', originalSpreadXml.replace(
+    '<TextFramePreference TextColumnCount="1"/>',
+    `<TextFramePreference TextColumnCount="1"/>${customPathXml}`,
+  ));
+  sourceIdml = await sourceWithCustomPath.generateAsync({ type: 'nodebuffer' });
   const composed = await composeMultiFrameIdmlPackage({
     source: sourceIdml,
     storyId: 'u201',
@@ -208,6 +216,9 @@ test('C1: exact Unicode codepoint preservation with zero NFC/NFD rewrite or trim
   assert.equal(composed.extractedParagraphs[0]?.text, nfdCombined);
   assert.equal(composed.extractedParagraphs[1]?.text, nfcPrecomposed);
   assert.equal(sha256(composed.extractedText), sha256(`${nfdCombined}\n${nfcPrecomposed}`));
+  const outputZip = await JSZip.loadAsync(composed.buffer);
+  const outputSpreadXml = await outputZip.file('Spreads/Spread_u101.xml')!.async('string');
+  assert.ok(outputSpreadXml.includes(customPathXml), 'existing custom PathGeometry remains unchanged when the slot omits geometricBounds');
 });
 
 // ---------------------------------------------------------------------------
@@ -445,6 +456,70 @@ test('C4: multi-page continuation registers spreads in designmap.xml and resolve
     assert.ok(tf.pageId, `Frame ${frameId} must resolve to a page`);
     assert.notEqual(tf.geometry?.pageAssignment?.status, 'ambiguous');
   }
+});
+
+test('R17 regression: paragraph marks and page-local frame paths survive non-zero page and spread origins', async () => {
+  const sourceZip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('minimal-valid'));
+  const spreadPath = 'Spreads/Spread_u101.xml';
+  const spreadXml = await sourceZip.file(spreadPath)!.async('string');
+  const positionedSpreadXml = spreadXml
+    .replace('<Spread Self="u101">', '<Spread Self="u101" ItemTransform="1 0 0 1 100 50">')
+    .replace(
+      '<Page Self="p13" Name="13" AppliedMaster="u_master_A" GeometricBounds="0 595.28 841.89 1190.55" ItemTransform="1 0 0 1 0 0"/>',
+      '<Page Self="p13" Name="13" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 595.28 12"/>',
+    );
+  assert.notEqual(positionedSpreadXml, spreadXml);
+  sourceZip.file(spreadPath, positionedSpreadXml);
+  const source = await sourceZip.generateAsync({ type: 'nodebuffer' });
+
+  const composed = await composeMultiFrameIdmlPackage({
+    source,
+    storyId: 'u201',
+    paragraphs: [
+      { text: 'Birinci', paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
+      { text: 'İkinci', paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+    ],
+    frames: [
+      { frameId: 'tf_headline_12', spreadId: 'u101', pageId: 'p12' },
+      { frameId: 'tf_r17_geom', spreadId: 'u101', pageId: 'p13', geometricBounds: [40, 60, 140, 260] },
+    ],
+  });
+  const outputZip = await JSZip.loadAsync(composed.buffer);
+  const outputSpread = await outputZip.file(spreadPath)!.async('string');
+  const frameXml = outputSpread.match(/<TextFrame Self="tf_r17_geom"[\s\S]*?<\/TextFrame>/)?.[0];
+  assert.ok(frameXml, 'generated frame is present');
+  assert.match(frameXml, /GeometricBounds="0 0 100 200"/);
+  assert.match(frameXml, /ItemTransform="1 0 0 1 655\.28 52"/);
+  assert.match(frameXml, /<GeometryPathType PathOpen="false"><PathPointArray>/);
+  assert.equal((frameXml.match(/<PathPointType /g) ?? []).length, 4);
+  const report = await inspectIdmlBuffer(composed.buffer, { fileId: 'r17-geometry', fileName: 'r17-geometry.idml' });
+  const frame = report.textFrames.find((item) => item.frameId === 'tf_r17_geom')!;
+  assert.deepEqual(frame.worldBounds, { top: 52, left: 655.28, bottom: 152, right: 855.28 });
+  // Frame coordinates are spread-local; the parent Spread ItemTransform is
+  // the final mapping into document coordinates and must remain intact.
+  const documentBounds = {
+    top: frame.worldBounds!.top + 50,
+    left: frame.worldBounds!.left + 100,
+    bottom: frame.worldBounds!.bottom + 50,
+    right: frame.worldBounds!.right + 100,
+  };
+  assert.deepEqual(documentBounds, { top: 102, left: 755.28, bottom: 202, right: 955.28 });
+  assert.equal(report.stories.find((item) => item.storyId === 'u201')?.paragraphCount, 2);
+
+  const storyXml = await outputZip.file('Stories/Story_u201.xml')!.async('string');
+  assert.equal((storyXml.match(/<Br\/>/g) ?? []).length, 1, 'N paragraphs have N-1 paragraph marks');
+  assert.deepEqual(extractStoryParagraphsFromXml(storyXml).map((paragraph) => paragraph.text), ['Birinci', 'İkinci']);
+  const missingSeparator = storyXml.replace('<Br/>', '');
+  assert.throws(() => extractStoryParagraphsFromXml(missingSeparator), /missing.*<Br\/>/i);
+  const duplicateMarks = storyXml.replace('<Br/>', '<Br/><Br/>');
+  assert.deepEqual(extractStoryParagraphsFromXml(duplicateMarks).map((paragraph) => paragraph.text), ['Birinci', '', 'İkinci']);
+
+  const malformedZip = await JSZip.loadAsync(composed.buffer);
+  malformedZip.file(spreadPath, outputSpread.replace('Anchor="0 0"', 'Anchor="bad"'));
+  const malformedReport = await inspectIdmlBuffer(await malformedZip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'r17-malformed-path', fileName: 'r17-malformed-path.idml',
+  });
+  assert.equal(malformedReport.textFrames.find((item) => item.frameId === 'tf_r17_geom')?.worldBounds, null);
 });
 
 // ---------------------------------------------------------------------------

@@ -9,10 +9,17 @@ import {
 } from '../index.ts';
 
 /** Supported offline operation: replace all text in one simple active Story with plain text. */
+export interface ComposeIdmlCharacterRun {
+  text: string;
+  characterStyleId?: string;
+}
+
 export interface ComposeIdmlParagraph {
   text: string;
   paragraphStyleId: string;
   characterStyleId?: string;
+  /** Optional ordered, plain-text character-style runs; inline objects remain unsupported. */
+  characterRuns?: ComposeIdmlCharacterRun[];
 }
 
 export interface ComposeIdmlStoryRequest {
@@ -338,7 +345,25 @@ function normalizeParagraphs(request: Pick<ComposeIdmlStoryRequest, 'text' | 'pa
     if ('runs' in item && (item as { runs?: unknown }).runs !== undefined) {
       throw new Error('Partial multi-run formatting is not supported by the offline Story composer.');
     }
-    return { text: item.text, paragraphStyleId: item.paragraphStyleId, characterStyleId: item.characterStyleId ?? request.characterStyleId };
+    const characterRuns = item.characterRuns?.map((run) => ({
+      text: run.text,
+      ...(run.characterStyleId !== undefined ? { characterStyleId: run.characterStyleId } : {}),
+    }));
+    if (characterRuns && (
+      characterRuns.length === 0 || characterRuns.some((run) =>
+        typeof run.text !== 'string' ||
+        (run.characterStyleId !== undefined && (typeof run.characterStyleId !== 'string' || run.characterStyleId.trim().length === 0))
+      ) ||
+      characterRuns.map((run) => run.text).join('') !== item.text
+    )) {
+      throw new Error('Character-style runs must be a non-empty ordered partition of paragraph text.');
+    }
+    return {
+      text: item.text,
+      paragraphStyleId: item.paragraphStyleId,
+      characterStyleId: item.characterStyleId ?? request.characterStyleId,
+      ...(characterRuns ? { characterRuns } : {}),
+    };
   });
   if (paragraphs.some(({ text }) => /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(text))) throw new Error('Text contains XML-invalid control characters.');
   return paragraphs;
@@ -435,21 +460,26 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
     throw new Error('Target Story contains no supported paragraph runs.');
   }
 
-  const replacementNodes: OrderedXmlNode[] = paragraphs.map((paragraph) => {
-    const charAttrs: Record<string, string> = {};
-    if (paragraph.characterStyleId) {
-      charAttrs['@_AppliedCharacterStyle'] = escapeXml(paragraph.characterStyleId);
+  const replacementNodes: OrderedXmlNode[] = paragraphs.map((paragraph, index) => {
+    const runs = paragraph.characterRuns?.length
+      ? paragraph.characterRuns
+      : [{ text: paragraph.text, characterStyleId: paragraph.characterStyleId }];
+    const charNodes: OrderedXmlNode[] = runs.map((run) => {
+      const charAttrs: Record<string, string> = {};
+      const styleId = run.characterStyleId ?? paragraph.characterStyleId;
+      if (styleId) charAttrs['@_AppliedCharacterStyle'] = escapeXml(styleId);
+      return {
+        CharacterStyleRange: [{ Content: [{ '#text': escapeXml(toIdmlText(run.text)) }] }],
+        ...(Object.keys(charAttrs).length > 0 ? { ':@': charAttrs } : {}),
+      };
+    });
+    const lastRun = charNodes[charNodes.length - 1]!;
+    const lastRunTag = getOrderedTagName(lastRun)!;
+    if (index < paragraphs.length - 1) {
+      lastRun[lastRunTag] = [...getOrderedChildren(lastRun, lastRunTag), { Br: [] }];
     }
-    const charNode: OrderedXmlNode = {
-      CharacterStyleRange: [
-        {
-          Content: [{ '#text': escapeXml(toIdmlText(paragraph.text)) }],
-        },
-      ],
-      ...(Object.keys(charAttrs).length > 0 ? { ':@': charAttrs } : {}),
-    };
     return {
-      ParagraphStyleRange: [charNode],
+      ParagraphStyleRange: charNodes,
       ':@': {
         '@_AppliedParagraphStyle': escapeXml(paragraph.paragraphStyleId),
       },
@@ -493,6 +523,11 @@ export async function composeIdmlStories(request: ComposeIdmlStoriesRequest): Pr
     for (const paragraph of paragraphs) {
       if (!report.styles.some((style) => style.styleId === paragraph.paragraphStyleId && style.kind === 'paragraph')) throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
       if (paragraph.characterStyleId && !report.styles.some((style) => style.styleId === paragraph.characterStyleId && style.kind === 'character')) throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
+      for (const run of paragraph.characterRuns ?? []) {
+        if (run.characterStyleId && !report.styles.some((style) => style.styleId === run.characterStyleId && style.kind === 'character')) {
+          throw new Error(`Character style ID does not resolve to a document character style: ${run.characterStyleId}`);
+        }
+      }
     }
     const entry = sourceEntries.get(target.filePath);
     if (!entry) throw new Error(`Target Story package entry is missing: ${replacement.storyId}`);

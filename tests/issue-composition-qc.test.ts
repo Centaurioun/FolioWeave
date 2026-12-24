@@ -18,7 +18,7 @@ async function composedFixture() {
   for (const item of expected) {
     const name = `Stories/Story_${item.storyId}.xml`;
     zip.file(name, `<?xml version="1.0"?><idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging"><Story Self="${item.storyId}" StoryTitle="composed">
-      <ParagraphStyleRange AppliedParagraphStyle="${item.paragraphs[0].paragraphStyleId}"><CharacterStyleRange><Content>${item.paragraphs[0].text}</Content></CharacterStyleRange></ParagraphStyleRange>
+      <ParagraphStyleRange AppliedParagraphStyle="${item.paragraphs[0].paragraphStyleId}"><CharacterStyleRange><Content>${item.paragraphs[0].text}</Content><Br/></CharacterStyleRange></ParagraphStyleRange>
       <ParagraphStyleRange AppliedParagraphStyle="${item.paragraphs[1].paragraphStyleId}"><CharacterStyleRange><Content>${item.paragraphs[1].text}</Content></CharacterStyleRange></ParagraphStyleRange>
     </Story></idPkg:Story>`);
   }
@@ -140,4 +140,21 @@ test('QC accepts explicit character mapping and inherited Story metadata from th
   assert.match(await outputZip.file(name)!.async('string'), /xmlns:editorial="urn:synthetic:editorial" TrackChanges="false" editorial:source="synthetic"/);
   assert.equal((await validateIssueCompositionOutput(source, output.buffer, mapped)).status, 'passed');
   assert.deepEqual(source, sourceCopy);
+});
+
+test('independent QC verifies ordered character runs and paragraph terminators', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  const paragraphs = [
+    {
+      text: 'A bold', paragraphStyleId: 'ParagraphStyle/Baslik_Ana',
+      characterRuns: [
+        { text: 'A ', characterStyleId: 'CharacterStyle/Vurgu_Italik' },
+        { text: 'bold', characterStyleId: 'CharacterStyle/Konusmaci_Kalin' },
+      ],
+    },
+    { text: 'Body', paragraphStyleId: 'ParagraphStyle/Govde_Metin', characterStyleId: 'CharacterStyle/Vurgu_Italik' },
+  ];
+  const composed = await composeIdmlStories({ source, replacements: [{ storyId: 'u201', paragraphs }] });
+  const qc = await validateIssueCompositionOutput(source, composed.buffer, [{ storyId: 'u201', paragraphs }]);
+  assert.equal(qc.status, 'passed');
 });
