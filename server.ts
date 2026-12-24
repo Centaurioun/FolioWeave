@@ -42,7 +42,7 @@ import {
   getAIProviderStatus,
   suggestArticleArchetypeWithGemini,
 } from './packages/ai-provider/src/index.ts';
-import { signNativePublishingApproval, type NativePublishingApproval } from './packages/native-bridge/src/native-publishing-engine.ts';
+import { signNativePublishingApproval, type NativePublishingApproval, type NativePublishingRequest, type AdmissionClaimBinding } from './packages/native-bridge/src/native-publishing-engine.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
 import {
   buildNonIdmlZipBuffer,
@@ -1521,7 +1521,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
             nativeAuthorityContract, producer: native.nativeProducer,
             approvedAt: new Date(admission.issuedAt).toISOString(), expiresAt: new Date(admission.expiresAt).toISOString(),
           }, approvalHmacKey);
-          const admissionClaim = {
+          const admissionClaim: AdmissionClaimBinding = {
             claimId: execution.admissionId, jobId: admission.jobId, approvalId: admission.approvalId,
             actorId: execution.actorId, operationId: operation.operationId,
             requestDigest: admission.requestDigest, bindingDigest: execution.scopeDigest,
@@ -1537,14 +1537,14 @@ export async function createAppServer(options: AppServerOptions = {}) {
             state: 'job_admitted' as const,
           };
           const claimJson = canonicalJson(admissionClaim);
-          const request = {
+          const request: NativePublishingRequest = {
             jobId: admission.jobId, docxPath, composedIdmlPath, targetStoryId: native.nativeStoryId,
             semanticContext, expectedVersion: descriptor.expectedVersion, currentPlanVersion: descriptor.expectedVersion,
             expectedDocumentFingerprint: scope.documentFingerprint, approvedOperationId: operation.operationId,
             approval, admissionClaim,
             options: {
               runId: descriptor.productionRunId, workspaceRoot: process.cwd(), pdfExportPreset: native.nativePdfExportPreset,
-              admissionClaimVerifier: (claim: typeof admissionClaim) => {
+              admissionClaimVerifier: (claim) => {
                 if (canonicalJson(claim) !== claimJson) throw new Error('EXECUTION_AUTHORITY_CLAIM_MISMATCH');
               },
               // Dispatch and terminal transitions are recorded by the coordinator.
