@@ -26,6 +26,8 @@ const schemas = {
   execute: z.strictObject({ runId: id, admissionId: id }),
   status: z.strictObject({ runId: id }),
   retire: z.strictObject({ runId: id, admissionId: id }),
+  'revoke-approval': z.strictObject({ runId: id, approvalId: id }),
+  'expire-approval': z.strictObject({ runId: id, approvalId: id }),
   'recover-reservation': z.strictObject({ runId: id, reservationId: id }),
 };
 
@@ -96,6 +98,14 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
   route('retire', (authority, actorId, raw) => {
     const body = raw as z.infer<typeof schemas.retire>;
     return authority.retire({ ...body, actorId });
+  });
+  route('revoke-approval', (authority, actorId, raw) => {
+    const body = raw as z.infer<typeof schemas['revoke-approval']>;
+    return authority.revokeApproval({ ...body, actorId });
+  });
+  route('expire-approval', (authority, actorId, raw) => {
+    const body = raw as z.infer<typeof schemas['expire-approval']>;
+    return authority.expireApproval({ ...body, actorId });
   });
   route('recover-reservation', (authority, actorId, raw) => {
     const body = raw as z.infer<typeof schemas['recover-reservation']>;

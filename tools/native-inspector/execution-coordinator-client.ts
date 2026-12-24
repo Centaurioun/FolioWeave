@@ -4,13 +4,14 @@ import { request } from 'node:http';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export type CoordinatorAction = 'execute' | 'status' | 'retire' | 'recover-reservation';
+export type CoordinatorAction = 'execute' | 'status' | 'retire' | 'recover-reservation' | 'revoke-approval' | 'expire-approval';
 export type CoordinatorInput = {
   action: CoordinatorAction;
   origin: string;
   sessionFile: string;
   runId: string;
   admissionId?: string;
+  approvalId?: string;
   reservationId?: string;
 };
 
@@ -31,19 +32,22 @@ export function validateCoordinatorOrigin(origin: string): number {
 
 /** Only identifiers are sent. No caller-supplied identity or arbitrary fields are accepted. */
 export function coordinatorBody(input: CoordinatorInput): RequestBody {
-  if (!['execute', 'status', 'retire', 'recover-reservation'].includes(input.action) || !validId(input.runId)) {
+  if (!['execute', 'status', 'retire', 'recover-reservation', 'revoke-approval', 'expire-approval'].includes(input.action) || !validId(input.runId)) {
     throw new Error('Invalid coordinator action or run ID.');
   }
   const needsAdmission = input.action === 'execute' || input.action === 'retire';
   const needsReservation = input.action === 'recover-reservation';
+  const needsApproval = input.action === 'revoke-approval' || input.action === 'expire-approval';
   if ((needsAdmission ? !validId(input.admissionId) : input.admissionId !== undefined) ||
-      (needsReservation ? !validId(input.reservationId) : input.reservationId !== undefined)) {
+      (needsReservation ? !validId(input.reservationId) : input.reservationId !== undefined) ||
+      (needsApproval ? !validId(input.approvalId) : input.approvalId !== undefined)) {
     throw new Error('Invalid or unexpected admission/reservation ID for this action.');
   }
   return {
     runId: input.runId,
     ...(needsAdmission ? { admissionId: input.admissionId! } : {}),
     ...(needsReservation ? { reservationId: input.reservationId! } : {}),
+    ...(needsApproval ? { approvalId: input.approvalId! } : {}),
   };
 }
 
@@ -73,9 +77,9 @@ export async function readCoordinatorCookie(sessionFile: string): Promise<string
 /** Native HTTP to the exact address avoids proxy configuration and redirect following. */
 export const postCoordinatorRequest: Transport = async (origin, action, cookie, body) => {
   const port = validateCoordinatorOrigin(origin);
-  if (!['execute', 'status', 'retire', 'recover-reservation'].includes(action) ||
+  if (!['execute', 'status', 'retire', 'recover-reservation', 'revoke-approval', 'expire-approval'].includes(action) ||
       !/^folio_local_session=[A-Za-z0-9_%.-]{16,512}$/.test(cookie)) throw new Error('Invalid coordinator request.');
-  if (!body || Object.keys(body).some((key) => !['runId', 'admissionId', 'reservationId'].includes(key))) {
+  if (!body || Object.keys(body).some((key) => !['runId', 'admissionId', 'reservationId', 'approvalId'].includes(key))) {
     throw new Error('Invalid coordinator request body.');
   }
   const payload = JSON.stringify(coordinatorBody({ action, origin, sessionFile: '', ...body } as CoordinatorInput));
@@ -124,21 +128,21 @@ export async function runCoordinatorClient(input: CoordinatorInput, transport: T
 
 export function parseCoordinatorArgs(args: string[]): CoordinatorInput {
   const [action, ...rest] = args;
-  if (!['execute', 'status', 'retire', 'recover-reservation'].includes(action) || rest.length % 2 !== 0) {
+  if (!['execute', 'status', 'retire', 'recover-reservation', 'revoke-approval', 'expire-approval'].includes(action) || rest.length % 2 !== 0) {
     throw new Error('Usage: <execute|status|retire|recover-reservation> --origin URL --session-file PATH --run-id ID [--admission-id ID|--reservation-id ID].');
   }
   const options = new Map<string, string>();
   for (let i = 0; i < rest.length; i += 2) {
     const key = rest[i];
     const value = rest[i + 1];
-    if (!['--origin', '--session-file', '--run-id', '--admission-id', '--reservation-id'].includes(key) ||
+    if (!['--origin', '--session-file', '--run-id', '--admission-id', '--reservation-id', '--approval-id'].includes(key) ||
         options.has(key) || !value || value.startsWith('--')) throw new Error('Invalid or duplicate coordinator option.');
     options.set(key, value);
   }
   const input: CoordinatorInput = {
     action: action as CoordinatorAction, origin: options.get('--origin') ?? '',
     sessionFile: options.get('--session-file') ?? '', runId: options.get('--run-id') ?? '',
-    admissionId: options.get('--admission-id'), reservationId: options.get('--reservation-id'),
+    admissionId: options.get('--admission-id'), reservationId: options.get('--reservation-id'), approvalId: options.get('--approval-id'),
   };
   validateCoordinatorOrigin(input.origin);
   coordinatorBody(input);

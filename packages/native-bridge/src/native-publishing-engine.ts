@@ -2,7 +2,9 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto
 import { constants as fsConstants } from 'node:fs';
 import { copyFile, lstat, mkdir, open, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { tmpdir } from 'node:os';
+// A fixed OS location keeps coordinated workers in one lease domain even when
+// their TMPDIR environments differ. Legacy lock locations remain unchanged.
+const COORDINATED_HOST_LOCK_FILE = '/tmp/folioweave-host-lock/native-indesign-host.lock';
 import { performance } from 'node:perf_hooks';
 import {
   NATIVE_AUTHORITY_CONTRACT_ID,
@@ -708,8 +710,8 @@ async function rollbackCreatedClaims(
   }
 }
 
-async function claimDurableNativeInvocation(jobId: string, operationId: string, requestDigest: string): Promise<void> {
-  const lockDirectoryPath = path.dirname(resolveMachineWideLockFilePath());
+async function claimDurableNativeInvocation(jobId: string, operationId: string, requestDigest: string, coordinated = false): Promise<void> {
+  const lockDirectoryPath = path.dirname(coordinated ? COORDINATED_HOST_LOCK_FILE : resolveMachineWideLockFilePath());
   await assertNoSymlinkAncestors(lockDirectoryPath, 'NATIVE_JOB_CLAIM_STORE_UNSAFE');
   await mkdir(lockDirectoryPath, { recursive: true, mode: 0o700 });
   await assertPrivateNonSymlinkDirectory(lockDirectoryPath, 'NATIVE_JOB_CLAIM_STORE_UNSAFE');
@@ -1169,6 +1171,9 @@ export async function executeCoordinatedNativePublishingPipeline(
     throw new Error('ERR_TRUSTED_NATIVE_COORDINATOR_REQUIRED');
   }
   const options = request.options;
+  if (options && Object.keys(options).some(key => ![
+    'workspaceRoot', 'runId', 'pdfExportPreset', 'admissionClaimVerifier', 'jobLifecycleHooks',
+  ].includes(key))) throw new Error('ERR_LIVE_NATIVE_OVERRIDE_FORBIDDEN');
   if (process.env.FOLIOWEAVE_HOST_LOCK_PATH !== undefined ||
       options?.runner !== undefined || options?.recoveryStore !== undefined ||
       options?.hostRuntimeJsxPath !== undefined || options?.durableLockOptions?.lockFilePath !== undefined ||
@@ -1361,7 +1366,7 @@ async function executeNativePublishingPipelineInternal(
     approvalSignature: request.approval.signature,
     claimId: request.admissionClaim!.claimId,
   }), 'utf8').digest('hex');
-  await claimDurableNativeInvocation(request.jobId, request.approval.operationId, invocationDigest);
+  await claimDurableNativeInvocation(request.jobId, request.approval.operationId, invocationDigest, Boolean(commitDispatchIntent));
   await recoveryStore.recordTransition(request.jobId, 'PENDING', {
     runId,
     runDir,
@@ -2167,9 +2172,7 @@ async function executeNativePublishingPipelineInternal(
     {
       ...request.options?.durableLockOptions,
       workspaceRoot,
-      lockFilePath: commitDispatchIntent
-        ? path.join(tmpdir(), 'folioweave-host-lock', 'native-indesign-host.lock')
-        : resolveMachineWideLockFilePath(),
+      lockFilePath: commitDispatchIntent ? COORDINATED_HOST_LOCK_FILE : resolveMachineWideLockFilePath(),
     },
   );
 }

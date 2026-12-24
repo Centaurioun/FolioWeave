@@ -1760,7 +1760,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     if (record.nativePublish !== undefined && typeof record.nativePublish !== 'boolean') {
       return res.status(400).json({ error: 'INVALID_NATIVE_PUBLISH_SCOPE', ...disabled });
     }
-    if (record.nativePublish === true) {
+    if (Object.is(record.nativePublish, true)) {
       return res.status(409).json({ error: 'EXECUTION_AUTHORITY_REQUIRED', ...disabled });
     }
     if (Object.hasOwn(record, 'actorId')) {
