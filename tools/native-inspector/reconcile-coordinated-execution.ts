@@ -1,12 +1,54 @@
 import { DurableRecoveryStore, reconcileJob, releaseReconciledHostLock } from '../../packages/native-bridge/src/recovery-engine.js';
 import type { AppleEventScriptRunner } from '../../packages/native-bridge/src/appleevent-runner.js';
 import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
+import { probeProcessState } from '../../packages/native-bridge/src/durable-host-lock.js';
 import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, type RecoveryBinding } from '../../src/server/execution-authority-reconciliation.js';
 import { createCoordinatedRecoveryReceipts } from '../../src/server/coordinated-recovery-verifier.js';
 import type { openExecutionAuthority } from '../../src/server/execution-authority-store.js';
 
 type Quiescence = NonNullable<Parameters<typeof reconcileJob>[1]>['operatorQuiescence'];
 type Authority = ReturnType<typeof openExecutionAuthority>;
+
+/** Validate the stopped owner and any required human attestation before claiming
+ * a durable marker. The engine repeats the lock checks before native work. */
+export async function validateRecoveryPreclaim(
+  b: RecoveryBinding, record: NonNullable<Awaited<ReturnType<DurableRecoveryStore['getJobRecord']>>>,
+  operatorId: string, quiescence: Quiescence | undefined, now = Date.now(),
+): Promise<void> {
+  const reject = (): never => { throw new Error('COORDINATED_RECOVERY_PRECLAIM_INVALID'); };
+  if (record.jobId !== b.jobId || record.hostLockId !== b.hostLockId || record.runDir !== b.runDir ||
+      !['PENDING', 'ACQUIRED', 'EXECUTING', 'COMPLETED', 'UNKNOWN_RECOVERY_BARRIER'].includes(record.state)) reject();
+  const before = await lstat(b.lockPath);
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) reject();
+  const fd = await open(b.lockPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  let lock;
+  try {
+    const stat = await fd.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== before.dev || stat.ino !== before.ino) reject();
+    lock = JSON.parse(await fd.readFile('utf8')) as { jobId: string; lockId: string; pid: number; state: string; hostIdentity: string };
+  } finally { await fd.close(); }
+  if (lock.jobId !== b.jobId || lock.lockId !== b.hostLockId || probeProcessState(lock.pid) !== 'dead') reject();
+  validateRecoveryAttestation(b, record, lock, operatorId, quiescence, now);
+}
+
+export function validateRecoveryAttestation(
+  b: RecoveryBinding, record: Pick<NonNullable<Awaited<ReturnType<DurableRecoveryStore['getJobRecord']>>>, 'transitions' | 'state'>,
+  lock: { state: string; hostIdentity: string }, operatorId: string, quiescence: Quiescence | undefined, now: number,
+): void {
+  const reject = (): never => { throw new Error('COORDINATED_RECOVERY_PRECLAIM_INVALID'); };
+  const started = record.transitions.some(t => t.state === 'EXECUTING');
+  const preDispatch = !started && ['PENDING', 'ACQUIRED'].includes(record.state) && lock.state === 'reserved';
+  if (!preDispatch) {
+    const time = Date.parse(quiescence?.confirmedAt ?? '');
+    if (!quiescence || quiescence.jobId !== b.jobId || quiescence.lockId !== b.hostLockId ||
+        quiescence.operatorId !== operatorId || quiescence.method !== 'manual-quit-and-relaunch' ||
+        !quiescence.hostName?.trim() || !quiescence.hostVersion?.trim() ||
+        !Number.isFinite(time) || time > now || now - time > 300_000 ||
+        (quiescence.hostIdentity !== undefined && quiescence.hostIdentity !== lock.hostIdentity)) reject();
+  }
+}
 
 /** Explicit local operator entry point. The trusted host supplies authentication,
  * the real runner, the private receipt configuration and the authority instance.
@@ -47,6 +89,7 @@ export async function reconcileCoordinatedExecution(context: {
   if (!record || record.jobId !== b.jobId || record.hostLockId !== b.hostLockId || record.runDir !== b.runDir) {
     throw new Error('COORDINATED_RECOVERY_JOB_MISMATCH');
   }
+  await validateRecoveryPreclaim(b, record, authorization.operatorId, context.operatorQuiescence);
   // Claim before any native event. A stale marker requires manual investigation.
   await receipts.operatorWriter.claim(b);
   const result = await reconcileJob(b.jobId, {

@@ -81,3 +81,22 @@ export function validateLockRelease(b: RecoveryBinding, p: VerifiedRecoveryProof
   return Object.freeze({ bindingDigest: r.bindingDigest, sealedProofDigest: r.sealedProofDigest,
     releasedAt: r.releasedAt, releaseReceiptDigest: r.releaseReceiptDigest });
 }
+
+/** Binding committed before host lock acquisition. Retirement fences dispatch
+ * before an operator checks the original owner and releases a reserved lock. */
+export interface PreIntentBinding extends RecoveryBinding {
+  readonly ownerPid: number;
+}
+
+export interface VerifiedPreIntentRelease {
+  readonly bindingDigest: string;
+  readonly releaseReceiptDigest: string;
+}
+
+export interface TrustedPreIntentVerifier {
+  verifyPreIntentReleased(binding: Readonly<PreIntentBinding>): Promise<VerifiedPreIntentRelease>;
+}
+
+export function preIntentBindingDigest(b: PreIntentBinding): string {
+  return hash(JSON.stringify(['FolioWeave/pre-intent/v1', recoveryBindingDigest(b), b.ownerPid]));
+}

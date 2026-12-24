@@ -3,11 +3,13 @@ import { constants, lstatSync, realpathSync } from 'node:fs';
 import { open, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, type RecoveryBinding,
+  preIntentBindingDigest, type PreIntentBinding, type TrustedPreIntentVerifier,
   type TrustedRecoveryVerifier, type VerifiedRecoveryProof, type VerifiedLockRelease } from './execution-authority-reconciliation.js';
 
 type Prepared = { kind: 'prepared'; bindingDigest: string; outcome: 'succeeded' | 'failed'; reconciledAt: number; sealedProofDigest: string };
 type Released = { kind: 'released'; bindingDigest: string; sealedProofDigest: string; releasedAt: number };
-type Receipt = Prepared | Released;
+type PreIntentReleased = { kind: 'pre-intent-released'; bindingDigest: string };
+type Receipt = Prepared | Released | PreIntentReleased;
 const fail = (): never => { throw new Error('COORDINATED_RECOVERY_RECEIPT_INVALID'); };
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 
@@ -82,8 +84,41 @@ export function createCoordinatedRecoveryReceipts(config: { directory: string; k
         releasedAt: r.releasedAt, releaseReceiptDigest: hash(JSON.stringify(r)) };
     },
   };
+  async function assertLockAbsent() {
+    try {
+      const fd = await open(COORDINATED_HOST_LOCK_PATH, constants.O_RDONLY | constants.O_NOFOLLOW);
+      await fd.close();
+      return fail();
+    } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+  }
+  const preIntentFile = (b: PreIntentBinding) => {
+    if (b.lockPath !== COORDINATED_HOST_LOCK_PATH || !Number.isSafeInteger(b.ownerPid) || b.ownerPid <= 0) return fail();
+    return join(directory, preIntentBindingDigest(b) + '.pre-intent-released');
+  };
+  const preIntentVerifier: TrustedPreIntentVerifier = {
+    async verifyPreIntentReleased(b) {
+      checkDirectory();
+      const fd = await open(preIntentFile(b), constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        const s = await fd.stat();
+        if (!s.isFile() || s.nlink !== 1 || (s.mode & 0o077) !== 0 || s.size > 4096 ||
+            (typeof process.getuid === 'function' && s.uid !== process.getuid())) return fail();
+        const env = JSON.parse(await fd.readFile('utf8')) as { payload?: unknown; mac?: unknown };
+        if (typeof env.payload !== 'string' || typeof env.mac !== 'string' || !/^[a-f0-9]{64}$/.test(env.mac) ||
+            !timingSafeEqual(Buffer.from(mac(env.payload), 'hex'), Buffer.from(env.mac, 'hex'))) return fail();
+        const r = JSON.parse(env.payload) as PreIntentReleased;
+        if (r.kind !== 'pre-intent-released' || r.bindingDigest !== preIntentBindingDigest(b)) return fail();
+        await assertLockAbsent();
+        return { bindingDigest: r.bindingDigest, releaseReceiptDigest: hash(env.payload) };
+      } finally { await fd.close(); }
+    },
+  };
   // This writer is for the explicitly invoked local operator tool only.
-  return { verifier, operatorWriter: {
+  return { verifier, preIntentVerifier, operatorWriter: {
+    async preIntentReleased(b: PreIntentBinding) {
+      const payload = JSON.stringify({ kind: 'pre-intent-released', bindingDigest: preIntentBindingDigest(b) });
+      await writeExclusive(preIntentFile(b), JSON.stringify({ payload, mac: mac(payload) }));
+    },
     async claim(b: RecoveryBinding) { await writeExclusive(file(b, 'in-progress'), 'operator reconciliation in progress\n'); },
     async prepared(b: RecoveryBinding, proof: Omit<Prepared, 'kind' | 'bindingDigest'>) {
       await write(b, { kind: 'prepared', bindingDigest: recoveryBindingDigest(b), ...proof });

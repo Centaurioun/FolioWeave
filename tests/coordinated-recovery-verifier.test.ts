@@ -41,3 +41,18 @@ test('operator claim is exclusive and a missing release receipt fails closed', a
     bindingDigest: recoveryBindingDigest(f.binding), outcome: 'failed', reconciledAt: 1000, sealedProofDigest: 'b'.repeat(64),
   }));
 });
+
+test('pre-intent release receipts bind owner and reject tampering', async t => {
+  const f = setup(t);
+  const binding = { ...f.binding, ownerPid: 12345 };
+  await assert.rejects(f.preIntentVerifier.verifyPreIntentReleased(binding));
+  await f.operatorWriter.preIntentReleased(binding);
+  await assert.rejects(f.preIntentVerifier.verifyPreIntentReleased({ ...binding, ownerPid: 12346 }));
+  await assert.rejects(f.operatorWriter.preIntentReleased(binding));
+  const { preIntentBindingDigest } = await import('../src/server/execution-authority-reconciliation.js');
+  const file = join(f.directory, preIntentBindingDigest(binding) + '.pre-intent-released');
+  const envelope = JSON.parse(readFileSync(file, 'utf8'));
+  envelope.payload = envelope.payload.replace('pre-intent-released', 'forged');
+  writeFileSync(file, JSON.stringify(envelope));
+  await assert.rejects(f.preIntentVerifier.verifyPreIntentReleased(binding));
+});
