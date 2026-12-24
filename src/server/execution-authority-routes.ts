@@ -29,6 +29,7 @@ const schemas = {
   'revoke-approval': z.strictObject({ runId: id, approvalId: id }),
   'expire-approval': z.strictObject({ runId: id, approvalId: id }),
   'recover-reservation': z.strictObject({ runId: id, reservationId: id }),
+  'pre-intent-recovery': z.strictObject({ runId: id, reservationId: id }),
   'recovery-binding': z.strictObject({ runId: id, reservationId: id }),
 };
 
@@ -94,7 +95,7 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
   });
   route('status', (authority, actorId, raw) => {
     const body = raw as z.infer<typeof schemas.status>;
-    return authority.getRun(body.runId, actorId);
+    return authority.getRunStatus(body.runId, actorId);
   });
   route('retire', (authority, actorId, raw) => {
     const body = raw as z.infer<typeof schemas.retire>;
@@ -115,5 +116,9 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
   route('recover-reservation', (authority, actorId, raw) => {
     const body = raw as z.infer<typeof schemas['recover-reservation']>;
     return authority.recoverReservation({ ...body, actorId });
+  });
+  route('pre-intent-recovery', (authority, actorId, raw) => {
+    const body = raw as z.infer<typeof schemas['pre-intent-recovery']>;
+    return authority.beginPreIntentRecovery({ ...body, actorId });
   });
 }

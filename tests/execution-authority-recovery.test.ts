@@ -40,6 +40,7 @@ test('recovery requires exact binding, trusted seal and separately verified rele
   const f = setup(t);
   assert.throws(() => f.store.beginDispatch({ ...f.input, hostBinding: { ...f.hostBinding, jobId: 'other' } } as never));
   const { runId, reservationId } = f.input;
+  f.store.prepareHostLock({ runId, reservationId, hostBinding: f.hostBinding });
   f.store.beginDispatch({ runId, reservationId, hostBinding: f.hostBinding });
   await assert.rejects(f.store.prepareRecovery({ ...f.input, actorId: 'other' }));
   await assert.rejects(f.store.completeRecovery(f.input), /NOT_PREPARED/);
@@ -50,6 +51,7 @@ test('recovery requires exact binding, trusted seal and separately verified rele
 test('prepared recovery keeps slot until release and resumes idempotently', async t => {
   const f = setup(t);
   const { runId, reservationId } = f.input;
+  f.store.prepareHostLock({ runId, reservationId, hostBinding: f.hostBinding });
   f.store.beginDispatch({ runId, reservationId, hostBinding: f.hostBinding });
   f.store.finish({ runId, reservationId, outcome: 'unknown' });
   const prepared = await f.store.prepareRecovery(f.input);

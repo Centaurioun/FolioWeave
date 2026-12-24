@@ -9,6 +9,7 @@ const store = openExecutionAuthority({ dataRoot: input.dataRoot });
 process.send?.({ type: 'ready' });
 process.once('message', () => {
   try {
+    if (input.action === 'beginDispatch') store.prepareHostLock({ runId: input.args.runId!, reservationId: input.args.reservationId!, hostBinding: { jobId: input.args.jobId!, hostLockId: 'synthetic-lock', runDir: '/tmp/r59-synthetic-run' } });
     const result = input.action === 'reserve'
       ? store.reserve(input.args as Parameters<typeof store.reserve>[0])
       : input.action === 'retire'

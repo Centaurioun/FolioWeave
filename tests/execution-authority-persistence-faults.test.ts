@@ -46,6 +46,7 @@ for (const event of ['dispatch-intent', 'retired', 'finished'] as const) {
     const store = openExecutionAuthority({ dataRoot: dir, initialize: true });
     try {
       const r = prepare(store);
+      if (event !== 'retired') store.prepareHostLock({ runId: r.runId, reservationId: r.reservationId, hostBinding: { jobId: r.jobId, hostLockId: 'synthetic-lock', runDir: '/tmp/r59-synthetic-run' } });
       if (event === 'finished') store.beginDispatch({ runId: r.runId, reservationId: r.reservationId, hostBinding: { jobId: r.jobId, hostLockId: 'synthetic-lock', runDir: '/tmp/r59-synthetic-run' } });
       const before = inspect(dir, r.runId);
       trigger(dir, `CREATE TRIGGER inject_fault BEFORE INSERT ON audit WHEN NEW.event='${event}'

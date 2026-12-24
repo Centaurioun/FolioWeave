@@ -76,6 +76,7 @@ test('reserved work can be retired before intent and stale dispatch is refused',
   const p = store.issueApproval({ ...runIdentity(run), expiresAt: 3000, ...retirement });
   const successor = admit(store, { ...run, ...p }, 'key-2');
   const next = store.reserve({ ...runIdentity(run), admissionId: successor.admissionId });
+  store.prepareHostLock({ runId: run.runId, ...next, hostBinding: hostBinding(successor.jobId) });
   store.beginDispatch({ runId: run.runId, ...next, hostBinding: hostBinding(successor.jobId) });
   assert.throws(() => store.recoverReservation({ ...runIdentity(run), ...next }), /NOT_RETIRABLE/);
   assert.throws(() => store.revokeApproval({ ...runIdentity(run), ...p }), /NOT_RETIRABLE/);
@@ -109,6 +110,7 @@ test('unknown after dispatch retains host slot and cannot be recovered or retire
   const { store } = setup(t);
   const run = approved(store), a = admit(store, run);
   const r = store.reserve({ ...runIdentity(run), admissionId: a.admissionId });
+  store.prepareHostLock({ runId: run.runId, ...r, hostBinding: hostBinding(a.jobId) });
   store.beginDispatch({ runId: run.runId, ...r, hostBinding: hostBinding(a.jobId) });
   store.finish({ runId: run.runId, ...r, outcome: 'unknown' });
   assert.equal(store.getRun(run.runId, actorId).state, 'unknown');
