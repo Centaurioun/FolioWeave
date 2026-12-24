@@ -46,10 +46,10 @@ test('an uninitialized repository is refused without creating or initializing it
     const repository = new ProjectRepository(root);
     let jobsRead = 0;
     const source = createRepositoryReadSnapshotSource({
-      repository, binding, readJobs: async () => { jobsRead++; return []; },
+      repository, binding, readJob: async () => { jobsRead++; return null; },
     });
     const before = tree(temp);
-    assert.equal(await source.read(identity(['project-1'])), null);
+    assert.equal(await source.read(identity(['project-1']), { kind: 'system_status' }), null);
     assert.equal(repository.isInitialized, false);
     assert.equal(jobsRead, 0);
     assert.equal(existsSync(root), false);
@@ -66,8 +66,8 @@ test('initialized repository projection is scoped, deterministic and does not mu
     const hidden = repository.createProject({ name: 'Synthetic hidden', publicationTitle: 'Hidden issue' });
     const source = createRepositoryReadSnapshotSource({ repository, binding });
     const before = tree(temp);
-    const first = await source.read(identity([visible.projectId]));
-    const second = await source.read(identity([visible.projectId]));
+    const first = await source.read(identity([visible.projectId]), { kind: 'list_projects' });
+    const second = await source.read(identity([visible.projectId]), { kind: 'list_projects' });
     assert.ok(first);
     assert.ok(second);
     assert.deepEqual(first, second);
@@ -80,9 +80,53 @@ test('initialized repository projection is scoped, deterministic and does not mu
     ]);
     assert.deepEqual(tree(temp), before);
     assert.equal(repository.isInitialized, true);
-    const changedScope = await source.read(identity([hidden.projectId]));
+    const changedScope = await source.read(identity([hidden.projectId]), { kind: 'list_projects' });
     assert.ok(changedScope);
     assert.notEqual(changedScope.revision, first.revision);
+    assert.deepEqual(tree(temp), before);
+  } finally { rmSync(temp, { recursive: true, force: true }); }
+});
+
+test('each request reads only its needed metadata and never opens editorial snapshots', async () => {
+  const temp = mkdtempSync(path.join(os.tmpdir(), 'fw-r64-projection-'));
+  try {
+    const repository = new ProjectRepository(path.join(temp, 'projects'));
+    await repository.ensureInitialized();
+    const visible = repository.createProject({ name: 'Synthetic visible', publicationTitle: 'Synthetic issue' });
+    const other = repository.createProject({ name: 'Synthetic other', publicationTitle: 'Other issue' });
+    const metadataReads: string[] = [];
+    const summary = repository.getProjectMetadataSummary.bind(repository);
+    repository.getProjectMetadataSummary = (id) => { metadataReads.push(id); return summary(id); };
+    repository.getWorkspaceSnapshot = () => { throw new Error('Editorial snapshot must not be read'); };
+    repository.getFileBuffer = () => { throw new Error('Source bytes must not be read'); };
+    const jobReads: string[] = [];
+    const source = createRepositoryReadSnapshotSource({
+      repository, binding,
+      readJob: async (_identity, id) => {
+        jobReads.push(id);
+        return { jobId: id, projectId: visible.projectId, ownerActorId: 'actor-1', state: 'UNKNOWN_AFTER_DISPATCH' };
+      },
+    });
+    const actor = identity([visible.projectId, other.projectId]);
+    const before = tree(temp);
+    const status = await source.read(actor, { kind: 'system_status' });
+    assert.ok(status);
+    assert.deepEqual(status.projects, []);
+    assert.deepEqual(status.jobs, []);
+    assert.deepEqual(metadataReads, []);
+    assert.deepEqual(jobReads, []);
+    const overview = await source.read(actor, { kind: 'get_project_overview', projectId: visible.projectId });
+    assert.ok(overview);
+    assert.deepEqual(overview.projects.map(p => p.projectId), [visible.projectId]);
+    assert.deepEqual(metadataReads, [visible.projectId]);
+    assert.deepEqual(jobReads, []);
+    metadataReads.length = 0;
+    const job = await source.read(actor, { kind: 'get_job_status', jobId: 'job-1' });
+    assert.ok(job);
+    assert.deepEqual(job.projects, []);
+    assert.equal(job.jobs[0]?.state, 'UNKNOWN_AFTER_DISPATCH');
+    assert.deepEqual(metadataReads, []);
+    assert.deepEqual(jobReads, ['job-1']);
     assert.deepEqual(tree(temp), before);
   } finally { rmSync(temp, { recursive: true, force: true }); }
 });
