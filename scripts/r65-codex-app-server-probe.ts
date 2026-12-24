@@ -1,9 +1,13 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
+import { access, lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { ReadIpcClientConfigSchema } from '../src/server/mcp/read-ipc-contract.ts';
 import { userInfo } from 'node:os';
 import path from 'node:path';
 
-const CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
+const CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
+const CODEX_BINARY = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
+const BRIDGE_ENV = 'FW_READ_IPC_CONFIG';
 const MAX_FRAME = 1024 * 1024;
 const SERVER = 'folioweave_r65';
 
@@ -75,7 +79,12 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
     const servers = (config.config as RecordValue).mcp_servers as RecordValue;
     const configured = servers[options.serverName];
     if (Object.keys(servers).length !== 1 || !object(configured) || configured.command !== options.expectedCommand) fail();
-    if (options.expectedArgs && JSON.stringify((configured as RecordValue).args) !== JSON.stringify(options.expectedArgs)) fail();
+    const entry = configured as RecordValue;
+    if (!Array.isArray(entry.env_vars) || entry.env_vars.length !== 1 || entry.env_vars[0] !== BRIDGE_ENV ||
+        (entry.env != null && (!object(entry.env) || Object.keys(entry.env).length !== 0)) ||
+        entry.url != null || entry.bearer_token_env_var != null || entry.http_headers != null ||
+        entry.env_http_headers != null ||
+        (options.expectedArgs && JSON.stringify(entry.args) !== JSON.stringify(options.expectedArgs))) fail();
     const thread = await request('thread/start', { ephemeral: true, cwd: options.cwd ?? process.cwd(), approvalPolicy: 'never', sandbox: 'read-only' });
     if (!object(thread.thread) || typeof thread.thread.id !== 'string' || thread.thread.ephemeral !== true) fail();
     const threadId = (thread.thread as RecordValue).id as string;
@@ -109,10 +118,9 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
 export interface IsolatedProbeOptions {
   authorization: 'R65_SYNTHETIC_ONLY';
   root: string;
-  socketPath: string;
+  ipcConfig: unknown;
   bridgeCommand: string;
   bridgeArgs: string[];
-  secret: string;
 }
 
 function quote(value: string): string { return JSON.stringify(value); }
@@ -121,10 +129,20 @@ function quote(value: string): string { return JSON.stringify(value); }
 export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   if (options?.authorization !== 'R65_SYNTHETIC_ONLY') throw new Error('OPT_IN_REQUIRED');
   if (process.platform !== 'darwin') throw new Error('MACOS_REQUIRED');
-  const { root, socketPath, bridgeCommand, bridgeArgs, secret } = options;
+  const { root, bridgeCommand, bridgeArgs } = options;
+  const parsed = ReadIpcClientConfigSchema.safeParse(options.ipcConfig);
+  if (!parsed.success) throw new Error('INVALID_ISOLATED_INPUT');
+  const ipcConfig = parsed.data;
+  const { socketPath } = ipcConfig;
   if (![root, socketPath, bridgeCommand].every(p => typeof p === 'string' && path.isAbsolute(p) && !/[\x00-\x1f]/.test(p)) ||
-      !Array.isArray(bridgeArgs) || !bridgeArgs.every(a => typeof a === 'string' && !/[\x00-\x1f]/.test(a)) ||
-      typeof secret !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(secret)) throw new Error('INVALID_ISOLATED_INPUT');
+      !Array.isArray(bridgeArgs) || !bridgeArgs.every(a => typeof a === 'string' && !/[\x00-\x1f]/.test(a))) throw new Error('INVALID_ISOLATED_INPUT');
+  // Resolve and check the installed entrypoint and its fixed bundled target.
+  for (const executable of [CODEX, CODEX_BINARY]) {
+    if (await realpath(executable) !== executable || !(await lstat(executable)).isFile()) {
+      throw new Error('INVALID_CODEX_INSTALLATION');
+    }
+    await access(executable, fsConstants.X_OK);
+  }
   const rootReal = await realpath(root);
   const stat = await lstat(root);
   const home = await realpath(userInfo().homedir);
@@ -146,7 +164,7 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
     `[mcp_servers.${SERVER}]`,
     `command = ${quote(bridgeCommand)}`,
     `args = ${JSON.stringify(bridgeArgs)}`,
-    'env_vars = ["FW_R65_BRIDGE_SECRET", "FW_R65_BRIDGE_SOCKET"]',
+    'env_vars = ["FW_READ_IPC_CONFIG"]',
     'startup_timeout_sec = 10', 'tool_timeout_sec = 10', 'required = true', '',
   ].join('\n');
   await writeFile(path.join(codexHome, 'config.toml'), config, { mode: 0o600, flag: 'wx' });
@@ -166,7 +184,7 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
     cwd, env: {
       HOME: isolatedHome, CODEX_HOME: codexHome, TMPDIR: tmp + '/',
       PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8',
-      FW_R65_BRIDGE_SECRET: secret, FW_R65_BRIDGE_SOCKET: socketPath,
+      FW_READ_IPC_CONFIG: JSON.stringify(ipcConfig),
     }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   return runProbeProtocol(child, { serverName: SERVER, expectedCommand: bridgeCommand, expectedArgs: bridgeArgs, cwd, timeoutMs: 45_000 });
