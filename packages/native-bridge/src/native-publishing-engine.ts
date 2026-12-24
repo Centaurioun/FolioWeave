@@ -1380,6 +1380,21 @@ export async function executeNativePublishingPipeline(
         throw error;
       }
 
+      // Hooks may take time. Re-observe under the held host lock immediately
+      // before dispatch, and preserve a pre-dispatch failure as such.
+      try {
+        const fresh = await assertHostIdleAndClean(runner, { runDir, timeoutMs: 10_000 });
+        if (fresh.hostName !== hostCheck.hostName || fresh.hostVersion !== hostCheck.hostVersion) {
+          throw new Error('HOST_IDENTITY_CHANGED: host changed before dispatch');
+        }
+      } catch (error) {
+        await recoveryStore.recordTransition(request.jobId, 'FAILED', {
+          details: { dispatchEvidence: 'no-native-command-dispatched', step: 'dispatch-preflight', error: String(error) },
+        });
+        await jobLifecycleHooks.onFailed({ jobId: request.jobId, error: String(error), stage: 'dispatch-preflight' });
+        throw error;
+      }
+
       // Transition lock state to dispatched and record EXECUTING state
       const initialStepLabel = composedIdmlStatBefore ? 'opening-composed-idml' : 'creating-fixture';
       await lock.transitionState('dispatched', { runId, step: initialStepLabel });

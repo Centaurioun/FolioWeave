@@ -1,3 +1,4 @@
+import { validateModalObservation } from './modal-observation.ts';
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
@@ -883,8 +884,8 @@ export async function executeGoalATask02NativeExperiment(
     modalState: boolean;
     documentCount: number;
   };
-  if (hostInfo.modalState) {
-    throw new Error('Refusing experiment: Adobe InDesign is currently in a modal state.');
+  if (validateModalObservation(preflightDispatch.parsedResult).state !== 'clear') {
+    throw new Error('Refusing experiment: a fresh explicit clear InDesign modal state observation is required.');
   }
   if (hostInfo.documentCount !== 0) {
     throw new Error(

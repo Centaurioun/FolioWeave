@@ -1,3 +1,4 @@
+import { validateModalObservation } from './modal-observation.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { link, lstat, mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises';
@@ -472,7 +473,7 @@ export async function reconcileJob(
         timeoutMs: 10_000,
       });
 
-      if (preflight.parsedResult?.ok !== true || !preflight.parsedResult?.host) {
+      if (validateModalObservation(preflight.parsedResult).state !== 'clear' || !preflight.parsedResult?.host) {
         throw new Error('Host preflight response is missing or ambiguous');
       }
       const host = preflight.parsedResult.host as { documentCount?: number; modalState?: boolean; name?: string; version?: string };
@@ -494,7 +495,16 @@ export async function reconcileJob(
             expectedNativeDocumentId: jobRecord.nativeDocId,
             expectedPath: jobRecord.workingInddPath,
           });
-          hostClean = closeReceipt.remainingDocumentCount === 0;
+          if (closeReceipt.remainingDocumentCount !== 0) throw new Error('Host still has open documents');
+          const terminal = await options.runner({
+            runDir: effectiveRunDir ?? path.join(store.storeDirectory, 'temp'),
+            stepName: 'reconcile-terminal-preflight',
+            params: { operation: 'preflight-host' },
+            timeoutMs: 10_000,
+          });
+          const terminalHost = terminal.parsedResult?.host;
+          hostClean = validateModalObservation(terminal.parsedResult).state === 'clear' &&
+            terminalHost?.documentCount === 0 && terminalHost.name === host.name && terminalHost.version === host.version;
           hostObservation = {
             name: host.name, version: host.version, modalState: false,
             initialDocumentCount: count, finalDocumentCount: closeReceipt.remainingDocumentCount,
@@ -658,7 +668,7 @@ export async function releaseReconciledHostLock(
       timeoutMs: 10_000,
     });
     const currentHost = hostCheck.parsedResult?.host as { name?: string; version?: string; modalState?: boolean; documentCount?: number } | undefined;
-    if (hostCheck.parsedResult?.ok !== true || !currentHost || currentHost.modalState !== false ||
+    if (validateModalObservation(hostCheck.parsedResult).state !== 'clear' || !currentHost ||
         currentHost.documentCount !== 0 || currentHost.name !== hostObservation?.name ||
         currentHost.version !== hostObservation?.version) {
       throw new Error('HOST_EVIDENCE_MISMATCH: InDesign is unreachable, dirty, modal, or differs from reconciled host identity');
