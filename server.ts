@@ -85,6 +85,7 @@ import { registerExecutionAuthorityRoutes } from './src/server/execution-authori
 import { ExecutionCoordinator } from './src/server/execution-coordinator.ts';
 import { createCoordinatedNativeWorker } from './src/server/coordinated-native-worker.ts';
 import { materializeExecutionInput } from './src/server/execution-input-materializer.ts';
+import { validateOverflowLayoutBinding } from './packages/idml-core/src/composer/multi-frame.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -1439,6 +1440,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
     planId: z.string().min(1).max(200),
     expectedVersion: z.number().int().positive(),
     operation: EditOperationSchema,
+    // Preserve the producer's JSON bytes because its digest uses JSON.stringify.
+    overflowLayoutJson: z.string().max(800_000).optional(),
   });
   async function resolveExecutionDescriptor(value: unknown) {
     const descriptor = executionDescriptorSchema.parse(value);
@@ -1447,8 +1450,30 @@ export async function createAppServer(options: AppServerOptions = {}) {
       throw new Error('EXECUTION_AUTHORITY_UNSUPPORTED_OPERATION');
     }
     const native = await resolveNativePublishingScope(descriptor.compositionId, operation, descriptor.productionRunId);
-    // The overflow producer needs its independently verified layout binding.
-    if (native.nativeProducer !== 'existing-story-v1') throw new Error('EXECUTION_AUTHORITY_UNSUPPORTED_PRODUCER');
+    let overflowLayout: ReturnType<typeof validateOverflowLayoutBinding>['layout'] | undefined;
+    if (native.nativeProducer === 'overflow-safe-v1') {
+      const binding = native.nativeComposition.producerBinding;
+      const json = descriptor.overflowLayoutJson;
+      if (!binding || !json || crypto.createHash('sha256').update(json, 'utf8').digest('hex') !== binding.overflowLayoutSha256) {
+        throw new Error('EXECUTION_AUTHORITY_OVERFLOW_LAYOUT_MISMATCH');
+      }
+      const validated = validateOverflowLayoutBinding(JSON.parse(json), {
+        expectedStoryId: native.nativeStoryId,
+        expectedSourceTextHash: binding.sourceTextHash,
+        expectedPlanRevision: descriptor.expectedVersion,
+        expectedSourceDocumentSha256: native.nativeComposition.idmlSourceSha256,
+        expectedFrameAssignmentsHash: binding.frameAssignmentsHash,
+      });
+      if (validated.binding.typographyHash !== binding.typographyHash ||
+          canonicalJson(validated.binding.orderedFrameIds) !== canonicalJson(binding.orderedFrameIds) ||
+          validated.layout.totalPagesUsed !== binding.totalPagesUsed ||
+          validated.layout.totalFramesUsed !== binding.totalFramesUsed) {
+        throw new Error('EXECUTION_AUTHORITY_OVERFLOW_BINDING_MISMATCH');
+      }
+      overflowLayout = validated.layout;
+    } else if (descriptor.overflowLayoutJson !== undefined) {
+      throw new Error('EXECUTION_AUTHORITY_UNEXPECTED_OVERFLOW_LAYOUT');
+    }
     const file = repository.getFile(descriptor.fileId);
     if (!file || file.kind !== 'idml' || native.nativeComposition.idmlSourceFileId !== file.fileId ||
         native.nativeComposition.projectId !== file.projectId || native.nativeComposition.planId !== descriptor.planId ||
@@ -1465,7 +1490,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       new Set(snapshot?.archetypes.map(a => a.archetypeId) ?? []), new Set());
     validateStoryTarget({ ...operation, requiresApproval: false }, semanticContext);
     // Persist only JSON data; the same projection is recomputed before dispatch.
-    return { descriptor, scope, operation, native, semanticContext, sourceArtifact };
+    return { descriptor, scope, operation, native, semanticContext, sourceArtifact, overflowLayout };
   }
   function executionProjection(resolved: Awaited<ReturnType<typeof resolveExecutionDescriptor>>) {
     return { productionRunId: resolved.descriptor.productionRunId, descriptor: resolved.descriptor, approvalScope: resolved.scope };
@@ -1493,7 +1518,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
           }
           const admission = authority.getAdmission(execution.runId, execution.actorId, execution.admissionId);
           if (admission.state !== 'reserved') throw new Error('EXECUTION_AUTHORITY_INVALID_STATE');
-          const { descriptor, scope, operation, native, semanticContext } = resolved;
+          const { descriptor, scope, operation, native, semanticContext, overflowLayout } = resolved;
           const article = native.nativeComposition.articles.find(a => a.articleId === operation.sourceArticleId);
           const docx = article && repository.getFileBuffer(article.docxFileId);
           const composed = await artifactStore.read(native.nativeComposition.derivativeArtifactId!);
@@ -1519,6 +1544,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
             targetStoryId: native.nativeStoryId, expectedVersion: descriptor.expectedVersion,
             planVersion: descriptor.expectedVersion, outputScope, pdfExportPreset: native.nativePdfExportPreset,
             nativeAuthorityContract, producer: native.nativeProducer,
+            ...(native.nativeProducerBindingSha256 ? { producerBindingSha256: native.nativeProducerBindingSha256 } : {}),
             approvedAt: new Date(admission.issuedAt).toISOString(), expiresAt: new Date(admission.expiresAt).toISOString(),
           }, approvalHmacKey);
           const admissionClaim: AdmissionClaimBinding = {
@@ -1533,6 +1559,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
             nativePublishScope: { producer: native.nativeProducer, nativeAuthorityContract,
               compositionId: native.nativeCompositionId, sourceDocxSha256: native.nativeSourceDocxSha256,
               composedIdmlSha256: native.nativeComposedIdmlSha256, runId: descriptor.productionRunId,
+              ...(native.nativeProducerBindingSha256 ? { producerBindingSha256: native.nativeProducerBindingSha256 } : {}),
               pdfExportPreset: native.nativePdfExportPreset },
             state: 'job_admitted' as const,
           };
@@ -1541,6 +1568,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
             jobId: admission.jobId, docxPath, composedIdmlPath, targetStoryId: native.nativeStoryId,
             semanticContext, expectedVersion: descriptor.expectedVersion, currentPlanVersion: descriptor.expectedVersion,
             expectedDocumentFingerprint: scope.documentFingerprint, approvedOperationId: operation.operationId,
+            ...(overflowLayout ? { overflowLayout } : {}),
             approval, admissionClaim,
             options: {
               runId: descriptor.productionRunId, workspaceRoot: process.cwd(), pdfExportPreset: native.nativePdfExportPreset,
