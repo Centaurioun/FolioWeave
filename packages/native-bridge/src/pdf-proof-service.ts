@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { access, readFile } from 'node:fs/promises';
+import { access, lstat, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { inflateSync } from 'node:zlib';
@@ -13,8 +13,10 @@ import {
 const execFileAsync = promisify(execFile);
 
 const POPPLER_SEARCH_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'] as const;
+const TRUSTED_POPPLER_PREFIXES = ['/opt/homebrew/', '/usr/local/', '/usr/', '/bin/'] as const;
 const POPPLER_TIMEOUT_MS = 10_000;
 const POPPLER_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+const AUTHENTICATED_POPPLER_BRAND: unique symbol = Symbol('folioweave.authenticatedPopplerExtraction');
 
 export type HonestProofClassification = 'native-produced-unreviewed';
 export type PdfTextStatus = 'PDF_TEXT_VERIFIED' | 'PDF_TEXT_UNVERIFIED';
@@ -78,6 +80,7 @@ export interface PdfInspectionSummary {
   readonly normalizationContract: typeof PDF_EXTRACTION_NORMALIZATION_CONTRACT;
   readonly extractorTrust: PdfExtractorTrust;
   readonly pdfTextStatus: PdfTextStatus;
+  readonly orderedCoveragePassed: boolean;
   readonly textCoverageVerified: boolean;
   readonly perBlockPageIndices: readonly (readonly number[])[];
   readonly perPageBlockIndices: readonly (readonly number[])[];
@@ -106,6 +109,8 @@ export interface NativePdfProofRequest {
   readonly minPageCount?: number;
   readonly expectedTextParagraphs?: readonly string[];
   readonly pdfInspector?: PdfFileInspector;
+  readonly popplerSearchDirs?: readonly string[];
+  readonly prohibitCustomInspector?: boolean;
   readonly allowDiagnosticFallback?: boolean;
   readonly requireFullCapabilityExtractor?: boolean;
   readonly rejectUnexpectedText?: boolean;
@@ -160,12 +165,24 @@ export class PdfProofExportError extends Error {
 async function resolvePopplerBinary(
   binaryName: string,
   searchDirs: readonly string[] = POPPLER_SEARCH_DIRS,
+  requireTrustedPrefix = true,
 ): Promise<string | null> {
   for (const dir of searchDirs) {
     const candidate = path.join(dir, binaryName);
     try {
       await access(candidate, fsConstants.X_OK);
-      return candidate;
+      const canonical = await realpath(candidate);
+      const st = await lstat(canonical);
+      if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o002) !== 0) {
+        continue;
+      }
+      if (
+        requireTrustedPrefix &&
+        !TRUSTED_POPPLER_PREFIXES.some((prefix) => canonical.startsWith(prefix))
+      ) {
+        continue;
+      }
+      return canonical;
     } catch {
       // Try next directory
     }
@@ -793,10 +810,11 @@ export async function inspectExportedPdfFile(
   pdfPath: string,
   options?: InspectExportedPdfOptions,
 ): Promise<PdfInspectionRawResult> {
+  const usingDefaultTrustedSearchDirs = options?.searchDirs === undefined;
   const searchDirs = options?.searchDirs ?? POPPLER_SEARCH_DIRS;
   const allowDiagnosticFallback = options?.allowDiagnosticFallback ?? false;
-  const pdfinfoBin = await resolvePopplerBinary('pdfinfo', searchDirs);
-  const pdftotextBin = await resolvePopplerBinary('pdftotext', searchDirs);
+  const pdfinfoBin = await resolvePopplerBinary('pdfinfo', searchDirs, usingDefaultTrustedSearchDirs);
+  const pdftotextBin = await resolvePopplerBinary('pdftotext', searchDirs, usingDefaultTrustedSearchDirs);
 
   if (pdfinfoBin && pdftotextBin) {
     let infoStdout = '';
@@ -857,11 +875,20 @@ export async function inspectExportedPdfFile(
       pagesText.push('');
     }
 
-    return {
+    const result: PdfInspectionRawResult = {
       pageCount,
       pagesText,
       extractionMethod: 'poppler-pdfinfo-pdftotext',
     };
+    if (usingDefaultTrustedSearchDirs) {
+      Object.defineProperty(result, AUTHENTICATED_POPPLER_BRAND, {
+        value: true,
+        enumerable: false,
+        configurable: false,
+        writable: false,
+      });
+    }
+    return result;
   }
 
   if (!allowDiagnosticFallback) {
@@ -875,9 +902,145 @@ export async function inspectExportedPdfFile(
   return inspectPdfPureNode(bytes);
 }
 
+export function assertLivePdfQualificationAcceptance(
+  receipt: NativePdfProofReceipt,
+  expectedTextParagraphs: readonly string[],
+): void {
+  if (!receipt || receipt.ok !== true || receipt.proofClassification !== 'native-produced-unreviewed') {
+    throw new PdfProofExportError(
+      'PDF_QUALIFICATION_UNVERIFIED',
+      'Live PDF qualification requires a valid receipt with proofClassification === "native-produced-unreviewed".',
+    );
+  }
+
+  const inspection = receipt.pdfInspection;
+  if (!inspection) {
+    throw new PdfProofExportError(
+      'PDF_QUALIFICATION_UNVERIFIED',
+      'Live PDF qualification requires a populated pdfInspection summary.',
+    );
+  }
+
+  if (
+    receipt.extractorTrust !== 'full-capability-poppler' ||
+    inspection.extractorTrust !== 'full-capability-poppler'
+  ) {
+    throw new PdfProofExportError(
+      'PDF_QUALIFICATION_UNVERIFIED',
+      `Live PDF qualification requires extractorTrust === "full-capability-poppler" (got receipt=${String(receipt.extractorTrust)}, inspection=${String(inspection.extractorTrust)}).`,
+    );
+  }
+
+  if (
+    receipt.pdfTextStatus !== 'PDF_TEXT_VERIFIED' ||
+    inspection.pdfTextStatus !== 'PDF_TEXT_VERIFIED'
+  ) {
+    throw new PdfProofExportError(
+      'PDF_QUALIFICATION_UNVERIFIED',
+      `Live PDF qualification requires pdfTextStatus === "PDF_TEXT_VERIFIED" (got receipt=${String(receipt.pdfTextStatus)}, inspection=${String(inspection.pdfTextStatus)}).`,
+    );
+  }
+
+  if (inspection.textCoverageVerified !== true || inspection.orderedCoveragePassed !== true) {
+    throw new PdfProofExportError(
+      'PDF_QUALIFICATION_UNVERIFIED',
+      `Live PDF qualification requires textCoverageVerified === true and orderedCoveragePassed === true (got textCoverageVerified=${String(inspection.textCoverageVerified)}, orderedCoveragePassed=${String(inspection.orderedCoveragePassed)}).`,
+    );
+  }
+
+  if (
+    expectedTextParagraphs.length === 0 ||
+    inspection.perBlockPageIndices.length !== expectedTextParagraphs.length
+  ) {
+    throw new PdfProofExportError(
+      'PDF_QUALIFICATION_UNVERIFIED',
+      `Live PDF qualification requires non-empty expectedTextParagraphs matching perBlockPageIndices length (expected=${expectedTextParagraphs.length}, actual=${inspection.perBlockPageIndices.length}).`,
+    );
+  }
+
+  for (let i = 0; i < inspection.perBlockPageIndices.length; i += 1) {
+    const blockPages = inspection.perBlockPageIndices[i];
+    if (!Array.isArray(blockPages) || blockPages.length === 0) {
+      throw new PdfProofExportError(
+        'PDF_QUALIFICATION_UNVERIFIED',
+        `Block ${i} is not mapped to any PDF page in perBlockPageIndices.`,
+      );
+    }
+    for (let k = 0; k < blockPages.length; k += 1) {
+      const pageIdx = blockPages[k]!;
+      if (!Number.isSafeInteger(pageIdx) || pageIdx < 0 || pageIdx >= inspection.pageCount) {
+        throw new PdfProofExportError(
+          'PDF_QUALIFICATION_UNVERIFIED',
+          `Block ${i} contains out-of-range page index ${String(pageIdx)} (pageCount=${inspection.pageCount}).`,
+        );
+      }
+      if (k > 0 && pageIdx < blockPages[k - 1]!) {
+        throw new PdfProofExportError(
+          'PDF_QUALIFICATION_UNVERIFIED',
+          `Block ${i} has non-monotonic page span [${blockPages.join(', ')}].`,
+        );
+      }
+    }
+    if (i > 0) {
+      const prevPages = inspection.perBlockPageIndices[i - 1]!;
+      const prevLastPage = prevPages[prevPages.length - 1]!;
+      if (blockPages[0]! < prevLastPage) {
+        throw new PdfProofExportError(
+          'PDF_QUALIFICATION_UNVERIFIED',
+          `Block ${i} starts on page ${blockPages[0]!} before previous block ${i - 1} ended on page ${prevLastPage}.`,
+        );
+      }
+    }
+  }
+
+  if (
+    inspection.missingParagraphIndices.length !== 0 ||
+    inspection.reorderedParagraphIndices.length !== 0 ||
+    inspection.duplicatedParagraphIndices.length !== 0 ||
+    inspection.unexpectedTextSegments.length !== 0 ||
+    inspection.ambiguousMatches.length !== 0
+  ) {
+    throw new PdfProofExportError(
+      'PDF_QUALIFICATION_UNVERIFIED',
+      'Live PDF qualification requires zero missing, reordered, duplicated, unexpected, or ambiguous text coverage findings.',
+    );
+  }
+
+  const preflight = receipt.preflightSummary;
+  if (
+    preflight.hasOverset !== false ||
+    preflight.oversetStoryIds.length !== 0 ||
+    preflight.oversetFrameIds.length !== 0 ||
+    preflight.hasMissingFonts !== false ||
+    preflight.missingFonts.length !== 0 ||
+    preflight.unmeasurableOversetStoryIds.length !== 0 ||
+    preflight.unmeasurableOversetFrameIds.length !== 0
+  ) {
+    throw new PdfProofExportError(
+      'PDF_QUALIFICATION_UNVERIFIED',
+      'Live PDF qualification requires zero overset, zero missing fonts, and zero unmeasurable overset stories/frames.',
+    );
+  }
+}
+
 export async function exportNativePdfProof(
   request: NativePdfProofRequest,
 ): Promise<NativePdfProofReceipt> {
+  if (request.prohibitCustomInspector === true) {
+    if (request.pdfInspector !== undefined || request.popplerSearchDirs !== undefined) {
+      throw new PdfProofExportError(
+        'PDF_INSPECTOR_INJECTION_FORBIDDEN',
+        'Custom PDF inspector or custom Poppler search directory injection is forbidden in live qualification mode.',
+      );
+    }
+    if (request.allowDiagnosticFallback === true) {
+      throw new PdfProofExportError(
+        'PDF_FALLBACK_DISALLOWED_FOR_QUALIFICATION',
+        'Diagnostic pure-Node PDF fallback is forbidden when prohibitCustomInspector is true.',
+      );
+    }
+  }
+
   const preset = request.pdfExportPreset ?? '[High Quality Print]';
 
   // 1. Dispatch export-pdf-proof to InDesign host
@@ -945,12 +1108,15 @@ export async function exportNativePdfProof(
   const shouldInspectPdf =
     request.minPageCount !== undefined ||
     request.expectedTextParagraphs !== undefined ||
-    request.pdfInspector !== undefined;
+    request.pdfInspector !== undefined ||
+    request.popplerSearchDirs !== undefined;
 
   const allowDiagnosticFallback = request.allowDiagnosticFallback ?? false;
   const requireFullCapabilityExtractor =
     request.requireFullCapabilityExtractor ??
-    (request.minPageCount !== undefined || request.expectedTextParagraphs !== undefined);
+    (request.minPageCount !== undefined ||
+      request.expectedTextParagraphs !== undefined ||
+      request.prohibitCustomInspector === true);
 
   let pdfInspection: PdfInspectionSummary | undefined;
   let extractorTrust: PdfExtractorTrust | undefined;
@@ -962,7 +1128,10 @@ export async function exportNativePdfProof(
     try {
       inspected = request.pdfInspector
         ? await request.pdfInspector(pdfStat.canonicalPath)
-        : await inspectExportedPdfFile(pdfStat.canonicalPath, { allowDiagnosticFallback });
+        : await inspectExportedPdfFile(pdfStat.canonicalPath, {
+            allowDiagnosticFallback,
+            ...(request.popplerSearchDirs !== undefined ? { searchDirs: request.popplerSearchDirs } : {}),
+          });
     } catch (error) {
       if (error instanceof PdfProofExportError) {
         throw error;
@@ -984,14 +1153,16 @@ export async function exportNativePdfProof(
       );
     }
 
-    extractorTrust =
-      inspected.extractionMethod === 'node-pdf-structural-fallback'
+    const isAuthenticatedPoppler =
+      request.pdfInspector === undefined &&
+      request.popplerSearchDirs === undefined &&
+      Boolean((inspected as unknown as Record<symbol, unknown>)[AUTHENTICATED_POPPLER_BRAND] === true);
+
+    extractorTrust = isAuthenticatedPoppler
+      ? 'full-capability-poppler'
+      : inspected.extractionMethod === 'node-pdf-structural-fallback'
         ? 'diagnostic-node-fallback'
-        : request.pdfInspector
-          ? 'custom-pdf-inspector'
-          : inspected.extractionMethod === 'poppler-pdfinfo-pdftotext'
-            ? 'full-capability-poppler'
-            : 'custom-pdf-inspector';
+        : 'custom-pdf-inspector';
 
     const perPageCharCounts = inspected.pagesText.map((pageText) => pageText.replace(/\s+/g, '').length);
     const nonEmptyPageCount = perPageCharCounts.filter((count) => count > 0).length;
@@ -1010,14 +1181,23 @@ export async function exportNativePdfProof(
     }
 
     let coverageResult: PdfTextCoverageResult | undefined;
+    let orderedCoveragePassed = false;
     if (request.expectedTextParagraphs !== undefined) {
       coverageResult = verifyOrderedPdfTextCoverage({
         pagesText: inspected.pagesText,
         expectedTextParagraphs: request.expectedTextParagraphs,
         rejectUnexpectedText: request.rejectUnexpectedText,
       });
-      pdfTextStatus = 'PDF_TEXT_VERIFIED';
+      orderedCoveragePassed = true;
+      if (extractorTrust === 'full-capability-poppler') {
+        pdfTextStatus = 'PDF_TEXT_VERIFIED';
+      }
     }
+
+    const textCoverageVerified =
+      orderedCoveragePassed &&
+      extractorTrust === 'full-capability-poppler' &&
+      pdfTextStatus === 'PDF_TEXT_VERIFIED';
 
     pdfInspection = {
       pageCount: inspected.pageCount,
@@ -1027,7 +1207,8 @@ export async function exportNativePdfProof(
       normalizationContract: PDF_EXTRACTION_NORMALIZATION_CONTRACT,
       extractorTrust,
       pdfTextStatus,
-      textCoverageVerified: pdfTextStatus === 'PDF_TEXT_VERIFIED',
+      orderedCoveragePassed,
+      textCoverageVerified,
       perBlockPageIndices: coverageResult?.perBlockPageIndices ?? [],
       perPageBlockIndices: coverageResult?.perPageBlockIndices ?? inspected.pagesText.map(() => []),
       missingParagraphIndices: coverageResult?.missingParagraphIndices ?? [],

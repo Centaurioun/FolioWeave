@@ -34,13 +34,16 @@ import {
   executeNativePublishingPipeline,
   type AdmissionClaimBinding,
   type NativePublishingApproval,
+  type NativePublishingEngineReceipt,
 } from '../packages/native-bridge/src/native-publishing-engine.ts';
 import {
+  assertLivePdfQualificationAcceptance,
   exportNativePdfProof,
   inspectExportedPdfFile,
   PDF_EXTRACTION_NORMALIZATION_CONTRACT,
   PdfProofExportError,
   verifyOrderedPdfTextCoverage,
+  type NativePdfProofReceipt,
   type PdfFileInspector,
 } from '../packages/native-bridge/src/pdf-proof-service.ts';
 import { DurableRecoveryStore } from '../packages/native-bridge/src/recovery-engine.ts';
@@ -122,6 +125,51 @@ async function createPipelineStoresHelpers(h: {
       authorizedOutputRoot: path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing'),
     }),
     jobLifecycleHooks: createDurableJobLifecycleHooks(jobStore),
+  };
+}
+
+function toNativePdfProofReceipt(engineReceipt: NativePublishingEngineReceipt): NativePdfProofReceipt {
+  const p = engineReceipt.pdfProof;
+  const rawPf = p.preflightSummary as Record<string, unknown>;
+  return {
+    ok: true,
+    pdfPath: p.path,
+    pdfSha256: p.sha256,
+    pdfSizeBytes: p.sizeBytes,
+    pdfInode: 1,
+    pdfDevice: 1,
+    ...(p.pageCount !== undefined ? { pageCount: p.pageCount } : {}),
+    pdfTextStatus: p.pdfTextStatus ?? 'PDF_TEXT_UNVERIFIED',
+    ...(p.extractorTrust !== undefined ? { extractorTrust: p.extractorTrust } : {}),
+    ...(p.pdfInspection !== undefined ? { pdfInspection: p.pdfInspection } : {}),
+    proofClassification: p.classification,
+    pdfExportPreset: p.exportPreset,
+    preflightSummary: {
+      hasOverset: Boolean(rawPf.hasOverset),
+      oversetStoryIds: Array.isArray(rawPf.oversetStoryIds) ? rawPf.oversetStoryIds.map(String) : [],
+      oversetFrameIds: Array.isArray(rawPf.oversetFrameIds) ? rawPf.oversetFrameIds.map(String) : [],
+      unmeasurableOversetStoryIds: Array.isArray(rawPf.unmeasurableOversetStoryIds)
+        ? rawPf.unmeasurableOversetStoryIds.map(String)
+        : [],
+      unmeasurableOversetFrameIds: Array.isArray(rawPf.unmeasurableOversetFrameIds)
+        ? rawPf.unmeasurableOversetFrameIds.map(String)
+        : [],
+      hasMissingFonts: Boolean(rawPf.hasMissingFonts),
+      missingFonts: Array.isArray(rawPf.missingFonts) ? rawPf.missingFonts.map(String) : [],
+    },
+    provenance: {
+      jobId: engineReceipt.jobId,
+      hostVersion: `${engineReceipt.host.name} ${engineReceipt.host.version}`,
+      sourceSha256: engineReceipt.sourceDocx.sha256,
+      derivativeSha256: engineReceipt.derivativeIndd.sha256,
+      pdfSha256: p.sha256,
+      exportPreset: p.exportPreset,
+      proofClassification: p.classification,
+      timestamp: engineReceipt.capturedAt,
+      receiptDigest: engineReceipt.provenanceDigest,
+    },
+    durationMs: engineReceipt.timingsMs.pdfExportMs,
+    capturedAt: engineReceipt.capturedAt,
   };
 }
 
@@ -647,6 +695,7 @@ test('R13 M5 Test 2: Full 12-step Ruling 13 workflow via HTTP admission -> CLI -
         runner: spyRunner,
         admissionClaimVerifier: stores.admissionClaimVerifier,
         jobLifecycleHooks: stores.jobLifecycleHooks,
+        composedVerificationMode: 'synthetic-harness',
         pdfInspector: createCiPopplerEquivalentInspector(),
         durableLockOptions: { hostIdentity: PILOT_REQUIRED_INDESIGN_HOST_IDENTITY },
       },
@@ -725,9 +774,9 @@ test('R13 M5 Test 2: Full 12-step Ruling 13 workflow via HTTP admission -> CLI -
   assert.equal(qual.postReopenTypography.zeroMissingFontsVerified, true);
   assert.deepEqual(qual.postReopenTypography.verifiedFontFamilies, ['Georgia', 'Arial']);
 
-  // PDF proof >= 2 pages (3 pages) with ordered page-aware text coverage (R14-01 & R14-02)
+  // PDF proof >= 2 pages (3 pages) with ordered page-aware text coverage & R15 trust boundary
+  const expectedParagraphs = h.pair.blocks.map((b) => b.text);
   assert.equal(receipt.pdfProof.classification, 'native-produced-unreviewed');
-  assert.equal(receipt.pdfProof.pdfTextStatus, 'PDF_TEXT_VERIFIED');
   assert.notEqual(receipt.pdfProof.extractorTrust, 'diagnostic-node-fallback');
   assert.equal(receipt.pdfProof.pageCount, 3);
   assert.equal(qual.pdfPageCount, 3);
@@ -735,10 +784,29 @@ test('R13 M5 Test 2: Full 12-step Ruling 13 workflow via HTTP admission -> CLI -
   assert.equal(receipt.pdfProof.preflightSummary.hasMissingFonts, false);
   assert.ok(receipt.pdfProof.pdfInspection);
   assert.equal(receipt.pdfProof.pdfInspection.normalizationContract, PDF_EXTRACTION_NORMALIZATION_CONTRACT);
-  assert.equal(receipt.pdfProof.pdfInspection.pdfTextStatus, 'PDF_TEXT_VERIFIED');
   assert.equal(receipt.pdfProof.pdfInspection.pageCount, 3);
   assert.equal(receipt.pdfProof.pdfInspection.nonEmptyPageCount, 3);
-  assert.equal(receipt.pdfProof.pdfInspection.textCoverageVerified, true);
+  assert.equal(receipt.pdfProof.pdfInspection.orderedCoveragePassed, true);
+  if (popplerInstalled) {
+    assert.equal(receipt.pdfProof.extractorTrust, 'full-capability-poppler');
+    assert.equal(receipt.pdfProof.pdfTextStatus, 'PDF_TEXT_VERIFIED');
+    assert.equal(receipt.pdfProof.pdfInspection.pdfTextStatus, 'PDF_TEXT_VERIFIED');
+    assert.equal(receipt.pdfProof.pdfInspection.textCoverageVerified, true);
+    assert.equal(qual.qualificationEvidenceMode, 'live-poppler-verified');
+    assert.equal(qual.liveQualificationAccepted, true);
+    assertLivePdfQualificationAcceptance(toNativePdfProofReceipt(receipt), expectedParagraphs);
+  } else {
+    assert.equal(receipt.pdfProof.extractorTrust, 'custom-pdf-inspector');
+    assert.equal(receipt.pdfProof.pdfTextStatus, 'PDF_TEXT_UNVERIFIED');
+    assert.equal(receipt.pdfProof.pdfInspection.pdfTextStatus, 'PDF_TEXT_UNVERIFIED');
+    assert.equal(receipt.pdfProof.pdfInspection.textCoverageVerified, false);
+    assert.equal(qual.qualificationEvidenceMode, 'synthetic-harness-non-qualification');
+    assert.equal(qual.liveQualificationAccepted, false);
+    assert.throws(
+      () => assertLivePdfQualificationAcceptance(toNativePdfProofReceipt(receipt), expectedParagraphs),
+      (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_QUALIFICATION_UNVERIFIED',
+    );
+  }
   assert.deepEqual(receipt.pdfProof.pdfInspection.missingParagraphIndices, []);
   assert.deepEqual(receipt.pdfProof.pdfInspection.reorderedParagraphIndices, []);
   assert.deepEqual(receipt.pdfProof.pdfInspection.duplicatedParagraphIndices, []);
@@ -749,7 +817,7 @@ test('R13 M5 Test 2: Full 12-step Ruling 13 workflow via HTTP admission -> CLI -
   assert.equal(receipt.pdfProof.pdfInspection.perPageBlockIndices.length, 3);
   assert.ok(receipt.pdfProof.pdfInspection.perPageBlockIndices.every((blocks) => blocks.length >= 1));
 
-  // R14-02: omitting Poppler without allowDiagnosticFallback fails closed; explicit diagnostic fallback works ONLY as diagnostic-node-fallback
+  // R14-02 & R15-02: omitting Poppler without allowDiagnosticFallback fails closed; explicit diagnostic fallback remains PDF_TEXT_UNVERIFIED
   await assert.rejects(
     () => inspectExportedPdfFile(receipt.pdfProof.path, { searchDirs: [] }),
     (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_EXTRACTOR_UNAVAILABLE',
@@ -803,14 +871,14 @@ test('R13 M5 Test 2: Full 12-step Ruling 13 workflow via HTTP admission -> CLI -
         sourceSha256: h.docxSha256,
         derivativeSha256: receipt.derivativeIndd.sha256,
         minPageCount: 2,
-        expectedTextParagraphs: h.pair.blocks.map((b) => b.text),
+        expectedTextParagraphs: expectedParagraphs,
         runner: stubPdfRunner,
         pdfInspector: (pdfPath) => inspectExportedPdfFile(pdfPath, { searchDirs: [], allowDiagnosticFallback: true }),
       }),
     (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_FALLBACK_DISALLOWED_FOR_QUALIFICATION',
   );
 
-  // Explicit allowDiagnosticFallback: true succeeds ONLY as 'diagnostic-node-fallback' with 20/20 ordered coverage
+  // Explicit allowDiagnosticFallback: true succeeds ONLY as 'diagnostic-node-fallback' with PDF_TEXT_UNVERIFIED & orderedCoveragePassed: true
   const pureNodePdfProofRes = await exportNativePdfProof({
     runDir: receipt.runDir,
     targetDocument: {
@@ -824,20 +892,25 @@ test('R13 M5 Test 2: Full 12-step Ruling 13 workflow via HTTP admission -> CLI -
     derivativeSha256: receipt.derivativeIndd.sha256,
     minPageCount: 2,
     allowDiagnosticFallback: true,
-    expectedTextParagraphs: h.pair.blocks.map((b) => b.text),
+    expectedTextParagraphs: expectedParagraphs,
     runner: stubPdfRunner,
     pdfInspector: (pdfPath) => inspectExportedPdfFile(pdfPath, { searchDirs: [], allowDiagnosticFallback: true }),
   });
   assert.equal(pureNodePdfProofRes.extractorTrust, 'diagnostic-node-fallback');
-  assert.equal(pureNodePdfProofRes.pdfTextStatus, 'PDF_TEXT_VERIFIED');
+  assert.equal(pureNodePdfProofRes.pdfTextStatus, 'PDF_TEXT_UNVERIFIED');
   assert.equal(pureNodePdfProofRes.proofClassification, 'native-produced-unreviewed');
   assert.equal(pureNodePdfProofRes.pdfInspection?.extractionMethod, 'node-pdf-structural-fallback');
   assert.equal(pureNodePdfProofRes.pdfInspection?.pageCount, 3);
   assert.equal(pureNodePdfProofRes.pdfInspection?.nonEmptyPageCount, 3);
-  assert.equal(pureNodePdfProofRes.pdfInspection?.textCoverageVerified, true);
+  assert.equal(pureNodePdfProofRes.pdfInspection?.orderedCoveragePassed, true);
+  assert.equal(pureNodePdfProofRes.pdfInspection?.textCoverageVerified, false);
   assert.deepEqual(pureNodePdfProofRes.pdfInspection?.missingParagraphIndices, []);
+  assert.throws(
+    () => assertLivePdfQualificationAcceptance(pureNodePdfProofRes, expectedParagraphs),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_QUALIFICATION_UNVERIFIED',
+  );
 
-  // Also verify custom pdfInspector path
+  // Also verify custom pdfInspector path: orderedCoveragePassed === true, but pdfTextStatus === PDF_TEXT_UNVERIFIED & textCoverageVerified === false
   const customInspectorRes = await exportNativePdfProof({
     runDir: receipt.runDir,
     targetDocument: {
@@ -850,7 +923,7 @@ test('R13 M5 Test 2: Full 12-step Ruling 13 workflow via HTTP admission -> CLI -
     sourceSha256: h.docxSha256,
     derivativeSha256: receipt.derivativeIndd.sha256,
     minPageCount: 2,
-    expectedTextParagraphs: h.pair.blocks.map((b) => b.text),
+    expectedTextParagraphs: expectedParagraphs,
     runner: async (input) => {
       const target = String(input.params.destinationPath);
       await writeFile(target, await readFile(receipt.pdfProof.path));
@@ -881,8 +954,15 @@ test('R13 M5 Test 2: Full 12-step Ruling 13 workflow via HTTP admission -> CLI -
       extractionMethod: 'custom-test-inspector',
     }),
   });
+  assert.equal(customInspectorRes.extractorTrust, 'custom-pdf-inspector');
+  assert.equal(customInspectorRes.pdfTextStatus, 'PDF_TEXT_UNVERIFIED');
   assert.equal(customInspectorRes.pdfInspection?.extractionMethod, 'custom-test-inspector');
-  assert.equal(customInspectorRes.pdfInspection?.textCoverageVerified, true);
+  assert.equal(customInspectorRes.pdfInspection?.orderedCoveragePassed, true);
+  assert.equal(customInspectorRes.pdfInspection?.textCoverageVerified, false);
+  assert.throws(
+    () => assertLivePdfQualificationAcceptance(customInspectorRes, expectedParagraphs),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_QUALIFICATION_UNVERIFIED',
+  );
 
   // Durable job succeeded, host lock cleanly released, replay refused
   const freshJobs = new NativeJobStore(h.jobStoreRoot);
@@ -1216,6 +1296,7 @@ test('R13 M5 Adversarial: PDF < 2 pages (PDF_INSUFFICIENT_PAGES) and missing PDF
             runner: h1.host.runDispatch,
             admissionClaimVerifier: stores1.admissionClaimVerifier,
             jobLifecycleHooks: stores1.jobLifecycleHooks,
+            composedVerificationMode: 'synthetic-harness',
             pdfInspector: ciInspector,
           },
         }),
@@ -1272,6 +1353,7 @@ test('R13 M5 Adversarial: PDF < 2 pages (PDF_INSUFFICIENT_PAGES) and missing PDF
             runner: h2.host.runDispatch,
             admissionClaimVerifier: stores2.admissionClaimVerifier,
             jobLifecycleHooks: stores2.jobLifecycleHooks,
+            composedVerificationMode: 'synthetic-harness',
             pdfInspector: ciInspector,
           },
         }),
@@ -1567,6 +1649,7 @@ test('R13 M5 Regression (P3): runNativePublishingCli --composed-idml derives sty
         runner: h.host.runDispatch,
         admissionClaimVerifier: stores.admissionClaimVerifier,
         jobLifecycleHooks: stores.jobLifecycleHooks,
+        composedVerificationMode: 'synthetic-harness',
         pdfInspector: createCiPopplerEquivalentInspector(),
         durableLockOptions: { hostIdentity: PILOT_REQUIRED_INDESIGN_HOST_IDENTITY },
       },
@@ -2079,4 +2162,597 @@ test('R14-04: unmeasurable story/frame overset, containerFrameOrderMismatch, and
       (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_OVERSET_UNMEASURABLE',
     );
   }
+});
+
+// =============================================================================
+// Ruling 15 Final PDF Evidence Trust Boundary Tests (Cases 1 .. 5)
+// =============================================================================
+
+test('R15 Case 1: forged custom inspector or untrusted popplerSearchDirs claiming Poppler identity is rejected for live qualification', async (t) => {
+  const h = await setupR13QualificationHarness(t);
+  const expectedParagraphs = h.pair.blocks.map((b) => b.text);
+  const forgedPopplerInspector: PdfFileInspector = async () => ({
+    pageCount: 3,
+    pagesText: [
+      expectedParagraphs.slice(0, 7).join('\n'),
+      expectedParagraphs.slice(7, 14).join('\n'),
+      expectedParagraphs.slice(14).join('\n'),
+    ],
+    extractionMethod: 'poppler-pdfinfo-pdftotext',
+  });
+
+  // 1a. Default 'live-qualification' in executeNativePublishingPipeline rejects forged pdfInspector pre-dispatch (0 dispatches, 0 .local dirs)
+  const runId = 'r15-case1-forged-live';
+  const scope = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', runId);
+  const adm = await h.admitViaHttp('op-r15-case1', 'idem-r15-case1', scope);
+  const stores = await createPipelineStoresHelpers(h);
+  const liveDispatches: string[] = [];
+
+  await assert.rejects(
+    () =>
+      executeNativePublishingPipeline({
+        jobId: adm.job.jobId,
+        docxPath: h.docxPath,
+        composedIdmlPath: h.composedIdmlPath,
+        overflowLayout: h.pair.overflowLayout,
+        targetStoryId: h.targetStory.storyId,
+        semanticContext: h.semanticContext,
+        expectedVersion: h.confirmedPlan.version,
+        currentPlanVersion: h.confirmedPlan.version,
+        approvedOperationId: adm.signingApproval.operationId,
+        approval: adm.signingApproval,
+        admissionClaim: adm.claimBinding,
+        options: {
+          workspaceRoot: h.workspaceRoot,
+          runId,
+          runner: async (input) => {
+            liveDispatches.push(input.stepName);
+            return h.host.runDispatch(input);
+          },
+          admissionClaimVerifier: stores.admissionClaimVerifier,
+          jobLifecycleHooks: stores.jobLifecycleHooks,
+          pdfInspector: forgedPopplerInspector,
+        },
+      }),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_INSPECTOR_INJECTION_FORBIDDEN',
+  );
+  assert.equal(liveDispatches.length, 0);
+  assert.deepEqual(await readdir(h.workspaceRoot), [], 'zero .local directories created when forged inspector rejected pre-dispatch');
+
+  // 1b. exportNativePdfProof({ prohibitCustomInspector: true }) rejects forged pdfInspector pre-dispatch (0 runner dispatches)
+  const tmpRunDir = path.join(h.root, 'r15-case1-pdf');
+  await mkdir(tmpRunDir, { recursive: true, mode: 0o700 });
+  let runnerCalls = 0;
+  const stubPdfRunner = async (input: { params: Record<string, unknown> }) => {
+    runnerCalls += 1;
+    await writeFile(
+      String(input.params.destinationPath),
+      '%PDF-1.4\n1 0 obj\n<< /Type /Page >>\nendobj\n2 0 obj\n<< /Type /Page >>\nendobj\n3 0 obj\n<< /Type /Page >>\nendobj\n%%EOF',
+      'utf8',
+    );
+    return {
+      stdout: '',
+      resultJson: '{}',
+      parsedResult: {
+        ok: true,
+        operation: 'export-pdf-proof',
+        pageCount: 3,
+        spreadCount: 3,
+        preflightSummary: {
+          hasOverset: false,
+          oversetStoryIds: [],
+          oversetFrameIds: [],
+          unmeasurableOversetStoryIds: [],
+          unmeasurableOversetFrameIds: [],
+          hasMissingFonts: false,
+          missingFonts: [],
+        },
+      },
+      durationMs: 1,
+      paramsPath: '',
+      resultPath: '',
+      bootstrapPath: '',
+      heartbeatPath: '',
+    };
+  };
+
+  await assert.rejects(
+    () =>
+      exportNativePdfProof({
+        runDir: tmpRunDir,
+        targetDocument: { nativeDocumentId: 301, filePath: path.join(tmpRunDir, 'doc.indd') },
+        destinationPdfPath: path.join(tmpRunDir, 'forged-prohibited.pdf'),
+        allowedFolder: tmpRunDir,
+        jobId: 'job-r15-case1-prohibited',
+        sourceSha256: 'a'.repeat(64),
+        derivativeSha256: 'b'.repeat(64),
+        prohibitCustomInspector: true,
+        minPageCount: 2,
+        expectedTextParagraphs: expectedParagraphs,
+        pdfInspector: forgedPopplerInspector,
+        runner: stubPdfRunner,
+      }),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_INSPECTOR_INJECTION_FORBIDDEN',
+  );
+  assert.equal(runnerCalls, 0);
+
+  // 1c. Same forged pdfInspector with prohibitCustomInspector: false NEVER gets 'full-capability-poppler' or 'PDF_TEXT_VERIFIED'
+  const unverifiedForgedReceipt = await exportNativePdfProof({
+    runDir: tmpRunDir,
+    targetDocument: { nativeDocumentId: 301, filePath: path.join(tmpRunDir, 'doc.indd') },
+    destinationPdfPath: path.join(tmpRunDir, 'forged-permitted-nonqual.pdf'),
+    allowedFolder: tmpRunDir,
+    jobId: 'job-r15-case1-nonqual',
+    sourceSha256: 'a'.repeat(64),
+    derivativeSha256: 'b'.repeat(64),
+    prohibitCustomInspector: false,
+    minPageCount: 2,
+    expectedTextParagraphs: expectedParagraphs,
+    pdfInspector: forgedPopplerInspector,
+    runner: stubPdfRunner,
+  });
+  assert.equal(unverifiedForgedReceipt.extractorTrust, 'custom-pdf-inspector');
+  assert.equal(unverifiedForgedReceipt.pdfTextStatus, 'PDF_TEXT_UNVERIFIED');
+  assert.equal(unverifiedForgedReceipt.pdfInspection?.extractorTrust, 'custom-pdf-inspector');
+  assert.equal(unverifiedForgedReceipt.pdfInspection?.pdfTextStatus, 'PDF_TEXT_UNVERIFIED');
+  assert.equal(unverifiedForgedReceipt.pdfInspection?.orderedCoveragePassed, true);
+  assert.equal(unverifiedForgedReceipt.pdfInspection?.textCoverageVerified, false);
+  assert.throws(
+    () => assertLivePdfQualificationAcceptance(unverifiedForgedReceipt, expectedParagraphs),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_QUALIFICATION_UNVERIFIED',
+  );
+
+  // 1d. Custom popplerSearchDirs pointing to fake pdfinfo/pdftotext binaries exiting 0 ALSO withholds AUTHENTICATED_POPPLER_BRAND
+  const fakeBinDir = path.join(h.root, 'fake-poppler-ok');
+  await mkdir(fakeBinDir, { recursive: true, mode: 0o700 });
+  const fakePagesTxtPath = path.join(h.root, 'fake-pages.txt');
+  await writeFile(
+    fakePagesTxtPath,
+    [
+      expectedParagraphs.slice(0, 7).join('\n'),
+      expectedParagraphs.slice(7, 14).join('\n'),
+      expectedParagraphs.slice(14).join('\n'),
+    ].join('\f'),
+    'utf8',
+  );
+  const fakePdfInfo = path.join(fakeBinDir, 'pdfinfo');
+  const fakePdfToText = path.join(fakeBinDir, 'pdftotext');
+  await writeFile(fakePdfInfo, '#!/bin/sh\necho "Pages:          3"\nexit 0\n', 'utf8');
+  await writeFile(fakePdfToText, `#!/bin/sh\ncat "${fakePagesTxtPath}"\nexit 0\n`, 'utf8');
+  await chmod(fakePdfInfo, 0o755);
+  await chmod(fakePdfToText, 0o755);
+
+  const untrustedDirReceipt = await exportNativePdfProof({
+    runDir: tmpRunDir,
+    targetDocument: { nativeDocumentId: 302, filePath: path.join(tmpRunDir, 'doc.indd') },
+    destinationPdfPath: path.join(tmpRunDir, 'fake-search-dir.pdf'),
+    allowedFolder: tmpRunDir,
+    jobId: 'job-r15-case1-fakedir',
+    sourceSha256: 'a'.repeat(64),
+    derivativeSha256: 'b'.repeat(64),
+    prohibitCustomInspector: false,
+    popplerSearchDirs: [fakeBinDir],
+    minPageCount: 2,
+    expectedTextParagraphs: expectedParagraphs,
+    runner: stubPdfRunner,
+  });
+  assert.equal(untrustedDirReceipt.pdfInspection?.extractionMethod, 'poppler-pdfinfo-pdftotext');
+  assert.equal(untrustedDirReceipt.extractorTrust, 'custom-pdf-inspector');
+  assert.equal(untrustedDirReceipt.pdfTextStatus, 'PDF_TEXT_UNVERIFIED');
+  assert.equal(untrustedDirReceipt.pdfInspection?.orderedCoveragePassed, true);
+  assert.equal(untrustedDirReceipt.pdfInspection?.textCoverageVerified, false);
+  assert.throws(
+    () => assertLivePdfQualificationAcceptance(untrustedDirReceipt, expectedParagraphs),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_QUALIFICATION_UNVERIFIED',
+  );
+});
+
+test('R15 Case 2: diagnostic pure-Node fallback with 20/20 ordered coverage remains PDF_TEXT_UNVERIFIED and rejected by live gate', async (t) => {
+  const h = await setupR13QualificationHarness(t);
+  const expectedParagraphs = h.pair.blocks.map((b) => b.text);
+  const runDir = path.join(h.root, 'r15-case2-diag');
+  await mkdir(runDir, { recursive: true, mode: 0o700 });
+
+  // Open composed IDML in VM harness and export a real 3-page Unicode PDF via JSX runtime
+  const workingIdml = path.join(runDir, 'working.idml');
+  await writeFile(workingIdml, h.pair.composedIdmlBuffer);
+  const openRes = await h.host.runDispatch({
+    runDir,
+    stepName: 'open-idml',
+    params: { operation: 'open-target-document', filePath: workingIdml, allowedFolder: runDir, allowUnsaved: true },
+  });
+  assert.equal(openRes.parsedResult.ok, true);
+  const savedIndd = path.join(runDir, 'saved.indd');
+  const saveRes = await h.host.runDispatch({
+    runDir,
+    stepName: 'save-indd',
+    params: {
+      operation: 'save-indd-derivative',
+      expectedNativeDocumentId: openRes.parsedResult.documentId,
+      destinationPath: savedIndd,
+      allowedFolder: runDir,
+      allowUnsaved: true,
+    },
+  });
+  assert.equal(saveRes.parsedResult.ok, true);
+
+  const diagReceipt = await exportNativePdfProof({
+    runDir,
+    targetDocument: { nativeDocumentId: Number(openRes.parsedResult.documentId), filePath: savedIndd },
+    destinationPdfPath: path.join(runDir, 'diag-proof.pdf'),
+    allowedFolder: runDir,
+    jobId: 'job-r15-case2-diag',
+    sourceSha256: h.docxSha256,
+    derivativeSha256: 'c'.repeat(64),
+    popplerSearchDirs: [],
+    allowDiagnosticFallback: true,
+    minPageCount: 2,
+    expectedTextParagraphs: expectedParagraphs,
+    runner: h.host.runDispatch,
+  });
+
+  assert.equal(diagReceipt.extractorTrust, 'diagnostic-node-fallback');
+  assert.equal(diagReceipt.pdfTextStatus, 'PDF_TEXT_UNVERIFIED');
+  assert.equal(diagReceipt.proofClassification, 'native-produced-unreviewed');
+  assert.equal(diagReceipt.pdfInspection?.extractorTrust, 'diagnostic-node-fallback');
+  assert.equal(diagReceipt.pdfInspection?.pdfTextStatus, 'PDF_TEXT_UNVERIFIED');
+  assert.equal(diagReceipt.pdfInspection?.orderedCoveragePassed, true);
+  assert.equal(diagReceipt.pdfInspection?.textCoverageVerified, false);
+  assert.equal(diagReceipt.pdfInspection?.perBlockPageIndices.length, 20);
+  assert.throws(
+    () => assertLivePdfQualificationAcceptance(diagReceipt, expectedParagraphs),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_QUALIFICATION_UNVERIFIED',
+  );
+});
+
+test('R15 Case 3: missing Poppler, disallowed fallback in live-qualification, and failed PDF extraction refuse qualification', async (t) => {
+  const h = await setupR13QualificationHarness(t);
+  const expectedParagraphs = h.pair.blocks.map((b) => b.text);
+  const runDir = path.join(h.root, 'r15-case3');
+  await mkdir(runDir, { recursive: true, mode: 0o700 });
+
+  const stubRunner = async (input: { params: Record<string, unknown> }) => {
+    await writeFile(
+      String(input.params.destinationPath),
+      '%PDF-1.4\n1 0 obj\n<< /Type /Page >>\nendobj\n2 0 obj\n<< /Type /Page >>\nendobj\n%%EOF',
+      'utf8',
+    );
+    return {
+      stdout: '',
+      resultJson: '{}',
+      parsedResult: {
+        ok: true,
+        operation: 'export-pdf-proof',
+        pageCount: 2,
+        spreadCount: 2,
+        preflightSummary: {
+          hasOverset: false,
+          oversetStoryIds: [],
+          oversetFrameIds: [],
+          unmeasurableOversetStoryIds: [],
+          unmeasurableOversetFrameIds: [],
+          hasMissingFonts: false,
+          missingFonts: [],
+        },
+      },
+      durationMs: 1,
+      paramsPath: '',
+      resultPath: '',
+      bootstrapPath: '',
+      heartbeatPath: '',
+    };
+  };
+
+  // 3a. Missing Poppler (popplerSearchDirs: [], deterministic on all OSes) -> PDF_EXTRACTOR_UNAVAILABLE
+  await assert.rejects(
+    () =>
+      exportNativePdfProof({
+        runDir,
+        targetDocument: { nativeDocumentId: 401, filePath: path.join(runDir, 'doc.indd') },
+        destinationPdfPath: path.join(runDir, 'missing-poppler.pdf'),
+        allowedFolder: runDir,
+        jobId: 'job-r15-case3-missing-poppler',
+        sourceSha256: 'a'.repeat(64),
+        derivativeSha256: 'b'.repeat(64),
+        popplerSearchDirs: [],
+        minPageCount: 2,
+        expectedTextParagraphs: expectedParagraphs,
+        runner: stubRunner,
+      }),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_EXTRACTOR_UNAVAILABLE',
+  );
+
+  // 3b. executeNativePublishingPipeline with allowDiagnosticFallback: true in default 'live-qualification' fails pre-dispatch (0 dispatches, 0 .local dirs)
+  const scope = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', 'r15-case3-fallback-live');
+  const adm = await h.admitViaHttp('op-r15-case3', 'idem-r15-case3', scope);
+  const stores = await createPipelineStoresHelpers(h);
+  const dispatches: string[] = [];
+
+  await assert.rejects(
+    () =>
+      executeNativePublishingPipeline({
+        jobId: adm.job.jobId,
+        docxPath: h.docxPath,
+        composedIdmlPath: h.composedIdmlPath,
+        overflowLayout: h.pair.overflowLayout,
+        targetStoryId: h.targetStory.storyId,
+        semanticContext: h.semanticContext,
+        expectedVersion: h.confirmedPlan.version,
+        currentPlanVersion: h.confirmedPlan.version,
+        approvedOperationId: adm.signingApproval.operationId,
+        approval: adm.signingApproval,
+        admissionClaim: adm.claimBinding,
+        options: {
+          workspaceRoot: h.workspaceRoot,
+          runId: 'r15-case3-fallback-live',
+          runner: async (input) => {
+            dispatches.push(input.stepName);
+            return h.host.runDispatch(input);
+          },
+          admissionClaimVerifier: stores.admissionClaimVerifier,
+          jobLifecycleHooks: stores.jobLifecycleHooks,
+          allowDiagnosticFallback: true,
+        },
+      }),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_FALLBACK_DISALLOWED_FOR_QUALIFICATION',
+  );
+  assert.equal(dispatches.length, 0);
+  assert.deepEqual(await readdir(h.workspaceRoot), []);
+
+  // 3c. Corrupt PDF / failing Poppler extraction -> PDF_INSPECTION_FAILED
+  const failingPopplerDir = path.join(h.root, 'failing-poppler');
+  await mkdir(failingPopplerDir, { recursive: true, mode: 0o700 });
+  for (const bin of ['pdfinfo', 'pdftotext']) {
+    const p = path.join(failingPopplerDir, bin);
+    await writeFile(p, '#!/bin/sh\necho "Syntax Error: corrupt PDF" >&2\nexit 1\n', 'utf8');
+    await chmod(p, 0o755);
+  }
+  await assert.rejects(
+    () =>
+      exportNativePdfProof({
+        runDir,
+        targetDocument: { nativeDocumentId: 402, filePath: path.join(runDir, 'doc.indd') },
+        destinationPdfPath: path.join(runDir, 'corrupt.pdf'),
+        allowedFolder: runDir,
+        jobId: 'job-r15-case3-corrupt',
+        sourceSha256: 'a'.repeat(64),
+        derivativeSha256: 'b'.repeat(64),
+        popplerSearchDirs: [failingPopplerDir],
+        minPageCount: 2,
+        expectedTextParagraphs: expectedParagraphs,
+        runner: stubRunner,
+      }),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_INSPECTION_FAILED',
+  );
+});
+
+test('R15 Case 4: real system Poppler-backed extraction accepted for live qualification when available (or refuses fail-closed when absent)', async (t) => {
+  const popplerInstalled = await hasSystemPoppler();
+  const h = await setupR13QualificationHarness(t);
+  const expectedParagraphs = h.pair.blocks.map((b) => b.text);
+  const runId = 'r15-case4-real-poppler';
+  const scope = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', runId);
+  const { job, claimBinding, signingApproval } = await h.admitViaHttp('op-r15-case4', 'idem-r15-case4', scope);
+
+  if (popplerInstalled) {
+    const cliRes = await runNativePublishingCli(
+      [
+        '--docx', h.docxPath,
+        '--composed-idml', h.composedIdmlPath,
+        '--overflow-layout', h.overflowLayoutPath,
+        '--story', h.targetStory.storyId,
+        '--run-id', runId,
+        '--job-id', job.jobId,
+        '--data-root', h.dataRoot,
+        '--host-identity', PILOT_REQUIRED_INDESIGN_HOST_IDENTITY,
+      ],
+      {
+        workspaceRoot: h.workspaceRoot,
+        approval: signingApproval,
+        admissionClaim: claimBinding,
+        semanticContext: h.semanticContext,
+        runner: h.host.runDispatch,
+        printStdout: false,
+      },
+    );
+
+    const { receipt } = cliRes;
+    assert.equal(receipt.pdfProof.classification, 'native-produced-unreviewed');
+    assert.equal(receipt.pdfProof.extractorTrust, 'full-capability-poppler');
+    assert.equal(receipt.pdfProof.pdfTextStatus, 'PDF_TEXT_VERIFIED');
+    assert.equal(receipt.pdfProof.pdfInspection?.extractorTrust, 'full-capability-poppler');
+    assert.equal(receipt.pdfProof.pdfInspection?.pdfTextStatus, 'PDF_TEXT_VERIFIED');
+    assert.equal(receipt.pdfProof.pdfInspection?.textCoverageVerified, true);
+    assert.equal(receipt.pdfProof.pdfInspection?.orderedCoveragePassed, true);
+    assert.equal(receipt.composedIdmlQualification?.qualificationEvidenceMode, 'live-poppler-verified');
+    assert.equal(receipt.composedIdmlQualification?.liveQualificationAccepted, true);
+
+    // Also verify direct exportNativePdfProof with real system Poppler + assertLivePdfQualificationAcceptance
+    const directPdfDir = path.join(h.root, 'r15-case4-direct');
+    await mkdir(directPdfDir, { recursive: true, mode: 0o700 });
+    const directReceipt = await exportNativePdfProof({
+      runDir: directPdfDir,
+      targetDocument: { nativeDocumentId: 501, filePath: receipt.derivativeIndd.path },
+      destinationPdfPath: path.join(directPdfDir, 'real-poppler-direct.pdf'),
+      allowedFolder: directPdfDir,
+      jobId: 'job-r15-case4-direct',
+      sourceSha256: h.docxSha256,
+      derivativeSha256: receipt.derivativeIndd.sha256,
+      prohibitCustomInspector: true,
+      minPageCount: 2,
+      expectedTextParagraphs: expectedParagraphs,
+      runner: async (input) => {
+        await writeFile(String(input.params.destinationPath), await readFile(receipt.pdfProof.path));
+        return {
+          stdout: '',
+          resultJson: '{}',
+          parsedResult: {
+            ok: true,
+            operation: 'export-pdf-proof',
+            pageCount: 3,
+            spreadCount: 3,
+            preflightSummary: {
+              hasOverset: false,
+              oversetStoryIds: [],
+              oversetFrameIds: [],
+              unmeasurableOversetStoryIds: [],
+              unmeasurableOversetFrameIds: [],
+              hasMissingFonts: false,
+              missingFonts: [],
+            },
+          },
+          durationMs: 1,
+          paramsPath: '',
+          resultPath: '',
+          bootstrapPath: '',
+          heartbeatPath: '',
+        };
+      },
+    });
+    assertLivePdfQualificationAcceptance(directReceipt, expectedParagraphs);
+    assert.equal(directReceipt.extractorTrust, 'full-capability-poppler');
+    assert.equal(directReceipt.pdfTextStatus, 'PDF_TEXT_VERIFIED');
+  } else {
+    await assert.rejects(
+      () =>
+        runNativePublishingCli(
+          [
+            '--docx', h.docxPath,
+            '--composed-idml', h.composedIdmlPath,
+            '--overflow-layout', h.overflowLayoutPath,
+            '--story', h.targetStory.storyId,
+            '--run-id', runId,
+            '--job-id', job.jobId,
+            '--data-root', h.dataRoot,
+            '--host-identity', PILOT_REQUIRED_INDESIGN_HOST_IDENTITY,
+          ],
+          {
+            workspaceRoot: h.workspaceRoot,
+            approval: signingApproval,
+            admissionClaim: claimBinding,
+            semanticContext: h.semanticContext,
+            runner: h.host.runDispatch,
+            printStdout: false,
+          },
+        ),
+      (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_EXTRACTOR_UNAVAILABLE',
+    );
+  }
+});
+
+test('R15 Case 5: synthetic-harness mode requires mock runner and completes all 12 steps without masquerading as real Poppler qualification', async (t) => {
+  const h = await setupR13QualificationHarness(t);
+  const expectedParagraphs = h.pair.blocks.map((b) => b.text);
+  const runId = 'r15-case5-syn-harness';
+  const scope = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', runId);
+  const { job, claimBinding, signingApproval } = await h.admitViaHttp('op-r15-case5', 'idem-r15-case5', scope);
+  const stores = await createPipelineStoresHelpers(h);
+
+  // 5a. Omitting mock runner in synthetic-harness mode fails pre-dispatch (never invokes live osascript)
+  await assert.rejects(
+    () =>
+      executeNativePublishingPipeline({
+        jobId: job.jobId,
+        docxPath: h.docxPath,
+        composedIdmlPath: h.composedIdmlPath,
+        overflowLayout: h.pair.overflowLayout,
+        targetStoryId: h.targetStory.storyId,
+        semanticContext: h.semanticContext,
+        expectedVersion: h.confirmedPlan.version,
+        currentPlanVersion: h.confirmedPlan.version,
+        approvedOperationId: signingApproval.operationId,
+        approval: signingApproval,
+        admissionClaim: claimBinding,
+        options: {
+          workspaceRoot: h.workspaceRoot,
+          runId,
+          runner: undefined,
+          composedVerificationMode: 'synthetic-harness',
+          admissionClaimVerifier: stores.admissionClaimVerifier,
+          jobLifecycleHooks: stores.jobLifecycleHooks,
+        },
+      }),
+    /ERR_SYNTHETIC_HARNESS_REQUIRES_MOCK_RUNNER/,
+  );
+  assert.deepEqual(await readdir(h.workspaceRoot), []);
+
+  // 5b. Run full 12-step VM workflow unconditionally with popplerSearchDirs: [] + allowDiagnosticFallback: true
+  const receipt = await executeNativePublishingPipeline({
+    jobId: job.jobId,
+    docxPath: h.docxPath,
+    composedIdmlPath: h.composedIdmlPath,
+    overflowLayout: h.pair.overflowLayout,
+    targetStoryId: h.targetStory.storyId,
+    semanticContext: h.semanticContext,
+    expectedVersion: h.confirmedPlan.version,
+    currentPlanVersion: h.confirmedPlan.version,
+    approvedOperationId: signingApproval.operationId,
+    approval: signingApproval,
+    admissionClaim: claimBinding,
+    options: {
+      workspaceRoot: h.workspaceRoot,
+      runId,
+      runner: h.host.runDispatch,
+      composedVerificationMode: 'synthetic-harness',
+      popplerSearchDirs: [],
+      allowDiagnosticFallback: true,
+      admissionClaimVerifier: stores.admissionClaimVerifier,
+      jobLifecycleHooks: stores.jobLifecycleHooks,
+      durableLockOptions: { hostIdentity: PILOT_REQUIRED_INDESIGN_HOST_IDENTITY },
+    },
+  });
+
+  assert.equal(receipt.ok, true);
+  assert.equal(receipt.composedIdmlQualification?.qualificationEvidenceMode, 'synthetic-harness-non-qualification');
+  assert.equal(receipt.composedIdmlQualification?.liveQualificationAccepted, false);
+  assert.equal(receipt.pdfProof.classification, 'native-produced-unreviewed');
+  assert.equal(receipt.pdfProof.extractorTrust, 'diagnostic-node-fallback');
+  assert.notEqual(receipt.pdfProof.extractorTrust, 'full-capability-poppler');
+  assert.equal(receipt.pdfProof.pdfTextStatus, 'PDF_TEXT_UNVERIFIED');
+  assert.equal(receipt.pdfProof.pdfInspection?.orderedCoveragePassed, true);
+  assert.equal(receipt.pdfProof.pdfInspection?.textCoverageVerified, false);
+  assert.throws(
+    () => assertLivePdfQualificationAcceptance(toNativePdfProofReceipt(receipt), expectedParagraphs),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_QUALIFICATION_UNVERIFIED',
+  );
+
+  // 5c. Also verify custom pdfInspector in synthetic-harness mode unconditionally (both macOS & Linux CI)
+  const runIdCustom = 'r15-case5-syn-custom-inspector';
+  const scopeCustom = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', runIdCustom);
+  const admCustom = await h.admitViaHttp('op-r15-case5-custom', 'idem-r15-case5-custom', scopeCustom);
+  const storesCustom = await createPipelineStoresHelpers(h);
+  const customHarnessReceipt = await executeNativePublishingPipeline({
+    jobId: admCustom.job.jobId,
+    docxPath: h.docxPath,
+    composedIdmlPath: h.composedIdmlPath,
+    overflowLayout: h.pair.overflowLayout,
+    targetStoryId: h.targetStory.storyId,
+    semanticContext: h.semanticContext,
+    expectedVersion: h.confirmedPlan.version,
+    currentPlanVersion: h.confirmedPlan.version,
+    approvedOperationId: admCustom.signingApproval.operationId,
+    approval: admCustom.signingApproval,
+    admissionClaim: admCustom.claimBinding,
+    options: {
+      workspaceRoot: h.workspaceRoot,
+      runId: runIdCustom,
+      runner: h.host.runDispatch,
+      composedVerificationMode: 'synthetic-harness',
+      pdfInspector: createCiPopplerEquivalentInspector(),
+      admissionClaimVerifier: storesCustom.admissionClaimVerifier,
+      jobLifecycleHooks: storesCustom.jobLifecycleHooks,
+      durableLockOptions: { hostIdentity: PILOT_REQUIRED_INDESIGN_HOST_IDENTITY },
+    },
+  });
+  assert.equal(customHarnessReceipt.ok, true);
+  assert.equal(customHarnessReceipt.composedIdmlQualification?.qualificationEvidenceMode, 'synthetic-harness-non-qualification');
+  assert.equal(customHarnessReceipt.composedIdmlQualification?.liveQualificationAccepted, false);
+  assert.equal(customHarnessReceipt.pdfProof.extractorTrust, 'custom-pdf-inspector');
+  assert.equal(customHarnessReceipt.pdfProof.pdfTextStatus, 'PDF_TEXT_UNVERIFIED');
+  assert.equal(customHarnessReceipt.pdfProof.pdfInspection?.orderedCoveragePassed, true);
+  assert.equal(customHarnessReceipt.pdfProof.pdfInspection?.textCoverageVerified, false);
+  assert.throws(
+    () => assertLivePdfQualificationAcceptance(toNativePdfProofReceipt(customHarnessReceipt), expectedParagraphs),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_QUALIFICATION_UNVERIFIED',
+  );
 });

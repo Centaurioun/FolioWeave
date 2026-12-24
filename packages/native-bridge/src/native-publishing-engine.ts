@@ -66,7 +66,9 @@ import {
   type InddDerivativeReceipt,
 } from './indd-derivative-service.ts';
 import {
+  assertLivePdfQualificationAcceptance,
   exportNativePdfProof,
+  PdfProofExportError,
   type HonestProofClassification,
   type NativePdfProofReceipt,
   type PdfExtractorTrust,
@@ -203,6 +205,9 @@ export interface NativePublishingEngineOptions {
   readonly jobLifecycleHooks?: NativeJobLifecycleHooks;
   readonly verifyReopen?: boolean;
   readonly pdfInspector?: PdfFileInspector;
+  readonly composedVerificationMode?: 'live-qualification' | 'synthetic-harness';
+  readonly allowDiagnosticFallback?: boolean;
+  readonly popplerSearchDirs?: readonly string[];
 }
 
 export interface NativePublishingRequest {
@@ -385,6 +390,8 @@ async function verifyAdmissionClaimBinding(
 }
 
 export interface ComposedIdmlQualificationSummary {
+  readonly qualificationEvidenceMode: 'live-poppler-verified' | 'synthetic-harness-non-qualification';
+  readonly liveQualificationAccepted: boolean;
   readonly composedIdmlPath: string;
   readonly composedIdmlSha256Before: string;
   readonly composedIdmlSha256After: string;
@@ -1053,6 +1060,33 @@ export async function executeNativePublishingPipeline(
       'ERR_EXPLICIT_STORY_REQUIRED: targetStoryId cannot be "auto" when composedIdmlPath is supplied.',
     );
   }
+  const composedMode: 'live-qualification' | 'synthetic-harness' =
+    request.options?.composedVerificationMode ?? 'live-qualification';
+  if (request.composedIdmlPath) {
+    if (composedMode !== 'live-qualification' && composedMode !== 'synthetic-harness') {
+      throw new Error(
+        `ERR_INVALID_COMPOSED_VERIFICATION_MODE: unsupported composedVerificationMode "${String(composedMode)}".`,
+      );
+    }
+    if (composedMode === 'live-qualification') {
+      if (request.options?.pdfInspector !== undefined || request.options?.popplerSearchDirs !== undefined) {
+        throw new PdfProofExportError(
+          'PDF_INSPECTOR_INJECTION_FORBIDDEN',
+          'Live composed-IDML qualification prohibits external pdfInspector or custom popplerSearchDirs injection.',
+        );
+      }
+      if (request.options?.allowDiagnosticFallback === true) {
+        throw new PdfProofExportError(
+          'PDF_FALLBACK_DISALLOWED_FOR_QUALIFICATION',
+          'Live composed-IDML qualification prohibits diagnostic PDF fallback.',
+        );
+      }
+    } else if (request.options?.runner === undefined) {
+      throw new Error(
+        'ERR_SYNTHETIC_HARNESS_REQUIRES_MOCK_RUNNER: composedVerificationMode="synthetic-harness" is prohibited with the live AppleEvent runner.',
+      );
+    }
+  }
   if (!request.approval) {
     throw new Error('ONAY_GEREKLI: missing, unverifiable, expired, or scope-mismatched native publishing approval');
   }
@@ -1517,25 +1551,53 @@ export async function executeNativePublishingPipeline(
 
           // Step E: Export & inspect multi-page PDF proof
           const startPdf = performance.now();
-          pdfReceipt = await exportNativePdfProof({
-            runDir,
-            targetDocument: activeDocHandle,
-            destinationPdfPath: plannedProofPdfPath,
-            allowedFolder: runDir,
-            pdfExportPreset: approvedPdfExportPreset,
-            jobId: request.jobId,
-            sourceSha256: docxStat.sha256,
-            derivativeSha256: derivativeReceipt.derivativeSha256,
-            hostVersion: `${hostInfo.name} ${hostInfo.version}`,
-            runner,
-            timeoutMs: request.options?.timeoutMs,
-            minPageCount: 2,
-            expectedTextParagraphs: composedPreDispatch.expectedBlocks.map((b) => b.text),
-            pdfInspector: request.options?.pdfInspector,
-            allowDiagnosticFallback: false,
-            requireFullCapabilityExtractor: true,
-            rejectUnexpectedText: true,
-          });
+          const expectedParagraphs = composedPreDispatch.expectedBlocks.map((b) => b.text);
+          if (composedMode === 'live-qualification') {
+            pdfReceipt = await exportNativePdfProof({
+              runDir,
+              targetDocument: activeDocHandle,
+              destinationPdfPath: plannedProofPdfPath,
+              allowedFolder: runDir,
+              pdfExportPreset: approvedPdfExportPreset,
+              jobId: request.jobId,
+              sourceSha256: docxStat.sha256,
+              derivativeSha256: derivativeReceipt.derivativeSha256,
+              hostVersion: `${hostInfo.name} ${hostInfo.version}`,
+              runner,
+              timeoutMs: request.options?.timeoutMs,
+              minPageCount: 2,
+              expectedTextParagraphs: expectedParagraphs,
+              prohibitCustomInspector: true,
+              allowDiagnosticFallback: false,
+              requireFullCapabilityExtractor: true,
+              rejectUnexpectedText: true,
+            });
+            assertLivePdfQualificationAcceptance(pdfReceipt, expectedParagraphs);
+          } else {
+            pdfReceipt = await exportNativePdfProof({
+              runDir,
+              targetDocument: activeDocHandle,
+              destinationPdfPath: plannedProofPdfPath,
+              allowedFolder: runDir,
+              pdfExportPreset: approvedPdfExportPreset,
+              jobId: request.jobId,
+              sourceSha256: docxStat.sha256,
+              derivativeSha256: derivativeReceipt.derivativeSha256,
+              hostVersion: `${hostInfo.name} ${hostInfo.version}`,
+              runner,
+              timeoutMs: request.options?.timeoutMs,
+              minPageCount: 2,
+              expectedTextParagraphs: expectedParagraphs,
+              prohibitCustomInspector: false,
+              allowDiagnosticFallback: Boolean(request.options?.allowDiagnosticFallback),
+              requireFullCapabilityExtractor: false,
+              rejectUnexpectedText: true,
+              pdfInspector: request.options?.pdfInspector,
+              ...(request.options?.popplerSearchDirs !== undefined
+                ? { popplerSearchDirs: request.options.popplerSearchDirs }
+                : {}),
+            });
+          }
           pdfExportMs = Math.round((performance.now() - startPdf) * 100) / 100;
         } else {
           // Step C: Roadmap Task #06 — Native DOCX placement into authorized Story
@@ -1782,6 +1844,11 @@ export async function executeNativePublishingPipeline(
 
       const composedIdmlQualification: ComposedIdmlQualificationSummary | undefined = composedReady
         ? {
+            qualificationEvidenceMode:
+              composedMode === 'live-qualification'
+                ? 'live-poppler-verified'
+                : 'synthetic-harness-non-qualification',
+            liveQualificationAccepted: composedMode === 'live-qualification',
             composedIdmlPath: composedIdmlStatBefore!.canonicalPath,
             composedIdmlSha256Before: composedIdmlStatBefore!.sha256,
             composedIdmlSha256After: composedStatAfter!.sha256,
