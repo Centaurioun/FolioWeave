@@ -15,6 +15,7 @@ import {
   NATIVE_AUTHORITY_CONTRACT_ID,
   NATIVE_AUTHORITY_CONTRACT_VERSION,
   NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
+  IssueCompositionRecordV2Schema,
   canonicalizeUtf8NfcJson,
   digestIssueCompositionProposal,
   SCHEMA_VERSION,
@@ -22,7 +23,7 @@ import {
 import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/multi-frame.ts';
-import { OVERFLOW_SAFE_V1_PROFILE_REF } from '../src/server/overflow-composition-profile.ts';
+import { OVERFLOW_SAFE_V1_PROFILE_CONTENT, OVERFLOW_SAFE_V1_PROFILE_REF } from '../src/server/overflow-composition-profile.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
@@ -698,9 +699,10 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
     }
     return result;
   };
+  const compositionArtifacts = new LocalArtifactStore(path.join(root, 'artifacts'));
   const app = await createAppServer({
     projectRepository: repository,
-    artifactStore: new LocalArtifactStore(path.join(root, 'artifacts')),
+    artifactStore: compositionArtifacts,
     jobStore: jobs,
     approvalStore: approvals,
     claimJournal,
@@ -742,6 +744,15 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   assert.equal(body.composition.derivativeSha256, '27508870fa87ec552bbf13a518d087cf18a1500524285281a763467906312139');
   assert.deepEqual(body.composition.producerBinding.profileRef, OVERFLOW_SAFE_V1_PROFILE_REF);
   assert.equal(body.composition.producerBinding.overflowLayoutSha256, '078891796ea0dadabb093735d0d493d4f4fe04bd5c5ce5e3d0d3e16e1e82193a');
+  assert.equal(body.composition.producerBinding.sourceTextHash, '539b0895b0f09f736621cce88f66b2e5e8531f7e28f508f7bc74fdd210774a23');
+  assert.equal(body.composition.producerBinding.frameAssignmentsHash, 'c9363129794a665ec4ff93dc3a796b937ceec10d417f996e69af84e01e117faa');
+  assert.equal(body.composition.producerBinding.typographyHash, '4a234c7fe4963c70532902cf21eeeb4dc97a74b8abb938958e09d8e2c6afdd67');
+  assert.ok(Object.isFrozen(OVERFLOW_SAFE_V1_PROFILE_CONTENT));
+  assert.ok(Object.isFrozen(OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography));
+  assert.ok(Object.isFrozen(OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography.marginsPt));
+  assert.ok(Object.isFrozen(OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography.insetPt));
+  assert.ok(Object.isFrozen(OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry));
+  assert.equal(await sha256Utf8NfcJson(OVERFLOW_SAFE_V1_PROFILE_CONTENT), OVERFLOW_SAFE_V1_PROFILE_REF.profileContentSha256);
   assert.equal(body.composition.producerBinding.totalPagesUsed, 3);
   assert.equal(body.composition.producerBinding.totalFramesUsed, 3);
   assert.equal(body.composition.producerBinding.paragraphCount, 20);
@@ -906,6 +917,37 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
     nativePublishScope: { ...issuance.nativeAdmissionClaim.nativePublishScope, producerBindingSha256: substitutedDigest },
   }, overflowContext), /native publishing request or binding digest does not match persisted authority records/);
 
+  const originalGetComposition = repository.getIssueComposition.bind(repository);
+  const originalComposition = originalGetComposition(body.composition.compositionId);
+  assert.ok(originalComposition && 'producerBinding' in originalComposition && originalComposition.producerBinding);
+  const inconsistentComposition = IssueCompositionRecordV2Schema.parse({
+    ...originalComposition,
+    producerBinding: { ...originalComposition.producerBinding, sourceTextHash: substitutedDigest },
+  });
+  repository.getIssueComposition = (id) => id === body.composition.compositionId
+    ? inconsistentComposition : originalGetComposition(id);
+  try {
+    const tamperedApproval = await fetch(`${target.baseUrl}/api/operations/approvals`, {
+      method: 'POST', headers: { Origin: target.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileId: layout.file.fileId, operation, planId: plan.planId, expectedVersion: plan.version,
+        nativePublish: true, compositionId: body.composition.compositionId, idempotencyKey: runId }),
+    });
+    assert.notEqual(tamperedApproval.status, 201);
+    assert.match(await tamperedApproval.text(), /COMPOSITION_QC_REPORT_IDENTITY_MISMATCH/);
+    const tamperedAdmission = await fetch(`${target.baseUrl}/api/operations/admit`, {
+      method: 'POST', headers: { Origin: target.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contractId: APPROVAL_CONSUMPTION_CONTRACT_ID,
+        contractVersion: APPROVAL_CONSUMPTION_CONTRACT_VERSION, schemaFingerprint: APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+        projectId: project.projectId, fileId: layout.file.fileId, planId: plan.planId, expectedVersion: plan.version,
+        approvalId: approvalBody.approval.approvalId, idempotencyKey: runId, nativePublish: true,
+        compositionId: body.composition.compositionId, operation }),
+    });
+    assert.notEqual(tamperedAdmission.status, 201);
+    assert.match(await tamperedAdmission.text(), /COMPOSITION_QC_REPORT_IDENTITY_MISMATCH/);
+  } finally {
+    repository.getIssueComposition = originalGetComposition;
+  }
+
   const refusalUnsigned = {
     ...unsigned,
     idempotencyKey: 'r24-overflow-route-refusal-001',
@@ -918,11 +960,16 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   };
   const refusalRequest = { ...refusalUnsigned, proposalDigest: await digestIssueCompositionProposal(refusalUnsigned) };
   const refusalPost = () => fetch(endpoint, { method: 'POST', headers: { Origin: target.baseUrl, 'Content-Type': 'application/json' }, body: JSON.stringify(refusalRequest) });
-  const refused = await refusalPost();
+  const [refused, ...initialConcurrentRefusals] = await Promise.all([refusalPost(), refusalPost(), refusalPost()]);
+  assert.ok(refused);
   assert.equal(refused.status, 422);
   const refusalBody = await refused.json() as { error: string; refusalCode: string };
   assert.equal(refusalBody.error, 'COMPOSITION_REFUSED');
   assert.match(refusalBody.refusalCode, /^OVERFLOW_STYLE_MAPPING_UNRESOLVED:/);
+  for (const result of initialConcurrentRefusals) {
+    assert.equal(result.status, 422);
+    assert.equal((await result.json() as { refusalCode: string }).refusalCode, refusalBody.refusalCode);
+  }
   const refusalRecord = repository.listIssueCompositions(project.projectId).find((record) => record.refusalCode === refusalBody.refusalCode);
   assert.ok(refusalRecord, JSON.stringify(repository.listIssueCompositions(project.projectId)));
   assert.equal(refusalRecord.lifecycleStatus, 'failed');
@@ -933,6 +980,13 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   assert.equal(refusalReplay.status, 422);
   const refusalReplayBody = await refusalReplay.json() as { refusalCode: string };
   assert.equal(refusalReplayBody.refusalCode, refusalBody.refusalCode);
+  const concurrentRefusals = await Promise.all([refusalPost(), refusalPost(), refusalPost()]);
+  for (const result of concurrentRefusals) {
+    assert.equal(result.status, 422);
+    assert.equal((await result.json() as { refusalCode: string }).refusalCode, refusalBody.refusalCode);
+  }
+  assert.equal((await compositionArtifacts.list()).filter((item) => item.jobId === refusalRecord.jobId &&
+    (item.kind === 'derivative' || item.kind === 'report')).length, 0);
 
   const makeFaultedRefusalRequest = async (idempotencyKey: string) => {
     const faultedUnsigned = { ...refusalUnsigned, idempotencyKey };

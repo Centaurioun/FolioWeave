@@ -20,6 +20,7 @@ export const OVERFLOW_SAFE_V1_PROFILE_CONTENT = Object.freeze({
   implementationId: 'story-flow-solver-v1+idml-multi-frame-composer-v1',
   typography: Object.freeze({
     ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    insetPt: Object.freeze({ ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK.insetPt }),
     fontSizePt: 10,
     leadingPt: 14,
     marginsPt: Object.freeze({ top: 56, right: 56, bottom: 56, left: 56 }),

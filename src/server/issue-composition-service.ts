@@ -120,7 +120,10 @@ export class IssueCompositionService {
     const key = `${request.projectId}\u0000${request.idempotencyKey}`;
     const pending = this.inFlight.get(key);
     if (pending?.digest === digest) return pending.promise;
-    if (pending) await pending.promise.catch(() => undefined);
+    if (pending) {
+      await pending.promise.catch(() => undefined);
+      return this.compose(request);
+    }
     const promise = this.run(request, digest);
     this.inFlight.set(key, { digest, promise });
     try {
@@ -534,6 +537,19 @@ export class IssueCompositionService {
       this.dependencies.repository.findCompositionByRequestDigest(projectId, digest);
     if (!record || !('lifecycleStatus' in record)) return undefined;
     return IssueCompositionRecordV2Schema.parse(record);
+  }
+
+  /** Reopen the completed composition's authoritative artifacts before issuing native authority. */
+  async verifyCompletedRecord(record: CompleteCompositionRecord): Promise<void> {
+    const job = await this.dependencies.jobs.get(record.jobId);
+    if (!isIssueCompositionRecordComplete(record) || !job || job.state !== 'succeeded' ||
+        job.projectId !== record.projectId || job.mode !== 'compose-idml' ||
+        job.documentId !== record.idmlSourceFileId || job.sourceSha256 !== record.idmlSourceSha256 ||
+        job.issuePlanId !== record.planId || job.issuePlanVersion !== record.planVersion ||
+        job.requestDigest !== record.requestDigest) {
+      throw new Error('COMPOSITION_COMPLETED_RECORD_JOB_MISMATCH');
+    }
+    await this.verifyRecordArtifacts(record, job);
   }
 
   private async verifyRecordArtifacts(record: CompleteCompositionRecord, job: NativeJobRecord): Promise<void> {

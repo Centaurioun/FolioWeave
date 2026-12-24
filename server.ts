@@ -1296,6 +1296,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     if (typeof runId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId)) throw new Error('NATIVE_PUBLISH_RUN_ID_INVALID');
     const candidate = repository.getIssueComposition(compositionId);
     if (!isIssueCompositionRecordComplete(candidate)) throw new Error('NATIVE_PUBLISH_COMPOSITION_NOT_COMPLETE');
+    await issueCompositionService.verifyCompletedRecord(candidate);
     const nativeProducer = candidate.producer ?? 'existing-story-v1';
     const operation = EditOperationSchema.parse(operationValue);
     const article = candidate.articles.find((item) => item.articleId === operation.sourceArticleId);
