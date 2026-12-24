@@ -11,7 +11,7 @@ export const COORDINATED_HOST_LOCK_PATH = '/tmp/folioweave-host-lock/native-inde
 /**
  * Serialize path-based mutations across cooperating processes. An abandoned
  * guard is never stolen. Operators must stop all writers and inspect it
- * explicitly before removing it. Alternate legacy paths retain their behavior.
+ * explicitly before removing it.
  */
 export async function withHostLockMutationGuard<T>(lockFilePath: string, action: () => Promise<T>): Promise<T> {
   const guardPath = lockFilePath + '.mutation-guard';
@@ -48,26 +48,14 @@ export async function withHostLockMutationGuard<T>(lockFilePath: string, action:
   } finally { await guard.close(); }
 }
 
-async function canonicalLockLocation(filePath: string): Promise<string> {
-  const absolute = path.resolve(filePath);
-  const parent = path.dirname(absolute);
-  try {
-    return path.join(await realpath(parent), path.basename(absolute));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === absolute) throw error;
-    return path.join(await canonicalLockLocation(parent), path.basename(absolute));
-  }
-}
-
 export async function withCoordinatedHostLockMutation<T>(lockFilePath: string, action: () => Promise<T>): Promise<T> {
-  if (path.basename(lockFilePath).toLowerCase() !== path.basename(COORDINATED_HOST_LOCK_PATH).toLowerCase()) return action();
-  // System aliases such as /tmp and /private/tmp refer to the same lease.
-  const [actual, coordinated] = await Promise.all([
-    canonicalLockLocation(lockFilePath), canonicalLockLocation(COORDINATED_HOST_LOCK_PATH),
-  ]);
-  const sameDomain = path.dirname(actual) === path.dirname(coordinated) &&
-    path.basename(actual).toLowerCase() === path.basename(coordinated).toLowerCase();
-  return sameDomain ? withHostLockMutationGuard(COORDINATED_HOST_LOCK_PATH, action) : action();
+  // Every supported writer uses the guard adjacent to its actual lock. System
+  // aliases such as /tmp and /private/tmp resolve to the same guard in the OS.
+  // Keeping the same protocol on explicit paths also permits isolated tests.
+  if (!path.isAbsolute(lockFilePath) || /[\u0000-\u001f\u007f]/.test(lockFilePath)) {
+    throw new HostLockStateError('INVALID_HOST_LOCK_PATH');
+  }
+  return withHostLockMutationGuard(lockFilePath, action);
 }
 
 export type ReservationState =
@@ -124,6 +112,14 @@ export class HostLockStateError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'HostLockStateError';
+  }
+}
+
+// Internal handoff. Reconciliation callbacks run outside the mutation guard,
+// and their decisions are checked against the original file identity on return.
+class StaleLockDecisionRequired extends Error {
+  constructor(readonly payload: HostLockPayload, readonly identity: LockFileIdentity) {
+    super('STALE_LOCK_DECISION_REQUIRED');
   }
 }
 
@@ -604,8 +600,34 @@ export async function acquireDurableHostLock(
     throw new HostLockStateError('INVALID_RESERVED_LOCK_ID');
   }
   const lockFilePath = options?.lockFilePath ?? resolveDefaultLockFilePath(options?.workspaceRoot);
-  return withCoordinatedHostLockMutation(lockFilePath, () =>
-    acquireDurableHostLockInternal(jobId, options, DEFAULT_LOCK_RACE_RETRIES, reservedLockId));
+  if (options?.reconcileStaleLock) {
+    const actual = await normalizeAllowedSystemPrefix(path.resolve(lockFilePath));
+    const coordinated = await normalizeAllowedSystemPrefix(COORDINATED_HOST_LOCK_PATH);
+    if (actual.toLowerCase() === coordinated.toLowerCase()) {
+      throw new HostLockStateError('COORDINATED_LOCK_REQUIRES_AUTHENTICATED_RECOVERY');
+    }
+  }
+  try {
+    return await withCoordinatedHostLockMutation(lockFilePath, () =>
+      acquireDurableHostLockInternal(jobId, options, DEFAULT_LOCK_RACE_RETRIES, reservedLockId));
+  } catch (error) {
+    if (!(error instanceof StaleLockDecisionRequired) || !options?.reconcileStaleLock) throw error;
+    const accepted = await options.reconcileStaleLock(error.payload);
+    if (!accepted) {
+      throw new HostLockConflictError('Stale host lock reclamation refused by reconciler', error.payload,
+        probeProcessState(error.payload.pid) === 'dead' ? 'stale-dead-pid-barrier' : 'stale-heartbeat-barrier');
+    }
+    return withCoordinatedHostLockMutation(lockFilePath, async () => {
+      const verification = await verifyLockFileIdentityAndLockId(lockFilePath, error.identity, error.payload.lockId);
+      if (verification !== 'match') throw new HostLockConflictError(
+        `Stale host lock changed during reconciliation at ${lockFilePath} (${verification}); refusing to unlink replacement lock.`,
+        error.payload, 'active-owner');
+      await unlink(lockFilePath);
+      // Do not invoke another callback while holding the guard.
+      return acquireDurableHostLockInternal(jobId, { ...options, reconcileStaleLock: undefined },
+        DEFAULT_LOCK_RACE_RETRIES, reservedLockId);
+    });
+  }
 }
 
 async function acquireDurableHostLockInternal(
@@ -782,35 +804,8 @@ async function acquireDurableHostLockInternal(
 
     // Stale lock detected: requires explicit reconciler (never auto-steals)
     if (options?.reconcileStaleLock) {
-      const reconciled = await options.reconcileStaleLock(existingPayload);
-      if (reconciled) {
-        const verification = await verifyLockFileIdentityAndLockId(
-          lockFilePath,
-          observedIdentity,
-          existingPayload.lockId,
-        );
-        if (verification !== 'match') {
-          throw new HostLockConflictError(
-            `Stale host lock changed during reconciliation at ${lockFilePath} (${verification}); refusing to unlink replacement lock.`,
-            existingPayload,
-            'active-owner',
-          );
-        }
-        await unlink(lockFilePath).catch((err: any) => {
-          if (err?.code !== 'ENOENT') throw err;
-        });
-        if (raceRetriesRemaining > 0) {
-          return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1, reservedLockId);
-        }
-        throw new HostLockStateError(
-          `UNSAFE_HOST_LOCK_FILE: exhausted retries reclaiming stale lock at ${lockFilePath}.`,
-        );
-      }
-      throw new HostLockConflictError(
-        `Stale host lock reclamation refused by reconciler (previous job: ${existingPayload.jobId}, PID: ${existingPayload.pid}, pidState: ${probe}, state: ${existingPayload.state})`,
-        existingPayload,
-        probe === 'dead' ? 'stale-dead-pid-barrier' : 'stale-heartbeat-barrier',
-      );
+      if (!observedIdentity) throw new HostLockStateError('HOST_LOCK_IDENTITY_MISSING');
+      throw new StaleLockDecisionRequired(existingPayload, observedIdentity);
     }
 
     // MANDATORY RECOVERY BARRIER:
