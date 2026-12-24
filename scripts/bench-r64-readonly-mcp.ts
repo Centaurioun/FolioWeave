@@ -4,6 +4,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createReadOnlyMcpServer } from '../src/server/mcp/read-adapter.ts';
 import { createReadQueryService } from '../src/server/mcp/read-service.ts';
+import { createReadSessionAuthority } from '../src/server/mcp/read-session-authority.ts';
 import {
   READ_SCHEMA_VERSION, ReadResultSchema, type ReadBinding, type ReadIdentity,
   type ReadRequest, type ReadSnapshot,
@@ -31,8 +32,10 @@ const requests: ReadRequest[] = [
   { kind: 'get_project_overview', projectId: 'bench-project' }, { kind: 'get_job_status', jobId: 'bench-job' },
 ];
 const now = () => new Date('2026-12-24T00:00:00.000Z');
+const authority = createReadSessionAuthority({ binding, now: () => 0 });
+const channel = authority.channel(authority.issue(identity, 300_000));
 function service() {
-  return createReadQueryService({ binding, now, channel: { resolveIdentity: async () => identity },
+  return createReadQueryService({ binding, now, channel,
     source: { read: async () => snapshot } });
 }
 function args(request: ReadRequest) {
@@ -124,4 +127,4 @@ async function main() {
   }, null, 2));
   if (failures.length) process.exitCode = 1;
 }
-main().catch(() => { console.error('Synthetic benchmark failed'); process.exitCode = 1; });
+main().finally(() => authority.close()).catch(() => { console.error('Synthetic benchmark failed'); process.exitCode = 1; });
