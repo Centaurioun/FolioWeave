@@ -7,6 +7,8 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import { runProbeProtocol, runIsolatedCodexProbe, buildSandboxProfile, runSandboxPreflight } from '../scripts/r65-codex-app-server-probe.ts';
 
+const fixture = {projectId:'project-1', jobId:'job-1', forbiddenProjectId:'project-other'};
+
 function mockChild(mode: string) {
   const program = `
     const readline = require('node:readline');
@@ -32,7 +34,20 @@ function mockChild(mode: string) {
       }
       if (m.method === 'thread/start') return reply(m.id,{thread:{id:'thread-1',ephemeral:true}});
       if (m.method === 'mcpServerStatus/list') return reply(m.id,{data:[{name:'folio',tools:{system_status:{name:'system_status'}},authStatus:'none'}],nextCursor:null});
-      if (m.method === 'mcpServer/tool/call') return reply(m.id,{content:[],structuredContent:{result:{status:'OK',kind:'system_status',data:{readOnly:true}}}});
+      if (m.method === 'mcpServer/tool/call') {
+        const {tool,arguments:args} = m.params;
+        let result;
+        if (tool === 'system_status') result = {status:'OK',kind:tool,data:{readOnly:true}};
+        else if (tool === 'list_projects') result = {status:'OK',kind:tool,data:[{projectId:'project-1'}]};
+        else if (tool === 'get_project_overview' && args.projectId === 'project-1')
+          result = {status:'OK',kind:tool,data:{projectId:process.env.MODE === 'wrong-project' ? 'other' : 'project-1'}};
+        else if (tool === 'get_project_overview' && args.projectId === 'project-other')
+          return reply(m.id,{isError:true,content:[],structuredContent:{result:{status:'ERROR',error:{code:'FORBIDDEN'}}}});
+        else if (tool === 'get_job_status' && args.jobId === 'job-1')
+          result = {status:'OK',kind:tool,data:{jobId:'job-1'}};
+        else process.exit(9);
+        return reply(m.id,{content:[],structuredContent:{result}});
+      }
       process.exit(8);
     });
   `;
@@ -40,14 +55,14 @@ function mockChild(mode: string) {
 }
 
 test('probe uses explicit methods and returns only allowed facts', async () => {
-  const result = await runProbeProtocol(mockChild('good'), {serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], timeoutMs:2000});
+  const result = await runProbeProtocol(mockChild('good'), {serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], fixture, timeoutMs:2000});
   assert.equal(result.discovery, true);
   assert.equal(result.readOnlyStatus, true);
   assert.doesNotMatch(JSON.stringify(result), /DO_NOT_EMIT/);
 });
 
 test('probe fails closed on unexpected configuration', async () => {
-  await assert.rejects(runProbeProtocol(mockChild('bad'), {serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], timeoutMs:2000}));
+  await assert.rejects(runProbeProtocol(mockChild('bad'), {serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], fixture, timeoutMs:2000}));
 });
 
 test('isolated launcher requires explicit opt-in', async () => {
@@ -57,7 +72,7 @@ test('isolated launcher requires explicit opt-in', async () => {
 for (const mode of ['hang', 'oversize', 'request']) {
   test('probe rejects ' + mode + ' without returning raw data', async () => {
     await assert.rejects(runProbeProtocol(mockChild(mode), {
-      serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], timeoutMs:500,
+      serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], fixture, timeoutMs:500,
     }), /PROBE_PROTOCOL_FAILED/);
   });
 }
@@ -65,7 +80,7 @@ for (const mode of ['hang', 'oversize', 'request']) {
 for (const mode of ['wrong-env', 'extra-server', 'wrong-args', 'inline-env', 'http']) {
   test('rejects effective MCP configuration: ' + mode, async () => {
     await assert.rejects(runProbeProtocol(mockChild(mode), {
-      serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], timeoutMs:2000,
+      serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], fixture, timeoutMs:2000,
     }), /PROBE_PROTOCOL_FAILED/);
   });
 }
@@ -138,4 +153,21 @@ test('macOS sandbox permits synthetic socket and root writes while denying IP an
     await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
     await rm(base, {recursive:true,force:true});
   }
+});
+
+test('probe verifies scoped synthetic tool results without returning IDs', async () => {
+  const result = await runProbeProtocol(mockChild('good'), {
+    serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], fixture, timeoutMs:2000,
+  });
+  assert.equal(result.projectsVerified, true);
+  assert.equal(result.projectVerified, true);
+  assert.equal(result.jobVerified, true);
+  assert.equal(result.forbiddenVerified, true);
+  assert.doesNotMatch(JSON.stringify(result), /project-1|job-1|project-other/);
+});
+
+test('probe rejects a mismatched project projection', async () => {
+  await assert.rejects(runProbeProtocol(mockChild('wrong-project'), {
+    serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], fixture, timeoutMs:2000,
+  }), /PROBE_PROTOCOL_FAILED/);
 });
