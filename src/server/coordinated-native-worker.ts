@@ -51,7 +51,7 @@ export function createCoordinatedNativeWorker<Scope>(
       if (dispatched || info.jobId !== binding.jobId || !info.hostLockId || !info.runDir) {
         throw new Error('COORDINATED_NATIVE_DISPATCH_BINDING_MISMATCH');
       }
-      input.commitDispatchIntent();
+      input.commitDispatchIntent({ jobId: info.jobId, hostLockId: info.hostLockId, runDir: info.runDir });
       dispatched = true;
       const committedAt = new Date().toISOString();
       // The coordinator persists the intent and reservation. This receipt binds

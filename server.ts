@@ -1492,10 +1492,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
     // Persist only JSON data; the same projection is recomputed before dispatch.
     return { descriptor, scope, operation, native, semanticContext, sourceArtifact, overflowLayout };
   }
+  const executionAuthorityRoot = path.resolve(options.executionAuthorityRoot ?? path.join(dataRoot, 'execution-authority-v1'));
   function executionProjection(resolved: Awaited<ReturnType<typeof resolveExecutionDescriptor>>) {
-    const root = realpathSync(dataRoot);
-    const stat = statSync(root);
-    const workspaceIdentity = crypto.createHash('sha256').update(JSON.stringify([root, stat.dev, stat.ino])).digest('hex');
+    const root = realpathSync(executionAuthorityRoot);
+    const stat = statSync(root, { bigint: true });
+    const workspaceIdentity = crypto.createHash('sha256').update(JSON.stringify([root, String(stat.dev), String(stat.ino)])).digest('hex');
     return { productionRunId: resolved.descriptor.productionRunId, workspaceIdentity,
       descriptor: resolved.descriptor, approvalScope: resolved.scope };
   }
@@ -1504,7 +1505,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       ? localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId ?? null : null,
     resolveScope: async (value) => executionProjection(await resolveExecutionDescriptor(value)),
     openAuthority: () => openExecutionAuthority({
-      dataRoot: path.resolve(options.executionAuthorityRoot ?? path.join(dataRoot, 'execution-authority-v1')),
+      dataRoot: executionAuthorityRoot,
       ...(options.now ? { now: options.now } : {}),
     }),
     execute: async (authority, input) => {
@@ -1514,7 +1515,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
         throw new Error('EXECUTION_AUTHORITY_NATIVE_KEY_UNAVAILABLE');
       }
       const worker = createCoordinatedNativeWorker<ReturnType<typeof executionProjection>>({
-        trustedDataRoot: dataRoot,
+        trustedDataRoot: executionAuthorityRoot,
         resolveRequest: async (execution) => {
           const resolved = await resolveExecutionDescriptor(execution.scope.descriptor);
           if (canonicalJson(executionProjection(resolved)) !== canonicalJson(execution.scope)) {
@@ -1530,7 +1531,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
               crypto.createHash('sha256').update(composed).digest('hex') !== native.nativeComposedIdmlSha256) {
             throw new Error('EXECUTION_AUTHORITY_SOURCE_MISMATCH');
           }
-          const workspaceRoot = realpathSync(dataRoot);
+          const workspaceRoot = realpathSync(executionAuthorityRoot);
           const [docxPath, composedIdmlPath] = await Promise.all([
             materializeExecutionInput(workspaceRoot, docx, native.nativeSourceDocxSha256, 'docx'),
             materializeExecutionInput(workspaceRoot, composed, native.nativeComposedIdmlSha256, 'idml'),

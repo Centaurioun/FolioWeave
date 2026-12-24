@@ -4,6 +4,7 @@
  * service. This module never performs native work itself.
  */
 export type ExecutionOutcome = 'succeeded' | 'failed' | 'unknown';
+export type DispatchHostBinding = { jobId: string; hostLockId: string; runDir: string };
 
 type Awaitable<T> = T | Promise<T>;
 
@@ -17,7 +18,7 @@ export interface ExecutionAuthorityPort<Scope> {
   }>;
   reserve(input: { runId: string; actorId: string; admissionId: string }): Awaitable<{ reservationId: string }>;
   /** Must commit synchronously, or throw. */
-  beginDispatch(input: { runId: string; reservationId: string }): unknown;
+  beginDispatch(input: { runId: string; reservationId: string; hostBinding: DispatchHostBinding }): unknown;
   finish(input: { runId: string; reservationId: string; outcome: ExecutionOutcome }): Awaitable<unknown>;
 }
 
@@ -31,7 +32,7 @@ export interface TrustedExecutionInput<Scope> {
   readonly scope: FrozenScope<Scope>;
   readonly scopeDigest: string;
   /** Call once, synchronously, immediately before the first external dispatch. */
-  readonly commitDispatchIntent: () => void;
+  readonly commitDispatchIntent: (hostBinding: DispatchHostBinding) => void;
 }
 
 /**
@@ -82,14 +83,14 @@ export class ExecutionCoordinator<Scope> {
     let attempted = false;
     let invalid = false;
     let closed = false;
-    const commitDispatchIntent = (): void => {
+    const commitDispatchIntent = (hostBinding: DispatchHostBinding): void => {
       if (closed || attempted) {
         invalid = true;
         throw new Error('EXECUTION_DISPATCH_INTENT_ALREADY_USED');
       }
       attempted = true;
       try {
-        const result = this.authority.beginDispatch({ runId, reservationId });
+        const result = this.authority.beginDispatch({ runId, reservationId, hostBinding });
         if (result && typeof (result as { then?: unknown }).then === 'function') {
           throw new Error('EXECUTION_DISPATCH_INTENT_MUST_BE_SYNCHRONOUS');
         }
