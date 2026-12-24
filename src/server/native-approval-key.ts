@@ -6,7 +6,20 @@ import os from 'node:os';
 
 const KEY_BYTES = 32;
 
-async function assertTrustedDirectoryChain(directoryPath: string): Promise<void> {
+type ApprovalPathOwnerKind = 'ancestor-directory' | 'private-directory' | 'key-file';
+
+/** Root-owned system ancestors and the current user are trusted; private roots and key files must belong to this process user. */
+export function isTrustedApprovalPathOwner(
+  actualUid: number,
+  processUid: number | undefined,
+  kind: ApprovalPathOwnerKind,
+): boolean {
+  if (processUid === undefined) return false;
+  if (kind === 'ancestor-directory') return actualUid === 0 || actualUid === processUid;
+  return actualUid === processUid;
+}
+
+async function assertTrustedDirectoryChain(directoryPath: string, requirePrivateLeaf = true): Promise<void> {
   const absolute = await realpath(path.resolve(directoryPath));
   const parts: string[] = [];
   let cursor = absolute;
@@ -21,16 +34,20 @@ async function assertTrustedDirectoryChain(directoryPath: string): Promise<void>
     if (!info.isDirectory() || info.isSymbolicLink()) {
       throw new Error('APPROVAL_HMAC_KEY_DIRECTORY_CHAIN_UNTRUSTED');
     }
-    const isLeaf = index === parts.length - 1;
-    const stickyRootDirectory = !isLeaf && info.uid === 0 && (info.mode & 0o1000) !== 0;
+    const isPrivateLeaf = requirePrivateLeaf && index === parts.length - 1;
+    const stickyRootDirectory = !isPrivateLeaf && info.uid === 0 && (info.mode & 0o1000) !== 0;
     if ((info.mode & 0o022) !== 0 && !stickyRootDirectory) {
       throw new Error('APPROVAL_HMAC_KEY_DIRECTORY_CHAIN_UNTRUSTED');
     }
-    if (isLeaf && (info.mode & 0o077) !== 0) {
+    if (isPrivateLeaf && (info.mode & 0o077) !== 0) {
       throw new Error('APPROVAL_HMAC_KEY_ROOT_NOT_PRIVATE_DIRECTORY');
     }
-    if (isLeaf && owner !== undefined && info.uid !== owner) {
+    if (isPrivateLeaf && owner !== undefined && info.uid !== owner) {
       throw new Error('APPROVAL_HMAC_KEY_DIRECTORY_OWNER_UNTRUSTED');
+    }
+    const ownerKind = isPrivateLeaf ? 'private-directory' : 'ancestor-directory';
+    if (!isTrustedApprovalPathOwner(info.uid, owner, ownerKind)) {
+      throw new Error(isPrivateLeaf ? 'APPROVAL_HMAC_KEY_DIRECTORY_OWNER_UNTRUSTED' : 'APPROVAL_HMAC_KEY_DIRECTORY_CHAIN_UNTRUSTED');
     }
   }
 }
@@ -65,11 +82,16 @@ export async function loadNativeApprovalKey(options: {
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
     throw new Error('APPROVAL_HMAC_KEY_FILE_NOT_PRIVATE_REGULAR');
   }
+  const processUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  if (!isTrustedApprovalPathOwner(before.uid, processUid, 'key-file')) {
+    throw new Error('APPROVAL_HMAC_KEY_FILE_OWNER_UNTRUSTED');
+  }
   let handle;
   try {
     handle = await open(absolute, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
     const opened = await handle.stat();
     if (!opened.isFile() || opened.nlink !== 1 || (opened.mode & 0o077) !== 0 ||
+        !isTrustedApprovalPathOwner(opened.uid, processUid, 'key-file') ||
         before.dev !== opened.dev || before.ino !== opened.ino || opened.size > 1024) {
       throw new Error('APPROVAL_HMAC_KEY_FILE_CHANGED_OR_UNSAFE');
     }
@@ -95,6 +117,20 @@ export async function initializeNativeApprovalKey(dataRoot: string): Promise<str
     throw new Error('APPROVAL_HMAC_KEY_INITIALIZATION_CONFLICTS_WITH_CONFIGURED_TRUST_ROOT');
   }
   const requestedRoot = path.resolve(dataRoot);
+  // Validate the existing path before mkdir so an unsafe configured root is never modified.
+  let existingAncestor = requestedRoot;
+  while (true) {
+    try {
+      existingAncestor = await realpath(existingAncestor);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      const parent = path.dirname(existingAncestor);
+      if (parent === existingAncestor) throw new Error('APPROVAL_HMAC_KEY_TRUST_ROOT_UNAVAILABLE');
+      existingAncestor = parent;
+    }
+  }
+  await assertTrustedDirectoryChain(existingAncestor, false);
   await mkdir(requestedRoot, { recursive: true, mode: 0o700 });
   const root = await realpath(requestedRoot);
   await assertTrustedDirectoryChain(root);

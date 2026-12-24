@@ -3,7 +3,7 @@ import { chmod, mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from 'n
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { initializeNativeApprovalKey, loadNativeApprovalKey } from '../src/server/native-approval-key.ts';
+import { initializeNativeApprovalKey, isTrustedApprovalPathOwner, loadNativeApprovalKey } from '../src/server/native-approval-key.ts';
 import { listenLocalOnly } from '../server.ts';
 import express from 'express';
 
@@ -20,6 +20,18 @@ test('approval key initialization is private, no-overwrite, and loadable without
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('synthetic ownership policy accepts trusted system ancestors and rejects foreign owners', () => {
+  // This is a pure policy seam; it does not claim that the host filesystem was changed or exercised with another UID.
+  assert.equal(isTrustedApprovalPathOwner(0, 501, 'ancestor-directory'), true);
+  assert.equal(isTrustedApprovalPathOwner(501, 501, 'ancestor-directory'), true);
+  assert.equal(isTrustedApprovalPathOwner(502, 501, 'ancestor-directory'), false);
+  assert.equal(isTrustedApprovalPathOwner(501, undefined, 'ancestor-directory'), false);
+  assert.equal(isTrustedApprovalPathOwner(501, 501, 'private-directory'), true);
+  assert.equal(isTrustedApprovalPathOwner(0, 501, 'private-directory'), false);
+  assert.equal(isTrustedApprovalPathOwner(502, 501, 'key-file'), false);
+  assert.equal(isTrustedApprovalPathOwner(0, 0, 'key-file'), true);
 });
 
 test('approval key loader rejects a symlink and an oversized key file', async () => {
@@ -45,6 +57,9 @@ test('approval key initialization rejects a writable ancestor and a non-private 
     await mkdir(root, { mode: 0o700 });
     await chmod(parent, 0o777);
     await assert.rejects(() => initializeNativeApprovalKey(root), /APPROVAL_HMAC_KEY_DIRECTORY_CHAIN_UNTRUSTED/);
+    const absentRoot = path.join(parent, 'not-created', 'private');
+    await assert.rejects(() => initializeNativeApprovalKey(absentRoot), /APPROVAL_HMAC_KEY_DIRECTORY_CHAIN_UNTRUSTED/);
+    await assert.rejects(() => stat(path.dirname(absentRoot)), { code: 'ENOENT' });
     await chmod(parent, 0o700);
     await chmod(root, 0o755);
     await assert.rejects(() => initializeNativeApprovalKey(root), /APPROVAL_HMAC_KEY_ROOT_NOT_PRIVATE_DIRECTORY/);
