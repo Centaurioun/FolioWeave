@@ -64,7 +64,8 @@ export interface ProbeProtocolOptions {
 /** Drive only the enumerated app-server methods. Raw replies and stderr never escape. */
 export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, options: ProbeProtocolOptions, owned = false) {
   if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 60_000) {
-    child.kill('SIGKILL');
+    if (!owned) child.kill('SIGKILL');
+    else child.stdin.end();
     throw new Error('INVALID_PROBE_TIMEOUT');
   }
   child.stderr.resume();
@@ -72,7 +73,7 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
   child.on('error', () => {});
   let timer: ReturnType<typeof setTimeout>;
   const deadline = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('PROBE_TIMEOUT')); }, options.timeoutMs);
+    timer = setTimeout(() => { if (!owned) child.kill('SIGKILL'); reject(new Error('PROBE_TIMEOUT')); }, options.timeoutMs);
   });
   let pending = Buffer.alloc(0);
   const lines = (async function* () {
@@ -223,59 +224,49 @@ export function buildSandboxProfile(root: string, socketPath: string, home: stri
   ].join('\n');
 }
 
-/** Own only a freshly spawned detached group. A process that escapes the group
- * is outside this check, so group quiescence is not a general service guarantee. */
+/** Request graceful shutdown and observe the detached group. Signal 0 only
+ * checks existence. No terminating signal is sent to a PID or process group.
+ * Group IDs may be recycled, so a surviving or inaccessible group is uncertain.
+ * Processes that leave the group and OS services are outside this observation. */
 async function withOwnedGroup<T>(child: ChildProcessWithoutNullStreams, work: () => Promise<T>): Promise<T> {
   child.on('error', () => {});
+  child.stdin.on('error', () => {});
   const pid = child.pid;
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
   if (!pid || pid <= 1) {
-    child.kill('SIGKILL');
-    await Promise.race([closed, new Promise<void>(resolve => setTimeout(resolve, 2000))]);
+    child.stdin.end();
     throw new Error('PROBE_PROCESS_GROUP_UNAVAILABLE');
   }
   try { process.kill(-pid, 0); }
   catch {
-    child.kill('SIGKILL');
-    await Promise.race([closed, new Promise<void>(resolve => setTimeout(resolve, 2000))]);
-    throw new Error('PROBE_PROCESS_GROUP_UNAVAILABLE');
+    child.unref();
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
+    throw new Error(`PROBE_PROCESS_GROUP_NOT_QUIESCENT pid=${pid}`);
   }
-  let completed = false;
-  try {
-    const result = await work();
-    completed = true;
-    return result;
-  } finally {
-    let failed = false;
-    if (completed) {
-      let graceTimer: ReturnType<typeof setTimeout>;
-      await Promise.race([closed, new Promise<void>(resolve => { graceTimer = setTimeout(resolve, 1500); })]);
-      clearTimeout(graceTimer!);
-    }
-    try { process.kill(-pid, 'SIGKILL'); }
-    catch (error) {
-      // macOS can return EPERM while a just-killed leader is exiting. The
-      // subsequent closed + absent checks still have to establish quiescence.
-      if (!['ESRCH', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) failed = true;
-    }
-    let closeTimer: ReturnType<typeof setTimeout>;
+  try { return await work(); }
+  finally {
+    if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end();
+    child.stdout.resume();
+    child.stderr.resume();
+    let timer: ReturnType<typeof setTimeout>;
     const didClose = await Promise.race([
       closed.then(() => true),
-      new Promise<boolean>(resolve => { closeTimer = setTimeout(() => resolve(false), 2000); }),
+      new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 2000); }),
     ]);
-    clearTimeout(closeTimer!);
-    if (!didClose) failed = true;
+    clearTimeout(timer!);
     let absent = false;
-    for (let attempt = 0; attempt < 40; attempt++) {
-      try { process.kill(-pid, 0); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ESRCH') absent = true;
-        else failed = true;
-        break;
-      }
-      await new Promise(resolve => setTimeout(resolve, 50));
+    try { process.kill(-pid, 0); }
+    catch (error) { absent = (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+    if (!didClose || !absent) {
+      // Release local handles without signalling a potentially recycled group.
+      child.unref();
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      throw new Error(`PROBE_PROCESS_GROUP_NOT_QUIESCENT pid=${pid}`);
     }
-    if (failed || !absent) throw new Error('PROBE_PROCESS_GROUP_NOT_QUIESCENT');
   }
 }
 
@@ -378,9 +369,9 @@ export async function runSandboxPreflight(root: string, socketPath: string, home
         observed.readOutside !== false || observed.writeOutside !== false ||
         observed.unrelatedExec !== false || observed.ip !== false) throw new Error('SANDBOX_PREFLIGHT_FAILED');
   } catch (error) {
-    if (error instanceof Error && ['PROBE_PROCESS_GROUP_NOT_QUIESCENT', 'PROBE_PROCESS_GROUP_UNAVAILABLE'].includes(error.message)) {
+    if (error instanceof Error && (error.message.startsWith('PROBE_PROCESS_GROUP_NOT_QUIESCENT') || error.message === 'PROBE_PROCESS_GROUP_UNAVAILABLE')) {
       preserveCanaries = true;
-      throw new Error(`SANDBOX_PREFLIGHT_GROUP_NOT_QUIESCENT: ${protectedDir} ${writeCanary}`);
+      throw new Error(`SANDBOX_PREFLIGHT_GROUP_NOT_QUIESCENT: ${error.message} ${protectedDir} ${writeCanary}`);
     }
     throw new Error('SANDBOX_PREFLIGHT_FAILED');
   } finally {
