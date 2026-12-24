@@ -1,3 +1,4 @@
+import { validateModalObservation } from './modal-observation.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { link, lstat, mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises';
@@ -72,6 +73,8 @@ export interface ReconciliationOptions {
     readonly confirmedAt: string;
     readonly hostName: string;
     readonly hostVersion: string;
+    /** Required for an interrupted read-only preflight before EXECUTING. */
+    readonly hostIdentity?: string;
   };
 }
 
@@ -368,6 +371,13 @@ export async function reconcileJob(
     return { jobId, status: 'reconciliation-blocked', canReclaimLock: false, details: { reason: String(error) } };
   }
   const dispatchStarted = jobRecord.transitions.some((transition) => transition.state === 'EXECUTING');
+  const lastTransition = jobRecord.transitions.at(-1);
+  const preflightOutcomeUnknown = !dispatchStarted && jobRecord.state === 'UNKNOWN_RECOVERY_BARRIER' &&
+    jobRecord.barrierActive && lastTransition?.details?.dispatchEvidence === 'host-preflight-outcome-unknown' &&
+    lastTransition.details.hostIdentity === lockPayload.hostIdentity &&
+    lockPayload.details?.operation === 'preflight-host' &&
+    ((lastTransition.details.step === 'host-preflight' && lockPayload.details?.step === 'preflight-idle-check') ||
+     (lastTransition.details.step === 'dispatch-preflight' && lockPayload.details?.step === 'preflight-dispatch-check'));
   const preDispatch = !dispatchStarted && ['PENDING', 'ACQUIRED'].includes(jobRecord.state) && lockPayload.state === 'reserved';
 
   if (preDispatch) {
@@ -392,7 +402,7 @@ export async function reconcileJob(
   }
 
   const allowedDispatchedLockStates = ['dispatched', 'unknown-outcome', 'reconciliation-required', 'response-received', 'reconciled', 'released'];
-  if (!dispatchStarted || !allowedDispatchedLockStates.includes(lockPayload.state) ||
+  if ((!dispatchStarted && !preflightOutcomeUnknown) || !allowedDispatchedLockStates.includes(lockPayload.state) ||
       (jobRecord.state === 'UNKNOWN_RECOVERY_BARRIER' && !jobRecord.barrierActive) ||
       (!jobRecord.barrierActive && !['EXECUTING', 'COMPLETED'].includes(jobRecord.state))) {
     return { jobId, status: 'reconciliation-blocked', canReclaimLock: false,
@@ -467,12 +477,12 @@ export async function reconcileJob(
     try {
       const preflight = await options.runner({
         runDir: effectiveRunDir ?? path.join(store.storeDirectory, 'temp'),
-        stepName: 'reconcile-preflight',
+        stepName: `reconcile-preflight-${randomUUID()}`,
         params: { operation: 'preflight-host' },
         timeoutMs: 10_000,
       });
 
-      if (preflight.parsedResult?.ok !== true || !preflight.parsedResult?.host) {
+      if (validateModalObservation(preflight.parsedResult).state !== 'clear' || !preflight.parsedResult?.host) {
         throw new Error('Host preflight response is missing or ambiguous');
       }
       const host = preflight.parsedResult.host as { documentCount?: number; modalState?: boolean; name?: string; version?: string };
@@ -484,7 +494,11 @@ export async function reconcileJob(
 
       if (count === 0) {
         hostClean = true;
-        hostObservation = { name: host.name, version: host.version, modalState: false, initialDocumentCount: 0, finalDocumentCount: 0, clean: true };
+        hostObservation = {
+          name: host.name, version: host.version, modalState: false,
+          modalObservation: { state: 'clear', source: 'indesign-dom-modal-state', capturedAt: preflight.parsedResult.capturedAt },
+          initialDocumentCount: 0, finalDocumentCount: 0, clean: true,
+        };
       } else if (successEvidenceAvailable && jobRecord?.nativeDocId && count === 1) {
         // Exactly one document open: attempt safe close if it matches our target
         try {
@@ -493,10 +507,23 @@ export async function reconcileJob(
             runner: options.runner,
             expectedNativeDocumentId: jobRecord.nativeDocId,
             expectedPath: jobRecord.workingInddPath,
+            stepName: `reconcile-close-target-${randomUUID()}`,
           });
-          hostClean = closeReceipt.remainingDocumentCount === 0;
+          if (closeReceipt.remainingDocumentCount !== 0) throw new Error('Host still has open documents');
+          const terminal = await options.runner({
+            runDir: effectiveRunDir ?? path.join(store.storeDirectory, 'temp'),
+            stepName: `reconcile-terminal-preflight-${randomUUID()}`,
+            params: { operation: 'preflight-host' },
+            timeoutMs: 10_000,
+          });
+          const terminalHost = terminal.parsedResult?.host;
+          hostClean = validateModalObservation(terminal.parsedResult).state === 'clear' &&
+            terminalHost?.documentCount === 0 && terminalHost.name === host.name && terminalHost.version === host.version;
           hostObservation = {
-            name: host.name, version: host.version, modalState: false,
+            name: host.name, version: host.version, modalState: hostClean ? false : null,
+            modalObservation: hostClean
+              ? { state: 'clear', source: 'indesign-dom-modal-state', capturedAt: terminal.parsedResult.capturedAt }
+              : { state: 'unknown' },
             initialDocumentCount: count, finalDocumentCount: closeReceipt.remainingDocumentCount,
             clean: hostClean,
           };
@@ -539,7 +566,7 @@ export async function reconcileJob(
   }
 
   // Determine outcome
-  const successConfirmed = inddValid && pdfValid && manifestValid && hostClean;
+  const successConfirmed = !preflightOutcomeUnknown && inddValid && pdfValid && manifestValid && hostClean;
 
   if (successConfirmed) {
     const reconciliationEvidence = {
@@ -567,7 +594,9 @@ export async function reconcileJob(
     typeof operatorProof.hostVersion === 'string' && !!operatorProof.hostVersion && Number.isFinite(confirmationTime) &&
     confirmationTime <= Date.now() && Date.now() - confirmationTime <= 5 * 60_000;
   const executingTransition = jobRecord.transitions.find((transition) => transition.state === 'EXECUTING');
-  const originalHost = (executingTransition?.details?.host ?? {}) as { name?: string; version?: string };
+  const originalHost = (preflightOutcomeUnknown && operatorProof?.hostIdentity === lockPayload.hostIdentity
+    ? { name: operatorProof.hostName, version: operatorProof.hostVersion }
+    : executingTransition?.details?.host ?? {}) as { name?: string; version?: string };
   if (matchingOperatorProof && hostClean && hostObservation?.initialDocumentCount === 0 &&
       !foreignDocsPresent && !successConfirmed && originalHost.name === operatorProof.hostName &&
       originalHost.version === operatorProof.hostVersion && hostObservation.name === operatorProof.hostName &&
@@ -584,6 +613,7 @@ export async function reconcileJob(
     }
     const details = {
       outcome: 'failure-cleaned', lockId: jobRecord.hostLockId, hostObservation,
+      ...(preflightOutcomeUnknown ? { dispatchEvidence: 'host-preflight-outcome-unknown' } : {}),
       operatorQuiescence: { ...operatorProof }, artifactObservations,
       artifactDetails,
     };
@@ -653,12 +683,12 @@ export async function releaseReconciledHostLock(
     if (!options?.runner) throw new Error('HOST_EVIDENCE_REQUIRED: operator release requires a fresh live InDesign preflight');
     const hostCheck = await options.runner({
       runDir: record!.runDir,
-      stepName: 'operator-release-preflight',
+      stepName: `operator-release-preflight-${randomUUID()}`,
       params: { operation: 'preflight-host' },
       timeoutMs: 10_000,
     });
     const currentHost = hostCheck.parsedResult?.host as { name?: string; version?: string; modalState?: boolean; documentCount?: number } | undefined;
-    if (hostCheck.parsedResult?.ok !== true || !currentHost || currentHost.modalState !== false ||
+    if (validateModalObservation(hostCheck.parsedResult).state !== 'clear' || !currentHost ||
         currentHost.documentCount !== 0 || currentHost.name !== hostObservation?.name ||
         currentHost.version !== hostObservation?.version) {
       throw new Error('HOST_EVIDENCE_MISMATCH: InDesign is unreachable, dirty, modal, or differs from reconciled host identity');

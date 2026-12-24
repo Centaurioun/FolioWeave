@@ -492,14 +492,19 @@
 
   function getModalState() {
     try {
-      if (app && typeof app.modalState === "boolean") return app.modalState;
-    } catch (_e) {}
-    return false;
+      var value = app && app.modalState;
+      return typeof value === "boolean" ? value : null;
+    } catch (_e) {
+      return null;
+    }
   }
 
   function handlePreflightHost() {
     var docs = app && app.documents ? app.documents : null;
-    var docCount = docs && isSafeInt(docs.length) ? docs.length : 0;
+    if (!docs || !isSafeInt(docs.length) || docs.length < 0 || docs.length > MAX_ITEMS) {
+      throw new Error("host-document-count-unknown");
+    }
+    var docCount = docs.length;
     var openDocs = [];
     for (var i = 0; i < docCount; i++) {
       var d = typeof docs.item === "function" ? docs.item(i) : docs[i];
@@ -509,6 +514,11 @@
         modified: Boolean(d && d.modified === true)
       });
     }
+    var modalState = getModalState();
+    // ExtendScript's nested conditional expressions can mis-evaluate.
+    var modalObservationState = "unknown";
+    if (modalState === false) modalObservationState = "clear";
+    else if (modalState === true) modalObservationState = "modal-present";
     return {
       ok: true,
       operation: "preflight-host",
@@ -516,7 +526,11 @@
       host: {
         name: boundedText(app && app.name),
         version: boundedText(app && app.version),
-        modalState: getModalState(),
+        modalState: modalState,
+        modalObservation: {
+          state: modalObservationState,
+          source: "indesign-dom-modal-state"
+        },
         documentCount: docCount,
         openDocuments: openDocs
       }
@@ -530,7 +544,7 @@
     if (!isWithinFolder(expectedOutputPath, expectedOutputDir)) {
       throw new Error("temporary-file-location-could-not-be-confirmed");
     }
-    if (getModalState()) {
+    if (getModalState() !== false) {
       throw new Error("host-in-modal-state");
     }
     if (!app || !app.documents || app.documents.length !== 0) {
@@ -740,7 +754,7 @@
     if (!params || typeof params !== "object") throw new Error("missing-inspect-params");
     var target = requireTarget(params.target);
 
-    if (getModalState()) {
+    if (getModalState() !== false) {
       throw new Error("host-in-modal-state");
     }
     var docs = app && app.documents;
@@ -978,7 +992,7 @@
 
   function handlePlaceDocxTargetStory(params, heartbeatPath) {
     if (!params || typeof params !== "object") throw new Error("missing-place-docx-params");
-    if (getModalState()) throw new Error("host-in-modal-state");
+    if (getModalState() !== false) throw new Error("host-in-modal-state");
 
     var docs = app && app.documents;
     if (!docs || docs.length === 0) throw new Error("no-documents-open");
@@ -1227,7 +1241,7 @@
 
   function handleInspectComposedDocument(params) {
     if (!params || typeof params !== "object") throw new Error("missing-inspect-composed-params");
-    if (getModalState()) throw new Error("host-in-modal-state");
+    if (getModalState() !== false) throw new Error("host-in-modal-state");
 
     var docs = app && app.documents;
     if (!docs || docs.length !== 1) {
@@ -1567,7 +1581,7 @@
 
   function handleOpenTargetDocument(params) {
     if (!params || typeof params !== "object") throw new Error("missing-open-params");
-    if (getModalState()) throw new Error("host-in-modal-state");
+    if (getModalState() !== false) throw new Error("host-in-modal-state");
     var allowUnsaved = Boolean(params.allowUnsaved === true);
     var filePath = params.filePath;
     var allowedFolder = params.allowedFolder || params.expectedOutputDir;
@@ -1643,6 +1657,8 @@
 
       var result = withNeverInteract(function () {
         if (op === "preflight-host") return handlePreflightHost();
+        // Recheck at the native mutation boundary, including recovery close.
+        if (getModalState() !== false) throw new Error("host-in-modal-state-or-unknown");
         if (op === "create-synthetic-fixture") return handleCreateSyntheticFixture(params, heartbeatPath);
         if (op === "inspect-target-document") return handleInspectTargetDocument(params);
         if (op === "inspect-composed-document") return handleInspectComposedDocument(params);

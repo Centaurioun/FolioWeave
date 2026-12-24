@@ -1,3 +1,4 @@
+import { validateModalObservation } from './modal-observation.ts';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -27,6 +28,7 @@ export class HostPreflightError extends Error {
 export interface AssertHostIdleOptions {
   readonly runDir?: string;
   readonly timeoutMs?: number;
+  readonly stepName?: 'preflight-idle-check' | 'preflight-dispatch-check';
 }
 
 /**
@@ -49,7 +51,7 @@ export async function assertHostIdleAndClean(
   try {
     const dispatch = await runner({
       runDir,
-      stepName: 'preflight-idle-check',
+      stepName: options?.stepName ?? 'preflight-idle-check',
       params: { operation: 'preflight-host' },
       timeoutMs,
     });
@@ -63,22 +65,18 @@ export async function assertHostIdleAndClean(
     );
   }
 
-  const host = parsed.host as {
-    name?: string;
-    version?: string;
-    modalState?: boolean;
-    documentCount?: number;
-  } | undefined;
-
-  if (Boolean(host?.modalState)) {
+  const observation = validateModalObservation(parsed);
+  if (observation.state !== 'clear') {
     throw new HostPreflightError(
-      'HOST_MODAL_STATE',
-      'Refusing native operation: Adobe InDesign host is currently in a modal state.',
-      { host },
+      observation.state === 'modal-present' ? 'HOST_MODAL_STATE' : 'HOST_MODAL_UNKNOWN',
+      observation.state === 'modal-present'
+        ? 'Refusing native operation: Adobe InDesign host is currently in a modal state.'
+        : 'Refusing native operation: a fresh, explicit clear modal observation is required.',
+      { observation },
     );
   }
-
-  const docCount = Number(host?.documentCount ?? 0);
+  const host = parsed.host as { name: string; version: string; documentCount: number };
+  const docCount = host.documentCount;
   if (docCount !== 0) {
     throw new HostPreflightError(
       'HOST_DIRTY_OPEN_DOCUMENTS',

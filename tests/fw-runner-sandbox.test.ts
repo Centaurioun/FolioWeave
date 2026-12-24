@@ -734,3 +734,67 @@ test('C:FW-0.4.2>FW-1.2.2 contract compatibility: descriptor fingerprint, verify
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('repeated preflight gates retain separate exclusive IPC files', async () => {
+  const fx = await createSandboxFixtures('fw-sb-preflight-gates-');
+  let count = 0;
+  const stubSpawn = (() => {
+    const child = createFakeChild(51202 + count);
+    const step = count++ === 0 ? 'preflight-idle-check' : 'preflight-dispatch-check';
+    setImmediate(async () => {
+      child.emit('spawn');
+      await writeFile(path.join(fx.runDir, step + '-result.json'), JSON.stringify({
+        ok: true, operation: 'preflight-host', capturedAt: new Date().toISOString(),
+        host: { name: 'Adobe InDesign', version: '22.0.1.10', documentCount: 0,
+          modalState: false, modalObservation: { state: 'clear', source: 'indesign-dom-modal-state' } },
+      }), { mode: 0o600 });
+      child.stdout.end('ok');
+      child.stderr.end();
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    });
+    return child;
+  }) as unknown as typeof import('node:child_process').spawn;
+  try {
+    const { assertHostIdleAndClean } = await import('../packages/native-bridge/src/preflight.ts');
+    const runner = createOsascriptAppleEventRunner({ executablePath: fx.stubBin, allowedBinaries: [fx.stubBin],
+      hostRuntimeJsxPath: fx.scriptPath, allowedScriptRoot: fx.scriptDir, spawn: stubSpawn });
+    await assertHostIdleAndClean(runner, { runDir: fx.runDir });
+    await assertHostIdleAndClean(runner, { runDir: fx.runDir, stepName: 'preflight-dispatch-check' });
+    assert.equal(count, 2);
+    for (const step of ['preflight-idle-check', 'preflight-dispatch-check']) {
+      assert.ok((await lstat(path.join(fx.runDir, step + '-params.json'))).isFile());
+    }
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('runner refuses pre-existing results before dispatch and rejects host IPC errors', async () => {
+  const fx = await createSandboxFixtures('fw-sb-stale-result-');
+  let spawned = 0;
+  const stubSpawn = (() => {
+    spawned++;
+    const child = createFakeChild(51220);
+    setImmediate(async () => {
+      child.emit('spawn');
+      await writeFile(path.join(fx.runDir, 'error-result.json'), JSON.stringify({ ok: true }), { mode: 0o600 });
+      child.stdout.end('ERR:ipc-output-file-open-failed');
+      child.stderr.end();
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    });
+    return child;
+  }) as unknown as typeof import('node:child_process').spawn;
+  try {
+    const runner = createOsascriptAppleEventRunner({ executablePath: fx.stubBin, allowedBinaries: [fx.stubBin],
+      hostRuntimeJsxPath: fx.scriptPath, allowedScriptRoot: fx.scriptDir, spawn: stubSpawn });
+    await writeFile(path.join(fx.runDir, 'stale-result.json'), '{"ok":true}', { mode: 0o600 });
+    await assert.rejects(runner({ runDir: fx.runDir, stepName: 'stale', params: { operation: 'preflight-host' } }), /EEXIST/);
+    assert.equal(spawned, 0);
+    await assert.rejects(runner({ runDir: fx.runDir, stepName: 'error', params: { operation: 'preflight-host' } }), /Host runtime reported an IPC error/);
+    assert.equal(spawned, 1);
+  } finally {
+    await fx.cleanup();
+  }
+});

@@ -1,3 +1,4 @@
+import { validateModalObservation } from './modal-observation.ts';
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
@@ -495,6 +496,9 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
         const bootstrapPath = path.join(safeRunDir, `${stepSlug}-bootstrap.jsx`);
         const timeoutSeconds = Math.max(1, Math.ceil(timeoutMs / 1000));
 
+        // Reserve the result path before dispatch. A pre-existing result must
+        // never be accepted as evidence from this invocation.
+        await writePrivateFileExclusive(resultPath, '');
         await writePrivateFileExclusive(paramsPath, serializedParams);
         const bootstrapCode = [
           `var __FW_PARAMS_PATH = ${escapeExtendScriptString(paramsPath)};`,
@@ -655,6 +659,10 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
                 stderrSnippet: sanitizeDiagnosticSnippet(stderrBytes.toString('utf8')),
               },
             );
+          }
+
+          if (stdoutBytes.toString('utf8').trim().startsWith('ERR:')) {
+            throw new RunnerSandboxError('RUNNER_PROCESS_FAILED', 'Host runtime reported an IPC error.');
           }
 
           await chmod(resultPath, 0o600).catch(() => undefined);
@@ -883,8 +891,8 @@ export async function executeGoalATask02NativeExperiment(
     modalState: boolean;
     documentCount: number;
   };
-  if (hostInfo.modalState) {
-    throw new Error('Refusing experiment: Adobe InDesign is currently in a modal state.');
+  if (validateModalObservation(preflightDispatch.parsedResult).state !== 'clear') {
+    throw new Error('Refusing experiment: a fresh explicit clear InDesign modal state observation is required.');
   }
   if (hostInfo.documentCount !== 0) {
     throw new Error(

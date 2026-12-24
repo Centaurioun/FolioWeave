@@ -17,7 +17,7 @@ import {
   type NativeJobLifecycleHooks,
   type NativePublishingApproval,
 } from '../packages/native-bridge/src/native-publishing-engine.ts';
-import { DurableRecoveryStore } from '../packages/native-bridge/src/recovery-engine.ts';
+import { DurableRecoveryStore, reconcileJob, releaseReconciledHostLock } from '../packages/native-bridge/src/recovery-engine.ts';
 import { runNativePublishingCli } from '../tools/native-inspector/run-native-publishing-engine.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
@@ -904,6 +904,187 @@ test('Native Publishing Engine E2E: refuses execution if host is in modal state'
         return true;
       },
     );
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Native Publishing Engine E2E: refuses dispatch when modal observation becomes unavailable after the durable hook', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+
+  const operations: string[] = [];
+  const failedStages: string[] = [];
+  const runner: typeof host.runDispatch = async input => {
+    operations.push(String(input.params.operation));
+    const response = await host.runDispatch(input);
+    if (operations.length === 2) delete response.parsedResult.host.modalObservation;
+    return response;
+  };
+  const hooks = makeTestJobLifecycleHooks();
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+    const opId = 'op-refusal-modal';
+    const runId = 'refusal-modal-run';
+    const outputDir = publishingOutputDir(tempDir, runId);
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-issue-2026',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(['uc29']),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+    const claim = makeAdmissionClaim({
+      jobId: 'job-refusal-modal', operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+      expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+    });
+
+    await assert.rejects(
+      async () => {
+        await executeNativePublishingPipeline({
+          jobId: 'job-refusal-modal',
+          docxPath: sourceDocxPath,
+          targetStoryId: '401',
+          semanticContext,
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          approvedOperationId: opId,
+          approval: signApproval({
+            jobId: 'job-refusal-modal', operationId: opId, sourceDocxSha256: docxSha,
+            documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+            expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+          }),
+          admissionClaim: claim,
+          options: {
+            workspaceRoot: tempDir, outputDir, runId,
+            runner,
+            admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])), jobLifecycleHooks: { ...hooks, onFailed: ({ stage }) => { failedStages.push(stage); } },
+            durableLockOptions: { lockFilePath: path.join(lockDir, 'e2e-host.lock') },
+          },
+        });
+      },
+      (err: any) => {
+        assert(err.message.includes('HOST_MODAL_UNKNOWN'));
+        return true;
+      },
+    );
+    assert.deepEqual(operations, ['preflight-host', 'preflight-host']);
+    assert.deepEqual(failedStages, ['dispatch-preflight']);
+    assert.equal(host.documents.length, 0);
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+for (const failingGate of [1, 2]) test(`Native Publishing Engine E2E: retains the host lock when observation ${failingGate} times out`, async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+
+  const operations: string[] = [];
+  const failedStages: string[] = [];
+  const runner: typeof host.runDispatch = async input => {
+    operations.push(String(input.params.operation));
+    const response = await host.runDispatch(input);
+    if (operations.length === failingGate) throw new Error('synthetic host timeout after dispatch');
+    return response;
+  };
+  const hooks = makeTestJobLifecycleHooks();
+  const store = new DurableRecoveryStore(tempDir);
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+    const opId = 'op-refusal-modal';
+    const runId = 'refusal-modal-run';
+    const outputDir = publishingOutputDir(tempDir, runId);
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-issue-2026',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(['uc29']),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+    const claim = makeAdmissionClaim({
+      jobId: 'job-refusal-modal', operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+      expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+    });
+
+    await assert.rejects(
+      async () => {
+        await executeNativePublishingPipeline({
+          jobId: 'job-refusal-modal',
+          docxPath: sourceDocxPath,
+          targetStoryId: '401',
+          semanticContext,
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          approvedOperationId: opId,
+          approval: signApproval({
+            jobId: 'job-refusal-modal', operationId: opId, sourceDocxSha256: docxSha,
+            documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+            expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+          }),
+          admissionClaim: claim,
+          options: {
+            workspaceRoot: tempDir, outputDir, runId,
+            runner,
+            admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])), jobLifecycleHooks: { ...hooks, onUnknownOutcome: ({ stage }) => { failedStages.push(stage); } },
+            recoveryStore: store,
+            durableLockOptions: { lockFilePath: path.join(lockDir, 'e2e-host.lock') },
+          },
+        });
+      },
+      (err: any) => {
+        assert(err.message.includes('synthetic host timeout'));
+        return true;
+      },
+    );
+    assert.deepEqual(operations, Array(failingGate).fill('preflight-host'));
+    assert.deepEqual(failedStages, [failingGate === 1 ? 'host-preflight' : 'dispatch-preflight']);
+    const lock = JSON.parse(await readFile(path.join(lockDir, 'machine-wide-test.lock'), 'utf8'));
+    assert.equal(lock.state, 'reconciliation-required');
+    const record = await store.getJobRecord('job-refusal-modal');
+    assert.equal(record?.state, 'UNKNOWN_RECOVERY_BARRIER');
+    assert.equal(record?.barrierActive, true);
+    assert.equal(host.documents.length, 0);
+    const lockFilePath = path.join(lockDir, 'machine-wide-test.lock');
+    const lockId = lock.lockId as string;
+    // Synthetic stopped-owner fixture. Production requires a real stopped owner.
+    lock.pid = 99999999;
+    await writeFile(lockFilePath, JSON.stringify(lock));
+    const recovery = { recoveryStore: store, lockFilePath, runner: host.runDispatch };
+    assert.equal((await reconcileJob('job-refusal-modal', recovery)).canReclaimLock, false);
+    const operatorQuiescence = {
+      jobId: 'job-refusal-modal', lockId, operatorId: 'synthetic-operator',
+      method: 'manual-quit-and-relaunch' as const, confirmedAt: new Date().toISOString(),
+      hostIdentity: lock.hostIdentity as string, hostName: host.app.name, hostVersion: host.app.version,
+    };
+    assert.equal((await reconcileJob('job-refusal-modal', {
+      ...recovery, operatorQuiescence: { ...operatorQuiescence, hostIdentity: 'wrong-host' },
+    })).canReclaimLock, false);
+    const reconciled = await reconcileJob('job-refusal-modal', { ...recovery, operatorQuiescence });
+    assert.equal(reconciled.status, 'reconciled-failure-cleaned', JSON.stringify(reconciled.details));
+    assert.equal((await releaseReconciledHostLock('job-refusal-modal', lockId, recovery)).released, true);
   } finally {
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
