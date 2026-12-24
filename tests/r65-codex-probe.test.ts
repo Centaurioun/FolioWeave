@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { runProbeProtocol, runIsolatedCodexProbe } from '../scripts/r65-codex-app-server-probe.ts';
+import { execFile, spawn } from 'node:child_process';
+import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { createServer, type Server } from 'node:net';
+import { promisify } from 'node:util';
+import path from 'node:path';
+import { runProbeProtocol, runIsolatedCodexProbe, buildSandboxProfile } from '../scripts/r65-codex-app-server-probe.ts';
 
 function mockChild(mode: string) {
   const program = `
@@ -65,3 +69,67 @@ for (const mode of ['wrong-env', 'extra-server', 'wrong-args', 'inline-env', 'ht
     }), /PROBE_PROTOCOL_FAILED/);
   });
 }
+
+test('sandbox permits only the exact outbound socket and isolated writes', () => {
+  const profile = buildSandboxProfile('/private/tmp/root', '/private/tmp/root/read.sock', '/Users/example');
+  assert.match(profile, /deny network-inbound/);
+  assert.match(profile, /deny network-outbound \(require-not \(remote unix-socket \(path "\/private\/tmp\/root\/read.sock"/);
+  assert.match(profile, /deny file-write\* \(require-all \(require-not \(subpath "\/private\/tmp\/root"/);
+  assert.doesNotMatch(profile, /\(deny network\*\)/);
+});
+
+test('sandbox escapes quotes in path literals', () => {
+  const profile = buildSandboxProfile('/private/tmp/root', '/private/tmp/root/a"b', '/Users/example');
+  assert.ok(profile.includes(JSON.stringify('/private/tmp/root/a"b')));
+});
+
+test('macOS sandbox permits synthetic socket and root writes while denying IP and protected reads', {
+  skip: process.platform !== 'darwin',
+}, async () => {
+  const base = await realpath(await mkdtemp('/private/tmp/fw65-'));
+  const root = path.join(base, 'root');
+  const protectedHome = path.join(base, 'protected');
+  const socket = path.join(root, 'read.sock');
+  const servers: Server[] = [];
+  try {
+    await mkdir(root, {mode:0o700});
+    await mkdir(protectedHome, {mode:0o700});
+    await writeFile(path.join(protectedHome, 'canary'), 'synthetic');
+    const unix = createServer(c => c.end());
+    const tcp = createServer(c => c.end());
+    servers.push(unix, tcp);
+    await new Promise<void>((resolve, reject) => { unix.once('error', reject); unix.listen(socket, resolve); });
+    await new Promise<void>((resolve, reject) => { tcp.once('error', reject); tcp.listen(0, '127.0.0.1', resolve); });
+    const address = tcp.address();
+    assert.ok(address && typeof address !== 'string');
+    const program = `
+      const fs = require('node:fs');
+      const net = require('node:net');
+      const [root, socket, protectedHome, port] = process.argv.slice(1);
+      function connect(options) {
+        return new Promise(resolve => {
+          const c = net.connect(options);
+          c.once('connect', () => { c.destroy(); resolve(true); });
+          c.once('error', () => resolve(false));
+          c.setTimeout(1000, () => { c.destroy(); resolve(false); });
+        });
+      }
+      function attempt(fn) { try { fn(); return true; } catch { return false; } }
+      (async () => {
+        const write = attempt(() => fs.writeFileSync(root + '/allowed', 'synthetic'));
+        const read = attempt(() => fs.readFileSync(protectedHome + '/canary'));
+        const unix = await connect({path:socket});
+        const ip = await connect({host:'127.0.0.1',port:Number(port)});
+        process.stdout.write(JSON.stringify({write,read,unix,ip}));
+      })().catch(() => process.exit(1));
+    `;
+    const {stdout} = await promisify(execFile)('/usr/bin/sandbox-exec', [
+      '-p', buildSandboxProfile(root, socket, protectedHome), process.execPath, '-e', program,
+      root, socket, protectedHome, String(address.port),
+    ], {timeout:5000, env:{PATH:'/usr/bin:/bin'}});
+    assert.deepEqual(JSON.parse(stdout), {write:true,read:false,unix:true,ip:false});
+  } finally {
+    await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
+    await rm(base, {recursive:true,force:true});
+  }
+});

@@ -125,6 +125,23 @@ export interface IsolatedProbeOptions {
 
 function quote(value: string): string { return JSON.stringify(value); }
 
+/** Build the same policy used by the launcher, also available for synthetic canaries. */
+export function buildSandboxProfile(root: string, socketPath: string, home: string): string {
+  if (![root, socketPath, home].every(p => path.isAbsolute(p) && !/[\x00-\x1f]/.test(p))) {
+    throw new Error('INVALID_SANDBOX_PATH');
+  }
+  return [
+    '(version 1)', '(allow default)',
+    '(deny network-inbound)',
+    `(deny network-outbound (require-not (remote unix-socket (path ${quote(socketPath)}))))`,
+    `(deny file-read* (subpath ${quote(home)}))`,
+    `(deny file-write* (require-all (require-not (subpath ${quote(root)})) (require-not (literal "/dev/null"))))`,
+    '(deny mach-lookup (global-name "com.apple.securityd"))',
+    '(deny mach-lookup (global-name "com.apple.SecurityServer"))',
+    '(deny mach-lookup (global-name "com.apple.security.agent"))',
+  ].join('\n');
+}
+
 /** macOS only. Caller supplies a fresh private temporary root and a synthetic bridge. */
 export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   if (options?.authorization !== 'R65_SYNTHETIC_ONLY') throw new Error('OPT_IN_REQUIRED');
@@ -168,18 +185,7 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
     'startup_timeout_sec = 10', 'tool_timeout_sec = 10', 'required = true', '',
   ].join('\n');
   await writeFile(path.join(codexHome, 'config.toml'), config, { mode: 0o600, flag: 'wx' });
-  const profile = [
-    '(version 1)', '(allow default)',
-    '(deny network*)',
-    `(allow network-outbound (remote unix-socket (path ${quote(socketPath)})))`,
-    `(deny file-read* (subpath ${quote(home)}))`,
-    '(deny file-write*)',
-    `(allow file-write* (subpath ${quote(root)}))`,
-    '(allow file-write* (literal "/dev/null"))',
-    '(deny mach-lookup (global-name "com.apple.securityd"))',
-    '(deny mach-lookup (global-name "com.apple.SecurityServer"))',
-    '(deny mach-lookup (global-name "com.apple.security.agent"))',
-  ].join('\n');
+  const profile = buildSandboxProfile(root, socketPath, home);
   const child = spawn('/usr/bin/sandbox-exec', ['-p', profile, CODEX, 'app-server'], {
     cwd, env: {
       HOME: isolatedHome, CODEX_HOME: codexHome, TMPDIR: tmp + '/',
