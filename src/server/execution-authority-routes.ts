@@ -29,6 +29,7 @@ const schemas = {
   'revoke-approval': z.strictObject({ runId: id, approvalId: id }),
   'expire-approval': z.strictObject({ runId: id, approvalId: id }),
   'recover-reservation': z.strictObject({ runId: id, reservationId: id }),
+  'recovery-binding': z.strictObject({ runId: id, reservationId: id }),
 };
 
 function sendFailure(res: Response, status: number, error: string) {
@@ -106,6 +107,10 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
   route('expire-approval', (authority, actorId, raw) => {
     const body = raw as z.infer<typeof schemas['expire-approval']>;
     return authority.expireApproval({ ...body, actorId });
+  });
+  route('recovery-binding', (authority, actorId, raw) => {
+    const body = raw as z.infer<typeof schemas['recovery-binding']>;
+    return authority.getRecoveryBinding({ ...body, actorId });
   });
   route('recover-reservation', (authority, actorId, raw) => {
     const body = raw as z.infer<typeof schemas['recover-reservation']>;

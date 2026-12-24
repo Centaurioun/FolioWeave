@@ -33,6 +33,10 @@ export async function reconcileCoordinatedExecution(context: {
     throw new Error('COORDINATED_RECOVERY_OPERATOR_UNAUTHORIZED');
   }
   const identity = { runId: b.runId, actorId: b.actorId, reservationId: b.reservationId };
+  const authoritativeBinding = authority.getRecoveryBinding(identity);
+  if (recoveryBindingDigest(authoritativeBinding) !== recoveryBindingDigest(b)) {
+    throw new Error('COORDINATED_RECOVERY_AUTHORITY_MISMATCH');
+  }
   const run = authority.getRun(b.runId, b.actorId);
   const admission = authority.getAdmission(b.runId, b.actorId, b.admissionId);
   if (run.scopeDigest !== b.scopeDigest || admission.jobId !== b.jobId ||

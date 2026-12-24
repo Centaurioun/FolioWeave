@@ -327,6 +327,11 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
         audit('dispatch-intent', runId, { reservationId, admissionId: r.admission_id, hostBinding }, at);
       });
     },
+    getRecoveryBinding(input: { runId: string; actorId: string; reservationId: string }) {
+      keys(input, ['runId', 'actorId', 'reservationId']);
+      const runId = id(input.runId), actorId = id(input.actorId), reservationId = id(input.reservationId);
+      return transaction(() => recoverySnapshot(runId, actorId, reservationId).binding);
+    },
     // The verifier is installed by the server at open time. Requests cannot
     // supply a proof or choose the verifier or lock path.
     async prepareRecovery(input: { runId: string; actorId: string; reservationId: string }) {

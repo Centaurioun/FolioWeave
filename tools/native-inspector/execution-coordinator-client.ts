@@ -4,7 +4,7 @@ import { request } from 'node:http';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export type CoordinatorAction = 'execute' | 'status' | 'retire' | 'recover-reservation' | 'revoke-approval' | 'expire-approval';
+export type CoordinatorAction = 'execute' | 'status' | 'retire' | 'recover-reservation' | 'revoke-approval' | 'expire-approval' | 'recovery-binding';
 export type CoordinatorInput = {
   action: CoordinatorAction;
   origin: string;
@@ -32,11 +32,11 @@ export function validateCoordinatorOrigin(origin: string): number {
 
 /** Only identifiers are sent. No caller-supplied identity or arbitrary fields are accepted. */
 export function coordinatorBody(input: CoordinatorInput): RequestBody {
-  if (!['execute', 'status', 'retire', 'recover-reservation', 'revoke-approval', 'expire-approval'].includes(input.action) || !validId(input.runId)) {
+  if (!['execute', 'status', 'retire', 'recover-reservation', 'revoke-approval', 'expire-approval', 'recovery-binding'].includes(input.action) || !validId(input.runId)) {
     throw new Error('Invalid coordinator action or run ID.');
   }
   const needsAdmission = input.action === 'execute' || input.action === 'retire';
-  const needsReservation = input.action === 'recover-reservation';
+  const needsReservation = input.action === 'recover-reservation' || input.action === 'recovery-binding';
   const needsApproval = input.action === 'revoke-approval' || input.action === 'expire-approval';
   if ((needsAdmission ? !validId(input.admissionId) : input.admissionId !== undefined) ||
       (needsReservation ? !validId(input.reservationId) : input.reservationId !== undefined) ||
@@ -77,7 +77,7 @@ export async function readCoordinatorCookie(sessionFile: string): Promise<string
 /** Native HTTP to the exact address avoids proxy configuration and redirect following. */
 export const postCoordinatorRequest: Transport = async (origin, action, cookie, body) => {
   const port = validateCoordinatorOrigin(origin);
-  if (!['execute', 'status', 'retire', 'recover-reservation', 'revoke-approval', 'expire-approval'].includes(action) ||
+  if (!['execute', 'status', 'retire', 'recover-reservation', 'revoke-approval', 'expire-approval', 'recovery-binding'].includes(action) ||
       !/^folio_local_session=[A-Za-z0-9_%.-]{16,512}$/.test(cookie)) throw new Error('Invalid coordinator request.');
   if (!body || Object.keys(body).some((key) => !['runId', 'admissionId', 'reservationId', 'approvalId'].includes(key))) {
     throw new Error('Invalid coordinator request body.');
@@ -128,7 +128,7 @@ export async function runCoordinatorClient(input: CoordinatorInput, transport: T
 
 export function parseCoordinatorArgs(args: string[]): CoordinatorInput {
   const [action, ...rest] = args;
-  if (!['execute', 'status', 'retire', 'recover-reservation', 'revoke-approval', 'expire-approval'].includes(action) || rest.length % 2 !== 0) {
+  if (!['execute', 'status', 'retire', 'recover-reservation', 'revoke-approval', 'expire-approval', 'recovery-binding'].includes(action) || rest.length % 2 !== 0) {
     throw new Error('Usage: <execute|status|retire|recover-reservation> --origin URL --session-file PATH --run-id ID [--admission-id ID|--reservation-id ID].');
   }
   const options = new Map<string, string>();

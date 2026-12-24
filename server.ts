@@ -85,6 +85,7 @@ import { registerExecutionAuthorityRoutes } from './src/server/execution-authori
 import { ExecutionCoordinator } from './src/server/execution-coordinator.ts';
 import { createCoordinatedNativeWorker } from './src/server/coordinated-native-worker.ts';
 import { materializeExecutionInput } from './src/server/execution-input-materializer.ts';
+import { createCoordinatedRecoveryReceipts } from './src/server/coordinated-recovery-verifier.ts';
 import { validateOverflowLayoutBinding } from './packages/idml-core/src/composer/multi-frame.ts';
 
 const upload = multer({
@@ -1511,6 +1512,10 @@ export async function createAppServer(options: AppServerOptions = {}) {
     resolveScope: async (value) => executionProjection(await resolveExecutionDescriptor(value)),
     openAuthority: () => openExecutionAuthority({
       dataRoot: executionAuthorityRoot,
+      ...(approvalHmacKey ? { recoveryVerifier: createCoordinatedRecoveryReceipts({
+        directory: path.join(executionAuthorityRoot, 'recovery-receipts'), key: Buffer.from(approvalHmacKey, 'utf8'),
+        ...(options.now ? { now: options.now } : {}),
+      }).verifier } : {}),
       ...(options.now ? { now: options.now } : {}),
     }),
     execute: async (authority, input) => {

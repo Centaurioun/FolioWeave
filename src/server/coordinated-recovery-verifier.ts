@@ -79,7 +79,7 @@ export function createCoordinatedRecoveryReceipts(config: { directory: string; k
       const at = now();
       if (!Number.isSafeInteger(r.releasedAt) || r.releasedAt > at) return fail();
       return { bindingDigest: r.bindingDigest, sealedProofDigest: r.sealedProofDigest,
-        releasedAt: at, releaseReceiptDigest: hash(JSON.stringify(r)) };
+        releasedAt: r.releasedAt, releaseReceiptDigest: hash(JSON.stringify(r)) };
     },
   };
   // This writer is for the explicitly invoked local operator tool only.

@@ -9,7 +9,7 @@
  * initialization may leave database files behind. Inspect them manually before
  * any retry. A crash may leave the provisioning lock behind as well.
  */
-import { closeSync, lstatSync, openSync, readdirSync, realpathSync, unlinkSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, unlinkSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openExecutionAuthority } from '../../src/server/execution-authority-store.js';
@@ -42,6 +42,9 @@ export function provisionExecutionAuthority(args: string[]): void {
     }
     const store = openExecutionAuthority({ dataRoot: root, initialize: true });
     store.close();
+    mkdirSync(join(root, 'recovery-receipts'), { mode: 0o700 });
+    const directory = openSync(root, 'r');
+    try { fsyncSync(directory); } finally { closeSync(directory); }
   } finally {
     closeSync(fd);
     unlinkSync(lockPath);
