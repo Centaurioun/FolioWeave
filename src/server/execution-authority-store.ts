@@ -1,0 +1,305 @@
+import { DatabaseSync } from 'node:sqlite';
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
+
+type Outcome = 'succeeded' | 'failed' | 'unknown';
+type Row = Record<string, string | number | null>;
+type RunState = 'created' | 'approved' | 'queued' | 'reserved' | 'dispatching' | 'succeeded' | 'failed' | 'unknown' | 'retired';
+const fail = (code: string): never => { throw new Error('EXECUTION_AUTHORITY_' + code); };
+const sha = (value: string) => createHash('sha256').update(value).digest('hex');
+const id = (value: unknown): string => {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}$/.test(value)) return fail('INVALID_ID');
+  return value;
+};
+const digest = (value: unknown): string => {
+  if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) return fail('INVALID_DIGEST');
+  return value;
+};
+const timestamp = (value: unknown): number => {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return fail('INVALID_TIME');
+  return value;
+};
+function keys(value: unknown, required: string[], optional: string[] = []): asserts value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(value))) fail('INVALID_INPUT');
+  const obj = value as Record<string, unknown>;
+  if (required.some(k => !Object.hasOwn(obj, k)) ||
+      Object.keys(obj).some(k => !required.includes(k) && !optional.includes(k))) fail('INVALID_INPUT');
+}
+function canonical(value: unknown, seen = new Set<object>(), depth = 0): string {
+  if (depth > 64) return fail('INVALID_SCOPE');
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
+  if (typeof value !== 'object' || seen.has(value)) return fail('INVALID_SCOPE');
+  seen.add(value);
+  let result: string;
+  if (Array.isArray(value)) {
+    if (Object.keys(value).length !== value.length) return fail('INVALID_SCOPE');
+    result = '[' + Array.from(value, v => canonical(v, seen, depth + 1)).join(',') + ']';
+  } else {
+    if (![Object.prototype, null].includes(Object.getPrototypeOf(value))) return fail('INVALID_SCOPE');
+    result = '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + canonical((value as Record<string, unknown>)[k], seen, depth + 1)).join(',') + '}';
+  }
+  seen.delete(value);
+  return result;
+}
+
+const SCHEMA = `
+CREATE TABLE identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL, root TEXT NOT NULL, root_dev TEXT NOT NULL, root_ino TEXT NOT NULL, db_dev TEXT NOT NULL, db_ino TEXT NOT NULL, generation TEXT NOT NULL);
+CREATE TABLE runs (run_id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, scope_json TEXT NOT NULL, scope_digest TEXT NOT NULL, state TEXT NOT NULL, retirement_digest TEXT);
+CREATE TABLE approvals (approval_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), actor_id TEXT NOT NULL, scope_digest TEXT NOT NULL, expires_at INTEGER NOT NULL, retirement_digest TEXT, used INTEGER NOT NULL DEFAULT 0 CHECK(used IN (0,1)));
+CREATE TABLE admissions (admission_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), approval_id TEXT NOT NULL UNIQUE REFERENCES approvals(approval_id), job_id TEXT NOT NULL UNIQUE, idempotency_key TEXT NOT NULL, request_digest TEXT NOT NULL, state TEXT NOT NULL, UNIQUE(run_id,idempotency_key));
+CREATE TABLE reservations (reservation_id TEXT PRIMARY KEY, admission_id TEXT NOT NULL UNIQUE REFERENCES admissions(admission_id), run_id TEXT NOT NULL REFERENCES runs(run_id), state TEXT NOT NULL, host_slot INTEGER UNIQUE CHECK(host_slot IS NULL OR host_slot=1));
+CREATE TABLE retirements (retirement_digest TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), admission_id TEXT NOT NULL UNIQUE REFERENCES admissions(admission_id), reservation_id TEXT UNIQUE REFERENCES reservations(reservation_id), record_json TEXT NOT NULL);
+CREATE TABLE audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, event TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(run_id), detail TEXT NOT NULL);
+CREATE TRIGGER immutable_scope BEFORE UPDATE OF run_id,actor_id,scope_json,scope_digest ON runs BEGIN SELECT RAISE(ABORT,'IMMUTABLE_SCOPE'); END;
+CREATE TRIGGER immutable_audit_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT,'IMMUTABLE_AUDIT'); END;
+CREATE TRIGGER immutable_audit_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT,'IMMUTABLE_AUDIT'); END;
+CREATE TRIGGER immutable_retirement_update BEFORE UPDATE ON retirements BEGIN SELECT RAISE(ABORT,'IMMUTABLE_RETIREMENT'); END;
+CREATE TRIGGER immutable_retirement_delete BEFORE DELETE ON retirements BEGIN SELECT RAISE(ABORT,'IMMUTABLE_RETIREMENT'); END;
+`;
+
+function privateDirectory(path: string) {
+  const s = lstatSync(path);
+  if (!s.isDirectory() || s.isSymbolicLink() || (s.mode & 0o077) !== 0 ||
+      (typeof process.getuid === 'function' && s.uid !== process.getuid()) || realpathSync(path) !== path) fail('UNSAFE_ROOT');
+  return s;
+}
+function privateDatabase(path: string) {
+  const s = lstatSync(path);
+  if (!s.isFile() || s.isSymbolicLink() || s.nlink !== 1 || (s.mode & 0o077) !== 0 ||
+      (typeof process.getuid === 'function' && s.uid !== process.getuid())) fail('UNSAFE_DATABASE');
+  return s;
+}
+
+export function openExecutionAuthority(options: { dataRoot: string; initialize?: boolean; now?: () => number }) {
+  keys(options, ['dataRoot'], ['initialize', 'now']);
+  if (typeof options.dataRoot !== 'string' || !isAbsolute(options.dataRoot) ||
+      resolve(options.dataRoot) !== options.dataRoot ||
+      (options.initialize !== undefined && typeof options.initialize !== 'boolean') ||
+      (options.now !== undefined && typeof options.now !== 'function')) fail('INVALID_OPTIONS');
+  const root = options.dataRoot;
+  if (!existsSync(root)) {
+    if (!options.initialize) fail('NOT_INITIALIZED');
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+  }
+  const rootStat = privateDirectory(root);
+  const path = join(root, 'execution-authority-v1.sqlite');
+  let created = false;
+  if (!existsSync(path)) {
+    if (!options.initialize) fail('NOT_INITIALIZED');
+    // Exclusive creation prevents a second initializer from overwriting a database.
+    const fd = openSync(path, 'wx', 0o600);
+    closeSync(fd);
+    created = true;
+  }
+  const dbStat = privateDatabase(path);
+  const db = new DatabaseSync(path);
+  let closed = false;
+  let poisoned = false;
+  const now = () => timestamp((options.now ?? Date.now)());
+  const get = (sql: string, ...args: (string | number | null)[]) => db.prepare(sql).get(...args) as Row | undefined;
+  const run = (sql: string, ...args: (string | number | null)[]) => db.prepare(sql).run(...args);
+  const identity = [root, String(rootStat.dev), String(rootStat.ino), String(dbStat.dev), String(dbStat.ino)];
+  function verifyIdentity() {
+    const r = privateDirectory(root), d = privateDatabase(path);
+    if (String(r.dev) !== identity[1] || String(r.ino) !== identity[2] ||
+        String(d.dev) !== identity[3] || String(d.ino) !== identity[4]) fail('IDENTITY_MISMATCH');
+    const row = get('SELECT * FROM identity WHERE singleton=1');
+    if (!row || row.version !== 1 || row.root !== identity[0] || row.root_dev !== identity[1] ||
+        row.root_ino !== identity[2] || row.db_dev !== identity[3] || row.db_ino !== identity[4] ||
+        typeof row.generation !== 'string') fail('IDENTITY_MISMATCH');
+  }
+  try {
+    db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;');
+    if (created) {
+      db.exec('PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;');
+      try {
+        db.exec(SCHEMA);
+        run('INSERT INTO identity VALUES (1,1,?,?,?,?,?,?)', ...identity, randomUUID());
+        db.exec('COMMIT');
+      } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+    } else {
+      // Verify identity before changing persistent journal settings.
+      verifyIdentity();
+      const mode = get('PRAGMA journal_mode');
+      if (!mode || mode.journal_mode !== 'wal') fail('JOURNAL_MODE');
+    }
+    verifyIdentity();
+    if (get('PRAGMA synchronous')?.synchronous !== 2) fail('SYNC_MODE');
+  } catch (e) { db.close(); throw e; }
+
+  function transaction<T>(fn: () => T): T {
+    if (closed || poisoned) fail('CLOSED_OR_UNCERTAIN');
+    verifyIdentity();
+    db.exec('BEGIN IMMEDIATE');
+    let result: T;
+    try { verifyIdentity(); result = fn(); }
+    catch (e) { try { db.exec('ROLLBACK'); } catch { poisoned = true; } throw e; }
+    try { db.exec('COMMIT'); }
+    catch (e) { poisoned = true; try { db.exec('ROLLBACK'); } catch {} throw e; }
+    return result;
+  }
+  function audit(event: string, runId: string, detail: object, at: number) {
+    run('INSERT INTO audit(at,event,run_id,detail) VALUES(?,?,?,?)', at, event, runId, canonical(detail));
+  }
+  function owned(runId: string, actorId: string) {
+    const row = get('SELECT * FROM runs WHERE run_id=?', id(runId));
+    if (!row || row.actor_id !== id(actorId)) return fail('RUN_NOT_FOUND');
+    return row;
+  }
+  function admission(runId: string, admissionId: string) {
+    const row = get('SELECT a.*, p.expires_at FROM admissions a JOIN approvals p ON a.approval_id=p.approval_id WHERE a.run_id=? AND a.admission_id=?', id(runId), id(admissionId));
+    return row ?? fail('ADMISSION_NOT_FOUND');
+  }
+  function reservation(runId: string, reservationId: string) {
+    const row = get('SELECT r.*, a.state AS admission_state, p.expires_at FROM reservations r JOIN admissions a ON r.admission_id=a.admission_id JOIN approvals p ON a.approval_id=p.approval_id WHERE r.run_id=? AND r.reservation_id=?', id(runId), id(reservationId));
+    return row ?? fail('RESERVATION_NOT_FOUND');
+  }
+  function setRun(runId: string, state: RunState) { run('UPDATE runs SET state=? WHERE run_id=?', state, runId); }
+
+  function retireInternal(runId: string, actorId: string, a: Row, r: Row | undefined, at: number) {
+    if (r ? r.state !== 'reserved' || a.state !== 'reserved' : a.state !== 'queued' && a.state !== 'reserved') fail('NOT_RETIRABLE');
+    if (!r && a.state === 'reserved') fail('RESERVATION_REQUIRED');
+    const record = { generation: get('SELECT generation FROM identity WHERE singleton=1')!.generation, runId, actorId,
+      admissionId: a.admission_id, reservationId: r?.reservation_id ?? null, scopeDigest: owned(runId, actorId).scope_digest, at, nonce: randomUUID() };
+    const recordJson = canonical(record), retirementDigest = sha(recordJson);
+    run('INSERT INTO retirements VALUES(?,?,?,?,?)', retirementDigest, runId, a.admission_id, r?.reservation_id ?? null, recordJson);
+    if (r) run("UPDATE reservations SET state='retired',host_slot=NULL WHERE reservation_id=? AND state='reserved'", r.reservation_id);
+    run("UPDATE admissions SET state='retired' WHERE admission_id=?", a.admission_id);
+    run("UPDATE runs SET state='retired',retirement_digest=? WHERE run_id=?", retirementDigest, runId);
+    audit('retired', runId, { admissionId: a.admission_id, reservationId: r?.reservation_id ?? null, retirementDigest, actorId }, at);
+    return { retirementDigest };
+  }
+
+  return {
+    createRun(input: { actorId: string; scope: unknown }) {
+      keys(input, ['actorId', 'scope']);
+      const actorId = id(input.actorId);
+      if (!input.scope || typeof input.scope !== 'object' || Array.isArray(input.scope)) fail('INVALID_SCOPE');
+      const scopeJson = canonical(input.scope);
+      if (Buffer.byteLength(scopeJson) > 1024 * 1024) fail('SCOPE_TOO_LARGE');
+      const scopeDigest = sha(scopeJson), runId = randomUUID();
+      return transaction(() => {
+        const at = now();
+        run('INSERT INTO runs VALUES(?,?,?,?,?,NULL)', runId, actorId, scopeJson, scopeDigest, 'created');
+        audit('run-created', runId, { actorId, scopeDigest }, at);
+        return { runId, scopeDigest };
+      });
+    },
+    issueApproval(input: { runId: string; actorId: string; expiresAt: number; retirementDigest?: string }) {
+      keys(input, ['runId', 'actorId', 'expiresAt'], ['retirementDigest']);
+      const runId = id(input.runId), actorId = id(input.actorId), expiresAt = timestamp(input.expiresAt);
+      const retirementDigest = input.retirementDigest === undefined ? null : digest(input.retirementDigest);
+      return transaction(() => {
+        const at = now(), row = owned(runId, actorId);
+        if (expiresAt <= at) fail('EXPIRED');
+        if (row.state !== 'created' && row.state !== 'retired') fail('INVALID_STATE');
+        if ((row.retirement_digest ?? null) !== retirementDigest) fail('RETIREMENT_MISMATCH');
+        const approvalId = randomUUID();
+        run('INSERT INTO approvals VALUES(?,?,?,?,?,?,0)', approvalId, runId, actorId, row.scope_digest, expiresAt, retirementDigest);
+        setRun(runId, 'approved');
+        audit('approval-issued', runId, { approvalId, actorId, expiresAt, retirementDigest }, at);
+        return { approvalId };
+      });
+    },
+    admit(input: { runId: string; actorId: string; approvalId: string; idempotencyKey: string; requestDigest: string }) {
+      keys(input, ['runId', 'actorId', 'approvalId', 'idempotencyKey', 'requestDigest']);
+      const runId = id(input.runId), actorId = id(input.actorId), approvalId = id(input.approvalId);
+      const key = id(input.idempotencyKey), requestDigest = digest(input.requestDigest);
+      return transaction(() => {
+        const at = now(), row = owned(runId, actorId);
+        const previous = get('SELECT * FROM admissions WHERE run_id=? AND idempotency_key=?', runId, key);
+        if (previous) {
+          if (previous.approval_id !== approvalId || previous.request_digest !== requestDigest) fail('REPLAY_MISMATCH');
+          // Returning the existing identity never changes its state or grants another dispatch.
+          return { admissionId: String(previous.admission_id), jobId: String(previous.job_id) };
+        }
+        const p = get('SELECT * FROM approvals WHERE approval_id=? AND run_id=? AND actor_id=?', approvalId, runId, actorId);
+        if (!p || p.used !== 0 || row.state !== 'approved' || p.scope_digest !== row.scope_digest ||
+            p.retirement_digest !== row.retirement_digest) fail('INVALID_APPROVAL');
+        if (Number(p.expires_at) <= at) fail('EXPIRED');
+        const admissionId = randomUUID(), jobId = randomUUID();
+        run('INSERT INTO admissions VALUES(?,?,?,?,?,?,?)', admissionId, runId, approvalId, jobId, key, requestDigest, 'queued');
+        run('UPDATE approvals SET used=1 WHERE approval_id=? AND used=0', approvalId);
+        setRun(runId, 'queued');
+        audit('admitted', runId, { admissionId, jobId, approvalId, requestDigest, actorId }, at);
+        return { admissionId, jobId };
+      });
+    },
+    reserve(input: { runId: string; actorId: string; admissionId: string }) {
+      keys(input, ['runId', 'actorId', 'admissionId']);
+      const runId = id(input.runId), actorId = id(input.actorId), admissionId = id(input.admissionId);
+      return transaction(() => {
+        const at = now(); owned(runId, actorId);
+        const a = admission(runId, admissionId);
+        if (a.state !== 'queued') fail('INVALID_STATE');
+        if (Number(a.expires_at) <= at) fail('EXPIRED');
+        if (get('SELECT reservation_id FROM reservations WHERE host_slot=1')) fail('HOST_BUSY');
+        const reservationId = randomUUID();
+        run('INSERT INTO reservations VALUES(?,?,?,?,1)', reservationId, admissionId, runId, 'reserved');
+        run("UPDATE admissions SET state='reserved' WHERE admission_id=?", admissionId);
+        setRun(runId, 'reserved');
+        audit('reserved', runId, { reservationId, admissionId, actorId }, at);
+        return { reservationId };
+      });
+    },
+    beginDispatch(input: { runId: string; reservationId: string }) {
+      keys(input, ['runId', 'reservationId']);
+      const runId = id(input.runId), reservationId = id(input.reservationId);
+      transaction(() => {
+        const at = now(), r = reservation(runId, reservationId);
+        if (r.state !== 'reserved' || r.admission_state !== 'reserved' || r.host_slot !== 1) fail('STALE_RESERVATION');
+        if (Number(r.expires_at) <= at) fail('EXPIRED');
+        run("UPDATE reservations SET state='dispatching' WHERE reservation_id=? AND state='reserved'", reservationId);
+        run("UPDATE admissions SET state='dispatching' WHERE admission_id=?", r.admission_id);
+        setRun(runId, 'dispatching');
+        audit('dispatch-intent', runId, { reservationId, admissionId: r.admission_id }, at);
+      });
+    },
+    finish(input: { runId: string; reservationId: string; outcome: Outcome }) {
+      keys(input, ['runId', 'reservationId', 'outcome']);
+      const runId = id(input.runId), reservationId = id(input.reservationId), outcome = input.outcome;
+      if (!['succeeded', 'failed', 'unknown'].includes(outcome)) fail('INVALID_OUTCOME');
+      transaction(() => {
+        const at = now(), r = reservation(runId, reservationId);
+        if (r.state !== 'dispatching' || r.admission_state !== 'dispatching') fail('INVALID_STATE');
+        // Unknown retains the host slot. A crash after intent also retains it.
+        run('UPDATE reservations SET state=?,host_slot=? WHERE reservation_id=?', outcome, outcome === 'unknown' ? 1 : null, reservationId);
+        run('UPDATE admissions SET state=? WHERE admission_id=?', outcome, r.admission_id);
+        setRun(runId, outcome);
+        audit('finished', runId, { reservationId, outcome }, at);
+      });
+    },
+    retire(input: { runId: string; actorId: string; admissionId: string }) {
+      keys(input, ['runId', 'actorId', 'admissionId']);
+      const runId = id(input.runId), actorId = id(input.actorId), admissionId = id(input.admissionId);
+      return transaction(() => {
+        const at = now(); owned(runId, actorId);
+        const a = admission(runId, admissionId);
+        if (a.state !== 'queued') fail('NOT_RETIRABLE');
+        return retireInternal(runId, actorId, a, undefined, at);
+      });
+    },
+    recoverReservation(input: { runId: string; actorId: string; reservationId: string }) {
+      keys(input, ['runId', 'actorId', 'reservationId']);
+      const runId = id(input.runId), actorId = id(input.actorId), reservationId = id(input.reservationId);
+      return transaction(() => {
+        const at = now(); owned(runId, actorId);
+        const r = reservation(runId, reservationId);
+        const a = admission(runId, String(r.admission_id));
+        return retireInternal(runId, actorId, a, r, at);
+      });
+    },
+    getRun(runId: string, actorId: string) {
+      return transaction(() => {
+        const row = owned(runId, actorId);
+        return { runId: String(row.run_id), actorId: String(row.actor_id), scope: JSON.parse(String(row.scope_json)) as unknown,
+          scopeDigest: String(row.scope_digest), state: String(row.state) as RunState,
+          retirementDigest: row.retirement_digest === null ? null : String(row.retirement_digest) };
+      });
+    },
+    close() { if (!closed) { db.close(); closed = true; } }
+  };
+}
