@@ -317,4 +317,65 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   });
   assert.equal(replayWithDifferentComposition.status, 409);
   assert.equal((await replayWithDifferentComposition.json() as { error: string }).error, 'ERR_IDEMPOTENCY_CONFLICT');
+
+  const noKeyDataRoot = path.join(root, 'native-approval-key-unconfigured');
+  const previousKeyFile = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE = path.join(noKeyDataRoot, 'intentionally-missing.key');
+  let noKeyApp: Awaited<ReturnType<typeof createAppServer>>;
+  try {
+    noKeyApp = await createAppServer({ projectRepository: reopened, dataRoot: noKeyDataRoot,
+      pairingSecret: PAIRING_SECRET, approvalHmacKey: '',
+      artifactStore: new LocalArtifactStore(artifactRoot), jobStore: new NativeJobStore(jobRoot) });
+  } finally {
+    if (previousKeyFile === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
+    else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE = previousKeyFile;
+  }
+  const noKeyServer = await listen(noKeyApp);
+  t.after(() => new Promise<void>((resolve, reject) => noKeyServer.server.close((error) => error ? reject(error) : resolve())));
+  const noKeyPairing = await fetch(`${noKeyServer.baseUrl}/api/local-identity/pair`, {
+    method: 'POST', headers: { Origin: noKeyServer.baseUrl, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pairingSecret: PAIRING_SECRET }),
+  });
+  assert.equal(noKeyPairing.status, 200);
+  const noKeyCookie = noKeyPairing.headers.get('set-cookie')!.split(';', 1)[0]!;
+  const noKeyApproval = await fetch(`${noKeyServer.baseUrl}/api/operations/approvals`, {
+    method: 'POST', headers: { Origin: noKeyServer.baseUrl, Cookie: noKeyCookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fileId: importedLayout.file.fileId, operation, planId: plan.planId, expectedVersion: plan.version,
+      nativePublish: true, compositionId: body.composition.compositionId, idempotencyKey: 'native-authority-missing-key-run' }),
+  });
+  assert.equal(noKeyApproval.status, 201, await noKeyApproval.clone().text());
+  const noKeyApprovalBody = await noKeyApproval.json() as { approval: { approvalId: string } };
+  const noKeyAdmission = await fetch(`${noKeyServer.baseUrl}/api/operations/admit`, {
+    method: 'POST', headers: { Origin: noKeyServer.baseUrl, Cookie: noKeyCookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...admissionBody, approvalId: noKeyApprovalBody.approval.approvalId,
+      idempotencyKey: 'native-authority-missing-key-run' }),
+  });
+  assert.notEqual(noKeyAdmission.status, 201);
+  const noKeyFailure = await noKeyAdmission.json() as { error?: string; message?: string };
+  assert.ok(`${noKeyFailure.error ?? ''} ${noKeyFailure.message ?? ''}`.includes('NATIVE_APPROVAL_ISSUANCE_DISABLED_KEY_NOT_CONFIGURED'));
+
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE = path.join(noKeyDataRoot, 'intentionally-missing.key');
+  let keyedApp: Awaited<ReturnType<typeof createAppServer>>;
+  try {
+    keyedApp = await createAppServer({ projectRepository: reopened, dataRoot: noKeyDataRoot,
+      pairingSecret: PAIRING_SECRET, approvalHmacKey: APPROVAL_KEY,
+      artifactStore: new LocalArtifactStore(artifactRoot), jobStore: new NativeJobStore(jobRoot) });
+  } finally {
+    if (previousKeyFile === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
+    else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE = previousKeyFile;
+  }
+  const keyedServer = await listen(keyedApp);
+  t.after(() => new Promise<void>((resolve, reject) => keyedServer.server.close((error) => error ? reject(error) : resolve())));
+  const keyedPairing = await fetch(`${keyedServer.baseUrl}/api/local-identity/pair`, {
+    method: 'POST', headers: { Origin: keyedServer.baseUrl, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pairingSecret: PAIRING_SECRET }),
+  });
+  assert.equal(keyedPairing.status, 200);
+  const keyedCookie = keyedPairing.headers.get('set-cookie')!.split(';', 1)[0]!;
+  const retriedWithConfiguredKey = await fetch(`${keyedServer.baseUrl}/api/operations/admit`, {
+    method: 'POST', headers: { Origin: keyedServer.baseUrl, Cookie: keyedCookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...admissionBody, approvalId: noKeyApprovalBody.approval.approvalId,
+      idempotencyKey: 'native-authority-missing-key-run' }),
+  });
+  assert.equal(retriedWithConfiguredKey.status, 201, await retriedWithConfiguredKey.clone().text());
 });

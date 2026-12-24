@@ -66,4 +66,6 @@ Critic: `/root/r29_cycle6_critic` (GPT-6 Luna Medium). Candidate `ed8eb1e53757b6
 
 ## Separate final review
 
-Pending on the exact final candidate that includes the completed six-cycle ledger. This post-cycle independent review remains separate from Cycle 6. Merge, live credential startup, live admission and native dispatch remain unauthorized.
+The first post-cycle review of `a0ab86091b6f59a52922bcb97b8ab77de6f5da45` / tree `3a4d02ffe0b9384c83b8645ff930f339c84afb33` was **accepted** with no blocking finding. It confirmed the complete binding and key/listener controls and identified one remaining test-coverage gap: no production-route test for missing key configuration.
+
+Builder follow-up adds an isolated production-route regression: with no signing key, authenticated native admission fails before consuming the stored local approval; the same approval can be admitted through a separate server once a synthetic test key is configured. No real key is initialized or exposed. The new exact candidate requires a repeat of this separate final review; merge, live credential startup, live admission and native dispatch remain unauthorized.
