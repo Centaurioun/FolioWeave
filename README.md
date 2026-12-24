@@ -100,6 +100,8 @@ Başarısız hazırlama sonrasında kalan dosyaları inceleyin. Komut mevcut dep
 
 Hazırlanmamış depoda eşleştirilmiş istemci `503 execution_authority_not_provisioned` alır. Sunucu depoyu kendiliğinden oluşturmaz. `native:publish` eski bağımsız komutu yalnızca yardım gösterir veya yürütmeyi reddeder. Yürütme için eşleştirilmiş koordinatör hizmetini kullanın. Belirsiz sonuçlarda durum ve kurtarma kayıtlarını inceleyin, otomatik yeniden gönderim yapmayın.
 
+Bu yetki sınırı yayınlama yolunu kapsar. `goal-a:inspect-native` ayrı bir sentetik yerel deney girişidir; AppleEvent kullanabilir ve bu yayınlama koordinatöründen geçmez. Ayrı operatör yetkisi gerektirir. Yetki istemcisi henüz çalışma tezgâhı arayüzüne bağlanmamıştır; yukarıdaki akış eşleştirilmiş HTTP istemcisi içindir.
+
 ### Yerel Özel Dergi Arşivi ile Test (`tests/fixtures/local-private/`)
 Gerçek dergi `.idml` ve `.docx` dosyalarınızı Git'e eklemeden yerel olarak test etmek için:
 1. Dosyalarınızı `tests/fixtures/local-private/` dizinine kopyalayın (bu dizin `.gitignore` tarafından dışlanmıştır).
