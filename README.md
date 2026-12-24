@@ -86,6 +86,22 @@ bun run mcp:stdio
 
 Modül sınırları ve aktif/tarihsel dokümantasyon dizini için [AGENTS.md](AGENTS.md) ve [docs/INDEX.md](docs/INDEX.md) dosyalarına bakın (`packages/*`: `contracts`, `idml-core`, `docx-core`, `issue-planner`, `design-dna`, `story-flow`, `renderer-contracts`, `native-bridge`, `ai-provider`, `fixtures`; arayüz denetleyicisi: `src/App.tsx`, `src/hooks/useFolioWeaveWorkbench.ts`, `src/components/*`).
 
+### Yerel yürütme giriş noktası
+
+Proje oluşturma, DOCX/IDML içe aktarma, planlama ve yapısal IDML üretimi için native yürütme yetkisi gerekmez. Çıktıların native uyumluluğu ayrıca doğrulanmalıdır.
+
+Native yürütme için yerel operatör önce yetki deposunu çevrimdışı hazırlar. Tüketiciler durdurulmuşken, operatöre ait mevcut, boş ve yalnızca sahibinin erişebildiği mutlak kanonik dizini seçin. Varsayılan sunucu konumu veri kökü altındaki `execution-authority-v1` dizinidir. Hazırlama komutunu seçilen dizinle açıkça çalıştırın.
+
+```bash
+node --import tsx tools/native-inspector/provision-execution-authority.ts --data-root /absolute/private/empty-directory --confirm-initialize-execution-authority
+```
+
+Başarısız hazırlama sonrasında kalan dosyaları inceleyin. Komut mevcut depoyu değiştirmez ve tüketicileri etkinleştirmez. Sunucuyu mevcut yerel eşleştirme ve onay anahtarı yapılandırmasıyla başlatın. Eşleştirilmiş tarayıcı oturumu için `src/lib/execution-authority-client.ts` içindeki `callExecutionAuthority` istemcisi kullanılabilir. `create-run` sunucunun çözdüğü kapsamı alır. Ardından operatör ayrı çağrılarla `issue-approval`, `admit` ve `execute` işlemlerini başlatır. `status` kalıcı durumu gösterir. İstemci yürütmeyi otomatik tekrarlamaz. İstekten çalıştırıcı veya aktör seçilemez. Kapsam örnekleri için `tests/issue-composition-server.test.ts` dosyasına bakın.
+
+Hazırlanmamış depoda eşleştirilmiş istemci `503 execution_authority_not_provisioned` alır. Sunucu depoyu kendiliğinden oluşturmaz. `native:publish` eski bağımsız komutu yalnızca yardım gösterir veya yürütmeyi reddeder. Yürütme için eşleştirilmiş koordinatör hizmetini kullanın. Belirsiz sonuçlarda durum ve kurtarma kayıtlarını inceleyin, otomatik yeniden gönderim yapmayın.
+
+Bu yetki sınırı yayınlama yolunu kapsar. `goal-a:inspect-native` ayrı bir sentetik yerel deney girişidir; AppleEvent kullanabilir ve bu yayınlama koordinatöründen geçmez. Ayrı operatör yetkisi gerektirir. Yetki istemcisi henüz çalışma tezgâhı arayüzüne bağlanmamıştır; yukarıdaki akış eşleştirilmiş HTTP istemcisi içindir.
+
 ### Yerel Özel Dergi Arşivi ile Test (`tests/fixtures/local-private/`)
 Gerçek dergi `.idml` ve `.docx` dosyalarınızı Git'e eklemeden yerel olarak test etmek için:
 1. Dosyalarınızı `tests/fixtures/local-private/` dizinine kopyalayın (bu dizin `.gitignore` tarafından dışlanmıştır).

@@ -1,9 +1,62 @@
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DEFAULT_INDESIGN_APP_NAME } from './appleevent-runner.ts';
+
+/** Fixed lease domain for coordinated execution, independent of TMPDIR and legacy overrides. */
+export const COORDINATED_HOST_LOCK_PATH = '/tmp/folioweave-host-lock/native-indesign-host.lock' as const;
+
+/**
+ * Serialize path-based mutations across cooperating processes. An abandoned
+ * guard is never stolen. Operators must stop all writers and inspect it
+ * explicitly before removing it.
+ */
+export async function withHostLockMutationGuard<T>(lockFilePath: string, action: () => Promise<T>): Promise<T> {
+  const guardPath = lockFilePath + '.mutation-guard';
+  await assertNoUnsafeSymlinkPrefix(path.dirname(lockFilePath));
+  await mkdir(path.dirname(lockFilePath), { recursive: true, mode: 0o700 });
+  await verifySafeLockDirectory(path.dirname(lockFilePath));
+  let guard: Awaited<ReturnType<typeof open>> | undefined;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try {
+      guard = await open(guardPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY |
+        (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
+  if (!guard) throw new HostLockStateError('HOST_LOCK_MUTATION_GUARD_BUSY_OR_ORPHANED');
+  try {
+    const identity = await guard.stat();
+    if (!identity.isFile() || identity.nlink !== 1) throw new HostLockStateError('UNSAFE_HOST_LOCK_MUTATION_GUARD');
+    try {
+      await guard.writeFile(String(process.pid) + '\n');
+      await guard.sync();
+      return await action();
+    } finally {
+      const current = await lstat(guardPath);
+      if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1 ||
+          current.dev !== identity.dev || current.ino !== identity.ino) {
+        throw new HostLockStateError('HOST_LOCK_MUTATION_GUARD_CHANGED');
+      }
+      await unlink(guardPath);
+    }
+  } finally { await guard.close(); }
+}
+
+export async function withCoordinatedHostLockMutation<T>(lockFilePath: string, action: () => Promise<T>): Promise<T> {
+  // Every supported writer uses the guard adjacent to its actual lock. System
+  // aliases such as /tmp and /private/tmp resolve to the same guard in the OS.
+  // Keeping the same protocol on explicit paths also permits isolated tests.
+  if (!path.isAbsolute(lockFilePath) || /[\u0000-\u001f\u007f]/.test(lockFilePath)) {
+    throw new HostLockStateError('INVALID_HOST_LOCK_PATH');
+  }
+  return withHostLockMutationGuard(lockFilePath, action);
+}
 
 export type ReservationState =
   | 'unreserved'
@@ -59,6 +112,14 @@ export class HostLockStateError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'HostLockStateError';
+  }
+}
+
+// Internal handoff. Reconciliation callbacks run outside the mutation guard,
+// and their decisions are checked against the original file identity on return.
+class StaleLockDecisionRequired extends Error {
+  constructor(readonly payload: HostLockPayload, readonly identity: LockFileIdentity) {
+    super('STALE_LOCK_DECISION_REQUIRED');
   }
 }
 
@@ -235,9 +296,10 @@ async function verifyLockFileIdentityAndLockId(
 export class DurableHostLockHandle {
   private _payload: HostLockPayload;
   private readonly _lockFilePath: string;
-  private readonly _fileIdentity?: LockFileIdentity;
+  private _fileIdentity?: LockFileIdentity;
   private _heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private _isReleased = false;
+  private _writeFailed = false;
 
   constructor(
     payload: HostLockPayload,
@@ -308,7 +370,12 @@ export class DurableHostLockHandle {
   }
 
   async release(reason?: string): Promise<void> {
+    return withCoordinatedHostLockMutation(this._lockFilePath, () => this._release(reason));
+  }
+
+  private async _release(reason?: string): Promise<void> {
     if (this._isReleased) return;
+    if (this._writeFailed) throw new HostLockStateError('HOST_LOCK_UPDATE_FAILED_RECONCILIATION_REQUIRED');
     if (this._payload.state === 'dispatched' || this._payload.state === 'unknown-outcome' ||
         this._payload.state === 'reconciliation-required') {
       throw new HostLockStateError(`Cannot release host lock while outcome is uncertain (${this._payload.state})`);
@@ -355,6 +422,20 @@ export class DurableHostLockHandle {
   }
 
   private async _writeLockFile(): Promise<void> {
+    if (this._writeFailed) throw new HostLockStateError('HOST_LOCK_UPDATE_FAILED_RECONCILIATION_REQUIRED');
+    try {
+      await withCoordinatedHostLockMutation(this._lockFilePath, () => this._writeLockFileGuarded());
+    } catch (error) {
+      // The durable state may differ from memory after a failed sync or rename.
+      // Never allow this handle to release the lease on that assumption.
+      this._writeFailed = true;
+      throw error;
+    }
+  }
+
+  private async _writeLockFileGuarded(): Promise<void> {
+    const verified = await verifyLockFileIdentityAndLockId(this._lockFilePath, this._fileIdentity, this._payload.lockId);
+    if (verified !== 'match') throw new HostLockStateError('HOST_LOCK_UPDATE_IDENTITY_MISMATCH');
     const before = await lstat(this._lockFilePath).catch(() => null);
     if (!before || !before.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
       throw new HostLockStateError(
@@ -362,28 +443,41 @@ export class DurableHostLockHandle {
       );
     }
     const serialized = `${JSON.stringify(this._payload, null, 2)}\n`;
-    const handle = await open(
-      this._lockFilePath,
-      fsConstants.O_WRONLY | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0),
-    );
+    // Publish a fully synced replacement. A crash before rename leaves the
+    // previous lock intact. A crash after rename leaves a complete new lock.
+    // An interrupted writer can leave an .update-* file and the mutation guard.
+    // Neither is automatically removed after a crash. Operators must stop all
+    // writers and inspect the guard, lock and orphan before manual cleanup.
+    const temporaryPath = this._lockFilePath + '.update-' + randomUUID();
+    const handle = await open(temporaryPath,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+    let published = false;
+    let replacementIdentity: LockFileIdentity;
     try {
-      const opened = await handle.stat();
-      if (
-        !opened.isFile() ||
-        opened.dev !== before.dev ||
-        opened.ino !== before.ino ||
-        opened.nlink !== 1 ||
-        (this._fileIdentity &&
-          (opened.dev !== this._fileIdentity.dev || opened.ino !== this._fileIdentity.ino))
-      ) {
-        throw new HostLockStateError(
-          `Refusing to update lock file at ${this._lockFilePath}: lock file identity changed during open`,
-        );
+      const replacement = await handle.stat();
+      if (!replacement.isFile() || replacement.nlink !== 1) {
+        throw new HostLockStateError('UNSAFE_HOST_LOCK_REPLACEMENT');
       }
+      replacementIdentity = { dev: replacement.dev, ino: replacement.ino };
       await handle.writeFile(serialized, { encoding: 'utf8' });
       await handle.sync();
+      // Cooperating writers hold the guard. Recheck immediately before
+      // replacement to reject external changes during preparation.
+      const current = await verifyLockFileIdentityAndLockId(
+        this._lockFilePath, { dev: before.dev, ino: before.ino }, this._payload.lockId);
+      if (current !== 'match') throw new HostLockStateError('HOST_LOCK_UPDATE_IDENTITY_MISMATCH');
+      await rename(temporaryPath, this._lockFilePath);
+      published = true;
+      // The path now names the new inode even if directory sync fails.
+      this._fileIdentity = replacementIdentity;
+      const directory = await open(path.dirname(this._lockFilePath), fsConstants.O_RDONLY);
+      try { await directory.sync(); } finally { await directory.close(); }
     } finally {
-      await handle.close();
+      try { await handle.close(); } finally {
+        if (!published) await unlink(temporaryPath).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+      }
     }
   }
 }
@@ -470,17 +564,99 @@ export function resolveDefaultLockFilePath(workspaceRoot?: string): string {
 
 const DEFAULT_LOCK_RACE_RETRIES = 4;
 
+/** Explicit operator recovery only, after the authority has fenced the original
+ * reservation. A dead owner and an exact reserved lock are required. An absent
+ * lock is evidence only after the bound owner is confirmed dead. */
+export async function releaseStoppedPreIntentHostLock(binding: {
+  jobId: string; hostLockId: string; ownerPid: number; lockPath: string;
+}): Promise<{ disposition: 'absent' | 'released-reserved'; ownerPid: number; hostLockId: string; lockPath: string }> {
+  if (binding.lockPath !== COORDINATED_HOST_LOCK_PATH) throw new HostLockStateError('INVALID_PRE_INTENT_LOCK_PATH');
+  if (!Number.isSafeInteger(binding.ownerPid) || binding.ownerPid <= 0 || probeProcessState(binding.ownerPid) !== 'dead') {
+    throw new HostLockStateError('PRE_INTENT_OWNER_NOT_CONFIRMED_STOPPED');
+  }
+  return withCoordinatedHostLockMutation(binding.lockPath, () => releaseStoppedPreIntentHostLockGuarded(binding));
+}
+
+async function releaseStoppedPreIntentHostLockGuarded(binding: {
+  jobId: string; hostLockId: string; ownerPid: number; lockPath: string;
+}): Promise<{ disposition: 'absent' | 'released-reserved'; ownerPid: number; hostLockId: string; lockPath: string }> {
+  if (binding.lockPath !== COORDINATED_HOST_LOCK_PATH || !Number.isSafeInteger(binding.ownerPid) ||
+      binding.ownerPid <= 0 || probeProcessState(binding.ownerPid) !== 'dead') {
+    throw new HostLockStateError('PRE_INTENT_OWNER_NOT_CONFIRMED_STOPPED');
+  }
+  const result = (disposition: 'absent' | 'released-reserved') => ({ disposition,
+    ownerPid: binding.ownerPid, hostLockId: binding.hostLockId, lockPath: binding.lockPath });
+  const before = await lstat(binding.lockPath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!before) return result('absent');
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw new HostLockStateError('UNSAFE_PRE_INTENT_LOCK');
+  const handle = await open(binding.lockPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  let payload: unknown;
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== before.dev || stat.ino !== before.ino) {
+      throw new HostLockStateError('PRE_INTENT_LOCK_CHANGED');
+    }
+    payload = JSON.parse(await handle.readFile('utf8'));
+  } finally { await handle.close(); }
+  if (!isValidHostLockPayload(payload) || payload.lockId !== binding.hostLockId ||
+      payload.jobId !== binding.jobId || payload.pid !== binding.ownerPid || payload.state !== 'reserved' || payload.barrier) {
+    throw new HostLockStateError('PRE_INTENT_LOCK_BINDING_MISMATCH');
+  }
+  const verification = await verifyLockFileIdentityAndLockId(binding.lockPath, { dev: before.dev, ino: before.ino }, binding.hostLockId);
+  if (verification !== 'match' || probeProcessState(binding.ownerPid) !== 'dead') throw new HostLockStateError('PRE_INTENT_LOCK_CHANGED');
+  await unlink(binding.lockPath);
+  const directory = await open(path.dirname(binding.lockPath), fsConstants.O_RDONLY);
+  try { await directory.sync(); } finally { await directory.close(); }
+  return result('released-reserved');
+}
+
 export async function acquireDurableHostLock(
   jobId: string,
   options?: DurableHostLockOptions,
+  reservedLockId?: string,
 ): Promise<DurableHostLockHandle> {
-  return acquireDurableHostLockInternal(jobId, options, DEFAULT_LOCK_RACE_RETRIES);
+  if (reservedLockId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(reservedLockId)) {
+    throw new HostLockStateError('INVALID_RESERVED_LOCK_ID');
+  }
+  const lockFilePath = options?.lockFilePath ?? resolveDefaultLockFilePath(options?.workspaceRoot);
+  if (options?.reconcileStaleLock) {
+    const actual = await normalizeAllowedSystemPrefix(path.resolve(lockFilePath));
+    const coordinated = await normalizeAllowedSystemPrefix(COORDINATED_HOST_LOCK_PATH);
+    if (actual.toLowerCase() === coordinated.toLowerCase()) {
+      throw new HostLockStateError('COORDINATED_LOCK_REQUIRES_AUTHENTICATED_RECOVERY');
+    }
+  }
+  try {
+    return await withCoordinatedHostLockMutation(lockFilePath, () =>
+      acquireDurableHostLockInternal(jobId, options, DEFAULT_LOCK_RACE_RETRIES, reservedLockId));
+  } catch (error) {
+    if (!(error instanceof StaleLockDecisionRequired) || !options?.reconcileStaleLock) throw error;
+    const accepted = await options.reconcileStaleLock(error.payload);
+    if (!accepted) {
+      throw new HostLockConflictError('Stale host lock reclamation refused by reconciler', error.payload,
+        probeProcessState(error.payload.pid) === 'dead' ? 'stale-dead-pid-barrier' : 'stale-heartbeat-barrier');
+    }
+    return withCoordinatedHostLockMutation(lockFilePath, async () => {
+      const verification = await verifyLockFileIdentityAndLockId(lockFilePath, error.identity, error.payload.lockId);
+      if (verification !== 'match') throw new HostLockConflictError(
+        `Stale host lock changed during reconciliation at ${lockFilePath} (${verification}); refusing to unlink replacement lock.`,
+        error.payload, 'active-owner');
+      await unlink(lockFilePath);
+      // Do not invoke another callback while holding the guard.
+      return acquireDurableHostLockInternal(jobId, { ...options, reconcileStaleLock: undefined },
+        DEFAULT_LOCK_RACE_RETRIES, reservedLockId);
+    });
+  }
 }
 
 async function acquireDurableHostLockInternal(
   jobId: string,
   options: DurableHostLockOptions | undefined,
   raceRetriesRemaining: number,
+  reservedLockId?: string,
 ): Promise<DurableHostLockHandle> {
   if (typeof jobId !== 'string' || jobId.trim().length === 0 || /[\u0000-\u001f\u007f]/.test(jobId)) {
     throw new HostLockStateError('Invalid jobId: must be a non-empty printable string.');
@@ -503,7 +679,7 @@ async function acquireDurableHostLockInternal(
 
   const now = new Date().toISOString();
   const initialPayload: HostLockPayload = {
-    lockId: randomUUID(),
+    lockId: reservedLockId ?? randomUUID(),
     pid: process.pid,
     worktreePath: process.cwd(),
     sessionId: randomUUID(),
@@ -549,7 +725,7 @@ async function acquireDurableHostLockInternal(
   if (!before) {
     if (raceRetriesRemaining > 0) {
       // Race: deleted right now, retry acquisition within bounded budget
-      return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1);
+      return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1, reservedLockId);
     }
     throw new HostLockStateError(
       `UNSAFE_HOST_LOCK_FILE: existing lock at ${lockFilePath} disappeared repeatedly during acquisition.`,
@@ -575,7 +751,7 @@ async function acquireDurableHostLockInternal(
       }
       if (opened.dev !== before.dev || opened.ino !== before.ino) {
         if (raceRetriesRemaining > 0) {
-          return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1);
+          return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1, reservedLockId);
         }
         throw new HostLockStateError(
           `UNSAFE_HOST_LOCK_FILE: existing lock at ${lockFilePath} changed during inspection.`,
@@ -599,7 +775,7 @@ async function acquireDurableHostLockInternal(
     if ((readErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
       if (raceRetriesRemaining > 0) {
         // Race: lock file was unlinked between lstat() and open(); retry acquisition cleanly.
-        return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1);
+        return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1, reservedLockId);
       }
       throw new HostLockStateError(
         `UNSAFE_HOST_LOCK_FILE: existing lock at ${lockFilePath} disappeared repeatedly during inspection.`,
@@ -650,35 +826,8 @@ async function acquireDurableHostLockInternal(
 
     // Stale lock detected: requires explicit reconciler (never auto-steals)
     if (options?.reconcileStaleLock) {
-      const reconciled = await options.reconcileStaleLock(existingPayload);
-      if (reconciled) {
-        const verification = await verifyLockFileIdentityAndLockId(
-          lockFilePath,
-          observedIdentity,
-          existingPayload.lockId,
-        );
-        if (verification !== 'match') {
-          throw new HostLockConflictError(
-            `Stale host lock changed during reconciliation at ${lockFilePath} (${verification}); refusing to unlink replacement lock.`,
-            existingPayload,
-            'active-owner',
-          );
-        }
-        await unlink(lockFilePath).catch((err: any) => {
-          if (err?.code !== 'ENOENT') throw err;
-        });
-        if (raceRetriesRemaining > 0) {
-          return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1);
-        }
-        throw new HostLockStateError(
-          `UNSAFE_HOST_LOCK_FILE: exhausted retries reclaiming stale lock at ${lockFilePath}.`,
-        );
-      }
-      throw new HostLockConflictError(
-        `Stale host lock reclamation refused by reconciler (previous job: ${existingPayload.jobId}, PID: ${existingPayload.pid}, pidState: ${probe}, state: ${existingPayload.state})`,
-        existingPayload,
-        probe === 'dead' ? 'stale-dead-pid-barrier' : 'stale-heartbeat-barrier',
-      );
+      if (!observedIdentity) throw new HostLockStateError('HOST_LOCK_IDENTITY_MISSING');
+      throw new StaleLockDecisionRequired(existingPayload, observedIdentity);
     }
 
     // MANDATORY RECOVERY BARRIER:
@@ -699,8 +848,9 @@ export async function withDurableHostLock<T>(
   jobId: string,
   fn: (lock: DurableHostLockHandle) => Promise<T>,
   options?: DurableHostLockOptions,
+  reservedLockId?: string,
 ): Promise<T> {
-  const lock = await acquireDurableHostLock(jobId, options);
+  const lock = await acquireDurableHostLock(jobId, options, reservedLockId);
   let hasPrimaryError = false;
   try {
     return await fn(lock);

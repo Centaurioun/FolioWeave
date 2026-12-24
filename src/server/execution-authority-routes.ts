@@ -1,0 +1,131 @@
+import { createHash } from 'node:crypto';
+import type { Express, Request, Response } from 'express';
+import { z } from 'zod';
+import type { openExecutionAuthority } from './execution-authority-store.js';
+
+type Authority = ReturnType<typeof openExecutionAuthority>;
+
+export interface ExecutionAuthorityRouteDependencies {
+  authenticate(req: Request): string | null | Promise<string | null>;
+  resolveScope(input: unknown, actorId: string): Promise<unknown>;
+  openAuthority(): Authority;
+  execute(authority: Authority, input: { runId: string; actorId: string; admissionId: string }): Promise<unknown>;
+  now?: () => number;
+}
+
+const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}$/);
+const digest = z.string().regex(/^[a-f0-9]{64}$/);
+const schemas = {
+  'create-run': z.strictObject({ scopeRequest: z.unknown() }).refine(v => Object.hasOwn(v, 'scopeRequest')),
+  'issue-approval': z.strictObject({
+    runId: id,
+    expiresInSeconds: z.number().int().min(1).max(900),
+    retirementDigest: digest.optional(),
+  }),
+  admit: z.strictObject({ runId: id, approvalId: id, idempotencyKey: id }),
+  execute: z.strictObject({ runId: id, admissionId: id }),
+  status: z.strictObject({ runId: id }),
+  retire: z.strictObject({ runId: id, admissionId: id }),
+  'revoke-approval': z.strictObject({ runId: id, approvalId: id }),
+  'expire-approval': z.strictObject({ runId: id, approvalId: id }),
+  'recover-reservation': z.strictObject({ runId: id, reservationId: id }),
+  'pre-intent-recovery': z.strictObject({ runId: id, reservationId: id }),
+  'recovery-binding': z.strictObject({ runId: id, reservationId: id }),
+};
+
+function sendFailure(res: Response, status: number, error: string) {
+  res.status(status).json({ error });
+}
+
+/** Register authenticated routes. Scope resolution and execution are trusted server dependencies. */
+export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAuthorityRouteDependencies): void {
+  const base = '/api/operations/execution-authority';
+  function route(action: keyof typeof schemas, handle: (authority: Authority, actorId: string, body: never) => unknown) {
+    app.post(`${base}/${action}`, async (req, res) => {
+      res.set('Cache-Control', 'no-store');
+      try {
+        const actorId = await deps.authenticate(req);
+        if (!actorId || !id.safeParse(actorId).success) return sendFailure(res, 401, 'unauthorized');
+        const parsed = schemas[action].safeParse(req.body);
+        if (!parsed.success) return sendFailure(res, 400, 'invalid_request');
+        const authority = deps.openAuthority();
+        try {
+          const result = await handle(authority, actorId, parsed.data as never);
+          res.json(result);
+        } finally {
+          authority.close();
+        }
+      } catch (error) {
+        if (res.headersSent) return;
+        if (error instanceof Error && error.message === 'EXECUTION_AUTHORITY_NOT_INITIALIZED') {
+          res.set('Cache-Control', 'no-store');
+          return res.status(503).json({
+            error: 'execution_authority_not_provisioned',
+            action: 'Provision a private empty directory with tools/native-inspector/provision-execution-authority.ts while consumers are stopped.',
+          });
+        }
+        if (error instanceof Error && /^EXECUTION_AUTHORITY_[A-Z_]+$/.test(error.message)) {
+          return sendFailure(res, 409, 'authority_refused');
+        }
+        return sendFailure(res, 500, 'authority_error');
+      }
+    });
+  }
+
+  route('create-run', async (authority, actorId, raw) => {
+    const body = raw as z.infer<typeof schemas['create-run']>;
+    const scope = await deps.resolveScope(body.scopeRequest, actorId);
+    return authority.createRun({ actorId, scope });
+  });
+  route('issue-approval', (authority, actorId, raw) => {
+    const body = raw as z.infer<typeof schemas['issue-approval']>;
+    const now = (deps.now ?? Date.now)();
+    if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(now + body.expiresInSeconds * 1000)) {
+      throw new Error('Invalid clock');
+    }
+    return authority.issueApproval({
+      runId: body.runId, actorId, expiresAt: now + body.expiresInSeconds * 1000,
+      ...(body.retirementDigest === undefined ? {} : { retirementDigest: body.retirementDigest }),
+    });
+  });
+  route('admit', (authority, actorId, raw) => {
+    const body = raw as z.infer<typeof schemas.admit>;
+    const { scopeDigest } = authority.getRun(body.runId, actorId);
+    const requestDigest = createHash('sha256')
+      .update(JSON.stringify([body.runId, scopeDigest, body.approvalId, body.idempotencyKey]), 'utf8')
+      .digest('hex');
+    return authority.admit({ ...body, actorId, requestDigest });
+  });
+  route('execute', (authority, actorId, raw) => {
+    const body = raw as z.infer<typeof schemas.execute>;
+    return deps.execute(authority, { ...body, actorId });
+  });
+  route('status', (authority, actorId, raw) => {
+    const body = raw as z.infer<typeof schemas.status>;
+    return authority.getRunStatus(body.runId, actorId);
+  });
+  route('retire', (authority, actorId, raw) => {
+    const body = raw as z.infer<typeof schemas.retire>;
+    return authority.retire({ ...body, actorId });
+  });
+  route('revoke-approval', (authority, actorId, raw) => {
+    const body = raw as z.infer<typeof schemas['revoke-approval']>;
+    return authority.revokeApproval({ ...body, actorId });
+  });
+  route('expire-approval', (authority, actorId, raw) => {
+    const body = raw as z.infer<typeof schemas['expire-approval']>;
+    return authority.expireApproval({ ...body, actorId });
+  });
+  route('recovery-binding', (authority, actorId, raw) => {
+    const body = raw as z.infer<typeof schemas['recovery-binding']>;
+    return authority.getRecoveryBinding({ ...body, actorId });
+  });
+  route('recover-reservation', (authority, actorId, raw) => {
+    const body = raw as z.infer<typeof schemas['recover-reservation']>;
+    return authority.recoverReservation({ ...body, actorId });
+  });
+  route('pre-intent-recovery', (authority, actorId, raw) => {
+    const body = raw as z.infer<typeof schemas['pre-intent-recovery']>;
+    return authority.beginPreIntentRecovery({ ...body, actorId });
+  });
+}

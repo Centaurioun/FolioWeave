@@ -11,15 +11,32 @@ import {
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import {
   ensureSafePublishingDirectory,
-  executeNativePublishingPipeline,
+  executeSyntheticNativePublishingPipeline as syntheticPipeline,
   type AdmissionClaimBinding,
   type AdmissionClaimVerifier,
   type NativeJobLifecycleHooks,
   type NativePublishingApproval,
 } from '../packages/native-bridge/src/native-publishing-engine.ts';
 import { DurableRecoveryStore, reconcileJob, releaseReconciledHostLock } from '../packages/native-bridge/src/recovery-engine.ts';
-import { runNativePublishingCli } from '../tools/native-inspector/run-native-publishing-engine.ts';
+import { runSyntheticNativePublishingCli as syntheticCli } from '../tools/native-inspector/run-native-publishing-engine.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
+
+
+// Validation-only cases receive a runner that fails closed if reached.
+const executeNativePublishingPipeline = (request: Parameters<typeof syntheticPipeline>[0]) =>
+  syntheticPipeline({
+    ...request,
+    options: {
+      ...request.options,
+      runner: request.options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+    },
+  });
+
+const runNativePublishingCli = (args: string[], options?: Parameters<typeof syntheticCli>[1]) =>
+  syntheticCli(args, {
+    ...options,
+    runner: options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+  });
 
 const approvalKey = 'synthetic-test-only-approval-key';
 const defaultActorId = 'actor-editor-1';

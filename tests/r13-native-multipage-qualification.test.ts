@@ -31,7 +31,7 @@ import {
   verifyNativeStoryTextFidelity,
 } from '../packages/native-bridge/src/composed-idml-verification.ts';
 import {
-  executeNativePublishingPipeline,
+  executeSyntheticNativePublishingPipeline as syntheticPipeline,
   type AdmissionClaimBinding,
   type NativePublishingApproval,
   type NativePublishingEngineReceipt,
@@ -62,12 +62,23 @@ import { ProjectRepository } from '../src/server/repository.ts';
 import {
   DEFAULT_COMPOSED_STYLE_METRICS,
   PILOT_REQUIRED_INDESIGN_HOST_IDENTITY,
-  runNativePublishingCli as runNativePublishingCliImpl,
+  runSyntheticNativePublishingCli as runNativePublishingCliImpl,
 } from '../tools/native-inspector/run-native-publishing-engine.ts';
 import {
   createMockExtendScriptHost,
   type MockExtendScriptFaultInjection,
 } from './helpers/extendscript-vm-harness.ts';
+
+
+// Validation-only cases receive a runner that fails closed if reached.
+const executeNativePublishingPipeline = (request: Parameters<typeof syntheticPipeline>[0]) =>
+  syntheticPipeline({
+    ...request,
+    options: {
+      ...request.options,
+      runner: request.options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+    },
+  });
 
 const PAIRING_SECRET = 'r13-qual-synthetic-pairing-secret-0123456789abcdef';
 const APPROVAL_KEY = 'r13-qual-synthetic-approval-hmac-key';
@@ -112,6 +123,7 @@ const runNativePublishingCli = async (args: string[], options: CliOptions) => {
   }
   return runNativePublishingCliImpl(args, {
     ...options,
+    runner: options.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
     admissionClaimVerifier: verifySyntheticNativeClaim,
     ...(jobLifecycleHooks ? { jobLifecycleHooks } : {}),
   });
@@ -2709,7 +2721,7 @@ test('R15 Case 5: synthetic-harness mode requires mock runner and completes all 
   // 5a. Omitting mock runner in synthetic-harness mode fails pre-dispatch (never invokes live osascript)
   await assert.rejects(
     () =>
-      executeNativePublishingPipeline({
+      syntheticPipeline({
         jobId: job.jobId,
         docxPath: h.docxPath,
         composedIdmlPath: h.composedIdmlPath,
@@ -2730,7 +2742,7 @@ test('R15 Case 5: synthetic-harness mode requires mock runner and completes all 
           jobLifecycleHooks: stores.jobLifecycleHooks,
         },
       }),
-    /ERR_SYNTHETIC_HARNESS_REQUIRES_MOCK_RUNNER/,
+    /ERR_SYNTHETIC_NATIVE_TEST_RUNNER_REQUIRED/,
   );
   assert.deepEqual(await readdir(h.workspaceRoot), []);
 

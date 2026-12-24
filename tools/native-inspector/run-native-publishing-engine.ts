@@ -6,7 +6,7 @@ import type { AppleEventScriptRunner } from '../../packages/native-bridge/src/ap
 import type { ExpectedStyleMetric } from '../../packages/native-bridge/src/composed-idml-verification.ts';
 import {
   assertApprovedPdfExportPreset,
-  executeNativePublishingPipeline,
+  executeSyntheticNativePublishingPipeline,
   type AdmissionClaimBinding,
   type AdmissionClaimVerifier,
   type NativeJobLifecycleHooks,
@@ -229,9 +229,19 @@ export interface RunNativePublishingCliOptions {
 }
 
 export async function runNativePublishingCli(
+  _rawArgs: string[],
+  _options?: RunNativePublishingCliOptions,
+): Promise<{ runDir: string; receipt: NativePublishingEngineReceipt; manifestPath: string }> {
+  throw new Error('ERR_COORDINATED_NATIVE_DISPATCH_REQUIRED: direct CLI publishing is disabled');
+}
+
+export async function runSyntheticNativePublishingCli(
   rawArgs: string[],
   options?: RunNativePublishingCliOptions,
 ): Promise<{ runDir: string; receipt: NativePublishingEngineReceipt; manifestPath: string }> {
+  if (!process.env.NODE_TEST_CONTEXT || typeof options?.runner !== 'function') {
+    throw new Error('ERR_SYNTHETIC_NATIVE_TEST_RUNNER_REQUIRED');
+  }
   const args = parseArgs(rawArgs);
   if (args.help) {
     process.stdout.write(
@@ -350,7 +360,7 @@ export async function runNativePublishingCli(
 
   // Delegate directory creation to executeNativePublishingPipeline so zero filesystem
   // side effects occur if approval, admission claim, or preset policy verification fails.
-  const receipt = await executeNativePublishingPipeline({
+  const receipt = await executeSyntheticNativePublishingPipeline({
     jobId,
     docxPath,
     targetStoryId,
@@ -402,7 +412,14 @@ export async function runNativePublishingCli(
 }
 
 async function main(): Promise<void> {
-  await runNativePublishingCli(process.argv.slice(2));
+  const args = process.argv.slice(2);
+  if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
+    process.stdout.write('The legacy native publishing CLI cannot dispatch. Use the authenticated /api/operations/execution-authority service.\n');
+    return;
+  }
+  // The standalone command cannot participate in coordinated execution authority.
+  // Refuse before reading caller-supplied paths or opening legacy stores.
+  throw new Error('EXECUTION_AUTHORITY_REQUIRED: use the authenticated /api/operations/execution-authority service.');
 }
 
 const isDirectRun =

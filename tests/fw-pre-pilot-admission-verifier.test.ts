@@ -25,7 +25,7 @@ import {
   APPROVED_PDF_EXPORT_PRESETS,
   DEFAULT_PDF_EXPORT_PRESET,
   ensureSafePublishingDirectory,
-  executeNativePublishingPipeline,
+  executeSyntheticNativePublishingPipeline as syntheticPipeline,
   type AdmissionClaimBinding,
   type AdmissionClaimVerificationContext,
   type NativePublishingApproval,
@@ -47,8 +47,25 @@ import {
 } from '../src/server/native-admission-verifier.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
-import { runNativePublishingCli } from '../tools/native-inspector/run-native-publishing-engine.ts';
+import { runSyntheticNativePublishingCli as syntheticCli } from '../tools/native-inspector/run-native-publishing-engine.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
+
+
+// Validation-only cases receive a runner that fails closed if reached.
+const executeNativePublishingPipeline = (request: Parameters<typeof syntheticPipeline>[0]) =>
+  syntheticPipeline({
+    ...request,
+    options: {
+      ...request.options,
+      runner: request.options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+    },
+  });
+
+const runNativePublishingCli = (args: string[], options?: Parameters<typeof syntheticCli>[1]) =>
+  syntheticCli(args, {
+    ...options,
+    runner: options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+  });
 
 const PAIRING_SECRET = 'pre-pilot-synthetic-pairing-secret-0123456789abcdef';
 const APPROVAL_KEY = 'pre-pilot-synthetic-approval-hmac-key';

@@ -11,8 +11,23 @@ import {
   withDurableHostLock,
   resolveDefaultLockFilePath,
   resolveMachineWideLockFilePath,
+  releaseStoppedPreIntentHostLock,
+  COORDINATED_HOST_LOCK_PATH,
   type HostLockPayload,
 } from '../packages/native-bridge/src/durable-host-lock.ts';
+
+test('reserved host identity is exact and a live owner cannot be recovered', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'fw-prebound-lock-test-'));
+  const lockId = '12345678-1234-4234-8234-123456789abc';
+  try {
+    const handle = await acquireDurableHostLock('synthetic-job', { lockFilePath: path.join(dir, 'host.lock'), heartbeatIntervalMs: 0 }, lockId);
+    assert.equal(handle.payload.lockId, lockId);
+    await handle.release();
+    await assert.rejects(acquireDurableHostLock('synthetic-job', { lockFilePath: path.join(dir, 'host.lock') }, 'invalid'), /INVALID_RESERVED_LOCK_ID/);
+    await assert.rejects(releaseStoppedPreIntentHostLock({ jobId: 'synthetic-job', hostLockId: lockId,
+      ownerPid: process.pid, lockPath: COORDINATED_HOST_LOCK_PATH }), /OWNER_NOT_CONFIRMED_STOPPED/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
 
 test('Durable Host Lock: basic acquire, heartbeat, and release', async () => {
   const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-test-'));

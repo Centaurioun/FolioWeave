@@ -1,35 +1,29 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash, createHmac } from 'node:crypto';
 import JSZip from 'jszip';
 import type { Express } from 'express';
 import test from 'node:test';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer, buildTurkishMultiPageSyntheticPair } from '../packages/fixtures/src/index.ts';
 import {
-  APPROVAL_CONSUMPTION_CONTRACT_ID,
-  APPROVAL_CONSUMPTION_CONTRACT_VERSION,
-  APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
-  NATIVE_AUTHORITY_CONTRACT_ID,
-  NATIVE_AUTHORITY_CONTRACT_VERSION,
-  NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
-  IssueCompositionRecordV2Schema,
-  canonicalizeUtf8NfcJson,
   digestIssueCompositionProposal,
+  IssueCompositionRecordV2Schema,
   SCHEMA_VERSION,
 } from '../packages/contracts/src/index.ts';
-import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
+import { analyzeStoryFlows, solveOverflowLayout, type EditorialFlowBlock } from '../packages/story-flow/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/multi-frame.ts';
+import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
 import { OVERFLOW_SAFE_V1_PROFILE_CONTENT, OVERFLOW_SAFE_V1_PROFILE_REF } from '../src/server/overflow-composition-profile.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ApprovalClaimJournal, sha256Utf8NfcJson } from '../src/server/approval-claim-journal.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
-import { createDurableAdmissionClaimVerifier } from '../src/server/native-admission-verifier.ts';
+import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import { createAppServer } from '../server.ts';
 
 async function listen(app: Express) {
@@ -54,33 +48,112 @@ async function uniqueDocx(index: number): Promise<Buffer> {
 const PAIRING_SECRET = 'synthetic-native-publish-pairing-secret';
 const APPROVAL_KEY = 'synthetic-native-publish-hmac-key-32-bytes-minimum';
 
-async function makeRechainedClaimJournal(
-  sourceRoot: string,
-  claimId: string,
-  mutate: (event: Record<string, unknown>, isLastClaimEvent: boolean) => void,
-): Promise<string> {
-  const source = await readFile(path.join(sourceRoot, 'approval-claims.journal'), 'utf8');
-  const events = source.trimEnd().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
-  const claimEvents = events.filter((event) => event.claimId === claimId);
-  assert.ok(claimEvents.length >= 2, 'fixture claim must have a multi-event durable history');
-  const lastClaimEvent = claimEvents.at(-1);
-  let previousDigest = '0'.repeat(64);
-  const lines = events.map((event) => {
-    delete event.digest;
-    event.previousDigest = previousDigest;
-    if (event.claimId === claimId) mutate(event, event === lastClaimEvent);
-    const digest = sha256Utf8NfcJson(event);
-    previousDigest = digest;
-    return JSON.stringify({ ...event, digest });
+function mapLedgerBlock(block: Awaited<ReturnType<typeof buildDocxContentLedger>>['blocks'][number]): EditorialFlowBlock {
+  const style = (block.styleName ?? '').toLowerCase();
+  let role: EditorialFlowBlock['role'] = 'body';
+  let headingLevel: number | null = null;
+  if (block.kind !== 'paragraph' || block.classification === 'unsupported') role = 'unsupported';
+  else if (style === 'title' || style === 'baslik' || style === 'headline') { role = 'headline'; headingLevel = 1; }
+  else if (style === 'subtitle' || style === 'altbaslik' || style === 'deck') { role = 'subtitle'; headingLevel = 2; }
+  else if (style.includes('byline') || style.includes('author') || style.includes('yazar')) role = 'byline';
+  else if (style.includes('lead') || style.includes('spot')) role = 'lead';
+  else if (style.includes('quote') || style.includes('alinti') || style.includes('pullquote')) role = 'pullQuote';
+  else {
+    const match = style.match(/heading\s*([1-6])/i) || style.match(/^h([1-6])$/i);
+    if (match) { role = 'heading'; headingLevel = Number(match[1]); }
+  }
+  return { sourceBlockId: block.id, orderIndex: block.sourceOrder, role, text: block.text,
+    styleName: block.styleName ?? null, headingLevel };
+}
+
+async function syntheticOverflowLayout(input: {
+  report: Awaited<ReturnType<typeof inspectIdmlBuffer>>;
+  storyId: string; sourceSha256: string; planVersion: number; docx: Buffer; articleId: string; sourceFileId: string;
+}) {
+  const { report, storyId, sourceSha256, planVersion } = input;
+  const ledger = await buildDocxContentLedger(input.docx, {
+    articleId: input.articleId, sourceFileId: input.sourceFileId, fileName: 'composition-source.docx',
   });
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-claim-journal-attack-'));
-  await writeFile(path.join(root, 'approval-claims.journal'), `${lines.join('\n')}\n`, { mode: 0o600 });
-  return root;
+  const blocks = ledger.blocks.map(mapLedgerBlock);
+  const activeFrames = report.textFrames.filter(frame => frame.parentStoryId === storyId && frame.isVisible && frame.spreadType === 'document-spread');
+  if (activeFrames.length !== 1) throw new Error('Expected one synthetic source frame');
+  const initialFrame = activeFrames[0]!;
+  if (!initialFrame.bounds || !initialFrame.pageId || !initialFrame.spreadId) throw new Error('OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE');
+  const spread = report.spreads.find((candidate) => candidate.spreadId === initialFrame.spreadId);
+  const page = spread?.pages.find((candidate) => candidate.pageId === initialFrame.pageId);
+  if (!page?.rawBounds) throw new Error('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
+  const frameWidthPt = Number((initialFrame.bounds.right - initialFrame.bounds.left).toFixed(4));
+  const frameHeightPt = Number((initialFrame.bounds.bottom - initialFrame.bounds.top).toFixed(4));
+  const pageWidthPt = Number((page.rawBounds.right - page.rawBounds.left).toFixed(4));
+  const pageHeightPt = Number((page.rawBounds.bottom - page.rawBounds.top).toFixed(4));
+  const typography = { ...OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography, marginsPt: { ...OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography.marginsPt }, insetPt: { ...OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography.insetPt } };
+  const layout = solveOverflowLayout({
+    storyId: storyId, blocks,
+    initialFrames: [{ frameId: initialFrame.frameId, pageIndex: 0, pageId: initialFrame.pageId, spreadId: initialFrame.spreadId,
+      widthPt: frameWidthPt, heightPt: frameHeightPt, columnCount: initialFrame.columnCount ?? 1,
+      columnGutterPt: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.columnGutterPt, topPt: initialFrame.bounds.top, leftPt: initialFrame.bounds.left,
+      pageBoundsPt: page.rawBounds }],
+    typography, existingTotalPageCount: report.counts.pages, pageBoundsPt: page.rawBounds,
+    planRevision: planVersion, sourceDocumentSha256: sourceSha256,
+    policy: { allowFrameExpansion: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.allowFrameExpansion, allowPageExpansion: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.allowPageExpansion,
+      maxContinuationFrames: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.maxContinuationFrames, maxContinuationPages: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.maxContinuationPages,
+      targetPageBudget: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.targetPageBudget,
+      templatePageGeometry: { pageWidthPt, pageHeightPt, frameWidthPt, frameHeightPt,
+        columnCount: initialFrame.columnCount ?? 1, columnGutterPt: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.columnGutterPt } },
+  });
+  return JSON.stringify(layout);
+}
+
+async function initializeAuthority(root: string) {
+  const authorityRoot = path.join(await realpath(root), 'synthetic-execution-authority');
+  openExecutionAuthority({ dataRoot: authorityRoot, initialize: true }).close();
+  return authorityRoot;
+}
+
+async function exerciseAuthority(baseUrl: string, cookie: string, scopeRequest: {
+  compositionId: string; fileId: string; planId: string;
+  expectedVersion: number; operation: unknown; overflowLayoutJson?: string;
+}) {
+  const headers = { Origin: baseUrl, Cookie: cookie, 'Content-Type': 'application/json' };
+  const post = (route: string, body: unknown) => fetch(`${baseUrl}/api/operations/execution-authority/${route}`, {
+    method: 'POST', headers, body: JSON.stringify(body),
+  });
+  const legacyAdmission = await fetch(`${baseUrl}/api/operations/admit`, {
+    method: 'POST', headers, body: JSON.stringify({ nativePublish: true }),
+  });
+  assert.equal(legacyAdmission.status, 409);
+  assert.equal((await legacyAdmission.json() as { error: string }).error, 'EXECUTION_AUTHORITY_REQUIRED');
+  const created = await post('create-run', { scopeRequest });
+  assert.equal(created.status, 200, await created.clone().text());
+  const run = await created.json() as { runId: string; scopeDigest: string };
+  assert.match(run.scopeDigest, /^[a-f0-9]{64}$/);
+  const createReplay = await post('create-run', { scopeRequest });
+  assert.equal(createReplay.status, 200);
+  assert.deepEqual(await createReplay.json(), run);
+  const status = await post('status', { runId: run.runId });
+  assert.equal(status.status, 200);
+  const saved = await status.json() as { scope: { productionRunId: string; descriptor: typeof scopeRequest; approvalScope: Record<string, unknown> } };
+  assert.match(saved.scope.productionRunId, /^r59-[a-f0-9]{64}$/);
+  assert.deepEqual(saved.scope.descriptor, scopeRequest);
+  const approved = await post('issue-approval', { runId: run.runId, expiresInSeconds: 600 });
+  assert.equal(approved.status, 200, await approved.clone().text());
+  const { approvalId } = await approved.json() as { approvalId: string };
+  const admissionRequest = { runId: run.runId, approvalId, idempotencyKey: 'synthetic-admission-key' };
+  const admitted = await post('admit', admissionRequest);
+  assert.equal(admitted.status, 200, await admitted.clone().text());
+  const admission = await admitted.json() as { admissionId: string; jobId: string };
+  const replay = await post('admit', admissionRequest);
+  assert.equal(replay.status, 200);
+  assert.deepEqual(await replay.json(), admission);
+  const forged = await post('create-run', { scopeRequest: { ...scopeRequest, sourceSha256: 'f'.repeat(64) } });
+  assert.ok(forged.status >= 400, await forged.clone().text());
+  return { post, run, saved, admission };
 }
 
 test('three-article Composer API writes one derivative, reopens after restart, and reuses idempotent artifacts', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-three-article-composition-api-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
+  const executionAuthorityRoot = await initializeAuthority(root);
   const projectRoot = path.join(root, 'projects');
   const artifactRoot = path.join(root, 'artifacts');
   const jobRoot = path.join(root, 'jobs');
@@ -167,7 +240,7 @@ test('three-article Composer API writes one derivative, reopens after restart, a
       jobStore,
       approvalStore,
       claimJournal,
-      dataRoot,
+      dataRoot, executionAuthorityRoot,
       pairingSecret: PAIRING_SECRET,
       approvalHmacKey: APPROVAL_KEY,
     });
@@ -283,326 +356,26 @@ test('three-article Composer API writes one derivative, reopens after restart, a
     preserve: [],
     requiresApproval: true,
   };
-  const nativeRunId = 'native-authority-integration-run-1';
-  const unauthorizedApproval = await fetch(`${reopenedServer.baseUrl}/api/operations/approvals`, {
-    method: 'POST', headers: { Origin: reopenedServer.baseUrl, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fileId: importedLayout.file.fileId, operation, planId: plan.planId, expectedVersion: plan.version,
-      nativePublish: true, compositionId: body.composition.compositionId, idempotencyKey: nativeRunId }),
+  const legacy = await fetch(`${reopenedServer.baseUrl}/api/operations/approvals`, {
+    method: 'POST', headers: { Origin: reopenedServer.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fileId: importedLayout.file.fileId, operation, planId: plan.planId,
+      expectedVersion: plan.version, nativePublish: true, compositionId: body.composition.compositionId }),
   });
-  assert.equal(unauthorizedApproval.status, 401);
-
-  const approvalResponse = await fetch(`${reopenedServer.baseUrl}/api/operations/approvals`, {
-    method: 'POST',
-    headers: { Origin: reopenedServer.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fileId: importedLayout.file.fileId, operation, planId: plan.planId, expectedVersion: plan.version,
-      nativePublish: true, compositionId: body.composition.compositionId, idempotencyKey: nativeRunId }),
-  });
-  assert.equal(approvalResponse.status, 201, await approvalResponse.clone().text());
-  const createdApproval = await approvalResponse.json() as { approval: { approvalId: string; scope: { nativePublish: boolean; nativeCompositionId: string; nativeSourceDocxSha256: string; nativeComposedIdmlSha256: string } } };
-  assert.equal(createdApproval.approval.scope.nativePublish, true);
-  assert.equal(createdApproval.approval.scope.nativeCompositionId, body.composition.compositionId);
-  assert.equal(createdApproval.approval.scope.nativeSourceDocxSha256, imported[0]!.file.sha256);
-  assert.equal(createdApproval.approval.scope.nativeComposedIdmlSha256, body.composition.derivativeSha256);
-
-  const admissionBody = {
-    contractId: APPROVAL_CONSUMPTION_CONTRACT_ID,
-    contractVersion: APPROVAL_CONSUMPTION_CONTRACT_VERSION,
-    schemaFingerprint: APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
-    projectId: project.projectId,
-    fileId: importedLayout.file.fileId,
-    planId: plan.planId,
-    expectedVersion: plan.version,
-    approvalId: createdApproval.approval.approvalId,
-    idempotencyKey: nativeRunId,
-    nativePublish: true,
+  assert.equal(legacy.status, 409);
+  assert.equal((await legacy.json() as { error: string }).error, 'EXECUTION_AUTHORITY_REQUIRED');
+  const { saved: authoritySaved, post } = await exerciseAuthority(reopenedServer.baseUrl, cookie, {
     compositionId: body.composition.compositionId,
-    operation,
-  };
-  const wrongComposition = await fetch(`${reopenedServer.baseUrl}/api/operations/admit`, {
-    method: 'POST', headers: { Origin: reopenedServer.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...admissionBody, compositionId: singleBody.composition.compositionId }),
+    fileId: importedLayout.file.fileId, planId: plan.planId, expectedVersion: plan.version, operation,
   });
-  assert.equal(wrongComposition.status, 422);
-  const wrongBody = await wrongComposition.json() as { error: string; reason?: string; message?: string };
-  assert.equal(wrongBody.error, 'ERR_TARGET_BINDING_OR_RESOLUTION_FAILED');
-  assert.equal(wrongBody.reason, 'NATIVE_PUBLISH_SCOPE_MISMATCH');
+  assert.equal(authoritySaved.scope.approvalScope.nativeSourceDocxSha256, imported[0]!.file.sha256);
+  assert.equal(authoritySaved.scope.approvalScope.nativeComposedIdmlSha256, body.composition.derivativeSha256);
+  const wrongComposition = await post('create-run', { scopeRequest: {
+    compositionId: singleBody.composition.compositionId,
+    fileId: importedLayout.file.fileId, planId: plan.planId, expectedVersion: plan.version,
+    operation: { ...operation, operationId: 'native-issuance-forged-operation', sourceArticleId: 'missing-article' },
+  } });
+  assert.ok(wrongComposition.status >= 400);
 
-  const wrongOperation = await fetch(`${reopenedServer.baseUrl}/api/operations/admit`, {
-    method: 'POST', headers: { Origin: reopenedServer.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...admissionBody, operation: { ...operation, operationId: 'native-issuance-forged-operation' } }),
-  });
-  assert.equal(wrongOperation.status, 422);
-
-  const admitted = await fetch(`${reopenedServer.baseUrl}/api/operations/admit`, {
-    method: 'POST', headers: { Origin: reopenedServer.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify(admissionBody),
-  });
-  assert.equal(admitted.status, 201, await admitted.clone().text());
-  const issuance = await admitted.json() as {
-    nativePublishingApproval: { signature: string; [key: string]: unknown };
-    nativeAdmissionClaim: {
-      claimId: string; jobId: string; approvalId: string; actorId: string; operationId: string;
-      requestDigest: string; bindingDigest: string; operationDigest: string; resolvedTargetDigest: string;
-      sourceArtifactId: string; sourceSha256: string; sourceDocxSha256: string; composedIdmlSha256: string;
-      documentFingerprint: string; targetStoryId: string; expectedVersion: number; planVersion: number;
-      outputScope: string; state: 'job_admitted'; mode?: 'mutate' | 'inspect' | 'compose-idml'; nativeAuthorityVersion?: 1 | 2;
-      nativePublishScope: { compositionId: string; producer: 'existing-story-v1' | 'overflow-safe-v1'; nativeAuthorityContract: { contractId: string; contractVersion: number; schemaFingerprint: string }; sourceDocxSha256: string; composedIdmlSha256: string; runId: string; pdfExportPreset: string; producerBindingSha256?: string };
-    };
-  };
-  assert.equal(issuance.nativeAdmissionClaim.sourceSha256, importedLayout.file.sha256);
-  assert.equal(issuance.nativeAdmissionClaim.sourceDocxSha256, imported[0]!.file.sha256);
-  assert.equal(issuance.nativeAdmissionClaim.composedIdmlSha256, body.composition.derivativeSha256);
-  assert.equal(issuance.nativeAdmissionClaim.nativePublishScope.compositionId, body.composition.compositionId);
-  assert.equal(issuance.nativeAdmissionClaim.nativePublishScope.producer, 'existing-story-v1');
-  assert.equal(issuance.nativeAdmissionClaim.nativePublishScope.nativeAuthorityContract.contractVersion, 2);
-  assert.equal(issuance.nativeAdmissionClaim.nativePublishScope.runId, nativeRunId);
-  const durableVerifier = createDurableAdmissionClaimVerifier({
-    claimJournal: reopenedServer.claimJournal,
-    approvalStore: reopenedServer.approvalStore,
-    jobStore: reopenedServer.jobStore,
-    authorizedOutputRoot: path.resolve('.local/artifacts/publishing'),
-  });
-  const verificationContext = {
-    jobId: issuance.nativeAdmissionClaim.jobId,
-    actorId: issuance.nativeAdmissionClaim.actorId,
-    operationId: operation.operationId,
-    sourceDocxSha256: imported[0]!.file.sha256,
-    templateInddSha256: null,
-    composedIdmlSha256: body.composition.derivativeSha256,
-    documentFingerprint: importedLayout.idmlReport!.documentFingerprint,
-    targetStoryId: stories[0]!.storyId,
-    expectedVersion: plan.version,
-    planVersion: plan.version,
-    outputScope: issuance.nativeAdmissionClaim.outputScope,
-  };
-  await assert.doesNotReject(() => durableVerifier(issuance.nativeAdmissionClaim, verificationContext));
-  const admittedRecord = await reopenedServer.claimJournal.getClaim(issuance.nativeAdmissionClaim.claimId);
-  const admittedHistory = await reopenedServer.claimJournal.getClaimHistory(issuance.nativeAdmissionClaim.claimId);
-  assert.equal(admittedRecord?.mode, 'mutate');
-  assert.equal(admittedRecord?.nativeAuthorityVersion, 2);
-  assert.ok(admittedHistory.length >= 2);
-  assert.ok(admittedHistory.every((event) => event.mode === 'mutate' && event.nativeAuthorityVersion === 2));
-  const reconstructedJournal = new ApprovalClaimJournal(reopenedServer.claimJournal.getRoot(), {
-    approvalStorePath: reopenedServer.approvalStore.getStoragePath(),
-  });
-  await reconstructedJournal.load();
-  const replayedRecord = await reconstructedJournal.getClaim(issuance.nativeAdmissionClaim.claimId);
-  assert.equal(replayedRecord?.mode, 'mutate');
-  assert.equal(replayedRecord?.nativeAuthorityVersion, 2);
-  for (const changedBinding of [
-    { ...issuance.nativeAdmissionClaim, requestDigest: 'a'.repeat(64) },
-    { ...issuance.nativeAdmissionClaim, bindingDigest: 'b'.repeat(64) },
-    { ...issuance.nativeAdmissionClaim, approvalId: 'forged-approval' },
-    { ...issuance.nativeAdmissionClaim, jobId: 'forged-job' },
-    { ...issuance.nativeAdmissionClaim, actorId: 'forged-actor' },
-    { ...issuance.nativeAdmissionClaim, outputScope: `${issuance.nativeAdmissionClaim.outputScope}/forged` },
-    { ...issuance.nativeAdmissionClaim, operationId: 'forged-operation' },
-    { ...issuance.nativeAdmissionClaim, targetStoryId: 'forged-story' },
-    { ...issuance.nativeAdmissionClaim, expectedVersion: issuance.nativeAdmissionClaim.expectedVersion + 1 },
-    { ...issuance.nativeAdmissionClaim, planVersion: issuance.nativeAdmissionClaim.planVersion + 1 },
-    { ...issuance.nativeAdmissionClaim, sourceDocxSha256: 'c'.repeat(64) },
-    { ...issuance.nativeAdmissionClaim, composedIdmlSha256: 'd'.repeat(64) },
-  ]) {
-    await assert.rejects(() => durableVerifier(changedBinding, verificationContext));
-  }
-  for (const nativePublishScope of [
-    { ...issuance.nativeAdmissionClaim.nativePublishScope, compositionId: 'other-composition' },
-    { ...issuance.nativeAdmissionClaim.nativePublishScope, sourceDocxSha256: 'e'.repeat(64) },
-    { ...issuance.nativeAdmissionClaim.nativePublishScope, composedIdmlSha256: 'f'.repeat(64) },
-    { ...issuance.nativeAdmissionClaim.nativePublishScope, runId: 'other-run' },
-    { ...issuance.nativeAdmissionClaim.nativePublishScope, pdfExportPreset: '[Press Quality]' },
-    { ...issuance.nativeAdmissionClaim.nativePublishScope, producer: 'overflow-safe-v1' as const, producerBindingSha256: '1'.repeat(64) },
-    { ...issuance.nativeAdmissionClaim.nativePublishScope, nativeAuthorityContract: { ...issuance.nativeAdmissionClaim.nativePublishScope.nativeAuthorityContract, schemaFingerprint: '2'.repeat(64) } },
-  ]) {
-    await assert.rejects(
-      () => durableVerifier({ ...issuance.nativeAdmissionClaim, nativePublishScope }, verificationContext),
-      /native publishing claim does not match the persisted consumed approval scope/,
-    );
-  }
-  const legacyClaim = Object.fromEntries(
-    Object.entries(issuance.nativeAdmissionClaim).filter(([key]) => key !== 'nativePublishScope'),
-  ) as typeof issuance.nativeAdmissionClaim;
-  await assert.rejects(
-    () => durableVerifier(legacyClaim, verificationContext),
-    /native publishing claim does not match the persisted consumed approval scope/,
-  );
-
-  for (const [field, replacement] of [
-    ['requestDigest', 'a'.repeat(64)],
-    ['bindingDigest', 'b'.repeat(64)],
-  ] as const) {
-    const attackedRoot = await makeRechainedClaimJournal(
-      reopenedServer.claimJournal.getRoot(),
-      issuance.nativeAdmissionClaim.claimId,
-      (event) => { event[field] = replacement; },
-    );
-    t.after(async () => rm(attackedRoot, { recursive: true, force: true }));
-    const attackedJournal = new ApprovalClaimJournal(attackedRoot, {
-      approvalStorePath: reopenedServer.approvalStore.getStoragePath(),
-    });
-    await attackedJournal.load();
-    const attackedVerifier = createDurableAdmissionClaimVerifier({
-      claimJournal: attackedJournal,
-      approvalStore: reopenedServer.approvalStore,
-      jobStore: reopenedServer.jobStore,
-      authorizedOutputRoot: path.resolve('.local/artifacts/publishing'),
-    });
-    await assert.rejects(
-      () => attackedVerifier(
-        { ...issuance.nativeAdmissionClaim, [field]: replacement },
-        verificationContext,
-      ),
-      /native publishing request or binding digest does not match persisted authority records/,
-    );
-  }
-
-  const legacyJournalRoot = await makeRechainedClaimJournal(
-    reopenedServer.claimJournal.getRoot(),
-    issuance.nativeAdmissionClaim.claimId,
-    (event) => {
-      delete event.mode;
-      delete event.nativeAuthorityVersion;
-    },
-  );
-  t.after(async () => rm(legacyJournalRoot, { recursive: true, force: true }));
-  const legacyJournal = new ApprovalClaimJournal(legacyJournalRoot, {
-    approvalStorePath: reopenedServer.approvalStore.getStoragePath(),
-  });
-  await legacyJournal.load();
-  const legacyPersistedVerifier = createDurableAdmissionClaimVerifier({
-    claimJournal: legacyJournal,
-    approvalStore: reopenedServer.approvalStore,
-    jobStore: reopenedServer.jobStore,
-    authorizedOutputRoot: path.resolve('.local/artifacts/publishing'),
-  });
-  await assert.rejects(
-    () => legacyPersistedVerifier(issuance.nativeAdmissionClaim, verificationContext),
-    /native publishing claim does not match the persisted consumed approval scope/,
-  );
-
-  for (const mutateVersion of [false, true]) {
-    const transitionAttackRoot = await makeRechainedClaimJournal(
-      reopenedServer.claimJournal.getRoot(),
-      issuance.nativeAdmissionClaim.claimId,
-      (event, isLastClaimEvent) => {
-        if (!isLastClaimEvent) return;
-        if (mutateVersion) delete event.nativeAuthorityVersion;
-        else event.mode = 'inspect';
-      },
-    );
-    t.after(async () => rm(transitionAttackRoot, { recursive: true, force: true }));
-    const transitionAttackJournal = new ApprovalClaimJournal(transitionAttackRoot, {
-      approvalStorePath: reopenedServer.approvalStore.getStoragePath(),
-    });
-    await assert.rejects(
-      () => transitionAttackJournal.load(),
-      /immutable claim identity or bindingDigest changed across transition/,
-    );
-  }
-
-  const originalApproval = await reopenedServer.approvalStore.get(issuance.nativeAdmissionClaim.approvalId);
-  assert.ok(originalApproval);
-  const nonNativeClaim = { ...admittedRecord!, nativeAuthorityVersion: 1 as const };
-  const nonNativeApproval = { ...originalApproval, scope: { ...originalApproval.scope, nativePublish: false } };
-  const nonNativeBinding = { ...issuance.nativeAdmissionClaim };
-  delete (nonNativeBinding as { nativePublishScope?: unknown }).nativePublishScope;
-  const nonNativeVerifier = createDurableAdmissionClaimVerifier({
-    claimJournal: {
-      isPoisoned: () => false,
-      getClaim: async () => nonNativeClaim,
-    } as unknown as ApprovalClaimJournal,
-    approvalStore: {
-      isPoisoned: () => false,
-      reload: async () => [],
-      get: async () => nonNativeApproval,
-    } as unknown as LocalApprovalStore,
-    jobStore: reopenedServer.jobStore,
-    authorizedOutputRoot: path.resolve('.local/artifacts/publishing'),
-  });
-  await assert.rejects(
-    () => nonNativeVerifier(nonNativeBinding, verificationContext),
-    /native publishing scope is not authorized by the consumed approval/,
-  );
-
-  const { signature, ...unsigned } = issuance.nativePublishingApproval;
-  assert.equal(signature, createHmac('sha256', APPROVAL_KEY).update(canonicalizeUtf8NfcJson(unsigned)).digest('hex'));
-  assert.ok(!JSON.stringify(issuance).includes(APPROVAL_KEY));
-  assert.ok(!JSON.stringify(issuance).includes(PAIRING_SECRET));
-
-  const replay = await fetch(`${reopenedServer.baseUrl}/api/operations/admit`, {
-    method: 'POST', headers: { Origin: reopenedServer.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify(admissionBody),
-  });
-  assert.equal(replay.status, 200, await replay.clone().text());
-  const replayBody = await replay.json() as { nativePublishingApproval: { signature: string } };
-  assert.equal(replayBody.nativePublishingApproval.signature, signature);
-  const replayWithDifferentComposition = await fetch(`${reopenedServer.baseUrl}/api/operations/admit`, {
-    method: 'POST', headers: { Origin: reopenedServer.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...admissionBody, compositionId: singleBody.composition.compositionId }),
-  });
-  assert.equal(replayWithDifferentComposition.status, 409);
-  assert.equal((await replayWithDifferentComposition.json() as { error: string }).error, 'ERR_IDEMPOTENCY_CONFLICT');
-
-  const noKeyDataRoot = path.join(root, 'native-approval-key-unconfigured');
-  const previousKeyFile = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
-  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE = path.join(noKeyDataRoot, 'intentionally-missing.key');
-  let noKeyApp: Awaited<ReturnType<typeof createAppServer>>;
-  try {
-    noKeyApp = await createAppServer({ projectRepository: reopened, dataRoot: noKeyDataRoot,
-      pairingSecret: PAIRING_SECRET, approvalHmacKey: '',
-      artifactStore: new LocalArtifactStore(artifactRoot), jobStore: new NativeJobStore(jobRoot) });
-  } finally {
-    if (previousKeyFile === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
-    else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE = previousKeyFile;
-  }
-  const noKeyServer = await listen(noKeyApp);
-  t.after(() => new Promise<void>((resolve, reject) => noKeyServer.server.close((error) => error ? reject(error) : resolve())));
-  const noKeyPairing = await fetch(`${noKeyServer.baseUrl}/api/local-identity/pair`, {
-    method: 'POST', headers: { Origin: noKeyServer.baseUrl, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ pairingSecret: PAIRING_SECRET }),
-  });
-  assert.equal(noKeyPairing.status, 200);
-  const noKeyCookie = noKeyPairing.headers.get('set-cookie')!.split(';', 1)[0]!;
-  const noKeyApproval = await fetch(`${noKeyServer.baseUrl}/api/operations/approvals`, {
-    method: 'POST', headers: { Origin: noKeyServer.baseUrl, Cookie: noKeyCookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fileId: importedLayout.file.fileId, operation, planId: plan.planId, expectedVersion: plan.version,
-      nativePublish: true, compositionId: body.composition.compositionId, idempotencyKey: 'native-authority-missing-key-run' }),
-  });
-  assert.equal(noKeyApproval.status, 201, await noKeyApproval.clone().text());
-  const noKeyApprovalBody = await noKeyApproval.json() as { approval: { approvalId: string } };
-  const noKeyAdmission = await fetch(`${noKeyServer.baseUrl}/api/operations/admit`, {
-    method: 'POST', headers: { Origin: noKeyServer.baseUrl, Cookie: noKeyCookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...admissionBody, approvalId: noKeyApprovalBody.approval.approvalId,
-      idempotencyKey: 'native-authority-missing-key-run' }),
-  });
-  assert.notEqual(noKeyAdmission.status, 201);
-  const noKeyFailure = await noKeyAdmission.json() as { error?: string; message?: string };
-  assert.ok(`${noKeyFailure.error ?? ''} ${noKeyFailure.message ?? ''}`.includes('NATIVE_APPROVAL_ISSUANCE_DISABLED_KEY_NOT_CONFIGURED'));
-
-  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE = path.join(noKeyDataRoot, 'intentionally-missing.key');
-  let keyedApp: Awaited<ReturnType<typeof createAppServer>>;
-  try {
-    keyedApp = await createAppServer({ projectRepository: reopened, dataRoot: noKeyDataRoot,
-      pairingSecret: PAIRING_SECRET, approvalHmacKey: APPROVAL_KEY,
-      artifactStore: new LocalArtifactStore(artifactRoot), jobStore: new NativeJobStore(jobRoot) });
-  } finally {
-    if (previousKeyFile === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
-    else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE = previousKeyFile;
-  }
-  const keyedServer = await listen(keyedApp);
-  t.after(() => new Promise<void>((resolve, reject) => keyedServer.server.close((error) => error ? reject(error) : resolve())));
-  const keyedPairing = await fetch(`${keyedServer.baseUrl}/api/local-identity/pair`, {
-    method: 'POST', headers: { Origin: keyedServer.baseUrl, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ pairingSecret: PAIRING_SECRET }),
-  });
-  assert.equal(keyedPairing.status, 200);
-  const keyedCookie = keyedPairing.headers.get('set-cookie')!.split(';', 1)[0]!;
-  const retriedWithConfiguredKey = await fetch(`${keyedServer.baseUrl}/api/operations/admit`, {
-    method: 'POST', headers: { Origin: keyedServer.baseUrl, Cookie: keyedCookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...admissionBody, approvalId: noKeyApprovalBody.approval.approvalId,
-      idempotencyKey: 'native-authority-missing-key-run' }),
-  });
-  assert.equal(retriedWithConfiguredKey.status, 201, await retriedWithConfiguredKey.clone().text());
 });
 
 test('Ruling 24 overflow-safe composition runs through the application route with frozen provenance', async (t) => {
@@ -700,13 +473,14 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
     return result;
   };
   const compositionArtifacts = new LocalArtifactStore(path.join(root, 'artifacts'));
+  const executionAuthorityRoot = await initializeAuthority(root);
   const app = await createAppServer({
     projectRepository: repository,
     artifactStore: compositionArtifacts,
     jobStore: jobs,
     approvalStore: approvals,
     claimJournal,
-    dataRoot: path.join(root, 'runtime'), pairingSecret: PAIRING_SECRET, approvalHmacKey: APPROVAL_KEY,
+    executionAuthorityRoot, dataRoot: path.join(root, 'runtime'), pairingSecret: PAIRING_SECRET, approvalHmacKey: APPROVAL_KEY,
   });
   const target = await listen(app);
   t.after(async () => new Promise<void>((resolve, reject) => target.server.close((error) => error ? reject(error) : resolve())));
@@ -808,142 +582,40 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
     preserve: [],
     requiresApproval: true,
   };
-  const runId = 'r37-overflow-native-binding-run-1';
-  const approvalResponse = await fetch(`${target.baseUrl}/api/operations/approvals`, {
+  const legacy = await fetch(`${target.baseUrl}/api/operations/approvals`, {
     method: 'POST', headers: { Origin: target.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fileId: layout.file.fileId, operation, planId: plan.planId, expectedVersion: plan.version,
-      nativePublish: true, compositionId: body.composition.compositionId, idempotencyKey: runId }),
+    body: JSON.stringify({ fileId: layout.file.fileId, operation, planId: plan.planId,
+      expectedVersion: plan.version, nativePublish: true, compositionId: body.composition.compositionId }),
   });
-  assert.equal(approvalResponse.status, 201, await approvalResponse.clone().text());
-  const approvalBody = await approvalResponse.json() as { approval: { approvalId: string; scope: { nativeProducerBindingSha256?: string } } };
+  assert.equal(legacy.status, 409);
+  assert.equal((await legacy.json() as { error: string }).error, 'EXECUTION_AUTHORITY_REQUIRED');
+  const overflowLayoutJson = await syntheticOverflowLayout({
+    report: layout.idmlReport, storyId: pair.targetStoryId, sourceSha256: layout.file.sha256,
+    planVersion: plan.version, docx: pair.docxBuffer, articleId: docx.article.articleId, sourceFileId: docx.file.fileId,
+  });
+  assert.equal(createHash('sha256').update(overflowLayoutJson).digest('hex'), body.composition.producerBinding.overflowLayoutSha256);
+  const scopeRequest = {
+    compositionId: body.composition.compositionId, fileId: layout.file.fileId, planId: plan.planId,
+    expectedVersion: plan.version, operation, overflowLayoutJson };
+  const { saved: authoritySaved, post: authorityPost, run } = await exerciseAuthority(target.baseUrl, cookie, scopeRequest);
   const expectedProducerDigest = await sha256Utf8NfcJson(body.composition.producerBinding);
-  assert.equal(approvalBody.approval.scope.nativeProducerBindingSha256, expectedProducerDigest);
-  const admission = await fetch(`${target.baseUrl}/api/operations/admit`, {
-    method: 'POST', headers: { Origin: target.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contractId: APPROVAL_CONSUMPTION_CONTRACT_ID,
-      contractVersion: APPROVAL_CONSUMPTION_CONTRACT_VERSION,
-      schemaFingerprint: APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
-      projectId: project.projectId,
-      fileId: layout.file.fileId,
-      planId: plan.planId,
-      expectedVersion: plan.version,
-      approvalId: approvalBody.approval.approvalId,
-      idempotencyKey: runId,
-      nativePublish: true,
-      compositionId: body.composition.compositionId,
-      operation,
-    }),
-  });
-  assert.equal(admission.status, 201, await admission.clone().text());
-  const issuance = await admission.json() as {
-    nativePublishingApproval: { producer: string; producerBindingSha256: string; nativeAuthorityContract: { contractId: string; contractVersion: number; schemaFingerprint: string } };
-    nativeAdmissionClaim: {
-      claimId: string; jobId: string; approvalId: string; actorId: string; operationId: string; requestDigest: string;
-      bindingDigest: string; operationDigest: string; resolvedTargetDigest: string; sourceArtifactId: string;
-      sourceSha256: string; sourceDocxSha256: string; composedIdmlSha256: string; documentFingerprint: string;
-      targetStoryId: string; expectedVersion: number; planVersion: number; outputScope: string;
-      state: 'job_admitted';
-      nativePublishScope: {
-        compositionId: string; producer: 'overflow-safe-v1'; sourceDocxSha256: string; composedIdmlSha256: string;
-        runId: string; pdfExportPreset: string; producerBindingSha256: string;
-        nativeAuthorityContract: { contractId: string; contractVersion: number; schemaFingerprint: string };
-      };
-    };
-  };
-  assert.equal(issuance.nativePublishingApproval.producer, 'overflow-safe-v1');
-  assert.equal(issuance.nativePublishingApproval.producerBindingSha256, expectedProducerDigest);
-  assert.equal(issuance.nativePublishingApproval.nativeAuthorityContract.contractId, NATIVE_AUTHORITY_CONTRACT_ID);
-  assert.equal(issuance.nativePublishingApproval.nativeAuthorityContract.contractVersion, NATIVE_AUTHORITY_CONTRACT_VERSION);
-  assert.equal(issuance.nativePublishingApproval.nativeAuthorityContract.schemaFingerprint, NATIVE_AUTHORITY_SCHEMA_FINGERPRINT);
-  assert.deepEqual(issuance.nativeAdmissionClaim.nativePublishScope, {
-    producer: 'overflow-safe-v1',
-    nativeAuthorityContract: {
-      contractId: NATIVE_AUTHORITY_CONTRACT_ID,
-      contractVersion: NATIVE_AUTHORITY_CONTRACT_VERSION,
-      schemaFingerprint: NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
-    },
-    compositionId: body.composition.compositionId,
-    sourceDocxSha256: docx.file.sha256,
-    composedIdmlSha256: body.composition.derivativeSha256,
-    producerBindingSha256: expectedProducerDigest,
-    runId,
-    pdfExportPreset: '[High Quality Print]',
-  });
-  const overflowVerifier = createDurableAdmissionClaimVerifier({
-    claimJournal,
-    approvalStore: approvals,
-    jobStore: jobs,
-    authorizedOutputRoot: path.resolve('.local/artifacts/publishing'),
-  });
-  const overflowContext = {
-    jobId: issuance.nativeAdmissionClaim.jobId,
-    actorId: issuance.nativeAdmissionClaim.actorId,
-    operationId: operation.operationId,
-    sourceDocxSha256: docx.file.sha256,
-    templateInddSha256: null,
-    composedIdmlSha256: body.composition.derivativeSha256,
-    documentFingerprint: layout.idmlReport.documentFingerprint,
-    targetStoryId: pair.targetStoryId,
-    expectedVersion: plan.version,
-    planVersion: plan.version,
-    outputScope: issuance.nativeAdmissionClaim.outputScope,
-  };
-  await assert.doesNotReject(() => overflowVerifier(issuance.nativeAdmissionClaim, overflowContext));
-  await assert.rejects(() => overflowVerifier({
-    ...issuance.nativeAdmissionClaim,
-    nativePublishScope: { ...issuance.nativeAdmissionClaim.nativePublishScope, producerBindingSha256: 'f'.repeat(64) },
-  }, overflowContext));
-  await assert.rejects(() => overflowVerifier({
-    ...issuance.nativeAdmissionClaim,
-    nativePublishScope: { ...issuance.nativeAdmissionClaim.nativePublishScope, producer: 'existing-story-v1' },
-  }, overflowContext));
-  const storedApproval = await approvals.get(issuance.nativeAdmissionClaim.approvalId);
-  assert.ok(storedApproval);
-  const substitutedDigest = 'f'.repeat(64);
-  const substitutedApprovalStore = {
-    isPoisoned: () => false,
-    reload: async () => [],
-    get: async () => ({ ...storedApproval, scope: { ...storedApproval.scope, nativeProducerBindingSha256: substitutedDigest } }),
-  } as unknown as LocalApprovalStore;
-  const substitutedVerifier = createDurableAdmissionClaimVerifier({
-    claimJournal,
-    approvalStore: substitutedApprovalStore,
-    jobStore: jobs,
-    authorizedOutputRoot: path.resolve('.local/artifacts/publishing'),
-  });
-  await assert.rejects(() => substitutedVerifier({
-    ...issuance.nativeAdmissionClaim,
-    nativePublishScope: { ...issuance.nativeAdmissionClaim.nativePublishScope, producerBindingSha256: substitutedDigest },
-  }, overflowContext), /native publishing request or binding digest does not match persisted authority records/);
-
+  assert.equal(authoritySaved.scope.approvalScope.nativeProducerBindingSha256, expectedProducerDigest);
   const originalGetComposition = repository.getIssueComposition.bind(repository);
   const originalComposition = originalGetComposition(body.composition.compositionId);
   assert.ok(originalComposition && 'producerBinding' in originalComposition && originalComposition.producerBinding);
   const inconsistentComposition = IssueCompositionRecordV2Schema.parse({
     ...originalComposition,
-    producerBinding: { ...originalComposition.producerBinding, sourceTextHash: substitutedDigest },
+    producerBinding: { ...originalComposition.producerBinding, sourceTextHash: 'f'.repeat(64) },
   });
   repository.getIssueComposition = (id) => id === body.composition.compositionId
     ? inconsistentComposition : originalGetComposition(id);
   try {
-    const tamperedApproval = await fetch(`${target.baseUrl}/api/operations/approvals`, {
-      method: 'POST', headers: { Origin: target.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fileId: layout.file.fileId, operation, planId: plan.planId, expectedVersion: plan.version,
-        nativePublish: true, compositionId: body.composition.compositionId, idempotencyKey: runId }),
-    });
-    assert.notEqual(tamperedApproval.status, 201);
-    assert.match(await tamperedApproval.text(), /COMPOSITION_QC_REPORT_IDENTITY_MISMATCH/);
-    const tamperedAdmission = await fetch(`${target.baseUrl}/api/operations/admit`, {
-      method: 'POST', headers: { Origin: target.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ contractId: APPROVAL_CONSUMPTION_CONTRACT_ID,
-        contractVersion: APPROVAL_CONSUMPTION_CONTRACT_VERSION, schemaFingerprint: APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
-        projectId: project.projectId, fileId: layout.file.fileId, planId: plan.planId, expectedVersion: plan.version,
-        approvalId: approvalBody.approval.approvalId, idempotencyKey: runId, nativePublish: true,
-        compositionId: body.composition.compositionId, operation }),
-    });
-    assert.notEqual(tamperedAdmission.status, 201);
-    assert.match(await tamperedAdmission.text(), /COMPOSITION_QC_REPORT_IDENTITY_MISMATCH/);
+    const tampered = await authorityPost('create-run', { scopeRequest: { ...scopeRequest, productionRunId: 'r37-tampered-run' } });
+    assert.ok(tampered.status >= 400, await tampered.clone().text());
+    const status = await authorityPost('status', { runId: run.runId });
+    assert.equal(status.status, 200);
+    const frozen = await status.json() as { scope: { approvalScope: Record<string, unknown> } };
+    assert.equal(frozen.scope.approvalScope.nativeProducerBindingSha256, expectedProducerDigest);
   } finally {
     repository.getIssueComposition = originalGetComposition;
   }
