@@ -28,6 +28,7 @@ export class HostPreflightError extends Error {
 export interface AssertHostIdleOptions {
   readonly runDir?: string;
   readonly timeoutMs?: number;
+  readonly stepName?: 'preflight-idle-check' | 'preflight-dispatch-check';
 }
 
 /**
@@ -50,7 +51,7 @@ export async function assertHostIdleAndClean(
   try {
     const dispatch = await runner({
       runDir,
-      stepName: 'preflight-idle-check',
+      stepName: options?.stepName ?? 'preflight-idle-check',
       params: { operation: 'preflight-host' },
       timeoutMs,
     });

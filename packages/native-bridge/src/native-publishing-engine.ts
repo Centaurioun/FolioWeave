@@ -1383,7 +1383,7 @@ export async function executeNativePublishingPipeline(
       // Hooks may take time. Re-observe under the held host lock immediately
       // before dispatch, and preserve a pre-dispatch failure as such.
       try {
-        const fresh = await assertHostIdleAndClean(runner, { runDir, timeoutMs: 10_000 });
+        const fresh = await assertHostIdleAndClean(runner, { runDir, timeoutMs: 10_000, stepName: 'preflight-dispatch-check' });
         if (fresh.hostName !== hostCheck.hostName || fresh.hostVersion !== hostCheck.hostVersion) {
           throw new Error('HOST_IDENTITY_CHANGED: host changed before dispatch');
         }

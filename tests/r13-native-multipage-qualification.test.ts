@@ -768,7 +768,8 @@ test('R13 M5 Test 2: Full 12-step Ruling 13 workflow via HTTP admission -> CLI -
   // place-docx-target-story MUST NEVER be dispatched in composed-IDML mode
   assert.equal(dispatchedSteps.includes('place-docx-target-story'), false);
   assert.deepEqual(dispatchedSteps, [
-    'preflight-idle-check',
+    'preflight-idle-check', // after lock acquisition
+    'preflight-dispatch-check', // fresh check after durable hook, before dispatch
     '02-open-composed-idml',
     '03-inspect-composed-pre-save',
     'save-indd-derivative',
