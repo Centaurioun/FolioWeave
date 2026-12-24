@@ -69,3 +69,7 @@ Critic: `/root/r29_cycle6_critic` (GPT-6 Luna Medium). Candidate `ed8eb1e53757b6
 The first post-cycle review of `a0ab86091b6f59a52922bcb97b8ab77de6f5da45` / tree `3a4d02ffe0b9384c83b8645ff930f339c84afb33` was **accepted** with no blocking finding. It confirmed the complete binding and key/listener controls and identified one remaining test-coverage gap: no production-route test for missing key configuration.
 
 Builder follow-up adds an isolated production-route regression: with no signing key, authenticated native admission fails before consuming the stored local approval; the same approval can be admitted through a separate server once a synthetic test key is configured. No real key is initialized or exposed. The new exact candidate requires a repeat of this separate final review; merge, live credential startup, live admission and native dispatch remain unauthorized.
+
+Repeat review by `/root/r29_separate_final_critic` (GPT-6 Luna Medium) accepted exact candidate `e92bfbe13aba12f6c0176d3a748bddff755da2ff` / tree `603f6671dcaf799caf8b788f3fb0fb2ed1ed9e6e`, with no blocking issue. It verified baseline ancestry and the missing-key regression, and did not rerun tests.
+
+Post-follow-up verification: `bun run test` — 951 passed / 0 failed; `bun run lint` — passed; `bun run build` — passed; `bun run e2e` — 24 passed. These are current synthetic/local checks only. Hosted CI, live key/server/pairing, recovery release, Owner operation and native InDesign qualification remain outstanding and unauthorized in this task.
