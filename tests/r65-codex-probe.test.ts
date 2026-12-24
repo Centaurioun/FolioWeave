@@ -5,11 +5,11 @@ import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
 import { promisify } from 'node:util';
 import path from 'node:path';
-import { runProbeProtocol, runIsolatedCodexProbe, buildSandboxProfile, runSandboxPreflight } from '../scripts/r65-codex-app-server-probe.ts';
+import { runProbeProtocol, runIsolatedCodexProbe, buildSandboxProfile, runSandboxPreflight, runOwnedProbeProtocol } from '../scripts/r65-codex-app-server-probe.ts';
 
 const fixture = {projectId:'project-1', jobId:'job-1', forbiddenProjectId:'project-other'};
 
-function mockChild(mode: string) {
+function mockChild(mode: string, detached = false) {
   const program = `
     const readline = require('node:readline');
     const rl = readline.createInterface({input:process.stdin});
@@ -51,7 +51,7 @@ function mockChild(mode: string) {
       process.exit(8);
     });
   `;
-  return spawn(process.execPath, ['-e', program], {env:{MODE:mode},stdio:['pipe','pipe','pipe']});
+  return spawn(process.execPath, ['-e', program], {env:{MODE:mode},stdio:['pipe','pipe','pipe'],detached});
 }
 
 test('probe uses explicit methods and returns only allowed facts', async () => {
@@ -92,6 +92,7 @@ test('sandbox permits only the exact outbound socket and isolated writes', () =>
   assert.match(profile, /deny file-write\* \(require-all \(require-not \(subpath "\/private\/tmp\/root"/);
   assert.doesNotMatch(profile, /\(deny network\*\)/);
   assert.match(profile, /deny file-read-data/);
+  assert.match(profile, /\(deny appleevent-send\)/);
   assert.match(profile, /deny process-exec/);
   assert.match(profile, /deny mach-lookup \(require-not/);
   assert.doesNotMatch(profile, /\(subpath "\/opt\/homebrew"\)/);
@@ -170,4 +171,14 @@ test('probe rejects a mismatched project projection', async () => {
   await assert.rejects(runProbeProtocol(mockChild('wrong-project'), {
     serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], fixture, timeoutMs:2000,
   }), /PROBE_PROTOCOL_FAILED/);
+});
+
+test('owned probe waits for its detached process group to stop', async () => {
+  const child = mockChild('good', true);
+  const pid = child.pid!;
+  const result = await runOwnedProbeProtocol(child, {
+    serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], fixture, timeoutMs:2000,
+  });
+  assert.equal(result.jobVerified, true);
+  assert.throws(() => process.kill(-pid, 0), /ESRCH/);
 });
