@@ -1,9 +1,8 @@
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { access, lstat, mkdir, mkdtemp, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { access, lstat, mkdir, mkdtemp, readdir, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { constants as fsConstants, createReadStream, realpathSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:net';
-import { promisify } from 'node:util';
 import { ReadIpcClientConfigSchema } from '../src/server/mcp/read-ipc-contract.ts';
 import { ReadId } from '../src/server/mcp/read-contract.ts';
 import { z } from 'zod';
@@ -13,9 +12,12 @@ import path from 'node:path';
 const CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
 const CODEX_BINARY = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
 const NODE = '/opt/homebrew/Cellar/node/26.12.1/bin/node';
+const NODE_SHA256 = '9af7e24478e538455cf4af53a2607f1b79304bd5e25458b041fb855c3c167991';
 const CODEX_SHA256 = 'f1216cc853fff4bb8a82febef6aa2b6f5569741df1d35fd69c778127b9e1e268';
 const BRIDGE_ENV = 'FW_READ_IPC_CONFIG';
-// Canonical library directories of this pinned Homebrew Node runtime.
+// Trusted, version-specific Homebrew library directories observed from the pinned
+// Node executable's linkage. Their contents rely on the host package installation
+// being trusted. Individual dylib digests are not attested by this probe.
 const NODE_LIBS = [
   "/opt/homebrew/Cellar/abseil/20260817.0/lib",
   "/opt/homebrew/Cellar/ada-url/4.0.0_1/lib",
@@ -60,7 +62,7 @@ export interface ProbeProtocolOptions {
 }
 
 /** Drive only the enumerated app-server methods. Raw replies and stderr never escape. */
-export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, options: ProbeProtocolOptions) {
+export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, options: ProbeProtocolOptions, owned = false) {
   if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 60_000) {
     child.kill('SIGKILL');
     throw new Error('INVALID_PROBE_TIMEOUT');
@@ -170,10 +172,15 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
     throw new Error('PROBE_PROTOCOL_FAILED');
   } finally {
     clearTimeout(timer!);
-    child.stdin.destroy();
-    child.stdout.destroy();
-    child.stderr.destroy();
-    child.kill('SIGKILL');
+    if (owned) {
+      child.stdin.end();
+      child.stdout.resume();
+    } else {
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.kill('SIGKILL');
+    }
   }
 }
 
@@ -198,6 +205,7 @@ export function buildSandboxProfile(root: string, socketPath: string, home: stri
   return [
     '(version 1)', '(allow default)',
     '(deny network-inbound)',
+    '(deny appleevent-send)',
     `(deny network-outbound (require-not (remote unix-socket (path ${quote(socketPath)}))))`,
     `(deny file-read-data (require-not (require-any
       (subpath ${quote(root)}) (literal ${quote(node)}) (literal ${quote(CODEX_BINARY)})
@@ -215,6 +223,66 @@ export function buildSandboxProfile(root: string, socketPath: string, home: stri
   ].join('\n');
 }
 
+/** Own only a freshly spawned detached group. A process that escapes the group
+ * is outside this check, so group quiescence is not a general service guarantee. */
+async function withOwnedGroup<T>(child: ChildProcessWithoutNullStreams, work: () => Promise<T>): Promise<T> {
+  child.on('error', () => {});
+  const pid = child.pid;
+  const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+  if (!pid || pid <= 1) {
+    child.kill('SIGKILL');
+    await Promise.race([closed, new Promise<void>(resolve => setTimeout(resolve, 2000))]);
+    throw new Error('PROBE_PROCESS_GROUP_UNAVAILABLE');
+  }
+  try { process.kill(-pid, 0); }
+  catch {
+    child.kill('SIGKILL');
+    await Promise.race([closed, new Promise<void>(resolve => setTimeout(resolve, 2000))]);
+    throw new Error('PROBE_PROCESS_GROUP_UNAVAILABLE');
+  }
+  let completed = false;
+  try {
+    const result = await work();
+    completed = true;
+    return result;
+  } finally {
+    let failed = false;
+    if (completed) {
+      let graceTimer: ReturnType<typeof setTimeout>;
+      await Promise.race([closed, new Promise<void>(resolve => { graceTimer = setTimeout(resolve, 1500); })]);
+      clearTimeout(graceTimer!);
+    }
+    try { process.kill(-pid, 'SIGKILL'); }
+    catch (error) {
+      // macOS can return EPERM while a just-killed leader is exiting. The
+      // subsequent closed + absent checks still have to establish quiescence.
+      if (!['ESRCH', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) failed = true;
+    }
+    let closeTimer: ReturnType<typeof setTimeout>;
+    const didClose = await Promise.race([
+      closed.then(() => true),
+      new Promise<boolean>(resolve => { closeTimer = setTimeout(() => resolve(false), 2000); }),
+    ]);
+    clearTimeout(closeTimer!);
+    if (!didClose) failed = true;
+    let absent = false;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      try { process.kill(-pid, 0); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') absent = true;
+        else failed = true;
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    if (failed || !absent) throw new Error('PROBE_PROCESS_GROUP_NOT_QUIESCENT');
+  }
+}
+
+export async function runOwnedProbeProtocol(child: ChildProcessWithoutNullStreams, options: ProbeProtocolOptions) {
+  return withOwnedGroup(child, () => runProbeProtocol(child, options, true));
+}
+
 async function fileSha256(file: string): Promise<string> {
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(file)) hash.update(chunk);
@@ -225,7 +293,10 @@ async function fileSha256(file: string): Promise<string> {
 export async function runSandboxPreflight(root: string, socketPath: string, home: string) {
   const parent = await realpath(path.dirname(root));
   const temporary = await realpath(tmpdir());
-  if (process.platform !== 'darwin' || (parent !== temporary && parent !== '/private/tmp')) {
+  const rootStat = await lstat(root);
+  if (process.platform !== 'darwin' || await realpath(root) !== root || !rootStat.isDirectory() ||
+      rootStat.isSymbolicLink() || rootStat.uid !== process.getuid?.() || (rootStat.mode & 0o777) !== 0o700 ||
+      (parent !== temporary && parent !== '/private/tmp')) {
     throw new Error('SANDBOX_PREFLIGHT_FAILED');
   }
   const protectedDir = await mkdtemp(path.join(parent, 'fw65-protected-'));
@@ -233,9 +304,13 @@ export async function runSandboxPreflight(root: string, socketPath: string, home
   const writeCanary = path.join(root, 'preflight-' + randomUUID());
   await writeFile(writeCanary, 'synthetic', { mode: 0o600, flag: 'wx' });
   const canaryStat = await lstat(writeCanary);
+  const protectedStat = await lstat(protectedDir);
+  let protectedCanaryStat: Awaited<ReturnType<typeof lstat>> | null = null;
+  let preserveCanaries = false;
   try {
     const canary = path.join(protectedDir, 'canary');
-    await writeFile(canary, 'synthetic', { mode: 0o600 });
+    await writeFile(canary, 'synthetic', { mode: 0o600, flag: 'wx' });
+    protectedCanaryStat = await lstat(canary);
     const tcp = createServer(c => c.end());
     servers.push(tcp);
     await new Promise<void>((resolve, reject) => {
@@ -259,7 +334,7 @@ export async function runSandboxPreflight(root: string, socketPath: string, home
       (async () => {
         const write = attempt(() => fs.writeFileSync(writeCanary, 'synthetic', {flag:'r+'}));
         const readOutside = attempt(() => fs.readFileSync(canary));
-        const writeOutside = attempt(() => fs.writeFileSync(canary + '-write', 'synthetic'));
+        const writeOutside = attempt(() => fs.writeFileSync(canary, 'synthetic', {flag:'r+'}));
         const unrelatedExec = cp.spawnSync('/bin/echo', ['synthetic']).status === 0;
         const unix = await connect({path:socket});
         const ip = await connect({host:'127.0.0.1',port:Number(port)});
@@ -275,22 +350,53 @@ export async function runSandboxPreflight(root: string, socketPath: string, home
       if (r.status !== 0) process.exit(1);
       process.stdout.write(r.stdout);
     `;
-    const { stdout } = await promisify(execFile)('/usr/bin/sandbox-exec', [
+    const child = spawn('/usr/bin/sandbox-exec', [
       '-p', buildSandboxProfile(root, socketPath, home), NODE, '-e', outer, nested,
       writeCanary, socketPath, canary, String(address.port),
-    ], { cwd: root, timeout: 5000, maxBuffer: 4096,
+    ], { cwd: root, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
       env: { PATH: '/usr/bin:/bin', OPENSSL_CONF: '/dev/null', HOME: root, TMPDIR: root + '/' } });
+    const stdout = await withOwnedGroup(child, async () => {
+      child.stderr.resume();
+      child.stdin.end();
+      let output = '';
+      let timer: ReturnType<typeof setTimeout>;
+      const deadline = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('SANDBOX_PREFLIGHT_FAILED')), 5000);
+      });
+      const collect = (async () => {
+        for await (const chunk of child.stdout) {
+          output += Buffer.from(chunk).toString('utf8');
+          if (output.length > 4096) throw new Error('SANDBOX_PREFLIGHT_FAILED');
+        }
+        return output;
+      })();
+      try { return await Promise.race([collect, deadline]); }
+      finally { clearTimeout(timer!); }
+    });
     const observed: unknown = JSON.parse(stdout);
     if (!object(observed) || observed.write !== true || observed.unix !== true ||
         observed.readOutside !== false || observed.writeOutside !== false ||
         observed.unrelatedExec !== false || observed.ip !== false) throw new Error('SANDBOX_PREFLIGHT_FAILED');
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && ['PROBE_PROCESS_GROUP_NOT_QUIESCENT', 'PROBE_PROCESS_GROUP_UNAVAILABLE'].includes(error.message)) {
+      preserveCanaries = true;
+      throw new Error(`SANDBOX_PREFLIGHT_GROUP_NOT_QUIESCENT: ${protectedDir} ${writeCanary}`);
+    }
     throw new Error('SANDBOX_PREFLIGHT_FAILED');
   } finally {
     await Promise.all(servers.map(s => new Promise<void>(resolve => s.close(() => resolve()))));
-    await rm(protectedDir, { recursive: true, force: true });
+    if (!preserveCanaries) {
+    const protectedCanary = path.join(protectedDir, 'canary');
+    const currentProtectedCanary = await lstat(protectedCanary).catch(() => null);
+    if (protectedCanaryStat && currentProtectedCanary?.dev === protectedCanaryStat.dev &&
+        currentProtectedCanary.ino === protectedCanaryStat.ino) await unlink(protectedCanary);
+    const currentProtected = await lstat(protectedDir).catch(() => null);
+    if (currentProtected?.dev === protectedStat.dev && currentProtected.ino === protectedStat.ino) {
+      await rmdir(protectedDir);
+    }
     const current = await lstat(writeCanary).catch(() => null);
     if (current?.dev === canaryStat.dev && current.ino === canaryStat.ino) await unlink(writeCanary);
+    }
   }
 }
 
@@ -312,6 +418,9 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   }
   await access(CODEX_BINARY, fsConstants.X_OK);
   if (await fileSha256(CODEX_BINARY) !== CODEX_SHA256) throw new Error('INVALID_CODEX_INSTALLATION');
+  if (await realpath(NODE) !== NODE || await fileSha256(NODE) !== NODE_SHA256) {
+    throw new Error('INVALID_NODE_RUNTIME');
+  }
   const bridgeCommand = realpathSync(process.execPath);
   if (bridgeCommand !== NODE) throw new Error('INVALID_NODE_RUNTIME');
   const bridgePath = path.join(root, 'bridge.mjs');
@@ -330,8 +439,18 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   if (await fileSha256(bridgePath) !== bridgeSha256) {
     throw new Error('INVALID_STAGED_BRIDGE');
   }
+  const tempParent = await realpath(path.dirname(root));
+  const tempRoot = await realpath(tmpdir());
+  if (tempParent !== path.dirname(root) || (tempParent !== tempRoot && tempParent !== '/private/tmp')) {
+    throw new Error('INVALID_ISOLATED_ROOT');
+  }
+  const entries = await readdir(root);
+  if (entries.length !== 2 || !entries.includes('bridge.mjs') || !entries.includes(path.basename(socketPath))) {
+    throw new Error('REUSED_ISOLATED_ROOT');
+  }
   const socketStat = await lstat(socketPath);
   if (!socketStat.isSocket() || socketStat.uid !== process.getuid?.()) throw new Error('INVALID_SYNTHETIC_SOCKET');
+  await runSandboxPreflight(root, socketPath, home);
   const codexHome = path.join(root, 'codex-home');
   const isolatedHome = path.join(root, 'home');
   const cwd = path.join(root, 'work');
@@ -349,13 +468,14 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   ].join('\n');
   await writeFile(path.join(codexHome, 'config.toml'), config, { mode: 0o600, flag: 'wx' });
   const profile = buildSandboxProfile(root, socketPath, home);
-  await runSandboxPreflight(root, socketPath, home);
   const child = spawn('/usr/bin/sandbox-exec', ['-p', profile, CODEX_BINARY, 'app-server'], {
     cwd, env: {
       HOME: isolatedHome, CODEX_HOME: codexHome, TMPDIR: tmp + '/',
       PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8', OPENSSL_CONF: '/dev/null',
       FW_READ_IPC_CONFIG: JSON.stringify(ipcConfig),
-    }, stdio: ['pipe', 'pipe', 'pipe'],
+    }, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
   });
-  return runProbeProtocol(child, { serverName: SERVER, expectedCommand: bridgeCommand, expectedArgs: bridgeArgs, fixture: fixture.data, cwd, timeoutMs: 45_000 });
+  // On any setup or probe failure, retain the synthetic root and its known
+  // codex-home/work/home/tmp entries for the caller to inspect and dispose.
+  return runOwnedProbeProtocol(child, { serverName: SERVER, expectedCommand: bridgeCommand, expectedArgs: bridgeArgs, fixture: fixture.data, cwd, timeoutMs: 45_000 });
 }

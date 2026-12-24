@@ -107,12 +107,11 @@ test('macOS sandbox permits synthetic socket and root writes while denying IP an
   skip: process.platform !== 'darwin',
 }, async () => {
   const base = await realpath(await mkdtemp('/private/tmp/fw65-'));
-  const root = path.join(base, 'root');
+  const root = base;
   const protectedHome = path.join(base, 'protected');
   const socket = path.join(root, 'read.sock');
   const servers: Server[] = [];
   try {
-    await mkdir(root, {mode:0o700});
     await mkdir(protectedHome, {mode:0o700});
     await writeFile(path.join(protectedHome, 'canary'), 'synthetic');
     const unix = createServer(c => c.end());
@@ -120,7 +119,7 @@ test('macOS sandbox permits synthetic socket and root writes while denying IP an
     servers.push(unix, tcp);
     await new Promise<void>((resolve, reject) => { unix.once('error', reject); unix.listen(socket, resolve); });
     await new Promise<void>((resolve, reject) => { tcp.once('error', reject); tcp.listen(0, '127.0.0.1', resolve); });
-    await assert.rejects(runSandboxPreflight(root, socket, protectedHome), /SANDBOX_PREFLIGHT_FAILED/);
+    await assert.rejects(runSandboxPreflight(protectedHome, socket, protectedHome), /SANDBOX_PREFLIGHT_FAILED/);
     await runSandboxPreflight(base, socket, protectedHome);
     const address = tcp.address();
     assert.ok(address && typeof address !== 'string');
@@ -180,5 +179,14 @@ test('owned probe waits for its detached process group to stop', async () => {
     serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], fixture, timeoutMs:2000,
   });
   assert.equal(result.jobVerified, true);
+  assert.throws(() => process.kill(-pid, 0), /ESRCH/);
+});
+
+test('owned probe stops its process group on timeout', async () => {
+  const child = mockChild('hang', true);
+  const pid = child.pid!;
+  await assert.rejects(runOwnedProbeProtocol(child, {
+    serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], fixture, timeoutMs:200,
+  }), /PROBE_PROTOCOL_FAILED/);
   assert.throws(() => process.kill(-pid, 0), /ESRCH/);
 });
