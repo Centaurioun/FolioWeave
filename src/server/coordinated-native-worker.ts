@@ -69,7 +69,7 @@ export function createCoordinatedNativeWorker<Scope>(
         jobId: info.jobId, previousState: 'queued', nextState: 'running',
         jobVersion: 2, transitionDigest, hostLockId: info.hostLockId, committedAt,
       };
-    }, trustedDataRoot, (info) => input.prepareHostLock(info));
+    }, trustedDataRoot, (info) => input.prepareHostLock(info), assertFresh);
     if (!dispatched || receipt.ok !== true || receipt.jobId !== binding.jobId) {
       throw new Error('COORDINATED_NATIVE_RESULT_BINDING_MISMATCH');
     }

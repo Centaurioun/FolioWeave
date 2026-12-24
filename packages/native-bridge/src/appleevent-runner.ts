@@ -108,6 +108,8 @@ export interface RunnerLifecycleEvent {
 }
 
 export interface CreateOsascriptRunnerOptions {
+  /** Synchronous trusted gate immediately before spawning the host command. */
+  readonly beforeSpawn?: (input: AppleEventDispatchInput) => void;
   readonly appName?: string;
   readonly hostRuntimeJsxPath?: string;
   readonly queue?: SingleFlightQueue;
@@ -560,6 +562,7 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
 
         const closePromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveClose, rejectClose) => {
           try {
+            options?.beforeSpawn?.(input);
             child = spawnFn(verifiedExecutable, osascriptArgs, {
               shell: false,
               stdio: ['ignore', 'pipe', 'pipe'],

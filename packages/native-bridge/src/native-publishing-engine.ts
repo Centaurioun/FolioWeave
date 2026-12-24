@@ -84,6 +84,7 @@ import {
 } from './pdf-proof-service.ts';
 import { assertHostIdleAndClean } from './preflight.ts';
 import { assertNoAutoRetryAllowed, DurableRecoveryStore } from './recovery-engine.ts';
+import { createFirstDocumentSpawnFence } from './native-dispatch-fence.ts';
 import {
   DocxPlacementError,
   placeDocxIntoNativeStory,
@@ -1169,8 +1170,10 @@ export async function executeCoordinatedNativePublishingPipeline(
   commitDispatchIntent: CommitNativeDispatchIntent,
   trustedDataRoot: string,
   prepareHostLock: PrepareNativeHostLock,
+  assertDispatchFresh: () => void,
 ): Promise<NativePublishingEngineReceipt> {
-  if (typeof commitDispatchIntent !== 'function' || typeof prepareHostLock !== 'function' || !trustedDataRoot || !path.isAbsolute(trustedDataRoot)) {
+  if (typeof commitDispatchIntent !== 'function' || typeof prepareHostLock !== 'function' ||
+      typeof assertDispatchFresh !== 'function' || !trustedDataRoot || !path.isAbsolute(trustedDataRoot)) {
     throw new Error('ERR_TRUSTED_NATIVE_COORDINATOR_REQUIRED');
   }
   const options = request.options;
@@ -1193,7 +1196,7 @@ export async function executeCoordinatedNativePublishingPipeline(
   return await executeNativePublishingPipelineInternal({
     ...request,
     options: { ...options, recoveryStore: new DurableRecoveryStore(canonicalRoot) },
-  }, commitDispatchIntent, prepareHostLock);
+  }, commitDispatchIntent, prepareHostLock, assertDispatchFresh);
 }
 
 // Test-only entry. A supplied runner is mandatory, so this path can never
@@ -1211,6 +1214,7 @@ async function executeNativePublishingPipelineInternal(
   request: NativePublishingRequest,
   commitDispatchIntent?: CommitNativeDispatchIntent,
   prepareHostLock?: PrepareNativeHostLock,
+  assertDispatchFresh?: () => void,
 ): Promise<NativePublishingEngineReceipt> {
   if (request.composedIdmlPath && request.templateInddPath) {
     throw new Error(
@@ -1346,6 +1350,7 @@ async function executeNativePublishingPipelineInternal(
   const runner = request.options?.runner ?? createOsascriptAppleEventRunner({
     hostRuntimeJsxPath,
     ...(runnerAppName ? { appName: runnerAppName } : {}),
+    ...(assertDispatchFresh ? { beforeSpawn: createFirstDocumentSpawnFence(assertDispatchFresh) } : {}),
   });
 
   const recoveryStore = request.options?.recoveryStore ?? new DurableRecoveryStore(workspaceRoot);
