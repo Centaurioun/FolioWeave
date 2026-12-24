@@ -23,6 +23,7 @@ export interface ApprovalScope {
   nativeCompositionId?: string;
   nativeSourceDocxSha256?: string;
   nativeComposedIdmlSha256?: string;
+  nativeProducerBindingSha256?: string;
   nativeRunId?: string;
   nativePdfExportPreset?: string;
 }
@@ -62,7 +63,7 @@ const LINEAGE_SCOPE_KEY = 'idmlInddLineageScopeDigest';
 const SOURCE_ARTIFACT_ID_KEY = 'sourceArtifactId';
 const RESOLVED_TARGET_DIGEST_KEY = 'resolvedTargetDigest';
 const NATIVE_PUBLISH_SCOPE_KEY = 'nativePublish';
-const NATIVE_SCOPE_KEYS = ['nativeCompositionId', 'nativeSourceDocxSha256', 'nativeComposedIdmlSha256', 'nativeRunId', 'nativePdfExportPreset'] as const;
+const NATIVE_SCOPE_KEYS = ['nativeCompositionId', 'nativeSourceDocxSha256', 'nativeComposedIdmlSha256', 'nativeProducerBindingSha256', 'nativeRunId', 'nativePdfExportPreset'] as const;
 const OPTIONAL_SCOPE_KEYS = [LINEAGE_SCOPE_KEY, SOURCE_ARTIFACT_ID_KEY, RESOLVED_TARGET_DIGEST_KEY, NATIVE_PUBLISH_SCOPE_KEY, ...NATIVE_SCOPE_KEYS] as const;
 
 function requireNonEmpty(value: unknown, name: string): asserts value is string {
@@ -121,6 +122,10 @@ function validateScope(input: unknown): ApprovalScope {
     for (const key of ['nativeCompositionId', 'nativeRunId', 'nativePdfExportPreset']) requireNonEmpty(value[key], key);
     for (const key of ['nativeSourceDocxSha256', 'nativeComposedIdmlSha256']) {
       if (typeof value[key] !== 'string' || !HEX_SHA256.test(value[key] as string)) throw new Error(`INVALID_APPROVAL_${key.toUpperCase()}`);
+    }
+    if (value.nativeProducerBindingSha256 !== undefined &&
+        (typeof value.nativeProducerBindingSha256 !== 'string' || !HEX_SHA256.test(value.nativeProducerBindingSha256 as string))) {
+      throw new Error('INVALID_APPROVAL_NATIVE_PRODUCER_BINDING_SHA256');
     }
   } else if (NATIVE_SCOPE_KEYS.some((key) => keys.includes(key))) {
     throw new Error('INVALID_APPROVAL_NATIVE_PUBLISH_SCOPE');
@@ -189,6 +194,7 @@ function sameScope(a: ApprovalScope, b: ApprovalScope): boolean {
     a.nativeCompositionId === b.nativeCompositionId &&
     a.nativeSourceDocxSha256 === b.nativeSourceDocxSha256 &&
     a.nativeComposedIdmlSha256 === b.nativeComposedIdmlSha256 &&
+    a.nativeProducerBindingSha256 === b.nativeProducerBindingSha256 &&
     a.nativeRunId === b.nativeRunId &&
     a.nativePdfExportPreset === b.nativePdfExportPreset;
 }

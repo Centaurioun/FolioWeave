@@ -2,6 +2,10 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import {
   APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+  NATIVE_AUTHORITY_CONTRACT_ID,
+  NATIVE_AUTHORITY_CONTRACT_VERSION,
+  NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
+  isValidNativeProducerAuthority,
   buildAdmissionBindingDigestPayload,
   buildAdmissionRequestDigestPayload,
   canonicalizeUtf8NfcJson,
@@ -229,13 +233,46 @@ export function createDurableAdmissionClaimVerifier(
     if (approval.scope.nativePublish === true) {
       const nativeScope = {
         compositionId: approval.scope.nativeCompositionId,
+        ...(claim.nativeAuthorityVersion === NATIVE_AUTHORITY_CONTRACT_VERSION ? {
+          producer: approval.scope.nativeProducerBindingSha256 ? 'overflow-safe-v1' : 'existing-story-v1',
+        } : {}),
         sourceDocxSha256: approval.scope.nativeSourceDocxSha256,
         composedIdmlSha256: approval.scope.nativeComposedIdmlSha256,
+        ...(approval.scope.nativeProducerBindingSha256 ? { producerBindingSha256: approval.scope.nativeProducerBindingSha256 } : {}),
         runId: approval.scope.nativeRunId,
         pdfExportPreset: approval.scope.nativePdfExportPreset,
+        ...(claim.nativeAuthorityVersion === NATIVE_AUTHORITY_CONTRACT_VERSION ? {
+          nativeAuthorityContract: {
+            contractId: NATIVE_AUTHORITY_CONTRACT_ID,
+            contractVersion: NATIVE_AUTHORITY_CONTRACT_VERSION,
+            schemaFingerprint: NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
+          },
+        } : {}),
       };
+      const isLegacyV1 = claim.nativeAuthorityVersion === 1 &&
+        binding.nativePublishScope?.nativeAuthorityContract === undefined &&
+        binding.nativePublishScope?.producer === undefined &&
+        binding.nativePublishScope?.producerBindingSha256 === undefined &&
+        approval.scope.nativeProducerBindingSha256 === undefined;
+      const isCurrentV2 = claim.nativeAuthorityVersion === NATIVE_AUTHORITY_CONTRACT_VERSION &&
+        binding.nativePublishScope?.nativeAuthorityContract?.contractId === NATIVE_AUTHORITY_CONTRACT_ID &&
+        binding.nativePublishScope.nativeAuthorityContract.contractVersion === NATIVE_AUTHORITY_CONTRACT_VERSION &&
+        binding.nativePublishScope.nativeAuthorityContract.schemaFingerprint === NATIVE_AUTHORITY_SCHEMA_FINGERPRINT &&
+        binding.nativePublishScope?.producer === (approval.scope.nativeProducerBindingSha256 ? 'overflow-safe-v1' : 'existing-story-v1');
+      const producerDigestValid = approval.scope.nativeProducerBindingSha256 !== undefined
+        ? /^[a-f0-9]{64}$/.test(approval.scope.nativeProducerBindingSha256 ?? '') &&
+          binding.nativePublishScope?.producerBindingSha256 === approval.scope.nativeProducerBindingSha256
+        : approval.scope.nativeProducerBindingSha256 === undefined &&
+          binding.nativePublishScope?.producerBindingSha256 === undefined;
       if (
-        claim.nativeAuthorityVersion !== 1 ||
+        (!isLegacyV1 && !isCurrentV2) ||
+        !producerDigestValid ||
+        !isValidNativeProducerAuthority({
+          contract: binding.nativePublishScope?.nativeAuthorityContract,
+          producer: binding.nativePublishScope?.producer,
+          producerBindingSha256: binding.nativePublishScope?.producerBindingSha256,
+          allowLegacyV1: isLegacyV1,
+        }) ||
         !claim.mode ||
         !binding.nativePublishScope ||
         binding.operationId !== context.operationId ||
@@ -244,7 +281,7 @@ export function createDurableAdmissionClaimVerifier(
         binding.expectedVersion !== context.expectedVersion ||
         binding.planVersion !== context.planVersion ||
         binding.outputScope !== context.outputScope ||
-        Object.entries(nativeScope).some(([key, value]) =>
+        Object.entries(nativeScope).filter(([key]) => key !== 'nativeAuthorityContract').some(([key, value]) =>
           value !== binding.nativePublishScope?.[key as keyof typeof binding.nativePublishScope]) ||
         binding.sourceDocxSha256 !== nativeScope.sourceDocxSha256 ||
         binding.composedIdmlSha256 !== nativeScope.composedIdmlSha256 ||

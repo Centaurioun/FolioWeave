@@ -333,6 +333,7 @@ export function applyIssuePlanUpdate(
     status?: VersionedIssuePlan['status'];
     articles?: IssuePlanArticleItem[];
     sectionConstraints?: IssueSectionConstraint[];
+    compositionProfileRef?: VersionedIssuePlan['compositionProfileRef'] | null;
   },
   context: IssuePlanValidationContext
 ): { plan: VersionedIssuePlan; warnings: string[] } {
@@ -359,6 +360,11 @@ export function applyIssuePlanUpdate(
       : existing.sectionConstraints !== undefined
         ? { sectionConstraints: existing.sectionConstraints }
         : {}),
+    ...(patch.compositionProfileRef === undefined
+      ? (existing.compositionProfileRef ? { compositionProfileRef: existing.compositionProfileRef } : {})
+      : patch.compositionProfileRef === null
+        ? {}
+        : { compositionProfileRef: patch.compositionProfileRef }),
     version: existing.version + 1,
     updatedAt: new Date().toISOString(),
     schemaVersion: SCHEMA_VERSION,

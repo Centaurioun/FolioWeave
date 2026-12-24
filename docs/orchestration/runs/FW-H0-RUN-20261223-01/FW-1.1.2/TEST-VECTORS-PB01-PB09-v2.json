@@ -1,0 +1,20 @@
+{
+  "contractId": "C:FW-0.4.2>FW-1.1.2",
+  "contractVersion": 2,
+  "schemaFingerprint": "bdffed307226c328e8e0a30c4f1b63fea51336eba1739233c43a80b499115810",
+  "vectors": [
+    { "vectorId": "PB01", "case": "unchanged descriptor and fingerprint", "expected": "ACCEPT" },
+    { "vectorId": "PB02", "case": "valid authoritative overflow producer and digest through signed approval and claim", "expected": "ACCEPT" },
+    { "vectorId": "PB03", "case": "signed approval producer or digest substituted", "expected": "REJECT" },
+    { "vectorId": "PB04", "case": "claim producer or digest substituted", "expected": "REJECT" },
+    { "vectorId": "PB05", "case": "approval and claim digest substituted consistently away from persisted approval scope", "expected": "REJECT" },
+    { "vectorId": "PB06", "case": "overflow producer binding omitted", "expected": "REJECT" },
+    { "vectorId": "PB07", "case": "malformed or uppercase producer digest", "expected": "REJECT" },
+    { "vectorId": "PB08", "case": "historical v1 approval and claim replayed against overflow producer", "expected": "REJECT" },
+    { "vectorId": "PB09", "case": "historical v1 existing-story workflow with no binding fields", "expected": "ACCEPT" }
+  ],
+  "status": "CANDIDATE_FOCUSED_TESTS_PASSED",
+  "testCommand": "./node_modules/.bin/tsx --test tests/fw-native-producer-binding-contract.test.ts tests/issue-composition-server.test.ts",
+  "focusedResults": { "tests": 5, "passed": 5, "failed": 0 },
+  "nativeOperationalQualification": false
+}

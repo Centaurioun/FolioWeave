@@ -1,0 +1,21 @@
+{
+  "receiptVersion": "2.0.0",
+  "role": "producer",
+  "taskId": "FW-0.4.2",
+  "contractId": "C:FW-0.4.2>FW-1.1.2",
+  "contractVersion": 2,
+  "productBaselineSha": "208110872362717a8fbacc1e56050397e497f5d8",
+  "productBaselineTree": "28a9b84a3778d18f83ad7f38e80734a55871b06f",
+  "canonicalizationAlgorithm": "folioweave-canonical-json-utf8-nfc-v1",
+  "digestAlgorithm": "sha256",
+  "schemaFingerprint": "bdffed307226c328e8e0a30c4f1b63fea51336eba1739233c43a80b499115810",
+  "sourceField": "IssueCompositionRecordV2.producerBinding",
+  "persistedDownstreamField": "ApprovalScope.nativeProducerBindingSha256",
+  "producerBindingSha256Rule": "sha256(canonical UTF-8 NFC sorted-key JSON of the complete immutable producerBinding)",
+  "producerSpecificRules": {
+    "overflow-safe-v1": "explicit producer plus lowercase 64-hex digest required",
+    "existing-story-v1": "digest forbidden"
+  },
+  "status": "CANDIDATE_IMPLEMENTATION_RECEIPT_NOT_RELEASED",
+  "nativeOperationalQualification": false
+}

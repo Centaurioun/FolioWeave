@@ -4,6 +4,11 @@ import { copyFile, lstat, mkdir, open, readFile, realpath, unlink, writeFile } f
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
+  NATIVE_AUTHORITY_CONTRACT_ID,
+  NATIVE_AUTHORITY_CONTRACT_VERSION,
+  NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
+  isValidNativeProducerAuthority,
+  isValidNativeProducerAuthorityPair,
   canonicalizeUtf8NfcJson,
   SCHEMA_VERSION,
   validateStoryTarget,
@@ -107,11 +112,18 @@ export interface AdmissionClaimBinding {
   readonly planVersion: number;
   readonly outputScope: string;
   readonly nativePublishScope?: {
+    readonly producer?: 'existing-story-v1' | 'overflow-safe-v1';
+    readonly nativeAuthorityContract?: {
+      readonly contractId: string;
+      readonly contractVersion: number;
+      readonly schemaFingerprint: string;
+    };
     readonly compositionId: string;
     readonly sourceDocxSha256: string;
     readonly composedIdmlSha256: string;
     readonly runId: string;
     readonly pdfExportPreset: string;
+    readonly producerBindingSha256?: string;
   };
   readonly state: 'job_admitted';
 }
@@ -275,6 +287,14 @@ export interface NativePublishingApproval {
   readonly planVersion: number;
   readonly outputScope: string;
   readonly pdfExportPreset?: string;
+  /** v2 contract reference is required for newly issued native authority; absent only on historical v1 approvals. */
+  readonly nativeAuthorityContract?: {
+    readonly contractId: string;
+    readonly contractVersion: number;
+    readonly schemaFingerprint: string;
+  };
+  readonly producer?: 'existing-story-v1' | 'overflow-safe-v1';
+  readonly producerBindingSha256?: string;
   readonly approvedAt: string;
   readonly expiresAt: string;
   readonly signature: string;
@@ -296,6 +316,9 @@ function approvalScope(approval: Omit<NativePublishingApproval, 'signature'>): s
     planVersion: approval.planVersion,
     outputScope: approval.outputScope,
     ...(approval.pdfExportPreset !== undefined ? { pdfExportPreset: approval.pdfExportPreset } : {}),
+    ...(approval.nativeAuthorityContract !== undefined ? { nativeAuthorityContract: approval.nativeAuthorityContract } : {}),
+    ...(approval.producer !== undefined ? { producer: approval.producer } : {}),
+    ...(approval.producerBindingSha256 !== undefined ? { producerBindingSha256: approval.producerBindingSha256 } : {}),
     approvedAt: approval.approvedAt,
     expiresAt: approval.expiresAt,
   });
@@ -341,9 +364,39 @@ function verifyNativePublishingApproval(
     approval.planVersion !== request.currentPlanVersion ||
     approval.outputScope !== outputScope ||
     (approval.pdfExportPreset ?? DEFAULT_PDF_EXPORT_PRESET) !== approvedPdfExportPreset
+    || (approval.producerBindingSha256 ?? null) !== (request.admissionClaim?.nativePublishScope?.producerBindingSha256 ?? null)
+    || (approval.producer ?? 'existing-story-v1') !== (request.admissionClaim?.nativePublishScope?.producer ?? 'existing-story-v1')
   ) {
     return false;
   }
+  if (approval.nativeAuthorityContract !== undefined) {
+    if (approval.nativeAuthorityContract.contractId !== NATIVE_AUTHORITY_CONTRACT_ID ||
+        approval.nativeAuthorityContract.contractVersion !== NATIVE_AUTHORITY_CONTRACT_VERSION ||
+        approval.nativeAuthorityContract.schemaFingerprint !== NATIVE_AUTHORITY_SCHEMA_FINGERPRINT ||
+        !request.admissionClaim?.nativePublishScope?.nativeAuthorityContract ||
+        approval.nativeAuthorityContract.contractId !== request.admissionClaim.nativePublishScope.nativeAuthorityContract.contractId ||
+        approval.nativeAuthorityContract.contractVersion !== request.admissionClaim.nativePublishScope.nativeAuthorityContract.contractVersion ||
+        approval.nativeAuthorityContract.schemaFingerprint !== request.admissionClaim.nativePublishScope.nativeAuthorityContract.schemaFingerprint) return false;
+  }
+  if (request.admissionClaim) {
+    if (!isValidNativeProducerAuthorityPair({
+      approval: {
+        contract: approval.nativeAuthorityContract,
+        producer: approval.producer,
+        producerBindingSha256: approval.producerBindingSha256,
+      },
+      claim: {
+        contract: request.admissionClaim.nativePublishScope?.nativeAuthorityContract,
+        producer: request.admissionClaim.nativePublishScope?.producer,
+        producerBindingSha256: request.admissionClaim.nativePublishScope?.producerBindingSha256,
+      },
+    })) return false;
+  } else if (!isValidNativeProducerAuthority({
+    contract: approval.nativeAuthorityContract,
+    producer: approval.producer,
+    producerBindingSha256: approval.producerBindingSha256,
+    allowLegacyV1: true,
+  })) return false;
   const approvedAtMs = Date.parse(approval.approvedAt);
   const expiresAtMs = Date.parse(approval.expiresAt);
   const nowMs = Date.now();
@@ -413,10 +466,19 @@ async function verifyAdmissionClaimBinding(
   }
   if (approval.operation === 'native-publish') {
     const nativeScope = binding.nativePublishScope;
+    const producer = nativeScope?.producer ?? 'existing-story-v1';
     if (
       !nativeScope ||
       nativeScope.sourceDocxSha256 !== context.sourceDocxSha256 ||
       nativeScope.composedIdmlSha256 !== context.composedIdmlSha256 ||
+      (nativeScope.producerBindingSha256 ?? null) !== (approval.producerBindingSha256 ?? null) ||
+      producer !== (approval.producer ?? 'existing-story-v1') ||
+      (producer === 'overflow-safe-v1' && (!nativeScope.nativeAuthorityContract ||
+        nativeScope.nativeAuthorityContract.contractId !== NATIVE_AUTHORITY_CONTRACT_ID ||
+        nativeScope.nativeAuthorityContract.contractVersion !== NATIVE_AUTHORITY_CONTRACT_VERSION ||
+        nativeScope.nativeAuthorityContract.schemaFingerprint !== NATIVE_AUTHORITY_SCHEMA_FINGERPRINT ||
+        !/^[a-f0-9]{64}$/.test(nativeScope.producerBindingSha256 ?? ''))) ||
+      (producer === 'existing-story-v1' && nativeScope.producerBindingSha256 !== undefined) ||
       nativeScope.runId !== path.basename(context.outputScope) ||
       nativeScope.pdfExportPreset !== approval.pdfExportPreset
     ) {

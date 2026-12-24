@@ -593,6 +593,14 @@ export const IssuePlanArticleItemSchema = z.object({
 
 export type IssuePlanArticleItem = z.infer<typeof IssuePlanArticleItemSchema>;
 
+/** Reference only; producer profile content is resolved from a server-owned immutable catalog. */
+export const CompositionProfileRefSchema = z.object({
+  profileId: z.string().min(1),
+  profileVersion: z.number().int().positive(),
+  profileContentSha256: z.string().regex(/^[a-f0-9]{64}$/),
+}).strict();
+export type CompositionProfileRef = z.infer<typeof CompositionProfileRefSchema>;
+
 export const VersionedIssuePlanSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
   planId: z.string().min(1),
@@ -606,6 +614,7 @@ export const VersionedIssuePlanSchema = z.object({
   targetPageBudget: z.number().int().positive(),
   articles: z.array(IssuePlanArticleItemSchema),
   sectionConstraints: z.array(IssueSectionConstraintSchema).optional(),
+  compositionProfileRef: CompositionProfileRefSchema.optional(),
   createdBy: z.enum(['user-authored', 'user-or-ai-proposal', 'sample-seed']),
   nativeLayoutVerified: z.literal(false),
   isSampleData: z.boolean(),
@@ -2271,10 +2280,19 @@ export const IssueCompositionRequestSchema = z.object({
   planId: z.string().min(1),
   planVersion: z.number().int().positive(),
   mode: z.enum(['single', 'issue']),
+  /** Omitted requests retain the original existing-story producer. */
+  producer: z.enum(['existing-story-v1', 'overflow-safe-v1']).optional(),
+  profileRef: CompositionProfileRefSchema.optional(),
   articles: z.array(IssueCompositionArticleSchema).min(1),
   proposalDigest: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
   idempotencyKey: z.string().min(1),
 }).superRefine((request, ctx) => {
+  if (request.producer === 'overflow-safe-v1' && !request.profileRef) {
+    ctx.addIssue({ code: 'custom', path: ['profileRef'], message: 'OVERFLOW_PROFILE_REFERENCE_REQUIRED' });
+  }
+  if (request.producer !== 'overflow-safe-v1' && request.profileRef) {
+    ctx.addIssue({ code: 'custom', path: ['profileRef'], message: 'PROFILE_REFERENCE_REQUIRES_OVERFLOW_PRODUCER' });
+  }
   const unique = (values: string[], label: string) => {
     if (new Set(values).size !== values.length) ctx.addIssue({ code: 'custom', message: `${label} must be unique.` });
   };
@@ -2284,7 +2302,7 @@ export const IssueCompositionRequestSchema = z.object({
   unique(request.articles.map((a) => a.targetStoryId), 'Target story identifiers');
   // A source document cannot be claimed as two distinct articles in one operation.
   unique(request.articles.map((a) => a.docxFileId), 'DOCX source file identifiers');
-});
+}).strict();
 
 export type IssueCompositionRequest = z.infer<typeof IssueCompositionRequestSchema>;
 
@@ -2319,6 +2337,22 @@ export const IssueCompositionLifecycleSchema = z.enum([
   'queued', 'running', 'artifacts-published', 'reconciliation-required', 'completed', 'failed',
 ]);
 
+export const CompositionProducerBindingSchema = z.object({
+  producer: z.literal('overflow-safe-v1'),
+  implementationId: z.string().min(1),
+  profileRef: CompositionProfileRefSchema,
+  sourceTextHash: z.string().regex(/^[a-f0-9]{64}$/),
+  frameAssignmentsHash: z.string().regex(/^[a-f0-9]{64}$/),
+  typographyHash: z.string().regex(/^[a-f0-9]{64}$/),
+  overflowLayoutSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  orderedFrameIds: z.array(z.string().min(1)).min(1),
+  totalPagesUsed: z.number().int().positive(),
+  totalFramesUsed: z.number().int().positive(),
+  paragraphCount: z.number().int().nonnegative(),
+  characterCount: z.number().int().nonnegative(),
+}).strict();
+export type CompositionProducerBinding = z.infer<typeof CompositionProducerBindingSchema>;
+
 export const IssueCompositionRecordV2Schema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
   compositionId: z.string().min(1),
@@ -2336,11 +2370,14 @@ export const IssueCompositionRecordV2Schema = z.object({
     blocks: z.array(IssueCompositionBlockSchema),
   }).strict()).min(1),
   requestDigest: z.string().regex(/^[0-9a-f]{64}$/i),
+  producer: z.enum(['existing-story-v1', 'overflow-safe-v1']).optional(),
+  producerBinding: CompositionProducerBindingSchema.optional(),
   lifecycleStatus: IssueCompositionLifecycleSchema,
   derivativeArtifactId: z.string().min(1).optional(),
   derivativeSha256: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
   qcArtifactId: z.string().min(1).optional(),
   classification: z.enum(['structurally-composed', 'composition-incomplete', 'composition-refused', 'native-layout-unverified']).optional(),
+  refusalCode: z.string().min(1).optional(),
   warnings: z.array(z.string()),
   overset: z.literal('not-measured'),
   nativeLayoutVerified: z.literal(false),
@@ -2354,6 +2391,19 @@ export const IssueCompositionRecordV2Schema = z.object({
   if (record.lifecycleStatus === 'completed' &&
       (!record.derivativeArtifactId || !record.derivativeSha256 || !record.qcArtifactId || record.classification !== 'structurally-composed')) {
     ctx.addIssue({ code: 'custom', path: ['lifecycleStatus'], message: 'Completed records require verified derivative/QC identities and structural QC.' });
+  }
+  if (record.lifecycleStatus === 'completed' && record.producer === 'overflow-safe-v1' && !record.producerBinding) {
+    ctx.addIssue({ code: 'custom', path: ['producerBinding'], message: 'Overflow-safe completion requires immutable producer and layout provenance.' });
+  }
+  if (record.producerBinding && record.producerBinding.producer !== 'overflow-safe-v1') {
+    ctx.addIssue({ code: 'custom', path: ['producerBinding'], message: 'Unsupported producer binding.' });
+  }
+  if (record.lifecycleStatus === 'failed' && record.refusalCode &&
+      (record.classification !== 'composition-refused' || record.derivativeArtifactId || record.derivativeSha256 || record.qcArtifactId)) {
+    ctx.addIssue({ code: 'custom', path: ['refusalCode'], message: 'Refusals cannot contain derivative or QC artifacts.' });
+  }
+  if (record.lifecycleStatus === 'failed' && record.classification === 'composition-refused' && !record.refusalCode) {
+    ctx.addIssue({ code: 'custom', path: ['refusalCode'], message: 'Composition refusal requires an immutable refusal code.' });
   }
 });
 export type IssueCompositionRecordV2 = z.infer<typeof IssueCompositionRecordV2Schema>;
@@ -2847,14 +2897,54 @@ export type StoryContinuationPlanningResult = z.infer<typeof StoryContinuationPl
 // ---------------------------------------------------------------------------
 
 export const APPROVAL_CONSUMPTION_CONTRACT_ID = 'C:FW-0.4.2>FW-1.3.1' as const;
-export const APPROVAL_CONSUMPTION_CONTRACT_VERSION = '1.1.0' as const;
+export const APPROVAL_CONSUMPTION_CONTRACT_VERSION = '1.2.0' as const;
 export const APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT =
-  '9ed58879cf96beda5e6937fbe0bf83f969f18851ef74211f7cf5737149fc61ec' as const;
+  '465e535683487244efcc1ef0a6950f1520ffec7d6b326723bc92be30c6a62575' as const;
 
 export const NATIVE_AUTHORITY_CONTRACT_ID = 'C:FW-0.4.2>FW-1.1.2' as const;
-export const NATIVE_AUTHORITY_CONTRACT_VERSION = 1 as const;
+export const NATIVE_AUTHORITY_CONTRACT_VERSION = 2 as const;
 export const NATIVE_AUTHORITY_SCHEMA_FINGERPRINT =
-  '86a1c8372beee339ff99e92e84245b12f0d9ccc1949ae2e1342078ceb85811bf' as const;
+  'bdffed307226c328e8e0a30c4f1b63fea51336eba1739233c43a80b499115810' as const;
+
+export type NativeAuthorityContractReference = {
+  contractId: string;
+  contractVersion: number;
+  schemaFingerprint: string;
+};
+export type NativePublishingProducer = 'existing-story-v1' | 'overflow-safe-v1';
+export function haveMatchingNativeAuthorityContractReferences(
+  left?: NativeAuthorityContractReference,
+  right?: NativeAuthorityContractReference,
+): boolean {
+  if (left === undefined || right === undefined) return left === undefined && right === undefined;
+  return left.contractId === right.contractId &&
+    left.contractVersion === right.contractVersion &&
+    left.schemaFingerprint === right.schemaFingerprint;
+}
+export function isValidNativeProducerAuthority(input: {
+  contract?: NativeAuthorityContractReference;
+  producer?: NativePublishingProducer;
+  producerBindingSha256?: string;
+  allowLegacyV1?: boolean;
+}): boolean {
+  if (input.allowLegacyV1 && input.contract === undefined && input.producer === undefined && input.producerBindingSha256 === undefined) return true;
+  if (input.contract?.contractId !== NATIVE_AUTHORITY_CONTRACT_ID ||
+      input.contract.contractVersion !== NATIVE_AUTHORITY_CONTRACT_VERSION ||
+      input.contract.schemaFingerprint !== NATIVE_AUTHORITY_SCHEMA_FINGERPRINT) return false;
+  if (input.producer === 'overflow-safe-v1') return /^[a-f0-9]{64}$/.test(input.producerBindingSha256 ?? '');
+  if (input.producer === 'existing-story-v1') return input.producerBindingSha256 === undefined;
+  return false;
+}
+export function isValidNativeProducerAuthorityPair(input: {
+  approval: { contract?: NativeAuthorityContractReference; producer?: NativePublishingProducer; producerBindingSha256?: string };
+  claim: { contract?: NativeAuthorityContractReference; producer?: NativePublishingProducer; producerBindingSha256?: string };
+}): boolean {
+  return haveMatchingNativeAuthorityContractReferences(input.approval.contract, input.claim.contract) &&
+    isValidNativeProducerAuthority({ ...input.approval, allowLegacyV1: true }) &&
+    isValidNativeProducerAuthority({ ...input.claim, allowLegacyV1: true }) &&
+    (input.approval.producer ?? 'existing-story-v1') === (input.claim.producer ?? 'existing-story-v1') &&
+    (input.approval.producerBindingSha256 ?? null) === (input.claim.producerBindingSha256 ?? null);
+}
 
 export type CanonicalizationErrorCode =
   | 'ERR_CANONICALIZATION_NEGATIVE_ZERO'
@@ -3233,6 +3323,7 @@ const ApprovalScopeContractBaseSchema = z.object({
   nativeCompositionId: z.string().min(1).optional(),
   nativeSourceDocxSha256: ContractSha256Schema.optional(),
   nativeComposedIdmlSha256: ContractSha256Schema.optional(),
+  nativeProducerBindingSha256: ContractSha256Schema.optional(),
   nativeRunId: z.string().min(1).optional(),
   nativePdfExportPreset: z.string().min(1).optional(),
 }).strict();
@@ -3244,6 +3335,7 @@ function validateNativeApprovalScope(
     nativeCompositionId?: string;
     nativeSourceDocxSha256?: string;
     nativeComposedIdmlSha256?: string;
+    nativeProducerBindingSha256?: string;
     nativeRunId?: string;
     nativePdfExportPreset?: string;
   },
@@ -3272,7 +3364,7 @@ function validateNativeApprovalScope(
         context.addIssue({ code: 'custom', path: [path], message: 'Native publishing scope is incomplete.' });
       }
     }
-  } else if (value.nativePublish !== undefined || nativeFields.some((field) => field !== undefined) ||
+  } else if (value.nativePublish !== undefined || value.nativeProducerBindingSha256 !== undefined || nativeFields.some((field) => field !== undefined) ||
     value.capabilities.includes('native-publish')) {
     context.addIssue({
       code: 'custom',
@@ -3470,6 +3562,7 @@ export const APPROVAL_CONSUMPTION_SCHEMA_DESCRIPTOR = {
         'nativeCompositionId',
         'nativeSourceDocxSha256',
         'nativeComposedIdmlSha256',
+        'nativeProducerBindingSha256',
         'nativeRunId',
         'nativePdfExportPreset',
       ],

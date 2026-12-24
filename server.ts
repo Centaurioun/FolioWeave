@@ -9,10 +9,15 @@ import multer from 'multer';
 import { z } from 'zod';
 import { createServer as createViteServer } from 'vite';
 import {
+  CompositionProfileRefSchema,
   APPROVAL_CONSUMPTION_CONTRACT_ID,
   APPROVAL_CONSUMPTION_CONTRACT_VERSION,
   APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+  NATIVE_AUTHORITY_CONTRACT_ID,
+  NATIVE_AUTHORITY_CONTRACT_VERSION,
+  NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
   buildResolvedTargetProjection,
+  canonicalizeIssueCompositionProposal,
   EditOperation,
   EditOperationSchema,
   IssuePlanArticleItemSchema,
@@ -46,6 +51,7 @@ import {
   buildSyntheticIdmlBuffer,
 } from './packages/fixtures/src/index.ts';
 import { ProjectRepository, projectRepository } from './src/server/repository.ts';
+import { CompositionRefusalError, composeOverflowSafeV1, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
 import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
 import {
   admitApprovedNativeOperation,
@@ -95,6 +101,7 @@ const IssuePlanCreateRequestSchema = z.object({
   targetPageBudget: z.number().int().positive().optional(),
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
+  compositionProfileRef: CompositionProfileRefSchema.optional(),
   isSampleData: z.boolean().optional(),
 }).strict();
 
@@ -106,6 +113,7 @@ const IssuePlanPatchRequestSchema = z.object({
   status: VersionedIssuePlanSchema.shape.status.optional(),
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
+  compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
 }).strict();
 
 export interface AppServerOptions {
@@ -332,6 +340,17 @@ export async function createAppServer(options: AppServerOptions = {}) {
     artifacts: artifactStore,
     jobs: jobStore,
     compose: async ({ request, sourceIdmlBytes, articles }) => {
+      if (request.producer === 'overflow-safe-v1') {
+        if (articles.length !== 1) throw new Error('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
+        const result = await composeOverflowSafeV1({ request, sourceIdmlBytes,
+          article: articles[0]!.article, sourceDocxBytes: articles[0]!.sourceDocxBytes });
+        return {
+          bytes: result.buffer, warnings: result.warnings, overset: 'not-measured',
+          nativeLayoutVerified: false, classification: 'structurally-composed',
+          structuralValidationReport: result.structuralValidationReport,
+          producerBinding: result.producerBinding,
+        };
+      }
       const replacements = articles.map(({ article }, index) => {
         const requested = request.articles[index];
         const ledger = buildDocxFidelityLedger(article);
@@ -992,6 +1011,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
         nativeLayoutVerified: false,
       });
     } catch (err) {
+      if (err instanceof CompositionRefusalError) {
+        return res.status(422).json({ error: 'COMPOSITION_REFUSED', refusalCode: err.refusalCode, nativeLayoutVerified: false });
+      }
       const message = (err as Error).message;
       const status = message.includes('NOT_FOUND') ? 404 : message.includes('SURUM') ? 409 : 422;
       return res.status(status).json({ error: message, nativeLayoutVerified: false });
@@ -1028,6 +1050,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const parsed = IssuePlanCreateRequestSchema.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_REQUEST', details: parsed.error.issues });
       const payload = parsed.data;
+      if (payload.compositionProfileRef) {
+        try { resolveOverflowSafeProfile(payload.compositionProfileRef); }
+        catch (error) {
+          return res.status(422).json({ error: 'INVALID_COMPOSITION_PROFILE_REF', refusalCode: (error as Error).message });
+        }
+      }
       const projectId = payload.projectId;
       const context = repository.getValidationContextForProject(projectId);
       const requestedPlanId = typeof payload?.planId === 'string' ? payload.planId.trim() : '';
@@ -1050,6 +1078,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
         nativeLayoutVerified: false,
         isSampleData: payload.isSampleData ?? false,
         ...(payload.sectionConstraints === undefined ? {} : { sectionConstraints: payload.sectionConstraints }),
+        ...(payload.compositionProfileRef ? { compositionProfileRef: payload.compositionProfileRef } : {}),
       };
 
       const { warnings } = validateIssuePlanProposal(newPlan, context);
@@ -1079,6 +1108,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const parsed = IssuePlanPatchRequestSchema.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_PATCH', details: parsed.error.issues });
       const payload = parsed.data;
+      if (payload.compositionProfileRef) {
+        try { resolveOverflowSafeProfile(payload.compositionProfileRef); }
+        catch (error) {
+          return res.status(422).json({ error: 'INVALID_COMPOSITION_PROFILE_REF', refusalCode: (error as Error).message });
+        }
+      }
 
       const context = repository.getValidationContextForProject(existing.projectId);
       const { plan, warnings } = applyIssuePlanUpdate(
@@ -1091,6 +1126,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
           status: payload.status,
           articles: payload.articles,
           sectionConstraints: payload.sectionConstraints,
+          compositionProfileRef: payload.compositionProfileRef,
         },
         context
       );
@@ -1260,6 +1296,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
     if (typeof runId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId)) throw new Error('NATIVE_PUBLISH_RUN_ID_INVALID');
     const candidate = repository.getIssueComposition(compositionId);
     if (!isIssueCompositionRecordComplete(candidate)) throw new Error('NATIVE_PUBLISH_COMPOSITION_NOT_COMPLETE');
+    await issueCompositionService.verifyCompletedRecord(candidate);
+    const nativeProducer = candidate.producer ?? 'existing-story-v1';
     const operation = EditOperationSchema.parse(operationValue);
     const article = candidate.articles.find((item) => item.articleId === operation.sourceArticleId);
     const sourceLayout = repository.getFile(candidate.idmlSourceFileId);
@@ -1271,6 +1309,18 @@ export async function createAppServer(options: AppServerOptions = {}) {
         !plan || plan.version !== candidate.planVersion || candidate.lifecycleStatus !== 'completed') {
       throw new Error('NATIVE_PUBLISH_COMPOSITION_IDENTITY_MISMATCH');
     }
+    let nativeProducerBindingSha256: string | undefined;
+    if (nativeProducer === 'overflow-safe-v1') {
+      if (!candidate.producerBinding || !plan.compositionProfileRef ||
+          JSON.stringify(candidate.producerBinding.profileRef) !== JSON.stringify(plan.compositionProfileRef)) {
+        throw new Error('NATIVE_PUBLISH_PRODUCER_BINDING_MISSING_OR_STALE');
+      }
+      resolveOverflowSafeProfile(candidate.producerBinding.profileRef);
+      nativeProducerBindingSha256 = crypto.createHash('sha256')
+        .update(canonicalizeIssueCompositionProposal(candidate.producerBinding), 'utf8').digest('hex');
+    } else if (candidate.producerBinding !== undefined) {
+      throw new Error('NATIVE_PUBLISH_PRODUCER_BINDING_MISMATCH');
+    }
     const derivative = await artifactStore.get(candidate.derivativeArtifactId!);
     const derivativeBytes = await artifactStore.read(candidate.derivativeArtifactId!);
     if (!derivative || derivative.sha256 !== candidate.derivativeSha256 || !derivativeBytes ||
@@ -1278,9 +1328,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
       throw new Error('NATIVE_PUBLISH_COMPOSED_IDML_INTEGRITY_FAILURE');
     }
     return {
+      nativeProducer,
       nativeCompositionId: candidate.compositionId,
       nativeSourceDocxSha256: article.docxSha256,
       nativeComposedIdmlSha256: candidate.derivativeSha256!,
+      ...(nativeProducerBindingSha256 ? { nativeProducerBindingSha256 } : {}),
       nativeRunId: runId,
       nativePdfExportPreset: '[High Quality Print]',
       nativeComposition: candidate,
@@ -1362,6 +1414,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
           nativeCompositionId: nativeScope.nativeCompositionId,
           nativeSourceDocxSha256: nativeScope.nativeSourceDocxSha256,
           nativeComposedIdmlSha256: nativeScope.nativeComposedIdmlSha256,
+          ...(nativeScope.nativeProducerBindingSha256 ? { nativeProducerBindingSha256: nativeScope.nativeProducerBindingSha256 } : {}),
           nativeRunId: nativeScope.nativeRunId,
           nativePdfExportPreset: nativeScope.nativePdfExportPreset,
         } : {}),
@@ -1646,10 +1699,17 @@ export async function createAppServer(options: AppServerOptions = {}) {
         nativePublish: record.nativePublish === true,
         ...(nativeScope ? { nativePublishScope: {
           compositionId: nativeScope.nativeCompositionId,
+          producer: nativeScope.nativeProducer,
           sourceDocxSha256: nativeScope.nativeSourceDocxSha256,
           composedIdmlSha256: nativeScope.nativeComposedIdmlSha256,
+          ...(nativeScope.nativeProducerBindingSha256 ? { producerBindingSha256: nativeScope.nativeProducerBindingSha256 } : {}),
           runId: nativeScope.nativeRunId,
           pdfExportPreset: nativeScope.nativePdfExportPreset,
+          nativeAuthorityContract: {
+            contractId: NATIVE_AUTHORITY_CONTRACT_ID,
+            contractVersion: NATIVE_AUTHORITY_CONTRACT_VERSION,
+            schemaFingerprint: NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
+          },
         } } : {}),
         now: options.now,
         resolveCurrentState: async () => {
@@ -1710,6 +1770,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
             approval.scope.nativeCompositionId !== nativeScope.nativeCompositionId ||
             approval.scope.nativeSourceDocxSha256 !== nativeScope.nativeSourceDocxSha256 ||
             approval.scope.nativeComposedIdmlSha256 !== nativeScope.nativeComposedIdmlSha256 ||
+            approval.scope.nativeProducerBindingSha256 !== nativeScope.nativeProducerBindingSha256 ||
             approval.scope.nativeRunId !== nativeScope.nativeRunId ||
             approval.scope.nativePdfExportPreset !== nativeScope.nativePdfExportPreset ||
             result.claim.projectId !== nativeScope.nativeComposition.projectId || result.claim.actorId !== identity.actorId) {
@@ -1738,8 +1799,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
           outputScope,
           nativePublishScope: {
             compositionId: nativeScope.nativeCompositionId,
+            producer: nativeScope.nativeProducer,
+            nativeAuthorityContract: {
+              contractId: NATIVE_AUTHORITY_CONTRACT_ID,
+              contractVersion: NATIVE_AUTHORITY_CONTRACT_VERSION,
+              schemaFingerprint: NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
+            },
             sourceDocxSha256: nativeScope.nativeSourceDocxSha256,
             composedIdmlSha256: nativeScope.nativeComposedIdmlSha256,
+            ...(nativeScope.nativeProducerBindingSha256 ? { producerBindingSha256: nativeScope.nativeProducerBindingSha256 } : {}),
             runId: nativeScope.nativeRunId,
             pdfExportPreset: nativeScope.nativePdfExportPreset,
           },
@@ -1760,6 +1828,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
           planVersion: nativeScope.nativeComposition.planVersion,
           outputScope,
           pdfExportPreset: nativeScope.nativePdfExportPreset,
+          nativeAuthorityContract: {
+            contractId: NATIVE_AUTHORITY_CONTRACT_ID,
+            contractVersion: NATIVE_AUTHORITY_CONTRACT_VERSION,
+            schemaFingerprint: NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
+          },
+          producer: nativeScope.nativeProducer,
+          ...(nativeScope.nativeProducerBindingSha256 ? { producerBindingSha256: nativeScope.nativeProducerBindingSha256 } : {}),
           approvedAt: approval.createdAt,
           expiresAt: approval.expiresAt,
         }, approvalHmacKey!);

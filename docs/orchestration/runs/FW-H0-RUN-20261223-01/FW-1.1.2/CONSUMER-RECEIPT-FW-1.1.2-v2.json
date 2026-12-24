@@ -1,0 +1,58 @@
+{
+  "receiptVersion": "2.0.0",
+  "role": "consumer",
+  "taskId": "FW-1.1.2",
+  "contractId": "C:FW-0.4.2>FW-1.1.2",
+  "contractVersion": 2,
+  "productBaselineSha": "208110872362717a8fbacc1e56050397e497f5d8",
+  "productBaselineTree": "28a9b84a3778d18f83ad7f38e80734a55871b06f",
+  "canonicalizationAlgorithm": "folioweave-canonical-json-utf8-nfc-v1",
+  "digestAlgorithm": "sha256",
+  "schemaFingerprint": "bdffed307226c328e8e0a30c4f1b63fea51336eba1739233c43a80b499115810",
+  "consumerFields": [
+    "NativePublishingApproval.nativeAuthorityContract",
+    "NativePublishingApproval.producer",
+    "NativePublishingApproval.producerBindingSha256",
+    "AdmissionClaimBinding.nativePublishScope.nativeAuthorityContract",
+    "AdmissionClaimBinding.nativePublishScope.producer",
+    "AdmissionClaimBinding.nativePublishScope.producerBindingSha256",
+    "ApprovalScope.nativeProducerBindingSha256"
+  ],
+  "verifiedPredicates": [
+    "PB01_DESCRIPTOR_PARITY",
+    "PB02_HMAC_COVERS_PRODUCER_AND_DIGEST",
+    "PB03_OVERFLOW_BINDING_REQUIRED_AND_FORMAT_VALID",
+    "PB04_EXISTING_STORY_BINDING_FORBIDDEN",
+    "PB05_APPROVAL_AND_CLAIM_PRODUCER_EQUALITY",
+    "PB06_APPROVAL_AND_CLAIM_DIGEST_EQUALITY",
+    "PB07_PERSISTED_SCOPE_IS_AUTHORITATIVE_ANCHOR",
+    "PB08_LEGACY_V1_CANNOT_AUTHORIZE_OVERFLOW_SAFE",
+    "PB09_LEGACY_EXISTING_STORY_COMPATIBILITY"
+  ],
+  "status": "CANDIDATE_IMPLEMENTATION_RECEIPT_NOT_RELEASED",
+  "verification": {
+    "focusedCommand": "./node_modules/.bin/tsx --test tests/fw-native-producer-binding-contract.test.ts tests/issue-composition-server.test.ts",
+    "focusedTests": { "passed": 5, "failed": 0 },
+    "canonicalCommand": "npm test",
+    "canonicalTests": { "passed": 962, "failed": 0 },
+    "typecheck": "npm run lint — passed",
+    "build": "npm run build — passed",
+    "chromiumE2E": "npm run e2e — 24 passed, 0 failed",
+    "nativeOperationalQualification": false
+  },
+  "independentCritic": {
+    "disposition": "ACCEPT_AFTER_REMEDIATION",
+    "finding": "mixed fieldless v1 approval and v2 claim could pass for existing-story-v1",
+    "remediation": "require contract-reference presence parity and exact equality; add paired-validator regression",
+    "recheck": "finding closed; focused contract tests 3/3 passed; typecheck passed"
+  },
+  "separateFinalVerifier": {
+    "finding": "legacy completed records without producer could not issue v2 existing-story authority",
+    "remediation": "default missing producer to existing-story-v1; require overflow producer binding; reject binding on existing-story record",
+    "regression": "remove producer from completed persisted record and exercise v2 approval/admission",
+    "disposition": "ACCEPT",
+    "recheck": "no unresolved findings; current-source npm test 962/962, lint, build, focused tests 5/5, Chromium E2E 24/24, descriptor parity passed; git diff --check clean",
+    "limits": "local candidate only; hosted CI and publication not independently observed"
+  },
+  "nativeOperationalQualification": false
+}
