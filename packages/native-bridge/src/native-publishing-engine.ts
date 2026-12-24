@@ -2,6 +2,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto
 import { constants as fsConstants } from 'node:fs';
 import { copyFile, lstat, mkdir, open, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import {
   NATIVE_AUTHORITY_CONTRACT_ID,
@@ -1148,8 +1149,59 @@ async function runComposedIdmlPreDispatchGate(input: {
   };
 }
 
+export type CommitNativeDispatchIntent = (info: {
+  jobId: string; hostLockId: string; runDir: string;
+}) => NativeJobDispatchTransitionReceipt;
+
+// Direct callers have no authority to dispatch a native operation.
 export async function executeNativePublishingPipeline(
+  _request: NativePublishingRequest,
+): Promise<NativePublishingEngineReceipt> {
+  throw new Error('ERR_COORDINATED_NATIVE_DISPATCH_REQUIRED: use the server coordinator');
+}
+
+export async function executeCoordinatedNativePublishingPipeline(
   request: NativePublishingRequest,
+  commitDispatchIntent: CommitNativeDispatchIntent,
+  trustedDataRoot: string,
+): Promise<NativePublishingEngineReceipt> {
+  if (typeof commitDispatchIntent !== 'function' || !trustedDataRoot || !path.isAbsolute(trustedDataRoot)) {
+    throw new Error('ERR_TRUSTED_NATIVE_COORDINATOR_REQUIRED');
+  }
+  const options = request.options;
+  if (process.env.FOLIOWEAVE_HOST_LOCK_PATH !== undefined ||
+      options?.runner !== undefined || options?.recoveryStore !== undefined ||
+      options?.hostRuntimeJsxPath !== undefined || options?.durableLockOptions?.lockFilePath !== undefined ||
+      options?.durableLockOptions?.workspaceRoot !== undefined ||
+      options?.durableLockOptions?.reconcileStaleLock !== undefined ||
+      options?.durableLockOptions?.heartbeatIntervalMs !== undefined ||
+      options?.durableLockOptions?.staleTimeoutMs !== undefined ||
+      options?.pdfInspector !== undefined || options?.popplerSearchDirs !== undefined ||
+      options?.composedVerificationMode === 'synthetic-harness') {
+    throw new Error('ERR_LIVE_NATIVE_OVERRIDE_FORBIDDEN');
+  }
+  const canonicalRoot = await realpath(trustedDataRoot);
+  if (canonicalRoot !== path.resolve(trustedDataRoot)) throw new Error('ERR_NONCANONICAL_NATIVE_DATA_ROOT');
+  return await executeNativePublishingPipelineInternal({
+    ...request,
+    options: { ...options, recoveryStore: new DurableRecoveryStore(canonicalRoot) },
+  }, commitDispatchIntent);
+}
+
+// Test-only entry. A supplied runner is mandatory, so this path can never
+// fall back to the AppleEvent runner.
+export async function executeSyntheticNativePublishingPipeline(
+  request: NativePublishingRequest,
+): Promise<NativePublishingEngineReceipt> {
+  if (!process.env.NODE_TEST_CONTEXT || typeof request.options?.runner !== 'function') {
+    throw new Error('ERR_SYNTHETIC_NATIVE_TEST_RUNNER_REQUIRED');
+  }
+  return await executeNativePublishingPipelineInternal(request);
+}
+
+async function executeNativePublishingPipelineInternal(
+  request: NativePublishingRequest,
+  commitDispatchIntent?: CommitNativeDispatchIntent,
 ): Promise<NativePublishingEngineReceipt> {
   if (request.composedIdmlPath && request.templateInddPath) {
     throw new Error(
@@ -1360,6 +1412,23 @@ export async function executeNativePublishingPipeline(
         }
       };
 
+      // The coordinator commits its durable intent synchronously while the
+      // canonical machine-wide lock is held, before even a read-only host event.
+      let coordinatedReceipt: NativeJobDispatchTransitionReceipt | undefined;
+      if (commitDispatchIntent) {
+        try {
+          coordinatedReceipt = assertValidDispatchTransitionReceipt(
+            commitDispatchIntent({ jobId: request.jobId, hostLockId: lock.payload.lockId, runDir }),
+            request.jobId, lock.payload.lockId,
+          );
+        } catch (error) {
+          await recoveryStore.recordTransition(request.jobId, 'FAILED', {
+            details: { dispatchEvidence: 'no-native-command-dispatched', step: 'commit-dispatch-intent', error: String(error) },
+          });
+          throw error;
+        }
+      }
+
       // Step A: Host Preflight (verify idle, responsive, modalState === false, documentCount === 0)
       const startPreflight = performance.now();
       let hostCheck: Awaited<ReturnType<typeof assertHostIdleAndClean>>;
@@ -1381,7 +1450,7 @@ export async function executeNativePublishingPipeline(
       // and strictly validate the returned durable transition receipt.
       let jobDispatchReceipt: NativeJobDispatchTransitionReceipt;
       try {
-        const rawDispatchReceipt = await jobLifecycleHooks.onBeforeDispatch({
+        const rawDispatchReceipt = coordinatedReceipt ?? await jobLifecycleHooks.onBeforeDispatch({
           jobId: request.jobId,
           hostLockId: lock.payload.lockId,
           runDir,
@@ -2098,7 +2167,9 @@ export async function executeNativePublishingPipeline(
     {
       ...request.options?.durableLockOptions,
       workspaceRoot,
-      lockFilePath: resolveMachineWideLockFilePath(),
+      lockFilePath: commitDispatchIntent
+        ? path.join(tmpdir(), 'folioweave-host-lock', 'native-indesign-host.lock')
+        : resolveMachineWideLockFilePath(),
     },
   );
 }

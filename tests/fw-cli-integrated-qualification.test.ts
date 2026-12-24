@@ -18,7 +18,7 @@ import {
 } from '../packages/contracts/src/index.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import {
-  executeNativePublishingPipeline,
+  executeSyntheticNativePublishingPipeline as syntheticPipeline,
   type AdmissionClaimBinding,
   type NativeJobLifecycleHooks,
   type NativePublishingApproval,
@@ -33,9 +33,26 @@ import { ProjectRepository } from '../src/server/repository.ts';
 import {
   assertAllowedPilotHostIdentity,
   PILOT_REQUIRED_INDESIGN_HOST_IDENTITY,
-  runNativePublishingCli,
+  runSyntheticNativePublishingCli as syntheticCli,
 } from '../tools/native-inspector/run-native-publishing-engine.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
+
+
+// Validation-only cases receive a runner that fails closed if reached.
+const executeNativePublishingPipeline = (request: Parameters<typeof syntheticPipeline>[0]) =>
+  syntheticPipeline({
+    ...request,
+    options: {
+      ...request.options,
+      runner: request.options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+    },
+  });
+
+const runNativePublishingCli = (args: string[], options?: Parameters<typeof syntheticCli>[1]) =>
+  syntheticCli(args, {
+    ...options,
+    runner: options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+  });
 
 const PAIRING_SECRET = 'cli-qual-synthetic-pairing-secret-0123456789abcdef';
 const APPROVAL_KEY = 'cli-qual-synthetic-approval-hmac-key';
