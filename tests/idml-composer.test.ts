@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { composeIdmlStories, composeIdmlStory } from '../packages/idml-core/src/composer/index.ts';
+import { composeIdmlStories, composeIdmlStory, extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 
 test('composes a single active simple Story and labels structural-only proof', async () => {
@@ -117,6 +117,20 @@ test('rejects empty character style IDs in ordered runs', async () => {
       characterRuns: [{ text: 'x', characterStyleId: '' }],
     }],
   }), /Character-style runs must be a non-empty ordered partition/);
+});
+
+test('reads paragraph marks and forced line breaks inside one paragraph style range', async () => {
+  const storyXml = `<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging"><Story Self="u201"><ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin"><CharacterStyleRange><Content>First paragraph</Content><Br/></CharacterStyleRange><CharacterStyleRange><Content>Second\u2028forced line</Content></CharacterStyleRange></ParagraphStyleRange></Story></idPkg:Story>`;
+  const extracted = extractStoryParagraphsFromXml(storyXml);
+  assert.deepEqual(extracted.map((paragraph) => paragraph.text), ['First paragraph', 'Second\u2028forced line']);
+
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  const zip = await JSZip.loadAsync(source);
+  zip.file('Stories/Story_u201.xml', storyXml);
+  const report = await inspectIdmlBuffer(await zip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'paragraph-mark-source', fileName: 'paragraph-mark-source.idml',
+  });
+  assert.equal(report.stories.find((story) => story.storyId === 'u201')?.paragraphCount, 2);
 });
 
 test('preserves tabs and maps forced line breaks to IDML U+2028', async () => {
