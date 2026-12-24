@@ -14,6 +14,7 @@
     "pilot:activate": "tsx tools/native-inspector/activate-synthetic-pilot.ts",
     "goal-a:inspect-native": "tsx tools/native-inspector/run-goal-a-task-02.ts",
     "native:publish": "tsx tools/native-inspector/run-native-publishing-engine.ts",
+    "native:approval-key:init": "tsx tools/native-inspector/init-native-approval-key.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",

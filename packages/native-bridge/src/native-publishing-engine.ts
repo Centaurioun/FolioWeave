@@ -99,6 +99,8 @@ export interface AdmissionClaimBinding {
   readonly sourceSha256: string;
   /** Optional explicit DOCX manuscript SHA-256 when bound at admission time. */
   readonly sourceDocxSha256?: string;
+  /** Optional composed IDML derivative SHA-256; distinct from the base sourceSha256. */
+  readonly composedIdmlSha256?: string | null;
   readonly documentFingerprint: string;
   readonly targetStoryId: string;
   readonly expectedVersion: number;
@@ -257,6 +259,7 @@ export interface NativePublishingApproval {
   readonly operationId: string;
   readonly operation: string;
   readonly sourceDocxSha256: string;
+  readonly sourceIdmlSha256?: string;
   readonly templateInddSha256: string | null;
   readonly composedIdmlSha256?: string | null;
   readonly documentFingerprint: string;
@@ -277,6 +280,7 @@ function approvalScope(approval: Omit<NativePublishingApproval, 'signature'>): s
     operationId: approval.operationId,
     operation: approval.operation,
     sourceDocxSha256: approval.sourceDocxSha256,
+    ...(approval.sourceIdmlSha256 !== undefined ? { sourceIdmlSha256: approval.sourceIdmlSha256 } : {}),
     templateInddSha256: approval.templateInddSha256,
     ...(approval.composedIdmlSha256 !== undefined ? { composedIdmlSha256: approval.composedIdmlSha256 } : {}),
     documentFingerprint: approval.documentFingerprint,
@@ -288,6 +292,17 @@ function approvalScope(approval: Omit<NativePublishingApproval, 'signature'>): s
     approvedAt: approval.approvedAt,
     expiresAt: approval.expiresAt,
   });
+}
+
+export function signNativePublishingApproval(
+  approval: Omit<NativePublishingApproval, 'signature'>,
+  key: string,
+): NativePublishingApproval {
+  if (Buffer.byteLength(key, 'utf8') < 32) throw new Error('APPROVAL_HMAC_KEY_TOO_SHORT');
+  return {
+    ...approval,
+    signature: createHmac('sha256', key).update(approvalScope(approval)).digest('hex'),
+  };
 }
 
 function verifyNativePublishingApproval(
@@ -309,6 +324,7 @@ function verifyNativePublishingApproval(
     approval.operationId !== request.approvedOperationId ||
     approval.operation !== 'native-publish' ||
     approval.sourceDocxSha256 !== sourceDocxSha256 ||
+    (approval.sourceIdmlSha256 !== undefined && approval.sourceIdmlSha256 !== request.admissionClaim?.sourceSha256) ||
     approval.templateInddSha256 !== templateInddSha256 ||
     (approval.composedIdmlSha256 ?? null) !== composedIdmlSha256 ||
     approval.documentFingerprint !== fingerprint ||
@@ -376,7 +392,7 @@ async function verifyAdmissionClaimBinding(
     !binding.sourceSha256 ||
     (context.composedIdmlSha256 !== undefined &&
       context.composedIdmlSha256 !== null &&
-      binding.sourceSha256 !== context.composedIdmlSha256) ||
+      binding.composedIdmlSha256 !== context.composedIdmlSha256) ||
     (binding.sourceDocxSha256 !== undefined && binding.sourceDocxSha256 !== context.sourceDocxSha256) ||
     binding.documentFingerprint !== context.documentFingerprint ||
     binding.targetStoryId !== context.targetStoryId ||

@@ -145,11 +145,11 @@ export function createDurableAdmissionClaimVerifier(
     if (
       context.composedIdmlSha256 !== undefined &&
       context.composedIdmlSha256 !== null &&
-      binding.sourceSha256 !== context.composedIdmlSha256
+      binding.composedIdmlSha256 !== context.composedIdmlSha256
     ) {
       throw new DurableAdmissionVerificationError(
         'ERR_DURABLE_CLAIM_STATE_INVALID',
-        `durable admission claim ${binding.claimId} sourceSha256 (${binding.sourceSha256}) does not match composedIdmlSha256 (${context.composedIdmlSha256})`,
+        `durable admission claim ${binding.claimId} composedIdmlSha256 (${binding.composedIdmlSha256}) does not match composedIdmlSha256 (${context.composedIdmlSha256})`,
       );
     }
     const claimExpiresMs = Date.parse(claim.expiresAt);

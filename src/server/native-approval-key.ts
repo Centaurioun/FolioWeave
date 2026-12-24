@@ -1,0 +1,70 @@
+import crypto from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, mkdir, open, readFile } from 'node:fs/promises';
+import path from 'node:path';
+
+const KEY_BYTES = 32;
+
+function validateKey(value: string | undefined): string | undefined {
+  if (value === undefined || value.length === 0) return undefined;
+  if (Buffer.byteLength(value, 'utf8') < KEY_BYTES) throw new Error('APPROVAL_HMAC_KEY_TOO_SHORT');
+  return value;
+}
+
+export async function loadNativeApprovalKey(options: {
+  envKey?: string;
+  keyFile?: string;
+} = {}): Promise<string | undefined> {
+  const envKey = validateKey(options.envKey ?? process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY);
+  const keyFile = options.keyFile ?? process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
+  if (!keyFile) return envKey;
+  const absolute = path.resolve(keyFile);
+  const before = await lstat(absolute).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (!before) return envKey;
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
+    throw new Error('APPROVAL_HMAC_KEY_FILE_NOT_PRIVATE_REGULAR');
+  }
+  const bytes = await readFile(absolute);
+  const after = await lstat(absolute);
+  if (!after.isFile() || after.isSymbolicLink() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino) {
+    throw new Error('APPROVAL_HMAC_KEY_FILE_CHANGED_DURING_READ');
+  }
+  const fileKey = validateKey(bytes.toString('utf8').trim());
+  if (!fileKey) throw new Error('APPROVAL_HMAC_KEY_FILE_EMPTY');
+  if (envKey && !crypto.timingSafeEqual(Buffer.from(envKey), Buffer.from(fileKey))) {
+    throw new Error('APPROVAL_HMAC_KEY_CONFIGURATION_CONFLICT');
+  }
+  return fileKey;
+}
+
+export async function initializeNativeApprovalKey(dataRoot: string): Promise<string> {
+  const root = path.resolve(dataRoot);
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  const rootStat = await lstat(root);
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (rootStat.mode & 0o077) !== 0) {
+    throw new Error('APPROVAL_HMAC_KEY_ROOT_NOT_PRIVATE_DIRECTORY');
+  }
+  const keyPath = path.join(root, 'native-approval-hmac.key');
+  const key = crypto.randomBytes(KEY_BYTES);
+  let handle;
+  try {
+    handle = await open(keyPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('APPROVAL_HMAC_KEY_ALREADY_EXISTS');
+    throw error;
+  }
+  try {
+    await handle.writeFile(`${key.toString('base64')}\n`, { encoding: 'utf8' });
+    await handle.sync();
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+  await handle.close();
+  const directory = await open(root, fsConstants.O_RDONLY);
+  try { await directory.sync(); } finally { await directory.close(); }
+  return keyPath;
+}

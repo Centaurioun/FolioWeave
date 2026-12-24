@@ -166,6 +166,7 @@ export interface AdmitApprovedNativeOperationInput {
   expectedDocumentFingerprint?: unknown;
   hostObservation?: unknown;
   allowSyntheticHostClaimPromotion?: unknown;
+  nativePublish?: boolean;
   resolveCurrentState: () => Promise<ResolvedAdmissionContext>;
   fault?: (point: AdmissionFaultPoint) => void | Promise<void>;
   now?: () => number;
@@ -1674,7 +1675,7 @@ export async function admitApprovedNativeOperation(
     documentFingerprint: current.report.documentFingerprint,
     planId: current.plan.planId,
     planVersion: current.plan.version,
-    capabilities: [capability],
+    capabilities: [...(input.nativePublish === true ? [capability, 'native-publish'] : [capability])],
     operationDigest,
     resolvedTargetDigest,
     requestDigest,

@@ -21,6 +21,7 @@ import {
   createDurableJobLifecycleHooks,
 } from '../../src/server/native-admission-verifier.ts';
 import { NativeJobStore } from '../../src/server/native-job-store.ts';
+import { loadNativeApprovalKey } from '../../src/server/native-approval-key.ts';
 
 export const PILOT_REQUIRED_INDESIGN_HOST_IDENTITY = 'Adobe InDesign 2027';
 
@@ -231,6 +232,8 @@ export async function runNativePublishingCli(
   rawArgs: string[],
   options?: RunNativePublishingCliOptions,
 ): Promise<{ runDir: string; receipt: NativePublishingEngineReceipt; manifestPath: string }> {
+  const configuredApprovalKey = await loadNativeApprovalKey();
+  if (configuredApprovalKey) process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = configuredApprovalKey;
   const args = parseArgs(rawArgs);
   if (args.help) {
     process.stdout.write(
