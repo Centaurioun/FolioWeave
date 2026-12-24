@@ -80,6 +80,11 @@ import { composeIdmlStories } from './packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants, AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE } from './src/server/ai-consent.ts';
 import { StoryFlowReviewService, StoryFlowServiceError } from './src/server/story-flow-service.ts';
+import { openExecutionAuthority } from './src/server/execution-authority-store.ts';
+import { registerExecutionAuthorityRoutes } from './src/server/execution-authority-routes.ts';
+import { ExecutionCoordinator } from './src/server/execution-coordinator.ts';
+import { createCoordinatedNativeWorker } from './src/server/coordinated-native-worker.ts';
+import { materializeExecutionInput } from './src/server/execution-input-materializer.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -125,6 +130,8 @@ export interface AppServerOptions {
   approvalHmacKey?: string;
   materializationWorkspace?: string;
   dataRoot?: string;
+  /** Existing, explicitly provisioned private authority directory. Never initialized by HTTP. */
+  executionAuthorityRoot?: string;
   readinessSnapshotLookup?: typeof projectRepository.getWorkspaceSnapshot;
   projectRepository?: ProjectRepository;
   now?: () => number;
@@ -1423,6 +1430,148 @@ export async function createAppServer(options: AppServerOptions = {}) {
     };
   };
 
+  // The HTTP request names application objects only. All hashes, paths, actor
+  // identities and native approval material are resolved by the server.
+  const executionDescriptorSchema = z.strictObject({
+    productionRunId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+    compositionId: z.string().min(1).max(200),
+    fileId: z.string().min(1).max(200),
+    planId: z.string().min(1).max(200),
+    expectedVersion: z.number().int().positive(),
+    operation: EditOperationSchema,
+  });
+  async function resolveExecutionDescriptor(value: unknown) {
+    const descriptor = executionDescriptorSchema.parse(value);
+    const operation = { ...descriptor.operation, requiresApproval: true };
+    if (operation.operation !== 'replace_story_content' || !operation.target.storyId) {
+      throw new Error('EXECUTION_AUTHORITY_UNSUPPORTED_OPERATION');
+    }
+    const native = await resolveNativePublishingScope(descriptor.compositionId, operation, descriptor.productionRunId);
+    // The overflow producer needs its independently verified layout binding.
+    if (native.nativeProducer !== 'existing-story-v1') throw new Error('EXECUTION_AUTHORITY_UNSUPPORTED_PRODUCER');
+    const file = repository.getFile(descriptor.fileId);
+    if (!file || file.kind !== 'idml' || native.nativeComposition.idmlSourceFileId !== file.fileId ||
+        native.nativeComposition.projectId !== file.projectId || native.nativeComposition.planId !== descriptor.planId ||
+        native.nativeComposition.planVersion !== descriptor.expectedVersion || native.nativeStoryId !== operation.target.storyId) {
+      throw new Error('EXECUTION_AUTHORITY_SOURCE_MISMATCH');
+    }
+    const matches = (await artifactStore.list()).filter(a => a.kind === 'source' && a.projectId === file.projectId && a.sha256 === file.sha256);
+    if (matches.length !== 1) throw new Error('EXECUTION_AUTHORITY_SOURCE_AMBIGUOUS');
+    const sourceArtifact = matches[0]!;
+    const { scope, report } = buildApprovalScope(file.fileId, descriptor.planId, descriptor.expectedVersion,
+      operation, { sourceArtifactId: sourceArtifact.artifactId }, true, native);
+    const snapshot = repository.getWorkspaceSnapshot(file.projectId);
+    const semanticContext = getOperationContext(report, file.sha256,
+      new Set(snapshot?.archetypes.map(a => a.archetypeId) ?? []), new Set());
+    validateStoryTarget({ ...operation, requiresApproval: false }, semanticContext);
+    // Persist only JSON data; the same projection is recomputed before dispatch.
+    return { descriptor, scope, operation, native, semanticContext, sourceArtifact };
+  }
+  function executionProjection(resolved: Awaited<ReturnType<typeof resolveExecutionDescriptor>>) {
+    return { productionRunId: resolved.descriptor.productionRunId, descriptor: resolved.descriptor, approvalScope: resolved.scope };
+  }
+  registerExecutionAuthorityRoutes(app, {
+    authenticate: (req) => hasSameOriginLoopbackRequest(req)
+      ? localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId ?? null : null,
+    resolveScope: async (value) => executionProjection(await resolveExecutionDescriptor(value)),
+    openAuthority: () => openExecutionAuthority({
+      dataRoot: path.resolve(options.executionAuthorityRoot ?? path.join(dataRoot, 'execution-authority-v1')),
+      ...(options.now ? { now: options.now } : {}),
+    }),
+    execute: async (authority, input) => {
+      // The coordinator owns the durable reservation and terminal outcome. No
+      // legacy job admission or caller supplied native request is accepted.
+      if (!approvalHmacKey || process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY !== approvalHmacKey) {
+        throw new Error('EXECUTION_AUTHORITY_NATIVE_KEY_UNAVAILABLE');
+      }
+      const worker = createCoordinatedNativeWorker<ReturnType<typeof executionProjection>>({
+        trustedDataRoot: dataRoot,
+        resolveRequest: async (execution) => {
+          const resolved = await resolveExecutionDescriptor(execution.scope.descriptor);
+          if (canonicalJson(executionProjection(resolved)) !== canonicalJson(execution.scope)) {
+            throw new Error('EXECUTION_AUTHORITY_SCOPE_STALE');
+          }
+          const admission = authority.getAdmission(execution.runId, execution.actorId, execution.admissionId);
+          if (admission.state !== 'reserved') throw new Error('EXECUTION_AUTHORITY_INVALID_STATE');
+          const { descriptor, scope, operation, native, semanticContext } = resolved;
+          const article = native.nativeComposition.articles.find(a => a.articleId === operation.sourceArticleId);
+          const docx = article && repository.getFileBuffer(article.docxFileId);
+          const composed = await artifactStore.read(native.nativeComposition.derivativeArtifactId!);
+          if (!docx || crypto.createHash('sha256').update(docx).digest('hex') !== native.nativeSourceDocxSha256 ||
+              crypto.createHash('sha256').update(composed).digest('hex') !== native.nativeComposedIdmlSha256) {
+            throw new Error('EXECUTION_AUTHORITY_SOURCE_MISMATCH');
+          }
+          const [docxPath, composedIdmlPath] = await Promise.all([
+            materializeExecutionInput(dataRoot, docx, native.nativeSourceDocxSha256, 'docx'),
+            materializeExecutionInput(dataRoot, composed, native.nativeComposedIdmlSha256, 'idml'),
+          ]);
+          const outputScope = path.resolve(process.cwd(), '.local', 'artifacts', 'publishing', descriptor.productionRunId);
+          const nativeAuthorityContract = {
+            contractId: NATIVE_AUTHORITY_CONTRACT_ID,
+            contractVersion: NATIVE_AUTHORITY_CONTRACT_VERSION,
+            schemaFingerprint: NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
+          };
+          const approval = signNativePublishingApproval({
+            jobId: admission.jobId, actorId: execution.actorId, operationId: operation.operationId,
+            operation: 'native-publish', sourceDocxSha256: native.nativeSourceDocxSha256,
+            sourceIdmlSha256: scope.sourceSha256, templateInddSha256: null,
+            composedIdmlSha256: native.nativeComposedIdmlSha256, documentFingerprint: scope.documentFingerprint,
+            targetStoryId: native.nativeStoryId, expectedVersion: descriptor.expectedVersion,
+            planVersion: descriptor.expectedVersion, outputScope, pdfExportPreset: native.nativePdfExportPreset,
+            nativeAuthorityContract, producer: native.nativeProducer,
+            approvedAt: new Date(admission.issuedAt).toISOString(), expiresAt: new Date(admission.expiresAt).toISOString(),
+          }, approvalHmacKey);
+          const admissionClaim = {
+            claimId: execution.admissionId, jobId: admission.jobId, approvalId: admission.approvalId,
+            actorId: execution.actorId, operationId: operation.operationId,
+            requestDigest: admission.requestDigest, bindingDigest: execution.scopeDigest,
+            operationDigest: scope.operationDigest, resolvedTargetDigest: scope.resolvedTargetDigest!,
+            sourceArtifactId: resolved.sourceArtifact.artifactId, sourceSha256: scope.sourceSha256,
+            sourceDocxSha256: native.nativeSourceDocxSha256, composedIdmlSha256: native.nativeComposedIdmlSha256,
+            documentFingerprint: scope.documentFingerprint, targetStoryId: native.nativeStoryId,
+            expectedVersion: descriptor.expectedVersion, planVersion: descriptor.expectedVersion, outputScope,
+            nativePublishScope: { producer: native.nativeProducer, nativeAuthorityContract,
+              compositionId: native.nativeCompositionId, sourceDocxSha256: native.nativeSourceDocxSha256,
+              composedIdmlSha256: native.nativeComposedIdmlSha256, runId: descriptor.productionRunId,
+              pdfExportPreset: native.nativePdfExportPreset },
+            state: 'job_admitted' as const,
+          };
+          const claimJson = canonicalJson(admissionClaim);
+          const request = {
+            jobId: admission.jobId, docxPath, composedIdmlPath, targetStoryId: native.nativeStoryId,
+            semanticContext, expectedVersion: descriptor.expectedVersion, currentPlanVersion: descriptor.expectedVersion,
+            expectedDocumentFingerprint: scope.documentFingerprint, approvedOperationId: operation.operationId,
+            approval, admissionClaim,
+            options: {
+              runId: descriptor.productionRunId, workspaceRoot: process.cwd(), pdfExportPreset: native.nativePdfExportPreset,
+              admissionClaimVerifier: (claim: typeof admissionClaim) => {
+                if (canonicalJson(claim) !== claimJson) throw new Error('EXECUTION_AUTHORITY_CLAIM_MISMATCH');
+              },
+              // Dispatch and terminal transitions are recorded by the coordinator.
+              jobLifecycleHooks: {
+                onBeforeDispatch: async () => { throw new Error('EXECUTION_AUTHORITY_COORDINATOR_REQUIRED'); },
+                onSucceeded: () => {}, onFailed: () => {}, onUnknownOutcome: () => {},
+              },
+            },
+          };
+          return { request, binding: { runId: execution.runId, actorId: execution.actorId,
+            admissionId: execution.admissionId, reservationId: execution.reservationId,
+            scopeDigest: execution.scopeDigest, jobId: admission.jobId } };
+        },
+      });
+      const port = {
+        ...authority,
+        getRun: (runId: string, actorId: string) => {
+          const run = authority.getRun(runId, actorId);
+          // The worker re-resolves and compares this persisted projection before use.
+          return { ...run, scope: run.scope as ReturnType<typeof executionProjection> };
+        },
+      };
+      return new ExecutionCoordinator(port, worker).execute(input);
+    },
+    ...(options.now ? { now: options.now } : {}),
+  });
+
   app.post('/api/operations/approvals', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!hasSameOriginLoopbackRequest(req)) {
@@ -1435,6 +1584,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       if (nativePublish !== undefined && typeof nativePublish !== 'boolean') {
         return res.status(400).json({ error: 'INVALID_NATIVE_PUBLISH_SCOPE' });
       }
+      if (nativePublish === true) return res.status(409).json({ error: 'EXECUTION_AUTHORITY_REQUIRED', nativeMutationEnabled: false });
       const parsedOperation = EditOperationSchema.parse(operation);
       if (!isMutatingOperation(parsedOperation.operation)) {
         return res.status(400).json({ error: 'READ_ONLY_OPERATION_DOES_NOT_NEED_APPROVAL' });
@@ -1609,6 +1759,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const record = body as Record<string, unknown>;
     if (record.nativePublish !== undefined && typeof record.nativePublish !== 'boolean') {
       return res.status(400).json({ error: 'INVALID_NATIVE_PUBLISH_SCOPE', ...disabled });
+    }
+    if (record.nativePublish === true) {
+      return res.status(409).json({ error: 'EXECUTION_AUTHORITY_REQUIRED', ...disabled });
     }
     if (Object.hasOwn(record, 'actorId')) {
       return res.status(403).json({ error: 'ERR_UNAUTHENTICATED_OR_ACTOR_OVERRIDE', code: 'ERR_UNAUTHENTICATED_OR_ACTOR_OVERRIDE', ...disabled });
