@@ -9,6 +9,8 @@ import {
   APPROVAL_CONSUMPTION_CONTRACT_VERSION,
   APPROVAL_CONSUMPTION_SCHEMA_DESCRIPTOR,
   APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+  NATIVE_AUTHORITY_CONTRACT_ID,
+  NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
   assertNoDuplicateRawJsonKeys,
   buildAdmissionBindingDigestPayload,
   buildAdmissionRequestDigestPayload,
@@ -16,6 +18,7 @@ import {
   CanonicalizationError,
   canonicalizeUtf8NfcJson,
   isAllowedApprovalClaimTransition,
+  isValidNativeProducerAuthority,
   StrictEditOperationSchema,
   TargetSafetyFactsSchema,
   validateStoryTarget,
@@ -81,7 +84,7 @@ export const ApprovalClaimEventSchema = z.object({
   idempotencyKey: z.string().min(1).max(256),
   requestDigest: z.string().regex(SHA256_HEX),
   mode: z.enum(['mutate', 'inspect', 'compose-idml']).optional(),
-  nativeAuthorityVersion: z.literal(1).optional(),
+  nativeAuthorityVersion: z.union([z.literal(1), z.literal(2)]).optional(),
   bindingDigest: z.string().regex(SHA256_HEX),
   operationDigest: z.string().regex(SHA256_HEX),
   resolvedTargetDigest: z.string().regex(SHA256_HEX),
@@ -106,7 +109,7 @@ export interface ApprovalClaimRecord {
   idempotencyKey: string;
   requestDigest: string;
   mode?: 'mutate' | 'inspect' | 'compose-idml';
-  nativeAuthorityVersion?: 1;
+  nativeAuthorityVersion?: 1 | 2;
   bindingDigest: string;
   operationDigest: string;
   resolvedTargetDigest: string;
@@ -173,10 +176,13 @@ export interface AdmitApprovedNativeOperationInput {
   nativePublish?: boolean;
   nativePublishScope?: {
     compositionId: string;
+    producer?: 'existing-story-v1' | 'overflow-safe-v1';
     sourceDocxSha256: string;
     composedIdmlSha256: string;
+    producerBindingSha256?: string;
     runId: string;
     pdfExportPreset: string;
+    nativeAuthorityContract?: { contractId: string; contractVersion: number; schemaFingerprint: string };
   };
   resolveCurrentState: () => Promise<ResolvedAdmissionContext>;
   fault?: (point: AdmissionFaultPoint) => void | Promise<void>;
@@ -923,7 +929,18 @@ export class ApprovalClaimJournal {
           approvalRecord.scope.nativeSourceDocxSha256 !== params.nativePublishScope?.sourceDocxSha256 ||
           approvalRecord.scope.nativeComposedIdmlSha256 !== params.nativePublishScope?.composedIdmlSha256 ||
           approvalRecord.scope.nativeRunId !== params.nativePublishScope?.runId ||
-          approvalRecord.scope.nativePdfExportPreset !== params.nativePublishScope?.pdfExportPreset
+          approvalRecord.scope.nativePdfExportPreset !== params.nativePublishScope?.pdfExportPreset ||
+          (approvalRecord.scope.nativeProducerBindingSha256 ?? null) !== (params.nativePublishScope?.producerBindingSha256 ?? null) ||
+          !isValidNativeProducerAuthority({
+            contract: params.nativePublishScope?.nativeAuthorityContract,
+            producer: params.nativePublishScope?.producer,
+            producerBindingSha256: params.nativePublishScope?.producerBindingSha256,
+            allowLegacyV1: true,
+          }) ||
+          (params.nativePublishScope?.producer !== undefined &&
+            (params.nativePublishScope.nativeAuthorityContract?.contractId !== NATIVE_AUTHORITY_CONTRACT_ID ||
+              params.nativePublishScope.nativeAuthorityContract.contractVersion !== 2 ||
+              params.nativePublishScope.nativeAuthorityContract.schemaFingerprint !== NATIVE_AUTHORITY_SCHEMA_FINGERPRINT))
         )) {
           throw new ApprovalAdmissionError('ERR_TARGET_BINDING_OR_RESOLUTION_FAILED', 422, 'NATIVE_PUBLISH_SCOPE_MISMATCH');
         }
@@ -973,6 +990,7 @@ export class ApprovalClaimJournal {
             nativeCompositionId: params.nativePublishScope.compositionId,
             nativeSourceDocxSha256: params.nativePublishScope.sourceDocxSha256,
             nativeComposedIdmlSha256: params.nativePublishScope.composedIdmlSha256,
+            ...(params.nativePublishScope.producerBindingSha256 ? { nativeProducerBindingSha256: params.nativePublishScope.producerBindingSha256 } : {}),
             nativeRunId: params.nativePublishScope.runId,
             nativePdfExportPreset: params.nativePublishScope.pdfExportPreset,
           } : {}),
@@ -989,7 +1007,9 @@ export class ApprovalClaimJournal {
           idempotencyKey: params.idempotencyKey,
           requestDigest: params.requestDigest,
           mode: params.mode,
-          ...(params.nativePublish === true ? { nativeAuthorityVersion: 1 as const } : {}),
+          ...(params.nativePublish === true ? {
+            nativeAuthorityVersion: params.nativePublishScope?.nativeAuthorityContract?.contractVersion === 2 ? 2 as const : 1 as const,
+          } : {}),
           bindingDigest,
           operationDigest: params.operationDigest,
           resolvedTargetDigest: params.resolvedTargetDigest,
