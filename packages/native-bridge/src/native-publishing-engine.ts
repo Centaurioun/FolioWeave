@@ -1153,6 +1153,9 @@ async function runComposedIdmlPreDispatchGate(input: {
 export type CommitNativeDispatchIntent = (info: {
   jobId: string; hostLockId: string; runDir: string;
 }) => NativeJobDispatchTransitionReceipt;
+export type PrepareNativeHostLock = (info: {
+  jobId: string; hostLockId: string; runDir: string;
+}) => void;
 
 // Direct callers have no authority to dispatch a native operation.
 export async function executeNativePublishingPipeline(
@@ -1165,8 +1168,9 @@ export async function executeCoordinatedNativePublishingPipeline(
   request: NativePublishingRequest,
   commitDispatchIntent: CommitNativeDispatchIntent,
   trustedDataRoot: string,
+  prepareHostLock: PrepareNativeHostLock,
 ): Promise<NativePublishingEngineReceipt> {
-  if (typeof commitDispatchIntent !== 'function' || !trustedDataRoot || !path.isAbsolute(trustedDataRoot)) {
+  if (typeof commitDispatchIntent !== 'function' || typeof prepareHostLock !== 'function' || !trustedDataRoot || !path.isAbsolute(trustedDataRoot)) {
     throw new Error('ERR_TRUSTED_NATIVE_COORDINATOR_REQUIRED');
   }
   const options = request.options;
@@ -1189,7 +1193,7 @@ export async function executeCoordinatedNativePublishingPipeline(
   return await executeNativePublishingPipelineInternal({
     ...request,
     options: { ...options, recoveryStore: new DurableRecoveryStore(canonicalRoot) },
-  }, commitDispatchIntent);
+  }, commitDispatchIntent, prepareHostLock);
 }
 
 // Test-only entry. A supplied runner is mandatory, so this path can never
@@ -1206,6 +1210,7 @@ export async function executeSyntheticNativePublishingPipeline(
 async function executeNativePublishingPipelineInternal(
   request: NativePublishingRequest,
   commitDispatchIntent?: CommitNativeDispatchIntent,
+  prepareHostLock?: PrepareNativeHostLock,
 ): Promise<NativePublishingEngineReceipt> {
   if (request.composedIdmlPath && request.templateInddPath) {
     throw new Error(
@@ -1384,6 +1389,13 @@ async function executeNativePublishingPipelineInternal(
     },
   });
 
+  // Persist the intended lock identity before creating its file. If acquisition
+  // is interrupted, only the explicit stopped-owner recovery path may retire it.
+  const reservedLockId = commitDispatchIntent ? randomUUID() : undefined;
+  if (commitDispatchIntent) {
+    if (!prepareHostLock || !reservedLockId) throw new Error('ERR_NATIVE_HOST_PREBIND_REQUIRED');
+    prepareHostLock({ jobId: request.jobId, hostLockId: reservedLockId, runDir });
+  }
   // 2. Wrap execution inside durable cross-process host lock
   return await withDurableHostLock(
     request.jobId,
@@ -2175,6 +2187,7 @@ async function executeNativePublishingPipelineInternal(
       workspaceRoot,
       lockFilePath: commitDispatchIntent ? COORDINATED_HOST_LOCK_PATH : resolveMachineWideLockFilePath(),
     },
+    reservedLockId,
   );
 }
 

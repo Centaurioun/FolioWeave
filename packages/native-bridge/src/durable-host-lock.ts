@@ -473,17 +473,61 @@ export function resolveDefaultLockFilePath(workspaceRoot?: string): string {
 
 const DEFAULT_LOCK_RACE_RETRIES = 4;
 
+/** Explicit operator recovery only, after the authority has fenced the original
+ * reservation. A dead owner and an exact reserved lock are required. An absent
+ * lock is evidence only after the bound owner is confirmed dead. */
+export async function releaseStoppedPreIntentHostLock(binding: {
+  jobId: string; hostLockId: string; ownerPid: number; lockPath: string;
+}): Promise<{ disposition: 'absent' | 'released-reserved'; ownerPid: number; hostLockId: string; lockPath: string }> {
+  if (binding.lockPath !== COORDINATED_HOST_LOCK_PATH || !Number.isSafeInteger(binding.ownerPid) ||
+      binding.ownerPid <= 0 || probeProcessState(binding.ownerPid) !== 'dead') {
+    throw new HostLockStateError('PRE_INTENT_OWNER_NOT_CONFIRMED_STOPPED');
+  }
+  const result = (disposition: 'absent' | 'released-reserved') => ({ disposition,
+    ownerPid: binding.ownerPid, hostLockId: binding.hostLockId, lockPath: binding.lockPath });
+  const before = await lstat(binding.lockPath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!before) return result('absent');
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw new HostLockStateError('UNSAFE_PRE_INTENT_LOCK');
+  const handle = await open(binding.lockPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  let payload: unknown;
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== before.dev || stat.ino !== before.ino) {
+      throw new HostLockStateError('PRE_INTENT_LOCK_CHANGED');
+    }
+    payload = JSON.parse(await handle.readFile('utf8'));
+  } finally { await handle.close(); }
+  if (!isValidHostLockPayload(payload) || payload.lockId !== binding.hostLockId ||
+      payload.jobId !== binding.jobId || payload.pid !== binding.ownerPid || payload.state !== 'reserved' || payload.barrier) {
+    throw new HostLockStateError('PRE_INTENT_LOCK_BINDING_MISMATCH');
+  }
+  const verification = await verifyLockFileIdentityAndLockId(binding.lockPath, { dev: before.dev, ino: before.ino }, binding.hostLockId);
+  if (verification !== 'match' || probeProcessState(binding.ownerPid) !== 'dead') throw new HostLockStateError('PRE_INTENT_LOCK_CHANGED');
+  await unlink(binding.lockPath);
+  const directory = await open(path.dirname(binding.lockPath), fsConstants.O_RDONLY);
+  try { await directory.sync(); } finally { await directory.close(); }
+  return result('released-reserved');
+}
+
 export async function acquireDurableHostLock(
   jobId: string,
   options?: DurableHostLockOptions,
+  reservedLockId?: string,
 ): Promise<DurableHostLockHandle> {
-  return acquireDurableHostLockInternal(jobId, options, DEFAULT_LOCK_RACE_RETRIES);
+  if (reservedLockId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(reservedLockId)) {
+    throw new HostLockStateError('INVALID_RESERVED_LOCK_ID');
+  }
+  return acquireDurableHostLockInternal(jobId, options, DEFAULT_LOCK_RACE_RETRIES, reservedLockId);
 }
 
 async function acquireDurableHostLockInternal(
   jobId: string,
   options: DurableHostLockOptions | undefined,
   raceRetriesRemaining: number,
+  reservedLockId?: string,
 ): Promise<DurableHostLockHandle> {
   if (typeof jobId !== 'string' || jobId.trim().length === 0 || /[\u0000-\u001f\u007f]/.test(jobId)) {
     throw new HostLockStateError('Invalid jobId: must be a non-empty printable string.');
@@ -506,7 +550,7 @@ async function acquireDurableHostLockInternal(
 
   const now = new Date().toISOString();
   const initialPayload: HostLockPayload = {
-    lockId: randomUUID(),
+    lockId: reservedLockId ?? randomUUID(),
     pid: process.pid,
     worktreePath: process.cwd(),
     sessionId: randomUUID(),
@@ -552,7 +596,7 @@ async function acquireDurableHostLockInternal(
   if (!before) {
     if (raceRetriesRemaining > 0) {
       // Race: deleted right now, retry acquisition within bounded budget
-      return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1);
+      return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1, reservedLockId);
     }
     throw new HostLockStateError(
       `UNSAFE_HOST_LOCK_FILE: existing lock at ${lockFilePath} disappeared repeatedly during acquisition.`,
@@ -578,7 +622,7 @@ async function acquireDurableHostLockInternal(
       }
       if (opened.dev !== before.dev || opened.ino !== before.ino) {
         if (raceRetriesRemaining > 0) {
-          return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1);
+          return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1, reservedLockId);
         }
         throw new HostLockStateError(
           `UNSAFE_HOST_LOCK_FILE: existing lock at ${lockFilePath} changed during inspection.`,
@@ -602,7 +646,7 @@ async function acquireDurableHostLockInternal(
     if ((readErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
       if (raceRetriesRemaining > 0) {
         // Race: lock file was unlinked between lstat() and open(); retry acquisition cleanly.
-        return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1);
+        return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1, reservedLockId);
       }
       throw new HostLockStateError(
         `UNSAFE_HOST_LOCK_FILE: existing lock at ${lockFilePath} disappeared repeatedly during inspection.`,
@@ -671,7 +715,7 @@ async function acquireDurableHostLockInternal(
           if (err?.code !== 'ENOENT') throw err;
         });
         if (raceRetriesRemaining > 0) {
-          return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1);
+          return acquireDurableHostLockInternal(jobId, options, raceRetriesRemaining - 1, reservedLockId);
         }
         throw new HostLockStateError(
           `UNSAFE_HOST_LOCK_FILE: exhausted retries reclaiming stale lock at ${lockFilePath}.`,
@@ -702,8 +746,9 @@ export async function withDurableHostLock<T>(
   jobId: string,
   fn: (lock: DurableHostLockHandle) => Promise<T>,
   options?: DurableHostLockOptions,
+  reservedLockId?: string,
 ): Promise<T> {
-  const lock = await acquireDurableHostLock(jobId, options);
+  const lock = await acquireDurableHostLock(jobId, options, reservedLockId);
   let hasPrimaryError = false;
   try {
     return await fn(lock);

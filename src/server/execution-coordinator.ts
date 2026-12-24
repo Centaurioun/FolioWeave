@@ -17,6 +17,8 @@ export interface ExecutionAuthorityPort<Scope> {
     state: unknown;
   }>;
   reserve(input: { runId: string; actorId: string; admissionId: string }): Awaitable<{ reservationId: string }>;
+  /** Persist the intended lock identity before creating the lock file. */
+  prepareHostLock(input: { runId: string; reservationId: string; hostBinding: DispatchHostBinding }): unknown;
   /** Must commit synchronously, or throw. */
   beginDispatch(input: { runId: string; reservationId: string; hostBinding: DispatchHostBinding }): unknown;
   finish(input: { runId: string; reservationId: string; outcome: ExecutionOutcome }): Awaitable<unknown>;
@@ -31,6 +33,7 @@ export interface TrustedExecutionInput<Scope> {
   readonly reservationId: string;
   readonly scope: FrozenScope<Scope>;
   readonly scopeDigest: string;
+  readonly prepareHostLock: (hostBinding: DispatchHostBinding) => void;
   /** Call once, synchronously, immediately before the first external dispatch. */
   readonly commitDispatchIntent: (hostBinding: DispatchHostBinding) => void;
 }
@@ -83,7 +86,17 @@ export class ExecutionCoordinator<Scope> {
     let attempted = false;
     let invalid = false;
     let closed = false;
+    let prepared: string | undefined;
+    const prepareHostLock = (hostBinding: DispatchHostBinding): void => {
+      if (closed || prepared || attempted) throw new Error('EXECUTION_HOST_PREBIND_ALREADY_USED');
+      const result = this.authority.prepareHostLock({ runId, reservationId, hostBinding });
+      if (result && typeof (result as { then?: unknown }).then === 'function') {
+        throw new Error('EXECUTION_HOST_PREBIND_MUST_BE_SYNCHRONOUS');
+      }
+      prepared = JSON.stringify(hostBinding);
+    };
     const commitDispatchIntent = (hostBinding: DispatchHostBinding): void => {
+      if (prepared !== JSON.stringify(hostBinding)) throw new Error('EXECUTION_HOST_PREBIND_MISMATCH');
       if (closed || attempted) {
         invalid = true;
         throw new Error('EXECUTION_DISPATCH_INTENT_ALREADY_USED');
@@ -105,7 +118,7 @@ export class ExecutionCoordinator<Scope> {
     let outcome: ExecutionOutcome;
     try {
       outcome = await this.worker(Object.freeze({
-        runId, actorId, admissionId, reservationId, scope, scopeDigest, commitDispatchIntent,
+        runId, actorId, admissionId, reservationId, scope, scopeDigest, prepareHostLock, commitDispatchIntent,
       }));
       if (invalid || !committed) throw new Error('EXECUTION_DISPATCH_INTENT_REQUIRED');
       if (outcome !== 'succeeded' && outcome !== 'failed' && outcome !== 'unknown') {

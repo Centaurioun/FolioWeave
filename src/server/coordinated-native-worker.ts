@@ -15,6 +15,8 @@ import type { TrustedExecutionInput, TrustedExecutionWorker } from './execution-
  */
 export interface ResolvedCoordinatedNativeRequest {
   readonly request: NativePublishingRequest;
+  /** Synchronous fence over the application-owned state used by resolution. */
+  readonly assertFresh: () => void;
   readonly binding: {
     readonly runId: string;
     readonly actorId: string;
@@ -39,7 +41,7 @@ export function createCoordinatedNativeWorker<Scope>(
 ): TrustedExecutionWorker<Scope> {
   const { trustedDataRoot, resolveRequest } = options;
   return async (input) => {
-    const { request, binding } = await resolveRequest(input);
+    const { request, binding, assertFresh } = await resolveRequest(input);
     if (binding.runId !== input.runId || binding.actorId !== input.actorId ||
         binding.admissionId !== input.admissionId || binding.reservationId !== input.reservationId ||
         binding.scopeDigest !== input.scopeDigest || binding.jobId !== request.jobId ||
@@ -51,6 +53,7 @@ export function createCoordinatedNativeWorker<Scope>(
       if (dispatched || info.jobId !== binding.jobId || !info.hostLockId || !info.runDir) {
         throw new Error('COORDINATED_NATIVE_DISPATCH_BINDING_MISMATCH');
       }
+      assertFresh();
       input.commitDispatchIntent({ jobId: info.jobId, hostLockId: info.hostLockId, runDir: info.runDir });
       dispatched = true;
       const committedAt = new Date().toISOString();
@@ -66,7 +69,7 @@ export function createCoordinatedNativeWorker<Scope>(
         jobId: info.jobId, previousState: 'queued', nextState: 'running',
         jobVersion: 2, transitionDigest, hostLockId: info.hostLockId, committedAt,
       };
-    }, trustedDataRoot);
+    }, trustedDataRoot, (info) => input.prepareHostLock(info));
     if (!dispatched || receipt.ok !== true || receipt.jobId !== binding.jobId) {
       throw new Error('COORDINATED_NATIVE_RESULT_BINDING_MISMATCH');
     }

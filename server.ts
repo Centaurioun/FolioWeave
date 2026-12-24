@@ -85,6 +85,7 @@ import { registerExecutionAuthorityRoutes } from './src/server/execution-authori
 import { ExecutionCoordinator } from './src/server/execution-coordinator.ts';
 import { createCoordinatedNativeWorker } from './src/server/coordinated-native-worker.ts';
 import { materializeExecutionInput } from './src/server/execution-input-materializer.ts';
+import { createExecutionDispatchFence } from './src/server/execution-dispatch-fence.ts';
 import { createCoordinatedRecoveryReceipts } from './src/server/coordinated-recovery-verifier.ts';
 import { validateOverflowLayoutBinding } from './packages/idml-core/src/composer/multi-frame.ts';
 
@@ -1499,11 +1500,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
     return { descriptor, productionRunId, scope, operation, native, semanticContext, sourceArtifact, overflowLayout };
   }
   const executionAuthorityRoot = path.resolve(options.executionAuthorityRoot ?? path.join(dataRoot, 'execution-authority-v1'));
-  function executionProjection(resolved: Awaited<ReturnType<typeof resolveExecutionDescriptor>>) {
+  function executionWorkspaceIdentity() {
     const root = realpathSync(executionAuthorityRoot);
     const stat = statSync(root, { bigint: true });
-    const workspaceIdentity = crypto.createHash('sha256').update(JSON.stringify([root, String(stat.dev), String(stat.ino)])).digest('hex');
-    return { productionRunId: resolved.productionRunId, workspaceIdentity,
+    return crypto.createHash('sha256').update(JSON.stringify([root, String(stat.dev), String(stat.ino)])).digest('hex');
+  }
+  function executionProjection(resolved: Awaited<ReturnType<typeof resolveExecutionDescriptor>>) {
+    return { productionRunId: resolved.productionRunId, workspaceIdentity: executionWorkspaceIdentity(),
       descriptor: resolved.descriptor, approvalScope: resolved.scope };
   }
   registerExecutionAuthorityRoutes(app, {
@@ -1527,13 +1530,55 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const worker = createCoordinatedNativeWorker<ReturnType<typeof executionProjection>>({
         trustedDataRoot: executionAuthorityRoot,
         resolveRequest: async (execution) => {
-          const resolved = await resolveExecutionDescriptor(execution.scope.descriptor);
+          // Capture before any asynchronous resolver work. Repository records
+          // are application-owned and changed cooperatively on this JS thread.
+          // Artifact bytes are independently verified by the store and the
+          // materializer. The admitted source artifact identity is in scope.
+          const descriptor = execution.scope.descriptor;
+          const assertFresh = createExecutionDispatchFence(() => {
+            const composition = repository.getIssueComposition(descriptor.compositionId);
+            const complete = isIssueCompositionRecordComplete(composition) ? composition : undefined;
+            const workspace = composition && repository.getWorkspaceSnapshot(composition.projectId);
+            const fileIds = [...new Set([
+              descriptor.fileId,
+              ...(complete ? [complete.idmlSourceFileId, ...complete.articles.map(a => a.docxFileId)] : []),
+            ])];
+            const articleIds = [...new Set([
+              ...(descriptor.operation.sourceArticleId ? [descriptor.operation.sourceArticleId] : []),
+              ...(complete?.articles.map(a => a.articleId) ?? []),
+            ])];
+            const hashBytes = (bytes: Buffer | undefined) => bytes
+              ? crypto.createHash('sha256').update(bytes).digest('hex') : null;
+            return {
+              workspaceIdentity: executionWorkspaceIdentity(),
+              composition: composition ?? null,
+              plan: repository.getIssuePlan(descriptor.planId) ?? null,
+              report: repository.getIdmlReport(descriptor.fileId) ?? null,
+              files: fileIds.map(id => ({ id, record: repository.getFile(id) ?? null,
+                bytesSha256: hashBytes(repository.getFileBuffer(id)) })),
+              articles: articleIds.map(id => ({ id, record: repository.getArticle(id) ?? null })),
+              project: workspace?.project ?? null,
+              designProfile: workspace?.designProfile ?? null,
+            };
+          });
+          const resolved = await resolveExecutionDescriptor(descriptor);
+          assertFresh();
+          // An async resolver may have observed an intermediate record even
+          // when the final snapshot has returned to its original value.
+          if (canonicalJson(resolved.native.nativeComposition) !==
+              canonicalJson(repository.getIssueComposition(descriptor.compositionId))) {
+            throw new Error('EXECUTION_AUTHORITY_SCOPE_STALE');
+          }
+          const sourceBytes = repository.getFileBuffer(descriptor.fileId);
+          if (!sourceBytes || crypto.createHash('sha256').update(sourceBytes).digest('hex') !== resolved.scope.sourceSha256) {
+            throw new Error('EXECUTION_AUTHORITY_SOURCE_MISMATCH');
+          }
           if (canonicalJson(executionProjection(resolved)) !== canonicalJson(execution.scope)) {
             throw new Error('EXECUTION_AUTHORITY_SCOPE_STALE');
           }
           const admission = authority.getAdmission(execution.runId, execution.actorId, execution.admissionId);
           if (admission.state !== 'reserved') throw new Error('EXECUTION_AUTHORITY_INVALID_STATE');
-          const { descriptor, scope, operation, native, semanticContext, overflowLayout } = resolved;
+          const { scope, operation, native, semanticContext, overflowLayout } = resolved;
           const article = native.nativeComposition.articles.find(a => a.articleId === operation.sourceArticleId);
           const docx = article && repository.getFileBuffer(article.docxFileId);
           const composed = await artifactStore.read(native.nativeComposition.derivativeArtifactId!);
@@ -1598,7 +1643,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
               },
             },
           };
-          return { request, binding: { runId: execution.runId, actorId: execution.actorId,
+          assertFresh();
+          return { request, assertFresh, binding: { runId: execution.runId, actorId: execution.actorId,
             admissionId: execution.admissionId, reservationId: execution.reservationId,
             scopeDigest: execution.scopeDigest, jobId: admission.jobId } };
         },
