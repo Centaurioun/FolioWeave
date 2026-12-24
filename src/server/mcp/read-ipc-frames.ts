@@ -16,6 +16,7 @@ function encode(value: unknown): Buffer {
   const seen = new Set<object>();
   function visit(item: unknown, depth: number): void {
     if (depth > 64 || --budget < 0) throw invalid();
+    if (item === null) return;
     if (typeof item === 'string') {
       budget -= Buffer.byteLength(item, 'utf8');
     } else if (typeof item === 'object' && item !== null) {
