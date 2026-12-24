@@ -356,7 +356,9 @@ test('Native Recovery: reconcileJob reconciles crashed job to success when artif
       recoveryStore: store, lockFilePath, runner: host.runDispatch,
     }), /RECONCILIATION_PROOF_MISMATCH|ARTIFACT_EVIDENCE_MISMATCH/);
     await writeFile(manifestPath, manifestBytes);
+    const releaseSteps: string[] = [];
     const legacyRunner: typeof host.runDispatch = async input => {
+      releaseSteps.push(input.stepName);
       const result = await host.runDispatch(input);
       delete result.parsedResult.host.modalObservation;
       return result;
@@ -367,8 +369,14 @@ test('Native Recovery: reconcileJob reconciles crashed job to success when artif
     assert.equal(await readFile(lockFilePath, 'utf8'), lockBytes);
 
     const released = await releaseReconciledHostLock('job-crashed-01', hostLockId, {
-      recoveryStore: store, lockFilePath, runner: host.runDispatch,
+      recoveryStore: store, lockFilePath, runner: async input => {
+        releaseSteps.push(input.stepName);
+        return host.runDispatch(input);
+      },
     });
+    assert.equal(releaseSteps.length, 2);
+    assert.notEqual(releaseSteps[0], releaseSteps[1]);
+    assert.match(releaseSteps[0]!, /^operator-release-preflight-/);
     assert.equal(released.released, true);
     assert.equal(released.lockId, hostLockId);
     assert.equal(await readFile(lockFilePath, 'utf8').catch(() => null), null);

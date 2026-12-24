@@ -468,7 +468,7 @@ export async function reconcileJob(
     try {
       const preflight = await options.runner({
         runDir: effectiveRunDir ?? path.join(store.storeDirectory, 'temp'),
-        stepName: 'reconcile-preflight',
+        stepName: `reconcile-preflight-${randomUUID()}`,
         params: { operation: 'preflight-host' },
         timeoutMs: 10_000,
       });
@@ -498,11 +498,12 @@ export async function reconcileJob(
             runner: options.runner,
             expectedNativeDocumentId: jobRecord.nativeDocId,
             expectedPath: jobRecord.workingInddPath,
+            stepName: `reconcile-close-target-${randomUUID()}`,
           });
           if (closeReceipt.remainingDocumentCount !== 0) throw new Error('Host still has open documents');
           const terminal = await options.runner({
             runDir: effectiveRunDir ?? path.join(store.storeDirectory, 'temp'),
-            stepName: 'reconcile-terminal-preflight',
+            stepName: `reconcile-terminal-preflight-${randomUUID()}`,
             params: { operation: 'preflight-host' },
             timeoutMs: 10_000,
           });
@@ -670,7 +671,7 @@ export async function releaseReconciledHostLock(
     if (!options?.runner) throw new Error('HOST_EVIDENCE_REQUIRED: operator release requires a fresh live InDesign preflight');
     const hostCheck = await options.runner({
       runDir: record!.runDir,
-      stepName: 'operator-release-preflight',
+      stepName: `operator-release-preflight-${randomUUID()}`,
       params: { operation: 'preflight-host' },
       timeoutMs: 10_000,
     });
