@@ -8,6 +8,66 @@ import { DEFAULT_INDESIGN_APP_NAME } from './appleevent-runner.ts';
 /** Fixed lease domain for coordinated execution, independent of TMPDIR and legacy overrides. */
 export const COORDINATED_HOST_LOCK_PATH = '/tmp/folioweave-host-lock/native-indesign-host.lock' as const;
 
+/**
+ * Serialize path-based mutations across cooperating processes. An abandoned
+ * guard is never stolen. Operators must stop all writers and inspect it
+ * explicitly before removing it. Alternate legacy paths retain their behavior.
+ */
+export async function withHostLockMutationGuard<T>(lockFilePath: string, action: () => Promise<T>): Promise<T> {
+  const guardPath = lockFilePath + '.mutation-guard';
+  await assertNoUnsafeSymlinkPrefix(path.dirname(lockFilePath));
+  await mkdir(path.dirname(lockFilePath), { recursive: true, mode: 0o700 });
+  await verifySafeLockDirectory(path.dirname(lockFilePath));
+  let guard: Awaited<ReturnType<typeof open>> | undefined;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try {
+      guard = await open(guardPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY |
+        (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
+  if (!guard) throw new HostLockStateError('HOST_LOCK_MUTATION_GUARD_BUSY_OR_ORPHANED');
+  try {
+    const identity = await guard.stat();
+    if (!identity.isFile() || identity.nlink !== 1) throw new HostLockStateError('UNSAFE_HOST_LOCK_MUTATION_GUARD');
+    await guard.writeFile(String(process.pid) + '\n');
+    await guard.sync();
+    try {
+      return await action();
+    } finally {
+      const current = await lstat(guardPath);
+      if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1 ||
+          current.dev !== identity.dev || current.ino !== identity.ino) {
+        throw new HostLockStateError('HOST_LOCK_MUTATION_GUARD_CHANGED');
+      }
+      await unlink(guardPath);
+    }
+  } finally { await guard.close(); }
+}
+
+async function canonicalLockLocation(filePath: string): Promise<string> {
+  const absolute = path.resolve(filePath);
+  const parent = path.dirname(absolute);
+  try {
+    return path.join(await realpath(parent), path.basename(absolute));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === absolute) throw error;
+    return path.join(await canonicalLockLocation(parent), path.basename(absolute));
+  }
+}
+
+export async function withCoordinatedHostLockMutation<T>(lockFilePath: string, action: () => Promise<T>): Promise<T> {
+  if (path.basename(lockFilePath) !== path.basename(COORDINATED_HOST_LOCK_PATH)) return action();
+  // System aliases such as /tmp and /private/tmp refer to the same lease.
+  const [actual, coordinated] = await Promise.all([
+    canonicalLockLocation(lockFilePath), canonicalLockLocation(COORDINATED_HOST_LOCK_PATH),
+  ]);
+  return actual === coordinated ? withHostLockMutationGuard(lockFilePath, action) : action();
+}
+
 export type ReservationState =
   | 'unreserved'
   | 'reserved'
@@ -311,6 +371,10 @@ export class DurableHostLockHandle {
   }
 
   async release(reason?: string): Promise<void> {
+    return withCoordinatedHostLockMutation(this._lockFilePath, () => this._release(reason));
+  }
+
+  private async _release(reason?: string): Promise<void> {
     if (this._isReleased) return;
     if (this._payload.state === 'dispatched' || this._payload.state === 'unknown-outcome' ||
         this._payload.state === 'reconciliation-required') {
@@ -358,6 +422,12 @@ export class DurableHostLockHandle {
   }
 
   private async _writeLockFile(): Promise<void> {
+    return withCoordinatedHostLockMutation(this._lockFilePath, () => this._writeLockFileGuarded());
+  }
+
+  private async _writeLockFileGuarded(): Promise<void> {
+    const verified = await verifyLockFileIdentityAndLockId(this._lockFilePath, this._fileIdentity, this._payload.lockId);
+    if (verified !== 'match') throw new HostLockStateError('HOST_LOCK_UPDATE_IDENTITY_MISMATCH');
     const before = await lstat(this._lockFilePath).catch(() => null);
     if (!before || !before.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
       throw new HostLockStateError(
@@ -367,7 +437,7 @@ export class DurableHostLockHandle {
     const serialized = `${JSON.stringify(this._payload, null, 2)}\n`;
     const handle = await open(
       this._lockFilePath,
-      fsConstants.O_WRONLY | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0),
+      fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
     );
     try {
       const opened = await handle.stat();
@@ -383,6 +453,7 @@ export class DurableHostLockHandle {
           `Refusing to update lock file at ${this._lockFilePath}: lock file identity changed during open`,
         );
       }
+      await handle.truncate(0);
       await handle.writeFile(serialized, { encoding: 'utf8' });
       await handle.sync();
     } finally {
@@ -479,6 +550,16 @@ const DEFAULT_LOCK_RACE_RETRIES = 4;
 export async function releaseStoppedPreIntentHostLock(binding: {
   jobId: string; hostLockId: string; ownerPid: number; lockPath: string;
 }): Promise<{ disposition: 'absent' | 'released-reserved'; ownerPid: number; hostLockId: string; lockPath: string }> {
+  if (binding.lockPath !== COORDINATED_HOST_LOCK_PATH) throw new HostLockStateError('INVALID_PRE_INTENT_LOCK_PATH');
+  if (!Number.isSafeInteger(binding.ownerPid) || binding.ownerPid <= 0 || probeProcessState(binding.ownerPid) !== 'dead') {
+    throw new HostLockStateError('PRE_INTENT_OWNER_NOT_CONFIRMED_STOPPED');
+  }
+  return withCoordinatedHostLockMutation(binding.lockPath, () => releaseStoppedPreIntentHostLockGuarded(binding));
+}
+
+async function releaseStoppedPreIntentHostLockGuarded(binding: {
+  jobId: string; hostLockId: string; ownerPid: number; lockPath: string;
+}): Promise<{ disposition: 'absent' | 'released-reserved'; ownerPid: number; hostLockId: string; lockPath: string }> {
   if (binding.lockPath !== COORDINATED_HOST_LOCK_PATH || !Number.isSafeInteger(binding.ownerPid) ||
       binding.ownerPid <= 0 || probeProcessState(binding.ownerPid) !== 'dead') {
     throw new HostLockStateError('PRE_INTENT_OWNER_NOT_CONFIRMED_STOPPED');
@@ -520,7 +601,9 @@ export async function acquireDurableHostLock(
   if (reservedLockId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(reservedLockId)) {
     throw new HostLockStateError('INVALID_RESERVED_LOCK_ID');
   }
-  return acquireDurableHostLockInternal(jobId, options, DEFAULT_LOCK_RACE_RETRIES, reservedLockId);
+  const lockFilePath = options?.lockFilePath ?? resolveDefaultLockFilePath(options?.workspaceRoot);
+  return withCoordinatedHostLockMutation(lockFilePath, () =>
+    acquireDurableHostLockInternal(jobId, options, DEFAULT_LOCK_RACE_RETRIES, reservedLockId));
 }
 
 async function acquireDurableHostLockInternal(
