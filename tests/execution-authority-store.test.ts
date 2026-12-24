@@ -1,24 +1,25 @@
 import test from 'node:test';
+import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, symlinkSync, cpSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, cpSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fork, type ChildProcess } from 'node:child_process';
-import { openExecutionAuthority } from '../src/server/execution-authority-store.js';
+import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.js';
 
 type Store = ReturnType<typeof openExecutionAuthority>;
 const digest = (c: string) => c.repeat(64);
 const actorId = 'actor-1';
 function root(t: test.TestContext) {
-  const dir = mkdtempSync(join(tmpdir(), 'fw-r59-'));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'fw-r59-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
 function prepare(store: Store) {
-  const run = store.createRun({ actorId, scope: { projectId: 'synthetic', operation: 'inspect' } });
+  const run = store.createRun({ actorId, scope: { productionRunId: randomUUID(), projectId: 'synthetic', operation: 'inspect' } });
   const approval = store.issueApproval({ runId: run.runId, actorId, expiresAt: Date.now() + 600_000 });
   const admission = store.admit({ runId: run.runId, actorId, approvalId: approval.approvalId,
-    idempotencyKey: 'key-1', requestDigest: digest('a') });
+    idempotencyKey: 'key-1', requestDigest: executionAdmissionRequestDigest(run.runId, run.scopeDigest, approval.approvalId, 'key-1') });
   return { ...run, ...approval, ...admission };
 }
 type Action = 'reserve' | 'retire' | 'beginDispatch';
@@ -69,12 +70,23 @@ async function race(dir: string, actions: { action: Action; args: Record<string,
   }
 }
 
+test('production run identity is mandatory and unique', t => {
+  const store = openExecutionAuthority({ dataRoot: root(t), initialize: true });
+  try {
+    assert.throws(() => store.createRun({ actorId, scope: { projectId: 'synthetic' } }));
+    const scope = { productionRunId: randomUUID(), projectId: 'synthetic' };
+    store.createRun({ actorId, scope });
+    assert.throws(() => store.createRun({ actorId, scope }));
+  } finally { store.close(); }
+});
+
 test('admission replay is stable and conflicting payload or actor cannot reuse authority', t => {
   const dir = root(t);
   const store = openExecutionAuthority({ dataRoot: dir, initialize: true });
   try {
     const run = prepare(store);
-    const input = { runId: run.runId, actorId, approvalId: run.approvalId, idempotencyKey: 'key-1', requestDigest: digest('a') };
+    const input = { runId: run.runId, actorId, approvalId: run.approvalId, idempotencyKey: 'key-1',
+      requestDigest: executionAdmissionRequestDigest(run.runId, run.scopeDigest, run.approvalId, 'key-1') };
     assert.deepEqual(store.admit(input), { admissionId: run.admissionId, jobId: run.jobId });
     assert.throws(() => store.admit({ ...input, requestDigest: digest('b') }));
     assert.throws(() => store.admit({ ...input, actorId: 'other' }));
@@ -93,7 +105,8 @@ test('retired authority requires its exact causal successor digest', t => {
     const approval = store.issueApproval({ runId: run.runId, actorId, expiresAt: Date.now() + 600_000,
       retirementDigest: retirement.retirementDigest });
     const successor = store.admit({ runId: run.runId, actorId, approvalId: approval.approvalId,
-      idempotencyKey: 'key-2', requestDigest: digest('b') });
+      idempotencyKey: 'key-2',
+      requestDigest: executionAdmissionRequestDigest(run.runId, run.scopeDigest, approval.approvalId, 'key-2') });
     assert.notEqual(successor.admissionId, run.admissionId);
     assert.throws(() => store.reserve({ runId: run.runId, actorId, admissionId: run.admissionId }));
   } finally { store.close(); }
@@ -147,6 +160,11 @@ for (const phase of ['reservation', 'intent'] as const) {
     try {
       assert.throws(() => reopened.reserve({ runId: run.runId, actorId, admissionId: run.admissionId }));
       if (phase === 'intent') assert.throws(() => reopened.beginDispatch({ runId: run.runId, reservationId }));
+      if (phase === 'intent') {
+        assert.throws(() => reopened.recoverReservation({ runId: run.runId, actorId, reservationId }), /NOT_RETIRABLE/);
+        assert.equal(reopened.getRun(run.runId, actorId).state, 'dispatching');
+        return;
+      }
       const recovery = reopened.recoverReservation({ runId: run.runId, actorId, reservationId });
       assert.ok(recovery.retirementDigest);
       assert.throws(() => reopened.beginDispatch({ runId: run.runId, reservationId }));
