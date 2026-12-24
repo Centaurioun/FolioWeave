@@ -1513,14 +1513,16 @@ export async function createAppServer(options: AppServerOptions = {}) {
     authenticate: (req) => hasSameOriginLoopbackRequest(req)
       ? localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId ?? null : null,
     resolveScope: async (value) => executionProjection(await resolveExecutionDescriptor(value)),
-    openAuthority: () => openExecutionAuthority({
-      dataRoot: executionAuthorityRoot,
-      ...(approvalHmacKey ? { recoveryVerifier: createCoordinatedRecoveryReceipts({
+    openAuthority: () => {
+      const receipts = approvalHmacKey ? createCoordinatedRecoveryReceipts({
         directory: path.join(executionAuthorityRoot, 'recovery-receipts'), key: Buffer.from(approvalHmacKey, 'utf8'),
         ...(options.now ? { now: options.now } : {}),
-      }).verifier } : {}),
-      ...(options.now ? { now: options.now } : {}),
-    }),
+      }) : undefined;
+      return openExecutionAuthority({ dataRoot: executionAuthorityRoot,
+        ...(receipts ? { recoveryVerifier: receipts.verifier, preIntentVerifier: receipts.preIntentVerifier } : {}),
+        ...(options.now ? { now: options.now } : {}),
+      });
+    },
     execute: async (authority, input) => {
       // The coordinator owns the durable reservation and terminal outcome. No
       // legacy job admission or caller supplied native request is accepted.
