@@ -25,6 +25,10 @@ function unique(values: readonly string[]): boolean {
   return new Set(values).size === values.length;
 }
 
+function sameGrants(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && unique(b) && a.every(value => b.includes(value));
+}
+
 export function createReadQueryService(options: {
   binding: ReadBinding;
   channel: TrustedReadChannel;
@@ -65,8 +69,22 @@ export function createReadQueryService(options: {
       }
 
       let rawSnapshot: unknown;
-      try { rawSnapshot = await options.source.read(actor, input.data); }
+      try { rawSnapshot = await options.source.read(structuredClone(actor), input.data); }
       catch { return fail('UNAVAILABLE'); }
+      // The source may await another authority. Recheck the live session before
+      // disclosing any result, including when its scope or capabilities changed.
+      let currentIdentity: unknown;
+      try { currentIdentity = await options.channel.resolveIdentity(); }
+      catch { return fail('UNAVAILABLE'); }
+      if (currentIdentity == null) return fail('UNAUTHENTICATED');
+      const current = ReadIdentitySchema.safeParse(currentIdentity);
+      if (!current.success) return fail('UNAUTHENTICATED');
+      const renewed = current.data;
+      if (!sameBinding(renewed.binding, actor.binding) || renewed.actorId !== actor.actorId ||
+          !sameGrants(actor.capabilities, renewed.capabilities) ||
+          !sameGrants(actor.projectIds, renewed.projectIds) || !sameGrants(actor.jobIds, renewed.jobIds)) {
+        return fail('IDENTITY_MISMATCH');
+      }
       if (rawSnapshot == null) return fail('UNAVAILABLE');
       const parsed = SnapshotSchema.safeParse(rawSnapshot);
       if (!parsed.success) return fail('INVALID_PROJECTION');
