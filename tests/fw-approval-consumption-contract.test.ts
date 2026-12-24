@@ -4,10 +4,40 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { ApprovalScopeContractSchema } from '../packages/contracts/src/index.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ARTIFACT_DIR = path.join(REPO_ROOT, 'docs', 'orchestration', 'runs', 'FW-H0-RUN-20261223-01', 'FW-1.3.1');
 const FW_5_3_1_CONTRACT_SHA256 = '646d49943c18b1a2524ce167ce6caf335d87b94a2105496ab9cb3b3ed90e00ce';
+
+test('strict approval scope contract enforces complete native authority as one tuple', () => {
+  const base = {
+    projectId: 'project-a',
+    documentId: 'document-a',
+    sourceSha256: 'a'.repeat(64),
+    documentFingerprint: 'fingerprint-a',
+    operationDigest: 'b'.repeat(64),
+    planId: 'plan-a',
+    planVersion: 2,
+    capabilities: ['replace-story-content'],
+  };
+  const native = {
+    ...base,
+    capabilities: [...base.capabilities, 'native-publish'],
+    nativePublish: true,
+    nativeCompositionId: 'composition-a',
+    nativeSourceDocxSha256: 'c'.repeat(64),
+    nativeComposedIdmlSha256: 'd'.repeat(64),
+    nativeRunId: 'run-a',
+    nativePdfExportPreset: '[High Quality Print]',
+  };
+  assert.equal(ApprovalScopeContractSchema.safeParse(native).success, true);
+  assert.equal(ApprovalScopeContractSchema.safeParse({ ...native, capabilities: ['replace-story-content'] }).success, false);
+  assert.equal(ApprovalScopeContractSchema.safeParse({ ...native, nativeRunId: undefined }).success, false);
+  assert.equal(ApprovalScopeContractSchema.safeParse({ ...base, nativeCompositionId: 'composition-a' }).success, false);
+  assert.equal(ApprovalScopeContractSchema.safeParse({ ...base, capabilities: [...base.capabilities, 'native-publish'] }).success, false);
+  assert.equal(ApprovalScopeContractSchema.safeParse({ ...native, nativePublish: false }).success, false);
+});
 
 // ---------------------------------------------------------------------------
 // FW-CANON-JSON-v1 Canonicalizer & Digest Helpers (Contract Design Verifier)

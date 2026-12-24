@@ -505,6 +505,7 @@ test('pdfExportPreset policy rejects unapproved presets and CLI creates zero dir
     operationId: 'op-cli-neg',
     operation: 'native-publish',
     sourceDocxSha256: docxSha,
+    sourceIdmlSha256: docxSha,
     templateInddSha256: null,
     documentFingerprint: 'fp-cli-test',
     targetStoryId: '401',
@@ -771,12 +772,14 @@ test('Integrated HTTP admit (IDML) + distinct DOCX + durable verifier + lifecycl
       operationId: opId,
       operation: 'native-publish',
       sourceDocxSha256: docxSha,
+      sourceIdmlSha256: file.sha256,
       templateInddSha256: null,
       documentFingerprint: report.documentFingerprint,
       targetStoryId: activeStory.storyId,
       expectedVersion: confirmedPlan.version,
       planVersion: confirmedPlan.version,
       outputScope,
+      pdfExportPreset: '[High Quality Print]',
       approvedAt: new Date(ts - 1_000).toISOString(),
       expiresAt: new Date(ts + 10 * 60_000).toISOString(),
     };
@@ -785,6 +788,30 @@ test('Integrated HTTP admit (IDML) + distinct DOCX + durable verifier + lifecycl
       signature: createHmac('sha256', APPROVAL_KEY).update(canonicalizeUtf8NfcJson(scope)).digest('hex'),
     };
   };
+  const syntheticNativeClaimVerifier = (binding: AdmissionClaimBinding, context: Parameters<typeof verifier>[1]) => {
+    const scope = binding.nativePublishScope;
+    if (
+      binding.jobId !== context.jobId || binding.actorId !== context.actorId ||
+      binding.operationId !== context.operationId || binding.sourceDocxSha256 !== context.sourceDocxSha256 ||
+      binding.documentFingerprint !== context.documentFingerprint || binding.targetStoryId !== context.targetStoryId ||
+      binding.expectedVersion !== context.expectedVersion || binding.planVersion !== context.planVersion ||
+      binding.outputScope !== context.outputScope || !scope ||
+      scope.sourceDocxSha256 !== context.sourceDocxSha256 ||
+      scope.composedIdmlSha256 !== context.composedIdmlSha256 ||
+      scope.runId !== path.basename(context.outputScope) ||
+      scope.pdfExportPreset !== '[High Quality Print]'
+    ) throw new Error('SYNTHETIC_NATIVE_CLAIM_SCOPE_MISMATCH');
+  };
+  const withSyntheticNativeScope = (claim: AdmissionClaimBinding): AdmissionClaimBinding => ({
+    ...claim,
+    nativePublishScope: {
+      compositionId: `synthetic-${claim.jobId}`,
+      sourceDocxSha256: docxSha,
+      composedIdmlSha256: undefined as unknown as string,
+      runId: path.basename(claim.outputScope),
+      pdfExportPreset: '[High Quality Print]',
+    },
+  });
 
   // --- Scenario 1: Happy path (distinct DOCX + IDML HTTP admit -> queued -> running -> succeeded) ---
   const happy = await admitViaHttp('op-pr91-happy', 'idem-pr91-happy');
@@ -876,14 +903,14 @@ test('Integrated HTTP admit (IDML) + distinct DOCX + durable verifier + lifecycl
     currentPlanVersion: confirmedPlan.version,
     approvedOperationId: happy.operation.operationId,
     approval: makeSigningApproval(happy.job.jobId, happy.claim.actorId, happy.operation.operationId, happyOutputDir),
-    admissionClaim: happyClaim,
+    admissionClaim: withSyntheticNativeScope(happyClaim),
     options: {
       workspaceRoot: root,
       authorizedOutputRoot: happyOutputRoot,
       outputDir: happyOutputDir,
       runId: happyRunId,
       runner: mappedRunner,
-      admissionClaimVerifier: verifier,
+      admissionClaimVerifier: syntheticNativeClaimVerifier,
       jobLifecycleHooks: createDurableJobLifecycleHooks(jobStore),
     },
   });
@@ -931,14 +958,14 @@ test('Integrated HTTP admit (IDML) + distinct DOCX + durable verifier + lifecycl
         currentPlanVersion: confirmedPlan.version,
         approvedOperationId: failing.operation.operationId,
         approval: makeSigningApproval(failing.job.jobId, failing.claim.actorId, failing.operation.operationId, failOutputDir),
-        admissionClaim: failClaim,
+        admissionClaim: withSyntheticNativeScope(failClaim),
         options: {
           workspaceRoot: root,
           authorizedOutputRoot: happyOutputRoot,
           outputDir: failOutputDir,
           runId: failRunId,
           runner: failingRunner,
-          admissionClaimVerifier: verifier,
+          admissionClaimVerifier: syntheticNativeClaimVerifier,
           jobLifecycleHooks: createDurableJobLifecycleHooks(jobStore),
         },
       }),

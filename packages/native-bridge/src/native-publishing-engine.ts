@@ -99,11 +99,20 @@ export interface AdmissionClaimBinding {
   readonly sourceSha256: string;
   /** Optional explicit DOCX manuscript SHA-256 when bound at admission time. */
   readonly sourceDocxSha256?: string;
+  /** Optional composed IDML derivative SHA-256; distinct from the base sourceSha256. */
+  readonly composedIdmlSha256?: string | null;
   readonly documentFingerprint: string;
   readonly targetStoryId: string;
   readonly expectedVersion: number;
   readonly planVersion: number;
   readonly outputScope: string;
+  readonly nativePublishScope?: {
+    readonly compositionId: string;
+    readonly sourceDocxSha256: string;
+    readonly composedIdmlSha256: string;
+    readonly runId: string;
+    readonly pdfExportPreset: string;
+  };
   readonly state: 'job_admitted';
 }
 
@@ -257,6 +266,7 @@ export interface NativePublishingApproval {
   readonly operationId: string;
   readonly operation: string;
   readonly sourceDocxSha256: string;
+  readonly sourceIdmlSha256: string;
   readonly templateInddSha256: string | null;
   readonly composedIdmlSha256?: string | null;
   readonly documentFingerprint: string;
@@ -277,6 +287,7 @@ function approvalScope(approval: Omit<NativePublishingApproval, 'signature'>): s
     operationId: approval.operationId,
     operation: approval.operation,
     sourceDocxSha256: approval.sourceDocxSha256,
+    ...(approval.sourceIdmlSha256 !== undefined ? { sourceIdmlSha256: approval.sourceIdmlSha256 } : {}),
     templateInddSha256: approval.templateInddSha256,
     ...(approval.composedIdmlSha256 !== undefined ? { composedIdmlSha256: approval.composedIdmlSha256 } : {}),
     documentFingerprint: approval.documentFingerprint,
@@ -288,6 +299,17 @@ function approvalScope(approval: Omit<NativePublishingApproval, 'signature'>): s
     approvedAt: approval.approvedAt,
     expiresAt: approval.expiresAt,
   });
+}
+
+export function signNativePublishingApproval(
+  approval: Omit<NativePublishingApproval, 'signature'>,
+  key: string,
+): NativePublishingApproval {
+  if (Buffer.byteLength(key, 'utf8') < 32) throw new Error('APPROVAL_HMAC_KEY_TOO_SHORT');
+  return {
+    ...approval,
+    signature: createHmac('sha256', key).update(approvalScope(approval)).digest('hex'),
+  };
 }
 
 function verifyNativePublishingApproval(
@@ -309,6 +331,8 @@ function verifyNativePublishingApproval(
     approval.operationId !== request.approvedOperationId ||
     approval.operation !== 'native-publish' ||
     approval.sourceDocxSha256 !== sourceDocxSha256 ||
+    !/^[a-f0-9]{64}$/i.test(approval.sourceIdmlSha256) ||
+    (request.admissionClaim !== undefined && approval.sourceIdmlSha256 !== request.admissionClaim.sourceSha256) ||
     approval.templateInddSha256 !== templateInddSha256 ||
     (approval.composedIdmlSha256 ?? null) !== composedIdmlSha256 ||
     approval.documentFingerprint !== fingerprint ||
@@ -351,6 +375,7 @@ async function verifyAdmissionClaimBinding(
   binding: AdmissionClaimBinding | undefined,
   verifier: AdmissionClaimVerifier | undefined,
   context: AdmissionClaimVerificationContext,
+  approval: NativePublishingApproval,
 ): Promise<void> {
   if (!binding || !verifier) {
     throw new Error(
@@ -376,7 +401,7 @@ async function verifyAdmissionClaimBinding(
     !binding.sourceSha256 ||
     (context.composedIdmlSha256 !== undefined &&
       context.composedIdmlSha256 !== null &&
-      binding.sourceSha256 !== context.composedIdmlSha256) ||
+      binding.composedIdmlSha256 !== context.composedIdmlSha256) ||
     (binding.sourceDocxSha256 !== undefined && binding.sourceDocxSha256 !== context.sourceDocxSha256) ||
     binding.documentFingerprint !== context.documentFingerprint ||
     binding.targetStoryId !== context.targetStoryId ||
@@ -385,6 +410,20 @@ async function verifyAdmissionClaimBinding(
     binding.outputScope !== context.outputScope
   ) {
     throw new Error('ERR_ADMISSION_CLAIM_MISMATCH: admission claim binding does not match invocation scope');
+  }
+  if (approval.operation === 'native-publish') {
+    const nativeScope = binding.nativePublishScope;
+    if (
+      !nativeScope ||
+      nativeScope.sourceDocxSha256 !== context.sourceDocxSha256 ||
+      nativeScope.composedIdmlSha256 !== context.composedIdmlSha256 ||
+      nativeScope.runId !== path.basename(context.outputScope) ||
+      nativeScope.pdfExportPreset !== approval.pdfExportPreset
+    ) {
+      throw new Error('ERR_ADMISSION_CLAIM_MISMATCH: native publishing scope does not match signed invocation');
+    }
+  } else if (binding.nativePublishScope !== undefined) {
+    throw new Error('ERR_ADMISSION_CLAIM_MISMATCH: unexpected native publishing scope');
   }
   await verifier(binding, context);
 }
@@ -1132,7 +1171,7 @@ export async function executeNativePublishingPipeline(
     expectedVersion: request.expectedVersion,
     planVersion: request.currentPlanVersion,
     outputScope: expectedOutputScope,
-  });
+  }, request.approval);
 
   // R07: Refuse execution before creating directories, claiming invocation, or dispatching
   // to the host when mandatory durable job lifecycle hooks are absent or incomplete.

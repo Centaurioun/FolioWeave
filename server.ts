@@ -18,6 +18,7 @@ import {
   IssuePlanArticleItemSchema,
   IssueSectionConstraintSchema,
   IssueCompositionRequestSchema,
+  type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
   SCHEMA_VERSION,
   validateStoryTarget,
@@ -36,6 +37,8 @@ import {
   getAIProviderStatus,
   suggestArticleArchetypeWithGemini,
 } from './packages/ai-provider/src/index.ts';
+import { signNativePublishingApproval, type NativePublishingApproval } from './packages/native-bridge/src/native-publishing-engine.ts';
+import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
 import {
   buildNonIdmlZipBuffer,
   buildSampleSourceProofPdfBuffer,
@@ -111,6 +114,7 @@ export interface AppServerOptions {
   artifactStore?: LocalArtifactStore;
   jobStore?: NativeJobStore;
   pairingSecret?: string;
+  approvalHmacKey?: string;
   materializationWorkspace?: string;
   dataRoot?: string;
   readinessSnapshotLookup?: typeof projectRepository.getWorkspaceSnapshot;
@@ -125,6 +129,12 @@ export interface AppServerOptions {
 
 function getDefaultDataRoot(): string {
   return path.resolve(process.env.FOLIOWEAVE_DATA_DIR || path.join(os.homedir(), '.local', 'share', 'folioweave'));
+}
+
+const LOCAL_SERVER_HOST = '127.0.0.1' as const;
+
+export function listenLocalOnly(app: express.Express, port: number, callback?: () => void) {
+  return app.listen(port, LOCAL_SERVER_HOST, callback);
 }
 
 const mutatingOperationCapabilities: Partial<Record<EditOperation['operation'], string>> = {
@@ -257,6 +267,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const storyFlowReviewService = new StoryFlowReviewService(repository);
   const aiConsentGrants = new AIConsentGrants(options.now);
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
+  const approvalHmacKey = await loadNativeApprovalKey({ envKey: options.approvalHmacKey, dataRoot });
   await repository.ensureInitialized();
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...(options.now ? { now: options.now } : {}),
@@ -1244,12 +1255,47 @@ export async function createAppServer(options: AppServerOptions = {}) {
     return created;
   };
 
+  const resolveNativePublishingScope = async (compositionId: unknown, operationValue: unknown, runId: unknown) => {
+    if (typeof compositionId !== 'string') throw new Error('NATIVE_PUBLISH_COMPOSITION_REQUIRED');
+    if (typeof runId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId)) throw new Error('NATIVE_PUBLISH_RUN_ID_INVALID');
+    const candidate = repository.getIssueComposition(compositionId);
+    if (!isIssueCompositionRecordComplete(candidate)) throw new Error('NATIVE_PUBLISH_COMPOSITION_NOT_COMPLETE');
+    const operation = EditOperationSchema.parse(operationValue);
+    const article = candidate.articles.find((item) => item.articleId === operation.sourceArticleId);
+    const sourceLayout = repository.getFile(candidate.idmlSourceFileId);
+    const plan = repository.getIssuePlan(candidate.planId);
+    if (!article || !operation.target.storyId || article.targetStoryId !== operation.target.storyId ||
+        repository.getArticle(article.articleId)?.sourceFileId !== article.docxFileId ||
+        repository.getFile(article.docxFileId)?.sha256 !== article.docxSha256 ||
+        !sourceLayout || sourceLayout.sha256 !== candidate.idmlSourceSha256 ||
+        !plan || plan.version !== candidate.planVersion || candidate.lifecycleStatus !== 'completed') {
+      throw new Error('NATIVE_PUBLISH_COMPOSITION_IDENTITY_MISMATCH');
+    }
+    const derivative = await artifactStore.get(candidate.derivativeArtifactId!);
+    const derivativeBytes = await artifactStore.read(candidate.derivativeArtifactId!);
+    if (!derivative || derivative.sha256 !== candidate.derivativeSha256 || !derivativeBytes ||
+        crypto.createHash('sha256').update(derivativeBytes).digest('hex') !== candidate.derivativeSha256) {
+      throw new Error('NATIVE_PUBLISH_COMPOSED_IDML_INTEGRITY_FAILURE');
+    }
+    return {
+      nativeCompositionId: candidate.compositionId,
+      nativeSourceDocxSha256: article.docxSha256,
+      nativeComposedIdmlSha256: candidate.derivativeSha256!,
+      nativeRunId: runId,
+      nativePdfExportPreset: '[High Quality Print]',
+      nativeComposition: candidate,
+      nativeStoryId: article.targetStoryId,
+    };
+  };
+
   const buildApprovalScope = (
     fileId: string,
     planId: string,
     expectedVersion: number,
     effectiveOperation: ReturnType<typeof EditOperationSchema.parse>,
     admissionBinding?: { sourceArtifactId: string },
+    nativePublish = false,
+    nativeScope?: Awaited<ReturnType<typeof resolveNativePublishingScope>>,
   ): {
     scope: ApprovalScope;
     report: NonNullable<ReturnType<typeof repository.getIdmlReport>>;
@@ -1310,7 +1356,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
         operationDigest,
         planId: plan.planId,
         planVersion: plan.version,
-        capabilities: [capability],
+        capabilities: [...(nativePublish ? [capability, 'native-publish'] : [capability])],
+        ...(nativePublish ? { nativePublish: true } : {}),
+        ...(nativePublish && nativeScope ? {
+          nativeCompositionId: nativeScope.nativeCompositionId,
+          nativeSourceDocxSha256: nativeScope.nativeSourceDocxSha256,
+          nativeComposedIdmlSha256: nativeScope.nativeComposedIdmlSha256,
+          nativeRunId: nativeScope.nativeRunId,
+          nativePdfExportPreset: nativeScope.nativePdfExportPreset,
+        } : {}),
         ...(admissionBinding ? { sourceArtifactId: admissionBinding.sourceArtifactId, resolvedTargetDigest } : {}),
       },
     };
@@ -1324,7 +1378,10 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', nativeMutationEnabled: false });
     try {
-      const { fileId, operation, planId, expectedVersion, expiresInSeconds } = req.body ?? {};
+      const { fileId, operation, planId, expectedVersion, expiresInSeconds, nativePublish, compositionId, idempotencyKey } = req.body ?? {};
+      if (nativePublish !== undefined && typeof nativePublish !== 'boolean') {
+        return res.status(400).json({ error: 'INVALID_NATIVE_PUBLISH_SCOPE' });
+      }
       const parsedOperation = EditOperationSchema.parse(operation);
       if (!isMutatingOperation(parsedOperation.operation)) {
         return res.status(400).json({ error: 'READ_ONLY_OPERATION_DOES_NOT_NEED_APPROVAL' });
@@ -1338,12 +1395,22 @@ export async function createAppServer(options: AppServerOptions = {}) {
       }
       const sourceArtifact = await ensureSourceArtifactForFile(targetFile);
       const effectiveOperation = { ...parsedOperation, requiresApproval: true };
+      const nativeScope = nativePublish === true
+        ? await resolveNativePublishingScope(compositionId, effectiveOperation, idempotencyKey)
+        : undefined;
+      if (nativeScope && (nativeScope.nativeComposition.projectId !== targetFile.projectId ||
+          nativeScope.nativeComposition.planId !== planId || nativeScope.nativeComposition.planVersion !== expectedVersion ||
+          nativeScope.nativeComposition.idmlSourceFileId !== String(fileId || '') || nativeScope.nativeStoryId !== effectiveOperation.target.storyId)) {
+        throw new Error('NATIVE_PUBLISH_COMPOSITION_SCOPE_MISMATCH');
+      }
       const { scope, report } = buildApprovalScope(
         String(fileId || ''),
         planId,
         expectedVersion,
         effectiveOperation,
         { sourceArtifactId: sourceArtifact.artifactId },
+        nativePublish === true,
+        nativeScope,
       );
       const snapshot = repository.getWorkspaceSnapshot(targetFile.projectId);
       const semanticContext = getOperationContext(
@@ -1395,7 +1462,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   // Semantic preflight and approval verification are read-only; no route in G0-POLICY performs native writes.
   app.post('/api/operations/validate', async (req, res) => {
     try {
-      const { fileId, operation, planId, expectedVersion, approvalId } = req.body ?? {};
+      const { fileId, operation, planId, expectedVersion, approvalId, nativePublish, compositionId, idempotencyKey } = req.body ?? {};
       const file = repository.getFile(String(fileId || ''));
       const report = repository.getIdmlReport(String(fileId || ''));
       if (!file || file.kind !== 'idml' || !report) {
@@ -1433,7 +1500,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
         const admissionBinding = storedApproval?.scope.sourceArtifactId !== undefined
           ? { sourceArtifactId: storedApproval.scope.sourceArtifactId }
           : undefined;
-        const { scope } = buildApprovalScope(file.fileId, planId, expectedVersion, approvalOperation, admissionBinding);
+        const nativeScope = nativePublish === true
+          ? await resolveNativePublishingScope(compositionId, approvalOperation, idempotencyKey)
+          : undefined;
+        if (nativeScope && (nativeScope.nativeComposition.projectId !== file.projectId ||
+            nativeScope.nativeComposition.planId !== planId || nativeScope.nativeComposition.planVersion !== expectedVersion ||
+            nativeScope.nativeComposition.idmlSourceFileId !== file.fileId || nativeScope.nativeStoryId !== approvalOperation.target.storyId)) {
+          throw new Error('NATIVE_PUBLISH_COMPOSITION_SCOPE_MISMATCH');
+        }
+        const { scope } = buildApprovalScope(file.fileId, planId, expectedVersion, approvalOperation, admissionBinding, nativePublish === true, nativeScope);
         const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
         const approvalVerified = identity
           ? await approvalStore.verify(approvalId, scope, identity.actorId)
@@ -1479,6 +1554,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return res.status(400).json({ error: 'ERR_SCHEMA_FIELD_VIOLATION', code: 'ERR_SCHEMA_FIELD_VIOLATION', ...disabled });
     }
     const record = body as Record<string, unknown>;
+    if (record.nativePublish !== undefined && typeof record.nativePublish !== 'boolean') {
+      return res.status(400).json({ error: 'INVALID_NATIVE_PUBLISH_SCOPE', ...disabled });
+    }
     if (Object.hasOwn(record, 'actorId')) {
       return res.status(403).json({ error: 'ERR_UNAUTHENTICATED_OR_ACTOR_OVERRIDE', code: 'ERR_UNAUTHENTICATED_OR_ACTOR_OVERRIDE', ...disabled });
     }
@@ -1507,6 +1585,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
       'documentFingerprint',
       'hostObservation',
       'allowSyntheticHostClaimPromotion',
+      'nativePublish',
+      'compositionId',
     ]);
     for (const key of Object.keys(record)) {
       if (!allowedAdmissionBodyKeys.has(key)) {
@@ -1526,6 +1606,16 @@ export async function createAppServer(options: AppServerOptions = {}) {
         ? record.projectId
         : (resolvedFile?.projectId ?? '');
       const rawBodyJson = (req as express.Request & { rawBodyText?: string }).rawBodyText;
+      let nativeScope: Awaited<ReturnType<typeof resolveNativePublishingScope>> | undefined;
+      if (record.nativePublish === true) {
+        if (!approvalHmacKey) throw new Error('NATIVE_APPROVAL_ISSUANCE_DISABLED_KEY_NOT_CONFIGURED');
+        nativeScope = await resolveNativePublishingScope(record.compositionId, record.operation, record.idempotencyKey);
+        const candidate = nativeScope.nativeComposition;
+        if (candidate.projectId !== projectId || candidate.planId !== record.planId || candidate.planVersion !== record.expectedVersion ||
+            candidate.idmlSourceFileId !== fileId || candidate.idmlSourceSha256 !== resolvedFile?.sha256) {
+          throw new Error('NATIVE_PUBLISH_COMPOSITION_IDENTITY_MISMATCH');
+        }
+      }
 
       const result = await admitApprovedNativeOperation({
         claimJournal,
@@ -1553,6 +1643,14 @@ export async function createAppServer(options: AppServerOptions = {}) {
         expectedDocumentFingerprint: record.documentFingerprint,
         hostObservation: record.hostObservation,
         allowSyntheticHostClaimPromotion: record.allowSyntheticHostClaimPromotion,
+        nativePublish: record.nativePublish === true,
+        ...(nativeScope ? { nativePublishScope: {
+          compositionId: nativeScope.nativeCompositionId,
+          sourceDocxSha256: nativeScope.nativeSourceDocxSha256,
+          composedIdmlSha256: nativeScope.nativeComposedIdmlSha256,
+          runId: nativeScope.nativeRunId,
+          pdfExportPreset: nativeScope.nativePdfExportPreset,
+        } } : {}),
         now: options.now,
         resolveCurrentState: async () => {
           const file = repository.getFile(fileId);
@@ -1597,12 +1695,83 @@ export async function createAppServer(options: AppServerOptions = {}) {
         });
       }
 
+      let nativePublishingApproval: NativePublishingApproval | undefined;
+      let nativeAdmissionClaim;
+      if (record.nativePublish === true && result.job && result.claim && nativeScope) {
+        const approval = await approvalStore.get(result.claim.approvalId);
+        const operation = EditOperationSchema.parse(record.operation);
+        const operationDigest = digestOperation(record.operation);
+        if (!approval || approval.consumedAt === null || approval.revokedAt !== null || approval.actorId !== identity.actorId ||
+            approval.scope.nativePublish !== true || !approval.scope.capabilities.includes('native-publish') ||
+            approval.scope.operationDigest !== result.claim.operationDigest || result.claim.operationDigest !== operationDigest ||
+            approval.scope.documentId !== nativeScope.nativeComposition.idmlSourceFileId ||
+            approval.scope.sourceSha256 !== nativeScope.nativeComposition.idmlSourceSha256 ||
+            approval.scope.planId !== nativeScope.nativeComposition.planId || approval.scope.planVersion !== nativeScope.nativeComposition.planVersion ||
+            approval.scope.nativeCompositionId !== nativeScope.nativeCompositionId ||
+            approval.scope.nativeSourceDocxSha256 !== nativeScope.nativeSourceDocxSha256 ||
+            approval.scope.nativeComposedIdmlSha256 !== nativeScope.nativeComposedIdmlSha256 ||
+            approval.scope.nativeRunId !== nativeScope.nativeRunId ||
+            approval.scope.nativePdfExportPreset !== nativeScope.nativePdfExportPreset ||
+            result.claim.projectId !== nativeScope.nativeComposition.projectId || result.claim.actorId !== identity.actorId) {
+          throw new Error('NATIVE_PUBLISH_CONSUMED_APPROVAL_SCOPE_MISMATCH');
+        }
+        const runId = nativeScope.nativeRunId;
+        const outputScope = path.resolve(process.cwd(), '.local', 'artifacts', 'publishing', runId);
+        nativeAdmissionClaim = {
+          claimId: result.claim.claimId,
+          jobId: result.claim.jobId,
+          approvalId: result.claim.approvalId,
+          actorId: result.claim.actorId,
+          operationId: operation.operationId,
+          requestDigest: result.claim.requestDigest,
+          bindingDigest: result.claim.bindingDigest,
+          operationDigest: result.claim.operationDigest,
+          resolvedTargetDigest: result.claim.resolvedTargetDigest,
+          sourceArtifactId: result.claim.sourceArtifactId,
+          sourceSha256: nativeScope.nativeComposition.idmlSourceSha256,
+          sourceDocxSha256: nativeScope.nativeSourceDocxSha256,
+          composedIdmlSha256: nativeScope.nativeComposedIdmlSha256,
+          documentFingerprint: approval.scope.documentFingerprint,
+          targetStoryId: operation.target.storyId!,
+          expectedVersion: nativeScope.nativeComposition.planVersion,
+          planVersion: nativeScope.nativeComposition.planVersion,
+          outputScope,
+          nativePublishScope: {
+            compositionId: nativeScope.nativeCompositionId,
+            sourceDocxSha256: nativeScope.nativeSourceDocxSha256,
+            composedIdmlSha256: nativeScope.nativeComposedIdmlSha256,
+            runId: nativeScope.nativeRunId,
+            pdfExportPreset: nativeScope.nativePdfExportPreset,
+          },
+          state: 'job_admitted' as const,
+        };
+        nativePublishingApproval = signNativePublishingApproval({
+          jobId: result.job.jobId,
+          actorId: identity.actorId,
+          operationId: operation.operationId,
+          operation: 'native-publish',
+          sourceDocxSha256: nativeScope.nativeSourceDocxSha256,
+          sourceIdmlSha256: nativeScope.nativeComposition.idmlSourceSha256,
+          templateInddSha256: null,
+          composedIdmlSha256: nativeScope.nativeComposedIdmlSha256,
+          documentFingerprint: approval.scope.documentFingerprint,
+          targetStoryId: operation.target.storyId!,
+          expectedVersion: nativeScope.nativeComposition.planVersion,
+          planVersion: nativeScope.nativeComposition.planVersion,
+          outputScope,
+          pdfExportPreset: nativeScope.nativePdfExportPreset,
+          approvedAt: approval.createdAt,
+          expiresAt: approval.expiresAt,
+        }, approvalHmacKey!);
+      }
+
       return res.status(result.outcome === 'admitted' ? 201 : 200).json({
         status: result.outcome,
         jobId: result.job?.jobId,
         job: result.job,
         claim: result.claim,
         digests: result.digests,
+        ...(nativePublishingApproval ? { nativePublishingApproval, nativeAdmissionClaim } : {}),
         ...disabled,
       });
     } catch (err) {
@@ -1833,6 +2002,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
 async function startServer() {
   const dataRoot = getDefaultDataRoot();
+  const approvalKey = await loadNativeApprovalKey({ dataRoot });
+  if (approvalKey) process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
   try {
     const app = await createAppServer({ dataRoot });
@@ -1852,7 +2023,7 @@ async function startServer() {
       });
     }
 
-    const listener = app.listen(port, '127.0.0.1', () => {
+    const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
     const shutdown = (signal: NodeJS.Signals) => {
@@ -1873,6 +2044,8 @@ async function startServer() {
     throw error;
   }
 }
+
+export { initializeNativeApprovalKey };
 
 // Only start HTTP listener when executed as entry point
 const isMain =

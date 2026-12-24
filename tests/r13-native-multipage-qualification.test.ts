@@ -62,7 +62,7 @@ import { ProjectRepository } from '../src/server/repository.ts';
 import {
   DEFAULT_COMPOSED_STYLE_METRICS,
   PILOT_REQUIRED_INDESIGN_HOST_IDENTITY,
-  runNativePublishingCli,
+  runNativePublishingCli as runNativePublishingCliImpl,
 } from '../tools/native-inspector/run-native-publishing-engine.ts';
 import {
   createMockExtendScriptHost,
@@ -71,6 +71,51 @@ import {
 
 const PAIRING_SECRET = 'r13-qual-synthetic-pairing-secret-0123456789abcdef';
 const APPROVAL_KEY = 'r13-qual-synthetic-approval-hmac-key';
+
+// This suite drives only the mock ExtendScript VM. Durable native approval
+// issuance and claim verification are independently covered by the server and
+// approval-consumption suites. Keep the synthetic boundary explicit here.
+const verifySyntheticNativeClaim: NonNullable<Parameters<typeof runNativePublishingCliImpl>[1]>['admissionClaimVerifier'] = (binding, context) => {
+  const scope = binding.nativePublishScope;
+  if (
+    binding.state !== 'job_admitted' || binding.jobId !== context.jobId ||
+    binding.actorId !== context.actorId || binding.operationId !== context.operationId ||
+    binding.sourceDocxSha256 !== context.sourceDocxSha256 ||
+    binding.composedIdmlSha256 !== context.composedIdmlSha256 ||
+    binding.documentFingerprint !== context.documentFingerprint ||
+    binding.targetStoryId !== context.targetStoryId ||
+    binding.expectedVersion !== context.expectedVersion || binding.planVersion !== context.planVersion ||
+    binding.outputScope !== context.outputScope || !scope ||
+    scope.sourceDocxSha256 !== context.sourceDocxSha256 ||
+    scope.composedIdmlSha256 !== context.composedIdmlSha256 ||
+    scope.runId !== path.basename(context.outputScope) ||
+    scope.pdfExportPreset !== '[High Quality Print]'
+  ) throw new Error('SYNTHETIC_NATIVE_CLAIM_SCOPE_MISMATCH');
+};
+
+type CliOptions = NonNullable<Parameters<typeof runNativePublishingCliImpl>[1]>;
+const runNativePublishingCli = async (args: string[], options: CliOptions) => {
+  const valueAfter = (flag: string) => {
+    const index = args.indexOf(flag);
+    return index >= 0 ? args[index + 1] : undefined;
+  };
+  let jobLifecycleHooks = options.jobLifecycleHooks;
+  if (!jobLifecycleHooks) {
+    const jobsDir = valueAfter('--jobs-dir') ?? (valueAfter('--data-root')
+      ? path.join(valueAfter('--data-root')!, 'native-jobs-v1')
+      : undefined);
+    if (jobsDir) {
+      const jobs = new NativeJobStore(jobsDir);
+      await jobs.load();
+      jobLifecycleHooks = createDurableJobLifecycleHooks(jobs);
+    }
+  }
+  return runNativePublishingCliImpl(args, {
+    ...options,
+    admissionClaimVerifier: verifySyntheticNativeClaim,
+    ...(jobLifecycleHooks ? { jobLifecycleHooks } : {}),
+  });
+};
 
 function sha256Hex(buf: Buffer | string): string {
   return createHash('sha256').update(buf).digest('hex');
@@ -213,6 +258,7 @@ function signComposedApproval(params: {
   actorId: string;
   operationId: string;
   sourceDocxSha256: string;
+  sourceIdmlSha256: string;
   composedIdmlSha256: string | null;
   templateInddSha256?: string | null;
   documentFingerprint: string;
@@ -228,6 +274,7 @@ function signComposedApproval(params: {
     operationId: params.operationId,
     operation: 'native-publish',
     sourceDocxSha256: params.sourceDocxSha256,
+    sourceIdmlSha256: params.sourceIdmlSha256,
     templateInddSha256: params.templateInddSha256 ?? null,
     ...(params.composedIdmlSha256 !== undefined ? { composedIdmlSha256: params.composedIdmlSha256 } : {}),
     documentFingerprint: params.documentFingerprint,
@@ -235,6 +282,7 @@ function signComposedApproval(params: {
     expectedVersion: params.expectedVersion,
     planVersion: params.planVersion,
     outputScope: params.outputScope,
+    pdfExportPreset: '[High Quality Print]',
     approvedAt: new Date(ts - 1_000).toISOString(),
     expiresAt: new Date(ts + 10 * 60_000).toISOString(),
   };
@@ -441,11 +489,19 @@ async function setupR13QualificationHarness(
       sourceArtifactId: claim.sourceArtifactId,
       sourceSha256: job.sourceSha256,
       sourceDocxSha256: docxSha256,
+      composedIdmlSha256,
       documentFingerprint: report.documentFingerprint,
       targetStoryId: targetStory.storyId,
       expectedVersion: confirmedPlan.version,
       planVersion: confirmedPlan.version,
       outputScope,
+      nativePublishScope: {
+        compositionId: `synthetic-${idemKey}`,
+        sourceDocxSha256: docxSha256,
+        composedIdmlSha256,
+        runId: path.basename(outputScope),
+        pdfExportPreset: '[High Quality Print]',
+      },
       state: 'job_admitted',
     };
 
@@ -454,6 +510,7 @@ async function setupR13QualificationHarness(
       actorId: claim.actorId,
       operationId: operation.operationId,
       sourceDocxSha256: docxSha256,
+      sourceIdmlSha256: job.sourceSha256,
       composedIdmlSha256,
       documentFingerprint: report.documentFingerprint,
       targetStoryId: targetStory.storyId,
@@ -693,7 +750,7 @@ test('R13 M5 Test 2: Full 12-step Ruling 13 workflow via HTTP admission -> CLI -
         workspaceRoot: h.workspaceRoot,
         runId,
         runner: spyRunner,
-        admissionClaimVerifier: stores.admissionClaimVerifier,
+        admissionClaimVerifier: verifySyntheticNativeClaim,
         jobLifecycleHooks: stores.jobLifecycleHooks,
         composedVerificationMode: 'synthetic-harness',
         pdfInspector: createCiPopplerEquivalentInspector(),
@@ -1294,7 +1351,7 @@ test('R13 M5 Adversarial: PDF < 2 pages (PDF_INSUFFICIENT_PAGES) and missing PDF
             workspaceRoot: h1.workspaceRoot,
             runId: run1,
             runner: h1.host.runDispatch,
-            admissionClaimVerifier: stores1.admissionClaimVerifier,
+            admissionClaimVerifier: verifySyntheticNativeClaim,
             jobLifecycleHooks: stores1.jobLifecycleHooks,
             composedVerificationMode: 'synthetic-harness',
             pdfInspector: ciInspector,
@@ -1351,7 +1408,7 @@ test('R13 M5 Adversarial: PDF < 2 pages (PDF_INSUFFICIENT_PAGES) and missing PDF
             workspaceRoot: h2.workspaceRoot,
             runId: run2,
             runner: h2.host.runDispatch,
-            admissionClaimVerifier: stores2.admissionClaimVerifier,
+            admissionClaimVerifier: verifySyntheticNativeClaim,
             jobLifecycleHooks: stores2.jobLifecycleHooks,
             composedVerificationMode: 'synthetic-harness',
             pdfInspector: ciInspector,
@@ -1647,7 +1704,7 @@ test('R13 M5 Regression (P3): runNativePublishingCli --composed-idml derives sty
         workspaceRoot: h.workspaceRoot,
         runId,
         runner: h.host.runDispatch,
-        admissionClaimVerifier: stores.admissionClaimVerifier,
+        admissionClaimVerifier: verifySyntheticNativeClaim,
         jobLifecycleHooks: stores.jobLifecycleHooks,
         composedVerificationMode: 'synthetic-harness',
         pdfInspector: createCiPopplerEquivalentInspector(),
@@ -2209,7 +2266,7 @@ test('R15 Case 1: forged custom inspector or untrusted popplerSearchDirs claimin
             liveDispatches.push(input.stepName);
             return h.host.runDispatch(input);
           },
-          admissionClaimVerifier: stores.admissionClaimVerifier,
+          admissionClaimVerifier: verifySyntheticNativeClaim,
           jobLifecycleHooks: stores.jobLifecycleHooks,
           pdfInspector: forgedPopplerInspector,
         },
@@ -2489,7 +2546,7 @@ test('R15 Case 3: missing Poppler, disallowed fallback in live-qualification, an
             dispatches.push(input.stepName);
             return h.host.runDispatch(input);
           },
-          admissionClaimVerifier: stores.admissionClaimVerifier,
+          admissionClaimVerifier: verifySyntheticNativeClaim,
           jobLifecycleHooks: stores.jobLifecycleHooks,
           allowDiagnosticFallback: true,
         },
@@ -2668,7 +2725,7 @@ test('R15 Case 5: synthetic-harness mode requires mock runner and completes all 
           runId,
           runner: undefined,
           composedVerificationMode: 'synthetic-harness',
-          admissionClaimVerifier: stores.admissionClaimVerifier,
+          admissionClaimVerifier: verifySyntheticNativeClaim,
           jobLifecycleHooks: stores.jobLifecycleHooks,
         },
       }),
@@ -2696,7 +2753,7 @@ test('R15 Case 5: synthetic-harness mode requires mock runner and completes all 
       composedVerificationMode: 'synthetic-harness',
       popplerSearchDirs: [],
       allowDiagnosticFallback: true,
-      admissionClaimVerifier: stores.admissionClaimVerifier,
+      admissionClaimVerifier: verifySyntheticNativeClaim,
       jobLifecycleHooks: stores.jobLifecycleHooks,
       durableLockOptions: { hostIdentity: PILOT_REQUIRED_INDESIGN_HOST_IDENTITY },
     },
@@ -2739,7 +2796,7 @@ test('R15 Case 5: synthetic-harness mode requires mock runner and completes all 
       runner: h.host.runDispatch,
       composedVerificationMode: 'synthetic-harness',
       pdfInspector: createCiPopplerEquivalentInspector(),
-      admissionClaimVerifier: storesCustom.admissionClaimVerifier,
+      admissionClaimVerifier: verifySyntheticNativeClaim,
       jobLifecycleHooks: storesCustom.jobLifecycleHooks,
       durableLockOptions: { hostIdentity: PILOT_REQUIRED_INDESIGN_HOST_IDENTITY },
     },

@@ -80,6 +80,8 @@ export const ApprovalClaimEventSchema = z.object({
   projectId: z.string().min(1).max(128),
   idempotencyKey: z.string().min(1).max(256),
   requestDigest: z.string().regex(SHA256_HEX),
+  mode: z.enum(['mutate', 'inspect', 'compose-idml']).optional(),
+  nativeAuthorityVersion: z.literal(1).optional(),
   bindingDigest: z.string().regex(SHA256_HEX),
   operationDigest: z.string().regex(SHA256_HEX),
   resolvedTargetDigest: z.string().regex(SHA256_HEX),
@@ -103,6 +105,8 @@ export interface ApprovalClaimRecord {
   projectId: string;
   idempotencyKey: string;
   requestDigest: string;
+  mode?: 'mutate' | 'inspect' | 'compose-idml';
+  nativeAuthorityVersion?: 1;
   bindingDigest: string;
   operationDigest: string;
   resolvedTargetDigest: string;
@@ -166,6 +170,14 @@ export interface AdmitApprovedNativeOperationInput {
   expectedDocumentFingerprint?: unknown;
   hostObservation?: unknown;
   allowSyntheticHostClaimPromotion?: unknown;
+  nativePublish?: boolean;
+  nativePublishScope?: {
+    compositionId: string;
+    sourceDocxSha256: string;
+    composedIdmlSha256: string;
+    runId: string;
+    pdfExportPreset: string;
+  };
   resolveCurrentState: () => Promise<ResolvedAdmissionContext>;
   fault?: (point: AdmissionFaultPoint) => void | Promise<void>;
   now?: () => number;
@@ -728,6 +740,8 @@ export class ApprovalClaimJournal {
     resolvedTargetDigest: string;
     requestDigest: string;
     expectedBindingDigest?: unknown;
+    nativePublish?: boolean;
+    nativePublishScope?: AdmitApprovedNativeOperationInput['nativePublishScope'];
     fault?: (point: AdmissionFaultPoint) => void | Promise<void>;
   }): Promise<AdmitApprovedNativeOperationResult> {
     return this.serialized(async () => {
@@ -903,6 +917,16 @@ export class ApprovalClaimJournal {
             'APPROVAL_TARGET_OR_OPERATION_SCOPE_MISMATCH',
           );
         }
+        if (params.nativePublish === true && (
+          approvalRecord.scope.nativePublish !== true ||
+          approvalRecord.scope.nativeCompositionId !== params.nativePublishScope?.compositionId ||
+          approvalRecord.scope.nativeSourceDocxSha256 !== params.nativePublishScope?.sourceDocxSha256 ||
+          approvalRecord.scope.nativeComposedIdmlSha256 !== params.nativePublishScope?.composedIdmlSha256 ||
+          approvalRecord.scope.nativeRunId !== params.nativePublishScope?.runId ||
+          approvalRecord.scope.nativePdfExportPreset !== params.nativePublishScope?.pdfExportPreset
+        )) {
+          throw new ApprovalAdmissionError('ERR_TARGET_BINDING_OR_RESOLUTION_FAILED', 422, 'NATIVE_PUBLISH_SCOPE_MISMATCH');
+        }
 
         const bindingDigest = sha256Utf8NfcJson(
           buildAdmissionBindingDigestPayload({
@@ -944,6 +968,14 @@ export class ApprovalClaimJournal {
           capabilities: [...params.capabilities],
           sourceArtifactId: params.sourceArtifactId,
           resolvedTargetDigest: params.resolvedTargetDigest,
+          ...(params.nativePublish === true && params.nativePublishScope ? {
+            nativePublish: true,
+            nativeCompositionId: params.nativePublishScope.compositionId,
+            nativeSourceDocxSha256: params.nativePublishScope.sourceDocxSha256,
+            nativeComposedIdmlSha256: params.nativePublishScope.composedIdmlSha256,
+            nativeRunId: params.nativePublishScope.runId,
+            nativePdfExportPreset: params.nativePublishScope.pdfExportPreset,
+          } : {}),
         };
 
         await params.fault?.('before-claim-intent');
@@ -956,6 +988,8 @@ export class ApprovalClaimJournal {
           projectId: params.projectId,
           idempotencyKey: params.idempotencyKey,
           requestDigest: params.requestDigest,
+          mode: params.mode,
+          ...(params.nativePublish === true ? { nativeAuthorityVersion: 1 as const } : {}),
           bindingDigest,
           operationDigest: params.operationDigest,
           resolvedTargetDigest: params.resolvedTargetDigest,
@@ -1051,6 +1085,8 @@ export class ApprovalClaimJournal {
       projectId: claim.projectId,
       idempotencyKey: claim.idempotencyKey,
       requestDigest: claim.requestDigest,
+      ...(claim.mode !== undefined ? { mode: claim.mode } : {}),
+      ...(claim.nativeAuthorityVersion !== undefined ? { nativeAuthorityVersion: claim.nativeAuthorityVersion } : {}),
       bindingDigest: claim.bindingDigest,
       operationDigest: claim.operationDigest,
       resolvedTargetDigest: claim.resolvedTargetDigest,
@@ -1074,6 +1110,8 @@ export class ApprovalClaimJournal {
       projectId: input.projectId,
       idempotencyKey: input.idempotencyKey,
       requestDigest: input.requestDigest,
+      ...(input.mode !== undefined ? { mode: input.mode } : {}),
+      ...(input.nativeAuthorityVersion !== undefined ? { nativeAuthorityVersion: input.nativeAuthorityVersion } : {}),
       bindingDigest: input.bindingDigest,
       operationDigest: input.operationDigest,
       resolvedTargetDigest: input.resolvedTargetDigest,
@@ -1166,6 +1204,8 @@ export class ApprovalClaimJournal {
           prior.projectId !== event.projectId ||
           prior.idempotencyKey !== event.idempotencyKey ||
           prior.requestDigest !== event.requestDigest ||
+          prior.mode !== event.mode ||
+          prior.nativeAuthorityVersion !== event.nativeAuthorityVersion ||
           prior.bindingDigest !== event.bindingDigest ||
           prior.operationDigest !== event.operationDigest ||
           prior.resolvedTargetDigest !== event.resolvedTargetDigest ||
@@ -1191,6 +1231,8 @@ export class ApprovalClaimJournal {
       projectId: event.projectId,
       idempotencyKey: event.idempotencyKey,
       requestDigest: event.requestDigest,
+      ...(event.mode !== undefined ? { mode: event.mode } : {}),
+      ...(event.nativeAuthorityVersion !== undefined ? { nativeAuthorityVersion: event.nativeAuthorityVersion } : {}),
       bindingDigest: event.bindingDigest,
       operationDigest: event.operationDigest,
       resolvedTargetDigest: event.resolvedTargetDigest,
@@ -1645,8 +1687,7 @@ export async function admitApprovedNativeOperation(
     );
   }
 
-  const requestDigest = sha256Utf8NfcJson(
-    buildAdmissionRequestDigestPayload({
+  const admissionRequestPayload = buildAdmissionRequestDigestPayload({
       projectId: current.file.projectId,
       mode,
       documentId: current.file.fileId,
@@ -1657,8 +1698,10 @@ export async function admitApprovedNativeOperation(
       operationDigest,
       resolvedTargetDigest,
       approvalId: input.approvalId,
-    }),
-  );
+    });
+  const requestDigest = sha256Utf8NfcJson(input.nativePublishScope
+    ? { admission: admissionRequestPayload, nativePublishScope: input.nativePublishScope }
+    : admissionRequestPayload);
 
   return input.claimJournal.executeFencedAdmission({
     approvalStore: input.approvalStore,
@@ -1674,7 +1717,9 @@ export async function admitApprovedNativeOperation(
     documentFingerprint: current.report.documentFingerprint,
     planId: current.plan.planId,
     planVersion: current.plan.version,
-    capabilities: [capability],
+    capabilities: [...(input.nativePublish === true ? [capability, 'native-publish'] : [capability])],
+    nativePublish: input.nativePublish,
+    nativePublishScope: input.nativePublishScope,
     operationDigest,
     resolvedTargetDigest,
     requestDigest,

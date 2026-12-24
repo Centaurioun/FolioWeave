@@ -30,6 +30,7 @@ interface ApprovalParams {
   operationId: string;
   operation?: string;
   sourceDocxSha256: string;
+  sourceIdmlSha256?: string;
   templateInddSha256?: string | null;
   documentFingerprint: string;
   targetStoryId: string;
@@ -52,12 +53,14 @@ function signApproval(params: ApprovalParams): NativePublishingApproval {
     operationId: params.operationId,
     operation: params.operation ?? 'native-publish',
     sourceDocxSha256: params.sourceDocxSha256,
+    sourceIdmlSha256: params.sourceIdmlSha256 ?? params.sourceDocxSha256,
     templateInddSha256: params.templateInddSha256 ?? null,
     documentFingerprint: params.documentFingerprint,
     targetStoryId: params.targetStoryId,
     expectedVersion: params.expectedVersion,
     planVersion: params.planVersion,
     outputScope: params.outputScope,
+    pdfExportPreset: '[High Quality Print]',
     approvedAt: params.approvedAt ?? new Date(now - 1_000).toISOString(),
     expiresAt: params.expiresAt ?? new Date(now + 10 * 60_000).toISOString(),
   };
@@ -98,6 +101,13 @@ function makeAdmissionClaim(params: {
     expectedVersion: params.expectedVersion,
     planVersion: params.planVersion,
     outputScope: params.outputScope,
+    nativePublishScope: {
+      compositionId: `synthetic-${params.jobId}`,
+      sourceDocxSha256: params.sourceSha256,
+      composedIdmlSha256: undefined as unknown as string,
+      runId: path.basename(params.outputScope),
+      pdfExportPreset: '[High Quality Print]',
+    },
     state: params.state ?? 'job_admitted',
   };
 }

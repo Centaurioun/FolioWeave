@@ -18,6 +18,13 @@ export interface ApprovalScope {
   sourceArtifactId?: string;
   /** Optional admission-time resolved target projection digest (required at atomic admission). */
   resolvedTargetDigest?: string;
+  /** Explicitly records that the paired operator authorized native publishing as part of this operation. */
+  nativePublish?: boolean;
+  nativeCompositionId?: string;
+  nativeSourceDocxSha256?: string;
+  nativeComposedIdmlSha256?: string;
+  nativeRunId?: string;
+  nativePdfExportPreset?: string;
 }
 
 export interface ApprovalRecord {
@@ -54,7 +61,9 @@ const SCOPE_KEYS = [
 const LINEAGE_SCOPE_KEY = 'idmlInddLineageScopeDigest';
 const SOURCE_ARTIFACT_ID_KEY = 'sourceArtifactId';
 const RESOLVED_TARGET_DIGEST_KEY = 'resolvedTargetDigest';
-const OPTIONAL_SCOPE_KEYS = [LINEAGE_SCOPE_KEY, SOURCE_ARTIFACT_ID_KEY, RESOLVED_TARGET_DIGEST_KEY] as const;
+const NATIVE_PUBLISH_SCOPE_KEY = 'nativePublish';
+const NATIVE_SCOPE_KEYS = ['nativeCompositionId', 'nativeSourceDocxSha256', 'nativeComposedIdmlSha256', 'nativeRunId', 'nativePdfExportPreset'] as const;
+const OPTIONAL_SCOPE_KEYS = [LINEAGE_SCOPE_KEY, SOURCE_ARTIFACT_ID_KEY, RESOLVED_TARGET_DIGEST_KEY, NATIVE_PUBLISH_SCOPE_KEY, ...NATIVE_SCOPE_KEYS] as const;
 
 function requireNonEmpty(value: unknown, name: string): asserts value is string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`INVALID_APPROVAL_${name.toUpperCase()}`);
@@ -82,6 +91,7 @@ function validateScope(input: unknown): ApprovalScope {
   const hasLineageDigest = optionalPresent.includes(LINEAGE_SCOPE_KEY);
   const hasSourceArtifactId = optionalPresent.includes(SOURCE_ARTIFACT_ID_KEY);
   const hasResolvedTargetDigest = optionalPresent.includes(RESOLVED_TARGET_DIGEST_KEY);
+  const hasNativePublish = optionalPresent.includes(NATIVE_PUBLISH_SCOPE_KEY);
   exactKeys(value, [...SCOPE_KEYS, ...optionalPresent], 'SCOPE');
   for (const key of ['projectId', 'documentId', 'documentFingerprint', 'planId']) {
     requireNonEmpty(value[key], key);
@@ -105,6 +115,18 @@ function validateScope(input: unknown): ApprovalScope {
   if (hasSourceArtifactId) {
     requireNonEmpty(value[SOURCE_ARTIFACT_ID_KEY], 'source_artifact_id');
   }
+  if (hasNativePublish && value[NATIVE_PUBLISH_SCOPE_KEY] !== true) throw new Error('INVALID_APPROVAL_NATIVE_PUBLISH_SCOPE');
+  if (hasNativePublish) {
+    if (!value.capabilities.includes('native-publish')) throw new Error('INVALID_APPROVAL_NATIVE_PUBLISH_SCOPE');
+    for (const key of ['nativeCompositionId', 'nativeRunId', 'nativePdfExportPreset']) requireNonEmpty(value[key], key);
+    for (const key of ['nativeSourceDocxSha256', 'nativeComposedIdmlSha256']) {
+      if (typeof value[key] !== 'string' || !HEX_SHA256.test(value[key] as string)) throw new Error(`INVALID_APPROVAL_${key.toUpperCase()}`);
+    }
+  } else if (NATIVE_SCOPE_KEYS.some((key) => keys.includes(key))) {
+    throw new Error('INVALID_APPROVAL_NATIVE_PUBLISH_SCOPE');
+  } else if (value.capabilities.includes('native-publish')) {
+    throw new Error('INVALID_APPROVAL_NATIVE_PUBLISH_SCOPE');
+  }
   if (hasResolvedTargetDigest && (typeof value[RESOLVED_TARGET_DIGEST_KEY] !== 'string' || !HEX_SHA256.test(value[RESOLVED_TARGET_DIGEST_KEY] as string))) {
     throw new Error('INVALID_APPROVAL_RESOLVED_TARGET_DIGEST');
   }
@@ -120,6 +142,8 @@ function validateScope(input: unknown): ApprovalScope {
     ...(hasLineageDigest ? { idmlInddLineageScopeDigest: (value[LINEAGE_SCOPE_KEY] as string).toLowerCase() } : {}),
     ...(hasSourceArtifactId ? { sourceArtifactId: value[SOURCE_ARTIFACT_ID_KEY] as string } : {}),
     ...(hasResolvedTargetDigest ? { resolvedTargetDigest: (value[RESOLVED_TARGET_DIGEST_KEY] as string).toLowerCase() } : {}),
+    ...(hasNativePublish ? { nativePublish: true } : {}),
+    ...(hasNativePublish ? Object.fromEntries(NATIVE_SCOPE_KEYS.map((key) => [key, value[key]])) : {}),
   };
 }
 
@@ -160,7 +184,13 @@ function sameScope(a: ApprovalScope, b: ApprovalScope): boolean {
     a.capabilities.every((capability, index) => capability === b.capabilities[index]) &&
     a.idmlInddLineageScopeDigest === b.idmlInddLineageScopeDigest &&
     a.sourceArtifactId === b.sourceArtifactId &&
-    a.resolvedTargetDigest === b.resolvedTargetDigest;
+    a.resolvedTargetDigest === b.resolvedTargetDigest &&
+    a.nativePublish === b.nativePublish &&
+    a.nativeCompositionId === b.nativeCompositionId &&
+    a.nativeSourceDocxSha256 === b.nativeSourceDocxSha256 &&
+    a.nativeComposedIdmlSha256 === b.nativeComposedIdmlSha256 &&
+    a.nativeRunId === b.nativeRunId &&
+    a.nativePdfExportPreset === b.nativePdfExportPreset;
 }
 
 type PersistenceHook = (commitSnapshot: () => Promise<void>) => Promise<void>;
