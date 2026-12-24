@@ -60,3 +60,51 @@ for (const phase of ['before', 'after'] as const) {
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 }
+
+for (const fault of ['write', 'sync', 'substitute', 'stat'] as const) {
+  test('guard initialization failure: ' + fault, async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'fw-r60-guard-'));
+    const lock = path.join(dir, 'host.lock');
+    const guard = lock + '.mutation-guard';
+    const moduleUrl = new URL('../packages/native-bridge/src/durable-host-lock.ts', import.meta.url).href;
+    const script = `
+      import fs from 'node:fs/promises';
+      import { syncBuiltinESMExports } from 'node:module';
+      import assert from 'node:assert/strict';
+      const { withHostLockMutationGuard } = await import(${JSON.stringify(moduleUrl)});
+      const originalOpen = fs.open;
+      const fault = ${JSON.stringify(fault)};
+      const guard = ${JSON.stringify(guard)};
+      fs.open = async (...args) => {
+        const handle = await originalOpen(...args);
+        if (args[0] === guard) {
+          const method = fault === 'substitute' || fault === 'write' ? 'writeFile' : fault;
+          handle[method] = async () => {
+            if (fault === 'substitute') {
+              await fs.unlink(guard);
+              await fs.writeFile(guard, 'foreign guard', { mode: 0o600 });
+            }
+            throw Error('injected-' + fault);
+          };
+        }
+        return handle;
+      };
+      syncBuiltinESMExports();
+      let called = false;
+      await assert.rejects(withHostLockMutationGuard(${JSON.stringify(lock)}, async () => { called = true; }),
+        fault === 'substitute' ? /GUARD_CHANGED/ : new RegExp('injected-' + fault));
+      assert.equal(called, false);
+    `;
+    try {
+      const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], { encoding: 'utf8', timeout: 10000 });
+      assert.equal(child.status, 0, child.stderr);
+      const files = await readdir(dir);
+      if (fault === 'stat' || fault === 'substitute') {
+        assert.ok(files.includes('host.lock.mutation-guard'));
+        if (fault === 'substitute') assert.equal(await readFile(guard, 'utf8'), 'foreign guard');
+      } else {
+        assert.deepEqual(files, []);
+      }
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+}
