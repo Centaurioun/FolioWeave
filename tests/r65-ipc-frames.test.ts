@@ -73,3 +73,52 @@ test('RPC transport rejects invalid IDs and closes exactly once', async () => {
     assert.equal(closes, 1);
   } finally { await transport.close(); client.destroy(); }
 });
+
+test('bounds queued frames and rejects unsafe numeric IDs', async () => {
+  const first = await pair();
+  const channel = createReadIpcFrameChannel(first.peer);
+  try {
+    first.client.write(Buffer.concat(Array.from({ length: 17 }, () => frame(Buffer.from('null')))));
+    await once(first.peer, 'close');
+    await assert.rejects(channel.receive());
+  } finally { channel.close(); first.client.destroy(); }
+  const second = await pair();
+  const transport = createReadIpcRpcTransport(createReadIpcFrameChannel(second.peer));
+  try {
+    await transport.start();
+    await assert.rejects(transport.send({ jsonrpc: '2.0', method: 'x', id: Number.MAX_SAFE_INTEGER + 1 }));
+  } finally { await transport.close(); second.client.destroy(); }
+});
+
+test('limits outstanding requests', async () => {
+  const { client, peer } = await pair();
+  const transport = createReadIpcRpcTransport(createReadIpcFrameChannel(peer));
+  try {
+    await transport.start();
+    for (let id = 0; id < 16; id++) await transport.send({ jsonrpc: '2.0', method: 'x', id });
+    await assert.rejects(transport.send({ jsonrpc: '2.0', method: 'x', id: 16 }));
+  } finally { await transport.close(); client.destroy(); }
+});
+
+test('matches responses and preserves bidirectional SDK messages', async () => {
+  const { client, peer } = await pair();
+  const left = createReadIpcRpcTransport(createReadIpcFrameChannel(client));
+  const right = createReadIpcRpcTransport(createReadIpcFrameChannel(peer));
+  let resolveResponse!: () => void;
+  const response = new Promise<void>(resolve => { resolveResponse = resolve; });
+  right.onmessage = message => {
+    if ('method' in message && 'id' in message) {
+      void right.send({ jsonrpc: '2.0', id: message.id, result: { ok: true } });
+    }
+  };
+  left.onmessage = message => {
+    assert.deepEqual(message, { jsonrpc: '2.0', id: 'request', result: { ok: true } });
+    resolveResponse();
+  };
+  try {
+    await left.start();
+    await right.start();
+    await left.send({ jsonrpc: '2.0', method: 'x', id: 'request' });
+    await response;
+  } finally { await left.close(); await right.close(); }
+});
