@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, readFile } from 'node:fs/promises';
+import { lstat, mkdir, open } from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
 
 const KEY_BYTES = 32;
 
@@ -14,10 +15,12 @@ function validateKey(value: string | undefined): string | undefined {
 export async function loadNativeApprovalKey(options: {
   envKey?: string;
   keyFile?: string;
+  dataRoot?: string;
 } = {}): Promise<string | undefined> {
   const envKey = validateKey(options.envKey ?? process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY);
-  const keyFile = options.keyFile ?? process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
-  if (!keyFile) return envKey;
+  const defaultRoot = path.resolve(process.env.FOLIOWEAVE_DATA_DIR || path.join(os.homedir(), '.local', 'share', 'folioweave'));
+  const keyFile = options.keyFile ?? process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE ??
+    path.join(path.resolve(options.dataRoot ?? defaultRoot), 'native-approval-hmac.key');
   const absolute = path.resolve(keyFile);
   const before = await lstat(absolute).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return undefined;
@@ -27,17 +30,29 @@ export async function loadNativeApprovalKey(options: {
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
     throw new Error('APPROVAL_HMAC_KEY_FILE_NOT_PRIVATE_REGULAR');
   }
-  const bytes = await readFile(absolute);
-  const after = await lstat(absolute);
-  if (!after.isFile() || after.isSymbolicLink() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino) {
-    throw new Error('APPROVAL_HMAC_KEY_FILE_CHANGED_DURING_READ');
+  let handle;
+  try {
+    handle = await open(absolute, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.nlink !== 1 || (opened.mode & 0o077) !== 0 ||
+        before.dev !== opened.dev || before.ino !== opened.ino || opened.size > 1024) {
+      throw new Error('APPROVAL_HMAC_KEY_FILE_CHANGED_OR_UNSAFE');
+    }
+    const bytes = await handle.readFile();
+    const current = await handle.stat();
+    if (current.dev !== opened.dev || current.ino !== opened.ino || current.size !== opened.size) {
+      throw new Error('APPROVAL_HMAC_KEY_FILE_CHANGED_DURING_READ');
+    }
+    const fileKey = validateKey(bytes.toString('utf8').trim());
+    if (!fileKey) throw new Error('APPROVAL_HMAC_KEY_FILE_EMPTY');
+    if (envKey && (Buffer.byteLength(envKey) !== Buffer.byteLength(fileKey) ||
+        !crypto.timingSafeEqual(Buffer.from(envKey), Buffer.from(fileKey)))) {
+      throw new Error('APPROVAL_HMAC_KEY_CONFIGURATION_CONFLICT');
+    }
+    return fileKey;
+  } finally {
+    await handle?.close();
   }
-  const fileKey = validateKey(bytes.toString('utf8').trim());
-  if (!fileKey) throw new Error('APPROVAL_HMAC_KEY_FILE_EMPTY');
-  if (envKey && !crypto.timingSafeEqual(Buffer.from(envKey), Buffer.from(fileKey))) {
-    throw new Error('APPROVAL_HMAC_KEY_CONFIGURATION_CONFLICT');
-  }
-  return fileKey;
 }
 
 export async function initializeNativeApprovalKey(dataRoot: string): Promise<string> {

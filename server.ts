@@ -131,6 +131,12 @@ function getDefaultDataRoot(): string {
   return path.resolve(process.env.FOLIOWEAVE_DATA_DIR || path.join(os.homedir(), '.local', 'share', 'folioweave'));
 }
 
+const LOCAL_SERVER_HOST = '127.0.0.1' as const;
+
+export function listenLocalOnly(app: express.Express, port: number, callback?: () => void) {
+  return app.listen(port, LOCAL_SERVER_HOST, callback);
+}
+
 const mutatingOperationCapabilities: Partial<Record<EditOperation['operation'], string>> = {
   replace_story_content: 'replace-story-content',
   assign_article_to_layout: 'assign-article-to-layout',
@@ -261,7 +267,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const storyFlowReviewService = new StoryFlowReviewService(repository);
   const aiConsentGrants = new AIConsentGrants(options.now);
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
-  const approvalHmacKey = await loadNativeApprovalKey({ envKey: options.approvalHmacKey });
+  const approvalHmacKey = await loadNativeApprovalKey({ envKey: options.approvalHmacKey, dataRoot });
   await repository.ensureInitialized();
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...(options.now ? { now: options.now } : {}),
@@ -1934,7 +1940,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
 async function startServer() {
   const dataRoot = getDefaultDataRoot();
-  const approvalKey = await loadNativeApprovalKey();
+  const approvalKey = await loadNativeApprovalKey({ dataRoot });
   if (approvalKey) process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
   try {
@@ -1955,7 +1961,7 @@ async function startServer() {
       });
     }
 
-    const listener = app.listen(port, '127.0.0.1', () => {
+    const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
     const shutdown = (signal: NodeJS.Signals) => {

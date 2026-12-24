@@ -20,7 +20,11 @@ Baseline: `0c5624b855f2c866f77471b10d7b5906c4a083d7` (`42715f2e7d9f39ece913d51f2
 - Critic: `/root/r29_cycle2_critic` (GPT-6 Luna Medium), independent of Builder.
 - Candidate under review: Ruling 29/30 security design and current implementation diff; exact worktree baseline remains `0c5624b855f2c866f77471b10d7b5906c4a083d7`.
 - Review focus: private non-overwriting HMAC key provisioning, key loading/conflict behavior, secret isolation, and exact loopback listener evidence.
-- Disposition: pending Critic response. The pinned `server.ts` source currently shows an explicit `127.0.0.1` listener; Ruling 30's reported `0.0.0.0` finding conflicts with that source and is documented for adjudication.
+- Initial disposition: **needs revision**.
+- Findings: the loader had an `lstat`/path-read race and no size bound; the initializer's file was not the server/CLI default; byte-length mismatch could throw from `timingSafeEqual`. Critic confirmed the pinned source already binds `127.0.0.1`.
+- Builder remediation: key reads now use an `O_NOFOLLOW` descriptor and compare `fstat` identity/mode/size; files over 1 KiB reject; environment/file conflicts fail closed; server and CLI resolve the initializer's deterministic file under the configured data root; a real socket test verifies the production listener helper.
+- Verification: `bun test tests/native-approval-key.test.ts` — 4 passed; `bun run lint` — passed; `git diff --check` — passed.
+- Disposition after remediation: **addressed pending next independent cycle**. Critic identity: `/root/r29_cycle2_critic` (GPT-6 Luna Medium). Candidate before remediation was commit `7773beb`; remediation is in the current working diff.
 
 ## Cycle 3 — authenticated issuance and exact binding
 

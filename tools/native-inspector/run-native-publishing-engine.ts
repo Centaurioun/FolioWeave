@@ -232,8 +232,6 @@ export async function runNativePublishingCli(
   rawArgs: string[],
   options?: RunNativePublishingCliOptions,
 ): Promise<{ runDir: string; receipt: NativePublishingEngineReceipt; manifestPath: string }> {
-  const configuredApprovalKey = await loadNativeApprovalKey();
-  if (configuredApprovalKey) process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = configuredApprovalKey;
   const args = parseArgs(rawArgs);
   if (args.help) {
     process.stdout.write(
@@ -262,6 +260,8 @@ export async function runNativePublishingCli(
     );
     return { runDir: '', receipt: null as any, manifestPath: '' };
   }
+  const configuredApprovalKey = await loadNativeApprovalKey({ dataRoot: args.dataRoot });
+  if (configuredApprovalKey) process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = configuredApprovalKey;
 
   // Validate approval, admission claim, source DOCX, and semantic context BEFORE creating any directory.
   const approval = options?.approval ?? (args.approvalPath
