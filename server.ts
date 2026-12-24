@@ -2,7 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import { lstatSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, lstat, readFile } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
@@ -1493,7 +1493,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
     return { descriptor, scope, operation, native, semanticContext, sourceArtifact, overflowLayout };
   }
   function executionProjection(resolved: Awaited<ReturnType<typeof resolveExecutionDescriptor>>) {
-    return { productionRunId: resolved.descriptor.productionRunId, descriptor: resolved.descriptor, approvalScope: resolved.scope };
+    const root = realpathSync(dataRoot);
+    const stat = statSync(root);
+    const workspaceIdentity = crypto.createHash('sha256').update(JSON.stringify([root, stat.dev, stat.ino])).digest('hex');
+    return { productionRunId: resolved.descriptor.productionRunId, workspaceIdentity,
+      descriptor: resolved.descriptor, approvalScope: resolved.scope };
   }
   registerExecutionAuthorityRoutes(app, {
     authenticate: (req) => hasSameOriginLoopbackRequest(req)
@@ -1526,11 +1530,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
               crypto.createHash('sha256').update(composed).digest('hex') !== native.nativeComposedIdmlSha256) {
             throw new Error('EXECUTION_AUTHORITY_SOURCE_MISMATCH');
           }
+          const workspaceRoot = realpathSync(dataRoot);
           const [docxPath, composedIdmlPath] = await Promise.all([
-            materializeExecutionInput(dataRoot, docx, native.nativeSourceDocxSha256, 'docx'),
-            materializeExecutionInput(dataRoot, composed, native.nativeComposedIdmlSha256, 'idml'),
+            materializeExecutionInput(workspaceRoot, docx, native.nativeSourceDocxSha256, 'docx'),
+            materializeExecutionInput(workspaceRoot, composed, native.nativeComposedIdmlSha256, 'idml'),
           ]);
-          const outputScope = path.resolve(process.cwd(), '.local', 'artifacts', 'publishing', descriptor.productionRunId);
+          const outputScope = path.join(workspaceRoot, '.local', 'artifacts', 'publishing', descriptor.productionRunId);
           const nativeAuthorityContract = {
             contractId: NATIVE_AUTHORITY_CONTRACT_ID,
             contractVersion: NATIVE_AUTHORITY_CONTRACT_VERSION,
@@ -1571,7 +1576,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
             ...(overflowLayout ? { overflowLayout } : {}),
             approval, admissionClaim,
             options: {
-              runId: descriptor.productionRunId, workspaceRoot: process.cwd(), pdfExportPreset: native.nativePdfExportPreset,
+              runId: descriptor.productionRunId, workspaceRoot, pdfExportPreset: native.nativePdfExportPreset,
               admissionClaimVerifier: (claim) => {
                 if (canonicalJson(claim) !== claimJson) throw new Error('EXECUTION_AUTHORITY_CLAIM_MISMATCH');
               },

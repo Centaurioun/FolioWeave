@@ -2,9 +2,6 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto
 import { constants as fsConstants } from 'node:fs';
 import { copyFile, lstat, mkdir, open, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-// A fixed OS location keeps coordinated workers in one lease domain even when
-// their TMPDIR environments differ. Legacy lock locations remain unchanged.
-const COORDINATED_HOST_LOCK_FILE = '/tmp/folioweave-host-lock/native-indesign-host.lock';
 import { performance } from 'node:perf_hooks';
 import {
   NATIVE_AUTHORITY_CONTRACT_ID,
@@ -91,6 +88,10 @@ import {
   placeDocxIntoNativeStory,
   type NativeDocxPlacementReceipt,
 } from './story-placement-service.ts';
+
+// A fixed OS location keeps coordinated workers in one lease domain even when
+// their TMPDIR environments differ. Legacy lock locations remain unchanged.
+const COORDINATED_HOST_LOCK_FILE = '/tmp/folioweave-host-lock/native-indesign-host.lock';
 
 export interface AdmissionClaimBinding {
   readonly claimId: string;
@@ -1366,7 +1367,9 @@ async function executeNativePublishingPipelineInternal(
     approvalSignature: request.approval.signature,
     claimId: request.admissionClaim!.claimId,
   }), 'utf8').digest('hex');
-  await claimDurableNativeInvocation(request.jobId, request.approval.operationId, invocationDigest, Boolean(commitDispatchIntent));
+  // Coordinated executions are uniquely claimed by the transactional authority.
+  // Legacy filesystem claims would strand an operation if retirement wins before intent.
+  if (!commitDispatchIntent) await claimDurableNativeInvocation(request.jobId, request.approval.operationId, invocationDigest);
   await recoveryStore.recordTransition(request.jobId, 'PENDING', {
     runId,
     runDir,
