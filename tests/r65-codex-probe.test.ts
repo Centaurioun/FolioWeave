@@ -33,7 +33,7 @@ function mockChild(mode: string) {
         return reply(m.id,{config:{mcp_servers:servers,secret:'DO_NOT_EMIT'}});
       }
       if (m.method === 'thread/start') return reply(m.id,{thread:{id:'thread-1',ephemeral:true}});
-      if (m.method === 'mcpServerStatus/list') return reply(m.id,{data:[{name:'folio',tools:{system_status:{name:'system_status'}},authStatus:'none'}],nextCursor:null});
+      if (m.method === 'mcpServerStatus/list') return reply(m.id,{data:[{name:'folio',tools:{system_status:{name:'system_status'},list_projects:{name:'list_projects'},get_project_overview:{name:'get_project_overview'},get_job_status:{name:'get_job_status'}},authStatus:'none'}],nextCursor:null});
       if (m.method === 'mcpServer/tool/call') {
         const {tool,arguments:args} = m.params;
         let result;
