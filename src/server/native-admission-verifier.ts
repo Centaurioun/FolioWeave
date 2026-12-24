@@ -441,7 +441,7 @@ export function createDurableJobLifecycleHooks(jobStore: NativeJobStore): Native
     async onUnknownOutcome({ jobId, stage }) {
       await jobStore.reload();
       const job = await jobStore.get(jobId);
-      if (job && job.state === 'running') {
+      if (job && (job.state === 'running' || (job.state === 'queued' && stage === 'host-preflight'))) {
         await jobStore.transition(jobId, 'unknown-outcome', { failureCode: stage });
       }
     },

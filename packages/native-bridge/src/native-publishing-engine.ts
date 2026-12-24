@@ -1335,20 +1335,38 @@ export async function executeNativePublishingPipeline(
         hostLockId: lock.payload.lockId,
       });
 
+      // A read-only host event can still outlive its caller. Keep the
+      // machine-wide lease if its outcome is unknown, just as for a mutation.
+      const observeHost = async (stepName: 'preflight-idle-check' | 'preflight-dispatch-check') => {
+        const trackedRunner: AppleEventScriptRunner = async input => {
+          await lock.transitionState('dispatched', { step: stepName, operation: 'preflight-host' });
+          const response = await runner(input);
+          await lock.transitionState('response-received', { step: stepName });
+          return response;
+        };
+        return await assertHostIdleAndClean(trackedRunner, { runDir, timeoutMs: 10_000, stepName });
+      };
+      const recordObservationFailure = async (error: unknown, stage: string) => {
+        if (lock.state === 'dispatched') {
+          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
+            details: { dispatchEvidence: 'host-preflight-outcome-unknown', step: stage, error: String(error) },
+          });
+          await jobLifecycleHooks.onUnknownOutcome({ jobId: request.jobId, error: String(error), stage });
+        } else {
+          await recoveryStore.recordTransition(request.jobId, 'FAILED', {
+            details: { dispatchEvidence: 'no-native-document-command-dispatched', step: stage, error: String(error) },
+          });
+          await jobLifecycleHooks.onFailed({ jobId: request.jobId, error: String(error), stage });
+        }
+      };
+
       // Step A: Host Preflight (verify idle, responsive, modalState === false, documentCount === 0)
       const startPreflight = performance.now();
       let hostCheck: Awaited<ReturnType<typeof assertHostIdleAndClean>>;
       try {
-        hostCheck = await assertHostIdleAndClean(runner, { runDir, timeoutMs: 10_000 });
+        hostCheck = await observeHost('preflight-idle-check');
       } catch (error) {
-        await recoveryStore.recordTransition(request.jobId, 'FAILED', {
-          details: { dispatchEvidence: 'no-native-command-dispatched', step: 'host-preflight', error: String(error) },
-        });
-        await jobLifecycleHooks.onFailed({
-          jobId: request.jobId,
-          error: String(error),
-          stage: 'host-preflight',
-        });
+        await recordObservationFailure(error, 'host-preflight');
         throw error;
       }
       const preflightMs = Math.round((performance.now() - startPreflight) * 100) / 100;
@@ -1383,15 +1401,12 @@ export async function executeNativePublishingPipeline(
       // Hooks may take time. Re-observe under the held host lock immediately
       // before dispatch, and preserve a pre-dispatch failure as such.
       try {
-        const fresh = await assertHostIdleAndClean(runner, { runDir, timeoutMs: 10_000, stepName: 'preflight-dispatch-check' });
+        const fresh = await observeHost('preflight-dispatch-check');
         if (fresh.hostName !== hostCheck.hostName || fresh.hostVersion !== hostCheck.hostVersion) {
           throw new Error('HOST_IDENTITY_CHANGED: host changed before dispatch');
         }
       } catch (error) {
-        await recoveryStore.recordTransition(request.jobId, 'FAILED', {
-          details: { dispatchEvidence: 'no-native-command-dispatched', step: 'dispatch-preflight', error: String(error) },
-        });
-        await jobLifecycleHooks.onFailed({ jobId: request.jobId, error: String(error), stage: 'dispatch-preflight' });
+        await recordObservationFailure(error, 'dispatch-preflight');
         throw error;
       }
 

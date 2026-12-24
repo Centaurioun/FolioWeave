@@ -496,6 +496,9 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
         const bootstrapPath = path.join(safeRunDir, `${stepSlug}-bootstrap.jsx`);
         const timeoutSeconds = Math.max(1, Math.ceil(timeoutMs / 1000));
 
+        // Reserve the result path before dispatch. A pre-existing result must
+        // never be accepted as evidence from this invocation.
+        await writePrivateFileExclusive(resultPath, '');
         await writePrivateFileExclusive(paramsPath, serializedParams);
         const bootstrapCode = [
           `var __FW_PARAMS_PATH = ${escapeExtendScriptString(paramsPath)};`,
@@ -656,6 +659,10 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
                 stderrSnippet: sanitizeDiagnosticSnippet(stderrBytes.toString('utf8')),
               },
             );
+          }
+
+          if (stdoutBytes.toString('utf8').trim().startsWith('ERR:')) {
+            throw new RunnerSandboxError('RUNNER_PROCESS_FAILED', 'Host runtime reported an IPC error.');
           }
 
           await chmod(resultPath, 0o600).catch(() => undefined);

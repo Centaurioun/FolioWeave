@@ -988,6 +988,91 @@ test('Native Publishing Engine E2E: refuses dispatch when modal observation beco
   }
 });
 
+for (const failingGate of [1, 2]) test(`Native Publishing Engine E2E: retains the host lock when observation ${failingGate} times out`, async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+
+  const operations: string[] = [];
+  const failedStages: string[] = [];
+  const runner: typeof host.runDispatch = async input => {
+    operations.push(String(input.params.operation));
+    const response = await host.runDispatch(input);
+    if (operations.length === failingGate) throw new Error('synthetic host timeout after dispatch');
+    return response;
+  };
+  const hooks = makeTestJobLifecycleHooks();
+  const store = new DurableRecoveryStore(tempDir);
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+    const opId = 'op-refusal-modal';
+    const runId = 'refusal-modal-run';
+    const outputDir = publishingOutputDir(tempDir, runId);
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-issue-2026',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(['uc29']),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+    const claim = makeAdmissionClaim({
+      jobId: 'job-refusal-modal', operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+      expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+    });
+
+    await assert.rejects(
+      async () => {
+        await executeNativePublishingPipeline({
+          jobId: 'job-refusal-modal',
+          docxPath: sourceDocxPath,
+          targetStoryId: '401',
+          semanticContext,
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          approvedOperationId: opId,
+          approval: signApproval({
+            jobId: 'job-refusal-modal', operationId: opId, sourceDocxSha256: docxSha,
+            documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+            expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+          }),
+          admissionClaim: claim,
+          options: {
+            workspaceRoot: tempDir, outputDir, runId,
+            runner,
+            admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])), jobLifecycleHooks: { ...hooks, onUnknownOutcome: ({ stage }) => { failedStages.push(stage); } },
+            recoveryStore: store,
+            durableLockOptions: { lockFilePath: path.join(lockDir, 'e2e-host.lock') },
+          },
+        });
+      },
+      (err: any) => {
+        assert(err.message.includes('synthetic host timeout'));
+        return true;
+      },
+    );
+    assert.deepEqual(operations, Array(failingGate).fill('preflight-host'));
+    assert.deepEqual(failedStages, [failingGate === 1 ? 'host-preflight' : 'dispatch-preflight']);
+    const lock = JSON.parse(await readFile(path.join(lockDir, 'machine-wide-test.lock'), 'utf8'));
+    assert.equal(lock.state, 'reconciliation-required');
+    const record = await store.getJobRecord('job-refusal-modal');
+    assert.equal(record?.state, 'UNKNOWN_RECOVERY_BARRIER');
+    assert.equal(record?.barrierActive, true);
+    assert.equal(host.documents.length, 0);
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
 test('Native Publishing Engine E2E: rejects orphan story (uc29) fail-closed', async () => {
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
