@@ -4,13 +4,15 @@ import {
   type AppleEventScriptRunner,
   type FileDigestAndStat,
 } from './appleevent-runner.ts';
+import { safeCloseTargetDocument } from './cleanup.ts';
 
 export interface InddDerivativeRequest {
   readonly runDir: string;
   readonly targetDocument: {
     readonly nativeDocumentId: number;
-    readonly filePath: string;
+    readonly filePath: string | null;
   };
+  readonly allowUnsavedTarget?: boolean;
   readonly destinationInddPath: string;
   readonly allowedFolder: string;
   readonly sourceFilesToProtect?: readonly string[];
@@ -29,6 +31,8 @@ export interface InddDerivativeReceipt {
   readonly savedStateVerified: boolean;
   readonly sourceImmutabilityVerified: boolean;
   readonly reopenVerified: boolean;
+  readonly reopenedNativeDocumentId?: number;
+  readonly reopenedFilePath?: string;
   readonly durationMs: number;
   readonly capturedAt: string;
 }
@@ -79,6 +83,7 @@ export async function produceEditableInddDerivative(
       expectedPath: request.targetDocument.filePath,
       destinationPath: request.destinationInddPath,
       allowedFolder: request.allowedFolder,
+      allowUnsaved: Boolean(request.allowUnsavedTarget),
     },
     timeoutMs: request.timeoutMs ?? 15_000,
   });
@@ -115,9 +120,21 @@ export async function produceEditableInddDerivative(
     }
   }
 
-  // 5. Reopening & roundtrip inspection (if enabled)
+  // 5. Reopening & roundtrip inspection (if enabled): close saved doc first so InDesign reloads from disk
   let reopenVerified = false;
+  let reopenedNativeDocumentId: number | undefined;
+  let reopenedFilePath: string | undefined;
   if (request.verifyReopen) {
+    await safeCloseTargetDocument({
+      runDir: request.runDir,
+      stepName: 'close-before-reopen-indd',
+      runner: request.runner,
+      expectedNativeDocumentId: request.targetDocument.nativeDocumentId,
+      expectedPath: derivativeStat.canonicalPath,
+      allowUnsaved: false,
+      timeoutMs: request.timeoutMs,
+    });
+
     // Dispatch open-target-document on the derivative INDD
     const openDispatch = await request.runner({
       runDir: request.runDir,
@@ -126,6 +143,7 @@ export async function produceEditableInddDerivative(
         operation: 'open-target-document',
         filePath: request.destinationInddPath,
         allowedFolder: request.allowedFolder,
+        allowUnsaved: false,
       },
       timeoutMs: request.timeoutMs ?? 15_000,
     });
@@ -137,6 +155,11 @@ export async function produceEditableInddDerivative(
       );
     }
     reopenVerified = true;
+    const parsedReopenId = Number(openResult.documentId);
+    if (Number.isFinite(parsedReopenId)) {
+      reopenedNativeDocumentId = parsedReopenId;
+    }
+    reopenedFilePath = String(openResult.filePath ?? derivativeStat.canonicalPath);
   }
 
   return {
@@ -149,6 +172,8 @@ export async function produceEditableInddDerivative(
     savedStateVerified: true,
     sourceImmutabilityVerified: sourceDigestsBefore.size > 0,
     reopenVerified,
+    ...(reopenedNativeDocumentId !== undefined ? { reopenedNativeDocumentId } : {}),
+    ...(reopenedFilePath !== undefined ? { reopenedFilePath } : {}),
     durationMs: saveDispatch.durationMs,
     capturedAt: String(saveResult.capturedAt ?? new Date().toISOString()),
   };

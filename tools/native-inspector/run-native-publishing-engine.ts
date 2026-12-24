@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { SemanticDocumentContext } from '../../packages/contracts/src/index.ts';
 import type { AppleEventScriptRunner } from '../../packages/native-bridge/src/appleevent-runner.ts';
+import type { ExpectedStyleMetric } from '../../packages/native-bridge/src/composed-idml-verification.ts';
 import {
   assertApprovedPdfExportPreset,
   executeNativePublishingPipeline,
@@ -12,6 +13,7 @@ import {
   type NativePublishingEngineReceipt,
   type NativePublishingApproval,
 } from '../../packages/native-bridge/src/native-publishing-engine.ts';
+import type { OverflowLayoutResult } from '../../packages/story-flow/src/index.ts';
 import { ApprovalClaimJournal } from '../../src/server/approval-claim-journal.ts';
 import { LocalApprovalStore } from '../../src/server/approval-store.ts';
 import {
@@ -21,6 +23,12 @@ import {
 import { NativeJobStore } from '../../src/server/native-job-store.ts';
 
 export const PILOT_REQUIRED_INDESIGN_HOST_IDENTITY = 'Adobe InDesign 2027';
+
+export const DEFAULT_COMPOSED_STYLE_METRICS: Readonly<Record<string, ExpectedStyleMetric>> = Object.freeze({
+  Baslik_Ana: Object.freeze({ pointSize: 16, leading: 20 }),
+  Spot_Giris: Object.freeze({ pointSize: 11, leading: 15 }),
+  Govde_Metin: Object.freeze({ pointSize: 10, leading: 14 }),
+});
 
 export function assertAllowedPilotHostIdentity(
   hostIdentity: string | undefined,
@@ -41,6 +49,8 @@ export function assertAllowedPilotHostIdentity(
 
 interface CliArgs {
   readonly docxPath?: string;
+  readonly composedIdmlPath?: string;
+  readonly overflowLayoutPath?: string;
   readonly targetStoryId?: string;
   readonly outputDir?: string;
   readonly authorizedOutputRoot?: string;
@@ -70,6 +80,18 @@ function parseArgs(argv: string[]): CliArgs {
       const val = argv[++i];
       if (!val || val.startsWith('--')) throw new Error('--docx requires a path value.');
       out.docxPath = path.resolve(val);
+      continue;
+    }
+    if (arg === '--composed-idml') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error('--composed-idml requires a path value.');
+      out.composedIdmlPath = path.resolve(val);
+      continue;
+    }
+    if (arg === '--overflow-layout') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error('--overflow-layout requires a path value.');
+      out.overflowLayoutPath = path.resolve(val);
       continue;
     }
     if (arg === '--story') {
@@ -193,6 +215,10 @@ export interface RunNativePublishingCliOptions {
   readonly admissionClaimVerifier?: AdmissionClaimVerifier;
   readonly jobLifecycleHooks?: NativeJobLifecycleHooks;
   readonly semanticContext?: SemanticDocumentContext;
+  readonly composedIdmlPath?: string;
+  readonly overflowLayout?: OverflowLayoutResult;
+  readonly expectedStyleMetrics?: Readonly<Record<string, ExpectedStyleMetric>>;
+  readonly expectedFontFamilies?: readonly string[];
   readonly jobId?: string;
   readonly expectedVersion?: number;
   readonly currentPlanVersion?: number;
@@ -213,20 +239,23 @@ export async function runNativePublishingCli(
         'Usage:\n' +
         '  npm run native:publish [-- [options]]\n\n' +
         'Options:\n' +
-        '  --docx <path>        Path to input DOCX manuscript (required)\n' +
-        '  --story <id>         Target InDesign Story ID (required unless bound in approval)\n' +
-        '  --output-dir <path>  Output directory inside <workspaceRoot>/.local/artifacts/publishing\n' +
-        '  --run-id <id>        Unique publication run identifier\n' +
-        '  --preset <name>      PDF export preset (default: "[High Quality Print]")\n' +
-        '  --approval <path>    Pre-existing signed approval JSON (required)\n' +
-        '  --claim <path>       Server-issued admission claim JSON (required)\n' +
-        '  --context <path>     Verified semantic document context JSON (required)\n' +
-        '  --job-id <id>        Admitted job ID matching approval and claim\n' +
-        '  --data-root <path>   Server durable store root (claims, approvals, jobs)\n' +
-        '  --claims-dir <path>  Override ApprovalClaimJournal directory\n' +
-        '  --approvals-file <p> Override LocalApprovalStore JSON file path\n' +
-        '  --jobs-dir <path>    Override NativeJobStore directory path\n' +
-        '  --help, -h           Show this help message\n',
+        '  --docx <path>             Path to input DOCX manuscript (required)\n' +
+        '  --composed-idml <path>    Path to pre-composed multi-frame IDML (verifies without overwriting story)\n' +
+        '  --overflow-layout <path>  Path to OverflowLayoutResult JSON bound to --composed-idml\n' +
+        '  --story <id>              Target InDesign Story ID (required unless bound in approval)\n' +
+        '  --output-dir <path>       Output directory inside <workspaceRoot>/.local/artifacts/publishing\n' +
+        '  --run-id <id>             Unique publication run identifier\n' +
+        '  --preset <name>           PDF export preset (default: "[High Quality Print]")\n' +
+        '  --approval <path>         Pre-existing signed approval JSON (required)\n' +
+        '  --claim <path>            Server-issued admission claim JSON (required)\n' +
+        '  --context <path>          Verified semantic document context JSON (required)\n' +
+        '  --job-id <id>             Admitted job ID matching approval and claim\n' +
+        '  --data-root <path>        Server durable store root (claims, approvals, jobs)\n' +
+        '  --claims-dir <path>       Override ApprovalClaimJournal directory\n' +
+        '  --approvals-file <p>      Override LocalApprovalStore JSON file path\n' +
+        '  --jobs-dir <path>         Override NativeJobStore directory path\n' +
+        '  --host-identity <name>    Target InDesign application name (default: "Adobe InDesign 2027")\n' +
+        '  --help, -h                Show this help message\n',
     );
     return { runDir: '', receipt: null as any, manifestPath: '' };
   }
@@ -310,6 +339,12 @@ export async function runNativePublishingCli(
       ? options.allowedHostIdentities
       : [PILOT_REQUIRED_INDESIGN_HOST_IDENTITY];
 
+  const composedIdmlPath = options?.composedIdmlPath ?? args.composedIdmlPath;
+  const overflowLayout = options?.overflowLayout ?? (args.overflowLayoutPath
+    ? JSON.parse(await readFile(args.overflowLayoutPath, 'utf8')) as OverflowLayoutResult
+    : undefined);
+  const expectedFontFamilies = options?.expectedFontFamilies;
+
   // Delegate directory creation to executeNativePublishingPipeline so zero filesystem
   // side effects occur if approval, admission claim, or preset policy verification fails.
   const receipt = await executeNativePublishingPipeline({
@@ -319,6 +354,10 @@ export async function runNativePublishingCli(
     semanticContext,
     expectedVersion: options?.expectedVersion ?? approval.expectedVersion,
     currentPlanVersion: options?.currentPlanVersion ?? approval.planVersion,
+    ...(composedIdmlPath !== undefined ? { composedIdmlPath } : {}),
+    ...(overflowLayout !== undefined ? { overflowLayout } : {}),
+    ...(options?.expectedStyleMetrics !== undefined ? { expectedStyleMetrics: options.expectedStyleMetrics } : {}),
+    ...(expectedFontFamilies !== undefined ? { expectedFontFamilies } : {}),
     approvedOperationId: approval.operationId,
     approval,
     admissionClaim,

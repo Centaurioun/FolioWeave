@@ -1,0 +1,1308 @@
+import assert from 'node:assert/strict';
+import { createHash, createHmac } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import JSZip from 'jszip';
+import {
+  APPROVAL_CONSUMPTION_CONTRACT_ID,
+  APPROVAL_CONSUMPTION_CONTRACT_VERSION,
+  APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+  canonicalizeUtf8NfcJson,
+  SCHEMA_VERSION,
+  type EditOperation,
+  type IdmlInspectionReport,
+  type SemanticDocumentContext,
+  type VersionedIssuePlan,
+} from '../packages/contracts/src/index.ts';
+import {
+  buildSyntheticDocxBuffer,
+  buildSyntheticIdmlBuffer,
+  buildTurkishMultiPageSyntheticPair,
+  type SyntheticDocxVariant,
+  type SyntheticIdmlVariant,
+} from '../packages/fixtures/src/index.ts';
+import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+import {
+  ComposedIdmlVerificationError,
+  verifyNativeStoryTextFidelity,
+} from '../packages/native-bridge/src/composed-idml-verification.ts';
+import {
+  executeNativePublishingPipeline,
+  type AdmissionClaimBinding,
+  type NativePublishingApproval,
+} from '../packages/native-bridge/src/native-publishing-engine.ts';
+import {
+  exportNativePdfProof,
+  inspectExportedPdfFile,
+  PdfProofExportError,
+} from '../packages/native-bridge/src/pdf-proof-service.ts';
+import { DurableRecoveryStore } from '../packages/native-bridge/src/recovery-engine.ts';
+import { DocxPlacementError } from '../packages/native-bridge/src/story-placement-service.ts';
+import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
+import { createAppServer } from '../server.ts';
+import { ApprovalClaimJournal } from '../src/server/approval-claim-journal.ts';
+import { LocalApprovalStore } from '../src/server/approval-store.ts';
+import { LocalArtifactStore } from '../src/server/artifact-store.ts';
+import { NativeJobStore } from '../src/server/native-job-store.ts';
+import { ProjectRepository } from '../src/server/repository.ts';
+import {
+  DEFAULT_COMPOSED_STYLE_METRICS,
+  PILOT_REQUIRED_INDESIGN_HOST_IDENTITY,
+  runNativePublishingCli,
+} from '../tools/native-inspector/run-native-publishing-engine.ts';
+import {
+  createMockExtendScriptHost,
+  type MockExtendScriptFaultInjection,
+} from './helpers/extendscript-vm-harness.ts';
+
+const PAIRING_SECRET = 'r13-qual-synthetic-pairing-secret-0123456789abcdef';
+const APPROVAL_KEY = 'r13-qual-synthetic-approval-hmac-key';
+
+function sha256Hex(buf: Buffer | string): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function buildSemanticContext(
+  report: IdmlInspectionReport,
+  sourceSha256: string,
+  knownArchetypeIds: ReadonlySet<string>,
+): SemanticDocumentContext {
+  const resolvedFieldSnapshot = new Map<string, string | number | boolean | null>([
+    ['document.fingerprint', report.documentFingerprint],
+    ['document.sha256', sourceSha256],
+  ]);
+  for (const story of report.stories) {
+    resolvedFieldSnapshot.set(`story:${story.storyId}.active`, story.isActive);
+    resolvedFieldSnapshot.set(`story:${story.storyId}.storyContext`, story.storyContext);
+    resolvedFieldSnapshot.set(`story:${story.storyId}.editSafety`, story.editSafety);
+  }
+  for (const frame of report.textFrames) {
+    resolvedFieldSnapshot.set(`frame:${frame.frameId}.parentStoryId`, frame.parentStoryId);
+  }
+  return {
+    fingerprint: report.documentFingerprint,
+    sourceSha256,
+    activeStoryIds: new Set(report.stories.filter((s) => s.isActive).map((s) => s.storyId)),
+    orphanStoryIds: new Set(report.stories.filter((s) => s.storyContext === 'orphan').map((s) => s.storyId)),
+    masterOnlyStoryIds: new Set(report.stories.filter((s) => s.storyContext === 'master-spread-only').map((s) => s.storyId)),
+    hiddenStoryIds: new Set(report.stories.filter((s) => s.storyContext === 'hidden-only').map((s) => s.storyId)),
+    unsupportedStoryIds: new Set(report.stories.filter((s) => s.editSafety === 'unsupported-read-only').map((s) => s.storyId)),
+    knownFrameIds: new Set([
+      ...report.textFrames.filter((f) => f.spreadType === 'document-spread' && f.isVisible).map((f) => f.frameId),
+      ...report.imageFrames.filter((f) => f.spreadType === 'document-spread' && f.isVisible).map((f) => f.frameId),
+    ]),
+    knownArchetypeIds,
+    approvedOperationIds: new Set(),
+    resolvedFieldSnapshot,
+  };
+}
+
+function signComposedApproval(params: {
+  jobId: string;
+  actorId: string;
+  operationId: string;
+  sourceDocxSha256: string;
+  composedIdmlSha256: string | null;
+  templateInddSha256?: string | null;
+  documentFingerprint: string;
+  targetStoryId: string;
+  expectedVersion: number;
+  planVersion: number;
+  outputScope: string;
+}): NativePublishingApproval {
+  const ts = Date.now();
+  const approvalScope = {
+    jobId: params.jobId,
+    actorId: params.actorId,
+    operationId: params.operationId,
+    operation: 'native-publish',
+    sourceDocxSha256: params.sourceDocxSha256,
+    templateInddSha256: params.templateInddSha256 ?? null,
+    ...(params.composedIdmlSha256 !== undefined ? { composedIdmlSha256: params.composedIdmlSha256 } : {}),
+    documentFingerprint: params.documentFingerprint,
+    targetStoryId: params.targetStoryId,
+    expectedVersion: params.expectedVersion,
+    planVersion: params.planVersion,
+    outputScope: params.outputScope,
+    approvedAt: new Date(ts - 1_000).toISOString(),
+    expiresAt: new Date(ts + 10 * 60_000).toISOString(),
+  };
+  return {
+    ...approvalScope,
+    signature: createHmac('sha256', APPROVAL_KEY)
+      .update(canonicalizeUtf8NfcJson(approvalScope))
+      .digest('hex'),
+  };
+}
+
+async function setupR13QualificationHarness(
+  t: test.TestContext,
+  options?: {
+    faults?: MockExtendScriptFaultInjection;
+    composedIdmlOverride?: Buffer;
+    docxOverride?: Buffer;
+  },
+) {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-r13-qual-')));
+  const dataRoot = path.join(root, 'server-data');
+  const workspaceRoot = path.join(root, 'workspace');
+  const lockPath = path.join(root, 'machine.lock');
+  await mkdir(workspaceRoot, { recursive: true, mode: 0o700 });
+
+  const host = createMockExtendScriptHost([], false, {
+    appName: PILOT_REQUIRED_INDESIGN_HOST_IDENTITY,
+    appVersion: '22.0.0.1',
+    faults: options?.faults,
+  });
+
+  const prevLockEnv = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  const prevHmacEnv = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockPath;
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = APPROVAL_KEY;
+
+  t.after(async () => {
+    host.cleanup();
+    if (prevLockEnv === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockEnv;
+    if (prevHmacEnv === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
+    else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = prevHmacEnv;
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  });
+
+  const pair = await buildTurkishMultiPageSyntheticPair({ planRevision: 2 });
+  const composedIdmlBytes = options?.composedIdmlOverride ?? pair.composedIdmlBuffer;
+  const docxBytes = options?.docxOverride ?? pair.docxBuffer;
+  const composedIdmlSha256 = sha256Hex(composedIdmlBytes);
+  const docxSha256 = sha256Hex(docxBytes);
+
+  const composedIdmlPath = path.join(root, 'turkish-multipage-composed.idml');
+  const docxPath = path.join(root, 'turkish-multipage-article.docx');
+  const overflowLayoutPath = path.join(root, 'overflow-layout.json');
+  await writeFile(composedIdmlPath, composedIdmlBytes);
+  await writeFile(docxPath, docxBytes);
+  await writeFile(overflowLayoutPath, JSON.stringify(pair.overflowLayout, null, 2), 'utf8');
+
+  const now = () => Date.now();
+  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  await repository.ensureInitialized();
+  const project = repository.listProjects()[0]!;
+  const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;
+  const ingested = await repository.ingestBuffer(project.projectId, 'turkish-multipage-composed.idml', composedIdmlBytes, true);
+  const file = ingested.file;
+  const report = repository.getIdmlReport(file.fileId)!;
+  const targetStory = report.stories.find((s) => s.storyId === pair.targetStoryId && s.isActive && s.editSafety === 'safe-editable')!;
+  assert.ok(targetStory, 'target story u201 must be active and safe-editable');
+  const firstFrame = report.textFrames.find((f) => f.parentStoryId === targetStory.storyId && f.isVisible)!;
+
+  const basePlan = snapshot.issuePlans[0]!;
+  const article = basePlan.articles[0]!;
+  const confirmedPlan: VersionedIssuePlan = {
+    ...basePlan,
+    version: basePlan.version + 1, // 2, matches pair.overflowLayout.binding.planRevision
+    articles: basePlan.articles.map((item) =>
+      item.articleId === article.articleId
+        ? {
+            ...item,
+            targetIssueFileId: file.fileId,
+            targetStoryId: targetStory.storyId,
+            bindingStatus: 'confirmed' as const,
+          }
+        : item,
+    ),
+  };
+  repository.saveIssuePlan(confirmedPlan);
+
+  const artifactStore = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'), { now });
+  await artifactStore.load();
+  await artifactStore.putSource({ projectId: project.projectId, bytes: composedIdmlBytes });
+
+  const approvalStorePath = path.join(dataRoot, 'approval-records-v1.json');
+  const approvalStore = new LocalApprovalStore(approvalStorePath, { now });
+  await approvalStore.load();
+
+  const jobStoreRoot = path.join(dataRoot, 'native-jobs-v1');
+  const jobStore = new NativeJobStore(jobStoreRoot, { now });
+  await jobStore.load();
+
+  const claimJournalRoot = path.join(dataRoot, 'approval-claims-v1');
+  const claimJournal = new ApprovalClaimJournal(claimJournalRoot, { now, approvalStorePath });
+  await claimJournal.load();
+
+  const app = await createAppServer({
+    dataRoot,
+    projectRepository: repository,
+    approvalStore,
+    jobStore,
+    artifactStore,
+    claimJournal,
+    pairingSecret: PAIRING_SECRET,
+    now,
+  });
+  const server = createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  t.after(async () => {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  });
+
+  const post = async (route: string, body: unknown, cookie?: string) => {
+    const response = await fetch(`${baseUrl}${route}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: baseUrl,
+        ...(cookie ? { Cookie: cookie } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+    return { response, body: (await response.json()) as Record<string, any> };
+  };
+
+  const pairedRes = await post('/api/local-identity/pair', { pairingSecret: PAIRING_SECRET });
+  assert.equal(pairedRes.response.status, 200);
+  const cookie = pairedRes.response.headers.get('set-cookie')!.split(';', 1)[0]!;
+
+  const admitViaHttp = async (opId: string, idemKey: string, outputScope: string) => {
+    const operation: EditOperation = {
+      schemaVersion: SCHEMA_VERSION,
+      operationId: opId,
+      documentFingerprint: report.documentFingerprint,
+      operation: 'replace_story_content',
+      target: { storyId: targetStory.storyId, frameId: firstFrame.frameId },
+      sourceArticleId: article.articleId,
+      bindingState: 'confirmed',
+      preconditions: [{ field: 'document.sha256', operator: 'unchanged-hash', value: file.sha256 }],
+      preserve: [],
+      requiresApproval: true,
+    };
+    const created = await post(
+      '/api/operations/approvals',
+      {
+        fileId: file.fileId,
+        operation,
+        planId: confirmedPlan.planId,
+        expectedVersion: confirmedPlan.version,
+      },
+      cookie,
+    );
+    assert.equal(created.response.status, 201);
+    const approvalId = created.body.approval.approvalId as string;
+
+    const admitted = await post(
+      '/api/operations/admit',
+      {
+        contractId: APPROVAL_CONSUMPTION_CONTRACT_ID,
+        contractVersion: APPROVAL_CONSUMPTION_CONTRACT_VERSION,
+        schemaFingerprint: APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+        fileId: file.fileId,
+        planId: confirmedPlan.planId,
+        expectedVersion: confirmedPlan.version,
+        approvalId,
+        idempotencyKey: idemKey,
+        operation,
+      },
+      cookie,
+    );
+    assert.equal(admitted.response.status, 201);
+    const job = admitted.body.job as { jobId: string; sourceSha256: string; approvalId: string; state: string };
+    const claim = admitted.body.claim as {
+      claimId: string;
+      actorId: string;
+      requestDigest: string;
+      bindingDigest: string;
+      operationDigest: string;
+      resolvedTargetDigest: string;
+      sourceArtifactId: string;
+    };
+
+    const claimBinding: AdmissionClaimBinding = {
+      claimId: claim.claimId,
+      jobId: job.jobId,
+      approvalId: job.approvalId,
+      actorId: claim.actorId,
+      operationId: operation.operationId,
+      requestDigest: claim.requestDigest,
+      bindingDigest: claim.bindingDigest,
+      operationDigest: claim.operationDigest,
+      resolvedTargetDigest: claim.resolvedTargetDigest,
+      sourceArtifactId: claim.sourceArtifactId,
+      sourceSha256: job.sourceSha256,
+      sourceDocxSha256: docxSha256,
+      documentFingerprint: report.documentFingerprint,
+      targetStoryId: targetStory.storyId,
+      expectedVersion: confirmedPlan.version,
+      planVersion: confirmedPlan.version,
+      outputScope,
+      state: 'job_admitted',
+    };
+
+    const signingApproval = signComposedApproval({
+      jobId: job.jobId,
+      actorId: claim.actorId,
+      operationId: operation.operationId,
+      sourceDocxSha256: docxSha256,
+      composedIdmlSha256,
+      documentFingerprint: report.documentFingerprint,
+      targetStoryId: targetStory.storyId,
+      expectedVersion: confirmedPlan.version,
+      planVersion: confirmedPlan.version,
+      outputScope,
+    });
+
+    return { job, claimBinding, signingApproval, operation };
+  };
+
+  const semanticContext = buildSemanticContext(
+    report,
+    file.sha256,
+    new Set(snapshot.archetypes.map((a) => a.archetypeId)),
+  );
+
+  return {
+    root,
+    dataRoot,
+    workspaceRoot,
+    lockPath,
+    host,
+    pair,
+    report,
+    composedIdmlPath,
+    composedIdmlSha256,
+    docxPath,
+    docxSha256,
+    overflowLayoutPath,
+    targetStory,
+    confirmedPlan,
+    semanticContext,
+    jobStoreRoot,
+    approvalStorePath,
+    claimJournalRoot,
+    admitViaHttp,
+  };
+}
+
+test('R13 M5 Test 1: buildTurkishMultiPageSyntheticPair determinism, 3-page layout fidelity, Georgia/Arial Fonts + Preferences, and existing fixture invariance', async () => {
+  const pair1 = await buildTurkishMultiPageSyntheticPair({ planRevision: 1 });
+  const pair2 = await buildTurkishMultiPageSyntheticPair({ planRevision: 1 });
+
+  // Determinism across repeated runs
+  assert.equal(pair1.baseIdmlSha256, pair2.baseIdmlSha256);
+  assert.equal(pair1.docxSha256, pair2.docxSha256);
+  assert.equal(pair1.composedIdmlSha256, pair2.composedIdmlSha256);
+  assert.equal(pair1.composedIdmlBuffer.equals(pair2.composedIdmlBuffer), true);
+
+  // 3-page overflow layout fidelity
+  assert.equal(pair1.overflowLayout.status, 'fit');
+  assert.equal(pair1.overflowLayout.hasOverset, false);
+  assert.equal(pair1.overflowLayout.totalPagesUsed, 3);
+  assert.equal(pair1.overflowLayout.frameAssignments.length, 3);
+  assert.equal(pair1.blocks.length, 20);
+  assert.deepEqual(pair1.expectedFontFamilies, ['Georgia', 'Arial']);
+
+  const composedReport = await inspectIdmlBuffer(pair1.composedIdmlBuffer, {
+    fileId: 'r13-test1-composed',
+    fileName: 'composed.idml',
+  });
+  assert.equal(composedReport.counts.pages, 3);
+  const flows = analyzeStoryFlows(composedReport);
+  const u201Flow = flows.find((f) => f.storyId === 'u201');
+  assert.ok(u201Flow);
+  assert.equal(u201Flow.status, 'verified-structural-chain');
+  assert.deepEqual(
+    u201Flow.orderedFrameIds,
+    pair1.overflowLayout.frameAssignments.map((a) => a.frameId),
+  );
+  assert.deepEqual(u201Flow.orderedFrameIds, ['tf_article_1', 'cont-frame-1', 'cont-frame-2']);
+
+  // Fonts.xml & Preferences.xml registration + Georgia/Arial only
+  const zip = await JSZip.loadAsync(pair1.composedIdmlBuffer);
+  const designmapXml = await zip.file('designmap.xml')!.async('string');
+  const fontsXml = await zip.file('Resources/Fonts.xml')!.async('string');
+  const prefsXml = await zip.file('Resources/Preferences.xml')!.async('string');
+  assert.match(designmapXml, /<idPkg:Preferences\s+src="Resources\/Preferences\.xml"\s*\/>/);
+  assert.match(prefsXml, /HorizontalMeasurementUnits="Points"/);
+  assert.match(prefsXml, /VerticalMeasurementUnits="Points"/);
+  assert.match(prefsXml, /PageWidth="595\.28"\s+PageHeight="841\.89"/);
+  assert.match(fontsXml, /Name="Georgia"/);
+  assert.match(fontsXml, /Name="Arial"/);
+  assert.match(fontsXml, /Status="Installed"/);
+  assert.equal(/Fraunces|Source Serif 4|Plus Jakarta Sans/.test(fontsXml), false);
+
+  // Verbatim Turkish text + style IDs round-trip
+  assert.equal(pair1.composedResult.extractedParagraphs.length, pair1.docxLedger.blocks.length);
+  for (let i = 0; i < pair1.docxLedger.blocks.length; i += 1) {
+    assert.equal(
+      pair1.composedResult.extractedParagraphs[i]!.text,
+      pair1.docxLedger.blocks[i]!.text.replace(/\r\n?|\n/g, '\u2028'),
+    );
+  }
+  assert.equal(pair1.composedResult.extractedParagraphs[0]!.paragraphStyleId, 'ParagraphStyle/Baslik_Ana');
+  assert.equal(pair1.composedResult.extractedParagraphs[1]!.paragraphStyleId, 'ParagraphStyle/Spot_Giris');
+  assert.equal(pair1.composedResult.extractedParagraphs[5]!.paragraphStyleId, 'ParagraphStyle/Govde_Metin');
+  assert.deepEqual(DEFAULT_COMPOSED_STYLE_METRICS, {
+    Baslik_Ana: { pointSize: 16, leading: 20 },
+    Spot_Giris: { pointSize: 11, leading: 15 },
+    Govde_Metin: { pointSize: 10, leading: 14 },
+  });
+
+  // Existing fixture variants remain deterministic and untouched by turkish-multipage additions
+  const existingIdmlVariants: SyntheticIdmlVariant[] = [
+    'minimal-valid',
+    'two-stories-with-orphan',
+    'threaded-story',
+    'nested-groups-and-master',
+    'three-active-stories',
+  ];
+  for (const variant of existingIdmlVariants) {
+    const a = await buildSyntheticIdmlBuffer(variant);
+    const b = await buildSyntheticIdmlBuffer(variant);
+    assert.equal(sha256Hex(a), sha256Hex(b), `${variant} must be deterministic`);
+    const vZip = await JSZip.loadAsync(a);
+    assert.equal(vZip.file('Resources/Preferences.xml'), null, `${variant} must stay byte-invariant without Preferences.xml`);
+    const vFonts = await vZip.file('Resources/Fonts.xml')?.async('string');
+    if (vFonts) {
+      assert.match(vFonts, /Fraunces/, `${variant} Fonts.xml must remain unchanged`);
+    }
+  }
+
+  const existingDocxVariants: SyntheticDocxVariant[] = [
+    'plain-article',
+    'simple-article',
+    'complex-article',
+    'revisions-and-formatting',
+    'fidelity-ledger',
+  ];
+  for (const variant of existingDocxVariants) {
+    const a = await buildSyntheticDocxBuffer(variant);
+    const b = await buildSyntheticDocxBuffer(variant);
+    assert.equal(sha256Hex(a), sha256Hex(b), `${variant} DOCX must be deterministic`);
+  }
+});
+
+test('R13 M5 Test 2: Full 12-step Ruling 13 workflow via HTTP admission -> CLI --composed-idml against VM harness (Adobe InDesign 2027, remapped IDs)', async (t) => {
+  const h = await setupR13QualificationHarness(t);
+  const runId = 'r13-happy-01';
+  const outputScope = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', runId);
+  const { job, claimBinding, signingApproval } = await h.admitViaHttp('op-r13-happy', 'idem-r13-happy', outputScope);
+
+  const dispatchedSteps: string[] = [];
+  const docIdsByStep = new Map<string, number>();
+  const spyRunner: typeof h.host.runDispatch = async (input) => {
+    dispatchedSteps.push(input.stepName);
+    const out = await h.host.runDispatch(input);
+    const docId = Number(out.parsedResult?.documentId ?? out.parsedResult?.document?.id);
+    if (Number.isFinite(docId)) {
+      docIdsByStep.set(input.stepName, docId);
+    }
+    return out;
+  };
+
+  const result = await runNativePublishingCli(
+    [
+      '--docx', h.docxPath,
+      '--composed-idml', h.composedIdmlPath,
+      '--overflow-layout', h.overflowLayoutPath,
+      '--story', h.targetStory.storyId,
+      '--run-id', runId,
+      '--job-id', job.jobId,
+      '--data-root', h.dataRoot,
+      '--host-identity', PILOT_REQUIRED_INDESIGN_HOST_IDENTITY,
+    ],
+    {
+      workspaceRoot: h.workspaceRoot,
+      approval: signingApproval,
+      admissionClaim: claimBinding,
+      semanticContext: h.semanticContext,
+      runner: spyRunner,
+      printStdout: false,
+    },
+  );
+
+  const { receipt } = result;
+  assert.equal(receipt.ok, true);
+  assert.equal(receipt.host.name, 'Adobe InDesign 2027');
+  assert.equal(receipt.host.preflightDocumentCount, 0);
+  assert.equal(receipt.host.postCloseDocumentCount, 0);
+  assert.equal(h.host.app.documents.length, 0);
+
+  // place-docx-target-story MUST NEVER be dispatched in composed-IDML mode
+  assert.equal(dispatchedSteps.includes('place-docx-target-story'), false);
+  assert.deepEqual(dispatchedSteps, [
+    'preflight-idle-check',
+    '02-open-composed-idml',
+    '03-inspect-composed-pre-save',
+    'save-indd-derivative',
+    'close-before-reopen-indd',
+    'reopen-indd-derivative',
+    '06-inspect-composed-post-reopen',
+    'export-pdf-proof',
+    'safe-close-target-document',
+  ]);
+
+  // Genuine close-before-reopen produced a fresh native documentId
+  const preSaveDocId = docIdsByStep.get('02-open-composed-idml');
+  const postReopenDocId = docIdsByStep.get('reopen-indd-derivative');
+  assert.ok(preSaveDocId && postReopenDocId);
+  assert.notEqual(preSaveDocId, postReopenDocId);
+
+  // Composed IDML qualification summary
+  const qual = receipt.composedIdmlQualification!;
+  assert.ok(qual);
+  assert.equal(qual.storyOverwriteBypassed, true);
+  assert.equal(qual.composedIdmlSha256Before, h.composedIdmlSha256);
+  assert.equal(qual.composedIdmlSha256After, h.composedIdmlSha256);
+  assert.equal(qual.sourceDocxSha256Before, h.docxSha256);
+  assert.equal(qual.sourceDocxSha256After, h.docxSha256);
+
+  for (const mapping of [qual.preSaveMapping, qual.postReopenMapping]) {
+    assert.equal(mapping.idmlStoryId, 'u201');
+    assert.notEqual(mapping.nativeStoryId, 'u201'); // renumbered numeric ID
+    assert.match(mapping.nativeStoryId, /^\d+$/);
+    assert.equal(mapping.nativePageCount, 3);
+    assert.equal(mapping.allFramesNonOverset, true);
+    assert.equal(mapping.boundsVerified, true);
+    assert.equal(mapping.frameMappings.length, 3);
+    assert.deepEqual(
+      mapping.frameMappings.map((m) => m.idmlFrameId),
+      ['tf_article_1', 'cont-frame-1', 'cont-frame-2'],
+    );
+    assert.deepEqual(
+      mapping.frameMappings.map((m) => m.nativePageIndex),
+      [0, 1, 2],
+    );
+    for (const fm of mapping.frameMappings) {
+      assert.notEqual(fm.nativeFrameId, fm.idmlFrameId);
+      assert.match(fm.nativeFrameId, /^\d+$/);
+      assert.equal(fm.visible, true);
+      assert.equal(fm.overset, false);
+      assert.ok(fm.maxBoundsDeltaPt <= 1.0);
+    }
+  }
+
+  // Verbatim Turkish text fidelity & typography & fonts
+  assert.equal(qual.preSaveTextFidelity.paragraphCount, 20);
+  assert.equal(qual.postReopenTextFidelity.paragraphCount, 20);
+  assert.equal(qual.preSaveTextFidelity.nativeSha256, qual.preSaveTextFidelity.expectedSha256);
+  assert.equal(qual.postReopenTextFidelity.nativeSha256, qual.postReopenTextFidelity.expectedSha256);
+  assert.equal(qual.preSaveTypography.zeroOversetVerified, true);
+  assert.equal(qual.preSaveTypography.zeroMissingFontsVerified, true);
+  assert.deepEqual(qual.preSaveTypography.verifiedFontFamilies, ['Georgia', 'Arial']);
+  assert.equal(qual.postReopenTypography.zeroOversetVerified, true);
+  assert.equal(qual.postReopenTypography.zeroMissingFontsVerified, true);
+  assert.deepEqual(qual.postReopenTypography.verifiedFontFamilies, ['Georgia', 'Arial']);
+
+  // PDF proof >= 2 pages (3 pages) with full text coverage
+  assert.equal(receipt.pdfProof.classification, 'native-produced-unreviewed');
+  assert.equal(receipt.pdfProof.pageCount, 3);
+  assert.equal(qual.pdfPageCount, 3);
+  assert.equal(receipt.pdfProof.preflightSummary.hasOverset, false);
+  assert.equal(receipt.pdfProof.preflightSummary.hasMissingFonts, false);
+  assert.ok(receipt.pdfProof.pdfInspection);
+  assert.equal(receipt.pdfProof.pdfInspection.pageCount, 3);
+  assert.equal(receipt.pdfProof.pdfInspection.nonEmptyPageCount, 3);
+  assert.equal(receipt.pdfProof.pdfInspection.textCoverageVerified, true);
+  assert.deepEqual(receipt.pdfProof.pdfInspection.missingParagraphIndices, []);
+
+  // Also verify pure-Node fallback extraction + full 20/20 expectedTextParagraphs coverage on the 3-page wrapped Turkish PDF (CI without Poppler)
+  const fallbackInspection = await inspectExportedPdfFile(receipt.pdfProof.path, { searchDirs: [] });
+  assert.equal(fallbackInspection.extractionMethod, 'node-pdf-structural-fallback');
+  assert.equal(fallbackInspection.pageCount, 3);
+  assert.equal(fallbackInspection.pagesText.filter((txt) => txt.trim().length > 0).length, 3);
+
+  const pureNodePdfProofRes = await exportNativePdfProof({
+    runDir: receipt.runDir,
+    targetDocument: {
+      nativeDocumentId: 998,
+      filePath: receipt.derivativeIndd.path,
+    },
+    destinationPdfPath: path.join(receipt.runDir, 'pure-node-fallback-proof.pdf'),
+    allowedFolder: receipt.runDir,
+    jobId: 'job-pure-node-fallback-coverage',
+    sourceSha256: h.docxSha256,
+    derivativeSha256: receipt.derivativeIndd.sha256,
+    minPageCount: 2,
+    expectedTextParagraphs: h.pair.blocks.map((b) => b.text),
+    runner: async (input) => {
+      const target = String(input.params.destinationPath);
+      await writeFile(target, await readFile(receipt.pdfProof.path));
+      return {
+        stdout: '',
+        resultJson: '{}',
+        parsedResult: {
+          ok: true,
+          operation: 'export-pdf-proof',
+          pageCount: 3,
+          spreadCount: 3,
+          preflightSummary: { hasOverset: false, oversetStoryIds: [], hasMissingFonts: false, missingFonts: [] },
+        },
+        durationMs: 1,
+        paramsPath: '',
+        resultPath: '',
+        bootstrapPath: '',
+        heartbeatPath: '',
+      };
+    },
+    pdfInspector: (pdfPath) => inspectExportedPdfFile(pdfPath, { searchDirs: [] }),
+  });
+  assert.equal(pureNodePdfProofRes.pdfInspection?.extractionMethod, 'node-pdf-structural-fallback');
+  assert.equal(pureNodePdfProofRes.pdfInspection?.pageCount, 3);
+  assert.equal(pureNodePdfProofRes.pdfInspection?.nonEmptyPageCount, 3);
+  assert.equal(pureNodePdfProofRes.pdfInspection?.textCoverageVerified, true);
+  assert.deepEqual(pureNodePdfProofRes.pdfInspection?.missingParagraphIndices, []);
+
+  // Also verify custom pdfInspector path
+  const customInspectorRes = await exportNativePdfProof({
+    runDir: receipt.runDir,
+    targetDocument: {
+      nativeDocumentId: 999,
+      filePath: receipt.derivativeIndd.path,
+    },
+    destinationPdfPath: path.join(receipt.runDir, 'custom-inspector-proof.pdf'),
+    allowedFolder: receipt.runDir,
+    jobId: 'job-custom-inspector',
+    sourceSha256: h.docxSha256,
+    derivativeSha256: receipt.derivativeIndd.sha256,
+    minPageCount: 2,
+    expectedTextParagraphs: h.pair.blocks.map((b) => b.text),
+    runner: async (input) => {
+      const target = String(input.params.destinationPath);
+      await writeFile(target, await readFile(receipt.pdfProof.path));
+      return {
+        stdout: '',
+        resultJson: '{}',
+        parsedResult: {
+          ok: true,
+          operation: 'export-pdf-proof',
+          pageCount: 3,
+          spreadCount: 3,
+          preflightSummary: { hasOverset: false, oversetStoryIds: [], hasMissingFonts: false, missingFonts: [] },
+        },
+        durationMs: 1,
+        paramsPath: '',
+        resultPath: '',
+        bootstrapPath: '',
+        heartbeatPath: '',
+      };
+    },
+    pdfInspector: async () => ({
+      pageCount: 3,
+      pagesText: [
+        h.pair.blocks.slice(0, 7).map((b) => b.text).join('\n'),
+        h.pair.blocks.slice(7, 14).map((b) => b.text).join('\n'),
+        h.pair.blocks.slice(14).map((b) => b.text).join('\n'),
+      ],
+      extractionMethod: 'custom-test-inspector',
+    }),
+  });
+  assert.equal(customInspectorRes.pdfInspection?.extractionMethod, 'custom-test-inspector');
+  assert.equal(customInspectorRes.pdfInspection?.textCoverageVerified, true);
+
+  // Durable job succeeded, host lock cleanly released, replay refused
+  const freshJobs = new NativeJobStore(h.jobStoreRoot);
+  await freshJobs.load();
+  assert.equal((await freshJobs.get(job.jobId))?.state, 'succeeded');
+  assert.equal(existsSync(h.lockPath), false, 'host lock must be released on success');
+
+  const replayDispatches: string[] = [];
+  await assert.rejects(
+    () =>
+      runNativePublishingCli(
+        [
+          '--docx', h.docxPath,
+          '--composed-idml', h.composedIdmlPath,
+          '--overflow-layout', h.overflowLayoutPath,
+          '--story', h.targetStory.storyId,
+          '--run-id', 'r13-happy-replay',
+          '--job-id', job.jobId,
+          '--data-root', h.dataRoot,
+        ],
+        {
+          workspaceRoot: h.workspaceRoot,
+          approval: signingApproval,
+          admissionClaim: { ...claimBinding, outputScope: path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', 'r13-happy-replay') },
+          semanticContext: h.semanticContext,
+          runner: async (input) => {
+            replayDispatches.push(input.stepName);
+            return h.host.runDispatch(input);
+          },
+          printStdout: false,
+        },
+      ),
+    /ONAY_GEREKLI|ERR_DURABLE_JOB_NOT_ADMITTED|NATIVE_JOB_REPLAY_REFUSED/,
+  );
+  assert.equal(replayDispatches.length, 0);
+});
+
+for (const oversetStage of ['pre-save', 'post-reopen'] as const) {
+  test(`R13 M5 Adversarial: native overset (${oversetStage}) fails closed with NATIVE_OVERSET_DETECTED, preserves recovery barrier & lock, and refuses replay`, async (t) => {
+    const h = await setupR13QualificationHarness(t, {
+      faults: { oversetStage },
+    });
+    const runId = `r13-overset-${oversetStage}`;
+    const outputScope = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', runId);
+    const { job, claimBinding, signingApproval } = await h.admitViaHttp(`op-overset-${oversetStage}`, `idem-overset-${oversetStage}`, outputScope);
+
+    const dispatched: string[] = [];
+    await assert.rejects(
+      () =>
+        runNativePublishingCli(
+          [
+            '--docx', h.docxPath,
+            '--composed-idml', h.composedIdmlPath,
+            '--overflow-layout', h.overflowLayoutPath,
+            '--story', h.targetStory.storyId,
+            '--run-id', runId,
+            '--job-id', job.jobId,
+            '--data-root', h.dataRoot,
+          ],
+          {
+            workspaceRoot: h.workspaceRoot,
+            approval: signingApproval,
+            admissionClaim: claimBinding,
+            semanticContext: h.semanticContext,
+            runner: async (input) => {
+              dispatched.push(input.stepName);
+              return h.host.runDispatch(input);
+            },
+            printStdout: false,
+          },
+        ),
+      /NATIVE_OVERSET_DETECTED/,
+    );
+
+    if (oversetStage === 'pre-save') {
+      assert.equal(dispatched.includes('save-indd-derivative'), false);
+    } else {
+      assert.equal(dispatched.includes('03-inspect-composed-pre-save'), true);
+      assert.equal(dispatched.includes('reopen-indd-derivative'), true);
+      assert.equal(dispatched.includes('export-pdf-proof'), false);
+    }
+
+    assert.equal(existsSync(h.lockPath), true, 'host lock must remain preserved on post-dispatch recovery barrier');
+    const recovery = new DurableRecoveryStore(h.workspaceRoot);
+    const rec = await recovery.getJobRecord(job.jobId);
+    assert.equal(rec?.state, 'UNKNOWN_RECOVERY_BARRIER');
+
+    const freshJobs = new NativeJobStore(h.jobStoreRoot);
+    await freshJobs.load();
+    assert.equal((await freshJobs.get(job.jobId))?.state, 'unknown-outcome');
+
+    // Replay / auto-retry must be refused with zero dispatches
+    const replayDispatches: string[] = [];
+    await assert.rejects(
+      () =>
+        runNativePublishingCli(
+          [
+            '--docx', h.docxPath,
+            '--composed-idml', h.composedIdmlPath,
+            '--story', h.targetStory.storyId,
+            '--run-id', runId,
+            '--job-id', job.jobId,
+            '--data-root', h.dataRoot,
+          ],
+          {
+            workspaceRoot: h.workspaceRoot,
+            approval: signingApproval,
+            admissionClaim: claimBinding,
+            semanticContext: h.semanticContext,
+            runner: async (input) => {
+              replayDispatches.push(input.stepName);
+              return h.host.runDispatch(input);
+            },
+            printStdout: false,
+          },
+        ),
+      /ERR_DURABLE_JOB_NOT_ADMITTED|NATIVE_JOB_REPLAY_REFUSED/,
+    );
+    assert.equal(replayDispatches.length, 0);
+  });
+}
+
+test('R13 M5 Adversarial: missing font fails closed with NATIVE_MISSING_FONTS', async (t) => {
+  const h = await setupR13QualificationHarness(t, {
+    faults: { missingFonts: ['Georgia'] },
+  });
+  const runId = 'r13-missing-font';
+  const outputScope = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', runId);
+  const { job, claimBinding, signingApproval } = await h.admitViaHttp('op-font', 'idem-font', outputScope);
+
+  await assert.rejects(
+    () =>
+      runNativePublishingCli(
+        [
+          '--docx', h.docxPath,
+          '--composed-idml', h.composedIdmlPath,
+          '--story', h.targetStory.storyId,
+          '--run-id', runId,
+          '--job-id', job.jobId,
+          '--data-root', h.dataRoot,
+        ],
+        {
+          workspaceRoot: h.workspaceRoot,
+          approval: signingApproval,
+          admissionClaim: claimBinding,
+          semanticContext: h.semanticContext,
+          runner: h.host.runDispatch,
+          printStdout: false,
+        },
+      ),
+    /NATIVE_MISSING_FONTS/,
+  );
+  assert.equal(existsSync(h.lockPath), true);
+});
+
+test('R13 M5 Adversarial: story text drift (pre-dispatch METIN_UYUSMAZLIGI + native VM text drift) fails closed', async (t) => {
+  const pair = await buildTurkishMultiPageSyntheticPair({ planRevision: 2 });
+
+  // 1. Direct verification catches single-character Turkish diacritic drift with METIN_UYUSMAZLIGI
+  const mutatedContents = pair.blocks.map((b) => b.text).join('\r').replace('İstanbul', 'Istanbul');
+  assert.throws(
+    () =>
+      verifyNativeStoryTextFidelity({
+        expectedBlocks: pair.blocks,
+        nativeStoryContents: mutatedContents,
+      }),
+    (err: unknown) => err instanceof DocxPlacementError && err.code === 'METIN_UYUSMAZLIGI',
+  );
+
+  // 2. Pre-dispatch gate catches IDML-vs-DOCX text mismatch with METIN_UYUSMAZLIGI and 0 host dispatches
+  const zip = await JSZip.loadAsync(pair.composedIdmlBuffer);
+  const storyXml = await zip.file('Stories/Story_u201.xml')!.async('string');
+  zip.file('Stories/Story_u201.xml', storyXml.replace('İstanbul', 'Istanbul'));
+  const driftedIdml = await zip.generateAsync({
+    type: 'nodebuffer',
+    mimeType: 'application/vnd.adobe.indesign-idml-package',
+  });
+
+  const hPre = await setupR13QualificationHarness(t, { composedIdmlOverride: driftedIdml });
+  const preRunId = 'r13-drift-predispatch';
+  const preScope = path.join(hPre.workspaceRoot, '.local', 'artifacts', 'publishing', preRunId);
+  const preAdm = await hPre.admitViaHttp('op-drift-pre', 'idem-drift-pre', preScope);
+  const preDispatches: string[] = [];
+
+  await assert.rejects(
+    () =>
+      runNativePublishingCli(
+        [
+          '--docx', hPre.docxPath,
+          '--composed-idml', hPre.composedIdmlPath,
+          '--story', hPre.targetStory.storyId,
+          '--run-id', preRunId,
+          '--job-id', preAdm.job.jobId,
+          '--data-root', hPre.dataRoot,
+        ],
+        {
+          workspaceRoot: hPre.workspaceRoot,
+          approval: preAdm.signingApproval,
+          admissionClaim: preAdm.claimBinding,
+          semanticContext: hPre.semanticContext,
+          runner: async (input) => {
+            preDispatches.push(input.stepName);
+            return hPre.host.runDispatch(input);
+          },
+          printStdout: false,
+        },
+      ),
+    (err: unknown) => err instanceof DocxPlacementError && err.code === 'METIN_UYUSMAZLIGI',
+  );
+  assert.equal(preDispatches.length, 0);
+
+  // 3. Native VM runtime text mutation fails closed post-dispatch
+  const hVm = await setupR13QualificationHarness(t, {
+    faults: { storyTextMutation: { stage: 'pre-save', append: ' UNEXPECTED_DRIFT' } },
+  });
+  const vmRunId = 'r13-drift-vm';
+  const vmScope = path.join(hVm.workspaceRoot, '.local', 'artifacts', 'publishing', vmRunId);
+  const vmAdm = await hVm.admitViaHttp('op-drift-vm', 'idem-drift-vm', vmScope);
+  await assert.rejects(
+    () =>
+      runNativePublishingCli(
+        [
+          '--docx', hVm.docxPath,
+          '--composed-idml', hVm.composedIdmlPath,
+          '--story', hVm.targetStory.storyId,
+          '--run-id', vmRunId,
+          '--job-id', vmAdm.job.jobId,
+          '--data-root', hVm.dataRoot,
+        ],
+        {
+          workspaceRoot: hVm.workspaceRoot,
+          approval: vmAdm.signingApproval,
+          admissionClaim: vmAdm.claimBinding,
+          semanticContext: hVm.semanticContext,
+          runner: hVm.host.runDispatch,
+          printStdout: false,
+        },
+      ),
+    (err: unknown) =>
+      err instanceof ComposedIdmlVerificationError && err.code === 'NATIVE_STORY_IDENTITY_MISMATCH',
+  );
+});
+
+for (const [label, fault] of [
+  ['broken frame chain', { breakFrameChain: { stage: 'pre-save' as const, frameIndex: 0 } }],
+  ['frame bounds drift', { frameBoundsDrift: { stage: 'pre-save' as const, frameIndex: 1, deltaPt: 6 } }],
+] as const) {
+  test(`R13 M5 Adversarial: ${label} fails closed with NATIVE_STORY_IDENTITY_MISMATCH`, async (t) => {
+    const h = await setupR13QualificationHarness(t, { faults: fault });
+    const runId = `r13-${label.replace(/\s+/g, '-')}`;
+    const outputScope = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', runId);
+    const { job, claimBinding, signingApproval } = await h.admitViaHttp(`op-${runId}`, `idem-${runId}`, outputScope);
+
+    await assert.rejects(
+      () =>
+        runNativePublishingCli(
+          [
+            '--docx', h.docxPath,
+            '--composed-idml', h.composedIdmlPath,
+            '--overflow-layout', h.overflowLayoutPath,
+            '--story', h.targetStory.storyId,
+            '--run-id', runId,
+            '--job-id', job.jobId,
+            '--data-root', h.dataRoot,
+          ],
+          {
+            workspaceRoot: h.workspaceRoot,
+            approval: signingApproval,
+            admissionClaim: claimBinding,
+            semanticContext: h.semanticContext,
+            runner: h.host.runDispatch,
+            printStdout: false,
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ComposedIdmlVerificationError && err.code === 'NATIVE_STORY_IDENTITY_MISMATCH',
+    );
+  });
+}
+
+test('R13 M5 Adversarial: PDF < 2 pages (PDF_INSUFFICIENT_PAGES) and missing PDF paragraph (PDF_TEXT_COVERAGE_FAILED) fail closed', async (t) => {
+  // 1. < 2 pages
+  const h1 = await setupR13QualificationHarness(t, { faults: { pdfPageCountOverride: 1 } });
+  const run1 = 'r13-pdf-1page';
+  const scope1 = path.join(h1.workspaceRoot, '.local', 'artifacts', 'publishing', run1);
+  const adm1 = await h1.admitViaHttp('op-pdf1', 'idem-pdf1', scope1);
+  await assert.rejects(
+    () =>
+      runNativePublishingCli(
+        [
+          '--docx', h1.docxPath,
+          '--composed-idml', h1.composedIdmlPath,
+          '--story', h1.targetStory.storyId,
+          '--run-id', run1,
+          '--job-id', adm1.job.jobId,
+          '--data-root', h1.dataRoot,
+        ],
+        {
+          workspaceRoot: h1.workspaceRoot,
+          approval: adm1.signingApproval,
+          admissionClaim: adm1.claimBinding,
+          semanticContext: h1.semanticContext,
+          runner: h1.host.runDispatch,
+          printStdout: false,
+        },
+      ),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_INSUFFICIENT_PAGES',
+  );
+
+  // 2. Missing paragraph in PDF text coverage
+  const h2 = await setupR13QualificationHarness(t, { faults: { omitPdfParagraphIndices: [10] } });
+  const run2 = 'r13-pdf-missing-para';
+  const scope2 = path.join(h2.workspaceRoot, '.local', 'artifacts', 'publishing', run2);
+  const adm2 = await h2.admitViaHttp('op-pdf2', 'idem-pdf2', scope2);
+  await assert.rejects(
+    () =>
+      runNativePublishingCli(
+        [
+          '--docx', h2.docxPath,
+          '--composed-idml', h2.composedIdmlPath,
+          '--story', h2.targetStory.storyId,
+          '--run-id', run2,
+          '--job-id', adm2.job.jobId,
+          '--data-root', h2.dataRoot,
+        ],
+        {
+          workspaceRoot: h2.workspaceRoot,
+          approval: adm2.signingApproval,
+          admissionClaim: adm2.claimBinding,
+          semanticContext: h2.semanticContext,
+          runner: h2.host.runDispatch,
+          printStdout: false,
+        },
+      ),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_TEXT_COVERAGE_FAILED',
+  );
+});
+
+test('R13 M5 Adversarial: Poppler non-zero exit fails closed with PDF_INSPECTION_FAILED (no silent regex fallback)', async (t) => {
+  // 1. Corrupt PDF via pipeline (triggers real Poppler non-zero exit or %PDF- failure)
+  const h = await setupR13QualificationHarness(t, {
+    faults: { corruptPdfBytes: 'NOT-A-VALID-PDF-HEADER-AND-CORRUPT' },
+  });
+  const runId = 'r13-poppler-fail';
+  const scope = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', runId);
+  const adm = await h.admitViaHttp('op-poppler', 'idem-poppler', scope);
+  await assert.rejects(
+    () =>
+      runNativePublishingCli(
+        [
+          '--docx', h.docxPath,
+          '--composed-idml', h.composedIdmlPath,
+          '--story', h.targetStory.storyId,
+          '--run-id', runId,
+          '--job-id', adm.job.jobId,
+          '--data-root', h.dataRoot,
+        ],
+        {
+          workspaceRoot: h.workspaceRoot,
+          approval: adm.signingApproval,
+          admissionClaim: adm.claimBinding,
+          semanticContext: h.semanticContext,
+          runner: h.host.runDispatch,
+          printStdout: false,
+        },
+      ),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_INSPECTION_FAILED',
+  );
+
+  // 2. Even on a valid %PDF-1.4 file, if Poppler binary exists and exits non-zero, MUST fail closed (never fall back to pure-Node)
+  const binDir = path.join(h.root, 'fake-poppler-bin');
+  await mkdir(binDir, { recursive: true });
+  const failingScript = '#!/bin/sh\necho "simulated poppler error" >&2\nexit 2\n';
+  for (const toolName of ['pdfinfo', 'pdftotext']) {
+    const toolPath = path.join(binDir, toolName);
+    await writeFile(toolPath, failingScript, 'utf8');
+    await chmod(toolPath, 0o755);
+  }
+  const validLookingPdf = path.join(h.root, 'valid-looking.pdf');
+  await writeFile(
+    validLookingPdf,
+    '%PDF-1.4\n1 0 obj\n<< /Type /Page >>\nendobj\n2 0 obj\n<< /Type /Page >>\nendobj\n%%EOF',
+    'utf8',
+  );
+  await assert.rejects(
+    () => inspectExportedPdfFile(validLookingPdf, { searchDirs: [binDir] }),
+    (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_INSPECTION_FAILED',
+  );
+});
+
+test('R13 M5 Adversarial: pre-dispatch rejections (IDML SHA mismatch, targetStoryId=auto, conflicting inputs) create 0 .local dirs and 0 dispatches', async (t) => {
+  const h = await setupR13QualificationHarness(t);
+  const dispatches: string[] = [];
+  const spyRunner: typeof h.host.runDispatch = async (input) => {
+    dispatches.push(input.stepName);
+    return h.host.runDispatch(input);
+  };
+
+  // 1. IDML SHA mismatch with admission claim & approval
+  const runMismatch = 'r13-idml-sha-mismatch';
+  const scopeMismatch = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', runMismatch);
+  const adm1 = await h.admitViaHttp('op-sha-mismatch', 'idem-sha-mismatch', scopeMismatch);
+  const otherIdmlPath = path.join(h.root, 'other.idml');
+  await writeFile(otherIdmlPath, await buildSyntheticIdmlBuffer('turkish-multipage-base'));
+
+  await assert.rejects(
+    () =>
+      runNativePublishingCli(
+        [
+          '--docx', h.docxPath,
+          '--composed-idml', otherIdmlPath,
+          '--story', h.targetStory.storyId,
+          '--run-id', runMismatch,
+          '--job-id', adm1.job.jobId,
+          '--data-root', h.dataRoot,
+        ],
+        {
+          workspaceRoot: h.workspaceRoot,
+          approval: adm1.signingApproval,
+          admissionClaim: adm1.claimBinding,
+          semanticContext: h.semanticContext,
+          runner: spyRunner,
+          printStdout: false,
+        },
+      ),
+    /ONAY_GEREKLI|ERR_ADMISSION_CLAIM_MISMATCH|ERR_DURABLE_CLAIM_STATE_INVALID/,
+  );
+
+  // 2. targetStoryId === 'auto' rejected pre-dispatch
+  await assert.rejects(
+    () =>
+      executeNativePublishingPipeline({
+        jobId: adm1.job.jobId,
+        docxPath: h.docxPath,
+        composedIdmlPath: h.composedIdmlPath,
+        targetStoryId: 'auto',
+        semanticContext: h.semanticContext,
+        expectedVersion: h.confirmedPlan.version,
+        currentPlanVersion: h.confirmedPlan.version,
+        approvedOperationId: adm1.signingApproval.operationId,
+        approval: adm1.signingApproval,
+        admissionClaim: adm1.claimBinding,
+        options: {
+          workspaceRoot: h.workspaceRoot,
+          runId: runMismatch,
+          runner: spyRunner,
+        },
+      }),
+    /ERR_EXPLICIT_STORY_REQUIRED/,
+  );
+
+  // 3. Conflicting templateInddPath + composedIdmlPath rejected pre-dispatch
+  const dummyTemplate = path.join(h.root, 'template.indd');
+  await writeFile(dummyTemplate, 'MOCK-TEMPLATE', 'utf8');
+  await assert.rejects(
+    () =>
+      executeNativePublishingPipeline({
+        jobId: adm1.job.jobId,
+        docxPath: h.docxPath,
+        templateInddPath: dummyTemplate,
+        composedIdmlPath: h.composedIdmlPath,
+        targetStoryId: h.targetStory.storyId,
+        semanticContext: h.semanticContext,
+        expectedVersion: h.confirmedPlan.version,
+        currentPlanVersion: h.confirmedPlan.version,
+        approvedOperationId: adm1.signingApproval.operationId,
+        approval: adm1.signingApproval,
+        admissionClaim: adm1.claimBinding,
+        options: {
+          workspaceRoot: h.workspaceRoot,
+          runId: runMismatch,
+          runner: spyRunner,
+        },
+      }),
+    /ERR_CONFLICTING_DOCUMENT_INPUTS/,
+  );
+
+  assert.equal(dispatches.length, 0);
+  assert.deepEqual(await readdir(h.workspaceRoot), [], 'no .local directory may be created on pre-dispatch rejections');
+});
+
+test('R13 M5 Adversarial: post-dispatch unknown-outcome preserves recovery barrier & lock and blocks replay', async (t) => {
+  const h = await setupR13QualificationHarness(t);
+  const runId = 'r13-unknown-outcome';
+  const scope = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', runId);
+  const { job, claimBinding, signingApproval } = await h.admitViaHttp('op-unknown', 'idem-unknown', scope);
+
+  const failingRunner: typeof h.host.runDispatch = async (input) => {
+    const out = await h.host.runDispatch(input);
+    if (input.stepName === '02-open-composed-idml') {
+      throw new Error('SIMULATED_POST_DISPATCH_HOST_TIMEOUT');
+    }
+    return out;
+  };
+
+  await assert.rejects(
+    () =>
+      runNativePublishingCli(
+        [
+          '--docx', h.docxPath,
+          '--composed-idml', h.composedIdmlPath,
+          '--overflow-layout', h.overflowLayoutPath,
+          '--story', h.targetStory.storyId,
+          '--run-id', runId,
+          '--job-id', job.jobId,
+          '--data-root', h.dataRoot,
+        ],
+        {
+          workspaceRoot: h.workspaceRoot,
+          approval: signingApproval,
+          admissionClaim: claimBinding,
+          semanticContext: h.semanticContext,
+          runner: failingRunner,
+          printStdout: false,
+        },
+      ),
+    /SIMULATED_POST_DISPATCH_HOST_TIMEOUT/,
+  );
+
+  assert.equal(existsSync(h.lockPath), true, 'host lock must remain preserved');
+  const recovery = new DurableRecoveryStore(h.workspaceRoot);
+  assert.equal((await recovery.getJobRecord(job.jobId))?.state, 'UNKNOWN_RECOVERY_BARRIER');
+
+  const freshJobs = new NativeJobStore(h.jobStoreRoot);
+  await freshJobs.load();
+  assert.equal((await freshJobs.get(job.jobId))?.state, 'unknown-outcome');
+
+  const replayDispatches: string[] = [];
+  await assert.rejects(
+    () =>
+      runNativePublishingCli(
+        [
+          '--docx', h.docxPath,
+          '--composed-idml', h.composedIdmlPath,
+          '--story', h.targetStory.storyId,
+          '--run-id', runId,
+          '--job-id', job.jobId,
+          '--data-root', h.dataRoot,
+        ],
+        {
+          workspaceRoot: h.workspaceRoot,
+          approval: signingApproval,
+          admissionClaim: claimBinding,
+          semanticContext: h.semanticContext,
+          runner: async (input) => {
+            replayDispatches.push(input.stepName);
+            return h.host.runDispatch(input);
+          },
+          printStdout: false,
+        },
+      ),
+    /ERR_DURABLE_JOB_NOT_ADMITTED|NATIVE_JOB_REPLAY_REFUSED/,
+  );
+  assert.equal(replayDispatches.length, 0);
+});
+
+test('R13 M5 Regression (P3): runNativePublishingCli --composed-idml derives style metrics from Resources/Styles.xml when expectedStyleMetrics is omitted', async (t) => {
+  const pair = await buildTurkishMultiPageSyntheticPair({ planRevision: 2 });
+  const zip = await JSZip.loadAsync(pair.composedIdmlBuffer);
+  const origStylesXml = await zip.file('Resources/Styles.xml')!.async('string');
+  const customStylesXml = origStylesXml
+    .replace('Name="Baslik_Ana" PointSize="16"', 'Name="Baslik_Ana" PointSize="18"')
+    .replace('<Leading type="unit">20</Leading>', '<Leading type="unit">22</Leading>')
+    .replace('Name="Spot_Giris" PointSize="11"', 'Name="Spot_Giris" PointSize="12"')
+    .replace('<Leading type="unit">15</Leading>', '<Leading type="unit">16</Leading>');
+  assert.notEqual(customStylesXml, origStylesXml);
+  zip.file('Resources/Styles.xml', customStylesXml);
+  const customStyledIdml = await zip.generateAsync({
+    type: 'nodebuffer',
+    mimeType: 'application/vnd.adobe.indesign-idml-package',
+  });
+
+  const h = await setupR13QualificationHarness(t, { composedIdmlOverride: customStyledIdml });
+  const runId = 'r13-p3-dynamic-styles';
+  const scope = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', runId);
+  const { job, claimBinding, signingApproval } = await h.admitViaHttp('op-p3-styles', 'idem-p3-styles', scope);
+
+  const result = await runNativePublishingCli(
+    [
+      '--docx', h.docxPath,
+      '--composed-idml', h.composedIdmlPath,
+      '--overflow-layout', h.overflowLayoutPath,
+      '--story', h.targetStory.storyId,
+      '--run-id', runId,
+      '--job-id', job.jobId,
+      '--data-root', h.dataRoot,
+      '--host-identity', PILOT_REQUIRED_INDESIGN_HOST_IDENTITY,
+    ],
+    {
+      workspaceRoot: h.workspaceRoot,
+      approval: signingApproval,
+      admissionClaim: claimBinding,
+      semanticContext: h.semanticContext,
+      runner: h.host.runDispatch,
+      printStdout: false,
+      // Explicitly omit expectedStyleMetrics: must derive 18/22 and 12/16 from Resources/Styles.xml
+      // rather than overriding with hardcoded DEFAULT_COMPOSED_STYLE_METRICS (16/20, 11/15).
+    },
+  );
+
+  assert.equal(result.receipt.ok, true);
+  assert.equal(result.receipt.composedIdmlQualification?.preSaveTypography.zeroOversetVerified, true);
+  assert.equal(result.receipt.composedIdmlQualification?.postReopenTypography.zeroMissingFontsVerified, true);
+});

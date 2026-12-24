@@ -1,9 +1,27 @@
+import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import {
   DesignProfile,
   LayoutArchetype,
   SCHEMA_VERSION,
 } from '../../contracts/src/index.ts';
+import {
+  buildDocxContentLedger,
+  type DocxContentLedger,
+} from '../../docx-core/src/index.ts';
+import { inspectIdmlBuffer } from '../../idml-core/src/index.ts';
+import {
+  composeMultiFrameIdmlFromOverflowLayout,
+  type ComposeMultiFrameFromOverflowLayoutResult,
+} from '../../idml-core/src/composer/index.ts';
+import {
+  DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+  solveOverflowLayout,
+  type EditorialFlowBlock,
+  type EditorialFlowBlockRole,
+  type OverflowLayoutResult,
+  type TypographyLockSpec,
+} from '../../story-flow/src/index.ts';
 
 /**
  * Generates synthetic, redistributable binary test fixtures for exercising the IDML and DOCX parsers.
@@ -20,14 +38,16 @@ export type SyntheticIdmlVariant =
   | 'xxe-late-entity'
   | 'nested-groups-and-master'
   | 'thread-anomalies'
-  | 'three-active-stories';
+  | 'three-active-stories'
+  | 'turkish-multipage-base';
 
 export type SyntheticDocxVariant =
   | 'plain-article'
   | 'simple-article'
   | 'complex-article'
   | 'revisions-and-formatting'
-  | 'fidelity-ledger';
+  | 'fidelity-ledger'
+  | 'turkish-multipage-article';
 
 /**
  * Fixed DOS-valid ZIP timestamp matching `corpus-fixtures.ts` so repeated
@@ -156,6 +176,131 @@ export async function buildSyntheticIdmlBuffer(
   <FontFamily Self="di45" Name="Plus Jakarta Sans"><Font Self="di46" FontFamily="di45" Name="Plus Jakarta Sans Regular" PostScriptName="FolioWeaveSynthetic-PlusJakartaSans-Regular" Status="NotAvailable" FontStyleName="Regular" FontStyleNameNative="Regular" FontType="Unknown" FullName="Plus Jakarta Sans Regular" FullNameNative="Plus Jakarta Sans Regular" PlatformName="FolioWeaveSynthetic" Version="Unknown" WritingScript="0"/></FontFamily>
 </idPkg:Fonts>`
   );
+
+  if (variant === 'turkish-multipage-base') {
+    zip.file(
+      'Resources/Preferences.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Preferences xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <ViewPreference HorizontalMeasurementUnits="Points" VerticalMeasurementUnits="Points"/>
+  <DocumentPreference PageWidth="595.28" PageHeight="841.89" FacingPages="false"/>
+</idPkg:Preferences>`
+    );
+
+    zip.file(
+      'Resources/Fonts.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Fonts xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <FontFamily Self="ff_georgia" Name="Georgia">
+    <Font Self="fn_georgia_regular" FontFamily="ff_georgia" Name="Georgia Regular" PostScriptName="Georgia" Status="Installed" FontStyleName="Regular" FontStyleNameNative="Regular" FontType="TrueType" FullName="Georgia" FullNameNative="Georgia" PlatformName="$ID/" Version="5.00" WritingScript="0"/>
+    <Font Self="fn_georgia_bold" FontFamily="ff_georgia" Name="Georgia Bold" PostScriptName="Georgia-Bold" Status="Installed" FontStyleName="Bold" FontStyleNameNative="Bold" FontType="TrueType" FullName="Georgia Bold" FullNameNative="Georgia Bold" PlatformName="$ID/" Version="5.00" WritingScript="0"/>
+    <Font Self="fn_georgia_italic" FontFamily="ff_georgia" Name="Georgia Italic" PostScriptName="Georgia-Italic" Status="Installed" FontStyleName="Italic" FontStyleNameNative="Italic" FontType="TrueType" FullName="Georgia Italic" FullNameNative="Georgia Italic" PlatformName="$ID/" Version="5.00" WritingScript="0"/>
+  </FontFamily>
+  <FontFamily Self="ff_arial" Name="Arial">
+    <Font Self="fn_arial_regular" FontFamily="ff_arial" Name="Arial Regular" PostScriptName="ArialMT" Status="Installed" FontStyleName="Regular" FontStyleNameNative="Regular" FontType="TrueType" FullName="Arial" FullNameNative="Arial" PlatformName="$ID/" Version="5.01" WritingScript="0"/>
+    <Font Self="fn_arial_bold" FontFamily="ff_arial" Name="Arial Bold" PostScriptName="Arial-BoldMT" Status="Installed" FontStyleName="Bold" FontStyleNameNative="Bold" FontType="TrueType" FullName="Arial Bold" FullNameNative="Arial Bold" PlatformName="$ID/" Version="5.01" WritingScript="0"/>
+  </FontFamily>
+</idPkg:Fonts>`
+    );
+
+    zip.file(
+      'Resources/Styles.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Styles xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <RootParagraphStyleGroup Self="u_pstyle_root">
+    <ParagraphStyle Self="ParagraphStyle/Baslik_Ana" Name="Baslik_Ana" PointSize="16" SpaceAfter="6">
+      <Properties>
+        <AppliedFont type="string">Georgia</AppliedFont>
+        <Leading type="unit">20</Leading>
+      </Properties>
+    </ParagraphStyle>
+    <ParagraphStyle Self="ParagraphStyle/Spot_Giris" Name="Spot_Giris" PointSize="11" SpaceAfter="6">
+      <Properties>
+        <AppliedFont type="string">Arial</AppliedFont>
+        <Leading type="unit">15</Leading>
+      </Properties>
+    </ParagraphStyle>
+    <ParagraphStyle Self="ParagraphStyle/Govde_Metin" Name="Govde_Metin" PointSize="10" SpaceAfter="6">
+      <Properties>
+        <AppliedFont type="string">Georgia</AppliedFont>
+        <Leading type="unit">14</Leading>
+      </Properties>
+    </ParagraphStyle>
+  </RootParagraphStyleGroup>
+  <RootCharacterStyleGroup Self="u_cstyle_root">
+    <CharacterStyle Self="CharacterStyle/$ID/[No character style]" Name="$ID/[No character style]"/>
+    <CharacterStyle Self="CharacterStyle/Vurgu_Italik" Name="Vurgu_Italik" FontStyle="Italic"/>
+    <CharacterStyle Self="CharacterStyle/Konusmaci_Kalin" Name="Konusmaci_Kalin" FontStyle="Bold"/>
+  </RootCharacterStyleGroup>
+  <RootObjectStyleGroup Self="u_ostyle_root">
+    <ObjectStyle Self="ObjectStyle/Metin_Sutunu" Name="Metin_Sutunu"/>
+  </RootObjectStyleGroup>
+</idPkg:Styles>`
+    );
+
+    zip.file(
+      'designmap.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<?aid style="50" type="document" readerVersion="6.0" featureSet="257"?>
+<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0" Self="d">
+  <Layer Self="u_layer_main" Name="FolioWeave Synthetic" Visible="true" Locked="false" Printable="true"/>
+  <idPkg:Graphic src="Resources/Graphic.xml"/>
+  <idPkg:Fonts src="Resources/Fonts.xml"/>
+  <idPkg:Styles src="Resources/Styles.xml"/>
+  <idPkg:Preferences src="Resources/Preferences.xml"/>
+  <idPkg:MasterSpread src="MasterSpreads/MasterSpread_u_master_A.xml"/>
+  <idPkg:Spread src="Spreads/Spread_u101.xml"/>
+  <idPkg:Story src="Stories/Story_u201.xml"/>
+</Document>`
+    );
+
+    zip.file(
+      'MasterSpreads/MasterSpread_u_master_A.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:MasterSpread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <MasterSpread Self="u_master_A">
+    <Page Self="u_master_A_page" Name="A-Master" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>
+  </MasterSpread>
+</idPkg:MasterSpread>`
+    );
+
+    zip.file(
+      'Spreads/Spread_u101.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Spread Self="u101">
+    <Page Self="p1" Name="1" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>
+    <TextFrame Self="tf_article_1" Name="tf_article_1" ParentStory="u201" PreviousTextFrame="n" NextTextFrame="n" Visible="true" ItemLayer="u_layer_main" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" GeometricBounds="56 56 785.89 539.28" ItemTransform="1 0 0 1 0 0">
+      <TextFramePreference TextColumnCount="1"/>
+    </TextFrame>
+  </Spread>
+</idPkg:Spread>`
+    );
+
+    zip.file(
+      'Stories/Story_u201.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u201" StoryTitle="Cok Sayfali Turkce Makale Sablonu">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+        <Content>Başlık Yer Tutucusu</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+        <Content>Gövde metni yer tutucusu.</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+    );
+
+    return zip.generateAsync({
+      type: 'nodebuffer',
+      mimeType: 'application/vnd.adobe.indesign-idml-package',
+    });
+  }
 
   if (variant === 'xxe-attack') {
     zip.file(
@@ -743,6 +888,108 @@ export async function buildSyntheticDocxBuffer(
     <w:p><w:r><w:sym w:font="Wingdings" w:char="0041"/><w:softHyphen/><w:noBreakHyphen/><w:tab/></w:r></w:p>
   </w:body>
 </w:document>`);
+  } else if (variant === 'turkish-multipage-article') {
+    const paragraphs: Array<{ style: string; text: string }> = [
+      {
+        style: 'Title',
+        text: 'Çağdaş Dergi Mizanpajında Çok Sayfalı Tipografik Akış, Boşluk ve Baskı Disiplini İlkem',
+      },
+      {
+        style: 'Subtitle',
+        text: 'İstanbul, Ankara ve İzmir arşivlerinden derlenen yayın ilkeleri ışığında dizgi düzeni',
+      },
+      {
+        style: 'Byline',
+        text: 'Hazırlayan: Öğr. Gör. Çağrı Şener — İstanbul\u00A0Basım ve Tipografi Araştırmaları Merkezi',
+      },
+      {
+        style: 'Lead',
+        text: '«Sayfa yalnızca harflerin taşındığı edilgin bir yüzey değildir; okurun soluğunu ve dikkat süresini, fikirler arası geçiş hızını belirleyen ölçülü bir mimari yapıdır.»',
+      },
+      {
+        style: 'Heading2',
+        text: '1. Tarihsel Izgaralar, Kenar Boşlukları, Çerçeve Dengesi ve Okuma Ritmi İlkemiz Üstüne',
+      },
+      {
+        style: 'Normal',
+        text: 'Cumhuriyet döneminin erken kültür dergilerinde sayfa düzeni, eski kurşun hurufatların fiziksel sınırlarıyla doğrudan şekilleniyordu. Dizgici, her sütunun enini belirlerken yalnızca elindeki eski kurşun puntoların enini değil, Türkçe sözcüklerin eklemeli dil yapısından gelen uzun bileşimleri de hesaba katmak zorundaydı. Özellikle yumuşak g, ş, ı, İ, ö, ü ve ç harflerinin satır içi görsel ağırlığı dengelenmediğinde paragraf dokusu yer yer koyulaşıyor ya da boşluklar doğuyordu. Bu nedenle ustalar, sayfa kenar paylarını elli altı punto düzeyinde sabit tutarak gözün kenardan merkeze sakin bir eşikle girmesini sağlıyordu. Günümüzde de aynı disiplinin korunması, kalıcı tasarım kimliğinin tutarlı kalmasının temel koşulu olarak her dönemde daim tutkuyla öne çıkar.',
+      },
+      {
+        style: 'Normal',
+        text: 'Çok sayfalı inceleme yazılarında tek bir çerçeveye sıkışan uzun paragraflar, okuma yorgunluğu yaratır ve tasarım sisteminin kurduğu hiyerarşiyi gizler. Bir makale açılış sayfasından sonraki sayfalara akarken çerçeveler arası bağlantı zincirinin kesintisiz ve doğrulanabilir olması gerekir. Editöryal ekip metni yazarken paragrafların hangi sayfada bölüneceğini önceden kesin tahmin edemez; buna karşılık mizanpaj motoru her paragrafın özgün dizilimini tek bir harf yitirmeden korumakla yükümlüdür. Özgün satır aralığı, punto ölçüsü ve paragraf sonu boşlukları kilitlendiğinde taşma sorunu punto düşürülerek gizlenemez; bunun yerine yeni devam sayfaları açılarak metin doğal akışa bırakılır ve her sayfada okunaklılık her yönüyle kalıcı, dengeli, güçlü ve net sürer.',
+      },
+      {
+        style: 'Normal',
+        text: 'Yayıncılık pratiğinde “sessiz kırpma” ya da “gizli punto düşürme” olarak adlandırılan müdahaleler, kısa vadede sayfayı kurtarıyor gibi görünse de uzun vadede o derginin bütüncül karakterini aşındırır. Örneğin on puntoluk gövde metninin on dört punto satır aralığıyla dizilmesi gereken dosyada sırf son iki cümle sığsın diye aralığı on iki buçuk puntoya çekmek, sonraki sayfayla kıyaslandığında göze batan bir yoğunluk farkı doğurur. Benzer biçimde, yazarın bıraktığı bölünmez boşluklarla tırnakların veya uzun tirelerin normalleştirilmesi de editoryal saygı ilkesine uymaz. T.C.\u00A0Kültür Bakanlığı arşivindeki eski nüshalar incelendiğinde, tüm kaliteli baskılarda bu tür kestirme yollardan özenle kaçınıldığı her nüshada açıkça, net, yalın ve kesin olarak görülür.',
+      },
+      {
+        style: 'Normal',
+        text: 'İyi kurgulanmış dergi sayfasında beyaz alan bir eksiklik ya da doldurulacak boş bir alan değil, tipografik unsurların nefes almasını sağlayan aktif bir bileşendir. A4 boyutundaki klasik bir çalışma alanında sol, sağ, üst ve alt kenarlardan bırakılan elli altı puntoluk çerçeve, dört yüz seksen üç punto eninde dengeli bir metin sütunu ortaya çıkarır. Bu genişlikte ortalama seksen beş karakter civarında rahat seyreden satırlar, gözün bir satır sonundan bir sonraki satır başına dönerken satır atlamasını önler. Okuyucu, sayfanın üstünden altına inerken zihinsel enerjisini harfleri seçmeye değil, metnin taşıdığı düşünce zincirini kesintisiz izlemeye ayırabilir; böylece uzun yazılarda dahi okuma konforu her daim en yüksek düzeyde, sakin ve pürüzsüz biçimde eksiksiz tutulur. Her satır gözle uyumlu kalır ve okura derin bir iç dinginlik verir.',
+      },
+      {
+        style: 'Heading2',
+        text: '2. Türkçe İmla, Noktalama İşaretleri, Özgün Tırnaklar ve Karakter Sadakati Kuralları',
+      },
+      {
+        style: 'Normal',
+        text: 'Türkçe metinlerin dijital dizgi sistemlerine aktarılmasında en sık görülen pürüzlerden biri, büyük ve küçük İ-ı dönüşümleri ile birleştirici aksanların yanlış işlenmesidir. “İstanbul” ya da “Iğdır” gibi özel adların yanı sıra, «arşiv», «belge», «çağdaş» ve «özgün» gibi kavramlarda kullanılan çift tırnaklar, uzun tireler — örneğin ara sözleri ayıran em-dash işaretleri — ve sayılarla birimleri birbirine bağlayan bölünmez boşluk karakteri dizgi motoru tarafından olduğu gibi tam korunmalıdır. Herhangi bir aşamada uygulanan dikkatsiz bir metin temizleme rutini, yalnız görsel bütünlüğü bozmaz; kaynak belgeyle basılı prova arasındaki bire bir eşleşmeyi de bozar. Bu sebeple ÇAĞDAŞ yayın hatlarında her dosya adımında parmak izi özenle, kesintisiz ve titizlikle doğrulanır.',
+      },
+      {
+        style: 'Quote',
+        text: '“Gerçek tipografi geçici süslemelerle değil; harfin, ölçülü boşluğun, sütun ritminin ve sayfa sınırının birbirine duyduğu o sessiz, sarsılmaz ve köklü saygıyla kurulur.”',
+      },
+      {
+        style: 'Normal',
+        text: 'Alıntı blokları ve ara başlıklar, uzun soluklu incelemelerde okura yön duygusu veren görsel duraklardır. Ara başlık kendisinden sonraki paragrafla birlikte hareket etmeli, sayfanın en alt satırında tek başına asılı kalmamalıdır. Büyük alıntı kutularıysa bütünlüğünü koruyarak iki ayrı sayfaya bölünmeden yerleştirildiğinde okurun dikkatini tek eksende toplar. On altı puntoluk Georgia başlıkların yirmi punto satır aralığıyla kurulması, on bir puntoluk Arial spot satırlarıyla birleştiğinde gövdeden belirgin ama uyumlu bir kontrast üretir ve sayfa hiyerarşisi yalnızca oran ile ağırlık farkıyla kurulmuş olur; böylece yayın düzeni okur gözünde net ve diri bir ritme kavuşur.',
+      },
+      {
+        style: 'Normal',
+        text: 'Çeşitli harf ailelerinin bir arada kullanımı, baskı tekniğiyle ve kâğıt dokusuyla yakından ilişkilidir. Georgia gibi tırnaklı bir yazı karakteri, geniş göz açıklığıyla belirgin kalın-ince çizgi geçişleri sayesinde uzun metinlerde okur göz yorgunluğunu azaltır; Arial gibi yalın bir tırnaksız aile ise alt başlıklarda, künyede ve spotlarda hızlı bir okuma sağlar. Ancak hangi yazı tipi seçilirse seçilsin, üretim sisteminde tanımlı fontların hedef bilgisayarda eksiksiz kurulu olması şarttır. Eksik bir fontun işletim sistemi tarafından başka bir aileyle ikame edilmesi, tüm satır kırılımlarını değiştirerek akışı bozar ve DOĞRUDAN baskı kalitesini zedeleyen taşmalara da yol açar.',
+      },
+      {
+        style: 'Normal',
+        text: 'Üç sayfaya yayılan bir dosya yazısında ilk sayfa okuyucuyu konunun tarihsel bağlamıyla karşılar, ikinci sayfa kavramsal tartışmayı derinleştirir ve sonraki üçüncü sayfa değerlendirme ile kapanışı taşır. Son sayfada makul bir beyaz alan bırakılması, gerçek dizgi motoruna geçildiğinde başlıklarla spot satırların gerektirdiği ek yüksekliği güvenle karşılamak için kritik emniyet payı sağlar. Matematiksel kapasite tahminiyle çizim motorunun harf aralıkları arasında farklar doğması doğaldır; işte bu yüzden planlama katmanı son sayfada yeterli nefes alma payını önceden güvenceye alır ve sayfa sonunun her zaman dengeli, ferah ve okunaklı biçimde güvenle tamamlanmasını sağlar.',
+      },
+      {
+        style: 'Heading2',
+        text: '3. Üretim Hattında Doğrulama, Değişmezlik ve Çoklu Çerçeve Zinciri Denetimi Hakkında',
+      },
+      {
+        style: 'Normal',
+        text: 'Modern yayıncılık yazılımlarında güvenilirlik, görsel önizlemenin şeffaflığı ve kaynak belgelerin değişmezliği üzerine kuruludur. Bir Word dosyasından çıkarılan tam içerik dökümü, yalnız görünen metni değil, aynı zamanda paragraf sırasını, başlık düzeylerini ve karakter sayısını da kayıt altına alır. Ardından gelen sayfa düzeni çözücüsü, her çerçeveye düşen metin dilimlerini belirlerken kaynak dizinle tam bir bire bir örtüşme sağlar. Bu aşamada kurulan çok çerçeveli IDML paketi, sayfaları ve o tüm zincirli metin çerçevelerini açık XML yapısıyla belgeleyerek gerçek dizgiye hazırlar; süreçte hiçbir kaynak dosya değişmez, her çıktı yeni özet taşır ve kurumsal denetim izi kalır.',
+      },
+      {
+        style: 'Normal',
+        text: 'Gerçek bir masaüstü dizgi motoru oluşturulan paketi açtığında, IDML içindeki sembolik kimlikleri kendi dahili nesne numaralarına dönüştürür. Bu dönüşüm nedeniyle dışarıdan gelen denetim katmanı, yalnız çerçeve adlarına güvenmek yerine her sayfadaki gerçek metin zincirini, sınırları ve paragraf sayısını bağımsız biçimde doğru eşleştirmek zorundadır. İlk çerçeveden son çerçeveye uzanan ileri ve geri bağlantıların tutarlı olması, hiçbir çerçevenin taşma bayrağı yakmaması ve tanımlı tüm fontların tam kurulu görünmesi, her başarılı yayının temel ölçütleridir; aksi halde sistem süreci hemen durdurup hatalı çıktının kaydedilmesini önler ve kalite güvencesi her daim korunur.',
+      },
+      {
+        style: 'Normal',
+        text: 'Kaydedilen düzenlenebilir InDesign belgesinin kapatılıp diskten yeniden açılması ve aynı metin ile font kontrollerinden ikinci kez geçirilmesi, dosyanın yalnızca bellekte değil, kalıcı depolama ortamında da sağlam olduğunu kanıtlar. Sonra dışa aktarılan uzun çok sayfalı PDF provasının sayfa sayısı ve metin kapsamı bakımından incelenmesi, baskı öncesi son kapıyı oluşturur. Böylece ilk taslaktan ve son PDF provasına uzanan yolculukta tek bir Türkçe karakterin bile değişmediği, başlıkların yerinde durduğu ve çerçevelerin taşmadığı tümüyle açık ve kesin biçimde belgelenir; okurlar da her bir sayfada güven veren tutarlı, sağlam, temiz, canlı ve eksiksiz bir baskı yapısı görür.',
+      },
+      {
+        style: 'Normal',
+        text: 'Sonuç olarak, editörün kaleminden çıkan metni mekanik bir veri yığını olarak değil, kendine özgü iç ritmi ve kültürel ağırlığı olan bir bütün olarak ele alan yazılımlar yayıncılığın niteliğini yükseltir. Çeşitli dönemlerin estetik birikimini yeni güncel doğrulama yöntemleriyle buluşturan bu yaklaşım, hem bağımsız kültür dergilerinde hem de kapsamlı araştırma dosyalarında sürdürülebilir sağlam üretim standardı da sunar. Geleceğin arşivlerinde kalıcı olacak sayfalar, bugün gösterilen derin yüksek titizlik ve ölçülü tipografik disiplinle var olur; editöryal emeğin her satırı da güvenle tüm geleceğe eksiksiz biçimde aktarılır ve yayın kalitesi her koşulda uzun yıllar korunur.',
+      },
+    ];
+
+    const paragraphsXml = paragraphs
+      .map(
+        ({ style, text }) => `    <w:p>
+      <w:pPr><w:pStyle w:val="${style}"/></w:pPr>
+      <w:r><w:t>${text}</w:t></w:r>
+    </w:p>`
+      )
+      .join('\n');
+
+    zip.file(
+      'word/document.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+${paragraphsXml}
+  </w:body>
+</w:document>`
+    );
   } else {
     // complex-article: interview + table + footnote + embedded drawing reference
     zip.file(
@@ -1028,5 +1275,213 @@ export function getSampleDesignProfile(): DesignProfile {
     ],
     archetypes: getSampleArchetypes(),
     isSampleData: true,
+  };
+}
+
+export interface TurkishMultiPageSyntheticPair {
+  baseIdmlBuffer: Buffer;
+  baseIdmlSha256: string;
+  docxBuffer: Buffer;
+  docxSha256: string;
+  docxLedger: DocxContentLedger;
+  blocks: EditorialFlowBlock[];
+  overflowLayout: OverflowLayoutResult;
+  composedResult: ComposeMultiFrameFromOverflowLayoutResult;
+  composedIdmlBuffer: Buffer;
+  composedIdmlSha256: string;
+  targetStoryId: string;
+  expectedFontFamilies: readonly ['Georgia', 'Arial'];
+}
+
+function mapLedgerBlockToFlowBlock(
+  block: DocxContentLedger['blocks'][number]
+): EditorialFlowBlock {
+  const style = (block.styleName ?? '').toLowerCase();
+  let role: EditorialFlowBlockRole = 'body';
+  let headingLevel: number | null = null;
+
+  if (block.kind !== 'paragraph' || block.classification === 'unsupported') {
+    role = 'unsupported';
+  } else if (style === 'title' || style === 'baslik' || style === 'headline') {
+    role = 'headline';
+    headingLevel = 1;
+  } else if (style === 'subtitle' || style === 'altbaslik' || style === 'deck') {
+    role = 'subtitle';
+    headingLevel = 2;
+  } else if (style.includes('byline') || style.includes('author') || style.includes('yazar')) {
+    role = 'byline';
+  } else if (style.includes('lead') || style.includes('spot')) {
+    role = 'lead';
+  } else if (style.includes('quote') || style.includes('alinti') || style.includes('pullquote')) {
+    role = 'pullQuote';
+  } else {
+    const headingMatch = style.match(/heading\s*([1-6])/i) || style.match(/^h([1-6])$/i);
+    if (headingMatch) {
+      role = 'heading';
+      headingLevel = Number(headingMatch[1]);
+    }
+  }
+
+  return {
+    sourceBlockId: block.id,
+    orderIndex: block.sourceOrder,
+    role,
+    text: block.text,
+    styleName: block.styleName ?? null,
+    headingLevel,
+  };
+}
+
+function resolveTurkishMultipageParagraphStyle(block: { role: string }): {
+  paragraphStyleId: string;
+} {
+  if (block.role === 'headline' || block.role === 'heading') {
+    return { paragraphStyleId: 'ParagraphStyle/Baslik_Ana' };
+  }
+  if (
+    block.role === 'subtitle' ||
+    block.role === 'byline' ||
+    block.role === 'lead' ||
+    block.role === 'pullQuote'
+  ) {
+    return { paragraphStyleId: 'ParagraphStyle/Spot_Giris' };
+  }
+  return { paragraphStyleId: 'ParagraphStyle/Govde_Metin' };
+}
+
+export async function buildTurkishMultiPageSyntheticPair(options?: {
+  planRevision?: number;
+}): Promise<TurkishMultiPageSyntheticPair> {
+  const targetStoryId = 'u201';
+  const planRevision = options?.planRevision ?? 1;
+
+  const baseIdmlBuffer = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const baseIdmlSha256 = crypto.createHash('sha256').update(baseIdmlBuffer).digest('hex');
+
+  const docxBuffer = await buildSyntheticDocxBuffer('turkish-multipage-article');
+  const docxSha256 = crypto.createHash('sha256').update(docxBuffer).digest('hex');
+
+  const docxLedger = await buildDocxContentLedger(docxBuffer, {
+    articleId: 'turkish-multipage-article',
+    sourceFileId: 'fixture-turkish-multipage-docx',
+    fileName: 'turkish-multipage-article.docx',
+  });
+
+  if (docxLedger.accounting.unsupportedConstructCount > 0) {
+    throw new Error(
+      `turkish-multipage-article ledger unexpectedly reported unsupported constructs: ${docxLedger.accounting.unsupportedConstructCount}`
+    );
+  }
+
+  const baseReport = await inspectIdmlBuffer(baseIdmlBuffer, {
+    fileId: 'fixture-turkish-multipage-idml',
+    fileName: 'turkish-multipage-base.idml',
+  });
+
+  const initialFrame = baseReport.textFrames.find(
+    (f) => f.frameId === 'tf_article_1' && f.parentStoryId === targetStoryId
+  );
+  if (!initialFrame || !initialFrame.bounds || !initialFrame.pageId) {
+    throw new Error('turkish-multipage-base IDML is missing expected active frame tf_article_1.');
+  }
+  const baseSpread = baseReport.spreads.find((s) => s.spreadId === initialFrame.spreadId);
+  const basePage = baseSpread?.pages.find((p) => p.pageId === initialFrame.pageId);
+  if (!basePage?.rawBounds) {
+    throw new Error('turkish-multipage-base IDML is missing expected page p1 bounds.');
+  }
+
+  const frameWidthPt = Number((initialFrame.bounds.right - initialFrame.bounds.left).toFixed(4));
+  const frameHeightPt = Number((initialFrame.bounds.bottom - initialFrame.bounds.top).toFixed(4));
+  const pageWidthPt = Number((basePage.rawBounds.right - basePage.rawBounds.left).toFixed(4));
+  const pageHeightPt = Number((basePage.rawBounds.bottom - basePage.rawBounds.top).toFixed(4));
+
+  const blocks = docxLedger.blocks.map(mapLedgerBlockToFlowBlock);
+
+  const typography: TypographyLockSpec = {
+    ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    fontSizePt: 10,
+    leadingPt: 14,
+    marginsPt: { top: 56, right: 56, bottom: 56, left: 56 },
+    paragraphSpaceAfterPt: 6,
+    avgCharWidthRatio: 0.56,
+  };
+
+  const overflowLayout = solveOverflowLayout({
+    storyId: targetStoryId,
+    blocks,
+    initialFrames: [
+      {
+        frameId: initialFrame.frameId,
+        pageIndex: 0,
+        pageId: initialFrame.pageId,
+        spreadId: initialFrame.spreadId,
+        widthPt: frameWidthPt,
+        heightPt: frameHeightPt,
+        columnCount: initialFrame.columnCount ?? 1,
+        columnGutterPt: 0,
+        topPt: initialFrame.bounds.top,
+        leftPt: initialFrame.bounds.left,
+        pageBoundsPt: basePage.rawBounds,
+      },
+    ],
+    typography,
+    existingTotalPageCount: baseReport.counts.pages,
+    pageBoundsPt: basePage.rawBounds,
+    planRevision,
+    sourceDocumentSha256: baseIdmlSha256,
+    policy: {
+      allowFrameExpansion: false,
+      allowPageExpansion: true,
+      maxContinuationFrames: 0,
+      maxContinuationPages: 5,
+      targetPageBudget: 6,
+      templatePageGeometry: {
+        pageWidthPt,
+        pageHeightPt,
+        frameWidthPt,
+        frameHeightPt,
+        columnCount: initialFrame.columnCount ?? 1,
+        columnGutterPt: 0,
+      },
+    },
+  });
+
+  if (overflowLayout.status !== 'fit' || overflowLayout.hasOverset) {
+    throw new Error(
+      `buildTurkishMultiPageSyntheticPair overflowLayout failed: status=${overflowLayout.status}`
+    );
+  }
+  if (overflowLayout.totalPagesUsed < 2) {
+    throw new Error(
+      `buildTurkishMultiPageSyntheticPair expected >= 2 pages, got ${overflowLayout.totalPagesUsed}`
+    );
+  }
+
+  const composedResult = await composeMultiFrameIdmlFromOverflowLayout(
+    baseIdmlBuffer,
+    overflowLayout,
+    {
+      expectedStoryId: targetStoryId,
+      expectedSourceTextHash: overflowLayout.binding.sourceTextHash,
+      expectedPlanRevision: planRevision,
+      expectedSourceDocumentSha256: baseIdmlSha256,
+      expectedFrameAssignmentsHash: overflowLayout.binding.frameAssignmentsHash,
+      resolveBlockStyle: resolveTurkishMultipageParagraphStyle,
+    }
+  );
+
+  return {
+    baseIdmlBuffer,
+    baseIdmlSha256,
+    docxBuffer,
+    docxSha256,
+    docxLedger,
+    blocks,
+    overflowLayout,
+    composedResult,
+    composedIdmlBuffer: composedResult.buffer,
+    composedIdmlSha256: composedResult.outputSha256,
+    targetStoryId,
+    expectedFontFamilies: ['Georgia', 'Arial'],
   };
 }

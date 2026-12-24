@@ -6,7 +6,9 @@ export interface SafeCloseTargetDocumentOptions {
   readonly runDir: string;
   readonly runner: AppleEventScriptRunner;
   readonly expectedNativeDocumentId: number;
-  readonly expectedPath?: string;
+  readonly expectedPath?: string | null;
+  readonly allowUnsaved?: boolean;
+  readonly stepName?: string;
   readonly timeoutMs?: number;
 }
 
@@ -36,14 +38,21 @@ export class SafeCloseError extends Error {
 export async function safeCloseTargetDocument(
   options: SafeCloseTargetDocumentOptions,
 ): Promise<SafeCloseReceipt> {
+  const params: Record<string, unknown> = {
+    operation: 'close-target-document',
+    expectedNativeDocumentId: options.expectedNativeDocumentId,
+  };
+  if (options.expectedPath !== undefined) {
+    params.expectedPath = options.expectedPath;
+  }
+  if (options.allowUnsaved !== undefined) {
+    params.allowUnsaved = Boolean(options.allowUnsaved);
+  }
+
   const dispatch = await options.runner({
     runDir: options.runDir,
-    stepName: 'safe-close-target-document',
-    params: {
-      operation: 'close-target-document',
-      expectedNativeDocumentId: options.expectedNativeDocumentId,
-      expectedPath: options.expectedPath,
-    },
+    stepName: options.stepName ?? 'safe-close-target-document',
+    params,
     timeoutMs: options.timeoutMs ?? 10_000,
   });
 
