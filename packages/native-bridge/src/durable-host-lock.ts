@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DEFAULT_INDESIGN_APP_NAME } from './appleevent-runner.ts';
@@ -296,9 +296,10 @@ async function verifyLockFileIdentityAndLockId(
 export class DurableHostLockHandle {
   private _payload: HostLockPayload;
   private readonly _lockFilePath: string;
-  private readonly _fileIdentity?: LockFileIdentity;
+  private _fileIdentity?: LockFileIdentity;
   private _heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private _isReleased = false;
+  private _writeFailed = false;
 
   constructor(
     payload: HostLockPayload,
@@ -374,6 +375,7 @@ export class DurableHostLockHandle {
 
   private async _release(reason?: string): Promise<void> {
     if (this._isReleased) return;
+    if (this._writeFailed) throw new HostLockStateError('HOST_LOCK_UPDATE_FAILED_RECONCILIATION_REQUIRED');
     if (this._payload.state === 'dispatched' || this._payload.state === 'unknown-outcome' ||
         this._payload.state === 'reconciliation-required') {
       throw new HostLockStateError(`Cannot release host lock while outcome is uncertain (${this._payload.state})`);
@@ -420,7 +422,15 @@ export class DurableHostLockHandle {
   }
 
   private async _writeLockFile(): Promise<void> {
-    return withCoordinatedHostLockMutation(this._lockFilePath, () => this._writeLockFileGuarded());
+    if (this._writeFailed) throw new HostLockStateError('HOST_LOCK_UPDATE_FAILED_RECONCILIATION_REQUIRED');
+    try {
+      await withCoordinatedHostLockMutation(this._lockFilePath, () => this._writeLockFileGuarded());
+    } catch (error) {
+      // The durable state may differ from memory after a failed sync or rename.
+      // Never allow this handle to release the lease on that assumption.
+      this._writeFailed = true;
+      throw error;
+    }
   }
 
   private async _writeLockFileGuarded(): Promise<void> {
@@ -433,29 +443,41 @@ export class DurableHostLockHandle {
       );
     }
     const serialized = `${JSON.stringify(this._payload, null, 2)}\n`;
-    const handle = await open(
-      this._lockFilePath,
-      fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
-    );
+    // Publish a fully synced replacement. A crash before rename leaves the
+    // previous lock intact. A crash after rename leaves a complete new lock.
+    // An interrupted writer can leave an .update-* file and the mutation guard.
+    // Neither is automatically removed after a crash. Operators must stop all
+    // writers and inspect the guard, lock and orphan before manual cleanup.
+    const temporaryPath = this._lockFilePath + '.update-' + randomUUID();
+    const handle = await open(temporaryPath,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+    let published = false;
+    let replacementIdentity: LockFileIdentity;
     try {
-      const opened = await handle.stat();
-      if (
-        !opened.isFile() ||
-        opened.dev !== before.dev ||
-        opened.ino !== before.ino ||
-        opened.nlink !== 1 ||
-        (this._fileIdentity &&
-          (opened.dev !== this._fileIdentity.dev || opened.ino !== this._fileIdentity.ino))
-      ) {
-        throw new HostLockStateError(
-          `Refusing to update lock file at ${this._lockFilePath}: lock file identity changed during open`,
-        );
+      const replacement = await handle.stat();
+      if (!replacement.isFile() || replacement.nlink !== 1) {
+        throw new HostLockStateError('UNSAFE_HOST_LOCK_REPLACEMENT');
       }
-      await handle.truncate(0);
+      replacementIdentity = { dev: replacement.dev, ino: replacement.ino };
       await handle.writeFile(serialized, { encoding: 'utf8' });
       await handle.sync();
+      // Cooperating writers hold the guard. Recheck immediately before
+      // replacement to reject external changes during preparation.
+      const current = await verifyLockFileIdentityAndLockId(
+        this._lockFilePath, { dev: before.dev, ino: before.ino }, this._payload.lockId);
+      if (current !== 'match') throw new HostLockStateError('HOST_LOCK_UPDATE_IDENTITY_MISMATCH');
+      await rename(temporaryPath, this._lockFilePath);
+      published = true;
+      // The path now names the new inode even if directory sync fails.
+      this._fileIdentity = replacementIdentity;
+      const directory = await open(path.dirname(this._lockFilePath), fsConstants.O_RDONLY);
+      try { await directory.sync(); } finally { await directory.close(); }
     } finally {
-      await handle.close();
+      try { await handle.close(); } finally {
+        if (!published) await unlink(temporaryPath).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+      }
     }
   }
 }
