@@ -70,6 +70,6 @@ export function createCoordinatedNativeWorker<Scope>(
     if (!dispatched || receipt.ok !== true || receipt.jobId !== binding.jobId) {
       throw new Error('COORDINATED_NATIVE_RESULT_BINDING_MISMATCH');
     }
-    return 'succeeded';
+    return 'succeeded' as const;
   };
 }
