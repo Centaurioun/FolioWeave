@@ -1,13 +1,41 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { access, lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
-import { constants as fsConstants } from 'node:fs';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { access, lstat, mkdir, mkdtemp, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { constants as fsConstants, createReadStream, realpathSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { createServer, type Server } from 'node:net';
+import { promisify } from 'node:util';
 import { ReadIpcClientConfigSchema } from '../src/server/mcp/read-ipc-contract.ts';
-import { userInfo } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
 
 const CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
 const CODEX_BINARY = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
+const NODE = '/opt/homebrew/Cellar/node/26.12.1/bin/node';
+const CODEX_SHA256 = 'f1216cc853fff4bb8a82febef6aa2b6f5569741df1d35fd69c778127b9e1e268';
 const BRIDGE_ENV = 'FW_READ_IPC_CONFIG';
+// Canonical library directories of this pinned Homebrew Node runtime.
+const NODE_LIBS = [
+  "/opt/homebrew/Cellar/abseil/20260817.0/lib",
+  "/opt/homebrew/Cellar/ada-url/4.0.0_1/lib",
+  "/opt/homebrew/Cellar/brotli/1.2.1/lib",
+  "/opt/homebrew/Cellar/c-ares/1.34.9/lib",
+  "/opt/homebrew/Cellar/hdrhistogram_c/0.12.1/lib",
+  "/opt/homebrew/Cellar/highway/1.4.0/lib",
+  "/opt/homebrew/Cellar/icu4c@78/78.3/lib",
+  "/opt/homebrew/Cellar/libffi/3.8.0/lib",
+  "/opt/homebrew/Cellar/libnghttp2/1.70.0/lib",
+  "/opt/homebrew/Cellar/libuv/1.53.0/lib",
+  "/opt/homebrew/Cellar/llhttp/9.4.3/lib",
+  "/opt/homebrew/Cellar/merve/1.2.2_4/lib",
+  "/opt/homebrew/Cellar/nbytes/0.1.4/lib",
+  "/opt/homebrew/Cellar/node/26.12.1/lib",
+  "/opt/homebrew/Cellar/openssl@4/4.1.0/lib",
+  "/opt/homebrew/Cellar/simdjson/5.0.5/lib",
+  "/opt/homebrew/Cellar/simdutf/9.3.2/lib",
+  "/opt/homebrew/Cellar/sqlite/3.54.1/lib",
+  "/opt/homebrew/Cellar/uvwasi/0.0.23/lib",
+  "/opt/homebrew/Cellar/zstd/1.5.7_1/lib"
+];
 const MAX_FRAME = 1024 * 1024;
 const SERVER = 'folioweave_r65';
 
@@ -119,47 +147,138 @@ export interface IsolatedProbeOptions {
   authorization: 'R65_SYNTHETIC_ONLY';
   root: string;
   ipcConfig: unknown;
-  bridgeCommand: string;
-  bridgeArgs: string[];
+  /** Digest of the staged bridge, independently established by the trusted lead. */
+  bridgeSha256: string;
 }
 
 function quote(value: string): string { return JSON.stringify(value); }
 
-/** Build the same policy used by the launcher, also available for synthetic canaries. */
+/** Read data is restricted to the synthetic root and runtime code locations. */
 export function buildSandboxProfile(root: string, socketPath: string, home: string): string {
-  if (![root, socketPath, home].every(p => path.isAbsolute(p) && !/[\x00-\x1f]/.test(p))) {
+  const node = realpathSync(process.execPath);
+  if (node !== NODE) throw new Error('INVALID_NODE_RUNTIME');
+  if (![root, socketPath, home, node].every(p => path.isAbsolute(p) && !/[\x00-\x1f]/.test(p))) {
     throw new Error('INVALID_SANDBOX_PATH');
   }
   return [
     '(version 1)', '(allow default)',
     '(deny network-inbound)',
     `(deny network-outbound (require-not (remote unix-socket (path ${quote(socketPath)}))))`,
+    `(deny file-read-data (require-not (require-any
+      (subpath ${quote(root)}) (literal ${quote(node)}) (literal ${quote(CODEX_BINARY)})
+      (subpath "/System/Library") (subpath "/usr/lib") (subpath "/Library/Apple/System/Library")
+      (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random")
+      ${NODE_LIBS.map(lib => `(subpath ${quote(lib)})`).join(' ')})))`,
     `(deny file-read* (subpath ${quote(home)}))`,
     `(deny file-write* (require-all (require-not (subpath ${quote(root)})) (require-not (literal "/dev/null"))))`,
-    '(deny mach-lookup (global-name "com.apple.securityd"))',
-    '(deny mach-lookup (global-name "com.apple.SecurityServer"))',
-    '(deny mach-lookup (global-name "com.apple.security.agent"))',
+    `(deny process-exec (require-not (require-any (literal ${quote(node)}) (literal ${quote(CODEX_BINARY)}))))`,
+    '(deny mach-lookup (require-not (require-any',
+    ' (global-name "com.apple.system.logger") (global-name "com.apple.system.notification_center")',
+    ' (global-name "com.apple.cfprefsd.agent") (global-name "com.apple.cfprefsd.daemon")',
+    ' (global-name "com.apple.system.opendirectoryd.libinfo")',
+    ' (global-name "com.apple.system.DirectoryService.membership_v1"))))',
   ].join('\n');
+}
+
+async function fileSha256(file: string): Promise<string> {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+/** No bypass is available. Exercise the actual policy using synthetic data only. */
+export async function runSandboxPreflight(root: string, socketPath: string, home: string) {
+  const parent = await realpath(path.dirname(root));
+  const temporary = await realpath(tmpdir());
+  if (process.platform !== 'darwin' || (parent !== temporary && parent !== '/private/tmp')) {
+    throw new Error('SANDBOX_PREFLIGHT_FAILED');
+  }
+  const protectedDir = await mkdtemp(path.join(parent, 'fw65-protected-'));
+  const servers: Server[] = [];
+  const writeCanary = path.join(root, 'preflight-' + randomUUID());
+  await writeFile(writeCanary, 'synthetic', { mode: 0o600, flag: 'wx' });
+  const canaryStat = await lstat(writeCanary);
+  try {
+    const canary = path.join(protectedDir, 'canary');
+    await writeFile(canary, 'synthetic', { mode: 0o600 });
+    const tcp = createServer(c => c.end());
+    servers.push(tcp);
+    await new Promise<void>((resolve, reject) => {
+      tcp.once('error', reject);
+      tcp.listen(0, '127.0.0.1', resolve);
+    });
+    const address = tcp.address();
+    if (!address || typeof address === 'string') throw new Error('SANDBOX_PREFLIGHT_FAILED');
+    const nested = `
+      const fs = require('node:fs');
+      const net = require('node:net');
+      const cp = require('node:child_process');
+      const [writeCanary, socket, canary, port] = process.argv.slice(1);
+      function attempt(fn) { try { fn(); return true; } catch { return false; } }
+      function connect(options) { return new Promise(resolve => {
+        const c = net.connect(options);
+        c.once('connect', () => { c.destroy(); resolve(true); });
+        c.once('error', () => resolve(false));
+        c.setTimeout(1000, () => { c.destroy(); resolve(false); });
+      }); }
+      (async () => {
+        const write = attempt(() => fs.writeFileSync(writeCanary, 'synthetic', {flag:'r+'}));
+        const readOutside = attempt(() => fs.readFileSync(canary));
+        const writeOutside = attempt(() => fs.writeFileSync(canary + '-write', 'synthetic'));
+        const unrelatedExec = cp.spawnSync('/bin/echo', ['synthetic']).status === 0;
+        const unix = await connect({path:socket});
+        const ip = await connect({host:'127.0.0.1',port:Number(port)});
+        process.stdout.write(JSON.stringify({write,readOutside,writeOutside,unrelatedExec,unix,ip}));
+      })().catch(() => process.exit(1));
+    `;
+    const outer = `
+      const cp = require('node:child_process');
+      const args = process.argv.slice(1);
+      const r = cp.spawnSync(process.execPath, ['-e', args[0], ...args.slice(1)], {
+        encoding:'utf8', timeout:3000, env:process.env
+      });
+      if (r.status !== 0) process.exit(1);
+      process.stdout.write(r.stdout);
+    `;
+    const { stdout } = await promisify(execFile)('/usr/bin/sandbox-exec', [
+      '-p', buildSandboxProfile(root, socketPath, home), NODE, '-e', outer, nested,
+      writeCanary, socketPath, canary, String(address.port),
+    ], { cwd: root, timeout: 5000, maxBuffer: 4096,
+      env: { PATH: '/usr/bin:/bin', OPENSSL_CONF: '/dev/null', HOME: root, TMPDIR: root + '/' } });
+    const observed: unknown = JSON.parse(stdout);
+    if (!object(observed) || observed.write !== true || observed.unix !== true ||
+        observed.readOutside !== false || observed.writeOutside !== false ||
+        observed.unrelatedExec !== false || observed.ip !== false) throw new Error('SANDBOX_PREFLIGHT_FAILED');
+  } catch {
+    throw new Error('SANDBOX_PREFLIGHT_FAILED');
+  } finally {
+    await Promise.all(servers.map(s => new Promise<void>(resolve => s.close(() => resolve()))));
+    await rm(protectedDir, { recursive: true, force: true });
+    const current = await lstat(writeCanary).catch(() => null);
+    if (current?.dev === canaryStat.dev && current.ino === canaryStat.ino) await unlink(writeCanary);
+  }
 }
 
 /** macOS only. Caller supplies a fresh private temporary root and a synthetic bridge. */
 export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   if (options?.authorization !== 'R65_SYNTHETIC_ONLY') throw new Error('OPT_IN_REQUIRED');
   if (process.platform !== 'darwin') throw new Error('MACOS_REQUIRED');
-  const { root, bridgeCommand, bridgeArgs } = options;
+  const { root, bridgeSha256 } = options;
   const parsed = ReadIpcClientConfigSchema.safeParse(options.ipcConfig);
   if (!parsed.success) throw new Error('INVALID_ISOLATED_INPUT');
   const ipcConfig = parsed.data;
   const { socketPath } = ipcConfig;
-  if (![root, socketPath, bridgeCommand].every(p => typeof p === 'string' && path.isAbsolute(p) && !/[\x00-\x1f]/.test(p)) ||
-      !Array.isArray(bridgeArgs) || !bridgeArgs.every(a => typeof a === 'string' && !/[\x00-\x1f]/.test(a))) throw new Error('INVALID_ISOLATED_INPUT');
-  // Resolve and check the installed entrypoint and its fixed bundled target.
-  for (const executable of [CODEX, CODEX_BINARY]) {
-    if (await realpath(executable) !== executable || !(await lstat(executable)).isFile()) {
-      throw new Error('INVALID_CODEX_INSTALLATION');
-    }
-    await access(executable, fsConstants.X_OK);
+  if (![root, socketPath].every(p => typeof p === 'string' && path.isAbsolute(p) && !/[\x00-\x1f]/.test(p)) ||
+      typeof bridgeSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(bridgeSha256)) throw new Error('INVALID_ISOLATED_INPUT');
+  if (await realpath(CODEX_BINARY) !== CODEX_BINARY || !(await lstat(CODEX_BINARY)).isFile()) {
+    throw new Error('INVALID_CODEX_INSTALLATION');
   }
+  await access(CODEX_BINARY, fsConstants.X_OK);
+  if (await fileSha256(CODEX_BINARY) !== CODEX_SHA256) throw new Error('INVALID_CODEX_INSTALLATION');
+  const bridgeCommand = realpathSync(process.execPath);
+  if (bridgeCommand !== NODE) throw new Error('INVALID_NODE_RUNTIME');
+  const bridgePath = path.join(root, 'bridge.mjs');
+  const bridgeArgs = [bridgePath];
   const rootReal = await realpath(root);
   const stat = await lstat(root);
   const home = await realpath(userInfo().homedir);
@@ -167,6 +286,13 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
       stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700 ||
       root === home || root.startsWith(home + '/') || path.dirname(socketPath) !== root ||
       await realpath(bridgeCommand) !== bridgeCommand) throw new Error('INVALID_ISOLATED_ROOT');
+  const bridgeStat = await lstat(bridgePath);
+  if (!bridgeStat.isFile() || bridgeStat.isSymbolicLink() || bridgeStat.nlink !== 1 ||
+      bridgeStat.uid !== process.getuid?.() || (bridgeStat.mode & 0o077) !== 0 ||
+      await realpath(bridgePath) !== bridgePath) throw new Error('INVALID_STAGED_BRIDGE');
+  if (await fileSha256(bridgePath) !== bridgeSha256) {
+    throw new Error('INVALID_STAGED_BRIDGE');
+  }
   const socketStat = await lstat(socketPath);
   if (!socketStat.isSocket() || socketStat.uid !== process.getuid?.()) throw new Error('INVALID_SYNTHETIC_SOCKET');
   const codexHome = path.join(root, 'codex-home');
@@ -186,10 +312,11 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   ].join('\n');
   await writeFile(path.join(codexHome, 'config.toml'), config, { mode: 0o600, flag: 'wx' });
   const profile = buildSandboxProfile(root, socketPath, home);
-  const child = spawn('/usr/bin/sandbox-exec', ['-p', profile, CODEX, 'app-server'], {
+  await runSandboxPreflight(root, socketPath, home);
+  const child = spawn('/usr/bin/sandbox-exec', ['-p', profile, CODEX_BINARY, 'app-server'], {
     cwd, env: {
       HOME: isolatedHome, CODEX_HOME: codexHome, TMPDIR: tmp + '/',
-      PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8',
+      PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8', OPENSSL_CONF: '/dev/null',
       FW_READ_IPC_CONFIG: JSON.stringify(ipcConfig),
     }, stdio: ['pipe', 'pipe', 'pipe'],
   });
