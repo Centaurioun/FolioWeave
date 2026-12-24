@@ -1,0 +1,24 @@
+import { openExecutionAuthority } from '../../src/server/execution-authority-store.js';
+
+const input = JSON.parse(process.argv[2]) as {
+  dataRoot: string;
+  action: 'reserve' | 'retire' | 'beginDispatch';
+  args: Record<string, string>;
+};
+const store = openExecutionAuthority({ dataRoot: input.dataRoot });
+process.send?.({ type: 'ready' });
+process.once('message', () => {
+  try {
+    const result = input.action === 'reserve'
+      ? store.reserve(input.args as Parameters<typeof store.reserve>[0])
+      : input.action === 'retire'
+        ? store.retire(input.args as Parameters<typeof store.retire>[0])
+        : store.beginDispatch(input.args as Parameters<typeof store.beginDispatch>[0]);
+    process.send?.({ type: 'result', ok: true, result });
+  } catch (error) {
+    process.send?.({ type: 'result', ok: false, error: String(error) });
+  } finally {
+    // Keep the process alive at the durable receipt barrier for crash tests.
+    process.once('disconnect', () => store.close());
+  }
+});
