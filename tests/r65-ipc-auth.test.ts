@@ -107,3 +107,77 @@ test('server rejects a client proof replayed against a fresh challenge', async (
     await assert.rejects(second.channel.receive());
   } finally { for (const channel of channels) channel.close(); await f.cleanup(); }
 });
+
+test('pending session resolutions stay bounded after disconnected handshakes', async () => {
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-auth-')));
+  const socketPath = path.join(dir, 'read.sock');
+  const authority = createReadSessionAuthority({ binding });
+  let calls = 0;
+  let release!: () => void;
+  const gate = new Promise<null>(resolve => { release = () => resolve(null); });
+  const waiters: (() => void)[] = [];
+  const host = await listenReadIpc({ socketPath, binding, authority,
+    resolveSession() { calls++; for (const notify of waiters.splice(0)) notify(); return gate; },
+    source: { async read() { return null; } },
+  });
+  const channels: ReturnType<typeof createReadIpcFrameChannel>[] = [];
+  async function open() {
+    const socket = createConnection(socketPath);
+    socket.on('error', () => {});
+    const channel = createReadIpcFrameChannel(socket);
+    channels.push(channel);
+    await channel.send({ type: 'hello', version: 1, binding, sessionId: 'session',
+      clientNonce: randomBytes(32).toString('base64url') });
+    return channel;
+  }
+  async function waitForCalls(count: number) {
+    while (calls < count) await Promise.race([
+      new Promise<void>(resolve => waiters.push(resolve)),
+      new Promise<never>((_, reject) => { const timer = setTimeout(() => reject(new Error('lookup not reached')), 1500); timer.unref(); }),
+    ]);
+  }
+  try {
+    for (let i = 1; i <= 8; i++) {
+      const channel = await open();
+      await waitForCalls(i);
+      channel.close();
+    }
+    const extra = await open();
+    await assert.rejects(extra.receive());
+    assert.equal(calls, 8);
+  } finally {
+    release();
+    for (const channel of channels) channel.close();
+    await host.close();
+    authority.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('close reports unresolved session work after its bounded deadline', async () => {
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-auth-')));
+  const socketPath = path.join(dir, 'read.sock');
+  const authority = createReadSessionAuthority({ binding });
+  let started!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  let release!: () => void;
+  const gate = new Promise<null>(resolve => { release = () => resolve(null); });
+  const host = await listenReadIpc({ socketPath, binding, authority,
+    resolveSession() { started(); return gate; }, source: { async read() { return null; } },
+  });
+  const socket = createConnection(socketPath);
+  socket.on('error', () => {});
+  const channel = createReadIpcFrameChannel(socket);
+  try {
+    await channel.send({ type: 'hello', version: 1, binding, sessionId: 'session',
+      clientNonce: randomBytes(32).toString('base64url') });
+    await entered;
+    await assert.rejects(host.close(), /unresolved|pending|quiescen/i);
+  } finally {
+    release();
+    channel.close();
+    await host.close().catch(() => {});
+    authority.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
