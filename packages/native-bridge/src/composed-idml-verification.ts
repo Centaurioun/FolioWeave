@@ -12,6 +12,7 @@ export type ComposedIdmlVerificationErrorCode =
   | 'NATIVE_COMPOSED_INSPECTION_FAILED'
   | 'NATIVE_STORY_IDENTITY_MISMATCH'
   | 'NATIVE_OVERSET_DETECTED'
+  | 'NATIVE_OVERSET_MEASUREMENT_UNAVAILABLE'
   | 'NATIVE_MISSING_FONTS'
   | 'NATIVE_TYPOGRAPHY_MISMATCH';
 
@@ -572,6 +573,32 @@ export function buildAndVerifyIdmlToNativeIdentityMapping(
     );
   }
 
+  if (matchedStory.containerFrameIds.length > 0) {
+    const orderedNativeIds = nativeOrderedFrames.map((f) => f.id);
+    if (
+      matchedStory.containerFrameIds.length !== orderedNativeIds.length ||
+      matchedStory.containerFrameIds.some((id, idx) => id !== orderedNativeIds[idx])
+    ) {
+      throw new ComposedIdmlVerificationError(
+        'NATIVE_STORY_IDENTITY_MISMATCH',
+        `Matched native story "${matchedStory.id}" containerFrameIds [${matchedStory.containerFrameIds.join(', ')}] do not match traversed frame chain [${orderedNativeIds.join(', ')}].`,
+      );
+    }
+  }
+
+  if (matchedStory.overset === true) {
+    throw new ComposedIdmlVerificationError(
+      'NATIVE_OVERSET_DETECTED',
+      `Matched native story "${matchedStory.id}" reported overset === true.`,
+    );
+  }
+  if (matchedStory.overset !== false) {
+    throw new ComposedIdmlVerificationError(
+      'NATIVE_OVERSET_MEASUREMENT_UNAVAILABLE',
+      `Matched native story "${matchedStory.id}" has unmeasured overset (${String(matchedStory.overset)}).`,
+    );
+  }
+
   const nativePageById = new Map<string, NativeComposedPage>(
     nativeReport.pages.map((p) => [p.id, p]),
   );
@@ -636,7 +663,7 @@ export function buildAndVerifyIdmlToNativeIdentityMapping(
     }
     if (nativeFrame.overset !== false) {
       throw new ComposedIdmlVerificationError(
-        'NATIVE_STORY_IDENTITY_MISMATCH',
+        'NATIVE_OVERSET_MEASUREMENT_UNAVAILABLE',
         `Native frame "${nativeFrame.id}" (mapped to "${idmlFrameId}") has unmeasured overset (${String(nativeFrame.overset)}).`,
       );
     }
@@ -752,7 +779,7 @@ export function verifyComposedNativeTypographyAndFonts(
     );
   }
 
-  // 1. Fail closed on any overset
+  // 1. Fail closed on any overset or unmeasurable overset
   if (nativeReport.preflightSummary.hasOverset) {
     throw new ComposedIdmlVerificationError(
       'NATIVE_OVERSET_DETECTED',
@@ -765,6 +792,12 @@ export function verifyComposedNativeTypographyAndFonts(
       `Target native story "${targetNativeStoryId}" has overset === true.`,
     );
   }
+  if (targetStory.overset !== false) {
+    throw new ComposedIdmlVerificationError(
+      'NATIVE_OVERSET_MEASUREMENT_UNAVAILABLE',
+      `Target native story "${targetNativeStoryId}" has unmeasured overset (${String(targetStory.overset)}).`,
+    );
+  }
   const mappedSet = options.mappedNativeFrameIds ? new Set(options.mappedNativeFrameIds) : null;
   for (const frame of nativeReport.textFrames) {
     if ((mappedSet && mappedSet.has(frame.id)) || frame.storyId === targetNativeStoryId) {
@@ -772,6 +805,12 @@ export function verifyComposedNativeTypographyAndFonts(
         throw new ComposedIdmlVerificationError(
           'NATIVE_OVERSET_DETECTED',
           `Native text frame "${frame.id}" in story "${targetNativeStoryId}" has overset === true.`,
+        );
+      }
+      if (frame.overset !== false) {
+        throw new ComposedIdmlVerificationError(
+          'NATIVE_OVERSET_MEASUREMENT_UNAVAILABLE',
+          `Native text frame "${frame.id}" in story "${targetNativeStoryId}" has unmeasured overset (${String(frame.overset)}).`,
         );
       }
     }
@@ -824,7 +863,7 @@ export function verifyComposedNativeTypographyAndFonts(
     }
   }
 
-  // 3. Per-style typography & expectedTypography validation
+  // 3. Per-style typography & expectedTypography validation (fail closed)
   const normalizedMetrics = new Map<string, ExpectedStyleMetric>();
   if (options.expectedStyleMetrics) {
     for (const [key, metric] of Object.entries(options.expectedStyleMetrics)) {
@@ -833,7 +872,15 @@ export function verifyComposedNativeTypographyAndFonts(
     }
   }
 
-  if (options.expectedBlocks && options.expectedBlocks.length > 0) {
+  const hasExpectedStyleMetrics =
+    options.expectedStyleMetrics !== undefined && Object.keys(options.expectedStyleMetrics).length > 0;
+  if (options.expectedBlocks !== undefined) {
+    if (!hasExpectedStyleMetrics && !options.expectedTypography) {
+      throw new ComposedIdmlVerificationError(
+        'NATIVE_TYPOGRAPHY_MISMATCH',
+        `Expected expectedStyleMetrics or expectedTypography when expectedBlocks are provided for story "${targetNativeStoryId}".`,
+      );
+    }
     if (targetStory.paragraphs.length !== options.expectedBlocks.length) {
       throw new ComposedIdmlVerificationError(
         'NATIVE_TYPOGRAPHY_MISMATCH',
@@ -844,56 +891,65 @@ export function verifyComposedNativeTypographyAndFonts(
 
   for (let i = 0; i < targetStory.paragraphs.length; i += 1) {
     const para = targetStory.paragraphs[i]!;
-    const expectedBlockStyle = options.expectedBlocks?.[i]?.styleName ?? null;
-    const actualStyleRaw = para.styleName;
+    if (typeof para.styleName !== 'string' || para.styleName.trim().length === 0) {
+      throw new ComposedIdmlVerificationError(
+        'NATIVE_TYPOGRAPHY_MISMATCH',
+        `Paragraph ${i} in story "${targetNativeStoryId}" is missing a non-empty native styleName (got ${String(para.styleName)}).`,
+      );
+    }
 
-    if (expectedBlockStyle !== null && actualStyleRaw !== null) {
-      if (stripParagraphStylePrefix(actualStyleRaw) !== stripParagraphStylePrefix(expectedBlockStyle)) {
+    const expectedBlockStyle = options.expectedBlocks?.[i]?.styleName ?? null;
+    if (expectedBlockStyle !== null) {
+      if (stripParagraphStylePrefix(para.styleName) !== stripParagraphStylePrefix(expectedBlockStyle)) {
         throw new ComposedIdmlVerificationError(
           'NATIVE_TYPOGRAPHY_MISMATCH',
-          `Paragraph ${i} style mismatch: expected "${expectedBlockStyle}", got "${actualStyleRaw}".`,
+          `Paragraph ${i} style mismatch: expected "${expectedBlockStyle}", got "${para.styleName}".`,
         );
       }
     }
 
-    const lookupStyle = actualStyleRaw ?? expectedBlockStyle;
-    const matchedMetric = lookupStyle
-      ? (normalizedMetrics.get(lookupStyle) ?? normalizedMetrics.get(stripParagraphStylePrefix(lookupStyle)))
-      : undefined;
+    if (typeof para.pointSize !== 'number' || !Number.isFinite(para.pointSize) || para.pointSize <= 0) {
+      throw new ComposedIdmlVerificationError(
+        'NATIVE_TYPOGRAPHY_MISMATCH',
+        `Paragraph ${i} (${para.styleName}) has invalid or missing pointSize (${String(para.pointSize)}).`,
+      );
+    }
+    if (typeof para.leading !== 'number' || !Number.isFinite(para.leading) || para.leading <= 0) {
+      throw new ComposedIdmlVerificationError(
+        'NATIVE_TYPOGRAPHY_MISMATCH',
+        `Paragraph ${i} (${para.styleName}) has invalid or missing leading (${String(para.leading)}).`,
+      );
+    }
 
-    if (matchedMetric) {
-      if (typeof para.pointSize === 'number') {
-        if (Math.abs(para.pointSize - matchedMetric.pointSize) > metricTolerancePt) {
-          throw new ComposedIdmlVerificationError(
-            'NATIVE_TYPOGRAPHY_MISMATCH',
-            `Paragraph ${i} (${lookupStyle}) pointSize mismatch: expected ${matchedMetric.pointSize} pt, got ${para.pointSize} pt.`,
-          );
-        }
+    const matchedMetric =
+      normalizedMetrics.get(para.styleName) ??
+      normalizedMetrics.get(stripParagraphStylePrefix(para.styleName));
+
+    if (options.expectedStyleMetrics !== undefined && !matchedMetric) {
+      throw new ComposedIdmlVerificationError(
+        'NATIVE_TYPOGRAPHY_MISMATCH',
+        `Paragraph ${i} style "${para.styleName}" has no entry in expectedStyleMetrics.`,
+      );
+    }
+
+    const targetMetric: ExpectedStyleMetric | undefined =
+      matchedMetric ??
+      (options.expectedStyleMetrics === undefined && options.expectedTypography
+        ? { pointSize: options.expectedTypography.fontSizePt, leading: options.expectedTypography.leadingPt }
+        : undefined);
+
+    if (targetMetric) {
+      if (Math.abs(para.pointSize - targetMetric.pointSize) > metricTolerancePt) {
+        throw new ComposedIdmlVerificationError(
+          'NATIVE_TYPOGRAPHY_MISMATCH',
+          `Paragraph ${i} (${para.styleName}) pointSize mismatch: expected ${targetMetric.pointSize} pt, got ${para.pointSize} pt.`,
+        );
       }
-      if (typeof para.leading === 'number') {
-        if (Math.abs(para.leading - matchedMetric.leading) > metricTolerancePt) {
-          throw new ComposedIdmlVerificationError(
-            'NATIVE_TYPOGRAPHY_MISMATCH',
-            `Paragraph ${i} (${lookupStyle}) leading mismatch: expected ${matchedMetric.leading} pt, got ${para.leading} pt.`,
-          );
-        }
-      }
-    } else if (options.expectedTypography) {
-      if (typeof para.pointSize === 'number') {
-        if (Math.abs(para.pointSize - options.expectedTypography.fontSizePt) > metricTolerancePt) {
-          throw new ComposedIdmlVerificationError(
-            'NATIVE_TYPOGRAPHY_MISMATCH',
-            `Paragraph ${i} pointSize mismatch against expectedTypography: expected ${options.expectedTypography.fontSizePt} pt, got ${para.pointSize} pt.`,
-          );
-        }
-      }
-      if (typeof para.leading === 'number') {
-        if (Math.abs(para.leading - options.expectedTypography.leadingPt) > metricTolerancePt) {
-          throw new ComposedIdmlVerificationError(
-            'NATIVE_TYPOGRAPHY_MISMATCH',
-            `Paragraph ${i} leading mismatch against expectedTypography: expected ${options.expectedTypography.leadingPt} pt, got ${para.leading} pt.`,
-          );
-        }
+      if (Math.abs(para.leading - targetMetric.leading) > metricTolerancePt) {
+        throw new ComposedIdmlVerificationError(
+          'NATIVE_TYPOGRAPHY_MISMATCH',
+          `Paragraph ${i} (${para.styleName}) leading mismatch: expected ${targetMetric.leading} pt, got ${para.leading} pt.`,
+        );
       }
     }
   }

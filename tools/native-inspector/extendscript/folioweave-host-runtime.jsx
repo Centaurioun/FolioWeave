@@ -1142,14 +1142,56 @@
     doc.exportFile(format, pdfFile, false, preset);
 
     var oversetStories = [];
+    var unmeasurableOversetStories = [];
     try {
-      for (var s = 0; s < doc.stories.length; s++) {
-        var st = doc.stories.item(s);
-        if (st.overflows === true) {
-          oversetStories.push(numericId(st.id));
+      if (!doc.stories || !isSafeInt(doc.stories.length)) {
+        unmeasurableOversetStories.push("stories-collection-unavailable");
+      } else {
+        for (var s = 0; s < doc.stories.length; s++) {
+          var st = null;
+          try {
+            st = typeof doc.stories.item === "function" ? doc.stories.item(s) : doc.stories[s];
+            if (st && typeof st.overflows === "boolean") {
+              if (st.overflows === true) {
+                oversetStories.push(numericId(st.id));
+              }
+            } else {
+              unmeasurableOversetStories.push(numericId(st && st.id) || ("story-index-" + s));
+            }
+          } catch (_eStItem) {
+            unmeasurableOversetStories.push(numericId(st && st.id) || ("story-index-" + s));
+          }
         }
       }
-    } catch (_eSt) {}
+    } catch (_eSt) {
+      unmeasurableOversetStories.push("stories-collection-error");
+    }
+
+    var oversetFrames = [];
+    var unmeasurableOversetFrames = [];
+    try {
+      if (!doc.textFrames || !isSafeInt(doc.textFrames.length)) {
+        unmeasurableOversetFrames.push("textframes-collection-unavailable");
+      } else {
+        for (var fi = 0; fi < doc.textFrames.length; fi++) {
+          var tf = null;
+          try {
+            tf = typeof doc.textFrames.item === "function" ? doc.textFrames.item(fi) : doc.textFrames[fi];
+            if (tf && typeof tf.overflows === "boolean") {
+              if (tf.overflows === true) {
+                oversetFrames.push(numericId(tf.id));
+              }
+            } else {
+              unmeasurableOversetFrames.push(numericId(tf && tf.id) || ("frame-index-" + fi));
+            }
+          } catch (_eTfItem) {
+            unmeasurableOversetFrames.push(numericId(tf && tf.id) || ("frame-index-" + fi));
+          }
+        }
+      }
+    } catch (_eTf) {
+      unmeasurableOversetFrames.push("textframes-collection-error");
+    }
 
     var missingFonts = [];
     var installedStatus = (typeof FontStatus !== "undefined" && FontStatus.INSTALLED) ? FontStatus.INSTALLED : 1718841198;
@@ -1172,8 +1214,11 @@
       pageCount: doc.pages ? doc.pages.length : 0,
       spreadCount: doc.spreads ? doc.spreads.length : 0,
       preflightSummary: {
-        hasOverset: oversetStories.length > 0,
+        hasOverset: oversetStories.length > 0 || oversetFrames.length > 0,
         oversetStoryIds: oversetStories,
+        oversetFrameIds: oversetFrames,
+        unmeasurableOversetStoryIds: unmeasurableOversetStories,
+        unmeasurableOversetFrameIds: unmeasurableOversetFrames,
         hasMissingFonts: missingFonts.length > 0,
         missingFonts: missingFonts
       }

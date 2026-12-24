@@ -21,10 +21,26 @@ export interface MockExtendScriptFaultInjection {
   appName?: string;
   /** Override host app.version. */
   appVersion?: string;
+  /** Optional stage selector for typography/structural faults (defaults to oversetStage ?? 'always'). */
+  faultStage?: MockFaultStage | null;
   /** Simulate native overset at pre-save, post-reopen, or always. */
   oversetStage?: MockFaultStage | null;
   /** Frame index (0-based) to mark overset (defaults to last frame of first active story). */
   oversetFrameIndex?: number;
+  /** Set appliedParagraphStyle = null on the given 0-based paragraph index. */
+  nullParagraphStyleIndex?: number;
+  /** Set pointSize = null on the given 0-based paragraph index. */
+  nullPointSizeIndex?: number;
+  /** Set leading = 'AUTO' (non-numeric) on the given 0-based paragraph index. */
+  nullLeadingIndex?: number;
+  /** Override pointSize on a specific 0-based paragraph index. */
+  alteredPointSize?: { index: number; pointSize: number };
+  /** Set story.overflows = undefined so JSX reports null / unmeasurable overset. */
+  nonBooleanStoryOverset?: boolean;
+  /** Set frame.overflows = undefined on the given 0-based frame index. */
+  nonBooleanFrameOversetIndex?: number;
+  /** Reorder story.textContainers without changing previousTextFrame/nextTextFrame. */
+  containerFrameOrderMismatch?: boolean;
   /** Mark listed font families/names as missing/uninstalled (or inject missing font if absent). */
   missingFonts?: string[];
   /** Mutate story text contents at the matching stage. */
@@ -721,14 +737,23 @@ export function createMockExtendScriptHost(
         }
       }
 
-      const storyParagraphs: any[] = parasSpec.map((p) => {
+      const typoFaultActive = stageMatches(currentFaults.faultStage ?? currentFaults.oversetStage ?? 'always', docStage);
+      const storyParagraphs: any[] = parasSpec.map((p, pi) => {
         const pStyleObj = styleObjByName.get(p.styleName) ?? paragraphStyles[1];
         const fontName = p.fontFamily ?? pStyleObj?.appliedFont ?? 'Georgia';
+        const isNullStyle = si === 0 && typoFaultActive && currentFaults.nullParagraphStyleIndex === pi;
+        const isNullPt = si === 0 && typoFaultActive && currentFaults.nullPointSizeIndex === pi;
+        const isNullLead = si === 0 && typoFaultActive && currentFaults.nullLeadingIndex === pi;
+        const isAlteredPt = si === 0 && typoFaultActive && currentFaults.alteredPointSize?.index === pi;
         return {
-          appliedParagraphStyle: pStyleObj,
+          appliedParagraphStyle: isNullStyle ? null : pStyleObj,
           appliedFont: { fontFamily: fontName, name: fontName },
-          pointSize: p.pointSize ?? pStyleObj?.pointSize ?? 10,
-          leading: p.leading ?? pStyleObj?.leading ?? 14,
+          pointSize: isNullPt
+            ? null
+            : isAlteredPt
+              ? currentFaults.alteredPointSize!.pointSize
+              : (p.pointSize ?? pStyleObj?.pointSize ?? 10),
+          leading: isNullLead ? 'AUTO' : (p.leading ?? pStyleObj?.leading ?? 14),
           contents: p.text,
         };
       });
@@ -740,7 +765,7 @@ export function createMockExtendScriptHost(
         index: si,
         name: sp.name,
         isValid: true,
-        overflows: false,
+        overflows: si === 0 && typoFaultActive && currentFaults.nonBooleanStoryOverset ? undefined : false,
         get contents() {
           return internalText;
         },
@@ -865,7 +890,9 @@ export function createMockExtendScriptHost(
     }
 
     // Populate story.textContainers in chain order
-    for (const storyObj of storyObjects) {
+    const containerFaultActive = stageMatches(currentFaults.faultStage ?? currentFaults.oversetStage ?? 'always', docStage);
+    for (let si = 0; si < storyObjects.length; si += 1) {
+      const storyObj = storyObjects[si]!;
       const ownFrames = frameObjects.filter((f) => f.parentStory === storyObj);
       const head = ownFrames.find((f) => f.previousTextFrame === null);
       const ordered: any[] = [];
@@ -879,7 +906,18 @@ export function createMockExtendScriptHost(
       for (const f of ownFrames) {
         if (!seen.has(f)) ordered.push(f);
       }
+      if (si === 0 && containerFaultActive && currentFaults.containerFrameOrderMismatch && ordered.length >= 2) {
+        ordered.reverse();
+      }
       storyObj.textContainers.push(...ordered);
+    }
+
+    if (
+      containerFaultActive &&
+      currentFaults.nonBooleanFrameOversetIndex !== undefined &&
+      frameObjects[currentFaults.nonBooleanFrameOversetIndex]
+    ) {
+      frameObjects[currentFaults.nonBooleanFrameOversetIndex].overflows = undefined;
     }
 
     // Apply stage-specific structural / layout faults

@@ -17,6 +17,20 @@ const POPPLER_TIMEOUT_MS = 10_000;
 const POPPLER_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 
 export type HonestProofClassification = 'native-produced-unreviewed';
+export type PdfTextStatus = 'PDF_TEXT_VERIFIED' | 'PDF_TEXT_UNVERIFIED';
+export type PdfExtractorTrust =
+  | 'full-capability-poppler'
+  | 'custom-pdf-inspector'
+  | 'diagnostic-node-fallback';
+
+/**
+ * Explicit PDF text normalization contract: whitespace and line-wrap
+ * normalization ONLY. PDF text extraction is non-Unicode-exact (line wraps,
+ * kerning spaces, and collapsed whitespace); exact UTF-16 codepoint fidelity
+ * is verified inside InDesign DOM via `verifyNativeStoryTextFidelity`.
+ */
+export const PDF_EXTRACTION_NORMALIZATION_CONTRACT =
+  'whitespace-and-linewrap-normalized-non-unicode-exact' as const;
 
 export interface PdfInspectionRawResult {
   readonly pageCount: number;
@@ -26,13 +40,52 @@ export interface PdfInspectionRawResult {
 
 export type PdfFileInspector = (pdfPath: string) => Promise<PdfInspectionRawResult>;
 
+export interface UnexpectedPdfTextSegment {
+  readonly startOffset: number;
+  readonly endOffset: number;
+  readonly charLength: number;
+  readonly preview: string;
+}
+
+export interface PdfTextAmbiguousMatch {
+  readonly paragraphIndex: number;
+  readonly reason: string;
+}
+
+export interface VerifyOrderedPdfTextCoverageInput {
+  readonly pagesText: readonly string[];
+  readonly expectedTextParagraphs: readonly string[];
+  readonly rejectUnexpectedText?: boolean;
+}
+
+export interface PdfTextCoverageResult {
+  readonly normalizationContract: typeof PDF_EXTRACTION_NORMALIZATION_CONTRACT;
+  readonly matchedParagraphCount: number;
+  readonly perBlockPageIndices: readonly (readonly number[])[];
+  readonly perPageBlockIndices: readonly (readonly number[])[];
+  readonly missingParagraphIndices: readonly number[];
+  readonly reorderedParagraphIndices: readonly number[];
+  readonly duplicatedParagraphIndices: readonly number[];
+  readonly unexpectedTextSegments: readonly UnexpectedPdfTextSegment[];
+  readonly ambiguousMatches: readonly PdfTextAmbiguousMatch[];
+}
+
 export interface PdfInspectionSummary {
   readonly pageCount: number;
   readonly nonEmptyPageCount: number;
   readonly perPageCharCounts: readonly number[];
   readonly extractionMethod: string;
+  readonly normalizationContract: typeof PDF_EXTRACTION_NORMALIZATION_CONTRACT;
+  readonly extractorTrust: PdfExtractorTrust;
+  readonly pdfTextStatus: PdfTextStatus;
   readonly textCoverageVerified: boolean;
+  readonly perBlockPageIndices: readonly (readonly number[])[];
+  readonly perPageBlockIndices: readonly (readonly number[])[];
   readonly missingParagraphIndices: readonly number[];
+  readonly reorderedParagraphIndices: readonly number[];
+  readonly duplicatedParagraphIndices: readonly number[];
+  readonly unexpectedTextSegments: readonly UnexpectedPdfTextSegment[];
+  readonly ambiguousMatches: readonly PdfTextAmbiguousMatch[];
 }
 
 export interface NativePdfProofRequest {
@@ -53,6 +106,9 @@ export interface NativePdfProofRequest {
   readonly minPageCount?: number;
   readonly expectedTextParagraphs?: readonly string[];
   readonly pdfInspector?: PdfFileInspector;
+  readonly allowDiagnosticFallback?: boolean;
+  readonly requireFullCapabilityExtractor?: boolean;
+  readonly rejectUnexpectedText?: boolean;
 }
 
 export interface NativePdfProofReceipt {
@@ -63,12 +119,17 @@ export interface NativePdfProofReceipt {
   readonly pdfInode: number;
   readonly pdfDevice: number;
   readonly pageCount?: number;
+  readonly pdfTextStatus: PdfTextStatus;
+  readonly extractorTrust?: PdfExtractorTrust;
   readonly pdfInspection?: PdfInspectionSummary;
   readonly proofClassification: HonestProofClassification;
   readonly pdfExportPreset: string;
   readonly preflightSummary: {
     readonly hasOverset: boolean;
     readonly oversetStoryIds: readonly string[];
+    readonly oversetFrameIds: readonly string[];
+    readonly unmeasurableOversetStoryIds: readonly string[];
+    readonly unmeasurableOversetFrameIds: readonly string[];
     readonly hasMissingFonts: boolean;
     readonly missingFonts: readonly string[];
   };
@@ -509,8 +570,223 @@ function inspectPdfPureNode(pdfBytes: Buffer): PdfInspectionRawResult {
   };
 }
 
+export function normalizePdfExtractionText(text: string): string {
+  return text
+    .replace(/\r\n?|\n|\u2028/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function verifyOrderedPdfTextCoverage(
+  input: VerifyOrderedPdfTextCoverageInput,
+): PdfTextCoverageResult {
+  const rejectUnexpectedText = input.rejectUnexpectedText ?? true;
+
+  const pageStreams: Array<{
+    readonly pageIndex: number;
+    readonly normalizedText: string;
+    readonly startOffset: number;
+    readonly endOffset: number;
+  }> = [];
+
+  let combinedText = '';
+  for (let pageIndex = 0; pageIndex < input.pagesText.length; pageIndex += 1) {
+    const normalizedText = normalizePdfExtractionText(input.pagesText[pageIndex] ?? '');
+    if (normalizedText.length === 0) continue;
+    if (combinedText.length > 0) {
+      combinedText += ' ';
+    }
+    const startOffset = combinedText.length;
+    combinedText += normalizedText;
+    const endOffset = combinedText.length;
+    pageStreams.push({ pageIndex, normalizedText, startOffset, endOffset });
+  }
+
+  const perBlockPageIndices: number[][] = input.expectedTextParagraphs.map(() => []);
+  const perPageBlockIndicesRaw: number[][] = input.pagesText.map(() => []);
+  const missingParagraphIndices: number[] = [];
+  const reorderedParagraphIndices: number[] = [];
+  const duplicatedParagraphIndicesSet = new Set<number>();
+  const unexpectedTextSegments: UnexpectedPdfTextSegment[] = [];
+  const ambiguousMatches: PdfTextAmbiguousMatch[] = [];
+
+  const expectedCounts = new Map<string, number>();
+  const indicesByText = new Map<string, number[]>();
+  const normalizedExpected: string[] = [];
+
+  for (let i = 0; i < input.expectedTextParagraphs.length; i += 1) {
+    const norm = normalizePdfExtractionText(input.expectedTextParagraphs[i] ?? '');
+    normalizedExpected.push(norm);
+    if (norm.length > 0) {
+      expectedCounts.set(norm, (expectedCounts.get(norm) ?? 0) + 1);
+      const list = indicesByText.get(norm) ?? [];
+      list.push(i);
+      indicesByText.set(norm, list);
+    }
+  }
+
+  const matchedSpans: Array<{ readonly paragraphIndex: number; readonly start: number; readonly end: number }> = [];
+  let cursor = 0;
+  let matchedParagraphCount = 0;
+
+  for (let i = 0; i < normalizedExpected.length; i += 1) {
+    const expectedPara = normalizedExpected[i]!;
+    if (expectedPara.length === 0) {
+      missingParagraphIndices.push(i);
+      ambiguousMatches.push({
+        paragraphIndex: i,
+        reason: 'empty-expected-paragraph',
+      });
+      continue;
+    }
+
+    const firstAnywhere = combinedText.indexOf(expectedPara, 0);
+    if (firstAnywhere === -1) {
+      missingParagraphIndices.push(i);
+      continue;
+    }
+
+    const matchStart = combinedText.indexOf(expectedPara, cursor);
+    if (matchStart === -1) {
+      reorderedParagraphIndices.push(i);
+      continue;
+    }
+
+    const matchEnd = matchStart + expectedPara.length;
+
+    const overlapsPrevious = matchedSpans.some(
+      (span) => matchStart < span.end && matchEnd > span.start,
+    );
+    if (overlapsPrevious) {
+      ambiguousMatches.push({
+        paragraphIndex: i,
+        reason: 'overlapping-match-span',
+      });
+      continue;
+    }
+
+    const interiorGap = matchedSpans.length > 0 ? combinedText.slice(cursor, matchStart).trim() : '';
+    const hasLaterCandidate = combinedText.indexOf(expectedPara, matchStart + 1) !== -1;
+    if (interiorGap.length > 0 && hasLaterCandidate) {
+      ambiguousMatches.push({
+        paragraphIndex: i,
+        reason: 'multiple-candidate-alignments-with-interior-gap',
+      });
+    }
+
+    matchedSpans.push({ paragraphIndex: i, start: matchStart, end: matchEnd });
+    matchedParagraphCount += 1;
+    cursor = matchEnd;
+
+    const touchedPages: number[] = [];
+    for (const ps of pageStreams) {
+      if (ps.startOffset < matchEnd && ps.endOffset > matchStart) {
+        touchedPages.push(ps.pageIndex);
+        perPageBlockIndicesRaw[ps.pageIndex]!.push(i);
+      }
+    }
+    perBlockPageIndices[i] = touchedPages;
+  }
+
+  // Build uncovered gap slices outside matchedSpans once for both duplicate and unexpected-text checks
+  const uncoveredRanges: Array<{ readonly start: number; readonly end: number }> = [];
+  if (matchedSpans.length === 0) {
+    if (combinedText.length > 0) {
+      uncoveredRanges.push({ start: 0, end: combinedText.length });
+    }
+  } else {
+    if (matchedSpans[0]!.start > 0) {
+      uncoveredRanges.push({ start: 0, end: matchedSpans[0]!.start });
+    }
+    for (let k = 0; k < matchedSpans.length - 1; k += 1) {
+      const gapStart = matchedSpans[k]!.end;
+      const gapEnd = matchedSpans[k + 1]!.start;
+      if (gapEnd > gapStart) {
+        uncoveredRanges.push({ start: gapStart, end: gapEnd });
+      }
+    }
+    const lastEnd = matchedSpans[matchedSpans.length - 1]!.end;
+    if (lastEnd < combinedText.length) {
+      uncoveredRanges.push({ start: lastEnd, end: combinedText.length });
+    }
+  }
+
+  // Count matched occurrences per normalized expected paragraph text
+  const matchedCountByText = new Map<string, number>();
+  for (const span of matchedSpans) {
+    const text = normalizedExpected[span.paragraphIndex]!;
+    matchedCountByText.set(text, (matchedCountByText.get(text) ?? 0) + 1);
+  }
+
+  // Detect duplicated paragraphs only from extra occurrences in uncovered gap slices
+  // (or if matchedSpans claimed more than expectedCount) — never penalizing substrings
+  // inside another legitimately matched paragraph span.
+  for (const [text, expectedCount] of expectedCounts.entries()) {
+    const matchedCount = matchedCountByText.get(text) ?? 0;
+    let uncoveredOccurrences = 0;
+    for (const range of uncoveredRanges) {
+      if (range.end - range.start < text.length) continue;
+      let searchFrom = range.start;
+      while (searchFrom <= range.end - text.length) {
+        const idx = combinedText.indexOf(text, searchFrom);
+        if (idx === -1 || idx + text.length > range.end) break;
+        uncoveredOccurrences += 1;
+        searchFrom = idx + text.length;
+      }
+    }
+    if (uncoveredOccurrences > 0 || matchedCount > expectedCount) {
+      for (const idx of indicesByText.get(text) ?? []) {
+        duplicatedParagraphIndicesSet.add(idx);
+      }
+    }
+  }
+  const duplicatedParagraphIndices = [...duplicatedParagraphIndicesSet].sort((a, b) => a - b);
+
+  // Detect unmatched leading, interior, and trailing non-whitespace text slices
+  if (rejectUnexpectedText) {
+    for (const range of uncoveredRanges) {
+      const trimmed = combinedText.slice(range.start, range.end).trim();
+      if (trimmed.length > 0) {
+        unexpectedTextSegments.push({
+          startOffset: range.start,
+          endOffset: range.end,
+          charLength: trimmed.length,
+          preview: trimmed.slice(0, 120),
+        });
+      }
+    }
+  }
+
+  const hasViolation =
+    missingParagraphIndices.length > 0 ||
+    reorderedParagraphIndices.length > 0 ||
+    duplicatedParagraphIndices.length > 0 ||
+    unexpectedTextSegments.length > 0 ||
+    ambiguousMatches.length > 0;
+
+  if (hasViolation) {
+    throw new PdfProofExportError(
+      'PDF_TEXT_COVERAGE_FAILED',
+      `Exported PDF ordered text coverage failed: missing=[${missingParagraphIndices.join(', ')}], reordered=[${reorderedParagraphIndices.join(', ')}], duplicated=[${duplicatedParagraphIndices.join(', ')}], unexpectedCount=${unexpectedTextSegments.length}, ambiguousCount=${ambiguousMatches.length}.`,
+    );
+  }
+
+  return {
+    normalizationContract: PDF_EXTRACTION_NORMALIZATION_CONTRACT,
+    matchedParagraphCount,
+    perBlockPageIndices,
+    perPageBlockIndices: perPageBlockIndicesRaw,
+    missingParagraphIndices,
+    reorderedParagraphIndices,
+    duplicatedParagraphIndices,
+    unexpectedTextSegments,
+    ambiguousMatches,
+  };
+}
+
 export interface InspectExportedPdfOptions {
   readonly searchDirs?: readonly string[];
+  readonly allowDiagnosticFallback?: boolean;
 }
 
 export async function inspectExportedPdfFile(
@@ -518,6 +794,7 @@ export async function inspectExportedPdfFile(
   options?: InspectExportedPdfOptions,
 ): Promise<PdfInspectionRawResult> {
   const searchDirs = options?.searchDirs ?? POPPLER_SEARCH_DIRS;
+  const allowDiagnosticFallback = options?.allowDiagnosticFallback ?? false;
   const pdfinfoBin = await resolvePopplerBinary('pdfinfo', searchDirs);
   const pdftotextBin = await resolvePopplerBinary('pdftotext', searchDirs);
 
@@ -541,6 +818,12 @@ export async function inspectExportedPdfFile(
     } catch (error) {
       const errCode = (error as NodeJS.ErrnoException | undefined)?.code;
       if (errCode === 'ENOENT') {
+        if (!allowDiagnosticFallback) {
+          throw new PdfProofExportError(
+            'PDF_EXTRACTOR_UNAVAILABLE',
+            `Poppler binaries (pdfinfo/pdftotext) failed with ENOENT for "${pdfPath}" and allowDiagnosticFallback is false.`,
+          );
+        }
         const bytes = await readFile(pdfPath);
         return inspectPdfPureNode(bytes);
       }
@@ -581,6 +864,13 @@ export async function inspectExportedPdfFile(
     };
   }
 
+  if (!allowDiagnosticFallback) {
+    throw new PdfProofExportError(
+      'PDF_EXTRACTOR_UNAVAILABLE',
+      `Poppler binaries (pdfinfo/pdftotext) were not found in [${searchDirs.join(', ')}] and allowDiagnosticFallback is false.`,
+    );
+  }
+
   const bytes = await readFile(pdfPath);
   return inspectPdfPureNode(bytes);
 }
@@ -619,18 +909,52 @@ export async function exportNativePdfProof(
     throw new PdfProofExportError('PDF_EMPTY_FILE', `Exported PDF file has 0 bytes at ${request.destinationPdfPath}`);
   }
 
+  // 3. Preflight summary extraction & fail-closed unmeasurable overset guard (R14-04)
+  const rawPreflight = (exportResult.preflightSummary ?? {}) as Record<string, any>;
+  const oversetStoryIds = Array.isArray(rawPreflight.oversetStoryIds) ? rawPreflight.oversetStoryIds.map(String) : [];
+  const oversetFrameIds = Array.isArray(rawPreflight.oversetFrameIds) ? rawPreflight.oversetFrameIds.map(String) : [];
+  const unmeasurableOversetStoryIds = Array.isArray(rawPreflight.unmeasurableOversetStoryIds)
+    ? rawPreflight.unmeasurableOversetStoryIds.map(String)
+    : [];
+  const unmeasurableOversetFrameIds = Array.isArray(rawPreflight.unmeasurableOversetFrameIds)
+    ? rawPreflight.unmeasurableOversetFrameIds.map(String)
+    : [];
+  const preflightSummary = {
+    hasOverset: Boolean(rawPreflight.hasOverset),
+    oversetStoryIds,
+    oversetFrameIds,
+    unmeasurableOversetStoryIds,
+    unmeasurableOversetFrameIds,
+    hasMissingFonts: Boolean(rawPreflight.hasMissingFonts),
+    missingFonts: Array.isArray(rawPreflight.missingFonts) ? rawPreflight.missingFonts.map(String) : [],
+  };
+
+  if (unmeasurableOversetStoryIds.length > 0 || unmeasurableOversetFrameIds.length > 0) {
+    throw new PdfProofExportError(
+      'PDF_OVERSET_UNMEASURABLE',
+      `Native PDF preflight reported unmeasurable overset state (stories=[${unmeasurableOversetStoryIds.join(', ')}], frames=[${unmeasurableOversetFrameIds.join(', ')}]).`,
+    );
+  }
+
   const nativeReportedPageCount =
     typeof exportResult.pageCount === 'number' && Number.isFinite(exportResult.pageCount)
       ? exportResult.pageCount
       : undefined;
 
-  // 3. Conditional multi-page & text-coverage PDF inspection
+  // 4. Conditional multi-page & ordered text-coverage PDF inspection
   const shouldInspectPdf =
     request.minPageCount !== undefined ||
     request.expectedTextParagraphs !== undefined ||
     request.pdfInspector !== undefined;
 
+  const allowDiagnosticFallback = request.allowDiagnosticFallback ?? false;
+  const requireFullCapabilityExtractor =
+    request.requireFullCapabilityExtractor ??
+    (request.minPageCount !== undefined || request.expectedTextParagraphs !== undefined);
+
   let pdfInspection: PdfInspectionSummary | undefined;
+  let extractorTrust: PdfExtractorTrust | undefined;
+  let pdfTextStatus: PdfTextStatus = 'PDF_TEXT_UNVERIFIED';
   let resolvedPageCount = nativeReportedPageCount;
 
   if (shouldInspectPdf) {
@@ -638,7 +962,7 @@ export async function exportNativePdfProof(
     try {
       inspected = request.pdfInspector
         ? await request.pdfInspector(pdfStat.canonicalPath)
-        : await inspectExportedPdfFile(pdfStat.canonicalPath);
+        : await inspectExportedPdfFile(pdfStat.canonicalPath, { allowDiagnosticFallback });
     } catch (error) {
       if (error instanceof PdfProofExportError) {
         throw error;
@@ -648,6 +972,26 @@ export async function exportNativePdfProof(
         `PDF inspection failed for "${pdfStat.canonicalPath}": ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+
+    if (
+      inspected.extractionMethod === 'node-pdf-structural-fallback' &&
+      requireFullCapabilityExtractor &&
+      !allowDiagnosticFallback
+    ) {
+      throw new PdfProofExportError(
+        'PDF_FALLBACK_DISALLOWED_FOR_QUALIFICATION',
+        'Pure-Node structural PDF fallback is disallowed when requireFullCapabilityExtractor is true and allowDiagnosticFallback is false.',
+      );
+    }
+
+    extractorTrust =
+      inspected.extractionMethod === 'node-pdf-structural-fallback'
+        ? 'diagnostic-node-fallback'
+        : request.pdfInspector
+          ? 'custom-pdf-inspector'
+          : inspected.extractionMethod === 'poppler-pdfinfo-pdftotext'
+            ? 'full-capability-poppler'
+            : 'custom-pdf-inspector';
 
     const perPageCharCounts = inspected.pagesText.map((pageText) => pageText.replace(/\s+/g, '').length);
     const nonEmptyPageCount = perPageCharCounts.filter((count) => count > 0).length;
@@ -665,21 +1009,14 @@ export async function exportNativePdfProof(
       }
     }
 
-    const missingParagraphIndices: number[] = [];
+    let coverageResult: PdfTextCoverageResult | undefined;
     if (request.expectedTextParagraphs !== undefined) {
-      const normalizedFullText = inspected.pagesText.join(' ').replace(/\s+/g, ' ').trim();
-      for (let i = 0; i < request.expectedTextParagraphs.length; i += 1) {
-        const expectedPara = request.expectedTextParagraphs[i]!.replace(/\s+/g, ' ').trim();
-        if (expectedPara.length > 0 && !normalizedFullText.includes(expectedPara)) {
-          missingParagraphIndices.push(i);
-        }
-      }
-      if (missingParagraphIndices.length > 0) {
-        throw new PdfProofExportError(
-          'PDF_TEXT_COVERAGE_FAILED',
-          `Exported PDF text coverage failed: ${missingParagraphIndices.length} paragraph(s) missing at indices [${missingParagraphIndices.join(', ')}].`,
-        );
-      }
+      coverageResult = verifyOrderedPdfTextCoverage({
+        pagesText: inspected.pagesText,
+        expectedTextParagraphs: request.expectedTextParagraphs,
+        rejectUnexpectedText: request.rejectUnexpectedText,
+      });
+      pdfTextStatus = 'PDF_TEXT_VERIFIED';
     }
 
     pdfInspection = {
@@ -687,22 +1024,22 @@ export async function exportNativePdfProof(
       nonEmptyPageCount,
       perPageCharCounts,
       extractionMethod: inspected.extractionMethod,
-      textCoverageVerified: request.expectedTextParagraphs !== undefined && missingParagraphIndices.length === 0,
-      missingParagraphIndices,
+      normalizationContract: PDF_EXTRACTION_NORMALIZATION_CONTRACT,
+      extractorTrust,
+      pdfTextStatus,
+      textCoverageVerified: pdfTextStatus === 'PDF_TEXT_VERIFIED',
+      perBlockPageIndices: coverageResult?.perBlockPageIndices ?? [],
+      perPageBlockIndices: coverageResult?.perPageBlockIndices ?? inspected.pagesText.map(() => []),
+      missingParagraphIndices: coverageResult?.missingParagraphIndices ?? [],
+      reorderedParagraphIndices: coverageResult?.reorderedParagraphIndices ?? [],
+      duplicatedParagraphIndices: coverageResult?.duplicatedParagraphIndices ?? [],
+      unexpectedTextSegments: coverageResult?.unexpectedTextSegments ?? [],
+      ambiguousMatches: coverageResult?.ambiguousMatches ?? [],
     };
     if (resolvedPageCount === undefined) {
       resolvedPageCount = inspected.pageCount;
     }
   }
-
-  // 4. Preflight summary extraction
-  const rawPreflight = (exportResult.preflightSummary ?? {}) as Record<string, any>;
-  const preflightSummary = {
-    hasOverset: Boolean(rawPreflight.hasOverset),
-    oversetStoryIds: Array.isArray(rawPreflight.oversetStoryIds) ? rawPreflight.oversetStoryIds.map(String) : [],
-    hasMissingFonts: Boolean(rawPreflight.hasMissingFonts),
-    missingFonts: Array.isArray(rawPreflight.missingFonts) ? rawPreflight.missingFonts.map(String) : [],
-  };
 
   // 5. Honest proof classification: strictly "native-produced-unreviewed"
   const proofClassification: HonestProofClassification = 'native-produced-unreviewed';
@@ -718,6 +1055,8 @@ export async function exportNativePdfProof(
     pdfSha256: pdfStat.sha256,
     exportPreset: preset,
     proofClassification,
+    pdfTextStatus,
+    ...(extractorTrust !== undefined ? { extractorTrust } : {}),
     preflightSummary,
     ...(resolvedPageCount !== undefined ? { pageCount: resolvedPageCount } : {}),
     ...(pdfInspection !== undefined ? { pdfInspection } : {}),
@@ -733,6 +1072,8 @@ export async function exportNativePdfProof(
     pdfInode: pdfStat.inode,
     pdfDevice: pdfStat.device,
     ...(resolvedPageCount !== undefined ? { pageCount: resolvedPageCount } : {}),
+    pdfTextStatus,
+    ...(extractorTrust !== undefined ? { extractorTrust } : {}),
     ...(pdfInspection !== undefined ? { pdfInspection } : {}),
     proofClassification,
     pdfExportPreset: String(exportResult.pdfExportPreset ?? preset),

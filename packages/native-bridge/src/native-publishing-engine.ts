@@ -69,8 +69,10 @@ import {
   exportNativePdfProof,
   type HonestProofClassification,
   type NativePdfProofReceipt,
+  type PdfExtractorTrust,
   type PdfFileInspector,
   type PdfInspectionSummary,
+  type PdfTextStatus,
 } from './pdf-proof-service.ts';
 import { assertHostIdleAndClean } from './preflight.ts';
 import { assertNoAutoRetryAllowed, DurableRecoveryStore } from './recovery-engine.ts';
@@ -398,6 +400,8 @@ export interface ComposedIdmlQualificationSummary {
   readonly preSaveTypography: ComposedNativeTypographyVerificationResult;
   readonly postReopenTypography: ComposedNativeTypographyVerificationResult;
   readonly pdfPageCount: number;
+  readonly pdfTextStatus?: PdfTextStatus;
+  readonly extractorTrust?: PdfExtractorTrust;
   readonly pdfInspection?: PdfInspectionSummary;
 }
 
@@ -439,6 +443,8 @@ export interface NativePublishingEngineReceipt {
     readonly classification: HonestProofClassification;
     readonly exportPreset: string;
     readonly pageCount?: number;
+    readonly pdfTextStatus?: PdfTextStatus;
+    readonly extractorTrust?: PdfExtractorTrust;
     readonly pdfInspection?: PdfInspectionSummary;
     readonly preflightSummary: {
       readonly hasOverset: boolean;
@@ -952,7 +958,7 @@ async function runComposedIdmlPreDispatchGate(input: {
   if (!effectiveExpectedStyleMetrics) {
     const derived: Record<string, ExpectedStyleMetric> = {};
     for (const st of composedReport.styles) {
-      if (st.kind !== 'paragraph' || typeof st.pointSize !== 'number' || !Number.isFinite(st.pointSize)) {
+      if (st.kind !== 'paragraph' || typeof st.pointSize !== 'number' || !Number.isFinite(st.pointSize) || st.pointSize <= 0) {
         continue;
       }
       const parsedLeading = st.leading !== null ? Number(st.leading) : NaN;
@@ -966,6 +972,58 @@ async function runComposedIdmlPreDispatchGate(input: {
     }
     if (Object.keys(derived).length > 0) {
       effectiveExpectedStyleMetrics = derived;
+    }
+  }
+
+  if (!effectiveExpectedStyleMetrics || Object.keys(effectiveExpectedStyleMetrics).length === 0) {
+    throw new Error(
+      `COMPOSED_IDML_STYLE_METRICS_UNAVAILABLE: Composed IDML story "${request.targetStoryId}" has no resolved positive numeric pointSize/leading paragraph style metrics in Resources/Styles.xml.`,
+    );
+  }
+
+  const stripParagraphStylePrefix = (styleName: string): string =>
+    styleName.startsWith('ParagraphStyle/')
+      ? styleName.slice('ParagraphStyle/'.length)
+      : styleName;
+
+  const normalizedStyleMetrics = new Map<string, ExpectedStyleMetric>();
+  for (const [key, metric] of Object.entries(effectiveExpectedStyleMetrics)) {
+    if (
+      metric &&
+      typeof metric.pointSize === 'number' &&
+      Number.isFinite(metric.pointSize) &&
+      metric.pointSize > 0 &&
+      typeof metric.leading === 'number' &&
+      Number.isFinite(metric.leading) &&
+      metric.leading > 0
+    ) {
+      normalizedStyleMetrics.set(key, metric);
+      normalizedStyleMetrics.set(stripParagraphStylePrefix(key), metric);
+    }
+  }
+
+  for (let i = 0; i < expectedBlocks.length; i += 1) {
+    const blockStyle = expectedBlocks[i]!.styleName;
+    if (typeof blockStyle !== 'string' || blockStyle.trim().length === 0) {
+      throw new Error(
+        `COMPOSED_IDML_STYLE_METRICS_UNAVAILABLE: Paragraph ${i} in composed IDML story "${request.targetStoryId}" is missing a paragraphStyleId.`,
+      );
+    }
+    const resolvedMetric =
+      normalizedStyleMetrics.get(blockStyle) ??
+      normalizedStyleMetrics.get(stripParagraphStylePrefix(blockStyle));
+    if (
+      !resolvedMetric ||
+      typeof resolvedMetric.pointSize !== 'number' ||
+      !Number.isFinite(resolvedMetric.pointSize) ||
+      resolvedMetric.pointSize <= 0 ||
+      typeof resolvedMetric.leading !== 'number' ||
+      !Number.isFinite(resolvedMetric.leading) ||
+      resolvedMetric.leading <= 0
+    ) {
+      throw new Error(
+        `COMPOSED_IDML_STYLE_METRICS_UNAVAILABLE: Paragraph ${i} style "${blockStyle}" lacks numeric positive pointSize/leading in source IDML Resources/Styles.xml.`,
+      );
     }
   }
 
@@ -1474,6 +1532,9 @@ export async function executeNativePublishingPipeline(
             minPageCount: 2,
             expectedTextParagraphs: composedPreDispatch.expectedBlocks.map((b) => b.text),
             pdfInspector: request.options?.pdfInspector,
+            allowDiagnosticFallback: false,
+            requireFullCapabilityExtractor: true,
+            rejectUnexpectedText: true,
           });
           pdfExportMs = Math.round((performance.now() - startPdf) * 100) / 100;
         } else {
@@ -1736,6 +1797,8 @@ export async function executeNativePublishingPipeline(
             preSaveTypography: preSaveTypography!,
             postReopenTypography: postReopenTypography!,
             pdfPageCount: pdfReceipt.pageCount ?? pdfReceipt.pdfInspection?.pageCount ?? 0,
+            pdfTextStatus: pdfReceipt.pdfTextStatus,
+            ...(pdfReceipt.extractorTrust !== undefined ? { extractorTrust: pdfReceipt.extractorTrust } : {}),
             ...(pdfReceipt.pdfInspection !== undefined ? { pdfInspection: pdfReceipt.pdfInspection } : {}),
           }
         : undefined;
@@ -1787,6 +1850,8 @@ export async function executeNativePublishingPipeline(
           classification: pdfReceipt.proofClassification,
           exportPreset: pdfReceipt.pdfExportPreset,
           ...(pdfReceipt.pageCount !== undefined ? { pageCount: pdfReceipt.pageCount } : {}),
+          ...(composedReady ? { pdfTextStatus: pdfReceipt.pdfTextStatus } : {}),
+          ...(composedReady && pdfReceipt.extractorTrust !== undefined ? { extractorTrust: pdfReceipt.extractorTrust } : {}),
           ...(pdfReceipt.pdfInspection !== undefined ? { pdfInspection: pdfReceipt.pdfInspection } : {}),
           preflightSummary: pdfReceipt.preflightSummary,
         },
