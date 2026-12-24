@@ -57,6 +57,13 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
         }
       } catch (error) {
         if (res.headersSent) return;
+        if (error instanceof Error && error.message === 'EXECUTION_AUTHORITY_NOT_INITIALIZED') {
+          res.set('Cache-Control', 'no-store');
+          return res.status(503).json({
+            error: 'execution_authority_not_provisioned',
+            action: 'Provision a private empty directory with tools/native-inspector/provision-execution-authority.ts while consumers are stopped.',
+          });
+        }
         if (error instanceof Error && /^EXECUTION_AUTHORITY_[A-Z_]+$/.test(error.message)) {
           return sendFailure(res, 409, 'authority_refused');
         }

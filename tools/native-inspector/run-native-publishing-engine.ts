@@ -412,7 +412,14 @@ export async function runSyntheticNativePublishingCli(
 }
 
 async function main(): Promise<void> {
-  await runNativePublishingCli(process.argv.slice(2));
+  const args = process.argv.slice(2);
+  if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
+    process.stdout.write('The legacy native publishing CLI cannot dispatch. Use the authenticated /api/operations/execution-authority service.\n');
+    return;
+  }
+  // The standalone command cannot participate in coordinated execution authority.
+  // Refuse before reading caller-supplied paths or opening legacy stores.
+  throw new Error('EXECUTION_AUTHORITY_REQUIRED: use the authenticated /api/operations/execution-authority service.');
 }
 
 const isDirectRun =
