@@ -11,6 +11,11 @@ import {
   type DocxContentLedger,
 } from '../../docx-core/src/index.ts';
 import type { AppleEventScriptRunner } from './appleevent-runner.ts';
+import {
+  OverflowLayoutResultSchema,
+  type OverflowDiagnostic,
+  type OverflowLayoutResult,
+} from '../../story-flow/src/index.ts';
 
 export interface DocxPlacementBlock {
   readonly sourceOrder: number;
@@ -41,6 +46,121 @@ export interface NativeDocxPlacementRequest {
   readonly operationId?: string;
   readonly runner: AppleEventScriptRunner;
   readonly timeoutMs?: number;
+  /**
+   * Optional pre-flight structural overflow-layout result from
+   * `@folioweave/story-flow`. When supplied, placement fails closed before
+   * dispatching if overset, typography mutation, thread invalidation, or
+   * source-text fidelity failure is reported.
+   */
+  readonly overflowLayout?: OverflowLayoutResult;
+}
+
+export interface OverflowPlacementValidationOptions {
+  readonly expectedStoryId?: string;
+  readonly expectedBlockCount?: number;
+  readonly requireZeroOverset?: boolean;
+}
+
+export interface OverflowPlacementValidationResult {
+  readonly ok: boolean;
+  readonly status: 'eligible' | 'refused';
+  readonly storyId: string;
+  readonly proofLabel: 'approximate-structural-idml';
+  readonly nativeLayoutVerified: false;
+  readonly hasOverset: boolean;
+  readonly reasons: readonly string[];
+  readonly diagnostics: readonly OverflowDiagnostic[];
+}
+
+/**
+ * Read-only, deterministic pre-flight validation of an `OverflowLayoutResult`
+ * before native story placement. Never modifies the input, never launches
+ * InDesign, and never upgrades offline structural evidence to native-verified.
+ */
+export function validateOverflowLayoutBeforePlacement(
+  overflowLayout: OverflowLayoutResult,
+  options?: OverflowPlacementValidationOptions,
+): OverflowPlacementValidationResult {
+  const parsed = OverflowLayoutResultSchema.safeParse(overflowLayout);
+  if (!parsed.success) {
+    const rawStoryId =
+      typeof (overflowLayout as { storyId?: unknown } | null)?.storyId === 'string'
+        ? (overflowLayout as { storyId: string }).storyId
+        : '';
+    return {
+      ok: false,
+      status: 'refused',
+      storyId: rawStoryId,
+      proofLabel: 'approximate-structural-idml',
+      nativeLayoutVerified: false,
+      hasOverset: true,
+      reasons: ['INVALID_OVERFLOW_LAYOUT_SCHEMA'],
+      diagnostics: [],
+    };
+  }
+
+  const layout = parsed.data;
+  const reasons: string[] = [];
+  const requireZeroOverset = options?.requireZeroOverset ?? true;
+
+  if (options?.expectedStoryId !== undefined && layout.storyId !== options.expectedStoryId) {
+    reasons.push(
+      `STORY_ID_MISMATCH: expected "${options.expectedStoryId}", got "${layout.storyId}"`,
+    );
+  }
+
+  if (layout.status !== 'fit') {
+    reasons.push(`OVERFLOW_STATUS_REFUSED: status="${layout.status}"`);
+  }
+
+  if (requireZeroOverset && layout.hasOverset) {
+    reasons.push('OVERSET_DETECTED');
+  }
+
+  if (!layout.typographyCheck.unchanged || layout.typographyCheck.mutations.length > 0) {
+    reasons.push(
+      `TYPOGRAPHY_MUTATION_FORBIDDEN: ${layout.typographyCheck.mutations.join('; ') || 'changed'}`,
+    );
+  }
+
+  if (layout.threadCheck.status !== 'verified-structural-chain') {
+    reasons.push(
+      `THREAD_CHECK_INVALID: ${layout.threadCheck.diagnostics.join('; ') || layout.threadCheck.status}`,
+    );
+  }
+
+  if (!layout.fidelityCheck.exactMatch || layout.fidelityCheck.silentDrops > 0) {
+    reasons.push(
+      `SOURCE_TEXT_MISMATCH: exactMatch=${layout.fidelityCheck.exactMatch}, silentDrops=${layout.fidelityCheck.silentDrops}`,
+    );
+  }
+
+  if (layout.remainingBlocks.length > 0 || layout.remainingText.length > 0) {
+    reasons.push(
+      `REMAINING_UNPLACED_CONTENT: blocks=${layout.remainingBlocks.length}, chars=${layout.remainingText.length}`,
+    );
+  }
+
+  if (
+    options?.expectedBlockCount !== undefined &&
+    layout.fidelityCheck.sourceBlockCount !== options.expectedBlockCount
+  ) {
+    reasons.push(
+      `BLOCK_COUNT_MISMATCH: expected ${options.expectedBlockCount}, got ${layout.fidelityCheck.sourceBlockCount}`,
+    );
+  }
+
+  const ok = reasons.length === 0;
+  return {
+    ok,
+    status: ok ? 'eligible' : 'refused',
+    storyId: layout.storyId,
+    proofLabel: 'approximate-structural-idml',
+    nativeLayoutVerified: false,
+    hasOverset: layout.hasOverset,
+    reasons,
+    diagnostics: layout.diagnostics,
+  };
 }
 
 export interface NativeDocxPlacementReceipt {
@@ -171,6 +291,21 @@ export async function placeDocxIntoNativeStory(
 
   const expectedCanonicalText = expectedTextSegments.join('\r');
   const sourceTextSha256 = createHash('sha256').update(expectedCanonicalText, 'utf8').digest('hex');
+
+  // 3b. Optional backward-compatible overflow-layout pre-flight guard
+  if (request.overflowLayout !== undefined) {
+    const preflight = validateOverflowLayoutBeforePlacement(request.overflowLayout, {
+      expectedStoryId: request.targetStoryId,
+      expectedBlockCount: placementBlocks.length,
+      requireZeroOverset: true,
+    });
+    if (!preflight.ok) {
+      throw new DocxPlacementError(
+        'OVERFLOW_YERLESIM_REDDEDILDI',
+        `Pre-flight overflow layout validation refused placement: ${preflight.reasons.join(' | ')}`,
+      );
+    }
+  }
 
   // 4. Dispatch ExtendScript operation: place-docx-target-story
   const dispatchOutput = await request.runner({

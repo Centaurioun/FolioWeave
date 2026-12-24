@@ -13,6 +13,15 @@ import {
   type StructuredArticle,
 } from '../../contracts/src/index.ts';
 import { classifyArticleStructure } from './article-classification.ts';
+import {
+  solveOverflowLayout,
+  type EditorialFlowBlock,
+  type LayoutFrameGeometry,
+  type OverflowExpansionPolicy,
+  type OverflowLayoutResult,
+  type TypographyLockSpec,
+  type ExistingFrameThreadLink,
+} from '../../story-flow/src/overflow-layout.ts';
 
 export interface PageFitMeasurementInput {
   articleId: string;
@@ -254,4 +263,68 @@ export class OfflineHeuristicPageFitAdapter implements PageFitMeasurementAdapter
       designDnaRecommendation: options?.designDnaRecommendation,
     });
   }
+}
+
+export interface FrameAwarePageFitInput {
+  readonly storyId: string;
+  readonly articleId: string;
+  readonly contentRole: EditorialContentRole;
+  readonly metrics: ManuscriptMetrics;
+  readonly blocks: readonly EditorialFlowBlock[];
+  readonly initialFrames: readonly LayoutFrameGeometry[];
+  readonly typography: TypographyLockSpec;
+  readonly proposedTypography?: TypographyLockSpec;
+  readonly policy: OverflowExpansionPolicy;
+  readonly existingLinks?: readonly ExistingFrameThreadLink[];
+  readonly existingTotalPageCount?: number;
+  readonly archetype?: LayoutArchetype;
+  readonly designDnaRecommendation?: DesignDnaRecommendation;
+  readonly claimedEvidenceClassification?: string;
+  readonly claimCalibratedFromDesignDna?: boolean;
+}
+
+export interface FrameAwarePageFitResult {
+  readonly pageFitRecord: PageFitMeasurementRecord;
+  readonly overflowLayout: OverflowLayoutResult;
+  readonly hasOverset: boolean;
+  readonly nativeLayoutVerified: false;
+  readonly proofLabel: 'approximate-structural-idml';
+}
+
+/**
+ * Browser-safe bridge combining the existing offline heuristic page-fit adapter
+ * with the layout-aware, typography-preserving overflow solver.
+ * Always preserves honest offline classification (`nativeLayoutVerified: false`,
+ * `proofLabel: 'approximate-structural-idml'`).
+ */
+export function estimateFrameAwarePageFit(input: FrameAwarePageFitInput): FrameAwarePageFitResult {
+  const adapter = new OfflineHeuristicPageFitAdapter();
+  const pageFitRecord = adapter.measureArticleFit({
+    articleId: input.articleId,
+    contentRole: input.contentRole,
+    metrics: input.metrics,
+    archetype: input.archetype,
+    designDnaRecommendation: input.designDnaRecommendation,
+    claimedEvidenceClassification: input.claimedEvidenceClassification,
+    claimCalibratedFromDesignDna: input.claimCalibratedFromDesignDna,
+  });
+
+  const overflowLayout = solveOverflowLayout({
+    storyId: input.storyId,
+    blocks: input.blocks,
+    initialFrames: input.initialFrames,
+    typography: input.typography,
+    proposedTypography: input.proposedTypography,
+    policy: input.policy,
+    existingLinks: input.existingLinks,
+    existingTotalPageCount: input.existingTotalPageCount,
+  });
+
+  return {
+    pageFitRecord,
+    overflowLayout,
+    hasOverset: overflowLayout.hasOverset,
+    nativeLayoutVerified: false,
+    proofLabel: 'approximate-structural-idml',
+  };
 }
