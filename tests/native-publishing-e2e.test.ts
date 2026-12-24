@@ -910,6 +910,84 @@ test('Native Publishing Engine E2E: refuses execution if host is in modal state'
   }
 });
 
+test('Native Publishing Engine E2E: refuses dispatch when modal observation becomes unavailable after the durable hook', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+
+  const operations: string[] = [];
+  const failedStages: string[] = [];
+  const runner: typeof host.runDispatch = async input => {
+    operations.push(String(input.params.operation));
+    const response = await host.runDispatch(input);
+    if (operations.length === 2) delete response.parsedResult.host.modalObservation;
+    return response;
+  };
+  const hooks = makeTestJobLifecycleHooks();
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+    const opId = 'op-refusal-modal';
+    const runId = 'refusal-modal-run';
+    const outputDir = publishingOutputDir(tempDir, runId);
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-issue-2026',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(['uc29']),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+    const claim = makeAdmissionClaim({
+      jobId: 'job-refusal-modal', operationId: opId, sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+      expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+    });
+
+    await assert.rejects(
+      async () => {
+        await executeNativePublishingPipeline({
+          jobId: 'job-refusal-modal',
+          docxPath: sourceDocxPath,
+          targetStoryId: '401',
+          semanticContext,
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          approvedOperationId: opId,
+          approval: signApproval({
+            jobId: 'job-refusal-modal', operationId: opId, sourceDocxSha256: docxSha,
+            documentFingerprint: semanticContext.fingerprint, targetStoryId: '401',
+            expectedVersion: 1, planVersion: 1, outputScope: outputDir,
+          }),
+          admissionClaim: claim,
+          options: {
+            workspaceRoot: tempDir, outputDir, runId,
+            runner,
+            admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])), jobLifecycleHooks: { ...hooks, onFailed: ({ stage }) => { failedStages.push(stage); } },
+            durableLockOptions: { lockFilePath: path.join(lockDir, 'e2e-host.lock') },
+          },
+        });
+      },
+      (err: any) => {
+        assert(err.message.includes('HOST_MODAL_UNKNOWN'));
+        return true;
+      },
+    );
+    assert.deepEqual(operations, ['preflight-host', 'preflight-host']);
+    assert.deepEqual(failedStages, ['dispatch-preflight']);
+    assert.equal(host.documents.length, 0);
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
 test('Native Publishing Engine E2E: rejects orphan story (uc29) fail-closed', async () => {
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
