@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -35,6 +35,48 @@ test('approval key loader rejects a symlink and an oversized key file', async ()
     await assert.rejects(() => loadNativeApprovalKey({ dataRoot: root }), /APPROVAL_HMAC_KEY_FILE_CHANGED_OR_UNSAFE/);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('approval key initialization rejects a writable ancestor and a non-private leaf directory', async () => {
+  const parent = await mkdtemp(path.join(os.tmpdir(), 'fw-native-key-chain-'));
+  const root = path.join(parent, 'private');
+  try {
+    await mkdir(root, { mode: 0o700 });
+    await chmod(parent, 0o777);
+    await assert.rejects(() => initializeNativeApprovalKey(root), /APPROVAL_HMAC_KEY_DIRECTORY_CHAIN_UNTRUSTED/);
+    await chmod(parent, 0o700);
+    await chmod(root, 0o755);
+    await assert.rejects(() => initializeNativeApprovalKey(root), /APPROVAL_HMAC_KEY_ROOT_NOT_PRIVATE_DIRECTORY/);
+  } finally {
+    await chmod(parent, 0o700);
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test('approval key initialization refuses an existing trust configuration before creating directories', async () => {
+  const root = path.join(os.tmpdir(), `fw-native-key-config-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  const priorKey = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
+  const priorKeyFile = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
+  try {
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = 'synthetic-existing-key-with-at-least-32-bytes';
+    await assert.rejects(
+      () => initializeNativeApprovalKey(root),
+      /APPROVAL_HMAC_KEY_INITIALIZATION_CONFLICTS_WITH_CONFIGURED_TRUST_ROOT/,
+    );
+    await assert.rejects(() => stat(root), { code: 'ENOENT' });
+    delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE = path.join(os.tmpdir(), 'preconfigured.key');
+    await assert.rejects(
+      () => initializeNativeApprovalKey(root),
+      /APPROVAL_HMAC_KEY_INITIALIZATION_CONFLICTS_WITH_CONFIGURED_TRUST_ROOT/,
+    );
+    await assert.rejects(() => stat(root), { code: 'ENOENT' });
+  } finally {
+    if (priorKey === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
+    else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = priorKey;
+    if (priorKeyFile === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
+    else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE = priorKeyFile;
   }
 });
 

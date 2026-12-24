@@ -1,10 +1,39 @@
 import crypto from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 
 const KEY_BYTES = 32;
+
+async function assertTrustedDirectoryChain(directoryPath: string): Promise<void> {
+  const absolute = await realpath(path.resolve(directoryPath));
+  const parts: string[] = [];
+  let cursor = absolute;
+  while (cursor !== path.dirname(cursor)) {
+    parts.unshift(cursor);
+    cursor = path.dirname(cursor);
+  }
+  parts.unshift(cursor);
+  const owner = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  for (const [index, directory] of parts.entries()) {
+    const info = await lstat(directory);
+    if (!info.isDirectory() || info.isSymbolicLink()) {
+      throw new Error('APPROVAL_HMAC_KEY_DIRECTORY_CHAIN_UNTRUSTED');
+    }
+    const isLeaf = index === parts.length - 1;
+    const stickyRootDirectory = !isLeaf && info.uid === 0 && (info.mode & 0o1000) !== 0;
+    if ((info.mode & 0o022) !== 0 && !stickyRootDirectory) {
+      throw new Error('APPROVAL_HMAC_KEY_DIRECTORY_CHAIN_UNTRUSTED');
+    }
+    if (isLeaf && (info.mode & 0o077) !== 0) {
+      throw new Error('APPROVAL_HMAC_KEY_ROOT_NOT_PRIVATE_DIRECTORY');
+    }
+    if (isLeaf && owner !== undefined && info.uid !== owner) {
+      throw new Error('APPROVAL_HMAC_KEY_DIRECTORY_OWNER_UNTRUSTED');
+    }
+  }
+}
 
 function validateKey(value: string | undefined): string | undefined {
   if (value === undefined || value.length === 0) return undefined;
@@ -21,7 +50,13 @@ export async function loadNativeApprovalKey(options: {
   const defaultRoot = path.resolve(process.env.FOLIOWEAVE_DATA_DIR || path.join(os.homedir(), '.local', 'share', 'folioweave'));
   const keyFile = options.keyFile ?? process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE ??
     path.join(path.resolve(options.dataRoot ?? defaultRoot), 'native-approval-hmac.key');
-  const absolute = path.resolve(keyFile);
+  const requested = path.resolve(keyFile);
+  const trustedParent = await realpath(path.dirname(requested)).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (trustedParent) await assertTrustedDirectoryChain(trustedParent);
+  const absolute = trustedParent ? path.join(trustedParent, path.basename(requested)) : requested;
   const before = await lstat(absolute).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return undefined;
     throw error;
@@ -56,8 +91,13 @@ export async function loadNativeApprovalKey(options: {
 }
 
 export async function initializeNativeApprovalKey(dataRoot: string): Promise<string> {
-  const root = path.resolve(dataRoot);
-  await mkdir(root, { recursive: true, mode: 0o700 });
+  if (process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY || process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE) {
+    throw new Error('APPROVAL_HMAC_KEY_INITIALIZATION_CONFLICTS_WITH_CONFIGURED_TRUST_ROOT');
+  }
+  const requestedRoot = path.resolve(dataRoot);
+  await mkdir(requestedRoot, { recursive: true, mode: 0o700 });
+  const root = await realpath(requestedRoot);
+  await assertTrustedDirectoryChain(root);
   const rootStat = await lstat(root);
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (rootStat.mode & 0o077) !== 0) {
     throw new Error('APPROVAL_HMAC_KEY_ROOT_NOT_PRIVATE_DIRECTORY');

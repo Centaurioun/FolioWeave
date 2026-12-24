@@ -341,6 +341,10 @@ async function createRuntimeHarness(t: test.TestContext, initialNowMs = Date.par
 test('canonical UTF-8 NFC JSON + SHA-256 matches C:FW-0.4.2>FW-1.3.1 vectors and rejects AC-NATIVE-01 violations', async () => {
   assert.equal(sha256Utf8NfcJson(APPROVAL_CONSUMPTION_SCHEMA_DESCRIPTOR), APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT);
 
+  const legacyDescriptor = JSON.parse(await readFile(
+    path.resolve(process.cwd(), 'docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.3.1/C-FW-0.4.2-FW-1.3.1-v1.json'),
+    'utf8',
+  )) as { contractVersion: string; schemaFingerprint: string };
   const vectorRaw = await readFile(
     path.resolve(process.cwd(), 'docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.3.1/TEST-VECTORS-v1.json'),
     'utf8',
@@ -399,6 +403,8 @@ test('canonical UTF-8 NFC JSON + SHA-256 matches C:FW-0.4.2>FW-1.3.1 vectors and
 
   const bindDigest = sha256Utf8NfcJson(
     buildAdmissionBindingDigestPayload({
+      contractVersion: legacyDescriptor.contractVersion,
+      schemaFingerprint: legacyDescriptor.schemaFingerprint,
       approvalId: vPos1.envelope!.approvalBinding.approvalId,
       actorId: vPos1.envelope!.approvalBinding.actorId,
       projectId: vPos1.envelope!.jobAdmission.projectId,

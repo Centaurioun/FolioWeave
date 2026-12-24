@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { canonicalizeUtf8NfcJson } from '../../packages/contracts/src/index.ts';
+import {
+  APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+  buildAdmissionBindingDigestPayload,
+  buildAdmissionRequestDigestPayload,
+  canonicalizeUtf8NfcJson,
+} from '../../packages/contracts/src/index.ts';
 import type {
   AdmissionClaimBinding,
   AdmissionClaimVerificationContext,
@@ -218,6 +223,83 @@ export function createDurableAdmissionClaimVerifier(
       throw new DurableAdmissionVerificationError(
         'ERR_DURABLE_APPROVAL_MISMATCH',
         `durable approval ${binding.approvalId} scope does not match durable claim and execution context`,
+      );
+    }
+
+    if (approval.scope.nativePublish === true) {
+      const nativeScope = {
+        compositionId: approval.scope.nativeCompositionId,
+        sourceDocxSha256: approval.scope.nativeSourceDocxSha256,
+        composedIdmlSha256: approval.scope.nativeComposedIdmlSha256,
+        runId: approval.scope.nativeRunId,
+        pdfExportPreset: approval.scope.nativePdfExportPreset,
+      };
+      if (
+        claim.nativeAuthorityVersion !== 1 ||
+        !claim.mode ||
+        !binding.nativePublishScope ||
+        binding.operationId !== context.operationId ||
+        binding.documentFingerprint !== context.documentFingerprint ||
+        binding.targetStoryId !== context.targetStoryId ||
+        binding.expectedVersion !== context.expectedVersion ||
+        binding.planVersion !== context.planVersion ||
+        binding.outputScope !== context.outputScope ||
+        Object.entries(nativeScope).some(([key, value]) =>
+          value !== binding.nativePublishScope?.[key as keyof typeof binding.nativePublishScope]) ||
+        binding.sourceDocxSha256 !== nativeScope.sourceDocxSha256 ||
+        binding.composedIdmlSha256 !== nativeScope.composedIdmlSha256 ||
+        path.basename(binding.outputScope) !== nativeScope.runId
+      ) {
+        throw new DurableAdmissionVerificationError(
+          'ERR_DURABLE_CLAIM_STATE_INVALID',
+          'native publishing claim does not match the persisted consumed approval scope',
+        );
+      }
+      const admissionPayload = buildAdmissionRequestDigestPayload({
+        projectId: claim.projectId,
+        mode: claim.mode,
+        documentId: approval.scope.documentId,
+        sourceArtifactId: claim.sourceArtifactId,
+        sourceSha256: approval.scope.sourceSha256,
+        issuePlanId: approval.scope.planId,
+        issuePlanVersion: approval.scope.planVersion,
+        operationDigest: claim.operationDigest,
+        resolvedTargetDigest: claim.resolvedTargetDigest,
+        approvalId: claim.approvalId,
+      });
+      const expectedRequestDigest = createHash('sha256')
+        .update(canonicalizeUtf8NfcJson({ admission: admissionPayload, nativePublishScope: nativeScope }))
+        .digest('hex');
+      const expectedBindingDigest = createHash('sha256')
+        .update(canonicalizeUtf8NfcJson(buildAdmissionBindingDigestPayload({
+          schemaFingerprint: APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+          approvalId: claim.approvalId,
+          actorId: claim.actorId,
+          projectId: claim.projectId,
+          documentId: approval.scope.documentId,
+          sourceArtifactId: claim.sourceArtifactId,
+          sourceSha256: approval.scope.sourceSha256,
+          documentFingerprint: approval.scope.documentFingerprint,
+          planId: approval.scope.planId,
+          planVersion: approval.scope.planVersion,
+          capabilities: approval.scope.capabilities,
+          operationDigest: claim.operationDigest,
+          resolvedTargetDigest: claim.resolvedTargetDigest,
+          idempotencyKey: claim.idempotencyKey,
+          requestDigest: expectedRequestDigest,
+          expiresAt: approval.expiresAt,
+        })))
+        .digest('hex');
+      if (claim.requestDigest !== expectedRequestDigest || claim.bindingDigest !== expectedBindingDigest) {
+        throw new DurableAdmissionVerificationError(
+          'ERR_DURABLE_CLAIM_STATE_INVALID',
+          'native publishing request or binding digest does not match persisted authority records',
+        );
+      }
+    } else if (binding.nativePublishScope !== undefined || claim.nativeAuthorityVersion !== undefined) {
+      throw new DurableAdmissionVerificationError(
+        'ERR_DURABLE_CLAIM_STATE_INVALID',
+        'native publishing scope is not authorized by the consumed approval',
       );
     }
 

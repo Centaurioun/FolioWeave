@@ -28,6 +28,7 @@ import { ApprovalClaimJournal } from '../src/server/approval-claim-journal.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
+import { createDurableJobLifecycleHooks } from '../src/server/native-admission-verifier.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import {
   assertAllowedPilotHostIdentity,
@@ -38,6 +39,30 @@ import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts
 
 const PAIRING_SECRET = 'cli-qual-synthetic-pairing-secret-0123456789abcdef';
 const APPROVAL_KEY = 'cli-qual-synthetic-approval-hmac-key';
+
+// These CLI suites exercise the mock ExtendScript VM and durable job lifecycle.
+// Native approval issuance and durable claim verification are covered separately
+// by the composition-server and approval-consumption tests.
+const verifySyntheticNativeClaim: NonNullable<Parameters<typeof runNativePublishingCli>[1]>['admissionClaimVerifier'] = (binding, context) => {
+  const nativeScope = binding.nativePublishScope;
+  if (
+    binding.state !== 'job_admitted' ||
+    binding.jobId !== context.jobId ||
+    binding.actorId !== context.actorId ||
+    binding.operationId !== context.operationId ||
+    binding.sourceDocxSha256 !== context.sourceDocxSha256 ||
+    binding.documentFingerprint !== context.documentFingerprint ||
+    binding.targetStoryId !== context.targetStoryId ||
+    binding.expectedVersion !== context.expectedVersion ||
+    binding.planVersion !== context.planVersion ||
+    binding.outputScope !== context.outputScope ||
+    !nativeScope ||
+    nativeScope.sourceDocxSha256 !== context.sourceDocxSha256 ||
+    nativeScope.composedIdmlSha256 !== context.composedIdmlSha256 ||
+    nativeScope.runId !== path.basename(context.outputScope) ||
+    nativeScope.pdfExportPreset !== '[High Quality Print]'
+  ) throw new Error('SYNTHETIC_NATIVE_CLAIM_SCOPE_MISMATCH');
+};
 
 function sha256Hex(buf: Buffer | string): string {
   return createHash('sha256').update(buf).digest('hex');
@@ -132,6 +157,7 @@ async function setupCliQualificationHarness(t: test.TestContext) {
   const jobStoreRoot = path.join(dataRoot, 'native-jobs-v1');
   const jobStore = new NativeJobStore(jobStoreRoot, { now });
   await jobStore.load();
+  const jobLifecycleHooks = createDurableJobLifecycleHooks(jobStore);
 
   const claimJournalRoot = path.join(dataRoot, 'approval-claims-v1');
   const claimJournal = new ApprovalClaimJournal(claimJournalRoot, { now, approvalStorePath });
@@ -251,6 +277,13 @@ async function setupCliQualificationHarness(t: test.TestContext) {
       expectedVersion: confirmedPlan.version,
       planVersion: confirmedPlan.version,
       outputScope,
+      nativePublishScope: {
+        compositionId: `synthetic-${idemKey}`,
+        sourceDocxSha256: docxSha256,
+        composedIdmlSha256: undefined as unknown as string,
+        runId: path.basename(outputScope),
+        pdfExportPreset: '[High Quality Print]',
+      },
       state: 'job_admitted',
     };
 
@@ -268,6 +301,7 @@ async function setupCliQualificationHarness(t: test.TestContext) {
       expectedVersion: confirmedPlan.version,
       planVersion: confirmedPlan.version,
       outputScope,
+      pdfExportPreset: '[High Quality Print]',
       approvedAt: new Date(ts - 1_000).toISOString(),
       expiresAt: new Date(ts + 10 * 60_000).toISOString(),
     };
@@ -321,6 +355,7 @@ async function setupCliQualificationHarness(t: test.TestContext) {
     confirmedPlan,
     semanticContext,
     jobStoreRoot,
+    jobLifecycleHooks,
     approvalStorePath,
     claimJournalRoot,
     admitViaHttp,
@@ -348,6 +383,8 @@ test('CLI qualification: positive run via --data-root transitions durable job qu
       workspaceRoot: h.workspaceRoot,
       approval: signingApproval,
       admissionClaim: claimBinding,
+      admissionClaimVerifier: verifySyntheticNativeClaim,
+      jobLifecycleHooks: h.jobLifecycleHooks,
       semanticContext: h.semanticContext,
       runner: h.createMappedRunner((step) => dispatchedSteps.push(step)),
       printStdout: false,
@@ -384,6 +421,8 @@ test('CLI qualification: positive run via --data-root transitions durable job qu
           workspaceRoot: h.workspaceRoot,
           approval: signingApproval,
           admissionClaim: { ...claimBinding, outputScope: path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', 'cli-qual-happy-replay') },
+          admissionClaimVerifier: verifySyntheticNativeClaim,
+          jobLifecycleHooks: h.jobLifecycleHooks,
           semanticContext: h.semanticContext,
           runner: h.createMappedRunner((step) => replayDispatches.push(step)),
           printStdout: false,
@@ -424,6 +463,8 @@ test('CLI qualification: post-dispatch failure moves job to unknown-outcome and 
           workspaceRoot: h.workspaceRoot,
           approval: signingApproval,
           admissionClaim: claimBinding,
+          admissionClaimVerifier: verifySyntheticNativeClaim,
+          jobLifecycleHooks: h.jobLifecycleHooks,
           semanticContext: h.semanticContext,
           runner: failingRunner,
           printStdout: false,
@@ -453,12 +494,14 @@ test('CLI qualification: post-dispatch failure moves job to unknown-outcome and 
           workspaceRoot: h.workspaceRoot,
           approval: signingApproval,
           admissionClaim: claimBinding,
+          admissionClaimVerifier: verifySyntheticNativeClaim,
+          jobLifecycleHooks: h.jobLifecycleHooks,
           semanticContext: h.semanticContext,
           runner: h.createMappedRunner((step) => replayDispatches.push(step)),
           printStdout: false,
         },
       ),
-    /ERR_DURABLE_JOB_NOT_ADMITTED/,
+    /ERR_DURABLE_JOB_NOT_ADMITTED|NATIVE_JOB_REPLAY_REFUSED/,
   );
   assert.equal(replayDispatches.length, 0);
 });

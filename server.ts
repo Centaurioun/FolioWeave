@@ -1736,6 +1736,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
           expectedVersion: nativeScope.nativeComposition.planVersion,
           planVersion: nativeScope.nativeComposition.planVersion,
           outputScope,
+          nativePublishScope: {
+            compositionId: nativeScope.nativeCompositionId,
+            sourceDocxSha256: nativeScope.nativeSourceDocxSha256,
+            composedIdmlSha256: nativeScope.nativeComposedIdmlSha256,
+            runId: nativeScope.nativeRunId,
+            pdfExportPreset: nativeScope.nativePdfExportPreset,
+          },
           state: 'job_admitted' as const,
         };
         nativePublishingApproval = signNativePublishingApproval({

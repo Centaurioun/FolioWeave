@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHmac } from 'node:crypto';
@@ -19,6 +19,9 @@ import {
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
+import { ApprovalClaimJournal, sha256Utf8NfcJson } from '../src/server/approval-claim-journal.ts';
+import { LocalApprovalStore } from '../src/server/approval-store.ts';
+import { createDurableAdmissionClaimVerifier } from '../src/server/native-admission-verifier.ts';
 import { createAppServer } from '../server.ts';
 
 async function listen(app: Express) {
@@ -42,6 +45,30 @@ async function uniqueDocx(index: number): Promise<Buffer> {
 
 const PAIRING_SECRET = 'synthetic-native-publish-pairing-secret';
 const APPROVAL_KEY = 'synthetic-native-publish-hmac-key-32-bytes-minimum';
+
+async function makeRechainedClaimJournal(
+  sourceRoot: string,
+  claimId: string,
+  mutate: (event: Record<string, unknown>, isLastClaimEvent: boolean) => void,
+): Promise<string> {
+  const source = await readFile(path.join(sourceRoot, 'approval-claims.journal'), 'utf8');
+  const events = source.trimEnd().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+  const claimEvents = events.filter((event) => event.claimId === claimId);
+  assert.ok(claimEvents.length >= 2, 'fixture claim must have a multi-event durable history');
+  const lastClaimEvent = claimEvents.at(-1);
+  let previousDigest = '0'.repeat(64);
+  const lines = events.map((event) => {
+    delete event.digest;
+    event.previousDigest = previousDigest;
+    if (event.claimId === claimId) mutate(event, event === lastClaimEvent);
+    const digest = sha256Utf8NfcJson(event);
+    previousDigest = digest;
+    return JSON.stringify({ ...event, digest });
+  });
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-claim-journal-attack-'));
+  await writeFile(path.join(root, 'approval-claims.journal'), `${lines.join('\n')}\n`, { mode: 0o600 });
+  return root;
+}
 
 test('three-article Composer API writes one derivative, reopens after restart, and reuses idempotent artifacts', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-three-article-composition-api-'));
@@ -121,17 +148,24 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   const request = { ...unsignedRequest, proposalDigest: await digestIssueCompositionProposal(unsignedRequest) };
 
   async function start(repo: ProjectRepository) {
+    const jobStore = new NativeJobStore(jobRoot);
+    const approvalStore = new LocalApprovalStore(path.join(dataRoot, 'approval-records-v1.json'));
+    const claimJournal = new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
+      approvalStorePath: approvalStore.getStoragePath(),
+    });
     const app = await createAppServer({
       projectRepository: repo,
       artifactStore: new LocalArtifactStore(artifactRoot),
-      jobStore: new NativeJobStore(jobRoot),
+      jobStore,
+      approvalStore,
+      claimJournal,
       dataRoot,
       pairingSecret: PAIRING_SECRET,
       approvalHmacKey: APPROVAL_KEY,
     });
     const target = await listen(app);
     t.after(async () => new Promise<void>((resolve, reject) => target.server.close((error) => error ? reject(error) : resolve())));
-    return target;
+    return { ...target, jobStore, approvalStore, claimJournal };
   }
 
   const target = await start(repository);
@@ -294,11 +328,186 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   assert.equal(admitted.status, 201, await admitted.clone().text());
   const issuance = await admitted.json() as {
     nativePublishingApproval: { signature: string; [key: string]: unknown };
-    nativeAdmissionClaim: { jobId: string; sourceSha256: string; sourceDocxSha256: string; composedIdmlSha256: string };
+    nativeAdmissionClaim: {
+      claimId: string; jobId: string; approvalId: string; actorId: string; operationId: string;
+      requestDigest: string; bindingDigest: string; operationDigest: string; resolvedTargetDigest: string;
+      sourceArtifactId: string; sourceSha256: string; sourceDocxSha256: string; composedIdmlSha256: string;
+      documentFingerprint: string; targetStoryId: string; expectedVersion: number; planVersion: number;
+      outputScope: string; state: 'job_admitted'; mode?: 'mutate' | 'inspect' | 'compose-idml'; nativeAuthorityVersion?: 1;
+      nativePublishScope: { compositionId: string; sourceDocxSha256: string; composedIdmlSha256: string; runId: string; pdfExportPreset: string };
+    };
   };
   assert.equal(issuance.nativeAdmissionClaim.sourceSha256, importedLayout.file.sha256);
   assert.equal(issuance.nativeAdmissionClaim.sourceDocxSha256, imported[0]!.file.sha256);
   assert.equal(issuance.nativeAdmissionClaim.composedIdmlSha256, body.composition.derivativeSha256);
+  assert.equal(issuance.nativeAdmissionClaim.nativePublishScope.compositionId, body.composition.compositionId);
+  assert.equal(issuance.nativeAdmissionClaim.nativePublishScope.runId, nativeRunId);
+  const durableVerifier = createDurableAdmissionClaimVerifier({
+    claimJournal: reopenedServer.claimJournal,
+    approvalStore: reopenedServer.approvalStore,
+    jobStore: reopenedServer.jobStore,
+    authorizedOutputRoot: path.resolve('.local/artifacts/publishing'),
+  });
+  const verificationContext = {
+    jobId: issuance.nativeAdmissionClaim.jobId,
+    actorId: issuance.nativeAdmissionClaim.actorId,
+    operationId: operation.operationId,
+    sourceDocxSha256: imported[0]!.file.sha256,
+    templateInddSha256: null,
+    composedIdmlSha256: body.composition.derivativeSha256,
+    documentFingerprint: importedLayout.idmlReport!.documentFingerprint,
+    targetStoryId: stories[0]!.storyId,
+    expectedVersion: plan.version,
+    planVersion: plan.version,
+    outputScope: issuance.nativeAdmissionClaim.outputScope,
+  };
+  await assert.doesNotReject(() => durableVerifier(issuance.nativeAdmissionClaim, verificationContext));
+  const admittedRecord = await reopenedServer.claimJournal.getClaim(issuance.nativeAdmissionClaim.claimId);
+  const admittedHistory = await reopenedServer.claimJournal.getClaimHistory(issuance.nativeAdmissionClaim.claimId);
+  assert.equal(admittedRecord?.mode, 'mutate');
+  assert.equal(admittedRecord?.nativeAuthorityVersion, 1);
+  assert.ok(admittedHistory.length >= 2);
+  assert.ok(admittedHistory.every((event) => event.mode === 'mutate' && event.nativeAuthorityVersion === 1));
+  const reconstructedJournal = new ApprovalClaimJournal(reopenedServer.claimJournal.getRoot(), {
+    approvalStorePath: reopenedServer.approvalStore.getStoragePath(),
+  });
+  await reconstructedJournal.load();
+  const replayedRecord = await reconstructedJournal.getClaim(issuance.nativeAdmissionClaim.claimId);
+  assert.equal(replayedRecord?.mode, 'mutate');
+  assert.equal(replayedRecord?.nativeAuthorityVersion, 1);
+  for (const changedBinding of [
+    { ...issuance.nativeAdmissionClaim, requestDigest: 'a'.repeat(64) },
+    { ...issuance.nativeAdmissionClaim, bindingDigest: 'b'.repeat(64) },
+    { ...issuance.nativeAdmissionClaim, approvalId: 'forged-approval' },
+    { ...issuance.nativeAdmissionClaim, jobId: 'forged-job' },
+    { ...issuance.nativeAdmissionClaim, actorId: 'forged-actor' },
+    { ...issuance.nativeAdmissionClaim, outputScope: `${issuance.nativeAdmissionClaim.outputScope}/forged` },
+    { ...issuance.nativeAdmissionClaim, operationId: 'forged-operation' },
+    { ...issuance.nativeAdmissionClaim, targetStoryId: 'forged-story' },
+    { ...issuance.nativeAdmissionClaim, expectedVersion: issuance.nativeAdmissionClaim.expectedVersion + 1 },
+    { ...issuance.nativeAdmissionClaim, planVersion: issuance.nativeAdmissionClaim.planVersion + 1 },
+    { ...issuance.nativeAdmissionClaim, sourceDocxSha256: 'c'.repeat(64) },
+    { ...issuance.nativeAdmissionClaim, composedIdmlSha256: 'd'.repeat(64) },
+  ]) {
+    await assert.rejects(() => durableVerifier(changedBinding, verificationContext));
+  }
+  for (const nativePublishScope of [
+    { ...issuance.nativeAdmissionClaim.nativePublishScope, compositionId: 'other-composition' },
+    { ...issuance.nativeAdmissionClaim.nativePublishScope, sourceDocxSha256: 'e'.repeat(64) },
+    { ...issuance.nativeAdmissionClaim.nativePublishScope, composedIdmlSha256: 'f'.repeat(64) },
+    { ...issuance.nativeAdmissionClaim.nativePublishScope, runId: 'other-run' },
+    { ...issuance.nativeAdmissionClaim.nativePublishScope, pdfExportPreset: '[Press Quality]' },
+  ]) {
+    await assert.rejects(
+      () => durableVerifier({ ...issuance.nativeAdmissionClaim, nativePublishScope }, verificationContext),
+      /native publishing claim does not match the persisted consumed approval scope/,
+    );
+  }
+  const legacyClaim = Object.fromEntries(
+    Object.entries(issuance.nativeAdmissionClaim).filter(([key]) => key !== 'nativePublishScope'),
+  ) as typeof issuance.nativeAdmissionClaim;
+  await assert.rejects(
+    () => durableVerifier(legacyClaim, verificationContext),
+    /native publishing claim does not match the persisted consumed approval scope/,
+  );
+
+  for (const [field, replacement] of [
+    ['requestDigest', 'a'.repeat(64)],
+    ['bindingDigest', 'b'.repeat(64)],
+  ] as const) {
+    const attackedRoot = await makeRechainedClaimJournal(
+      reopenedServer.claimJournal.getRoot(),
+      issuance.nativeAdmissionClaim.claimId,
+      (event) => { event[field] = replacement; },
+    );
+    t.after(async () => rm(attackedRoot, { recursive: true, force: true }));
+    const attackedJournal = new ApprovalClaimJournal(attackedRoot, {
+      approvalStorePath: reopenedServer.approvalStore.getStoragePath(),
+    });
+    await attackedJournal.load();
+    const attackedVerifier = createDurableAdmissionClaimVerifier({
+      claimJournal: attackedJournal,
+      approvalStore: reopenedServer.approvalStore,
+      jobStore: reopenedServer.jobStore,
+      authorizedOutputRoot: path.resolve('.local/artifacts/publishing'),
+    });
+    await assert.rejects(
+      () => attackedVerifier(
+        { ...issuance.nativeAdmissionClaim, [field]: replacement },
+        verificationContext,
+      ),
+      /native publishing request or binding digest does not match persisted authority records/,
+    );
+  }
+
+  const legacyJournalRoot = await makeRechainedClaimJournal(
+    reopenedServer.claimJournal.getRoot(),
+    issuance.nativeAdmissionClaim.claimId,
+    (event) => {
+      delete event.mode;
+      delete event.nativeAuthorityVersion;
+    },
+  );
+  t.after(async () => rm(legacyJournalRoot, { recursive: true, force: true }));
+  const legacyJournal = new ApprovalClaimJournal(legacyJournalRoot, {
+    approvalStorePath: reopenedServer.approvalStore.getStoragePath(),
+  });
+  await legacyJournal.load();
+  const legacyPersistedVerifier = createDurableAdmissionClaimVerifier({
+    claimJournal: legacyJournal,
+    approvalStore: reopenedServer.approvalStore,
+    jobStore: reopenedServer.jobStore,
+    authorizedOutputRoot: path.resolve('.local/artifacts/publishing'),
+  });
+  await assert.rejects(
+    () => legacyPersistedVerifier(issuance.nativeAdmissionClaim, verificationContext),
+    /native publishing claim does not match the persisted consumed approval scope/,
+  );
+
+  for (const mutateVersion of [false, true]) {
+    const transitionAttackRoot = await makeRechainedClaimJournal(
+      reopenedServer.claimJournal.getRoot(),
+      issuance.nativeAdmissionClaim.claimId,
+      (event, isLastClaimEvent) => {
+        if (!isLastClaimEvent) return;
+        if (mutateVersion) delete event.nativeAuthorityVersion;
+        else event.mode = 'inspect';
+      },
+    );
+    t.after(async () => rm(transitionAttackRoot, { recursive: true, force: true }));
+    const transitionAttackJournal = new ApprovalClaimJournal(transitionAttackRoot, {
+      approvalStorePath: reopenedServer.approvalStore.getStoragePath(),
+    });
+    await assert.rejects(
+      () => transitionAttackJournal.load(),
+      /immutable claim identity or bindingDigest changed across transition/,
+    );
+  }
+
+  const originalApproval = await reopenedServer.approvalStore.get(issuance.nativeAdmissionClaim.approvalId);
+  assert.ok(originalApproval);
+  const nonNativeClaim = { ...admittedRecord!, nativeAuthorityVersion: 1 as const };
+  const nonNativeApproval = { ...originalApproval, scope: { ...originalApproval.scope, nativePublish: false } };
+  const nonNativeBinding = { ...issuance.nativeAdmissionClaim };
+  delete (nonNativeBinding as { nativePublishScope?: unknown }).nativePublishScope;
+  const nonNativeVerifier = createDurableAdmissionClaimVerifier({
+    claimJournal: {
+      isPoisoned: () => false,
+      getClaim: async () => nonNativeClaim,
+    } as unknown as ApprovalClaimJournal,
+    approvalStore: {
+      isPoisoned: () => false,
+      reload: async () => [],
+      get: async () => nonNativeApproval,
+    } as unknown as LocalApprovalStore,
+    jobStore: reopenedServer.jobStore,
+    authorizedOutputRoot: path.resolve('.local/artifacts/publishing'),
+  });
+  await assert.rejects(
+    () => nonNativeVerifier(nonNativeBinding, verificationContext),
+    /native publishing scope is not authorized by the consumed approval/,
+  );
+
   const { signature, ...unsigned } = issuance.nativePublishingApproval;
   assert.equal(signature, createHmac('sha256', APPROVAL_KEY).update(canonicalizeUtf8NfcJson(unsigned)).digest('hex'));
   assert.ok(!JSON.stringify(issuance).includes(APPROVAL_KEY));

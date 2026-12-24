@@ -106,6 +106,13 @@ export interface AdmissionClaimBinding {
   readonly expectedVersion: number;
   readonly planVersion: number;
   readonly outputScope: string;
+  readonly nativePublishScope?: {
+    readonly compositionId: string;
+    readonly sourceDocxSha256: string;
+    readonly composedIdmlSha256: string;
+    readonly runId: string;
+    readonly pdfExportPreset: string;
+  };
   readonly state: 'job_admitted';
 }
 
@@ -368,6 +375,7 @@ async function verifyAdmissionClaimBinding(
   binding: AdmissionClaimBinding | undefined,
   verifier: AdmissionClaimVerifier | undefined,
   context: AdmissionClaimVerificationContext,
+  approval: NativePublishingApproval,
 ): Promise<void> {
   if (!binding || !verifier) {
     throw new Error(
@@ -402,6 +410,20 @@ async function verifyAdmissionClaimBinding(
     binding.outputScope !== context.outputScope
   ) {
     throw new Error('ERR_ADMISSION_CLAIM_MISMATCH: admission claim binding does not match invocation scope');
+  }
+  if (approval.operation === 'native-publish') {
+    const nativeScope = binding.nativePublishScope;
+    if (
+      !nativeScope ||
+      nativeScope.sourceDocxSha256 !== context.sourceDocxSha256 ||
+      nativeScope.composedIdmlSha256 !== context.composedIdmlSha256 ||
+      nativeScope.runId !== path.basename(context.outputScope) ||
+      nativeScope.pdfExportPreset !== approval.pdfExportPreset
+    ) {
+      throw new Error('ERR_ADMISSION_CLAIM_MISMATCH: native publishing scope does not match signed invocation');
+    }
+  } else if (binding.nativePublishScope !== undefined) {
+    throw new Error('ERR_ADMISSION_CLAIM_MISMATCH: unexpected native publishing scope');
   }
   await verifier(binding, context);
 }
@@ -1149,7 +1171,7 @@ export async function executeNativePublishingPipeline(
     expectedVersion: request.expectedVersion,
     planVersion: request.currentPlanVersion,
     outputScope: expectedOutputScope,
-  });
+  }, request.approval);
 
   // R07: Refuse execution before creating directories, claiming invocation, or dispatching
   // to the host when mandatory durable job lifecycle hooks are absent or incomplete.

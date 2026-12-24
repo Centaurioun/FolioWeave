@@ -60,6 +60,7 @@ function signApproval(params: ApprovalParams): NativePublishingApproval {
     expectedVersion: params.expectedVersion,
     planVersion: params.planVersion,
     outputScope: params.outputScope,
+    pdfExportPreset: '[High Quality Print]',
     approvedAt: params.approvedAt ?? new Date(now - 1_000).toISOString(),
     expiresAt: params.expiresAt ?? new Date(now + 10 * 60_000).toISOString(),
   };
@@ -100,6 +101,13 @@ function makeAdmissionClaim(params: {
     expectedVersion: params.expectedVersion,
     planVersion: params.planVersion,
     outputScope: params.outputScope,
+    nativePublishScope: {
+      compositionId: `synthetic-${params.jobId}`,
+      sourceDocxSha256: params.sourceSha256,
+      composedIdmlSha256: undefined as unknown as string,
+      runId: path.basename(params.outputScope),
+      pdfExportPreset: '[High Quality Print]',
+    },
     state: params.state ?? 'job_admitted',
   };
 }

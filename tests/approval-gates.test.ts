@@ -50,6 +50,60 @@ test('approval survives store reconstruction and binds the complete scope', asyn
   });
 });
 
+test('legacy approval cannot verify or consume a native-publish scope', async () => {
+  await withStore(async (store) => {
+    const legacy = await store.create(scope(), 'paired-user-1', future());
+    const nativeScope = scope({
+      capabilities: ['replace-story-content', 'native-publish'],
+      nativePublish: true,
+      nativeCompositionId: 'composition-a',
+      nativeSourceDocxSha256: 'c'.repeat(64),
+      nativeComposedIdmlSha256: 'd'.repeat(64),
+      nativeRunId: 'native-run-a',
+      nativePdfExportPreset: '[High Quality Print]',
+    });
+    assert.equal(await store.verify(legacy.approvalId, nativeScope, 'paired-user-1'), false);
+    await assert.rejects(store.consume(legacy.approvalId, nativeScope, 'paired-user-1'), /APPROVAL_SCOPE_MISMATCH/);
+  });
+});
+
+test('native-publish capability cannot appear without an explicit native scope', async () => {
+  await withStore(async (store) => {
+    await assert.rejects(
+      store.create(scope({ capabilities: ['replace-story-content', 'native-publish'] }), 'paired-user-1', future()),
+      /INVALID_APPROVAL_NATIVE_PUBLISH_SCOPE/,
+    );
+  });
+});
+
+test('native approval verify and consume bind composition, run, and preset exactly', async () => {
+  await withStore(async (store) => {
+    const nativeScope = scope({
+      capabilities: ['replace-story-content', 'native-publish'],
+      nativePublish: true,
+      nativeCompositionId: 'composition-a',
+      nativeSourceDocxSha256: 'c'.repeat(64),
+      nativeComposedIdmlSha256: 'd'.repeat(64),
+      nativeRunId: 'native-run-a',
+      nativePdfExportPreset: '[High Quality Print]',
+    });
+    const approval = await store.create(nativeScope, 'paired-user-1', future());
+    for (const changed of [
+      { nativePublish: false },
+      { nativeCompositionId: 'composition-b' },
+      { nativeSourceDocxSha256: 'e'.repeat(64) },
+      { nativeComposedIdmlSha256: 'f'.repeat(64) },
+      { nativeRunId: 'native-run-b' },
+      { nativePdfExportPreset: '[Press Quality]' },
+    ]) {
+      const mismatched = { ...nativeScope, ...changed };
+      assert.equal(await store.verify(approval.approvalId, mismatched, 'paired-user-1'), false);
+      await assert.rejects(store.consume(approval.approvalId, mismatched, 'paired-user-1'), /APPROVAL_(SCOPE_MISMATCH|NATIVE_PUBLISH_SCOPE)/);
+    }
+    assert.equal(await store.verify(approval.approvalId, nativeScope, 'paired-user-1'), true);
+  });
+});
+
 test('verify is read-only and refuses each invalid approval condition', async () => {
   let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
   await withStore(async (store) => {

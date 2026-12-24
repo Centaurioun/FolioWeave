@@ -80,6 +80,8 @@ export const ApprovalClaimEventSchema = z.object({
   projectId: z.string().min(1).max(128),
   idempotencyKey: z.string().min(1).max(256),
   requestDigest: z.string().regex(SHA256_HEX),
+  mode: z.enum(['mutate', 'inspect', 'compose-idml']).optional(),
+  nativeAuthorityVersion: z.literal(1).optional(),
   bindingDigest: z.string().regex(SHA256_HEX),
   operationDigest: z.string().regex(SHA256_HEX),
   resolvedTargetDigest: z.string().regex(SHA256_HEX),
@@ -103,6 +105,8 @@ export interface ApprovalClaimRecord {
   projectId: string;
   idempotencyKey: string;
   requestDigest: string;
+  mode?: 'mutate' | 'inspect' | 'compose-idml';
+  nativeAuthorityVersion?: 1;
   bindingDigest: string;
   operationDigest: string;
   resolvedTargetDigest: string;
@@ -964,6 +968,14 @@ export class ApprovalClaimJournal {
           capabilities: [...params.capabilities],
           sourceArtifactId: params.sourceArtifactId,
           resolvedTargetDigest: params.resolvedTargetDigest,
+          ...(params.nativePublish === true && params.nativePublishScope ? {
+            nativePublish: true,
+            nativeCompositionId: params.nativePublishScope.compositionId,
+            nativeSourceDocxSha256: params.nativePublishScope.sourceDocxSha256,
+            nativeComposedIdmlSha256: params.nativePublishScope.composedIdmlSha256,
+            nativeRunId: params.nativePublishScope.runId,
+            nativePdfExportPreset: params.nativePublishScope.pdfExportPreset,
+          } : {}),
         };
 
         await params.fault?.('before-claim-intent');
@@ -976,6 +988,8 @@ export class ApprovalClaimJournal {
           projectId: params.projectId,
           idempotencyKey: params.idempotencyKey,
           requestDigest: params.requestDigest,
+          mode: params.mode,
+          ...(params.nativePublish === true ? { nativeAuthorityVersion: 1 as const } : {}),
           bindingDigest,
           operationDigest: params.operationDigest,
           resolvedTargetDigest: params.resolvedTargetDigest,
@@ -1071,6 +1085,8 @@ export class ApprovalClaimJournal {
       projectId: claim.projectId,
       idempotencyKey: claim.idempotencyKey,
       requestDigest: claim.requestDigest,
+      ...(claim.mode !== undefined ? { mode: claim.mode } : {}),
+      ...(claim.nativeAuthorityVersion !== undefined ? { nativeAuthorityVersion: claim.nativeAuthorityVersion } : {}),
       bindingDigest: claim.bindingDigest,
       operationDigest: claim.operationDigest,
       resolvedTargetDigest: claim.resolvedTargetDigest,
@@ -1094,6 +1110,8 @@ export class ApprovalClaimJournal {
       projectId: input.projectId,
       idempotencyKey: input.idempotencyKey,
       requestDigest: input.requestDigest,
+      ...(input.mode !== undefined ? { mode: input.mode } : {}),
+      ...(input.nativeAuthorityVersion !== undefined ? { nativeAuthorityVersion: input.nativeAuthorityVersion } : {}),
       bindingDigest: input.bindingDigest,
       operationDigest: input.operationDigest,
       resolvedTargetDigest: input.resolvedTargetDigest,
@@ -1186,6 +1204,8 @@ export class ApprovalClaimJournal {
           prior.projectId !== event.projectId ||
           prior.idempotencyKey !== event.idempotencyKey ||
           prior.requestDigest !== event.requestDigest ||
+          prior.mode !== event.mode ||
+          prior.nativeAuthorityVersion !== event.nativeAuthorityVersion ||
           prior.bindingDigest !== event.bindingDigest ||
           prior.operationDigest !== event.operationDigest ||
           prior.resolvedTargetDigest !== event.resolvedTargetDigest ||
@@ -1211,6 +1231,8 @@ export class ApprovalClaimJournal {
       projectId: event.projectId,
       idempotencyKey: event.idempotencyKey,
       requestDigest: event.requestDigest,
+      ...(event.mode !== undefined ? { mode: event.mode } : {}),
+      ...(event.nativeAuthorityVersion !== undefined ? { nativeAuthorityVersion: event.nativeAuthorityVersion } : {}),
       bindingDigest: event.bindingDigest,
       operationDigest: event.operationDigest,
       resolvedTargetDigest: event.resolvedTargetDigest,

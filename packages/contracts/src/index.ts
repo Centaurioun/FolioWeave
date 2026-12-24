@@ -2847,9 +2847,9 @@ export type StoryContinuationPlanningResult = z.infer<typeof StoryContinuationPl
 // ---------------------------------------------------------------------------
 
 export const APPROVAL_CONSUMPTION_CONTRACT_ID = 'C:FW-0.4.2>FW-1.3.1' as const;
-export const APPROVAL_CONSUMPTION_CONTRACT_VERSION = '1.0.0' as const;
+export const APPROVAL_CONSUMPTION_CONTRACT_VERSION = '1.1.0' as const;
 export const APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT =
-  '14a6c9c95401cfab49a559f94ad9152db946202f41eb3b96218e244c37d63303' as const;
+  '9ed58879cf96beda5e6937fbe0bf83f969f18851ef74211f7cf5737149fc61ec' as const;
 
 export const NATIVE_AUTHORITY_CONTRACT_ID = 'C:FW-0.4.2>FW-1.1.2' as const;
 export const NATIVE_AUTHORITY_CONTRACT_VERSION = 1 as const;
@@ -3216,7 +3216,7 @@ export const StrictEditOperationSchema = z.object({
   requiresApproval: z.boolean(),
 }).strict();
 
-export const ApprovalScopeContractSchema = z.object({
+const ApprovalScopeContractBaseSchema = z.object({
   projectId: z.string().min(1),
   documentId: z.string().min(1),
   sourceSha256: ContractSha256Schema,
@@ -3229,12 +3229,65 @@ export const ApprovalScopeContractSchema = z.object({
   idmlInddLineageScopeDigest: ContractSha256Schema.optional(),
   sourceArtifactId: z.string().min(1).optional(),
   resolvedTargetDigest: ContractSha256Schema.optional(),
+  nativePublish: z.boolean().optional(),
+  nativeCompositionId: z.string().min(1).optional(),
+  nativeSourceDocxSha256: ContractSha256Schema.optional(),
+  nativeComposedIdmlSha256: ContractSha256Schema.optional(),
+  nativeRunId: z.string().min(1).optional(),
+  nativePdfExportPreset: z.string().min(1).optional(),
 }).strict();
 
-export const ApprovalScopeStrictAdmissionSchema = ApprovalScopeContractSchema.extend({
+function validateNativeApprovalScope(
+  value: {
+    capabilities: readonly string[];
+    nativePublish?: boolean;
+    nativeCompositionId?: string;
+    nativeSourceDocxSha256?: string;
+    nativeComposedIdmlSha256?: string;
+    nativeRunId?: string;
+    nativePdfExportPreset?: string;
+  },
+  context: z.RefinementCtx,
+): void {
+  const nativeFields = [
+    value.nativeCompositionId,
+    value.nativeSourceDocxSha256,
+    value.nativeComposedIdmlSha256,
+    value.nativeRunId,
+    value.nativePdfExportPreset,
+  ];
+  if (value.nativePublish === true) {
+    if (!value.capabilities.includes('native-publish')) {
+      context.addIssue({ code: 'custom', path: ['capabilities'], message: 'Native publishing requires the native-publish capability.' });
+    }
+    for (const [index, field] of nativeFields.entries()) {
+      if (field === undefined || field.length === 0) {
+        const path = [
+          'nativeCompositionId',
+          'nativeSourceDocxSha256',
+          'nativeComposedIdmlSha256',
+          'nativeRunId',
+          'nativePdfExportPreset',
+        ][index]!;
+        context.addIssue({ code: 'custom', path: [path], message: 'Native publishing scope is incomplete.' });
+      }
+    }
+  } else if (value.nativePublish !== undefined || nativeFields.some((field) => field !== undefined) ||
+    value.capabilities.includes('native-publish')) {
+    context.addIssue({
+      code: 'custom',
+      path: ['nativePublish'],
+      message: 'Native scope fields require nativePublish=true.',
+    });
+  }
+}
+
+export const ApprovalScopeContractSchema = ApprovalScopeContractBaseSchema.superRefine(validateNativeApprovalScope);
+
+export const ApprovalScopeStrictAdmissionSchema = ApprovalScopeContractBaseSchema.extend({
   sourceArtifactId: z.string().min(1),
   resolvedTargetDigest: ContractSha256Schema,
-}).strict();
+}).superRefine(validateNativeApprovalScope);
 
 export const TargetSafetyFactsSchema = z.object({
   storyActive: z.boolean(),
@@ -3349,6 +3402,7 @@ export function buildAdmissionRequestDigestPayload(input: {
 }
 
 export function buildAdmissionBindingDigestPayload(input: {
+  contractVersion?: string;
   schemaFingerprint?: string;
   approvalId: string;
   actorId: string;
@@ -3368,7 +3422,7 @@ export function buildAdmissionBindingDigestPayload(input: {
 }): Record<string, unknown> {
   return {
     contractId: APPROVAL_CONSUMPTION_CONTRACT_ID,
-    contractVersion: APPROVAL_CONSUMPTION_CONTRACT_VERSION,
+    contractVersion: input.contractVersion ?? APPROVAL_CONSUMPTION_CONTRACT_VERSION,
     schemaFingerprint: input.schemaFingerprint ?? APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
     approvalId: input.approvalId,
     actorId: input.actorId,
@@ -3405,6 +3459,23 @@ export const APPROVAL_CONSUMPTION_SCHEMA_DESCRIPTOR = {
       required: ['approvalId', 'actorId', 'createdAt', 'expiresAt', 'revokedAt', 'consumedAt', 'scope'],
       optional: [],
       strict: true,
+    },
+    approvalScope: {
+      required: ['projectId', 'documentId', 'sourceSha256', 'documentFingerprint', 'operationDigest', 'planId', 'planVersion', 'capabilities'],
+      optional: [
+        'idmlInddLineageScopeDigest',
+        'sourceArtifactId',
+        'resolvedTargetDigest',
+        'nativePublish',
+        'nativeCompositionId',
+        'nativeSourceDocxSha256',
+        'nativeComposedIdmlSha256',
+        'nativeRunId',
+        'nativePdfExportPreset',
+      ],
+      strict: true,
+      nativePublishRule: 'true-requires-all-native-bindings; false-or-absent-forbids-native-bindings',
+      nativePublishCapabilityRule: 'native-publish-capability-present-if-and-only-if-nativePublish-is-true',
     },
     admissionTarget: {
       required: [
