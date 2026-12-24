@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
 import { promisify } from 'node:util';
 import path from 'node:path';
-import { runProbeProtocol, runIsolatedCodexProbe, buildSandboxProfile } from '../scripts/r65-codex-app-server-probe.ts';
+import { runProbeProtocol, runIsolatedCodexProbe, buildSandboxProfile, runSandboxPreflight } from '../scripts/r65-codex-app-server-probe.ts';
 
 function mockChild(mode: string) {
   const program = `
@@ -76,6 +76,10 @@ test('sandbox permits only the exact outbound socket and isolated writes', () =>
   assert.match(profile, /deny network-outbound \(require-not \(remote unix-socket \(path "\/private\/tmp\/root\/read.sock"/);
   assert.match(profile, /deny file-write\* \(require-all \(require-not \(subpath "\/private\/tmp\/root"/);
   assert.doesNotMatch(profile, /\(deny network\*\)/);
+  assert.match(profile, /deny file-read-data/);
+  assert.match(profile, /deny process-exec/);
+  assert.match(profile, /deny mach-lookup \(require-not/);
+  assert.doesNotMatch(profile, /\(subpath "\/opt\/homebrew"\)/);
 });
 
 test('sandbox escapes quotes in path literals', () => {
@@ -100,6 +104,8 @@ test('macOS sandbox permits synthetic socket and root writes while denying IP an
     servers.push(unix, tcp);
     await new Promise<void>((resolve, reject) => { unix.once('error', reject); unix.listen(socket, resolve); });
     await new Promise<void>((resolve, reject) => { tcp.once('error', reject); tcp.listen(0, '127.0.0.1', resolve); });
+    await assert.rejects(runSandboxPreflight(root, socket, protectedHome), /SANDBOX_PREFLIGHT_FAILED/);
+    await runSandboxPreflight(base, socket, protectedHome);
     const address = tcp.address();
     assert.ok(address && typeof address !== 'string');
     const program = `
@@ -126,7 +132,7 @@ test('macOS sandbox permits synthetic socket and root writes while denying IP an
     const {stdout} = await promisify(execFile)('/usr/bin/sandbox-exec', [
       '-p', buildSandboxProfile(root, socket, protectedHome), process.execPath, '-e', program,
       root, socket, protectedHome, String(address.port),
-    ], {timeout:5000, env:{PATH:'/usr/bin:/bin'}});
+    ], {timeout:5000, env:{PATH:'/usr/bin:/bin',OPENSSL_CONF:'/dev/null'}});
     assert.deepEqual(JSON.parse(stdout), {write:true,read:false,unix:true,ip:false});
   } finally {
     await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
