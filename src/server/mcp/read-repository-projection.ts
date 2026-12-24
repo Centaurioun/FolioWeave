@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { ProjectRepository } from '../repository.ts';
 import {
-  ReadBindingSchema, ReadIdentitySchema, JobProjectionSchema, ProjectProjectionSchema,
+  ReadBindingSchema, ReadIdentitySchema, ReadRequestSchema, JobProjectionSchema, ProjectProjectionSchema,
   type JobProjection, type ReadBinding, type ReadIdentity, type ReadSnapshotSource,
 } from './read-contract.ts';
 
@@ -9,42 +9,48 @@ import {
 export function createRepositoryReadSnapshotSource(options: {
   repository: ProjectRepository;
   binding: ReadBinding;
-  readJobs?: (identity: ReadIdentity) => Promise<readonly JobProjection[] | null>;
+  readJob?: (identity: ReadIdentity, jobId: string) => Promise<JobProjection | null>;
 }): ReadSnapshotSource {
   const binding = ReadBindingSchema.parse(options.binding);
 
   return {
-    async read(rawIdentity) {
+    async read(rawIdentity, rawRequest) {
       if (!options.repository.isInitialized) return null;
       const identity = ReadIdentitySchema.parse(rawIdentity);
+      const request = ReadRequestSchema.parse(rawRequest);
       if (identity.binding.workspaceId !== binding.workspaceId ||
           identity.binding.serviceId !== binding.serviceId ||
           identity.binding.runtimeVersion !== binding.runtimeVersion ||
           identity.binding.schemaVersion !== binding.schemaVersion ||
-          identity.binding.authorityGeneration !== binding.authorityGeneration) return null;
+          identity.binding.authorityGeneration !== binding.authorityGeneration ||
+          !identity.capabilities.includes(request.kind)) return null;
 
-      const projects = [...new Set(identity.projectIds)].sort().flatMap(projectId => {
-        const snapshot = options.repository.getWorkspaceSnapshot(projectId);
-        if (!snapshot) return [];
-        const project = snapshot.project;
-        if (project.projectId !== projectId) throw new Error('Project projection identity mismatch');
-        return [ProjectProjectionSchema.parse({
-          projectId: project.projectId, name: project.name,
-          publicationTitle: project.publicationTitle, createdAt: project.createdAt,
-          isSampleData: project.isSampleData, fileCount: snapshot.files.length,
-          issuePlanCount: snapshot.issuePlans.length,
-        })];
-      });
+      const projects: ReturnType<typeof ProjectProjectionSchema.parse>[] = [];
+      const jobs: JobProjection[] = [];
+      const projectIds = request.kind === 'list_projects' ? [...new Set(identity.projectIds)].sort()
+        : request.kind === 'get_project_overview' && identity.projectIds.includes(request.projectId)
+          ? [request.projectId] : [];
+      if (request.kind === 'get_project_overview' && !projectIds.length) return null;
+      for (const projectId of projectIds) {
+        const summary = options.repository.getProjectMetadataSummary(projectId);
+        if (!summary) continue;
+        if (summary.projectId !== projectId) throw new Error('Project projection identity mismatch');
+        projects.push(ProjectProjectionSchema.parse(summary));
+      }
+      if (request.kind === 'get_job_status') {
+        if (!identity.jobIds.includes(request.jobId)) return null;
+        const job = options.readJob ? await options.readJob(identity, request.jobId) : null;
+        if (job) {
+          const parsed = JobProjectionSchema.parse(job);
+          if (parsed.jobId !== request.jobId) throw new Error('Job projection identity mismatch');
+          jobs.push(parsed);
+        }
+      }
 
-      const suppliedJobs = options.readJobs && identity.jobIds.length
-        ? await options.readJobs(identity) : [];
-      if (suppliedJobs === null) return null;
-      const jobs = suppliedJobs.map(job => JobProjectionSchema.parse(job))
-        .sort((a, b) => a.jobId.localeCompare(b.jobId));
-
-      // The revision identifies the exact scoped projection, including its authority binding.
+      // This digest identifies only the returned projection. It does not attest an
+      // atomic snapshot across the repository and a separately owned job source.
       const revision = createHash('sha256')
-        .update(JSON.stringify({ binding, actorId: identity.actorId, projects, jobs }))
+        .update(JSON.stringify({ binding, actorId: identity.actorId, request, projects, jobs }))
         .digest('hex');
       return { binding, actorId: identity.actorId, revision, projects, jobs };
     },

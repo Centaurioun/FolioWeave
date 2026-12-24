@@ -65,7 +65,7 @@ export function createReadQueryService(options: {
       }
 
       let rawSnapshot: unknown;
-      try { rawSnapshot = await options.source.read(actor); }
+      try { rawSnapshot = await options.source.read(actor, input.data); }
       catch { return fail('UNAVAILABLE'); }
       if (rawSnapshot == null) return fail('UNAVAILABLE');
       const parsed = SnapshotSchema.safeParse(rawSnapshot);
