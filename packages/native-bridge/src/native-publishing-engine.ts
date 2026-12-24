@@ -5,8 +5,29 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
   canonicalizeUtf8NfcJson,
+  SCHEMA_VERSION,
+  validateStoryTarget,
+  type EditOperation,
+  type IdmlInspectionReport,
   type SemanticDocumentContext,
 } from '../../contracts/src/index.ts';
+import {
+  buildDocxContentLedger,
+  type DocxContentLedger,
+} from '../../docx-core/src/index.ts';
+import {
+  extractStoryParagraphsFromXml,
+  validateOverflowLayoutBinding,
+} from '../../idml-core/src/composer/index.ts';
+import {
+  inspectIdmlBuffer,
+  loadAndValidateZipArchive,
+} from '../../idml-core/src/index.ts';
+import {
+  analyzeStoryFlows,
+  computeOverflowSourceTextHash,
+  type OverflowLayoutResult,
+} from '../../story-flow/src/index.ts';
 import {
   createOsascriptAppleEventRunner,
   DEFAULT_HOST_RUNTIME_JSX_PATH,
@@ -16,6 +37,17 @@ import {
   type FileDigestAndStat,
 } from './appleevent-runner.ts';
 import { safeCloseTargetDocument } from './cleanup.ts';
+import {
+  buildAndVerifyIdmlToNativeIdentityMapping,
+  ComposedIdmlVerificationError,
+  inspectComposedNativeDocument,
+  verifyComposedNativeTypographyAndFonts,
+  verifyNativeStoryTextFidelity,
+  type ComposedNativeTypographyVerificationResult,
+  type ExpectedStyleMetric,
+  type IdmlToNativeIdentityMapping,
+  type NativeStoryTextFidelityResult,
+} from './composed-idml-verification.ts';
 import {
   acquireDurableHostLock,
   resolveMachineWideLockFilePath,
@@ -34,13 +66,20 @@ import {
   type InddDerivativeReceipt,
 } from './indd-derivative-service.ts';
 import {
+  assertLivePdfQualificationAcceptance,
   exportNativePdfProof,
+  PdfProofExportError,
   type HonestProofClassification,
   type NativePdfProofReceipt,
+  type PdfExtractorTrust,
+  type PdfFileInspector,
+  type PdfInspectionSummary,
+  type PdfTextStatus,
 } from './pdf-proof-service.ts';
 import { assertHostIdleAndClean } from './preflight.ts';
 import { assertNoAutoRetryAllowed, DurableRecoveryStore } from './recovery-engine.ts';
 import {
+  DocxPlacementError,
   placeDocxIntoNativeStory,
   type NativeDocxPlacementReceipt,
 } from './story-placement-service.ts';
@@ -74,6 +113,7 @@ export interface AdmissionClaimVerificationContext {
   readonly operationId: string;
   readonly sourceDocxSha256: string;
   readonly templateInddSha256: string | null;
+  readonly composedIdmlSha256?: string | null;
   readonly documentFingerprint: string;
   readonly targetStoryId: string;
   readonly expectedVersion: number;
@@ -164,6 +204,10 @@ export interface NativePublishingEngineOptions {
   readonly admissionClaimVerifier?: AdmissionClaimVerifier;
   readonly jobLifecycleHooks?: NativeJobLifecycleHooks;
   readonly verifyReopen?: boolean;
+  readonly pdfInspector?: PdfFileInspector;
+  readonly composedVerificationMode?: 'live-qualification' | 'synthetic-harness';
+  readonly allowDiagnosticFallback?: boolean;
+  readonly popplerSearchDirs?: readonly string[];
 }
 
 export interface NativePublishingRequest {
@@ -175,6 +219,10 @@ export interface NativePublishingRequest {
   readonly currentPlanVersion: number;
   readonly expectedDocumentFingerprint?: string;
   readonly templateInddPath?: string;
+  readonly composedIdmlPath?: string;
+  readonly overflowLayout?: OverflowLayoutResult;
+  readonly expectedStyleMetrics?: Readonly<Record<string, ExpectedStyleMetric>>;
+  readonly expectedFontFamilies?: readonly string[];
   readonly approvedOperationId?: string;
   readonly approval?: NativePublishingApproval;
   readonly admissionClaim?: AdmissionClaimBinding;
@@ -210,6 +258,7 @@ export interface NativePublishingApproval {
   readonly operation: string;
   readonly sourceDocxSha256: string;
   readonly templateInddSha256: string | null;
+  readonly composedIdmlSha256?: string | null;
   readonly documentFingerprint: string;
   readonly targetStoryId: string;
   readonly expectedVersion: number;
@@ -229,6 +278,7 @@ function approvalScope(approval: Omit<NativePublishingApproval, 'signature'>): s
     operation: approval.operation,
     sourceDocxSha256: approval.sourceDocxSha256,
     templateInddSha256: approval.templateInddSha256,
+    ...(approval.composedIdmlSha256 !== undefined ? { composedIdmlSha256: approval.composedIdmlSha256 } : {}),
     documentFingerprint: approval.documentFingerprint,
     targetStoryId: approval.targetStoryId,
     expectedVersion: approval.expectedVersion,
@@ -247,6 +297,7 @@ function verifyNativePublishingApproval(
   templateInddSha256: string | null,
   outputScope: string,
   approvedPdfExportPreset: string,
+  composedIdmlSha256: string | null,
 ): boolean {
   const key = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
   if (!key || !approval) return false;
@@ -259,6 +310,7 @@ function verifyNativePublishingApproval(
     approval.operation !== 'native-publish' ||
     approval.sourceDocxSha256 !== sourceDocxSha256 ||
     approval.templateInddSha256 !== templateInddSha256 ||
+    (approval.composedIdmlSha256 ?? null) !== composedIdmlSha256 ||
     approval.documentFingerprint !== fingerprint ||
     approval.targetStoryId !== request.targetStoryId ||
     approval.expectedVersion !== request.expectedVersion ||
@@ -322,6 +374,9 @@ async function verifyAdmissionClaimBinding(
     binding.actorId !== context.actorId ||
     binding.operationId !== context.operationId ||
     !binding.sourceSha256 ||
+    (context.composedIdmlSha256 !== undefined &&
+      context.composedIdmlSha256 !== null &&
+      binding.sourceSha256 !== context.composedIdmlSha256) ||
     (binding.sourceDocxSha256 !== undefined && binding.sourceDocxSha256 !== context.sourceDocxSha256) ||
     binding.documentFingerprint !== context.documentFingerprint ||
     binding.targetStoryId !== context.targetStoryId ||
@@ -332,6 +387,29 @@ async function verifyAdmissionClaimBinding(
     throw new Error('ERR_ADMISSION_CLAIM_MISMATCH: admission claim binding does not match invocation scope');
   }
   await verifier(binding, context);
+}
+
+export interface ComposedIdmlQualificationSummary {
+  readonly qualificationEvidenceMode: 'live-poppler-verified' | 'synthetic-harness-non-qualification';
+  readonly liveQualificationAccepted: boolean;
+  readonly composedIdmlPath: string;
+  readonly composedIdmlSha256Before: string;
+  readonly composedIdmlSha256After: string;
+  readonly sourceDocxSha256Before: string;
+  readonly sourceDocxSha256After: string;
+  readonly workingCopyPath: string;
+  readonly workingCopySha256: string;
+  readonly storyOverwriteBypassed: true;
+  readonly preSaveMapping: IdmlToNativeIdentityMapping;
+  readonly postReopenMapping: IdmlToNativeIdentityMapping;
+  readonly preSaveTextFidelity: NativeStoryTextFidelityResult;
+  readonly postReopenTextFidelity: NativeStoryTextFidelityResult;
+  readonly preSaveTypography: ComposedNativeTypographyVerificationResult;
+  readonly postReopenTypography: ComposedNativeTypographyVerificationResult;
+  readonly pdfPageCount: number;
+  readonly pdfTextStatus?: PdfTextStatus;
+  readonly extractorTrust?: PdfExtractorTrust;
+  readonly pdfInspection?: PdfInspectionSummary;
 }
 
 export interface NativePublishingEngineReceipt {
@@ -371,6 +449,10 @@ export interface NativePublishingEngineReceipt {
     readonly sizeBytes: number;
     readonly classification: HonestProofClassification;
     readonly exportPreset: string;
+    readonly pageCount?: number;
+    readonly pdfTextStatus?: PdfTextStatus;
+    readonly extractorTrust?: PdfExtractorTrust;
+    readonly pdfInspection?: PdfInspectionSummary;
     readonly preflightSummary: {
       readonly hasOverset: boolean;
       readonly oversetStoryIds: readonly string[];
@@ -378,6 +460,7 @@ export interface NativePublishingEngineReceipt {
       readonly missingFonts: readonly string[];
     };
   };
+  readonly composedIdmlQualification?: ComposedIdmlQualificationSummary;
   readonly provenanceDigest: string;
   readonly jobDispatchReceipt?: NativeJobDispatchTransitionReceipt;
   readonly timingsMs: {
@@ -630,9 +713,380 @@ export async function ensureSafePublishingDirectory(
   return canonicalTarget;
 }
 
+interface ComposedIdmlPreDispatchResult {
+  readonly composedReport: IdmlInspectionReport;
+  readonly expectedOrderedFrameIds: readonly string[];
+  readonly expectedBlocks: ReadonlyArray<{ readonly text: string; readonly styleName: string | null }>;
+  readonly effectiveExpectedStyleMetrics?: Readonly<Record<string, ExpectedStyleMetric>>;
+  readonly effectiveExpectedFontFamilies?: readonly string[];
+}
+
+function buildComposedIdmlPageLookup(idmlReport: IdmlInspectionReport): {
+  readonly pageIndexById: Map<string, number>;
+  readonly pageOriginById: Map<string, { readonly top: number; readonly left: number }>;
+} {
+  const docSpreads = idmlReport.spreads.filter((s) => s.spreadType === 'document-spread');
+  const docPages = docSpreads.flatMap((s) => s.pages);
+  const pageOriginById = new Map<string, { readonly top: number; readonly left: number }>();
+  for (const page of docPages) {
+    const origin = page.worldBounds ?? page.geometricBounds;
+    pageOriginById.set(page.pageId, {
+      top: origin ? origin.top : 0,
+      left: origin ? origin.left : 0,
+    });
+  }
+  const pageNumbers = docPages.map((p) => (/^[1-9]\d*$/.test(p.name) ? Number(p.name) : NaN));
+  const allUniquePositiveIntegers =
+    docPages.length > 0 &&
+    pageNumbers.every((n) => Number.isSafeInteger(n) && n >= 1) &&
+    new Set(pageNumbers).size === pageNumbers.length;
+  const orderedPages = allUniquePositiveIntegers
+    ? [...docPages].sort((a, b) => Number(a.name) - Number(b.name))
+    : docPages;
+  const pageIndexById = new Map<string, number>();
+  for (let idx = 0; idx < orderedPages.length; idx += 1) {
+    pageIndexById.set(orderedPages[idx]!.pageId, idx);
+  }
+  return { pageIndexById, pageOriginById };
+}
+
+async function runComposedIdmlPreDispatchGate(input: {
+  readonly request: NativePublishingRequest;
+  readonly docxBuffer: Buffer;
+  readonly docxStat: FileDigestAndStat;
+  readonly composedIdmlBuffer: Buffer;
+  readonly composedIdmlStat: FileDigestAndStat;
+  readonly fingerprint: string;
+  readonly effectiveContext: SemanticDocumentContext;
+}): Promise<ComposedIdmlPreDispatchResult> {
+  const { request, docxBuffer, docxStat, composedIdmlBuffer, composedIdmlStat, fingerprint, effectiveContext } = input;
+
+  if (request.expectedVersion !== request.currentPlanVersion) {
+    throw new DocxPlacementError(
+      'SURUM_CAKISMASI',
+      `Plan version conflict (expected: v${request.expectedVersion}, current: v${request.currentPlanVersion})`,
+    );
+  }
+
+  const op: EditOperation = {
+    schemaVersion: SCHEMA_VERSION,
+    operationId: request.approvedOperationId ?? request.approval!.operationId,
+    documentFingerprint: fingerprint,
+    operation: 'replace_story_content',
+    target: { storyId: request.targetStoryId },
+    bindingState: 'confirmed',
+    preconditions: [],
+    preserve: [],
+    requiresApproval: true,
+  };
+  validateStoryTarget(op, effectiveContext);
+
+  const contentLedger: DocxContentLedger = await buildDocxContentLedger(docxBuffer, {
+    articleId: `art-${request.targetStoryId}`,
+    sourceFileId: `file-${docxStat.sha256.slice(0, 12)}`,
+    fileName: path.basename(docxStat.canonicalPath),
+  });
+
+  const unsupportedBlocks = contentLedger.blocks.filter((b) => b.classification === 'unsupported');
+  if (
+    unsupportedBlocks.length > 0 ||
+    contentLedger.accounting.unsupportedBlocks > 0 ||
+    contentLedger.accounting.unsupportedConstructCount > 0 ||
+    contentLedger.unsupportedConstructs.length > 0
+  ) {
+    throw new DocxPlacementError(
+      'DESTEKLENMEYEN_ICERIK',
+      'DOCX contains unsupported block(s) or constructs. Cannot qualify composed IDML without content loss.',
+    );
+  }
+
+  const ledgerParagraphBlocks = contentLedger.blocks.filter((b) => b.kind === 'paragraph');
+  if (ledgerParagraphBlocks.length === 0) {
+    throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks.');
+  }
+  if (ledgerParagraphBlocks.length !== contentLedger.blocks.length) {
+    throw new DocxPlacementError(
+      'DESTEKLENMEYEN_ICERIK',
+      `DOCX contains non-paragraph blocks (${contentLedger.blocks.length - ledgerParagraphBlocks.length}); composed IDML qualification requires pure paragraph blocks.`,
+    );
+  }
+  if (ledgerParagraphBlocks.every((b) => b.text.length === 0)) {
+    throw new DocxPlacementError('BOS_METIN', 'DOCX contains only empty paragraph text.');
+  }
+
+  const composedReport = await inspectIdmlBuffer(composedIdmlBuffer, {
+    fileId: `composed-${composedIdmlStat.sha256.slice(0, 12)}`,
+    fileName: path.basename(composedIdmlStat.canonicalPath),
+  });
+  if (composedReport.documentFingerprint !== fingerprint) {
+    throw new Error(
+      `COMPOSED_IDML_FINGERPRINT_MISMATCH: expected "${fingerprint}", got "${composedReport.documentFingerprint}"`,
+    );
+  }
+  const targetStory = composedReport.stories.find((s) => s.storyId === request.targetStoryId);
+  if (
+    !targetStory ||
+    !targetStory.isActive ||
+    targetStory.storyContext !== 'document-active' ||
+    targetStory.editSafety !== 'safe-editable'
+  ) {
+    throw new Error(
+      `COMPOSED_IDML_TARGET_INVALID: Story "${request.targetStoryId}" is not active and safe-editable in composed IDML.`,
+    );
+  }
+  if (composedReport.counts.pages < 2) {
+    throw new Error(
+      `COMPOSED_IDML_INSUFFICIENT_PAGES: Composed IDML must contain >= 2 pages (got ${composedReport.counts.pages}).`,
+    );
+  }
+
+  const storyFlows = analyzeStoryFlows(composedReport);
+  const targetFlow = storyFlows.find((f) => f.storyId === request.targetStoryId);
+  if (!targetFlow || targetFlow.status !== 'verified-structural-chain' || targetFlow.orderedFrameIds.length === 0) {
+    throw new Error(
+      `COMPOSED_IDML_THREAD_INVALID: Story "${request.targetStoryId}" thread chain is not valid (${targetFlow?.status ?? 'missing'}).`,
+    );
+  }
+
+  if (request.overflowLayout !== undefined) {
+    const expectedSourceTextHash = computeOverflowSourceTextHash(
+      ledgerParagraphBlocks.map((b) => ({
+        sourceBlockId: b.id,
+        orderIndex: b.sourceOrder,
+        text: b.text,
+      })),
+    );
+    const validated = validateOverflowLayoutBinding(request.overflowLayout, {
+      expectedStoryId: request.targetStoryId,
+      expectedSourceTextHash,
+      expectedPlanRevision: request.currentPlanVersion,
+    });
+    const assignments = validated.layout.frameAssignments;
+    if (
+      targetFlow.orderedFrameIds.length !== assignments.length ||
+      targetFlow.orderedFrameIds.some((id, idx) => id !== assignments[idx]!.frameId)
+    ) {
+      throw new Error(
+        `COMPOSED_IDML_OVERFLOW_MISMATCH: IDML ordered frames [${targetFlow.orderedFrameIds.join(', ')}] do not match overflowLayout frameAssignments [${assignments.map((a) => a.frameId).join(', ')}].`,
+      );
+    }
+    if (composedReport.counts.pages < validated.layout.totalPagesUsed) {
+      throw new Error(
+        `COMPOSED_IDML_OVERFLOW_MISMATCH: composed IDML page count (${composedReport.counts.pages}) < overflowLayout totalPagesUsed (${validated.layout.totalPagesUsed}).`,
+      );
+    }
+    const frameById = new Map(composedReport.textFrames.map((f) => [f.frameId, f]));
+    const { pageIndexById, pageOriginById } = buildComposedIdmlPageLookup(composedReport);
+    for (const assignment of assignments) {
+      const idmlFrame = frameById.get(assignment.frameId);
+      if (!idmlFrame || idmlFrame.pageId !== assignment.pageId || idmlFrame.spreadId !== assignment.spreadId) {
+        throw new Error(
+          `COMPOSED_IDML_OVERFLOW_MISMATCH: IDML frame "${assignment.frameId}" page/spread assignment (${String(idmlFrame?.pageId)}/${String(idmlFrame?.spreadId)}) does not match overflowLayout (${assignment.pageId}/${assignment.spreadId}).`,
+        );
+      }
+      const actualPageIndex = idmlFrame.pageId ? pageIndexById.get(idmlFrame.pageId) : undefined;
+      if (actualPageIndex !== assignment.pageIndex) {
+        throw new Error(
+          `COMPOSED_IDML_OVERFLOW_MISMATCH: IDML frame "${assignment.frameId}" pageIndex (${String(actualPageIndex)}) does not match overflowLayout (${assignment.pageIndex}).`,
+        );
+      }
+      if (assignment.boundsPt) {
+        const pageOrigin = pageOriginById.get(assignment.pageId) ?? { top: 0, left: 0 };
+        const polygon = idmlFrame.geometry?.polygon;
+        const idmlLocalBounds =
+          polygon && polygon.length >= 3
+            ? {
+                top: Math.min(...polygon.map((p) => p.y)) - pageOrigin.top,
+                left: Math.min(...polygon.map((p) => p.x)) - pageOrigin.left,
+                bottom: Math.max(...polygon.map((p) => p.y)) - pageOrigin.top,
+                right: Math.max(...polygon.map((p) => p.x)) - pageOrigin.left,
+              }
+            : idmlFrame.worldBounds
+            ? {
+                top: idmlFrame.worldBounds.top - pageOrigin.top,
+                left: idmlFrame.worldBounds.left - pageOrigin.left,
+                bottom: idmlFrame.worldBounds.bottom - pageOrigin.top,
+                right: idmlFrame.worldBounds.right - pageOrigin.left,
+              }
+            : idmlFrame.bounds;
+        if (!idmlLocalBounds) {
+          throw new Error(`COMPOSED_IDML_OVERFLOW_MISMATCH: IDML frame "${assignment.frameId}" lacks geometry bounds.`);
+        }
+        const delta = Math.max(
+          Math.abs(idmlLocalBounds.top - assignment.boundsPt.top),
+          Math.abs(idmlLocalBounds.left - assignment.boundsPt.left),
+          Math.abs(idmlLocalBounds.bottom - assignment.boundsPt.bottom),
+          Math.abs(idmlLocalBounds.right - assignment.boundsPt.right),
+        );
+        if (delta > 1.0) {
+          throw new Error(
+            `COMPOSED_IDML_OVERFLOW_MISMATCH: IDML frame "${assignment.frameId}" bounds delta (${delta.toFixed(3)} pt) exceeds 1.0 pt against overflowLayout.`,
+          );
+        }
+      }
+    }
+  }
+
+  const { entries } = await loadAndValidateZipArchive(composedIdmlBuffer, {
+    archiveLabel: 'IDML',
+    maxCompressedBytes: 25 * 1024 * 1024,
+    maxUncompressedBytes: 80 * 1024 * 1024,
+    maxSingleEntryUncompressedBytes: 25 * 1024 * 1024,
+    maxEntries: 1500,
+    maxCompressionRatio: 120,
+  });
+  const storyEntry = entries.get(targetStory.filePath);
+  if (!storyEntry) {
+    throw new Error(`COMPOSED_IDML_STORY_MISSING: "${targetStory.filePath}" not found in IDML archive.`);
+  }
+  const idmlParagraphs = extractStoryParagraphsFromXml(storyEntry.buffer.toString('utf8'));
+  if (idmlParagraphs.length !== ledgerParagraphBlocks.length) {
+    throw new DocxPlacementError(
+      'METIN_UYUSMAZLIGI',
+      `Composed IDML story "${request.targetStoryId}" paragraph count (${idmlParagraphs.length}) does not match DOCX Content Ledger (${ledgerParagraphBlocks.length}).`,
+    );
+  }
+  for (let i = 0; i < ledgerParagraphBlocks.length; i += 1) {
+    const expectedNormalized = ledgerParagraphBlocks[i]!.text.replace(/\r\n?|\n/g, '\u2028');
+    if (idmlParagraphs[i]!.text !== expectedNormalized) {
+      throw new DocxPlacementError(
+        'METIN_UYUSMAZLIGI',
+        `Composed IDML story "${request.targetStoryId}" text mismatch against DOCX Content Ledger at paragraph ${i}.`,
+      );
+    }
+  }
+
+  const expectedBlocks = ledgerParagraphBlocks.map((b, idx) => ({
+    text: b.text,
+    styleName: idmlParagraphs[idx]!.paragraphStyleId || null,
+  }));
+
+  let effectiveExpectedStyleMetrics = request.expectedStyleMetrics;
+  if (!effectiveExpectedStyleMetrics) {
+    const derived: Record<string, ExpectedStyleMetric> = {};
+    for (const st of composedReport.styles) {
+      if (st.kind !== 'paragraph' || typeof st.pointSize !== 'number' || !Number.isFinite(st.pointSize) || st.pointSize <= 0) {
+        continue;
+      }
+      const parsedLeading = st.leading !== null ? Number(st.leading) : NaN;
+      if (!Number.isFinite(parsedLeading) || parsedLeading <= 0) {
+        continue;
+      }
+      derived[st.styleId] = { pointSize: st.pointSize, leading: parsedLeading };
+      if (st.name) {
+        derived[st.name] = { pointSize: st.pointSize, leading: parsedLeading };
+      }
+    }
+    if (Object.keys(derived).length > 0) {
+      effectiveExpectedStyleMetrics = derived;
+    }
+  }
+
+  if (!effectiveExpectedStyleMetrics || Object.keys(effectiveExpectedStyleMetrics).length === 0) {
+    throw new Error(
+      `COMPOSED_IDML_STYLE_METRICS_UNAVAILABLE: Composed IDML story "${request.targetStoryId}" has no resolved positive numeric pointSize/leading paragraph style metrics in Resources/Styles.xml.`,
+    );
+  }
+
+  const stripParagraphStylePrefix = (styleName: string): string =>
+    styleName.startsWith('ParagraphStyle/')
+      ? styleName.slice('ParagraphStyle/'.length)
+      : styleName;
+
+  const normalizedStyleMetrics = new Map<string, ExpectedStyleMetric>();
+  for (const [key, metric] of Object.entries(effectiveExpectedStyleMetrics)) {
+    if (
+      metric &&
+      typeof metric.pointSize === 'number' &&
+      Number.isFinite(metric.pointSize) &&
+      metric.pointSize > 0 &&
+      typeof metric.leading === 'number' &&
+      Number.isFinite(metric.leading) &&
+      metric.leading > 0
+    ) {
+      normalizedStyleMetrics.set(key, metric);
+      normalizedStyleMetrics.set(stripParagraphStylePrefix(key), metric);
+    }
+  }
+
+  for (let i = 0; i < expectedBlocks.length; i += 1) {
+    const blockStyle = expectedBlocks[i]!.styleName;
+    if (typeof blockStyle !== 'string' || blockStyle.trim().length === 0) {
+      throw new Error(
+        `COMPOSED_IDML_STYLE_METRICS_UNAVAILABLE: Paragraph ${i} in composed IDML story "${request.targetStoryId}" is missing a paragraphStyleId.`,
+      );
+    }
+    const resolvedMetric =
+      normalizedStyleMetrics.get(blockStyle) ??
+      normalizedStyleMetrics.get(stripParagraphStylePrefix(blockStyle));
+    if (
+      !resolvedMetric ||
+      typeof resolvedMetric.pointSize !== 'number' ||
+      !Number.isFinite(resolvedMetric.pointSize) ||
+      resolvedMetric.pointSize <= 0 ||
+      typeof resolvedMetric.leading !== 'number' ||
+      !Number.isFinite(resolvedMetric.leading) ||
+      resolvedMetric.leading <= 0
+    ) {
+      throw new Error(
+        `COMPOSED_IDML_STYLE_METRICS_UNAVAILABLE: Paragraph ${i} style "${blockStyle}" lacks numeric positive pointSize/leading in source IDML Resources/Styles.xml.`,
+      );
+    }
+  }
+
+  const effectiveExpectedFontFamilies =
+    request.expectedFontFamilies ??
+    (composedReport.fonts.length > 0 ? composedReport.fonts : undefined);
+
+  return {
+    composedReport,
+    expectedOrderedFrameIds: targetFlow.orderedFrameIds,
+    expectedBlocks,
+    effectiveExpectedStyleMetrics,
+    effectiveExpectedFontFamilies,
+  };
+}
+
 export async function executeNativePublishingPipeline(
   request: NativePublishingRequest,
 ): Promise<NativePublishingEngineReceipt> {
+  if (request.composedIdmlPath && request.templateInddPath) {
+    throw new Error(
+      'ERR_CONFLICTING_DOCUMENT_INPUTS: composedIdmlPath and templateInddPath are mutually exclusive.',
+    );
+  }
+  if (request.composedIdmlPath && request.targetStoryId === 'auto') {
+    throw new Error(
+      'ERR_EXPLICIT_STORY_REQUIRED: targetStoryId cannot be "auto" when composedIdmlPath is supplied.',
+    );
+  }
+  const composedMode: 'live-qualification' | 'synthetic-harness' =
+    request.options?.composedVerificationMode ?? 'live-qualification';
+  if (request.composedIdmlPath) {
+    if (composedMode !== 'live-qualification' && composedMode !== 'synthetic-harness') {
+      throw new Error(
+        `ERR_INVALID_COMPOSED_VERIFICATION_MODE: unsupported composedVerificationMode "${String(composedMode)}".`,
+      );
+    }
+    if (composedMode === 'live-qualification') {
+      if (request.options?.pdfInspector !== undefined || request.options?.popplerSearchDirs !== undefined) {
+        throw new PdfProofExportError(
+          'PDF_INSPECTOR_INJECTION_FORBIDDEN',
+          'Live composed-IDML qualification prohibits external pdfInspector or custom popplerSearchDirs injection.',
+        );
+      }
+      if (request.options?.allowDiagnosticFallback === true) {
+        throw new PdfProofExportError(
+          'PDF_FALLBACK_DISALLOWED_FOR_QUALIFICATION',
+          'Live composed-IDML qualification prohibits diagnostic PDF fallback.',
+        );
+      }
+    } else if (request.options?.runner === undefined) {
+      throw new Error(
+        'ERR_SYNTHETIC_HARNESS_REQUIRES_MOCK_RUNNER: composedVerificationMode="synthetic-harness" is prohibited with the live AppleEvent runner.',
+      );
+    }
+  }
   if (!request.approval) {
     throw new Error('ONAY_GEREKLI: missing, unverifiable, expired, or scope-mismatched native publishing approval');
   }
@@ -647,7 +1101,7 @@ export async function executeNativePublishingPipeline(
     request.options?.authorizedOutputRoot,
   );
 
-  // 1. Verify and hash source DOCX (and optional template INDD) BEFORE approval verification
+  // 1. Verify and hash source DOCX (and optional template INDD or composed IDML) BEFORE approval verification
   const docxStat = await verifyAndHashRegularFile(request.docxPath);
   let templateStatBefore: FileDigestAndStat | null = null;
   if (request.templateInddPath) {
@@ -655,7 +1109,13 @@ export async function executeNativePublishingPipeline(
   }
   const templateInddSha256 = templateStatBefore ? templateStatBefore.sha256 : null;
 
-  if (!verifyNativePublishingApproval(request.approval, request, docxStat.sha256, templateInddSha256, expectedOutputScope, approvedPdfExportPreset)) {
+  let composedIdmlStatBefore: FileDigestAndStat | null = null;
+  if (request.composedIdmlPath) {
+    composedIdmlStatBefore = await verifyAndHashRegularFile(request.composedIdmlPath);
+  }
+  const composedIdmlSha256 = composedIdmlStatBefore ? composedIdmlStatBefore.sha256 : null;
+
+  if (!verifyNativePublishingApproval(request.approval, request, docxStat.sha256, templateInddSha256, expectedOutputScope, approvedPdfExportPreset, composedIdmlSha256)) {
     throw new Error('ONAY_GEREKLI: missing, unverifiable, expired, or scope-mismatched native publishing approval');
   }
 
@@ -666,6 +1126,7 @@ export async function executeNativePublishingPipeline(
     operationId: request.approval.operationId,
     sourceDocxSha256: docxStat.sha256,
     templateInddSha256,
+    ...(composedIdmlSha256 !== null ? { composedIdmlSha256 } : {}),
     documentFingerprint: fingerprint,
     targetStoryId: request.targetStoryId,
     expectedVersion: request.expectedVersion,
@@ -678,6 +1139,35 @@ export async function executeNativePublishingPipeline(
   assertValidJobLifecycleHooks(request.options?.jobLifecycleHooks);
   const jobLifecycleHooks = request.options.jobLifecycleHooks;
 
+  const docxBuffer = await readFile(docxStat.canonicalPath);
+
+  const approvedSet = new Set(request.semanticContext.approvedOperationIds);
+  // This ID is admitted only after the signed, exact-scope approval passed
+  // verification at pipeline entry above.
+  approvedSet.add(request.approval.operationId);
+
+  let composedPreDispatch: ComposedIdmlPreDispatchResult | null = null;
+  if (composedIdmlStatBefore) {
+    const composedIdmlBuffer = await readFile(composedIdmlStatBefore.canonicalPath);
+    const actualComposedSha = createHash('sha256').update(composedIdmlBuffer).digest('hex');
+    if (actualComposedSha !== composedIdmlStatBefore.sha256) {
+      throw new Error('COMPOSED_IDML_READ_HASH_MISMATCH: composed IDML changed during read.');
+    }
+    const preDispatchContext: SemanticDocumentContext = {
+      ...request.semanticContext,
+      approvedOperationIds: approvedSet,
+    };
+    composedPreDispatch = await runComposedIdmlPreDispatchGate({
+      request,
+      docxBuffer,
+      docxStat,
+      composedIdmlBuffer,
+      composedIdmlStat: composedIdmlStatBefore,
+      fingerprint,
+      effectiveContext: preDispatchContext,
+    });
+  }
+
   const runDir = await ensureSafePublishingDirectory(
     workspaceRoot,
     request.options?.outputDir,
@@ -685,13 +1175,16 @@ export async function executeNativePublishingPipeline(
     request.options?.authorizedOutputRoot,
   );
   const plannedWorkingInddPath = path.join(runDir, request.templateInddPath ? `template-working-${runId}.indd` : `fixture-${runId}.indd`);
+  const plannedWorkingIdmlPath = path.join(runDir, `composed-working-${runId}.idml`);
   const plannedDerivativeInddPath = path.join(runDir, `derivative-${runId}.indd`);
   const plannedProofPdfPath = path.join(runDir, `proof-${runId}.pdf`);
 
   const hostRuntimeJsxPath = path.resolve(request.options?.hostRuntimeJsxPath ?? DEFAULT_HOST_RUNTIME_JSX_PATH);
-  const runner = request.options?.runner ?? createOsascriptAppleEventRunner({ hostRuntimeJsxPath });
-
-  const docxBuffer = await readFile(docxStat.canonicalPath);
+  const runnerAppName = request.options?.durableLockOptions?.hostIdentity;
+  const runner = request.options?.runner ?? createOsascriptAppleEventRunner({
+    hostRuntimeJsxPath,
+    ...(runnerAppName ? { appName: runnerAppName } : {}),
+  });
 
   const recoveryStore = request.options?.recoveryStore ?? new DurableRecoveryStore(workspaceRoot);
   if (await recoveryStore.getJobRecord(request.jobId)) {
@@ -705,6 +1198,7 @@ export async function executeNativePublishingPipeline(
     sourceDocxSha256: docxStat.sha256,
     templateInddSha256,
     templateInddPath: request.templateInddPath ?? null,
+    ...(composedIdmlSha256 !== null ? { composedIdmlSha256 } : {}),
     targetStoryId: request.targetStoryId,
     expectedVersion: request.expectedVersion,
     planVersion: request.currentPlanVersion,
@@ -718,7 +1212,7 @@ export async function executeNativePublishingPipeline(
   await recoveryStore.recordTransition(request.jobId, 'PENDING', {
     runId,
     runDir,
-    workingInddPath: plannedWorkingInddPath,
+    workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
     destinationInddPath: plannedDerivativeInddPath,
     destinationPdfPath: plannedProofPdfPath,
     targetStoryId: request.targetStoryId,
@@ -786,72 +1280,101 @@ export async function executeNativePublishingPipeline(
       }
 
       // Transition lock state to dispatched and record EXECUTING state
-      await lock.transitionState('dispatched', { runId, step: 'creating-fixture' });
+      const initialStepLabel = composedIdmlStatBefore ? 'opening-composed-idml' : 'creating-fixture';
+      await lock.transitionState('dispatched', { runId, step: initialStepLabel });
       await recoveryStore.recordTransition(request.jobId, 'EXECUTING', {
         runId,
-        workingInddPath: plannedWorkingInddPath,
+        workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
         destinationInddPath: plannedDerivativeInddPath,
         destinationPdfPath: plannedProofPdfPath,
-        details: { step: 'creating-fixture', host: hostInfo },
+        details: { step: initialStepLabel, host: hostInfo },
       });
 
-      // Step B: Create isolated working fixture in runDir (or copy template and open copy)
+      // Step B: Create isolated working fixture in runDir (or copy template / composed IDML and open copy)
       const startFixture = performance.now();
       let nativeDocId: number;
-      let workingInddPath: string;
+      let workingInddPath: string | null = null;
+      let workingIdmlCopyStat: FileDigestAndStat | null = null;
       let effectiveStoryId = request.targetStoryId;
 
       try {
-      if (request.templateInddPath && templateStatBefore) {
-        // Source Immutability: template was hashed before approval verification; copy to runDir so source template is never opened for write
-        const templateWorkingCopy = plannedWorkingInddPath;
-        await copyFile(templateStatBefore.canonicalPath, templateWorkingCopy);
+        if (composedIdmlStatBefore) {
+          await copyFile(composedIdmlStatBefore.canonicalPath, plannedWorkingIdmlPath);
+          workingIdmlCopyStat = await verifyAndHashRegularFile(plannedWorkingIdmlPath);
+          if (workingIdmlCopyStat.sha256 !== composedIdmlStatBefore.sha256) {
+            throw new Error(
+              `COMPOSED_IDML_COPY_MISMATCH: working copy SHA-256 (${workingIdmlCopyStat.sha256}) does not match source (${composedIdmlStatBefore.sha256}).`,
+            );
+          }
+          const openDispatch = await runner({
+            runDir,
+            stepName: '02-open-composed-idml',
+            params: {
+              operation: 'open-target-document',
+              filePath: workingIdmlCopyStat.canonicalPath,
+              allowedFolder: runDir,
+              allowUnsaved: true,
+            },
+            timeoutMs: request.options?.timeoutMs ?? 15_000,
+          });
+          if (!openDispatch.parsedResult || !openDispatch.parsedResult.ok) {
+            throw new Error(`Composed IDML opening failed: ${String(openDispatch.parsedResult?.error ?? 'unknown')}`);
+          }
+          nativeDocId = Number(openDispatch.parsedResult.documentId);
+          if (!Number.isFinite(nativeDocId)) {
+            throw new Error('Composed IDML opening failed: host did not return a valid numeric documentId.');
+          }
+          workingInddPath = null;
+        } else if (request.templateInddPath && templateStatBefore) {
+          // Source Immutability: template was hashed before approval verification; copy to runDir so source template is never opened for write
+          const templateWorkingCopy = plannedWorkingInddPath;
+          await copyFile(templateStatBefore.canonicalPath, templateWorkingCopy);
 
-        // Open isolated working copy
-        const openDispatch = await runner({
-          runDir,
-          stepName: '02-open-template-copy',
-          params: {
-            operation: 'open-target-document',
-            filePath: templateWorkingCopy,
-            allowedFolder: runDir,
-          },
-          timeoutMs: request.options?.timeoutMs ?? 15_000,
-        });
-        if (!openDispatch.parsedResult || !openDispatch.parsedResult.ok) {
-          throw new Error(`Template opening failed: ${String(openDispatch.parsedResult?.error ?? 'unknown')}`);
-        }
-        nativeDocId = Number(openDispatch.parsedResult.documentId);
-        workingInddPath = String(openDispatch.parsedResult.filePath);
-      } else {
-        // Create disposable synthetic fixture
-        const fixturePath = plannedWorkingInddPath;
-        const createDispatch = await runner({
-          runDir,
-          stepName: '02-create-fixture',
-          params: {
-            operation: 'create-synthetic-fixture',
-            expectedOutputDir: runDir,
-            expectedOutputPath: fixturePath,
-          },
-          timeoutMs: request.options?.timeoutMs ?? 15_000,
-        });
-        if (!createDispatch.parsedResult.ok) {
-          throw new Error(`Synthetic fixture creation failed: ${String(createDispatch.parsedResult.error ?? 'unknown')}`);
-        }
-        const createReceipt = createDispatch.parsedResult.receipt as { documentId?: string; fullName?: string; storyId?: string } | undefined;
-        nativeDocId = Number(createReceipt?.documentId ?? createDispatch.parsedResult.documentId);
-        workingInddPath = String(createReceipt?.fullName ?? createDispatch.parsedResult.savedPath);
+          // Open isolated working copy
+          const openDispatch = await runner({
+            runDir,
+            stepName: '02-open-template-copy',
+            params: {
+              operation: 'open-target-document',
+              filePath: templateWorkingCopy,
+              allowedFolder: runDir,
+            },
+            timeoutMs: request.options?.timeoutMs ?? 15_000,
+          });
+          if (!openDispatch.parsedResult || !openDispatch.parsedResult.ok) {
+            throw new Error(`Template opening failed: ${String(openDispatch.parsedResult?.error ?? 'unknown')}`);
+          }
+          nativeDocId = Number(openDispatch.parsedResult.documentId);
+          workingInddPath = String(openDispatch.parsedResult.filePath);
+        } else {
+          // Create disposable synthetic fixture
+          const fixturePath = plannedWorkingInddPath;
+          const createDispatch = await runner({
+            runDir,
+            stepName: '02-create-fixture',
+            params: {
+              operation: 'create-synthetic-fixture',
+              expectedOutputDir: runDir,
+              expectedOutputPath: fixturePath,
+            },
+            timeoutMs: request.options?.timeoutMs ?? 15_000,
+          });
+          if (!createDispatch.parsedResult.ok) {
+            throw new Error(`Synthetic fixture creation failed: ${String(createDispatch.parsedResult.error ?? 'unknown')}`);
+          }
+          const createReceipt = createDispatch.parsedResult.receipt as { documentId?: string; fullName?: string; storyId?: string } | undefined;
+          nativeDocId = Number(createReceipt?.documentId ?? createDispatch.parsedResult.documentId);
+          workingInddPath = String(createReceipt?.fullName ?? createDispatch.parsedResult.savedPath);
 
-        if (createReceipt?.storyId && request.targetStoryId === 'auto') {
-          effectiveStoryId = createReceipt.storyId;
+          if (createReceipt?.storyId && request.targetStoryId === 'auto') {
+            effectiveStoryId = createReceipt.storyId;
+          }
         }
-      }
       } catch (fixtureError) {
         // Dispatch may have created/opened a document before returning an
         // error or losing its response. Persist the barrier before unwinding.
         await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-          workingInddPath: plannedWorkingInddPath,
+          workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
           destinationInddPath: plannedDerivativeInddPath,
           destinationPdfPath: plannedProofPdfPath,
           details: { error: String(fixtureError), step: 'fixture-dispatch-outcome-ambiguous' },
@@ -867,14 +1390,10 @@ export async function executeNativePublishingPipeline(
 
       await recoveryStore.recordTransition(request.jobId, 'EXECUTING', {
         nativeDocId,
-        workingInddPath,
-        details: { step: 'fixture-ready' },
+        workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
+        details: { step: composedIdmlStatBefore ? 'composed-idml-ready' : 'fixture-ready' },
       });
 
-      const approvedSet = new Set(request.semanticContext.approvedOperationIds);
-      // This ID is admitted only after the signed, exact-scope approval passed
-      // verification at pipeline entry above.
-      approvedSet.add(request.approval!.operationId);
       const activeStories = request.targetStoryId === 'auto'
         ? new Set([...request.semanticContext.activeStoryIds, effectiveStoryId])
         : request.semanticContext.activeStoryIds;
@@ -885,11 +1404,17 @@ export async function executeNativePublishingPipeline(
         approvedOperationIds: approvedSet,
       };
 
-      await lock.heartbeat({ step: 'placing-docx' });
+      await lock.heartbeat({ step: composedIdmlStatBefore ? 'inspecting-composed-pre-save' : 'placing-docx' });
 
       let placementReceipt: NativeDocxPlacementReceipt | null = null;
       let derivativeReceipt: InddDerivativeReceipt | null = null;
       let pdfReceipt: NativePdfProofReceipt | null = null;
+      let preSaveMapping: IdmlToNativeIdentityMapping | null = null;
+      let postReopenMapping: IdmlToNativeIdentityMapping | null = null;
+      let preSaveTextFidelity: NativeStoryTextFidelityResult | null = null;
+      let postReopenTextFidelity: NativeStoryTextFidelityResult | null = null;
+      let preSaveTypography: ComposedNativeTypographyVerificationResult | null = null;
+      let postReopenTypography: ComposedNativeTypographyVerificationResult | null = null;
       const reopenedHandleRef: { current: { nativeDocumentId: number; filePath: string } | null } = { current: null };
       let placementMs = 0;
       let derivativeSaveMs = 0;
@@ -897,7 +1422,7 @@ export async function executeNativePublishingPipeline(
       let postCloseCount = 0;
       let closeMs = 0;
 
-      const verifyReopen = request.options?.verifyReopen ?? true;
+      const verifyReopen = composedIdmlStatBefore ? true : (request.options?.verifyReopen ?? true);
       const derivativeRunner: AppleEventScriptRunner = async (input) => {
         const result = await runner(input);
         if (input.stepName === 'reopen-indd-derivative' && result.parsedResult?.ok) {
@@ -914,76 +1439,239 @@ export async function executeNativePublishingPipeline(
 
       let pipelineThrew = false;
       try {
-        // Step C: Roadmap Task #06 — Native DOCX placement into authorized Story
-        const startPlacement = performance.now();
-        placementReceipt = await placeDocxIntoNativeStory({
-          runDir,
-          docxBuffer,
-          docxSha256: docxStat.sha256,
-          targetDocument: {
-            nativeDocumentId: nativeDocId,
-            filePath: workingInddPath,
-          },
-          targetStoryId: effectiveStoryId,
-          semanticContext: effectiveContext,
-          expectedVersion: request.expectedVersion,
-          currentPlanVersion: request.currentPlanVersion,
-          expectedDocumentFingerprint: request.expectedDocumentFingerprint,
-          operationId: request.approvedOperationId,
-          runner,
-          timeoutMs: request.options?.timeoutMs,
-        });
-        placementMs = Math.round((performance.now() - startPlacement) * 100) / 100;
+        if (composedIdmlStatBefore && composedPreDispatch) {
+          // Step C (composed-IDML mode): Pre-save inspection & verification (NEVER call placeDocxIntoNativeStory)
+          const startPreSaveInspect = performance.now();
+          const preSaveReport = await inspectComposedNativeDocument({
+            runDir,
+            stepName: '03-inspect-composed-pre-save',
+            targetDocument: {
+              nativeDocumentId: nativeDocId,
+              filePath: null,
+            },
+            allowUnsaved: true,
+            includeStoryContents: true,
+            runner,
+            timeoutMs: request.options?.timeoutMs,
+          });
+          if (preSaveReport.document.pageCount < 2) {
+            throw new ComposedIdmlVerificationError(
+              'NATIVE_COMPOSED_INSPECTION_FAILED',
+              `Pre-save native document must have >= 2 pages, got ${preSaveReport.document.pageCount}.`,
+            );
+          }
+          preSaveMapping = buildAndVerifyIdmlToNativeIdentityMapping({
+            idmlReport: composedPreDispatch.composedReport,
+            nativeReport: preSaveReport,
+            expectedStoryId: effectiveStoryId,
+            expectedOrderedFrameIds: composedPreDispatch.expectedOrderedFrameIds,
+            expectedBlocks: composedPreDispatch.expectedBlocks,
+            stage: 'pre-save',
+          });
+          const preSaveNativeStory = preSaveReport.stories.find((s) => s.id === preSaveMapping!.nativeStoryId);
+          preSaveTextFidelity = verifyNativeStoryTextFidelity({
+            expectedBlocks: composedPreDispatch.expectedBlocks,
+            nativeStoryContents: preSaveNativeStory?.contents ?? null,
+          });
+          preSaveTypography = verifyComposedNativeTypographyAndFonts({
+            nativeReport: preSaveReport,
+            targetNativeStoryId: preSaveMapping.nativeStoryId,
+            mappedNativeFrameIds: preSaveMapping.frameMappings.map((m) => m.nativeFrameId),
+            expectedBlocks: composedPreDispatch.expectedBlocks,
+            expectedFontFamilies: composedPreDispatch.effectiveExpectedFontFamilies,
+            expectedStyleMetrics: composedPreDispatch.effectiveExpectedStyleMetrics,
+          });
+          placementMs = Math.round((performance.now() - startPreSaveInspect) * 100) / 100;
 
-        await lock.heartbeat({ step: 'saving-derivative-indd' });
+          await lock.heartbeat({ step: 'saving-derivative-indd' });
 
-        // Step D: Roadmap Task #07 — Editable INDD derivative production
-        const startDerivative = performance.now();
-        const destinationInddPath = plannedDerivativeInddPath;
-        derivativeReceipt = await produceEditableInddDerivative({
-          runDir,
-          targetDocument: {
-            nativeDocumentId: nativeDocId,
-            filePath: workingInddPath,
-          },
-          destinationInddPath,
-          allowedFolder: runDir,
-          sourceFilesToProtect: request.templateInddPath
-            ? [docxStat.canonicalPath, request.templateInddPath]
-            : [docxStat.canonicalPath],
-          runner: derivativeRunner,
-          timeoutMs: request.options?.timeoutMs,
-          verifyReopen,
-        });
-        derivativeSaveMs = Math.round((performance.now() - startDerivative) * 100) / 100;
-
-        await lock.heartbeat({ step: 'exporting-pdf-proof' });
-
-        // Step E: Roadmap Task #08 — Native PDF proof export
-        const startPdf = performance.now();
-        const destinationPdfPath = plannedProofPdfPath;
-        pdfReceipt = await exportNativePdfProof({
-          runDir,
-          targetDocument: {
-            nativeDocumentId: nativeDocId,
+          // Step D: Save + close + reopen derivative INDD, then post-reopen inspection & verification
+          const startDerivative = performance.now();
+          derivativeReceipt = await produceEditableInddDerivative({
+            runDir,
+            targetDocument: {
+              nativeDocumentId: nativeDocId,
+              filePath: null,
+            },
+            allowUnsavedTarget: true,
+            destinationInddPath: plannedDerivativeInddPath,
+            allowedFolder: runDir,
+            sourceFilesToProtect: [docxStat.canonicalPath, composedIdmlStatBefore.canonicalPath],
+            runner: derivativeRunner,
+            timeoutMs: request.options?.timeoutMs,
+            verifyReopen: true,
+          });
+          const activeDocHandle = {
+            nativeDocumentId: derivativeReceipt.reopenedNativeDocumentId ?? nativeDocId,
             filePath: derivativeReceipt.derivativeInddPath,
-          },
-          destinationPdfPath,
-          allowedFolder: runDir,
-          pdfExportPreset: approvedPdfExportPreset,
-          jobId: request.jobId,
-          sourceSha256: docxStat.sha256,
-          derivativeSha256: derivativeReceipt.derivativeSha256,
-          hostVersion: `${hostInfo.name} ${hostInfo.version}`,
-          runner,
-          timeoutMs: request.options?.timeoutMs,
-        });
-        pdfExportMs = Math.round((performance.now() - startPdf) * 100) / 100;
+          };
+          reopenedHandleRef.current = activeDocHandle;
+
+          await lock.heartbeat({ step: 'inspecting-composed-post-reopen' });
+
+          const postReopenReport = await inspectComposedNativeDocument({
+            runDir,
+            stepName: '06-inspect-composed-post-reopen',
+            targetDocument: activeDocHandle,
+            allowUnsaved: false,
+            includeStoryContents: true,
+            runner,
+            timeoutMs: request.options?.timeoutMs,
+          });
+          if (postReopenReport.document.pageCount < 2) {
+            throw new ComposedIdmlVerificationError(
+              'NATIVE_COMPOSED_INSPECTION_FAILED',
+              `Post-reopen native document must have >= 2 pages, got ${postReopenReport.document.pageCount}.`,
+            );
+          }
+          postReopenMapping = buildAndVerifyIdmlToNativeIdentityMapping({
+            idmlReport: composedPreDispatch.composedReport,
+            nativeReport: postReopenReport,
+            expectedStoryId: effectiveStoryId,
+            expectedOrderedFrameIds: composedPreDispatch.expectedOrderedFrameIds,
+            expectedBlocks: composedPreDispatch.expectedBlocks,
+            stage: 'post-reopen',
+          });
+          const postReopenNativeStory = postReopenReport.stories.find((s) => s.id === postReopenMapping!.nativeStoryId);
+          postReopenTextFidelity = verifyNativeStoryTextFidelity({
+            expectedBlocks: composedPreDispatch.expectedBlocks,
+            nativeStoryContents: postReopenNativeStory?.contents ?? null,
+          });
+          postReopenTypography = verifyComposedNativeTypographyAndFonts({
+            nativeReport: postReopenReport,
+            targetNativeStoryId: postReopenMapping.nativeStoryId,
+            mappedNativeFrameIds: postReopenMapping.frameMappings.map((m) => m.nativeFrameId),
+            expectedBlocks: composedPreDispatch.expectedBlocks,
+            expectedFontFamilies: composedPreDispatch.effectiveExpectedFontFamilies,
+            expectedStyleMetrics: composedPreDispatch.effectiveExpectedStyleMetrics,
+          });
+          derivativeSaveMs = Math.round((performance.now() - startDerivative) * 100) / 100;
+
+          await lock.heartbeat({ step: 'exporting-pdf-proof' });
+
+          // Step E: Export & inspect multi-page PDF proof
+          const startPdf = performance.now();
+          const expectedParagraphs = composedPreDispatch.expectedBlocks.map((b) => b.text);
+          if (composedMode === 'live-qualification') {
+            pdfReceipt = await exportNativePdfProof({
+              runDir,
+              targetDocument: activeDocHandle,
+              destinationPdfPath: plannedProofPdfPath,
+              allowedFolder: runDir,
+              pdfExportPreset: approvedPdfExportPreset,
+              jobId: request.jobId,
+              sourceSha256: docxStat.sha256,
+              derivativeSha256: derivativeReceipt.derivativeSha256,
+              hostVersion: `${hostInfo.name} ${hostInfo.version}`,
+              runner,
+              timeoutMs: request.options?.timeoutMs,
+              minPageCount: 2,
+              expectedTextParagraphs: expectedParagraphs,
+              prohibitCustomInspector: true,
+              allowDiagnosticFallback: false,
+              requireFullCapabilityExtractor: true,
+              rejectUnexpectedText: true,
+            });
+            assertLivePdfQualificationAcceptance(pdfReceipt, expectedParagraphs);
+          } else {
+            pdfReceipt = await exportNativePdfProof({
+              runDir,
+              targetDocument: activeDocHandle,
+              destinationPdfPath: plannedProofPdfPath,
+              allowedFolder: runDir,
+              pdfExportPreset: approvedPdfExportPreset,
+              jobId: request.jobId,
+              sourceSha256: docxStat.sha256,
+              derivativeSha256: derivativeReceipt.derivativeSha256,
+              hostVersion: `${hostInfo.name} ${hostInfo.version}`,
+              runner,
+              timeoutMs: request.options?.timeoutMs,
+              minPageCount: 2,
+              expectedTextParagraphs: expectedParagraphs,
+              prohibitCustomInspector: false,
+              allowDiagnosticFallback: Boolean(request.options?.allowDiagnosticFallback),
+              requireFullCapabilityExtractor: false,
+              rejectUnexpectedText: true,
+              pdfInspector: request.options?.pdfInspector,
+              ...(request.options?.popplerSearchDirs !== undefined
+                ? { popplerSearchDirs: request.options.popplerSearchDirs }
+                : {}),
+            });
+          }
+          pdfExportMs = Math.round((performance.now() - startPdf) * 100) / 100;
+        } else {
+          // Step C: Roadmap Task #06 — Native DOCX placement into authorized Story
+          const startPlacement = performance.now();
+          placementReceipt = await placeDocxIntoNativeStory({
+            runDir,
+            docxBuffer,
+            docxSha256: docxStat.sha256,
+            targetDocument: {
+              nativeDocumentId: nativeDocId,
+              filePath: workingInddPath!,
+            },
+            targetStoryId: effectiveStoryId,
+            semanticContext: effectiveContext,
+            expectedVersion: request.expectedVersion,
+            currentPlanVersion: request.currentPlanVersion,
+            expectedDocumentFingerprint: request.expectedDocumentFingerprint,
+            operationId: request.approvedOperationId,
+            runner,
+            timeoutMs: request.options?.timeoutMs,
+          });
+          placementMs = Math.round((performance.now() - startPlacement) * 100) / 100;
+
+          await lock.heartbeat({ step: 'saving-derivative-indd' });
+
+          // Step D: Roadmap Task #07 — Editable INDD derivative production
+          const startDerivative = performance.now();
+          const destinationInddPath = plannedDerivativeInddPath;
+          derivativeReceipt = await produceEditableInddDerivative({
+            runDir,
+            targetDocument: {
+              nativeDocumentId: nativeDocId,
+              filePath: workingInddPath!,
+            },
+            destinationInddPath,
+            allowedFolder: runDir,
+            sourceFilesToProtect: request.templateInddPath
+              ? [docxStat.canonicalPath, request.templateInddPath]
+              : [docxStat.canonicalPath],
+            runner: derivativeRunner,
+            timeoutMs: request.options?.timeoutMs,
+            verifyReopen,
+          });
+          derivativeSaveMs = Math.round((performance.now() - startDerivative) * 100) / 100;
+
+          await lock.heartbeat({ step: 'exporting-pdf-proof' });
+
+          // Step E: Roadmap Task #08 — Native PDF proof export
+          const startPdf = performance.now();
+          const destinationPdfPath = plannedProofPdfPath;
+          const activeDocHandle = {
+            nativeDocumentId: derivativeReceipt.reopenedNativeDocumentId ?? nativeDocId,
+            filePath: derivativeReceipt.derivativeInddPath,
+          };
+          pdfReceipt = await exportNativePdfProof({
+            runDir,
+            targetDocument: activeDocHandle,
+            destinationPdfPath,
+            allowedFolder: runDir,
+            pdfExportPreset: approvedPdfExportPreset,
+            jobId: request.jobId,
+            sourceSha256: docxStat.sha256,
+            derivativeSha256: derivativeReceipt.derivativeSha256,
+            hostVersion: `${hostInfo.name} ${hostInfo.version}`,
+            runner,
+            timeoutMs: request.options?.timeoutMs,
+          });
+          pdfExportMs = Math.round((performance.now() - startPdf) * 100) / 100;
+        }
       } catch (pipelineErr) {
         pipelineThrew = true;
         // Record recovery barrier on pipeline error
         await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-          workingInddPath: plannedWorkingInddPath,
+          workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
           destinationInddPath: derivativeReceipt?.derivativeInddPath ?? plannedDerivativeInddPath,
           destinationPdfPath: pdfReceipt?.pdfPath ?? plannedProofPdfPath,
           details: { error: String(pipelineErr) },
@@ -1000,25 +1688,39 @@ export async function executeNativePublishingPipeline(
         const startClose = performance.now();
         let closeError: unknown = null;
         try {
-          const currentDocPath = derivativeReceipt?.derivativeInddPath ?? workingInddPath;
+          const closeTarget = reopenedHandleRef.current
+            ? {
+                nativeDocumentId: reopenedHandleRef.current.nativeDocumentId,
+                expectedPath: reopenedHandleRef.current.filePath,
+                allowUnsaved: false,
+              }
+            : derivativeReceipt
+            ? {
+                nativeDocumentId: nativeDocId,
+                expectedPath: derivativeReceipt.derivativeInddPath,
+                allowUnsaved: false,
+              }
+            : composedIdmlStatBefore
+            ? {
+                nativeDocumentId: nativeDocId,
+                expectedPath: undefined,
+                allowUnsaved: true,
+              }
+            : {
+                nativeDocumentId: nativeDocId,
+                expectedPath: workingInddPath ?? undefined,
+                allowUnsaved: false,
+              };
           const closeReceipt = await safeCloseTargetDocument({
             runDir,
+            stepName: 'safe-close-target-document',
             runner,
-            expectedNativeDocumentId: nativeDocId,
-            expectedPath: currentDocPath,
+            expectedNativeDocumentId: closeTarget.nativeDocumentId,
+            expectedPath: closeTarget.expectedPath,
+            allowUnsaved: closeTarget.allowUnsaved,
             timeoutMs: 10_000,
           });
           postCloseCount = closeReceipt.remainingDocumentCount;
-          if (reopenedHandleRef.current && postCloseCount > 0) {
-            const reopenCloseReceipt = await safeCloseTargetDocument({
-              runDir,
-              runner,
-              expectedNativeDocumentId: reopenedHandleRef.current.nativeDocumentId,
-              expectedPath: reopenedHandleRef.current.filePath,
-              timeoutMs: 10_000,
-            });
-            postCloseCount = reopenCloseReceipt.remainingDocumentCount;
-          }
         } catch (closeErr) {
           closeError = closeErr;
         }
@@ -1026,7 +1728,7 @@ export async function executeNativePublishingPipeline(
         if (closeError) {
           await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
             nativeDocId,
-            workingInddPath,
+            workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
             destinationInddPath: derivativeReceipt?.derivativeInddPath,
             destinationPdfPath: pdfReceipt?.pdfPath,
             details: { error: String(closeError), step: 'target-cleanup-outcome-ambiguous' },
@@ -1042,7 +1744,7 @@ export async function executeNativePublishingPipeline(
         }
       }
 
-      // Verify original template bytes if template was provided
+      // Verify original template / composed IDML / source DOCX bytes after close
       if (templateStatBefore && request.templateInddPath) {
         const templateStatAfter = await verifyAndHashRegularFile(request.templateInddPath);
         if (templateStatAfter.sha256 !== templateStatBefore.sha256) {
@@ -1052,10 +1754,47 @@ export async function executeNativePublishingPipeline(
         }
       }
 
+      let docxStatAfter: FileDigestAndStat | null = null;
+      let composedStatAfter: FileDigestAndStat | null = null;
+      if (composedIdmlStatBefore && request.composedIdmlPath) {
+        docxStatAfter = await verifyAndHashRegularFile(request.docxPath);
+        if (docxStatAfter.sha256 !== docxStat.sha256) {
+          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
+            nativeDocId,
+            workingInddPath: plannedWorkingIdmlPath,
+            details: { error: 'Source DOCX mutated during composed IDML run.', step: 'source-immutability-check' },
+          });
+          await jobLifecycleHooks?.onUnknownOutcome?.({
+            jobId: request.jobId,
+            error: 'Source DOCX mutated during composed IDML run.',
+            stage: 'source-immutability-check',
+          });
+          throw new Error(
+            `SOURCE MUTATION DETECTED: Source DOCX ${request.docxPath} was modified! (before=${docxStat.sha256}, after=${docxStatAfter.sha256})`,
+          );
+        }
+        composedStatAfter = await verifyAndHashRegularFile(request.composedIdmlPath);
+        if (composedStatAfter.sha256 !== composedIdmlStatBefore.sha256) {
+          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
+            nativeDocId,
+            workingInddPath: plannedWorkingIdmlPath,
+            details: { error: 'Composed IDML mutated during run.', step: 'source-immutability-check' },
+          });
+          await jobLifecycleHooks?.onUnknownOutcome?.({
+            jobId: request.jobId,
+            error: 'Composed IDML mutated during run.',
+            stage: 'source-immutability-check',
+          });
+          throw new Error(
+            `SOURCE MUTATION DETECTED: Composed IDML ${request.composedIdmlPath} was modified! (before=${composedIdmlStatBefore.sha256}, after=${composedStatAfter.sha256})`,
+          );
+        }
+      }
+
       if (postCloseCount !== 0) {
         await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
           nativeDocId,
-          workingInddPath,
+          workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
           details: { error: `${postCloseCount} document(s) remained open after close.`, step: 'target-cleanup-incomplete' },
         });
         await jobLifecycleHooks?.onUnknownOutcome?.({
@@ -1065,7 +1804,21 @@ export async function executeNativePublishingPipeline(
         });
         throw new Error(`Host cleanup failed: ${postCloseCount} document(s) remained open after close.`);
       }
-      if (!placementReceipt || !derivativeReceipt || !pdfReceipt) {
+
+      const composedReady =
+        composedIdmlStatBefore !== null &&
+        composedPreDispatch !== null &&
+        workingIdmlCopyStat !== null &&
+        preSaveMapping !== null &&
+        postReopenMapping !== null &&
+        preSaveTextFidelity !== null &&
+        postReopenTextFidelity !== null &&
+        preSaveTypography !== null &&
+        postReopenTypography !== null &&
+        docxStatAfter !== null &&
+        composedStatAfter !== null;
+
+      if ((!composedIdmlStatBefore && !placementReceipt) || (composedIdmlStatBefore && !composedReady) || !derivativeReceipt || !pdfReceipt) {
         throw new Error('Publishing pipeline did not complete all stages.');
       }
 
@@ -1078,6 +1831,7 @@ export async function executeNativePublishingPipeline(
         runId,
         host: { name: hostInfo.name, version: hostInfo.version },
         sourceDocxSha256: docxStat.sha256,
+        ...(composedIdmlStatBefore ? { composedIdmlSha256: composedIdmlStatBefore.sha256 } : {}),
         targetStoryId: effectiveStoryId,
         derivativeSha256: derivativeReceipt.derivativeSha256,
         pdfSha256: pdfReceipt.pdfSha256,
@@ -1087,6 +1841,34 @@ export async function executeNativePublishingPipeline(
       const provenanceDigest = createHash('sha256')
         .update(JSON.stringify(provenancePayload), 'utf8')
         .digest('hex');
+
+      const composedIdmlQualification: ComposedIdmlQualificationSummary | undefined = composedReady
+        ? {
+            qualificationEvidenceMode:
+              composedMode === 'live-qualification'
+                ? 'live-poppler-verified'
+                : 'synthetic-harness-non-qualification',
+            liveQualificationAccepted: composedMode === 'live-qualification',
+            composedIdmlPath: composedIdmlStatBefore!.canonicalPath,
+            composedIdmlSha256Before: composedIdmlStatBefore!.sha256,
+            composedIdmlSha256After: composedStatAfter!.sha256,
+            sourceDocxSha256Before: docxStat.sha256,
+            sourceDocxSha256After: docxStatAfter!.sha256,
+            workingCopyPath: workingIdmlCopyStat!.canonicalPath,
+            workingCopySha256: workingIdmlCopyStat!.sha256,
+            storyOverwriteBypassed: true,
+            preSaveMapping: preSaveMapping!,
+            postReopenMapping: postReopenMapping!,
+            preSaveTextFidelity: preSaveTextFidelity!,
+            postReopenTextFidelity: postReopenTextFidelity!,
+            preSaveTypography: preSaveTypography!,
+            postReopenTypography: postReopenTypography!,
+            pdfPageCount: pdfReceipt.pageCount ?? pdfReceipt.pdfInspection?.pageCount ?? 0,
+            pdfTextStatus: pdfReceipt.pdfTextStatus,
+            ...(pdfReceipt.extractorTrust !== undefined ? { extractorTrust: pdfReceipt.extractorTrust } : {}),
+            ...(pdfReceipt.pdfInspection !== undefined ? { pdfInspection: pdfReceipt.pdfInspection } : {}),
+          }
+        : undefined;
 
       const receipt: NativePublishingEngineReceipt = {
         ok: true,
@@ -1104,14 +1886,23 @@ export async function executeNativePublishingPipeline(
           sha256: docxStat.sha256,
           sizeBytes: docxStat.sizeBytes,
         },
-        placement: {
-          targetStoryId: placementReceipt.targetStoryId,
-          placedBlockCount: placementReceipt.placedBlockCount,
-          placedCharacterCount: placementReceipt.placedCharacterCount,
-          placedParagraphCount: placementReceipt.placedParagraphCount,
-          textMatchVerified: placementReceipt.textMatchVerified,
-          overflows: placementReceipt.overflows,
-        },
+        placement: composedReady
+          ? {
+              targetStoryId: effectiveStoryId,
+              placedBlockCount: composedPreDispatch!.expectedBlocks.length,
+              placedCharacterCount: postReopenTextFidelity!.characterCount,
+              placedParagraphCount: postReopenTextFidelity!.paragraphCount,
+              textMatchVerified: true,
+              overflows: false,
+            }
+          : {
+              targetStoryId: placementReceipt!.targetStoryId,
+              placedBlockCount: placementReceipt!.placedBlockCount,
+              placedCharacterCount: placementReceipt!.placedCharacterCount,
+              placedParagraphCount: placementReceipt!.placedParagraphCount,
+              textMatchVerified: placementReceipt!.textMatchVerified,
+              overflows: placementReceipt!.overflows,
+            },
         derivativeIndd: {
           path: derivativeReceipt.derivativeInddPath,
           sha256: derivativeReceipt.derivativeSha256,
@@ -1125,8 +1916,13 @@ export async function executeNativePublishingPipeline(
           sizeBytes: pdfReceipt.pdfSizeBytes,
           classification: pdfReceipt.proofClassification,
           exportPreset: pdfReceipt.pdfExportPreset,
+          ...(pdfReceipt.pageCount !== undefined ? { pageCount: pdfReceipt.pageCount } : {}),
+          ...(composedReady ? { pdfTextStatus: pdfReceipt.pdfTextStatus } : {}),
+          ...(composedReady && pdfReceipt.extractorTrust !== undefined ? { extractorTrust: pdfReceipt.extractorTrust } : {}),
+          ...(pdfReceipt.pdfInspection !== undefined ? { pdfInspection: pdfReceipt.pdfInspection } : {}),
           preflightSummary: pdfReceipt.preflightSummary,
         },
+        ...(composedIdmlQualification ? { composedIdmlQualification } : {}),
         provenanceDigest,
         jobDispatchReceipt,
         timingsMs: {
@@ -1152,7 +1948,7 @@ export async function executeNativePublishingPipeline(
       // A crash before this transition leaves EXECUTING + the dispatched lock,
       // which recovery treats as uncertain until the manifest or operator proof is checked.
       await recoveryStore.recordTransition(request.jobId, 'COMPLETED', {
-        workingInddPath,
+        workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
         destinationInddPath: derivativeReceipt.derivativeInddPath,
         destinationPdfPath: pdfReceipt.pdfPath,
         expectedInddSha256: derivativeReceipt.derivativeSha256,
