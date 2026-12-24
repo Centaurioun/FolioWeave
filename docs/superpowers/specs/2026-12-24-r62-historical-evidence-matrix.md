@@ -18,3 +18,7 @@ Authority: Exchange 0145 / R62 W1. Read-only examination of the scoped R42 `stat
 | Recovery | R54 `recovery.json` at 19:51:10.932Z records `machineLockPresent=false` and null barrier/historical entries. R21 historically records `RECONCILED` / `failure-cleaned`, inactive barrier and released historical lock | Snapshot predates the later intent and has no verified job binding; it does not reconcile that intent. Current live recovery and lock state were not inspected. |
 
 The R54 CLI result and intent are observed records, not a verified AppleEvent trace. Missing events or files do not establish no dispatch. The exact actor, original output authorization, signed grant, complete QC and post-intent effects require trusted, separately authorized evidence before any successor decision. The failed first verdict and all original records remain unchanged.
+
+## R63 clarification (Exchange 0147)
+
+The R54 JSON is an externally retained run/job marker. Its writer and ordering relative to CLI spawn are not authenticated by the file. It is not the engine's durable dispatch-intent event. The exact CLI argv and executable identity were not captured. See the [R63 reconstruction](2026-12-24-r63-r54-forensic-reconstruction.md). The original observations above remain historical; their possible-effect wording does not assert document dispatch. The API's zero-dispatch field is a constant describing the admission response, not a counter of subsequent CLI activity.
