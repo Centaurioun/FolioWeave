@@ -25,6 +25,23 @@ The new authority does not import historical grants. Old binaries and already ru
 
 SQLite uses immediate transactions, WAL, full synchronization, unique identities, immutable audit and retirement records. A reservation is fenced against expiry and retirement before intent. A successor must bind its exact retirement digest. Dispatch intent persists the job, lock, run directory, authority generation, actor, admission, reservation and scope. A post-intent interruption retains the host slot; it cannot be retired as unstarted. Recovery requires a server-installed verifier for a fresh sealed proof and separately verified release of the fixed host lock. Without that verifier, recovery fails closed. The protocol does not claim exactly-once native effects.
 
+Before acquiring the host lock, the worker persists its intended lock ID and owner PID. A pre-intent recovery first fences the reservation, then requires a signed receipt for a stopped owner and the exact reserved lock (or its absence). A live or reused PID blocks recovery. The operator CLI supports separate completion of already sealed receipts; stale or unprovable evidence requires manual escalation. A crash during a lock write or before a receipt is sealed can leave an orphaned guard or corrupt lock. Never steal either automatically. The fixed-domain lock mutations share an exclusive sidecar guard; a stopped-writer inspection is required to recover an orphan. Legacy binaries remain outside this guarantee.
+
+Application state is snapshotted before asynchronous resolution, compared after resolution, at intent, and immediately before the first document process spawn. This is a cooperative single-server repository fence; it does not prevent another process or same-user code from modifying the repository. Read-only host preflight can precede the final check. A rejected spawn after durable intent remains conservatively uncertain and requires recovery.
+
+## Independent refinement receipts
+
+| Cycle | Nonimplementing Critics | Findings and correction |
+| --- | --- | --- |
+| 1 | r59_c1_arch, r59_c1_persistence | Require canonical root and host identity, rollback and commit ambiguity, shared scope and revocation. Added explicit identity and transition design. |
+| 2 | r59_c2_store | Database-local host slot and request digest were insufficient alone. Bound stable production identity, request digest and the fixed host lease. |
+| 3 | r59_c3 | Missing revocation and stranded expired approvals. Added transactional revocation, expiry and causal retirement. |
+| 4 | r59_c4 | Lifecycle methods were absent from authenticated routes. Added bounded routes and negative tests. |
+| 5 | r59_c5 | Missing provisioner, pre-intent invocation claim and recovery path mismatch. Added offline provisioning, removed coordinated legacy claims and bound recovery to the fixed domain. |
+| 6 | r59_c6_authority, r59_c6_recovery | Found dispatch freshness, lost-response discovery, pre-intent lock and recovery crash gaps. Added synchronous source fences, prebinding, owned status, signed recovery and completion paths. Follow-up independent reviewers r59_final_authority_review and r59_final_recovery_review found a check/unlink race and a first-spawn freshness gap; the coordinated mutation guard and spawn fence address these. The latter reviewer checked the corrected paths and identified a case alias, subsequently routed through the same guard. |
+
+All reviewers used GPT-6 Luna Medium. These are static reviews, not native qualification. The lock guard review covers cooperative writers; the synthetic guard tests do not exercise a live host lock. The recovery CLI requires a binding-specific operator attestation for post-dispatch reconciliation. Historical generation 3 stores are rejected rather than migrated; no live generation was initialized.
+
 ## Verification boundaries
 
 Synthetic subprocess tests cover competing reservations and dispatch, retirement races, killed processes, audit-trigger rollback, aliases, replay, expiry and successor causality. The uncommitted-writer crash test kills a separate SQLite writer; it does not prove a kill inside the production method. Synthetic recovery tests use a trusted test verifier; they do not establish a real host release or native qualification. No live store, native operation, credential, lock, or frozen input was used.
