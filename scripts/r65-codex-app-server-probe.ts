@@ -5,6 +5,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:net';
 import { promisify } from 'node:util';
 import { ReadIpcClientConfigSchema } from '../src/server/mcp/read-ipc-contract.ts';
+import { ReadId } from '../src/server/mcp/read-contract.ts';
+import { z } from 'zod';
 import { tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
 
@@ -43,10 +45,16 @@ type RecordValue = Record<string, unknown>;
 const object = (v: unknown): v is RecordValue => typeof v === 'object' && v !== null && !Array.isArray(v);
 const fail = (): never => { throw new Error('PROBE_PROTOCOL_FAILED'); };
 
+const FixtureSchema = z.object({
+  projectId: ReadId, jobId: ReadId, forbiddenProjectId: ReadId,
+}).strict().refine(value => value.projectId !== value.forbiddenProjectId);
+export type ProbeFixture = z.infer<typeof FixtureSchema>;
+
 export interface ProbeProtocolOptions {
   serverName: string;
   expectedCommand: string;
   timeoutMs: number;
+  fixture: ProbeFixture;
   cwd?: string;
   expectedArgs?: string[];
 }
@@ -100,6 +108,9 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
     }
   }
   try {
+    const fixture = FixtureSchema.safeParse(options.fixture);
+    if (!fixture.success) throw new Error('INVALID_SYNTHETIC_FIXTURE');
+    const { projectId, jobId, forbiddenProjectId } = fixture.data;
     await request('initialize', { clientInfo: { name: 'folioweave_r65_probe', version: '1.0.0' } });
     send({ method: 'initialized', params: {} });
     const config = await request('config/read', { includeLayers: false, excludeOrigins: true });
@@ -122,16 +133,39 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
     if (!Array.isArray(status.data) || status.data.length !== 1 || status.nextCursor != null) fail();
     const server: unknown = (status.data as unknown[])[0];
     if (!object(server) || server.name !== options.serverName || !object(server.tools) ||
-        !object(server.tools.system_status) || server.toolsError != null) fail();
-    const result = await request('mcpServer/tool/call', {
-      threadId, server: options.serverName, tool: 'system_status', arguments: {},
-    });
+        !['system_status', 'list_projects', 'get_project_overview', 'get_job_status']
+          .every(name => object((server.tools as RecordValue)[name])) || server.toolsError != null) fail();
+    async function call(tool: string, args: RecordValue) {
+      return request('mcpServer/tool/call', { threadId, server: options.serverName, tool, arguments: args });
+    }
+    function domainResult(response: RecordValue): RecordValue {
+      if (!object(response.structuredContent) || !object(response.structuredContent.result)) fail();
+      return (response.structuredContent as RecordValue).result as RecordValue;
+    }
+    const result = await call('system_status', {});
     if (result.isError === true || !object(result.structuredContent) ||
         !object(result.structuredContent.result)) fail();
     const domain = (result.structuredContent as RecordValue).result as RecordValue;
     if (domain.status !== 'OK' || domain.kind !== 'system_status' ||
         !object(domain.data) || domain.data.readOnly !== true) fail();
-    return { configurationMatched: true, discovery: true, readOnlyStatus: true };
+    const projects = await call('list_projects', {});
+    const list = domainResult(projects);
+    if (projects.isError === true || list.status !== 'OK' || list.kind !== 'list_projects' ||
+        !Array.isArray(list.data) || !list.data.some(p => object(p) && p.projectId === projectId)) fail();
+    const overview = await call('get_project_overview', { projectId });
+    const project = domainResult(overview);
+    if (overview.isError === true || project.status !== 'OK' || project.kind !== 'get_project_overview' ||
+        !object(project.data) || project.data.projectId !== projectId) fail();
+    const jobResponse = await call('get_job_status', { jobId });
+    const job = domainResult(jobResponse);
+    if (jobResponse.isError === true || job.status !== 'OK' || job.kind !== 'get_job_status' ||
+        !object(job.data) || job.data.jobId !== jobId) fail();
+    const denied = await call('get_project_overview', { projectId: forbiddenProjectId });
+    const forbidden = domainResult(denied);
+    if (denied.isError !== true || forbidden.status !== 'ERROR' ||
+        !object(forbidden.error) || forbidden.error.code !== 'FORBIDDEN') fail();
+    return { configurationMatched: true, discovery: true, readOnlyStatus: true,
+      projectsVerified: true, projectVerified: true, jobVerified: true, forbiddenVerified: true };
   } catch {
     throw new Error('PROBE_PROTOCOL_FAILED');
   } finally {
@@ -149,6 +183,7 @@ export interface IsolatedProbeOptions {
   ipcConfig: unknown;
   /** Digest of the staged bridge, independently established by the trusted lead. */
   bridgeSha256: string;
+  fixture: ProbeFixture;
 }
 
 function quote(value: string): string { return JSON.stringify(value); }
@@ -264,6 +299,8 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   if (options?.authorization !== 'R65_SYNTHETIC_ONLY') throw new Error('OPT_IN_REQUIRED');
   if (process.platform !== 'darwin') throw new Error('MACOS_REQUIRED');
   const { root, bridgeSha256 } = options;
+  const fixture = FixtureSchema.safeParse(options.fixture);
+  if (!fixture.success) throw new Error('INVALID_SYNTHETIC_FIXTURE');
   const parsed = ReadIpcClientConfigSchema.safeParse(options.ipcConfig);
   if (!parsed.success) throw new Error('INVALID_ISOLATED_INPUT');
   const ipcConfig = parsed.data;
@@ -320,5 +357,5 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
       FW_READ_IPC_CONFIG: JSON.stringify(ipcConfig),
     }, stdio: ['pipe', 'pipe', 'pipe'],
   });
-  return runProbeProtocol(child, { serverName: SERVER, expectedCommand: bridgeCommand, expectedArgs: bridgeArgs, cwd, timeoutMs: 45_000 });
+  return runProbeProtocol(child, { serverName: SERVER, expectedCommand: bridgeCommand, expectedArgs: bridgeArgs, fixture: fixture.data, cwd, timeoutMs: 45_000 });
 }
