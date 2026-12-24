@@ -7,6 +7,7 @@ import {
   TypographyMutationError,
   analyzeStoryFlows,
   assertTypographyUnchanged,
+  computeOverflowFrameAssignmentsHash,
   computeOverflowSourceTextHash,
   estimateFrameCapacity,
   segmentGraphemeClusters,
@@ -26,6 +27,7 @@ import {
   composeMultiFrameIdmlFromOverflowLayout,
   composeMultiFrameIdmlPackage,
   extractStoryParagraphsFromXml,
+  validateOverflowLayoutBinding,
 } from '../packages/idml-core/src/composer/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { buildDocxContentLedger } from '../packages/docx-core/src/index.ts';
@@ -1994,6 +1996,308 @@ test('regression: unknown nextFrameId in existingLinks does not emit misleading 
   assert.equal(res.status, 'overflow-refused');
   assert.equal(res.threadCheck.status, 'invalid');
   const joined = res.threadCheck.diagnostics.join(' | ');
-  assert.ok(joined.includes('ghost_frame_99'));
+  assert.equal(joined.includes('ghost_frame_99'), true);
   assert.equal(joined.includes('reached 2 of 1'), false);
+});
+
+// ---------------------------------------------------------------------------
+// R11-01: Actual IDML source buffer SHA-256 verification
+// ---------------------------------------------------------------------------
+test('R11-01: composeMultiFrameIdmlFromOverflowLayout verifies actual source IDML buffer SHA-256', async () => {
+  const idmlA = await buildSyntheticIdmlBuffer('minimal-valid');
+  const composedB = await composeIdmlStories({
+    source: idmlA,
+    replacements: [
+      {
+        storyId: 'u201',
+        paragraphs: [
+          {
+            text: 'Farklı kaynak baytlarına sahip aynı story kimliği.',
+            paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+          },
+        ],
+      },
+    ],
+  });
+  const idmlB = composedB.buffer;
+  const shaA = sha256(idmlA);
+  const shaB = sha256(idmlB);
+  assert.notEqual(shaA, shaB, 'Two distinct IDML inputs must have distinct SHA-256 hashes');
+
+  const blocks = makeTurkishFeatureBlocks().slice(0, 2);
+  const layoutA = solveOverflowLayout({
+    storyId: 'u201',
+    blocks,
+    initialFrames: [
+      makeBaseFrame({
+        frameId: 'tf_headline_12',
+        pageIndex: 0,
+        pageId: 'p12',
+        spreadId: 'u101',
+        topPt: 36,
+        leftPt: 36,
+        widthPt: 320,
+        heightPt: 200,
+      }),
+    ],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    sourceDocumentSha256: shaA,
+    planRevision: 1,
+    policy: makeBasePolicy(),
+  });
+  assert.equal(layoutA.status, 'fit');
+
+  // Positive: matching actual source IDML buffer succeeds
+  const okComposed = await composeMultiFrameIdmlFromOverflowLayout(idmlA, layoutA, {
+    paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+  });
+  assert.equal(okComposed.sourceSha256, shaA);
+  assert.equal(okComposed.nativeLayoutVerified, false);
+
+  // Negative 1: swapped IDML with identical storyId u201 rejected
+  await assert.rejects(
+    () =>
+      composeMultiFrameIdmlFromOverflowLayout(idmlB, layoutA, {
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+      }),
+    /OVERFLOW_BINDING_MISMATCH/
+  );
+
+  // Negative 2: forged caller expectedSourceDocumentSha256 still rejected against actual idmlB bytes
+  await assert.rejects(
+    () =>
+      composeMultiFrameIdmlFromOverflowLayout(idmlB, layoutA, {
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+        expectedSourceDocumentSha256: shaA,
+      }),
+    /OVERFLOW_BINDING_MISMATCH/
+  );
+
+  // Negative 3: missing binding.sourceDocumentSha256 rejected
+  const layoutNoSha = solveOverflowLayout({
+    storyId: 'u201',
+    blocks,
+    initialFrames: [
+      makeBaseFrame({
+        frameId: 'tf_headline_12',
+        pageIndex: 0,
+        pageId: 'p12',
+        spreadId: 'u101',
+        topPt: 36,
+        leftPt: 36,
+        widthPt: 320,
+        heightPt: 200,
+      }),
+    ],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    policy: makeBasePolicy(),
+  });
+  await assert.rejects(
+    () =>
+      composeMultiFrameIdmlFromOverflowLayout(idmlA, layoutNoSha, {
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+      }),
+    /OVERFLOW_BINDING_MISMATCH/
+  );
+});
+
+// ---------------------------------------------------------------------------
+// R11-02: Complete ordered page/frame identity binding
+// ---------------------------------------------------------------------------
+test('R11-02: frameAssignmentsHash binds storyId, frameId, order, pageIndex, pageId, spreadId, boundsPt, and typography', async () => {
+  const baseFrames = [
+    {
+      frameId: 'f1',
+      pageIndex: 0,
+      pageId: 'p12',
+      spreadId: 'u101',
+      storyId: 'u201',
+      boundsPt: { top: 36, left: 36, bottom: 200, right: 300 },
+    },
+    {
+      frameId: 'f2',
+      pageIndex: 1,
+      pageId: 'p13',
+      spreadId: 'u102',
+      storyId: 'u201',
+      boundsPt: { top: 36, left: 36, bottom: 200, right: 300 },
+    },
+  ];
+  const baseHash = computeOverflowFrameAssignmentsHash(
+    baseFrames,
+    DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    'u201'
+  );
+
+  // Each independent mutation must change the hash
+  const hashVariants: Array<[string, string]> = [
+    [
+      'storyId',
+      computeOverflowFrameAssignmentsHash(
+        baseFrames.map((f) => ({ ...f, storyId: 'u202' })),
+        DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+        'u202'
+      ),
+    ],
+    [
+      'frameId',
+      computeOverflowFrameAssignmentsHash(
+        [{ ...baseFrames[0]!, frameId: 'f1_alt' }, baseFrames[1]!],
+        DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+        'u201'
+      ),
+    ],
+    [
+      'order',
+      computeOverflowFrameAssignmentsHash(
+        [baseFrames[1]!, baseFrames[0]!],
+        DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+        'u201'
+      ),
+    ],
+    [
+      'pageIndex',
+      computeOverflowFrameAssignmentsHash(
+        [{ ...baseFrames[0]!, pageIndex: 2 }, baseFrames[1]!],
+        DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+        'u201'
+      ),
+    ],
+    [
+      'pageId',
+      computeOverflowFrameAssignmentsHash(
+        [{ ...baseFrames[0]!, pageId: 'p99' }, baseFrames[1]!],
+        DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+        'u201'
+      ),
+    ],
+    [
+      'spreadId',
+      computeOverflowFrameAssignmentsHash(
+        [{ ...baseFrames[0]!, spreadId: 'u999' }, baseFrames[1]!],
+        DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+        'u201'
+      ),
+    ],
+    [
+      'boundsPt',
+      computeOverflowFrameAssignmentsHash(
+        [{ ...baseFrames[0]!, boundsPt: { top: 36, left: 36, bottom: 201, right: 300 } }, baseFrames[1]!],
+        DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+        'u201'
+      ),
+    ],
+    [
+      'typography',
+      computeOverflowFrameAssignmentsHash(
+        baseFrames,
+        { ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK, leadingPt: 15 },
+        'u201'
+      ),
+    ],
+  ];
+  for (const [label, mutatedHash] of hashVariants) {
+    assert.notEqual(mutatedHash, baseHash, `Mutating ${label} must change frameAssignmentsHash`);
+  }
+
+  // Tampering pageId, spreadId, frame ordering, or boundsPt on a solved result
+  // must fail BOTH validateOverflowLayoutBinding / composer AND validateOverflowLayoutBeforePlacement.
+  const idml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const idmlSha = sha256(idml);
+  const solved = solveOverflowLayout({
+    storyId: 'u201',
+    blocks: makeTurkishFeatureBlocks(),
+    initialFrames: [
+      makeBaseFrame({
+        frameId: 'tf_headline_12',
+        pageIndex: 0,
+        pageId: 'p12',
+        spreadId: 'u101',
+        topPt: 36,
+        leftPt: 36,
+        widthPt: 220,
+        heightPt: 110,
+      }),
+    ],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    sourceDocumentSha256: idmlSha,
+    policy: makeBasePolicy({
+      allowFrameExpansion: false,
+      allowPageExpansion: true,
+      maxContinuationFrames: 0,
+      maxContinuationPages: 5,
+      targetPageBudget: 6,
+      templatePageGeometry: {
+        pageWidthPt: 595,
+        pageHeightPt: 842,
+        frameWidthPt: 220,
+        frameHeightPt: 110,
+        columnCount: 1,
+        columnGutterPt: 12,
+      },
+    }),
+  });
+  assert.equal(solved.status, 'fit');
+  assert.ok(solved.frameAssignments.length >= 2);
+
+  const tamperedResults: Array<[string, typeof solved]> = [
+    [
+      'pageId',
+      {
+        ...solved,
+        frameAssignments: solved.frameAssignments.map((a, i) =>
+          i === 0 ? { ...a, pageId: 'p_tampered' } : a
+        ),
+      },
+    ],
+    [
+      'spreadId',
+      {
+        ...solved,
+        frameAssignments: solved.frameAssignments.map((a, i) =>
+          i === 0 ? { ...a, spreadId: 'u_tampered' } : a
+        ),
+      },
+    ],
+    [
+      'order',
+      {
+        ...solved,
+        frameAssignments: [...solved.frameAssignments].reverse(),
+      },
+    ],
+    [
+      'boundsPt',
+      {
+        ...solved,
+        frameAssignments: solved.frameAssignments.map((a, i) =>
+          i === 0 && a.boundsPt
+            ? { ...a, boundsPt: { ...a.boundsPt, right: a.boundsPt.right + 1 } }
+            : a
+        ),
+      },
+    ],
+  ];
+
+  for (const [label, tampered] of tamperedResults) {
+    assert.throws(
+      () => validateOverflowLayoutBinding(tampered),
+      /OVERFLOW_BINDING_MISMATCH/,
+      `validateOverflowLayoutBinding must reject tampered ${label}`
+    );
+    await assert.rejects(
+      () =>
+        composeMultiFrameIdmlFromOverflowLayout(idml, tampered, {
+          paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+        }),
+      /OVERFLOW_BINDING_MISMATCH/,
+      `composeMultiFrameIdmlFromOverflowLayout must reject tampered ${label}`
+    );
+    const preflight = validateOverflowLayoutBeforePlacement(tampered);
+    assert.equal(preflight.ok, false, `validateOverflowLayoutBeforePlacement must reject tampered ${label}`);
+    assert.ok(
+      preflight.reasons.some((r) => r.startsWith('BINDING_HASH_MISMATCH')),
+      `Expected BINDING_HASH_MISMATCH for tampered ${label}, got: ${preflight.reasons.join(' | ')}`
+    );
+  }
 });

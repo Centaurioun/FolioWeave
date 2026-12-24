@@ -1367,11 +1367,41 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
   overflowLayout: OverflowLayoutResult,
   options: ComposeFromOverflowLayoutOptions
 ): Promise<ComposeMultiFrameFromOverflowLayoutResult> {
+  if (!Buffer.isBuffer(sourceIdmlBuffer)) {
+    throw new Error('A source IDML Buffer is required.');
+  }
   if (!options || typeof options !== 'object') {
     throw new Error('ComposeFromOverflowLayoutOptions is required.');
   }
 
-  const { layout, blocks, binding } = validateOverflowLayoutBinding(overflowLayout, options);
+  // R11-01: Always hash the actual sourceIdmlBuffer bytes before any XML/ZIP mutation.
+  // Never trust caller-supplied expectedSourceDocumentSha256 as proof of buffer identity.
+  const actualSourceSha256 = sha256(sourceIdmlBuffer);
+  if (
+    options.expectedSourceDocumentSha256 !== undefined &&
+    options.expectedSourceDocumentSha256 !== actualSourceSha256
+  ) {
+    throw new Error(
+      `OVERFLOW_BINDING_MISMATCH: Caller expectedSourceDocumentSha256 "${options.expectedSourceDocumentSha256}" does not match actual sourceIdmlBuffer SHA-256 "${actualSourceSha256}".`
+    );
+  }
+
+  const candidateSourceSha = overflowLayout?.binding?.sourceDocumentSha256;
+  if (typeof candidateSourceSha !== 'string' || !/^[a-f0-9]{64}$/.test(candidateSourceSha)) {
+    throw new Error(
+      'OVERFLOW_BINDING_MISMATCH: overflowLayout.binding.sourceDocumentSha256 is required (64-character lowercase hex SHA-256) for protected IDML composition.'
+    );
+  }
+  if (candidateSourceSha !== actualSourceSha256) {
+    throw new Error(
+      `OVERFLOW_BINDING_MISMATCH: overflowLayout.binding.sourceDocumentSha256 "${candidateSourceSha}" does not match actual sourceIdmlBuffer SHA-256 "${actualSourceSha256}".`
+    );
+  }
+
+  const { layout, blocks, binding } = validateOverflowLayoutBinding(overflowLayout, {
+    ...options,
+    expectedSourceDocumentSha256: actualSourceSha256,
+  });
 
   // Reject any caller-supplied conflict with the verified solver result.
   if (options.storyId !== undefined && options.storyId !== layout.storyId) {

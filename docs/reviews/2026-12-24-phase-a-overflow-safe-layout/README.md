@@ -1,4 +1,4 @@
-# Phase A Review: Overflow-Safe Multi-Frame Editorial Layout (Co-Owner Rulings 09 & 10)
+# Phase A Review: Overflow-Safe Multi-Frame Editorial Layout (Co-Owner Rulings 09, 10 & 11)
 
 - **Date:** 2026-12-24
 - **Branch:** `fw/tw/phase-a-overflow-safe-layout`
@@ -24,7 +24,7 @@ This change implements offline, deterministic, typography-preserving multi-frame
 - **Native-bridge pre-flight guard (`packages/native-bridge/src/story-placement-service.ts`):**
   - Adds read-only `validateOverflowLayoutBeforePlacement` and optional `overflowLayout` pre-flight check in `placeDocxIntoNativeStory` throwing `OVERFLOW_YERLESIM_REDDEDILDI` before dispatching the runner on any overset, schema, fidelity, typography, thread, or binding mismatch.
 - **Acceptance & regression suite (`tests/phase-a-overflow-safe-layout.test.ts`):**
-  - 22 deterministic `node:test` cases verifying all 12 Ruling 09 acceptance criteria, `composeIdmlStories` strict invariants, cross-width splitting, mixed-frame indivisible `pullQuote` checks, tampered `designmap.xml`, native-bridge pre-flight checks, and all Ruling 10 hardening guarantees (`R10-01`–`R10-04`).
+  - 24 deterministic `node:test` cases verifying all 12 Ruling 09 acceptance criteria, `composeIdmlStories` strict invariants, cross-width splitting, mixed-frame indivisible `pullQuote` checks, tampered `designmap.xml`, native-bridge pre-flight checks, Ruling 10 hardening guarantees (`R10-01`–`R10-04`), and Ruling 11 cryptographic/identity binding hardening (`R11-01`–`R11-02`).
 
 ## 2. Co-Owner Ruling 10 Hardening Summary (`R10-01`–`R10-04`)
 
@@ -34,7 +34,12 @@ This change implements offline, deterministic, typography-preserving multi-frame
 - **`R10-04` Native pre-flight evidence integrity:** `validateOverflowLayoutBeforePlacement` and `placeDocxIntoNativeStory` recompute binding hashes and enforce `SOURCE_DOCUMENT_SHA_MISMATCH`, `SOURCE_TEXT_HASH_MISMATCH`, `GEOMETRY_BINDING_MISMATCH` / `BINDING_HASH_MISMATCH`, and `PLAN_REVISION_MISMATCH`, rejecting stale/unrelated layouts with the same `storyId` and block count before runner dispatch.
 - **Link diagnostics regression:** Unknown `nextFrameId` in `existingLinks` reports the unresolved frame ID without emitting a misleading `"reached 2 of 1 linked frames"` diagnostic.
 
-## 3. Acceptance Criteria Verification Summary (Ruling 09)
+## 3. Co-Owner Ruling 11 Hardening Summary (`R11-01`–`R11-02`)
+
+- **`R11-01` Actual IDML source buffer SHA-256 verification:** `composeMultiFrameIdmlFromOverflowLayout` hashes the actual `sourceIdmlBuffer` bytes before any XML/ZIP mutation and verifies `overflowLayout.binding.sourceDocumentSha256` (requiring a 64-char lowercase hex SHA-256) and any caller-supplied `expectedSourceDocumentSha256` against that computed digest. Swapping in a different IDML with the same `storyId`, forging `expectedSourceDocumentSha256`, or omitting `binding.sourceDocumentSha256` all fail closed with `OVERFLOW_BINDING_MISMATCH`.
+- **`R11-02` Complete ordered page/frame identity binding:** `computeOverflowFrameAssignmentsHash` now binds `storyId`, `frameId`, frame ordering, `pageIndex`, `pageId`, `spreadId`, exact `boundsPt`, and locked `typography` (explicitly distinguishing `undefined` vs `null` vs string values). Tampering with `pageId`, `spreadId`, frame ordering, or `boundsPt` on a solved result is independently rejected by `validateOverflowLayoutBinding` / `composeMultiFrameIdmlFromOverflowLayout` (`OVERFLOW_BINDING_MISMATCH`) and `validateOverflowLayoutBeforePlacement` (`BINDING_HASH_MISMATCH`).
+
+## 4. Acceptance Criteria Verification Summary (Ruling 09)
 
 | # | Criterion | Verification |
 |---|---|---|
@@ -51,7 +56,7 @@ This change implements offline, deterministic, typography-preserving multi-frame
 | 11 | No unsupported silent content loss | Unsupported blocks fail closed with full `remainingBlocks` accounting; `composeMultiFrameIdmlPackage` refuses dropping existing story frames (`C11`). |
 | 12 | `hasOverset: false` with before/after evidence | Identical Turkish feature article transitions honestly from single-frame `overflow-refused` / `hasOverset: true` to multi-frame/multi-page `fit` / `hasOverset: false` (`C12`). |
 
-## 4. Before / After Synthetic Overflow Evidence
+## 5. Before / After Synthetic Overflow Evidence
 
 Run on the same 7-block Turkish editorial feature (`makeTurkishFeatureBlocks`) with locked typography (`fontSizePt: 10`, `leadingPt: 14`, `paragraphSpaceAfterPt: 6`, `avgCharWidthRatio: 0.5`) and initial frame `220×110 pt`:
 
@@ -63,19 +68,19 @@ Run on the same 7-block Turkish editorial feature (`makeTurkishFeatureBlocks`) w
   - `fidelityCheck.exactMatch`: `true`, `typographyCheck.unchanged`: `true`, `threadCheck.status`: `'verified-structural-chain'`
   - `nativeLayoutVerified`: `false`, `proofLabel`: `'approximate-structural-idml'`
 
-## 5. Final Verification Results (Gate 1)
+## 6. Final Verification Results (Gate 1)
 
 | Command | Result |
 |---|---|
-| `./node_modules/.bin/tsx --test tests/phase-a-overflow-safe-layout.test.ts` | **PASS** — `22 pass, 0 fail` (`365.33ms`) |
+| `./node_modules/.bin/tsx --test tests/phase-a-overflow-safe-layout.test.ts` | **PASS** — `24 pass, 0 fail` (`445.89ms`) |
 | `bun run lint` (`tsc --noEmit`) | **PASS** — 0 TypeScript errors |
-| `bun run test` (`tsx scripts/run-unit-tests.ts`) | **PASS** — `917 pass, 0 fail` (`18419.28ms`) |
-| `bun run build` (`vite build`) | **PASS** — `built in 160ms` (1780 modules) |
+| `bun run test` (`tsx scripts/run-unit-tests.ts`) | **PASS** — `919 pass, 0 fail` (`18354.22ms`) |
+| `bun run build` (`vite build`) | **PASS** — `built in 161ms` (1780 modules) |
 | `git diff --check` | **PASS** — clean |
-| `bun run e2e` (`node tests/e2e/run.mjs`) | **PASS** — `24 passed` (`41.2s`) |
+| `bun run e2e` (`node tests/e2e/run.mjs`) | **PASS** — `24 passed` (`41.6s`) |
 | Path hygiene (local home-directory path scan across added/modified files) | **PASS** — 0 matches |
 
-## 6. Limitations Requiring Native-Host Qualification
+## 7. Limitations Requiring Native-Host Qualification
 
 - Offline `hasOverset: false` proves **layout-aware structural capacity fit** using uniform heuristic character width (`avgCharWidthRatio`), not rendered glyph metrics.
 - Actual Adobe InDesign `TextFrame.overflows`, kerning, optical margin alignment, hyphenation dictionaries, font substitution, baseline grid snapping, and PDF/X export fidelity require separate authorized native-host verification (`native-app-verified`).

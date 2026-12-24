@@ -1171,13 +1171,22 @@ export function computeOverflowTypographyHash(typography: TypographyLockSpec): s
 export interface OverflowFrameAssignmentHashInput {
   readonly frameId: string;
   readonly pageIndex: number;
+  readonly pageId?: string | null;
+  readonly spreadId?: string | null;
   readonly storyId?: string;
   readonly boundsPt?: BoundsPt;
 }
 
+function encodeOptionalNullableString(value: string | null | undefined): [string] | [string, string] {
+  if (value === undefined) return ['absent'];
+  if (value === null) return ['null'];
+  return ['value', value];
+}
+
 /**
  * Deterministic browser-safe SHA-256 hash over ordered frame assignments,
- * pageIndex, exact boundsPt, storyId, and locked typography.
+ * binding storyId, frameId, pageIndex, pageId, spreadId, exact boundsPt,
+ * and locked typography. Distinguishes undefined vs null vs string cleanly.
  */
 export function computeOverflowFrameAssignmentsHash(
   frames: readonly OverflowFrameAssignmentHashInput[],
@@ -1188,6 +1197,8 @@ export function computeOverflowFrameAssignmentsHash(
     f.storyId ?? storyId ?? '',
     f.frameId,
     f.pageIndex,
+    encodeOptionalNullableString(f.pageId),
+    encodeOptionalNullableString(f.spreadId),
     f.boundsPt
       ? [f.boundsPt.top, f.boundsPt.left, f.boundsPt.bottom, f.boundsPt.right]
       : null,
