@@ -1,0 +1,68 @@
+{
+  "benchmark": "R64 synthetic in-memory read-only MCP",
+  "repeats": {
+    "cold": 10,
+    "warmPerKind": 100
+  },
+  "cold": {
+    "direct": {
+      "samples": 10,
+      "p50Ms": 0.09633400000001302,
+      "p95Ms": 1.9375420000000076
+    },
+    "mcp": {
+      "samples": 10,
+      "p50Ms": 0.1939999999999884,
+      "p95Ms": 1.972291999999996
+    },
+    "connection": {
+      "samples": 10,
+      "p50Ms": 0.34820799999999963,
+      "p95Ms": 4.749167
+    },
+    "discovery": {
+      "samples": 10,
+      "p50Ms": 7.8972499999999854,
+      "p95Ms": 22.19274999999999
+    }
+  },
+  "warm": {
+    "direct": {
+      "samples": 400,
+      "p50Ms": 0.013333000000017137,
+      "p95Ms": 0.020541999999977634
+    },
+    "mcp": {
+      "samples": 400,
+      "p50Ms": 0.030333000000013044,
+      "p95Ms": 0.05308299999998667
+    }
+  },
+  "discoveryBytes": 24793,
+  "sizes": {
+    "system_status": {
+      "directResult": 187,
+      "mcpText": 187,
+      "mcpResponse": 473
+    },
+    "list_projects": {
+      "directResult": 357,
+      "mcpText": 357,
+      "mcpResponse": 833
+    },
+    "get_project_overview": {
+      "directResult": 362,
+      "mcpText": 362,
+      "mcpResponse": 843
+    },
+    "get_job_status": {
+      "directResult": 225,
+      "mcpText": 225,
+      "mcpResponse": 555
+    }
+  },
+  "rssBytes": 138560912,
+  "peakRssKiB": 161776,
+  "tokenizer": "unavailable; no token count measured",
+  "failures": []
+}
