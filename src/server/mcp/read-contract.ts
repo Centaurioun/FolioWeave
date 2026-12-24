@@ -45,7 +45,7 @@ export interface ReadSnapshot {
   binding: ReadBinding; actorId: string; revision: string;
   projects: readonly ProjectProjection[]; jobs: readonly JobProjection[];
 }
-export interface ReadSnapshotSource { read(identity: ReadIdentity): Promise<ReadSnapshot | null> }
+export interface ReadSnapshotSource { read(identity: ReadIdentity, request: ReadRequest): Promise<ReadSnapshot | null> }
 
 export const ReadErrorCode = z.enum([
   'INVALID_INPUT', 'UNAUTHENTICATED', 'FORBIDDEN', 'IDENTITY_MISMATCH', 'UNAVAILABLE',

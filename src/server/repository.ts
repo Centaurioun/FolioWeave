@@ -309,6 +309,21 @@ export class ProjectRepository {
     return Array.from(this.projects.values());
   }
 
+  /** Read only the metadata needed by scoped query clients from an initialized owner. */
+  getProjectMetadataSummary(projectId: string) {
+    if (!this.initialized) return null;
+    const project = this.projects.get(projectId);
+    if (!project) return null;
+    let fileCount = 0;
+    let issuePlanCount = 0;
+    for (const file of this.files.values()) if (file.projectId === projectId) fileCount++;
+    for (const plan of this.issuePlans.values()) if (plan.projectId === projectId) issuePlanCount++;
+    return {
+      projectId: project.projectId, name: project.name, publicationTitle: project.publicationTitle,
+      createdAt: project.createdAt, isSampleData: project.isSampleData, fileCount, issuePlanCount,
+    };
+  }
+
   createProject(input: {
     name: string;
     publicationTitle: string;
