@@ -106,6 +106,19 @@ test('preserves ordered character-style runs while writing a single real paragra
   assert.equal(report.stories.find((item) => item.storyId === 'u201')?.paragraphCount, 2);
 });
 
+test('rejects empty character style IDs in ordered runs', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  await assert.rejects(() => composeIdmlStory({
+    source,
+    storyId: 'u201',
+    paragraphs: [{
+      text: 'x',
+      paragraphStyleId: 'ParagraphStyle/Baslik_Ana',
+      characterRuns: [{ text: 'x', characterStyleId: '' }],
+    }],
+  }), /Character-style runs must be a non-empty ordered partition/);
+});
+
 test('preserves tabs and maps forced line breaks to IDML U+2028', async () => {
   const source = await buildSyntheticIdmlBuffer('minimal-valid');
   const result = await composeIdmlStory({

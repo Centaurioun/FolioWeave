@@ -367,7 +367,10 @@ function normalizeParagraphs(
       ...(run.characterStyleId !== undefined ? { characterStyleId: run.characterStyleId } : {}),
     }));
     if (characterRuns && (
-      characterRuns.length === 0 || characterRuns.some((run) => typeof run.text !== 'string') ||
+      characterRuns.length === 0 || characterRuns.some((run) =>
+        typeof run.text !== 'string' ||
+        (run.characterStyleId !== undefined && (typeof run.characterStyleId !== 'string' || run.characterStyleId.trim().length === 0))
+      ) ||
       characterRuns.map((run) => run.text).join('') !== item.text
     )) {
       throw new Error('Character-style runs must be a non-empty ordered partition of paragraph text.');
