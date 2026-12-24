@@ -53,7 +53,7 @@ CREATE TABLE runs (run_id TEXT PRIMARY KEY, production_run_id TEXT NOT NULL UNIQ
 CREATE TABLE approvals (approval_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), actor_id TEXT NOT NULL, scope_digest TEXT NOT NULL, issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, retirement_digest TEXT, used INTEGER NOT NULL DEFAULT 0 CHECK(used IN (0,1)));
 CREATE TABLE admissions (admission_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), approval_id TEXT NOT NULL UNIQUE REFERENCES approvals(approval_id), job_id TEXT NOT NULL UNIQUE, idempotency_key TEXT NOT NULL, request_digest TEXT NOT NULL, state TEXT NOT NULL, UNIQUE(run_id,idempotency_key));
 CREATE TABLE reservations (reservation_id TEXT PRIMARY KEY, admission_id TEXT NOT NULL UNIQUE REFERENCES admissions(admission_id), run_id TEXT NOT NULL REFERENCES runs(run_id), state TEXT NOT NULL, host_slot INTEGER UNIQUE CHECK(host_slot IS NULL OR host_slot=1));
-CREATE TABLE retirements (retirement_digest TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), admission_id TEXT NOT NULL UNIQUE REFERENCES admissions(admission_id), reservation_id TEXT UNIQUE REFERENCES reservations(reservation_id), record_json TEXT NOT NULL);
+CREATE TABLE retirements (retirement_digest TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), approval_id TEXT NOT NULL UNIQUE REFERENCES approvals(approval_id), admission_id TEXT UNIQUE REFERENCES admissions(admission_id), reservation_id TEXT UNIQUE REFERENCES reservations(reservation_id), record_json TEXT NOT NULL);
 CREATE TABLE audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, event TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(run_id), detail TEXT NOT NULL);
 CREATE TRIGGER immutable_scope BEFORE UPDATE OF run_id,production_run_id,actor_id,scope_json,scope_digest ON runs BEGIN SELECT RAISE(ABORT,'IMMUTABLE_SCOPE'); END;
 CREATE TRIGGER immutable_audit_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT,'IMMUTABLE_AUDIT'); END;
@@ -109,7 +109,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
     if (String(r.dev) !== identity[1] || String(r.ino) !== identity[2] ||
         String(d.dev) !== identity[3] || String(d.ino) !== identity[4]) fail('IDENTITY_MISMATCH');
     const row = get('SELECT * FROM identity WHERE singleton=1');
-    if (!row || row.version !== 1 || row.root !== identity[0] || row.root_dev !== identity[1] ||
+    if (!row || row.version !== 2 || row.root !== identity[0] || row.root_dev !== identity[1] ||
         row.root_ino !== identity[2] || row.db_dev !== identity[3] || row.db_ino !== identity[4] ||
         typeof row.generation !== 'string') fail('IDENTITY_MISMATCH');
   }
@@ -119,7 +119,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
       db.exec('PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;');
       try {
         db.exec(SCHEMA);
-        run('INSERT INTO identity VALUES (1,1,?,?,?,?,?,?)', ...identity, randomUUID());
+        run('INSERT INTO identity VALUES (1,2,?,?,?,?,?,?)', ...identity, randomUUID());
         db.exec('COMMIT');
       } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
     } else {
@@ -161,18 +161,42 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
   }
   function setRun(runId: string, state: RunState) { run('UPDATE runs SET state=? WHERE run_id=?', state, runId); }
 
-  function retireInternal(runId: string, actorId: string, a: Row, r: Row | undefined, at: number) {
-    if (r ? r.state !== 'reserved' || a.state !== 'reserved' : a.state !== 'queued' && a.state !== 'reserved') fail('NOT_RETIRABLE');
-    if (!r && a.state === 'reserved') fail('RESERVATION_REQUIRED');
+  function retireInternal(runId: string, actorId: string, p: Row, a: Row | undefined, r: Row | undefined,
+    at: number, reason: 'revoked' | 'expired' | 'cancelled' | 'reservation-recovered') {
+    const row = owned(runId, actorId);
+    if (p.run_id !== runId || p.actor_id !== actorId || p.scope_digest !== row.scope_digest ||
+        p.retirement_digest !== row.retirement_digest) fail('INVALID_APPROVAL');
+    if (!a) {
+      if (row.state !== 'approved' || p.used !== 0 || r) fail('NOT_RETIRABLE');
+    } else {
+      if (p.used !== 1 || a.approval_id !== p.approval_id || a.run_id !== runId ||
+          (r ? row.state !== 'reserved' || r.state !== 'reserved' || r.host_slot !== 1 ||
+            r.admission_id !== a.admission_id || a.state !== 'reserved'
+            : row.state !== 'queued' || a.state !== 'queued')) fail('NOT_RETIRABLE');
+    }
     const record = { generation: get('SELECT generation FROM identity WHERE singleton=1')!.generation, runId, actorId,
-      admissionId: a.admission_id, reservationId: r?.reservation_id ?? null, scopeDigest: owned(runId, actorId).scope_digest, at, nonce: randomUUID() };
+      approvalId: p.approval_id, predecessorRetirementDigest: p.retirement_digest, reason,
+      admissionId: a?.admission_id ?? null, reservationId: r?.reservation_id ?? null,
+      scopeDigest: row.scope_digest, at, nonce: randomUUID() };
     const recordJson = canonical(record), retirementDigest = sha(recordJson);
-    run('INSERT INTO retirements VALUES(?,?,?,?,?)', retirementDigest, runId, a.admission_id, r?.reservation_id ?? null, recordJson);
+    run('INSERT INTO retirements VALUES(?,?,?,?,?,?)', retirementDigest, runId, p.approval_id, a?.admission_id ?? null, r?.reservation_id ?? null, recordJson);
     if (r) run("UPDATE reservations SET state='retired',host_slot=NULL WHERE reservation_id=? AND state='reserved'", r.reservation_id);
-    run("UPDATE admissions SET state='retired' WHERE admission_id=?", a.admission_id);
+    if (a) run("UPDATE admissions SET state='retired' WHERE admission_id=?", a.admission_id);
+    run('UPDATE approvals SET used=1 WHERE approval_id=?', p.approval_id);
     run("UPDATE runs SET state='retired',retirement_digest=? WHERE run_id=?", retirementDigest, runId);
-    audit('retired', runId, { admissionId: a.admission_id, reservationId: r?.reservation_id ?? null, retirementDigest, actorId }, at);
+    audit('retired', runId, { approvalId: p.approval_id, admissionId: a?.admission_id ?? null,
+      reservationId: r?.reservation_id ?? null, retirementDigest, actorId, reason }, at);
     return { retirementDigest };
+  }
+
+  function retireApproval(runId: string, actorId: string, approvalId: string, reason: 'revoked' | 'expired') {
+    const at = now();
+    owned(runId, actorId);
+    const p = get('SELECT * FROM approvals WHERE approval_id=? AND run_id=? AND actor_id=?', approvalId, runId, actorId) ?? fail('INVALID_APPROVAL');
+    if (reason === 'expired' && at < Number(p.expires_at)) fail('NOT_EXPIRED');
+    const a = get('SELECT * FROM admissions WHERE approval_id=?', approvalId);
+    const r = a ? get('SELECT * FROM reservations WHERE admission_id=?', a.admission_id) : undefined;
+    return retireInternal(runId, actorId, p, a, r, at, reason);
   }
 
   return {
@@ -220,8 +244,8 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
           // Returning the existing identity never changes its state or grants another dispatch.
           return { admissionId: String(previous.admission_id), jobId: String(previous.job_id) };
         }
-        const p = get('SELECT * FROM approvals WHERE approval_id=? AND run_id=? AND actor_id=?', approvalId, runId, actorId);
-        if (!p || p.used !== 0 || row.state !== 'approved' || p.scope_digest !== row.scope_digest ||
+        const p = get('SELECT * FROM approvals WHERE approval_id=? AND run_id=? AND actor_id=?', approvalId, runId, actorId) ?? fail('INVALID_APPROVAL');
+        if (p.used !== 0 || row.state !== 'approved' || p.scope_digest !== row.scope_digest ||
             p.retirement_digest !== row.retirement_digest) fail('INVALID_APPROVAL');
         if (Number(p.expires_at) <= at) fail('EXPIRED');
         const admissionId = randomUUID(), jobId = randomUUID();
@@ -276,6 +300,16 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
         audit('finished', runId, { reservationId, outcome }, at);
       });
     },
+    revokeApproval(input: { runId: string; actorId: string; approvalId: string }) {
+      keys(input, ['runId', 'actorId', 'approvalId']);
+      const runId = id(input.runId), actorId = id(input.actorId), approvalId = id(input.approvalId);
+      return transaction(() => retireApproval(runId, actorId, approvalId, 'revoked'));
+    },
+    expireApproval(input: { runId: string; actorId: string; approvalId: string }) {
+      keys(input, ['runId', 'actorId', 'approvalId']);
+      const runId = id(input.runId), actorId = id(input.actorId), approvalId = id(input.approvalId);
+      return transaction(() => retireApproval(runId, actorId, approvalId, 'expired'));
+    },
     retire(input: { runId: string; actorId: string; admissionId: string }) {
       keys(input, ['runId', 'actorId', 'admissionId']);
       const runId = id(input.runId), actorId = id(input.actorId), admissionId = id(input.admissionId);
@@ -283,7 +317,8 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
         const at = now(); owned(runId, actorId);
         const a = admission(runId, admissionId);
         if (a.state !== 'queued') fail('NOT_RETIRABLE');
-        return retireInternal(runId, actorId, a, undefined, at);
+        const p = get('SELECT * FROM approvals WHERE approval_id=?', a.approval_id) ?? fail('INVALID_APPROVAL');
+        return retireInternal(runId, actorId, p, a, undefined, at, 'cancelled');
       });
     },
     recoverReservation(input: { runId: string; actorId: string; reservationId: string }) {
@@ -293,7 +328,8 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
         const at = now(); owned(runId, actorId);
         const r = reservation(runId, reservationId);
         const a = admission(runId, String(r.admission_id));
-        return retireInternal(runId, actorId, a, r, at);
+        const p = get('SELECT * FROM approvals WHERE approval_id=?', a.approval_id) ?? fail('INVALID_APPROVAL');
+        return retireInternal(runId, actorId, p, a, r, at, 'reservation-recovered');
       });
     },
     getRun(runId: string, actorId: string) {
