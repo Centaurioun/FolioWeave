@@ -560,9 +560,9 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
         const startMs = performance.now();
         const deadlineAt = startMs + timeoutMs;
 
+        options?.beforeSpawn?.(input);
         const closePromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveClose, rejectClose) => {
           try {
-            options?.beforeSpawn?.(input);
             child = spawnFn(verifiedExecutable, osascriptArgs, {
               shell: false,
               stdio: ['ignore', 'pipe', 'pipe'],
