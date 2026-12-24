@@ -75,8 +75,10 @@ test('production run identity is mandatory and unique', t => {
   try {
     assert.throws(() => store.createRun({ actorId, scope: { projectId: 'synthetic' } }));
     const scope = { productionRunId: randomUUID(), projectId: 'synthetic' };
-    store.createRun({ actorId, scope });
-    assert.throws(() => store.createRun({ actorId, scope }));
+    const run = store.createRun({ actorId, scope });
+    assert.deepEqual(store.createRun({ actorId, scope }), run);
+    assert.throws(() => store.createRun({ actorId: 'other', scope }));
+    assert.throws(() => store.createRun({ actorId, scope: { ...scope, projectId: 'different' } }));
   } finally { store.close(); }
 });
 
@@ -121,7 +123,7 @@ test('competing processes cannot reserve twice or dispatch twice', async t => {
   const reservations = await race(dir, [{ action: 'reserve', args }, { action: 'reserve', args }]);
   assert.equal(reservations.filter(r => r.ok).length, 1, JSON.stringify(reservations));
   const reservationId = reservations.find(r => r.ok)!.result!.reservationId;
-  const dispatch = { runId: run.runId, reservationId };
+  const dispatch = { runId: run.runId, reservationId, jobId: run.jobId };
   const results = await race(dir, [{ action: 'beginDispatch', args: dispatch }, { action: 'beginDispatch', args: dispatch }]);
   assert.equal(results.filter(r => r.ok).length, 1, JSON.stringify(results));
 });
@@ -150,7 +152,7 @@ for (const phase of ['reservation', 'intent'] as const) {
     const reservationId = reservation.result!.reservationId;
     await killAtBarrier(c.proc);
     if (phase === 'intent') {
-      const d = child(dir, 'beginDispatch', { runId: run.runId, reservationId });
+      const d = child(dir, 'beginDispatch', { runId: run.runId, reservationId, jobId: run.jobId });
       await d.ready;
       d.go();
       assert.equal((await d.result).ok, true);
@@ -159,7 +161,7 @@ for (const phase of ['reservation', 'intent'] as const) {
     const reopened = openExecutionAuthority({ dataRoot: dir });
     try {
       assert.throws(() => reopened.reserve({ runId: run.runId, actorId, admissionId: run.admissionId }));
-      if (phase === 'intent') assert.throws(() => reopened.beginDispatch({ runId: run.runId, reservationId }));
+      if (phase === 'intent') assert.throws(() => reopened.beginDispatch({ runId: run.runId, reservationId, hostBinding: { jobId: run.jobId, hostLockId: 'synthetic-lock', runDir: '/tmp/r59-synthetic-run' } }));
       if (phase === 'intent') {
         assert.throws(() => reopened.recoverReservation({ runId: run.runId, actorId, reservationId }), /NOT_RETIRABLE/);
         assert.equal(reopened.getRun(run.runId, actorId).state, 'dispatching');
@@ -167,7 +169,7 @@ for (const phase of ['reservation', 'intent'] as const) {
       }
       const recovery = reopened.recoverReservation({ runId: run.runId, actorId, reservationId });
       assert.ok(recovery.retirementDigest);
-      assert.throws(() => reopened.beginDispatch({ runId: run.runId, reservationId }));
+      assert.throws(() => reopened.beginDispatch({ runId: run.runId, reservationId, hostBinding: { jobId: run.jobId, hostLockId: 'synthetic-lock', runDir: '/tmp/r59-synthetic-run' } }));
     } finally { reopened.close(); }
   });
 }

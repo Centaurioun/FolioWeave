@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.js';
 
 type Store = ReturnType<typeof openExecutionAuthority>;
+const hostBinding = (jobId: string) => ({ jobId, hostLockId: 'synthetic-lock', runDir: '/tmp/r59-synthetic-run' });
 const actorId = 'synthetic-actor';
 function setup(t: test.TestContext) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'fw-lifecycle-')));
@@ -71,14 +72,14 @@ test('reserved work can be retired before intent and stale dispatch is refused',
   const run = approved(store), a = admit(store, run);
   const r = store.reserve({ ...runIdentity(run), admissionId: a.admissionId });
   const retirement = store.recoverReservation({ ...runIdentity(run), ...r });
-  assert.throws(() => store.beginDispatch({ runId: run.runId, ...r }), /STALE_RESERVATION/);
+  assert.throws(() => store.beginDispatch({ runId: run.runId, ...r, hostBinding: hostBinding(a.jobId) }), /STALE_RESERVATION/);
   const p = store.issueApproval({ ...runIdentity(run), expiresAt: 3000, ...retirement });
   const successor = admit(store, { ...run, ...p }, 'key-2');
   const next = store.reserve({ ...runIdentity(run), admissionId: successor.admissionId });
-  store.beginDispatch({ runId: run.runId, ...next });
+  store.beginDispatch({ runId: run.runId, ...next, hostBinding: hostBinding(successor.jobId) });
   assert.throws(() => store.recoverReservation({ ...runIdentity(run), ...next }), /NOT_RETIRABLE/);
   assert.throws(() => store.revokeApproval({ ...runIdentity(run), ...p }), /NOT_RETIRABLE/);
-  assert.throws(() => store.beginDispatch({ runId: run.runId, ...next }), /STALE_RESERVATION/);
+  assert.throws(() => store.beginDispatch({ runId: run.runId, ...next, hostBinding: hostBinding(successor.jobId) }), /STALE_RESERVATION/);
 });
 
 test('expiry at reserved boundary prevents dispatch and allows explicit retirement', t => {
@@ -86,9 +87,9 @@ test('expiry at reserved boundary prevents dispatch and allows explicit retireme
   const run = approved(store), a = admit(store, run);
   const r = store.reserve({ ...runIdentity(run), admissionId: a.admissionId });
   advance();
-  assert.throws(() => store.beginDispatch({ runId: run.runId, ...r }), /EXPIRED/);
+  assert.throws(() => store.beginDispatch({ runId: run.runId, ...r, hostBinding: hostBinding(a.jobId) }), /EXPIRED/);
   store.expireApproval({ ...runIdentity(run), approvalId: run.approvalId });
-  assert.throws(() => store.beginDispatch({ runId: run.runId, ...r }), /STALE_RESERVATION/);
+  assert.throws(() => store.beginDispatch({ runId: run.runId, ...r, hostBinding: hostBinding(a.jobId) }), /STALE_RESERVATION/);
 });
 
 test('actor mismatch cannot revoke, expire, recover, or inspect authority', t => {
@@ -108,7 +109,7 @@ test('unknown after dispatch retains host slot and cannot be recovered or retire
   const { store } = setup(t);
   const run = approved(store), a = admit(store, run);
   const r = store.reserve({ ...runIdentity(run), admissionId: a.admissionId });
-  store.beginDispatch({ runId: run.runId, ...r });
+  store.beginDispatch({ runId: run.runId, ...r, hostBinding: hostBinding(a.jobId) });
   store.finish({ runId: run.runId, ...r, outcome: 'unknown' });
   assert.equal(store.getRun(run.runId, actorId).state, 'unknown');
   assert.throws(() => store.recoverReservation({ ...runIdentity(run), ...r }), /NOT_RETIRABLE/);

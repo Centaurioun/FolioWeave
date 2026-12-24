@@ -236,6 +236,11 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
       const scopeDigest = sha(scopeJson), runId = randomUUID();
       return transaction(() => {
         const at = now();
+        const existing = get('SELECT * FROM runs WHERE production_run_id=?', productionRunId);
+        if (existing) {
+          if (existing.actor_id !== actorId || existing.scope_digest !== scopeDigest) fail('PRODUCTION_RUN_CONFLICT');
+          return { runId: String(existing.run_id), scopeDigest };
+        }
         run('INSERT INTO runs VALUES(?,?,?,?,?,?,NULL)', runId, productionRunId, actorId, scopeJson, scopeDigest, 'created');
         audit('run-created', runId, { actorId, scopeDigest }, at);
         return { runId, scopeDigest };

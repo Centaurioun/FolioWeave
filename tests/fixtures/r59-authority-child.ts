@@ -13,7 +13,8 @@ process.once('message', () => {
       ? store.reserve(input.args as Parameters<typeof store.reserve>[0])
       : input.action === 'retire'
         ? store.retire(input.args as Parameters<typeof store.retire>[0])
-        : store.beginDispatch(input.args as Parameters<typeof store.beginDispatch>[0]);
+        : store.beginDispatch({ runId: input.args.runId!, reservationId: input.args.reservationId!,
+            hostBinding: { jobId: input.args.jobId!, hostLockId: 'synthetic-lock', runDir: '/tmp/r59-synthetic-run' } });
     process.send?.({ type: 'result', ok: true, result });
   } catch (error) {
     process.send?.({ type: 'result', ok: false, error: String(error) });

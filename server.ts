@@ -1434,7 +1434,6 @@ export async function createAppServer(options: AppServerOptions = {}) {
   // The HTTP request names application objects only. All hashes, paths, actor
   // identities and native approval material are resolved by the server.
   const executionDescriptorSchema = z.strictObject({
-    productionRunId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
     compositionId: z.string().min(1).max(200),
     fileId: z.string().min(1).max(200),
     planId: z.string().min(1).max(200),
@@ -1444,12 +1443,18 @@ export async function createAppServer(options: AppServerOptions = {}) {
     overflowLayoutJson: z.string().max(800_000).optional(),
   });
   async function resolveExecutionDescriptor(value: unknown) {
-    const descriptor = executionDescriptorSchema.parse(value);
+    const parsed = executionDescriptorSchema.parse(value);
+    // The server derives the stable production identity; callers cannot mint
+    // another run for the same composition, source article and target story.
+    const productionRunId = 'r59-' + crypto.createHash('sha256').update(canonicalJson([
+      parsed.compositionId, parsed.operation.sourceArticleId ?? null, parsed.operation.target.storyId ?? null,
+    ])).digest('hex');
+    const descriptor = parsed;
     const operation = { ...descriptor.operation, requiresApproval: true };
     if (operation.operation !== 'replace_story_content' || !operation.target.storyId) {
       throw new Error('EXECUTION_AUTHORITY_UNSUPPORTED_OPERATION');
     }
-    const native = await resolveNativePublishingScope(descriptor.compositionId, operation, descriptor.productionRunId);
+    const native = await resolveNativePublishingScope(descriptor.compositionId, operation, productionRunId);
     let overflowLayout: ReturnType<typeof validateOverflowLayoutBinding>['layout'] | undefined;
     if (native.nativeProducer === 'overflow-safe-v1') {
       const binding = native.nativeComposition.producerBinding;
@@ -1490,14 +1495,14 @@ export async function createAppServer(options: AppServerOptions = {}) {
       new Set(snapshot?.archetypes.map(a => a.archetypeId) ?? []), new Set());
     validateStoryTarget({ ...operation, requiresApproval: false }, semanticContext);
     // Persist only JSON data; the same projection is recomputed before dispatch.
-    return { descriptor, scope, operation, native, semanticContext, sourceArtifact, overflowLayout };
+    return { descriptor, productionRunId, scope, operation, native, semanticContext, sourceArtifact, overflowLayout };
   }
   const executionAuthorityRoot = path.resolve(options.executionAuthorityRoot ?? path.join(dataRoot, 'execution-authority-v1'));
   function executionProjection(resolved: Awaited<ReturnType<typeof resolveExecutionDescriptor>>) {
     const root = realpathSync(executionAuthorityRoot);
     const stat = statSync(root, { bigint: true });
     const workspaceIdentity = crypto.createHash('sha256').update(JSON.stringify([root, String(stat.dev), String(stat.ino)])).digest('hex');
-    return { productionRunId: resolved.descriptor.productionRunId, workspaceIdentity,
+    return { productionRunId: resolved.productionRunId, workspaceIdentity,
       descriptor: resolved.descriptor, approvalScope: resolved.scope };
   }
   registerExecutionAuthorityRoutes(app, {
@@ -1536,7 +1541,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
             materializeExecutionInput(workspaceRoot, docx, native.nativeSourceDocxSha256, 'docx'),
             materializeExecutionInput(workspaceRoot, composed, native.nativeComposedIdmlSha256, 'idml'),
           ]);
-          const outputScope = path.join(workspaceRoot, '.local', 'artifacts', 'publishing', descriptor.productionRunId);
+          const outputScope = path.join(workspaceRoot, '.local', 'artifacts', 'publishing', resolved.productionRunId);
           const nativeAuthorityContract = {
             contractId: NATIVE_AUTHORITY_CONTRACT_ID,
             contractVersion: NATIVE_AUTHORITY_CONTRACT_VERSION,
@@ -1564,7 +1569,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
             expectedVersion: descriptor.expectedVersion, planVersion: descriptor.expectedVersion, outputScope,
             nativePublishScope: { producer: native.nativeProducer, nativeAuthorityContract,
               compositionId: native.nativeCompositionId, sourceDocxSha256: native.nativeSourceDocxSha256,
-              composedIdmlSha256: native.nativeComposedIdmlSha256, runId: descriptor.productionRunId,
+              composedIdmlSha256: native.nativeComposedIdmlSha256, runId: resolved.productionRunId,
               ...(native.nativeProducerBindingSha256 ? { producerBindingSha256: native.nativeProducerBindingSha256 } : {}),
               pdfExportPreset: native.nativePdfExportPreset },
             state: 'job_admitted' as const,
@@ -1577,7 +1582,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
             ...(overflowLayout ? { overflowLayout } : {}),
             approval, admissionClaim,
             options: {
-              runId: descriptor.productionRunId, workspaceRoot, pdfExportPreset: native.nativePdfExportPreset,
+              runId: resolved.productionRunId, workspaceRoot, pdfExportPreset: native.nativePdfExportPreset,
               admissionClaimVerifier: (claim) => {
                 if (canonicalJson(claim) !== claimJson) throw new Error('EXECUTION_AUTHORITY_CLAIM_MISMATCH');
               },

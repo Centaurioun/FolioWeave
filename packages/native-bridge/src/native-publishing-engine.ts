@@ -55,6 +55,7 @@ import {
 } from './composed-idml-verification.ts';
 import {
   acquireDurableHostLock,
+  COORDINATED_HOST_LOCK_PATH,
   resolveMachineWideLockFilePath,
   validateHostIdentity,
   withDurableHostLock,
@@ -89,9 +90,6 @@ import {
   type NativeDocxPlacementReceipt,
 } from './story-placement-service.ts';
 
-// A fixed OS location keeps coordinated workers in one lease domain even when
-// their TMPDIR environments differ. Legacy lock locations remain unchanged.
-const COORDINATED_HOST_LOCK_FILE = '/tmp/folioweave-host-lock/native-indesign-host.lock';
 
 export interface AdmissionClaimBinding {
   readonly claimId: string;
@@ -712,7 +710,7 @@ async function rollbackCreatedClaims(
 }
 
 async function claimDurableNativeInvocation(jobId: string, operationId: string, requestDigest: string, coordinated = false): Promise<void> {
-  const lockDirectoryPath = path.dirname(coordinated ? COORDINATED_HOST_LOCK_FILE : resolveMachineWideLockFilePath());
+  const lockDirectoryPath = path.dirname(coordinated ? COORDINATED_HOST_LOCK_PATH : resolveMachineWideLockFilePath());
   await assertNoSymlinkAncestors(lockDirectoryPath, 'NATIVE_JOB_CLAIM_STORE_UNSAFE');
   await mkdir(lockDirectoryPath, { recursive: true, mode: 0o700 });
   await assertPrivateNonSymlinkDirectory(lockDirectoryPath, 'NATIVE_JOB_CLAIM_STORE_UNSAFE');
@@ -2175,7 +2173,7 @@ async function executeNativePublishingPipelineInternal(
     {
       ...request.options?.durableLockOptions,
       workspaceRoot,
-      lockFilePath: commitDispatchIntent ? COORDINATED_HOST_LOCK_FILE : resolveMachineWideLockFilePath(),
+      lockFilePath: commitDispatchIntent ? COORDINATED_HOST_LOCK_PATH : resolveMachineWideLockFilePath(),
     },
   );
 }

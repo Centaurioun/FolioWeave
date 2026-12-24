@@ -78,10 +78,10 @@ async function syntheticOverflowLayout(input: {
   const activeFrames = report.textFrames.filter(frame => frame.parentStoryId === storyId && frame.isVisible && frame.spreadType === 'document-spread');
   if (activeFrames.length !== 1) throw new Error('Expected one synthetic source frame');
   const initialFrame = activeFrames[0]!;
-  if (!initialFrame.bounds || !initialFrame.pageId || !initialFrame.spreadId) throw new CompositionRefusalError('OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE');
+  if (!initialFrame.bounds || !initialFrame.pageId || !initialFrame.spreadId) throw new Error('OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE');
   const spread = report.spreads.find((candidate) => candidate.spreadId === initialFrame.spreadId);
   const page = spread?.pages.find((candidate) => candidate.pageId === initialFrame.pageId);
-  if (!page?.rawBounds) throw new CompositionRefusalError('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
+  if (!page?.rawBounds) throw new Error('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
   const frameWidthPt = Number((initialFrame.bounds.right - initialFrame.bounds.left).toFixed(4));
   const frameHeightPt = Number((initialFrame.bounds.bottom - initialFrame.bounds.top).toFixed(4));
   const pageWidthPt = Number((page.rawBounds.right - page.rawBounds.left).toFixed(4));
@@ -111,7 +111,7 @@ async function initializeAuthority(root: string) {
 }
 
 async function exerciseAuthority(baseUrl: string, cookie: string, scopeRequest: {
-  productionRunId: string; compositionId: string; fileId: string; planId: string;
+  compositionId: string; fileId: string; planId: string;
   expectedVersion: number; operation: unknown; overflowLayoutJson?: string;
 }) {
   const headers = { Origin: baseUrl, Cookie: cookie, 'Content-Type': 'application/json' };
@@ -127,14 +127,18 @@ async function exerciseAuthority(baseUrl: string, cookie: string, scopeRequest: 
   assert.equal(created.status, 200, await created.clone().text());
   const run = await created.json() as { runId: string; scopeDigest: string };
   assert.match(run.scopeDigest, /^[a-f0-9]{64}$/);
+  const createReplay = await post('create-run', { scopeRequest });
+  assert.equal(createReplay.status, 200);
+  assert.deepEqual(await createReplay.json(), run);
   const status = await post('status', { runId: run.runId });
   assert.equal(status.status, 200);
-  const saved = await status.json() as { scope: { descriptor: typeof scopeRequest; approvalScope: Record<string, unknown> } };
+  const saved = await status.json() as { scope: { productionRunId: string; descriptor: typeof scopeRequest; approvalScope: Record<string, unknown> } };
+  assert.match(saved.scope.productionRunId, /^r59-[a-f0-9]{64}$/);
   assert.deepEqual(saved.scope.descriptor, scopeRequest);
   const approved = await post('issue-approval', { runId: run.runId, expiresInSeconds: 600 });
   assert.equal(approved.status, 200, await approved.clone().text());
   const { approvalId } = await approved.json() as { approvalId: string };
-  const admissionRequest = { runId: run.runId, approvalId, idempotencyKey: scopeRequest.productionRunId };
+  const admissionRequest = { runId: run.runId, approvalId, idempotencyKey: 'synthetic-admission-key' };
   const admitted = await post('admit', admissionRequest);
   assert.equal(admitted.status, 200, await admitted.clone().text());
   const admission = await admitted.json() as { admissionId: string; jobId: string };
@@ -360,13 +364,13 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   assert.equal(legacy.status, 409);
   assert.equal((await legacy.json() as { error: string }).error, 'EXECUTION_AUTHORITY_REQUIRED');
   const { saved: authoritySaved, post } = await exerciseAuthority(reopenedServer.baseUrl, cookie, {
-    productionRunId: 'native-authority-integration-run-1', compositionId: body.composition.compositionId,
+    compositionId: body.composition.compositionId,
     fileId: importedLayout.file.fileId, planId: plan.planId, expectedVersion: plan.version, operation,
   });
   assert.equal(authoritySaved.scope.approvalScope.nativeSourceDocxSha256, imported[0]!.file.sha256);
   assert.equal(authoritySaved.scope.approvalScope.nativeComposedIdmlSha256, body.composition.derivativeSha256);
   const wrongComposition = await post('create-run', { scopeRequest: {
-    productionRunId: 'native-authority-forged-run', compositionId: singleBody.composition.compositionId,
+    compositionId: singleBody.composition.compositionId,
     fileId: importedLayout.file.fileId, planId: plan.planId, expectedVersion: plan.version,
     operation: { ...operation, operationId: 'native-issuance-forged-operation', sourceArticleId: 'missing-article' },
   } });
@@ -590,7 +594,7 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
     planVersion: plan.version, docx: pair.docxBuffer, articleId: docx.article.articleId, sourceFileId: docx.file.fileId,
   });
   assert.equal(createHash('sha256').update(overflowLayoutJson).digest('hex'), body.composition.producerBinding.overflowLayoutSha256);
-  const scopeRequest = { productionRunId: 'r37-overflow-native-binding-run-1',
+  const scopeRequest = {
     compositionId: body.composition.compositionId, fileId: layout.file.fileId, planId: plan.planId,
     expectedVersion: plan.version, operation, overflowLayoutJson };
   const { saved: authoritySaved, post: authorityPost, run } = await exerciseAuthority(target.baseUrl, cookie, scopeRequest);

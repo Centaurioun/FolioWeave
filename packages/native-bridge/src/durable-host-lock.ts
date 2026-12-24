@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DEFAULT_INDESIGN_APP_NAME } from './appleevent-runner.ts';
 
+/** Fixed lease domain for coordinated execution, independent of TMPDIR and legacy overrides. */
+export const COORDINATED_HOST_LOCK_PATH = '/tmp/folioweave-host-lock/native-indesign-host.lock' as const;
+
 export type ReservationState =
   | 'unreserved'
   | 'reserved'

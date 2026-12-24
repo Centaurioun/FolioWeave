@@ -46,12 +46,12 @@ for (const event of ['dispatch-intent', 'retired', 'finished'] as const) {
     const store = openExecutionAuthority({ dataRoot: dir, initialize: true });
     try {
       const r = prepare(store);
-      if (event === 'finished') store.beginDispatch({ runId: r.runId, reservationId: r.reservationId });
+      if (event === 'finished') store.beginDispatch({ runId: r.runId, reservationId: r.reservationId, hostBinding: { jobId: r.jobId, hostLockId: 'synthetic-lock', runDir: '/tmp/r59-synthetic-run' } });
       const before = inspect(dir, r.runId);
       trigger(dir, `CREATE TRIGGER inject_fault BEFORE INSERT ON audit WHEN NEW.event='${event}'
         BEGIN SELECT RAISE(ABORT,'SYNTHETIC_AUDIT_FAILURE'); END;`);
       const transition = () => {
-        if (event === 'dispatch-intent') store.beginDispatch({ runId: r.runId, reservationId: r.reservationId });
+        if (event === 'dispatch-intent') store.beginDispatch({ runId: r.runId, reservationId: r.reservationId, hostBinding: { jobId: r.jobId, hostLockId: 'synthetic-lock', runDir: '/tmp/r59-synthetic-run' } });
         else if (event === 'retired') store.recoverReservation({ runId: r.runId, actorId, reservationId: r.reservationId });
         else store.finish({ runId: r.runId, reservationId: r.reservationId, outcome: 'succeeded' });
       };
@@ -99,7 +99,7 @@ test('killed uncommitted SQLite writer leaves no transition or audit and reserva
     assert.equal(reopened.getRun(r.runId, actorId).state, 'reserved');
     const recovery = reopened.recoverReservation({ runId: r.runId, actorId, reservationId: r.reservationId });
     assert.ok(recovery.retirementDigest);
-    assert.throws(() => reopened.beginDispatch({ runId: r.runId, reservationId: r.reservationId }), /STALE_RESERVATION/);
+    assert.throws(() => reopened.beginDispatch({ runId: r.runId, reservationId: r.reservationId, hostBinding: { jobId: r.jobId, hostLockId: 'synthetic-lock', runDir: '/tmp/r59-synthetic-run' } }), /STALE_RESERVATION/);
     assert.deepEqual(reopened.admit(r.input), { admissionId: r.admissionId, jobId: r.jobId });
     assert.equal(reopened.getRun(r.runId, actorId).state, 'retired');
   } finally { reopened.close(); }
