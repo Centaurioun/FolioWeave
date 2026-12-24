@@ -261,6 +261,7 @@ async function setupCliQualificationHarness(t: test.TestContext) {
       operationId: operation.operationId,
       operation: 'native-publish',
       sourceDocxSha256: docxSha256,
+      sourceIdmlSha256: job.sourceSha256,
       templateInddSha256: null,
       documentFingerprint: report.documentFingerprint,
       targetStoryId: activeStory.storyId,

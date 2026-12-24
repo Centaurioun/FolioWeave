@@ -28,11 +28,18 @@ Baseline: `0c5624b855f2c866f77471b10d7b5906c4a083d7` (`42715f2e7d9f39ece913d51f2
 
 ## Cycle 3 — authenticated issuance and exact binding
 
-Pending.
+Critic: `/root/r29_cycle3_critic` (GPT-6 Luna Medium), independent of Builder. The initial candidate was commit `1c59679882822a55c20e1e8466ddbf7887c52e0c` (tree `f874526075581a25c4a9137b228d558e11fca8a4`).
+
+- Initial disposition: **needs revision**.
+- Findings: the local approval did not bind composition/DOCX/composed-IDML before consume; `sourceIdmlSha256` was optional; no production authenticated issuance/admission integration test existed; operation and source scope needed explicit checks; run/preset needed to be scoped.
+- Builder remediation in current worktree: added native scope fields to persisted approval and strict validation; verifies selected complete composition, article, source IDML and derivative bytes; binds native scope into the admission request digest and checks it before approval consumption; requires and signs base source IDML SHA-256; validates returned consumed approval and claim against operation, project, document, plan, composition, source hashes, run ID and preset; adds authenticated production-route synthetic integration coverage for issuance, signature, replay, changed-composition conflict and secret non-disclosure; updates synthetic admission fixtures for the required source/composed identities.
+- Focused verification after remediation: `bun test tests/issue-composition-server.test.ts tests/native-approval-key.test.ts tests/r13-native-multipage-qualification.test.ts` — 27 passed; `bun run lint` — passed; `git diff --check` — passed. An earlier replay assertion mismatch was corrected. The initial full canonical run then exposed an assertion-order regression for an un-admitted HMAC-only approval; signature validation now conditionally compares the base IDML hash when a claim exists, while the later mandatory claim gate remains in force. The native publishing E2E file then passed 15/15.
+- Independent re-review: `/root/r29_cycle3_remediation_critic` (GPT-6 Luna Medium) reviewed commit `1c59679882822a55c20e1e8466ddbf7887c52e0c` plus its nine-file tracked diff. Disposition: **no blocking code defect found**. The reviewer confirmed exact composition and source binding before consume, mandatory base IDML hash, replay digest binding and production-path issuance coverage. It identified native-scope concurrency and fault-injection as remaining coverage for Cycle 4. The Builder added real-store concurrent admission and interrupted-consumption/reconciliation coverage in `tests/fw-approval-consumption-runtime.test.ts`.
+- Verification after the test and assertion-order fixes: `bun run test` — 950 passed / 0 failed; focused runtime/issuance tests — 8 passed; `bun run lint` — passed; `git diff --check` — passed. No native operations were performed.
 
 ## Cycle 4 — replay, concurrency and failure atomicity
 
-Pending.
+Current candidate will be pinned after Cycle 3 remediation and native-scope concurrency/failure-recovery coverage. Review requested from a separate GPT-6 Luna Medium Critic for request-digest replay, concurrent admission, consumed-approval recovery, failure atomicity, journal identity and idempotent retry. No live credentials or native operation are in scope.
 
 ## Cycle 5 — end-to-end integration and security regressions
 

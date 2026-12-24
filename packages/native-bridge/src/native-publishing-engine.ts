@@ -259,7 +259,7 @@ export interface NativePublishingApproval {
   readonly operationId: string;
   readonly operation: string;
   readonly sourceDocxSha256: string;
-  readonly sourceIdmlSha256?: string;
+  readonly sourceIdmlSha256: string;
   readonly templateInddSha256: string | null;
   readonly composedIdmlSha256?: string | null;
   readonly documentFingerprint: string;
@@ -324,7 +324,8 @@ function verifyNativePublishingApproval(
     approval.operationId !== request.approvedOperationId ||
     approval.operation !== 'native-publish' ||
     approval.sourceDocxSha256 !== sourceDocxSha256 ||
-    (approval.sourceIdmlSha256 !== undefined && approval.sourceIdmlSha256 !== request.admissionClaim?.sourceSha256) ||
+    !/^[a-f0-9]{64}$/i.test(approval.sourceIdmlSha256) ||
+    (request.admissionClaim !== undefined && approval.sourceIdmlSha256 !== request.admissionClaim.sourceSha256) ||
     approval.templateInddSha256 !== templateInddSha256 ||
     (approval.composedIdmlSha256 ?? null) !== composedIdmlSha256 ||
     approval.documentFingerprint !== fingerprint ||

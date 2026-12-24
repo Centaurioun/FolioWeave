@@ -221,11 +221,33 @@ async function createRuntimeHarness(t: test.TestContext, initialNowMs = Date.par
     plan: VersionedIssuePlan = confirmedPlan,
     ttlMs = 300_000,
     actorId = paired.identity.actorId,
+    nativePublishScope?: {
+      compositionId: string;
+      sourceDocxSha256: string;
+      composedIdmlSha256: string;
+      runId: string;
+      pdfExportPreset: string;
+    },
+    idempotencyKey = 'idem-runtime-01',
   ) => {
-    const built = makeScopeAndDigests(op, plan);
+    const base = makeScopeAndDigests(op, plan, sourceArtifact.artifactId, idempotencyKey);
+    const built = nativePublishScope
+      ? {
+          ...base,
+          scope: {
+            ...base.scope,
+            capabilities: [...base.scope.capabilities, 'native-publish'],
+            nativePublish: true,
+            nativeCompositionId: nativePublishScope.compositionId,
+            nativeSourceDocxSha256: nativePublishScope.sourceDocxSha256,
+            nativeComposedIdmlSha256: nativePublishScope.composedIdmlSha256,
+            nativeRunId: nativePublishScope.runId,
+            nativePdfExportPreset: nativePublishScope.pdfExportPreset,
+          },
+        }
+      : base;
     const approval = await approvalStore.create(built.scope, actorId, new Date(now() + ttlMs).toISOString());
-    const requestDigest = sha256Utf8NfcJson(
-      buildAdmissionRequestDigestPayload({
+    const requestPayload = buildAdmissionRequestDigestPayload({
         projectId: project.projectId,
         mode: 'mutate',
         documentId: file.fileId,
@@ -236,9 +258,11 @@ async function createRuntimeHarness(t: test.TestContext, initialNowMs = Date.par
         operationDigest: built.operationDigest,
         resolvedTargetDigest: built.resolvedTargetDigest,
         approvalId: approval.approvalId,
-      }),
-    );
-    const computeBindingDigest = (idemKey: string) =>
+      });
+    const requestDigest = sha256Utf8NfcJson(nativePublishScope
+      ? { admission: requestPayload, nativePublishScope }
+      : requestPayload);
+    const computeBindingDigest = (idemKey = idempotencyKey) =>
       sha256Utf8NfcJson(
         buildAdmissionBindingDigestPayload({
           approvalId: approval.approvalId,
@@ -1709,4 +1733,76 @@ test('AC-NATIVE-05 regression: idempotent replay by a different paired actor wit
       return true;
     },
   );
+});
+
+test('R29 native publishing scope remains single-use across concurrent admission and interrupted consumption', async (t) => {
+  const h = await createRuntimeHarness(t);
+  const createNativeAdmission = async (runId: string) => {
+    const nativePublishScope = {
+      compositionId: `composition-${runId}`,
+      sourceDocxSha256: 'a'.repeat(64),
+      composedIdmlSha256: 'b'.repeat(64),
+      runId,
+      pdfExportPreset: '[High Quality Print]',
+    };
+    const { approval, computeBindingDigest } = await h.createScopedApproval(
+      h.operation,
+      h.confirmedPlan,
+      300_000,
+      h.paired.identity.actorId,
+      nativePublishScope,
+      runId,
+    );
+    return {
+      claimJournal: h.claimJournal,
+      approvalStore: h.approvalStore,
+      jobStore: h.jobStore,
+      sessionIdentity: h.paired.identity,
+      contractId: APPROVAL_CONSUMPTION_CONTRACT_ID,
+      contractVersion: APPROVAL_CONSUMPTION_CONTRACT_VERSION,
+      schemaFingerprint: APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+      projectId: h.project.projectId,
+      fileId: h.file.fileId,
+      planId: h.confirmedPlan.planId,
+      expectedVersion: h.confirmedPlan.version,
+      approvalId: approval.approvalId,
+      idempotencyKey: runId,
+      operation: h.operation,
+      expectedBindingDigest: computeBindingDigest(),
+      resolveCurrentState: h.resolveCurrentState,
+      now: h.now,
+      nativePublish: true,
+      nativePublishScope,
+    };
+  };
+
+  const concurrent = await createNativeAdmission('r29-native-concurrent');
+  const concurrentResults = await Promise.all([
+    admitApprovedNativeOperation(concurrent),
+    admitApprovedNativeOperation(concurrent),
+  ]);
+  assert.equal(concurrentResults.length, 2);
+  assert.equal((await h.jobStore.list()).length, 1);
+  const concurrentClaim = await h.claimJournal.findByIdempotency(h.project.projectId, concurrent.idempotencyKey);
+  assert.equal(concurrentClaim?.state, 'job_admitted');
+
+  const interrupted = await createNativeAdmission('r29-native-interrupted');
+  await assert.rejects(
+    admitApprovedNativeOperation({
+      ...interrupted,
+      fault: (point) => {
+        if (point === 'after-consume-before-claim-consumed') throw new Error('R29_NATIVE_CONSUME_INTERRUPTED');
+      },
+    }),
+    /R29_NATIVE_CONSUME_INTERRUPTED/,
+  );
+  const restartedApprovals = new LocalApprovalStore(h.approvalStorePath, { now: h.now });
+  const restartedJobs = new NativeJobStore(h.jobStoreRoot, { now: h.now });
+  const restartedClaims = new ApprovalClaimJournal(h.claimJournalRoot, { now: h.now, approvalStorePath: h.approvalStorePath });
+  await Promise.all([restartedApprovals.load(), restartedJobs.load(), restartedClaims.load()]);
+  await restartedClaims.reconcileApprovalClaims({ approvalStore: restartedApprovals, jobStore: restartedJobs });
+  const interruptedClaim = await restartedClaims.findByIdempotency(h.project.projectId, interrupted.idempotencyKey);
+  assert.equal(interruptedClaim?.state, 'reconciled_aborted');
+  assert.ok((await restartedApprovals.get(interrupted.approvalId))?.consumedAt);
+  assert.equal((await restartedJobs.list()).length, 1);
 });

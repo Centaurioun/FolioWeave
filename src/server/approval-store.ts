@@ -20,6 +20,11 @@ export interface ApprovalScope {
   resolvedTargetDigest?: string;
   /** Explicitly records that the paired operator authorized native publishing as part of this operation. */
   nativePublish?: boolean;
+  nativeCompositionId?: string;
+  nativeSourceDocxSha256?: string;
+  nativeComposedIdmlSha256?: string;
+  nativeRunId?: string;
+  nativePdfExportPreset?: string;
 }
 
 export interface ApprovalRecord {
@@ -57,7 +62,8 @@ const LINEAGE_SCOPE_KEY = 'idmlInddLineageScopeDigest';
 const SOURCE_ARTIFACT_ID_KEY = 'sourceArtifactId';
 const RESOLVED_TARGET_DIGEST_KEY = 'resolvedTargetDigest';
 const NATIVE_PUBLISH_SCOPE_KEY = 'nativePublish';
-const OPTIONAL_SCOPE_KEYS = [LINEAGE_SCOPE_KEY, SOURCE_ARTIFACT_ID_KEY, RESOLVED_TARGET_DIGEST_KEY, NATIVE_PUBLISH_SCOPE_KEY] as const;
+const NATIVE_SCOPE_KEYS = ['nativeCompositionId', 'nativeSourceDocxSha256', 'nativeComposedIdmlSha256', 'nativeRunId', 'nativePdfExportPreset'] as const;
+const OPTIONAL_SCOPE_KEYS = [LINEAGE_SCOPE_KEY, SOURCE_ARTIFACT_ID_KEY, RESOLVED_TARGET_DIGEST_KEY, NATIVE_PUBLISH_SCOPE_KEY, ...NATIVE_SCOPE_KEYS] as const;
 
 function requireNonEmpty(value: unknown, name: string): asserts value is string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`INVALID_APPROVAL_${name.toUpperCase()}`);
@@ -110,6 +116,14 @@ function validateScope(input: unknown): ApprovalScope {
     requireNonEmpty(value[SOURCE_ARTIFACT_ID_KEY], 'source_artifact_id');
   }
   if (hasNativePublish && value[NATIVE_PUBLISH_SCOPE_KEY] !== true) throw new Error('INVALID_APPROVAL_NATIVE_PUBLISH_SCOPE');
+  if (hasNativePublish) {
+    for (const key of ['nativeCompositionId', 'nativeRunId', 'nativePdfExportPreset']) requireNonEmpty(value[key], key);
+    for (const key of ['nativeSourceDocxSha256', 'nativeComposedIdmlSha256']) {
+      if (typeof value[key] !== 'string' || !HEX_SHA256.test(value[key] as string)) throw new Error(`INVALID_APPROVAL_${key.toUpperCase()}`);
+    }
+  } else if (NATIVE_SCOPE_KEYS.some((key) => keys.includes(key))) {
+    throw new Error('INVALID_APPROVAL_NATIVE_PUBLISH_SCOPE');
+  }
   if (hasResolvedTargetDigest && (typeof value[RESOLVED_TARGET_DIGEST_KEY] !== 'string' || !HEX_SHA256.test(value[RESOLVED_TARGET_DIGEST_KEY] as string))) {
     throw new Error('INVALID_APPROVAL_RESOLVED_TARGET_DIGEST');
   }
@@ -126,6 +140,7 @@ function validateScope(input: unknown): ApprovalScope {
     ...(hasSourceArtifactId ? { sourceArtifactId: value[SOURCE_ARTIFACT_ID_KEY] as string } : {}),
     ...(hasResolvedTargetDigest ? { resolvedTargetDigest: (value[RESOLVED_TARGET_DIGEST_KEY] as string).toLowerCase() } : {}),
     ...(hasNativePublish ? { nativePublish: true } : {}),
+    ...(hasNativePublish ? Object.fromEntries(NATIVE_SCOPE_KEYS.map((key) => [key, value[key]])) : {}),
   };
 }
 

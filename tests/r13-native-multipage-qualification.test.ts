@@ -213,6 +213,7 @@ function signComposedApproval(params: {
   actorId: string;
   operationId: string;
   sourceDocxSha256: string;
+  sourceIdmlSha256: string;
   composedIdmlSha256: string | null;
   templateInddSha256?: string | null;
   documentFingerprint: string;
@@ -228,6 +229,7 @@ function signComposedApproval(params: {
     operationId: params.operationId,
     operation: 'native-publish',
     sourceDocxSha256: params.sourceDocxSha256,
+    sourceIdmlSha256: params.sourceIdmlSha256,
     templateInddSha256: params.templateInddSha256 ?? null,
     ...(params.composedIdmlSha256 !== undefined ? { composedIdmlSha256: params.composedIdmlSha256 } : {}),
     documentFingerprint: params.documentFingerprint,
@@ -441,6 +443,7 @@ async function setupR13QualificationHarness(
       sourceArtifactId: claim.sourceArtifactId,
       sourceSha256: job.sourceSha256,
       sourceDocxSha256: docxSha256,
+      composedIdmlSha256,
       documentFingerprint: report.documentFingerprint,
       targetStoryId: targetStory.storyId,
       expectedVersion: confirmedPlan.version,
@@ -454,6 +457,7 @@ async function setupR13QualificationHarness(
       actorId: claim.actorId,
       operationId: operation.operationId,
       sourceDocxSha256: docxSha256,
+      sourceIdmlSha256: job.sourceSha256,
       composedIdmlSha256,
       documentFingerprint: report.documentFingerprint,
       targetStoryId: targetStory.storyId,

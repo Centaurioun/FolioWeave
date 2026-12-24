@@ -30,6 +30,7 @@ interface ApprovalParams {
   operationId: string;
   operation?: string;
   sourceDocxSha256: string;
+  sourceIdmlSha256?: string;
   templateInddSha256?: string | null;
   documentFingerprint: string;
   targetStoryId: string;
@@ -52,6 +53,7 @@ function signApproval(params: ApprovalParams): NativePublishingApproval {
     operationId: params.operationId,
     operation: params.operation ?? 'native-publish',
     sourceDocxSha256: params.sourceDocxSha256,
+    sourceIdmlSha256: params.sourceIdmlSha256 ?? params.sourceDocxSha256,
     templateInddSha256: params.templateInddSha256 ?? null,
     documentFingerprint: params.documentFingerprint,
     targetStoryId: params.targetStoryId,

@@ -1255,6 +1255,39 @@ export async function createAppServer(options: AppServerOptions = {}) {
     return created;
   };
 
+  const resolveNativePublishingScope = async (compositionId: unknown, operationValue: unknown, runId: unknown) => {
+    if (typeof compositionId !== 'string') throw new Error('NATIVE_PUBLISH_COMPOSITION_REQUIRED');
+    if (typeof runId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId)) throw new Error('NATIVE_PUBLISH_RUN_ID_INVALID');
+    const candidate = repository.getIssueComposition(compositionId);
+    if (!isIssueCompositionRecordComplete(candidate)) throw new Error('NATIVE_PUBLISH_COMPOSITION_NOT_COMPLETE');
+    const operation = EditOperationSchema.parse(operationValue);
+    const article = candidate.articles.find((item) => item.articleId === operation.sourceArticleId);
+    const sourceLayout = repository.getFile(candidate.idmlSourceFileId);
+    const plan = repository.getIssuePlan(candidate.planId);
+    if (!article || !operation.target.storyId || article.targetStoryId !== operation.target.storyId ||
+        repository.getArticle(article.articleId)?.sourceFileId !== article.docxFileId ||
+        repository.getFile(article.docxFileId)?.sha256 !== article.docxSha256 ||
+        !sourceLayout || sourceLayout.sha256 !== candidate.idmlSourceSha256 ||
+        !plan || plan.version !== candidate.planVersion || candidate.lifecycleStatus !== 'completed') {
+      throw new Error('NATIVE_PUBLISH_COMPOSITION_IDENTITY_MISMATCH');
+    }
+    const derivative = await artifactStore.get(candidate.derivativeArtifactId!);
+    const derivativeBytes = await artifactStore.read(candidate.derivativeArtifactId!);
+    if (!derivative || derivative.sha256 !== candidate.derivativeSha256 || !derivativeBytes ||
+        crypto.createHash('sha256').update(derivativeBytes).digest('hex') !== candidate.derivativeSha256) {
+      throw new Error('NATIVE_PUBLISH_COMPOSED_IDML_INTEGRITY_FAILURE');
+    }
+    return {
+      nativeCompositionId: candidate.compositionId,
+      nativeSourceDocxSha256: article.docxSha256,
+      nativeComposedIdmlSha256: candidate.derivativeSha256!,
+      nativeRunId: runId,
+      nativePdfExportPreset: '[High Quality Print]',
+      nativeComposition: candidate,
+      nativeStoryId: article.targetStoryId,
+    };
+  };
+
   const buildApprovalScope = (
     fileId: string,
     planId: string,
@@ -1262,6 +1295,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     effectiveOperation: ReturnType<typeof EditOperationSchema.parse>,
     admissionBinding?: { sourceArtifactId: string },
     nativePublish = false,
+    nativeScope?: Awaited<ReturnType<typeof resolveNativePublishingScope>>,
   ): {
     scope: ApprovalScope;
     report: NonNullable<ReturnType<typeof repository.getIdmlReport>>;
@@ -1324,6 +1358,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
         planVersion: plan.version,
         capabilities: [...(nativePublish ? [capability, 'native-publish'] : [capability])],
         ...(nativePublish ? { nativePublish: true } : {}),
+        ...(nativePublish && nativeScope ? {
+          nativeCompositionId: nativeScope.nativeCompositionId,
+          nativeSourceDocxSha256: nativeScope.nativeSourceDocxSha256,
+          nativeComposedIdmlSha256: nativeScope.nativeComposedIdmlSha256,
+          nativeRunId: nativeScope.nativeRunId,
+          nativePdfExportPreset: nativeScope.nativePdfExportPreset,
+        } : {}),
         ...(admissionBinding ? { sourceArtifactId: admissionBinding.sourceArtifactId, resolvedTargetDigest } : {}),
       },
     };
@@ -1337,7 +1378,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', nativeMutationEnabled: false });
     try {
-      const { fileId, operation, planId, expectedVersion, expiresInSeconds, nativePublish } = req.body ?? {};
+      const { fileId, operation, planId, expectedVersion, expiresInSeconds, nativePublish, compositionId, idempotencyKey } = req.body ?? {};
       if (nativePublish !== undefined && typeof nativePublish !== 'boolean') {
         return res.status(400).json({ error: 'INVALID_NATIVE_PUBLISH_SCOPE' });
       }
@@ -1354,6 +1395,14 @@ export async function createAppServer(options: AppServerOptions = {}) {
       }
       const sourceArtifact = await ensureSourceArtifactForFile(targetFile);
       const effectiveOperation = { ...parsedOperation, requiresApproval: true };
+      const nativeScope = nativePublish === true
+        ? await resolveNativePublishingScope(compositionId, effectiveOperation, idempotencyKey)
+        : undefined;
+      if (nativeScope && (nativeScope.nativeComposition.projectId !== targetFile.projectId ||
+          nativeScope.nativeComposition.planId !== planId || nativeScope.nativeComposition.planVersion !== expectedVersion ||
+          nativeScope.nativeComposition.idmlSourceFileId !== String(fileId || '') || nativeScope.nativeStoryId !== effectiveOperation.target.storyId)) {
+        throw new Error('NATIVE_PUBLISH_COMPOSITION_SCOPE_MISMATCH');
+      }
       const { scope, report } = buildApprovalScope(
         String(fileId || ''),
         planId,
@@ -1361,6 +1410,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
         effectiveOperation,
         { sourceArtifactId: sourceArtifact.artifactId },
         nativePublish === true,
+        nativeScope,
       );
       const snapshot = repository.getWorkspaceSnapshot(targetFile.projectId);
       const semanticContext = getOperationContext(
@@ -1412,7 +1462,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   // Semantic preflight and approval verification are read-only; no route in G0-POLICY performs native writes.
   app.post('/api/operations/validate', async (req, res) => {
     try {
-      const { fileId, operation, planId, expectedVersion, approvalId, nativePublish } = req.body ?? {};
+      const { fileId, operation, planId, expectedVersion, approvalId, nativePublish, compositionId, idempotencyKey } = req.body ?? {};
       const file = repository.getFile(String(fileId || ''));
       const report = repository.getIdmlReport(String(fileId || ''));
       if (!file || file.kind !== 'idml' || !report) {
@@ -1450,7 +1500,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
         const admissionBinding = storedApproval?.scope.sourceArtifactId !== undefined
           ? { sourceArtifactId: storedApproval.scope.sourceArtifactId }
           : undefined;
-        const { scope } = buildApprovalScope(file.fileId, planId, expectedVersion, approvalOperation, admissionBinding, nativePublish === true);
+        const nativeScope = nativePublish === true
+          ? await resolveNativePublishingScope(compositionId, approvalOperation, idempotencyKey)
+          : undefined;
+        if (nativeScope && (nativeScope.nativeComposition.projectId !== file.projectId ||
+            nativeScope.nativeComposition.planId !== planId || nativeScope.nativeComposition.planVersion !== expectedVersion ||
+            nativeScope.nativeComposition.idmlSourceFileId !== file.fileId || nativeScope.nativeStoryId !== approvalOperation.target.storyId)) {
+          throw new Error('NATIVE_PUBLISH_COMPOSITION_SCOPE_MISMATCH');
+        }
+        const { scope } = buildApprovalScope(file.fileId, planId, expectedVersion, approvalOperation, admissionBinding, nativePublish === true, nativeScope);
         const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
         const approvalVerified = identity
           ? await approvalStore.verify(approvalId, scope, identity.actorId)
@@ -1548,36 +1606,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
         ? record.projectId
         : (resolvedFile?.projectId ?? '');
       const rawBodyJson = (req as express.Request & { rawBodyText?: string }).rawBodyText;
-      let nativeComposition: IssueCompositionRecordV2 | undefined;
-      let nativeDocxSha256: string | undefined;
-      let nativeComposedSha256: string | undefined;
+      let nativeScope: Awaited<ReturnType<typeof resolveNativePublishingScope>> | undefined;
       if (record.nativePublish === true) {
         if (!approvalHmacKey) throw new Error('NATIVE_APPROVAL_ISSUANCE_DISABLED_KEY_NOT_CONFIGURED');
-        const runId = typeof record.idempotencyKey === 'string' ? record.idempotencyKey : '';
-        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId)) throw new Error('NATIVE_PUBLISH_RUN_ID_INVALID');
-        if (typeof record.compositionId !== 'string') throw new Error('NATIVE_PUBLISH_COMPOSITION_REQUIRED');
-        const candidate = repository.getIssueComposition(record.compositionId);
-        if (!isIssueCompositionRecordComplete(candidate) || candidate.projectId !== projectId ||
-            candidate.planId !== record.planId || candidate.planVersion !== record.expectedVersion ||
+        nativeScope = await resolveNativePublishingScope(record.compositionId, record.operation, record.idempotencyKey);
+        const candidate = nativeScope.nativeComposition;
+        if (candidate.projectId !== projectId || candidate.planId !== record.planId || candidate.planVersion !== record.expectedVersion ||
             candidate.idmlSourceFileId !== fileId || candidate.idmlSourceSha256 !== resolvedFile?.sha256) {
           throw new Error('NATIVE_PUBLISH_COMPOSITION_IDENTITY_MISMATCH');
         }
-        const operation = EditOperationSchema.parse(record.operation);
-        const article = candidate.articles.find((item) => item.articleId === operation.sourceArticleId);
-        if (!article || !operation.target.storyId || article.targetStoryId !== operation.target.storyId ||
-            repository.getArticle(article.articleId)?.sourceFileId !== article.docxFileId) {
-          throw new Error('NATIVE_PUBLISH_COMPOSITION_TARGET_MISMATCH');
-        }
-        if (article.docxSha256 !== repository.getFile(article.docxFileId)?.sha256) throw new Error('NATIVE_PUBLISH_DOCX_IDENTITY_MISMATCH');
-        const derivative = await artifactStore.get(candidate.derivativeArtifactId!);
-        const derivativeBytes = await artifactStore.read(candidate.derivativeArtifactId!);
-        if (!derivative || derivative.sha256 !== candidate.derivativeSha256 || !derivativeBytes ||
-            crypto.createHash('sha256').update(derivativeBytes).digest('hex') !== candidate.derivativeSha256) {
-          throw new Error('NATIVE_PUBLISH_COMPOSED_IDML_INTEGRITY_FAILURE');
-        }
-        nativeComposition = candidate;
-        nativeDocxSha256 = article.docxSha256;
-        nativeComposedSha256 = candidate.derivativeSha256;
       }
 
       const result = await admitApprovedNativeOperation({
@@ -1607,6 +1644,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
         hostObservation: record.hostObservation,
         allowSyntheticHostClaimPromotion: record.allowSyntheticHostClaimPromotion,
         nativePublish: record.nativePublish === true,
+        ...(nativeScope ? { nativePublishScope: {
+          compositionId: nativeScope.nativeCompositionId,
+          sourceDocxSha256: nativeScope.nativeSourceDocxSha256,
+          composedIdmlSha256: nativeScope.nativeComposedIdmlSha256,
+          runId: nativeScope.nativeRunId,
+          pdfExportPreset: nativeScope.nativePdfExportPreset,
+        } } : {}),
         now: options.now,
         resolveCurrentState: async () => {
           const file = repository.getFile(fileId);
@@ -1653,14 +1697,25 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
       let nativePublishingApproval: NativePublishingApproval | undefined;
       let nativeAdmissionClaim;
-      if (record.nativePublish === true && result.job && result.claim && nativeComposition && nativeDocxSha256 && nativeComposedSha256) {
+      if (record.nativePublish === true && result.job && result.claim && nativeScope) {
         const approval = await approvalStore.get(result.claim.approvalId);
         const operation = EditOperationSchema.parse(record.operation);
+        const operationDigest = digestOperation(record.operation);
         if (!approval || approval.consumedAt === null || approval.revokedAt !== null || approval.actorId !== identity.actorId ||
-            approval.scope.nativePublish !== true || !approval.scope.capabilities.includes('native-publish')) {
+            approval.scope.nativePublish !== true || !approval.scope.capabilities.includes('native-publish') ||
+            approval.scope.operationDigest !== result.claim.operationDigest || result.claim.operationDigest !== operationDigest ||
+            approval.scope.documentId !== nativeScope.nativeComposition.idmlSourceFileId ||
+            approval.scope.sourceSha256 !== nativeScope.nativeComposition.idmlSourceSha256 ||
+            approval.scope.planId !== nativeScope.nativeComposition.planId || approval.scope.planVersion !== nativeScope.nativeComposition.planVersion ||
+            approval.scope.nativeCompositionId !== nativeScope.nativeCompositionId ||
+            approval.scope.nativeSourceDocxSha256 !== nativeScope.nativeSourceDocxSha256 ||
+            approval.scope.nativeComposedIdmlSha256 !== nativeScope.nativeComposedIdmlSha256 ||
+            approval.scope.nativeRunId !== nativeScope.nativeRunId ||
+            approval.scope.nativePdfExportPreset !== nativeScope.nativePdfExportPreset ||
+            result.claim.projectId !== nativeScope.nativeComposition.projectId || result.claim.actorId !== identity.actorId) {
           throw new Error('NATIVE_PUBLISH_CONSUMED_APPROVAL_SCOPE_MISMATCH');
         }
-        const runId = record.idempotencyKey as string;
+        const runId = nativeScope.nativeRunId;
         const outputScope = path.resolve(process.cwd(), '.local', 'artifacts', 'publishing', runId);
         nativeAdmissionClaim = {
           claimId: result.claim.claimId,
@@ -1673,13 +1728,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
           operationDigest: result.claim.operationDigest,
           resolvedTargetDigest: result.claim.resolvedTargetDigest,
           sourceArtifactId: result.claim.sourceArtifactId,
-          sourceSha256: nativeComposition.idmlSourceSha256,
-          sourceDocxSha256: nativeDocxSha256,
-          composedIdmlSha256: nativeComposedSha256,
+          sourceSha256: nativeScope.nativeComposition.idmlSourceSha256,
+          sourceDocxSha256: nativeScope.nativeSourceDocxSha256,
+          composedIdmlSha256: nativeScope.nativeComposedIdmlSha256,
           documentFingerprint: approval.scope.documentFingerprint,
           targetStoryId: operation.target.storyId!,
-          expectedVersion: nativeComposition.planVersion,
-          planVersion: nativeComposition.planVersion,
+          expectedVersion: nativeScope.nativeComposition.planVersion,
+          planVersion: nativeScope.nativeComposition.planVersion,
           outputScope,
           state: 'job_admitted' as const,
         };
@@ -1688,16 +1743,16 @@ export async function createAppServer(options: AppServerOptions = {}) {
           actorId: identity.actorId,
           operationId: operation.operationId,
           operation: 'native-publish',
-          sourceDocxSha256: nativeDocxSha256,
-          sourceIdmlSha256: nativeComposition.idmlSourceSha256,
+          sourceDocxSha256: nativeScope.nativeSourceDocxSha256,
+          sourceIdmlSha256: nativeScope.nativeComposition.idmlSourceSha256,
           templateInddSha256: null,
-          composedIdmlSha256: nativeComposedSha256,
+          composedIdmlSha256: nativeScope.nativeComposedIdmlSha256,
           documentFingerprint: approval.scope.documentFingerprint,
           targetStoryId: operation.target.storyId!,
-          expectedVersion: nativeComposition.planVersion,
-          planVersion: nativeComposition.planVersion,
+          expectedVersion: nativeScope.nativeComposition.planVersion,
+          planVersion: nativeScope.nativeComposition.planVersion,
           outputScope,
-          pdfExportPreset: '[High Quality Print]',
+          pdfExportPreset: nativeScope.nativePdfExportPreset,
           approvedAt: approval.createdAt,
           expiresAt: approval.expiresAt,
         }, approvalHmacKey!);

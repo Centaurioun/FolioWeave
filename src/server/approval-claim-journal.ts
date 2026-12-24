@@ -167,6 +167,13 @@ export interface AdmitApprovedNativeOperationInput {
   hostObservation?: unknown;
   allowSyntheticHostClaimPromotion?: unknown;
   nativePublish?: boolean;
+  nativePublishScope?: {
+    compositionId: string;
+    sourceDocxSha256: string;
+    composedIdmlSha256: string;
+    runId: string;
+    pdfExportPreset: string;
+  };
   resolveCurrentState: () => Promise<ResolvedAdmissionContext>;
   fault?: (point: AdmissionFaultPoint) => void | Promise<void>;
   now?: () => number;
@@ -729,6 +736,8 @@ export class ApprovalClaimJournal {
     resolvedTargetDigest: string;
     requestDigest: string;
     expectedBindingDigest?: unknown;
+    nativePublish?: boolean;
+    nativePublishScope?: AdmitApprovedNativeOperationInput['nativePublishScope'];
     fault?: (point: AdmissionFaultPoint) => void | Promise<void>;
   }): Promise<AdmitApprovedNativeOperationResult> {
     return this.serialized(async () => {
@@ -903,6 +912,16 @@ export class ApprovalClaimJournal {
             422,
             'APPROVAL_TARGET_OR_OPERATION_SCOPE_MISMATCH',
           );
+        }
+        if (params.nativePublish === true && (
+          approvalRecord.scope.nativePublish !== true ||
+          approvalRecord.scope.nativeCompositionId !== params.nativePublishScope?.compositionId ||
+          approvalRecord.scope.nativeSourceDocxSha256 !== params.nativePublishScope?.sourceDocxSha256 ||
+          approvalRecord.scope.nativeComposedIdmlSha256 !== params.nativePublishScope?.composedIdmlSha256 ||
+          approvalRecord.scope.nativeRunId !== params.nativePublishScope?.runId ||
+          approvalRecord.scope.nativePdfExportPreset !== params.nativePublishScope?.pdfExportPreset
+        )) {
+          throw new ApprovalAdmissionError('ERR_TARGET_BINDING_OR_RESOLUTION_FAILED', 422, 'NATIVE_PUBLISH_SCOPE_MISMATCH');
         }
 
         const bindingDigest = sha256Utf8NfcJson(
@@ -1646,8 +1665,7 @@ export async function admitApprovedNativeOperation(
     );
   }
 
-  const requestDigest = sha256Utf8NfcJson(
-    buildAdmissionRequestDigestPayload({
+  const admissionRequestPayload = buildAdmissionRequestDigestPayload({
       projectId: current.file.projectId,
       mode,
       documentId: current.file.fileId,
@@ -1658,8 +1676,10 @@ export async function admitApprovedNativeOperation(
       operationDigest,
       resolvedTargetDigest,
       approvalId: input.approvalId,
-    }),
-  );
+    });
+  const requestDigest = sha256Utf8NfcJson(input.nativePublishScope
+    ? { admission: admissionRequestPayload, nativePublishScope: input.nativePublishScope }
+    : admissionRequestPayload);
 
   return input.claimJournal.executeFencedAdmission({
     approvalStore: input.approvalStore,
@@ -1676,6 +1696,8 @@ export async function admitApprovedNativeOperation(
     planId: current.plan.planId,
     planVersion: current.plan.version,
     capabilities: [...(input.nativePublish === true ? [capability, 'native-publish'] : [capability])],
+    nativePublish: input.nativePublish,
+    nativePublishScope: input.nativePublishScope,
     operationDigest,
     resolvedTargetDigest,
     requestDigest,

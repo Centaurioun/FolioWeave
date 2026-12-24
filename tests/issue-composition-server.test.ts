@@ -3,11 +3,19 @@ import { createServer, type Server } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { createHmac } from 'node:crypto';
 import JSZip from 'jszip';
 import type { Express } from 'express';
 import test from 'node:test';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { digestIssueCompositionProposal, SCHEMA_VERSION } from '../packages/contracts/src/index.ts';
+import {
+  APPROVAL_CONSUMPTION_CONTRACT_ID,
+  APPROVAL_CONSUMPTION_CONTRACT_VERSION,
+  APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+  canonicalizeUtf8NfcJson,
+  digestIssueCompositionProposal,
+  SCHEMA_VERSION,
+} from '../packages/contracts/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
@@ -31,6 +39,9 @@ async function uniqueDocx(index: number): Promise<Buffer> {
   zip.file('word/document.xml', document);
   return zip.generateAsync({ type: 'nodebuffer' });
 }
+
+const PAIRING_SECRET = 'synthetic-native-publish-pairing-secret';
+const APPROVAL_KEY = 'synthetic-native-publish-hmac-key-32-bytes-minimum';
 
 test('three-article Composer API writes one derivative, reopens after restart, and reuses idempotent artifacts', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-three-article-composition-api-'));
@@ -115,7 +126,8 @@ test('three-article Composer API writes one derivative, reopens after restart, a
       artifactStore: new LocalArtifactStore(artifactRoot),
       jobStore: new NativeJobStore(jobRoot),
       dataRoot,
-      pairingSecret: '',
+      pairingSecret: PAIRING_SECRET,
+      approvalHmacKey: APPROVAL_KEY,
     });
     const target = await listen(app);
     t.after(async () => new Promise<void>((resolve, reject) => target.server.close((error) => error ? reject(error) : resolve())));
@@ -130,7 +142,7 @@ test('three-article Composer API writes one derivative, reopens after restart, a
     method: 'POST', headers: { Origin: target.baseUrl, 'Content-Type': 'application/json' }, body: JSON.stringify(singleRequest),
   });
   assert.equal(singleResponse.status, 201, await singleResponse.clone().text());
-  const singleBody = await singleResponse.json() as { composition: { derivativeSha256: string }; idmlDownloadUrl: string };
+  const singleBody = await singleResponse.json() as { composition: { compositionId: string; derivativeSha256: string }; idmlDownloadUrl: string };
   assert.match(singleBody.composition.derivativeSha256, /^[a-f0-9]{64}$/);
   const singleDerivative = Buffer.from(await (await fetch(`${target.baseUrl}${singleBody.idmlDownloadUrl}`)).arrayBuffer());
   const singleZip = await JSZip.loadAsync(singleDerivative);
@@ -206,4 +218,90 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   assert.equal(repeated.composition.jobId, body.composition.jobId);
   assert.equal(repeated.composition.derivativeArtifactId, body.composition.derivativeArtifactId);
   assert.equal(repeated.composition.qcArtifactId, body.composition.qcArtifactId);
+
+  const pairing = await fetch(`${reopenedServer.baseUrl}/api/local-identity/pair`, {
+    method: 'POST', headers: { Origin: reopenedServer.baseUrl, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pairingSecret: PAIRING_SECRET }),
+  });
+  assert.equal(pairing.status, 200);
+  const cookie = pairing.headers.get('set-cookie')!.split(';', 1)[0]!;
+  const operation = {
+    schemaVersion: SCHEMA_VERSION,
+    operationId: 'native-issuance-op-1',
+    documentFingerprint: importedLayout.idmlReport!.documentFingerprint,
+    operation: 'replace_story_content',
+    target: { storyId: stories[0]!.storyId, frameId: importedLayout.idmlReport!.textFrames.find((item) => item.parentStoryId === stories[0]!.storyId)!.frameId },
+    sourceArticleId: imported[0]!.article!.articleId,
+    bindingState: 'confirmed',
+    preconditions: [{ field: 'document.sha256', operator: 'unchanged-hash', value: importedLayout.file.sha256 }],
+    preserve: [],
+    requiresApproval: true,
+  };
+  const nativeRunId = 'native-authority-integration-run-1';
+  const approvalResponse = await fetch(`${reopenedServer.baseUrl}/api/operations/approvals`, {
+    method: 'POST',
+    headers: { Origin: reopenedServer.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fileId: importedLayout.file.fileId, operation, planId: plan.planId, expectedVersion: plan.version,
+      nativePublish: true, compositionId: body.composition.compositionId, idempotencyKey: nativeRunId }),
+  });
+  assert.equal(approvalResponse.status, 201, await approvalResponse.clone().text());
+  const createdApproval = await approvalResponse.json() as { approval: { approvalId: string; scope: { nativePublish: boolean; nativeCompositionId: string; nativeSourceDocxSha256: string; nativeComposedIdmlSha256: string } } };
+  assert.equal(createdApproval.approval.scope.nativePublish, true);
+  assert.equal(createdApproval.approval.scope.nativeCompositionId, body.composition.compositionId);
+  assert.equal(createdApproval.approval.scope.nativeSourceDocxSha256, imported[0]!.file.sha256);
+  assert.equal(createdApproval.approval.scope.nativeComposedIdmlSha256, body.composition.derivativeSha256);
+
+  const admissionBody = {
+    contractId: APPROVAL_CONSUMPTION_CONTRACT_ID,
+    contractVersion: APPROVAL_CONSUMPTION_CONTRACT_VERSION,
+    schemaFingerprint: APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+    projectId: project.projectId,
+    fileId: importedLayout.file.fileId,
+    planId: plan.planId,
+    expectedVersion: plan.version,
+    approvalId: createdApproval.approval.approvalId,
+    idempotencyKey: nativeRunId,
+    nativePublish: true,
+    compositionId: body.composition.compositionId,
+    operation,
+  };
+  const wrongComposition = await fetch(`${reopenedServer.baseUrl}/api/operations/admit`, {
+    method: 'POST', headers: { Origin: reopenedServer.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...admissionBody, compositionId: singleBody.composition.compositionId }),
+  });
+  assert.equal(wrongComposition.status, 422);
+  const wrongBody = await wrongComposition.json() as { error: string; reason?: string; message?: string };
+  assert.equal(wrongBody.error, 'ERR_TARGET_BINDING_OR_RESOLUTION_FAILED');
+  assert.equal(wrongBody.reason, 'NATIVE_PUBLISH_SCOPE_MISMATCH');
+
+  const admitted = await fetch(`${reopenedServer.baseUrl}/api/operations/admit`, {
+    method: 'POST', headers: { Origin: reopenedServer.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify(admissionBody),
+  });
+  assert.equal(admitted.status, 201, await admitted.clone().text());
+  const issuance = await admitted.json() as {
+    nativePublishingApproval: { signature: string; [key: string]: unknown };
+    nativeAdmissionClaim: { jobId: string; sourceSha256: string; sourceDocxSha256: string; composedIdmlSha256: string };
+  };
+  assert.equal(issuance.nativeAdmissionClaim.sourceSha256, importedLayout.file.sha256);
+  assert.equal(issuance.nativeAdmissionClaim.sourceDocxSha256, imported[0]!.file.sha256);
+  assert.equal(issuance.nativeAdmissionClaim.composedIdmlSha256, body.composition.derivativeSha256);
+  const { signature, ...unsigned } = issuance.nativePublishingApproval;
+  assert.equal(signature, createHmac('sha256', APPROVAL_KEY).update(canonicalizeUtf8NfcJson(unsigned)).digest('hex'));
+  assert.ok(!JSON.stringify(issuance).includes(APPROVAL_KEY));
+  assert.ok(!JSON.stringify(issuance).includes(PAIRING_SECRET));
+
+  const replay = await fetch(`${reopenedServer.baseUrl}/api/operations/admit`, {
+    method: 'POST', headers: { Origin: reopenedServer.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify(admissionBody),
+  });
+  assert.equal(replay.status, 200, await replay.clone().text());
+  const replayBody = await replay.json() as { nativePublishingApproval: { signature: string } };
+  assert.equal(replayBody.nativePublishingApproval.signature, signature);
+  const replayWithDifferentComposition = await fetch(`${reopenedServer.baseUrl}/api/operations/admit`, {
+    method: 'POST', headers: { Origin: reopenedServer.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...admissionBody, compositionId: singleBody.composition.compositionId }),
+  });
+  assert.equal(replayWithDifferentComposition.status, 409);
+  assert.equal((await replayWithDifferentComposition.json() as { error: string }).error, 'ERR_IDEMPOTENCY_CONFLICT');
 });
