@@ -2,6 +2,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
+import { COORDINATED_HOST_LOCK_PATH, validateDispatchHostBinding, validateRecoveryProof, validateLockRelease,
+  type DispatchHostBinding, type RecoveryBinding, type TrustedRecoveryVerifier } from './execution-authority-reconciliation.js';
 
 type Outcome = 'succeeded' | 'failed' | 'unknown';
 type Row = Record<string, string | number | null>;
@@ -53,6 +55,10 @@ CREATE TABLE runs (run_id TEXT PRIMARY KEY, production_run_id TEXT NOT NULL UNIQ
 CREATE TABLE approvals (approval_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), actor_id TEXT NOT NULL, scope_digest TEXT NOT NULL, issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, retirement_digest TEXT, used INTEGER NOT NULL DEFAULT 0 CHECK(used IN (0,1)));
 CREATE TABLE admissions (admission_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), approval_id TEXT NOT NULL UNIQUE REFERENCES approvals(approval_id), job_id TEXT NOT NULL UNIQUE, idempotency_key TEXT NOT NULL, request_digest TEXT NOT NULL, state TEXT NOT NULL, UNIQUE(run_id,idempotency_key));
 CREATE TABLE reservations (reservation_id TEXT PRIMARY KEY, admission_id TEXT NOT NULL UNIQUE REFERENCES admissions(admission_id), run_id TEXT NOT NULL REFERENCES runs(run_id), state TEXT NOT NULL, host_slot INTEGER UNIQUE CHECK(host_slot IS NULL OR host_slot=1));
+CREATE TABLE dispatch_bindings (reservation_id TEXT PRIMARY KEY REFERENCES reservations(reservation_id), binding_json TEXT NOT NULL);
+CREATE TABLE recovery_receipts (reservation_id TEXT PRIMARY KEY REFERENCES reservations(reservation_id), proof_json TEXT NOT NULL, release_json TEXT);
+CREATE TRIGGER immutable_dispatch_binding_update BEFORE UPDATE ON dispatch_bindings BEGIN SELECT RAISE(ABORT,'IMMUTABLE_BINDING'); END;
+CREATE TRIGGER immutable_dispatch_binding_delete BEFORE DELETE ON dispatch_bindings BEGIN SELECT RAISE(ABORT,'IMMUTABLE_BINDING'); END;
 CREATE TABLE retirements (retirement_digest TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), approval_id TEXT NOT NULL UNIQUE REFERENCES approvals(approval_id), admission_id TEXT UNIQUE REFERENCES admissions(admission_id), reservation_id TEXT UNIQUE REFERENCES reservations(reservation_id), record_json TEXT NOT NULL);
 CREATE TABLE audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, event TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(run_id), detail TEXT NOT NULL);
 CREATE TRIGGER immutable_scope BEFORE UPDATE OF run_id,production_run_id,actor_id,scope_json,scope_digest ON runs BEGIN SELECT RAISE(ABORT,'IMMUTABLE_SCOPE'); END;
@@ -75,8 +81,8 @@ function privateDatabase(path: string) {
   return s;
 }
 
-export function openExecutionAuthority(options: { dataRoot: string; initialize?: boolean; now?: () => number }) {
-  keys(options, ['dataRoot'], ['initialize', 'now']);
+export function openExecutionAuthority(options: { dataRoot: string; initialize?: boolean; now?: () => number; recoveryVerifier?: TrustedRecoveryVerifier }) {
+  keys(options, ['dataRoot'], ['initialize', 'now', 'recoveryVerifier']);
   if (typeof options.dataRoot !== 'string' || !isAbsolute(options.dataRoot) ||
       resolve(options.dataRoot) !== options.dataRoot ||
       (options.initialize !== undefined && typeof options.initialize !== 'boolean') ||
@@ -109,7 +115,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
     if (String(r.dev) !== identity[1] || String(r.ino) !== identity[2] ||
         String(d.dev) !== identity[3] || String(d.ino) !== identity[4]) fail('IDENTITY_MISMATCH');
     const row = get('SELECT * FROM identity WHERE singleton=1');
-    if (!row || row.version !== 2 || row.root !== identity[0] || row.root_dev !== identity[1] ||
+    if (!row || row.version !== 3 || row.root !== identity[0] || row.root_dev !== identity[1] ||
         row.root_ino !== identity[2] || row.db_dev !== identity[3] || row.db_ino !== identity[4] ||
         typeof row.generation !== 'string') fail('IDENTITY_MISMATCH');
   }
@@ -119,7 +125,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
       db.exec('PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;');
       try {
         db.exec(SCHEMA);
-        run('INSERT INTO identity VALUES (1,2,?,?,?,?,?,?)', ...identity, randomUUID());
+        run('INSERT INTO identity VALUES (1,3,?,?,?,?,?,?)', ...identity, randomUUID());
         db.exec('COMMIT');
       } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
     } else {
@@ -199,6 +205,26 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
     return retireInternal(runId, actorId, p, a, r, at, reason);
   }
 
+  function recoverySnapshot(runId: string, actorId: string, reservationId: string) {
+    const row = owned(runId, actorId), r = reservation(runId, reservationId);
+    const stored = get('SELECT binding_json FROM dispatch_bindings WHERE reservation_id=?', reservationId) ?? fail('RECOVERY_BINDING_MISSING');
+    const binding = JSON.parse(String(stored.binding_json)) as RecoveryBinding;
+    const generation = String(get('SELECT generation FROM identity WHERE singleton=1')!.generation);
+    const a = admission(runId, String(r.admission_id));
+    if (binding.generation !== generation || binding.runId !== runId || binding.actorId !== actorId ||
+        binding.reservationId !== reservationId || binding.admissionId !== r.admission_id ||
+        binding.jobId !== a.job_id || binding.scopeDigest !== row.scope_digest ||
+        binding.lockPath !== COORDINATED_HOST_LOCK_PATH) fail('RECOVERY_BINDING_MISMATCH');
+    const receipt = get('SELECT * FROM recovery_receipts WHERE reservation_id=?', reservationId);
+    const terminal = receipt?.release_json !== null && receipt?.release_json !== undefined;
+    if (terminal) {
+      if (r.host_slot !== null || !['succeeded', 'failed'].includes(String(r.state)) ||
+          row.state !== r.state || r.admission_state !== r.state) fail('RECOVERY_STATE_MISMATCH');
+    } else if (!['dispatching', 'unknown'].includes(String(r.state)) ||
+        r.admission_state !== r.state || row.state !== r.state || r.host_slot !== 1) fail('RECOVERY_STATE_MISMATCH');
+    return { binding: Object.freeze(binding), receipt, terminal };
+  }
+
   return {
     createRun(input: { actorId: string; scope: unknown }) {
       keys(input, ['actorId', 'scope']);
@@ -273,17 +299,72 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
         return { reservationId };
       });
     },
-    beginDispatch(input: { runId: string; reservationId: string }) {
-      keys(input, ['runId', 'reservationId']);
+    beginDispatch(input: { runId: string; reservationId: string; hostBinding: DispatchHostBinding }) {
+      keys(input, ['runId', 'reservationId', 'hostBinding']);
       const runId = id(input.runId), reservationId = id(input.reservationId);
+      const hostBinding = validateDispatchHostBinding(input.hostBinding);
       transaction(() => {
         const at = now(), r = reservation(runId, reservationId);
         if (r.state !== 'reserved' || r.admission_state !== 'reserved' || r.host_slot !== 1) fail('STALE_RESERVATION');
         if (Number(r.expires_at) <= at) fail('EXPIRED');
+        const row = get('SELECT * FROM runs WHERE run_id=?', runId) ?? fail('RUN_NOT_FOUND');
+        const a = admission(runId, String(r.admission_id));
+        if (hostBinding.jobId !== a.job_id) fail('HOST_BINDING_MISMATCH');
+        const binding: RecoveryBinding = {
+          ...hostBinding, generation: String(get('SELECT generation FROM identity WHERE singleton=1')!.generation),
+          runId, actorId: String(row.actor_id), admissionId: String(r.admission_id), reservationId,
+          scopeDigest: String(row.scope_digest), lockPath: COORDINATED_HOST_LOCK_PATH,
+        };
+        run('INSERT INTO dispatch_bindings VALUES(?,?)', reservationId, canonical(binding));
         run("UPDATE reservations SET state='dispatching' WHERE reservation_id=? AND state='reserved'", reservationId);
         run("UPDATE admissions SET state='dispatching' WHERE admission_id=?", r.admission_id);
         setRun(runId, 'dispatching');
-        audit('dispatch-intent', runId, { reservationId, admissionId: r.admission_id }, at);
+        audit('dispatch-intent', runId, { reservationId, admissionId: r.admission_id, hostBinding }, at);
+      });
+    },
+    // The verifier is installed by the server at open time. Requests cannot
+    // supply a proof or choose the verifier or lock path.
+    async prepareRecovery(input: { runId: string; actorId: string; reservationId: string }) {
+      keys(input, ['runId', 'actorId', 'reservationId']);
+      const runId = id(input.runId), actorId = id(input.actorId), reservationId = id(input.reservationId);
+      const snapshot = transaction(() => recoverySnapshot(runId, actorId, reservationId));
+      if (snapshot.receipt) return { binding: snapshot.binding, prepared: true as const, completed: snapshot.terminal };
+      if (!options.recoveryVerifier) return fail('RECOVERY_VERIFIER_REQUIRED');
+      const proof = await options.recoveryVerifier.verifyRecovery(snapshot.binding);
+      return transaction(() => {
+        const current = recoverySnapshot(runId, actorId, reservationId);
+        if (canonical(current.binding) !== canonical(snapshot.binding)) fail('RECOVERY_BINDING_MISMATCH');
+        if (!current.receipt) {
+          const at = now(), verified = validateRecoveryProof(current.binding, proof, at);
+          run('INSERT INTO recovery_receipts VALUES(?,?,NULL)', reservationId, canonical({ proof: verified, preparedAt: at }));
+          audit('recovery-prepared', runId, { reservationId, proof: verified }, at);
+        }
+        return { binding: current.binding, prepared: true as const, completed: current.terminal };
+      });
+    },
+    async completeRecovery(input: { runId: string; actorId: string; reservationId: string }) {
+      keys(input, ['runId', 'actorId', 'reservationId']);
+      const runId = id(input.runId), actorId = id(input.actorId), reservationId = id(input.reservationId);
+      const snapshot = transaction(() => recoverySnapshot(runId, actorId, reservationId));
+      if (!snapshot.receipt) return fail('RECOVERY_NOT_PREPARED');
+      const saved = JSON.parse(String(snapshot.receipt.proof_json)) as { proof: import('./execution-authority-reconciliation.js').VerifiedRecoveryProof; preparedAt: number };
+      const proof = validateRecoveryProof(snapshot.binding, saved.proof, saved.preparedAt);
+      if (snapshot.terminal) return { outcome: proof.outcome, completed: true as const };
+      if (!options.recoveryVerifier) return fail('RECOVERY_VERIFIER_REQUIRED');
+      const release = await options.recoveryVerifier.verifyReleased(snapshot.binding, proof);
+      return transaction(() => {
+        const current = recoverySnapshot(runId, actorId, reservationId);
+        if (canonical(current.binding) !== canonical(snapshot.binding) ||
+            current.receipt?.proof_json !== snapshot.receipt?.proof_json) fail('RECOVERY_BINDING_MISMATCH');
+        if (current.terminal) return { outcome: proof.outcome, completed: true as const };
+        const at = now(), verified = validateLockRelease(current.binding, proof, release, at);
+        run('UPDATE recovery_receipts SET release_json=? WHERE reservation_id=? AND release_json IS NULL', canonical(verified), reservationId);
+        const r = reservation(runId, reservationId);
+        run("UPDATE reservations SET state=?,host_slot=NULL WHERE reservation_id=? AND host_slot=1 AND state IN ('dispatching','unknown')", proof.outcome, reservationId);
+        run('UPDATE admissions SET state=? WHERE admission_id=?', proof.outcome, r.admission_id);
+        setRun(runId, proof.outcome);
+        audit('recovery-completed', runId, { reservationId, outcome: proof.outcome, release: verified }, at);
+        return { outcome: proof.outcome, completed: true as const };
       });
     },
     finish(input: { runId: string; reservationId: string; outcome: Outcome }) {
@@ -292,6 +373,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
       if (!['succeeded', 'failed', 'unknown'].includes(outcome)) fail('INVALID_OUTCOME');
       transaction(() => {
         const at = now(), r = reservation(runId, reservationId);
+        if (get('SELECT reservation_id FROM recovery_receipts WHERE reservation_id=?', reservationId)) fail('RECOVERY_IN_PROGRESS');
         if (r.state !== 'dispatching' || r.admission_state !== 'dispatching') fail('INVALID_STATE');
         // Unknown retains the host slot. A crash after intent also retains it.
         run('UPDATE reservations SET state=?,host_slot=? WHERE reservation_id=?', outcome, outcome === 'unknown' ? 1 : null, reservationId);
