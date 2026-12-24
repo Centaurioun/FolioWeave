@@ -46,3 +46,36 @@ test('rejects oversized and invalid IDs without forwarding', async () => {
     assert.equal(c.closed(), true);
   }
 });
+
+test('rejects incomplete and duplicate requests and closes the channel', async () => {
+  const request = JSON.stringify({ jsonrpc: '2.0', id: 'same', method: 'ping' });
+  for (const body of [request, request + '\n' + request + '\n']) {
+    const c = channel(), input = new PassThrough(), output = new PassThrough();
+    const running = forwardReadIpcStdio(c.port, input, output);
+    input.end(body);
+    await assert.rejects(running);
+    assert.equal(c.closed(), true);
+    assert.ok(c.sent.length <= 1);
+  }
+});
+
+test('rejects invalid channel messages without writing stdout', async () => {
+  const c = channel(), input = new PassThrough(), output = new PassThrough();
+  let received = '';
+  output.on('data', b => { received += b.toString(); });
+  const running = forwardReadIpcStdio(c.port, input, output);
+  c.reply({ jsonrpc: '2.0', id: 1.25, result: {} });
+  await assert.rejects(running);
+  assert.equal(received, '');
+  assert.equal(c.closed(), true);
+});
+
+test('forwards notifications and ends without waiting for a reply', async () => {
+  const c = channel(), input = new PassThrough(), output = new PassThrough();
+  const notification = { jsonrpc: '2.0', method: 'notifications/initialized' };
+  const running = forwardReadIpcStdio(c.port, input, output);
+  input.end(JSON.stringify(notification) + '\n');
+  await running;
+  assert.deepEqual(c.sent, [notification]);
+  assert.equal(c.closed(), true);
+});
