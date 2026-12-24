@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { createReadOnlyMcpServer } from '../src/server/mcp/read-adapter.ts';
@@ -81,4 +82,55 @@ test('raw SDK negotiation supports pinned versions and falls back for unknown ve
     assert.equal((await restarted.initialize('2025-11-25')).protocolVersion, '2025-11-25');
     assert.ok(Array.isArray((await restarted.request('tools/list')).tools));
   } finally { await restarted.close(); }
+});
+
+test('disconnect rejects a pending SDK call without retry and a fresh pair works', { timeout: 5000 }, async () => {
+  let calls = 0;
+  let markStarted!: () => void;
+  const started = new Promise<void>(resolve => { markStarted = resolve; });
+  const success = {
+    schemaVersion: READ_SCHEMA_VERSION, observedAt: '2026-12-24T00:00:00.000Z',
+    status: 'OK' as const, kind: 'system_status' as const,
+    workspaceId: 'workspace-1', revision: 'rev-1', data: { readOnly: true as const },
+  };
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  async function pair(block: boolean) {
+    const server = createReadOnlyMcpServer({
+      query: async () => {
+        calls++;
+        if (block) { markStarted(); await blocked; }
+        return success;
+      },
+    });
+    const client = new Client({ name: 'pending-test', version: '1.0.0' });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await server.connect(a);
+    await client.connect(b);
+    return { server, client };
+  }
+  const first = await pair(true);
+  try {
+    const pending = first.client.callTool({ name: 'system_status', arguments: {} });
+    const rejected = assert.rejects(pending);
+    await started;
+    await first.client.close();
+    await rejected;
+    assert.equal(calls, 1);
+  } finally {
+    release();
+    await first.client.close();
+    await first.server.close();
+  }
+  const second = await pair(false);
+  try {
+    const response = await second.client.callTool({ name: 'system_status', arguments: {} });
+    assert.notEqual(response.isError, true);
+    assert.equal(calls, 2);
+    const content = response.content as Array<{ text?: string }>;
+    assert.equal(ReadResultSchema.parse(JSON.parse(content[0]?.text ?? '')).status, 'OK');
+  } finally {
+    await second.client.close();
+    await second.server.close();
+  }
 });
