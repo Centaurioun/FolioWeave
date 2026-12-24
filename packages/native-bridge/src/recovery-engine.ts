@@ -485,7 +485,11 @@ export async function reconcileJob(
 
       if (count === 0) {
         hostClean = true;
-        hostObservation = { name: host.name, version: host.version, modalState: false, initialDocumentCount: 0, finalDocumentCount: 0, clean: true };
+        hostObservation = {
+          name: host.name, version: host.version, modalState: false,
+          modalObservation: { state: 'clear', source: 'indesign-dom-modal-state', capturedAt: preflight.parsedResult.capturedAt },
+          initialDocumentCount: 0, finalDocumentCount: 0, clean: true,
+        };
       } else if (successEvidenceAvailable && jobRecord?.nativeDocId && count === 1) {
         // Exactly one document open: attempt safe close if it matches our target
         try {
@@ -506,7 +510,10 @@ export async function reconcileJob(
           hostClean = validateModalObservation(terminal.parsedResult).state === 'clear' &&
             terminalHost?.documentCount === 0 && terminalHost.name === host.name && terminalHost.version === host.version;
           hostObservation = {
-            name: host.name, version: host.version, modalState: false,
+            name: host.name, version: host.version, modalState: hostClean ? false : null,
+            modalObservation: hostClean
+              ? { state: 'clear', source: 'indesign-dom-modal-state', capturedAt: terminal.parsedResult.capturedAt }
+              : { state: 'unknown' },
             initialDocumentCount: count, finalDocumentCount: closeReceipt.remainingDocumentCount,
             clean: hostClean,
           };

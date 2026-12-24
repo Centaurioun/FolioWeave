@@ -100,3 +100,19 @@ test('unavailable or invalid document collection cannot establish an idle host',
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('a known pre-dispatch refusal closes the running lifecycle without claiming an unknown native outcome', async () => {
+  const { createDurableJobLifecycleHooks } = await import('../src/server/native-admission-verifier.ts');
+  const transitions: unknown[] = [];
+  const store = {
+    async reload() {},
+    async get() { return { state: 'running' }; },
+    async transition(...args: unknown[]) { transitions.push(args); },
+  };
+  const hooks = createDurableJobLifecycleHooks(store as never);
+  await hooks.onFailed({ jobId: 'synthetic-job', stage: 'dispatch-preflight', error: 'unknown modal state' });
+  assert.deepEqual(transitions, [['synthetic-job', 'failed', { failureCode: 'dispatch-preflight' }]]);
+  transitions.length = 0;
+  await hooks.onFailed({ jobId: 'synthetic-job', stage: 'post-dispatch', error: 'uncertain' });
+  assert.deepEqual(transitions, []);
+});

@@ -385,7 +385,7 @@ export function createDurableAdmissionClaimVerifier(
  * Transitions:
  * - `onBeforeDispatch`: `queued -> running` (inside host lock before first host dispatch)
  * - `onSucceeded`: `running -> succeeded`
- * - `onFailed`: `queued -> failed` (pre-dispatch failure after admission)
+ * - `onFailed`: `queued -> failed`, or `running -> failed` only for the explicit no-dispatch preflight gate
  * - `onUnknownOutcome`: `running -> unknown-outcome` (post-dispatch error/ambiguous outcome)
  */
 export function createDurableJobLifecycleHooks(jobStore: NativeJobStore): NativeJobLifecycleHooks {
@@ -434,7 +434,7 @@ export function createDurableJobLifecycleHooks(jobStore: NativeJobStore): Native
     async onFailed({ jobId, stage }) {
       await jobStore.reload();
       const job = await jobStore.get(jobId);
-      if (job && job.state === 'queued') {
+      if (job && (job.state === 'queued' || (job.state === 'running' && stage === 'dispatch-preflight'))) {
         await jobStore.transition(jobId, 'failed', { failureCode: stage });
       }
     },
