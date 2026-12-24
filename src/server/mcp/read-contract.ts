@@ -45,7 +45,9 @@ export interface ReadSnapshot {
   binding: ReadBinding; actorId: string; revision: string;
   projects: readonly ProjectProjection[]; jobs: readonly JobProjection[];
 }
-export interface ReadSnapshotSource { read(identity: ReadIdentity, request: ReadRequest): Promise<ReadSnapshot | null> }
+// Sources doing asynchronous work should cooperate with cancellation. A signal
+// cannot forcibly stop an implementation that ignores it.
+export interface ReadSnapshotSource { read(identity: ReadIdentity, request: ReadRequest, signal?: AbortSignal): Promise<ReadSnapshot | null> }
 
 export const ReadErrorCode = z.enum([
   'INVALID_INPUT', 'UNAUTHENTICATED', 'FORBIDDEN', 'IDENTITY_MISMATCH', 'UNAVAILABLE',
@@ -65,4 +67,4 @@ export const ReadFailureSchema = z.object({
 }).strict();
 export const ReadResultSchema = z.union([ReadSuccessSchema, ReadFailureSchema]);
 export type ReadResult = z.infer<typeof ReadResultSchema>;
-export interface ReadQueryClient { query(request: unknown): Promise<ReadResult> }
+export interface ReadQueryClient { query(request: unknown, signal?: AbortSignal): Promise<ReadResult> }

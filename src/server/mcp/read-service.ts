@@ -39,7 +39,7 @@ export function createReadQueryService(options: {
   const now = options.now ?? (() => new Date());
 
   return {
-    async query(request: unknown): Promise<ReadResult> {
+    async query(request: unknown, signal?: AbortSignal): Promise<ReadResult> {
       const observedAt = now().toISOString();
       const fail = (code: ReadErrorCode): ReadResult => ({
         schemaVersion: READ_SCHEMA_VERSION, observedAt, status: 'ERROR',
@@ -48,6 +48,7 @@ export function createReadQueryService(options: {
 
       const input = ReadRequestSchema.safeParse(request);
       if (!input.success) return fail('INVALID_INPUT');
+      if (signal?.aborted) return fail('UNAVAILABLE');
 
       let rawIdentity: unknown;
       try { rawIdentity = await options.channel.resolveIdentity(); }
@@ -69,13 +70,16 @@ export function createReadQueryService(options: {
       }
 
       let rawSnapshot: unknown;
-      try { rawSnapshot = await options.source.read(structuredClone(actor), input.data); }
+      if (signal?.aborted) return fail('UNAVAILABLE');
+      try { rawSnapshot = await options.source.read(structuredClone(actor), input.data, signal); }
       catch { return fail('UNAVAILABLE'); }
+      if (signal?.aborted) return fail('UNAVAILABLE');
       // The source may await another authority. Recheck the live session before
       // disclosing any result, including when its scope or capabilities changed.
       let currentIdentity: unknown;
       try { currentIdentity = await options.channel.resolveIdentity(); }
       catch { return fail('UNAVAILABLE'); }
+      if (signal?.aborted) return fail('UNAVAILABLE');
       if (currentIdentity == null) return fail('UNAUTHENTICATED');
       const current = ReadIdentitySchema.safeParse(currentIdentity);
       if (!current.success) return fail('UNAUTHENTICATED');

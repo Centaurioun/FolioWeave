@@ -30,12 +30,12 @@ export function createReadOnlyMcpServer(client: ReadQueryClient): McpServer {
     return encode(failure('RESULT_TOO_LARGE'));
   }
 
-  async function query(request: ReadRequest) {
+  async function query(request: ReadRequest, signal: AbortSignal) {
     const input = ReadRequestSchema.safeParse(request);
     if (!input.success) return bounded(failure('INVALID_INPUT'));
     let raw: unknown;
     try {
-      raw = await client.query(input.data);
+      raw = await client.query(input.data, signal);
     } catch {
       return bounded(failure('UNAVAILABLE'));
     }
@@ -54,17 +54,17 @@ export function createReadOnlyMcpServer(client: ReadQueryClient): McpServer {
   const outputSchema = z.object({ result: ReadResultSchema }).strict();
   server.registerTool('system_status', {
     title: 'System status', description: 'Return read-only service status.', inputSchema: empty, outputSchema,
-  }, async () => query({ kind: 'system_status' }));
+  }, async (_args, extra) => query({ kind: 'system_status' }, extra.signal));
   server.registerTool('list_projects', {
     title: 'List projects', description: 'Return bounded project metadata visible to the current actor.', inputSchema: empty, outputSchema,
-  }, async () => query({ kind: 'list_projects' }));
+  }, async (_args, extra) => query({ kind: 'list_projects' }, extra.signal));
   server.registerTool('get_project_overview', {
     title: 'Project overview', description: 'Return bounded structural project metadata.',
     inputSchema: z.object({ projectId: ReadId }).strict(), outputSchema,
-  }, async ({ projectId }) => query({ kind: 'get_project_overview', projectId }));
+  }, async ({ projectId }, extra) => query({ kind: 'get_project_overview', projectId }, extra.signal));
   server.registerTool('get_job_status', {
     title: 'Job status', description: 'Return the authoritative state of a visible job.',
     inputSchema: z.object({ jobId: ReadId }).strict(), outputSchema,
-  }, async ({ jobId }) => query({ kind: 'get_job_status', jobId }));
+  }, async ({ jobId }, extra) => query({ kind: 'get_job_status', jobId }, extra.signal));
   return server;
 }

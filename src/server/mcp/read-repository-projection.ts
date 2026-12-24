@@ -9,13 +9,13 @@ import {
 export function createRepositoryReadSnapshotSource(options: {
   repository: ProjectRepository;
   binding: ReadBinding;
-  readJob?: (identity: ReadIdentity, jobId: string) => Promise<JobProjection | null>;
+  readJob?: (identity: ReadIdentity, jobId: string, signal?: AbortSignal) => Promise<JobProjection | null>;
 }): ReadSnapshotSource {
   const binding = ReadBindingSchema.parse(options.binding);
 
   return {
-    async read(rawIdentity, rawRequest) {
-      if (!options.repository.isInitialized) return null;
+    async read(rawIdentity, rawRequest, signal) {
+      if (signal?.aborted || !options.repository.isInitialized) return null;
       const identity = ReadIdentitySchema.parse(rawIdentity);
       const request = ReadRequestSchema.parse(rawRequest);
       if (identity.binding.workspaceId !== binding.workspaceId ||
@@ -39,7 +39,8 @@ export function createRepositoryReadSnapshotSource(options: {
       }
       if (request.kind === 'get_job_status') {
         if (!identity.jobIds.includes(request.jobId)) return null;
-        const job = options.readJob ? await options.readJob(identity, request.jobId) : null;
+        const job = options.readJob ? await options.readJob(identity, request.jobId, signal) : null;
+        if (signal?.aborted) return null;
         if (job) {
           const parsed = JobProjectionSchema.parse(job);
           if (parsed.jobId !== request.jobId) throw new Error('Job projection identity mismatch');
