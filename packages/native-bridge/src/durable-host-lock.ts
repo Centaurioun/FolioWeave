@@ -33,9 +33,9 @@ export async function withHostLockMutationGuard<T>(lockFilePath: string, action:
   try {
     const identity = await guard.stat();
     if (!identity.isFile() || identity.nlink !== 1) throw new HostLockStateError('UNSAFE_HOST_LOCK_MUTATION_GUARD');
-    await guard.writeFile(String(process.pid) + '\n');
-    await guard.sync();
     try {
+      await guard.writeFile(String(process.pid) + '\n');
+      await guard.sync();
       return await action();
     } finally {
       const current = await lstat(guardPath);
