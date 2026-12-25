@@ -765,6 +765,39 @@ export async function createAppServer(options: AppServerOptions = {}) {
     });
   });
 
+  // 1b. GET /api/artifacts/audit (read-only artifact integrity & orphan inspection)
+  app.get('/api/artifacts/audit', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (localPairing.enabled && !localPairing.authenticate(getCookie(req, 'folio_local_session'))) {
+      return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED' });
+    }
+    try {
+      const audit = await artifactStore.audit();
+      const totalIssues =
+        audit.orphanFileIds.length +
+        audit.missingArtifactIds.length +
+        audit.corruptArtifactIds.length;
+      return res.json({
+        status: totalIssues === 0 ? 'clean' : 'issues-detected',
+        auditedAt: new Date((options.now ?? Date.now)()).toISOString(),
+        readOnly: true,
+        counts: {
+          orphanFiles: audit.orphanFileIds.length,
+          missingArtifacts: audit.missingArtifactIds.length,
+          corruptArtifacts: audit.corruptArtifactIds.length,
+          totalIssues,
+        },
+        orphanFileIds: audit.orphanFileIds,
+        missingArtifactIds: audit.missingArtifactIds,
+        corruptArtifactIds: audit.corruptArtifactIds,
+        notice:
+          'Canlı sunucu çalışırken devam eden yazma işlemleri geçici olarak yetim (.blob) dosya gibi görünebilir. Karantina veya temizleme öncesinde sunucuyu durdurup çevrimdışı CLI ile doğrulayın.',
+      });
+    } catch {
+      return res.status(500).json({ error: 'ARTIFACT_AUDIT_FAILED' });
+    }
+  });
+
   // 2. GET /api/projects
   app.get('/api/projects', (_req, res) => {
     res.json({

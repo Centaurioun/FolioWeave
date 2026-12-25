@@ -1,9 +1,67 @@
-import { createApplicationBackup, createLocalBackup, restoreApplicationBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
+import {
+  auditApplicationArtifacts,
+  cleanupApplicationArtifacts,
+  createApplicationBackup,
+  createLocalBackup,
+  restoreApplicationBackup,
+  restoreLocalBackup,
+} from '../src/server/local-backup.ts';
+
+const USAGE =
+  'Usage: tsx tools/local-backup.ts create <workspace-dir> <new-backup-dir> | ' +
+  'restore <backup-dir> <new-workspace-dir> | ' +
+  'create-application <data-root> <new-backup-dir> | ' +
+  'restore-application <backup-dir> <new-data-root> | ' +
+  'audit-artifacts <data-root> | ' +
+  'cleanup-artifacts <data-root> [--dry-run] [--confirm-quarantine-orphans] [--quarantine-dir <new-dir>] [--confirm-cleanup-derivatives]';
 
 async function main(): Promise<void> {
-  const [operation, source, destination, ...extra] = process.argv.slice(2);
+  const [operation, ...args] = process.argv.slice(2);
+  if (operation === 'audit-artifacts') {
+    const [dataRoot, ...extra] = args;
+    if (!dataRoot || extra.length > 0) throw new Error(USAGE);
+    const result = await auditApplicationArtifacts(dataRoot);
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return;
+  }
+
+  if (operation === 'cleanup-artifacts') {
+    const [dataRoot, ...flags] = args;
+    if (!dataRoot) throw new Error(USAGE);
+    let dryRun: boolean | undefined;
+    let confirmQuarantineOrphans = false;
+    let confirmCleanupDerivatives = false;
+    let quarantineDir: string | undefined;
+    for (let i = 0; i < flags.length; i += 1) {
+      const flag = flags[i];
+      if (flag === '--dry-run') {
+        dryRun = true;
+      } else if (flag === '--confirm-quarantine-orphans') {
+        confirmQuarantineOrphans = true;
+      } else if (flag === '--confirm-cleanup-derivatives') {
+        confirmCleanupDerivatives = true;
+      } else if (flag === '--quarantine-dir') {
+        const value = flags[i + 1];
+        if (!value || value.startsWith('--')) throw new Error(USAGE);
+        quarantineDir = value;
+        i += 1;
+      } else {
+        throw new Error(USAGE);
+      }
+    }
+    const result = await cleanupApplicationArtifacts(dataRoot, {
+      ...(dryRun !== undefined ? { dryRun } : {}),
+      confirmQuarantineOrphans,
+      confirmCleanupDerivatives,
+      ...(quarantineDir ? { quarantineDir } : {}),
+    });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return;
+  }
+
+  const [source, destination, ...extra] = args;
   if (extra.length || !source || !destination || !['create', 'restore', 'create-application', 'restore-application'].includes(operation ?? '')) {
-    throw new Error('Usage: tsx tools/local-backup.ts create <workspace-dir> <new-backup-dir> | restore <backup-dir> <new-workspace-dir> | create-application <data-root> <new-backup-dir> | restore-application <backup-dir> <new-data-root>');
+    throw new Error(USAGE);
   }
   const result = operation === 'create'
     ? await createLocalBackup(source, destination)

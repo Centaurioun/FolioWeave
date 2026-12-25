@@ -22,6 +22,7 @@ export interface HealthResponse {
   phase: string;
   /** Describes project and artifact storage reported by the local server. */
   storageMode: string;
+  localPairingEnabled?: boolean;
   aiProvider: {
     available: boolean;
     configuredModel: string;
@@ -35,6 +36,22 @@ export interface HealthResponse {
     connected: boolean;
     reason?: string;
   }>;
+}
+
+export interface ArtifactAuditResponse {
+  status: 'clean' | 'issues-detected';
+  auditedAt: string;
+  readOnly: true;
+  counts: {
+    orphanFiles: number;
+    missingArtifacts: number;
+    corruptArtifacts: number;
+    totalIssues: number;
+  };
+  orphanFileIds: string[];
+  missingArtifactIds: string[];
+  corruptArtifactIds: string[];
+  notice: string;
 }
 
 export interface WorkspaceSnapshot {
@@ -133,6 +150,12 @@ async function handleJson<T>(res: Response): Promise<T> {
 export const api = {
   getHealth(): Promise<HealthResponse> {
     return fetch('/api/health').then((r) => handleJson<HealthResponse>(r));
+  },
+
+  auditArtifacts(): Promise<ArtifactAuditResponse> {
+    return fetch('/api/artifacts/audit', { cache: 'no-store' }).then((r) =>
+      handleJson<ArtifactAuditResponse>(r)
+    );
   },
 
   listProjects(): Promise<{ projects: ProjectRecord[] }> {
