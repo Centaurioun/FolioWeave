@@ -24,3 +24,11 @@ wire-bound and synthetic client-process tests also passed. TypeScript
 `tsc --noEmit --pretty false` passed after correcting a test type annotation.
 No native host, live Codex session, dependency installation or provider
 measurement was performed. These results qualify the local SDK behavior only.
+
+Independent comparison also found an inherited SDK limitation: invalid inputs
+with unknown keys produce SDK error text containing those keys, and a synthetic
+65,536-character key produced a 65,703-byte error. The old and new registrations
+returned byte-identical errors for all four tested invalid inputs; neither called
+the query client. These SDK errors bypass the adapter's encoded-result size bound.
+This remains a separate boundary to address before exposing the transport to
+untrusted clients. D6 does not change or qualify that behavior.
