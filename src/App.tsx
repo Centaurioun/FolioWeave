@@ -58,7 +58,11 @@ export default function App() {
     setSelectedArticleId,
     designerSelection,
     setDesignerSelection,
-    aiProposals,
+    aiProposalAuditLog,
+    activeAIConsent,
+    aiNoMatchByArticleId,
+    stagedAIProposal,
+    clearStagedAIProposal,
     isBusy,
     statusBanner,
     clearStatusBanner,
@@ -81,7 +85,11 @@ export default function App() {
     handleComposeIssue,
     handleValidateOperation,
     openDesignerSelection,
-    handleRequestAISuggestion,
+    handleStartAIConsent,
+    handleConfirmAIConsent,
+    handleCancelAIConsent,
+    handleAcceptAIProposal,
+    handleDismissAIProposal,
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,
@@ -565,8 +573,14 @@ export default function App() {
               onSelectArticle={setSelectedArticleId}
               onUploadDocx={handleUploadFile}
               onLoadFixture={handleLoadFixture}
-              onRequestAISuggestion={handleRequestAISuggestion}
-              aiProposalsByArticleId={aiProposals}
+              onStartAIConsent={handleStartAIConsent}
+              onConfirmAIConsent={handleConfirmAIConsent}
+              onCancelAIConsent={handleCancelAIConsent}
+              onAcceptAIProposal={handleAcceptAIProposal}
+              onDismissAIProposal={handleDismissAIProposal}
+              aiProposalAuditLog={aiProposalAuditLog}
+              activeAIConsent={activeAIConsent}
+              aiNoMatchByArticleId={aiNoMatchByArticleId}
               aiAvailable={Boolean(health?.aiProvider.available)}
               aiNotice={health?.aiProvider.notice ?? ''}
               isBusy={isBusy}
@@ -580,6 +594,9 @@ export default function App() {
               articles={snapshot.articles}
               archetypes={snapshot.archetypes}
               idmlReports={snapshot.idmlReports}
+              aiProposalAuditLog={aiProposalAuditLog}
+              stagedAIProposal={stagedAIProposal}
+              onConsumeStagedAIProposal={clearStagedAIProposal}
               onSavePlan={handleSaveIssuePlan}
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}
               onOpenLayoutSelection={openDesignerSelection}
@@ -594,8 +611,17 @@ export default function App() {
               files={snapshot.files}
               idmlReports={snapshot.idmlReports}
               articles={snapshot.articles}
+              selectedArticleId={selectedArticleId}
+              onSelectArticle={setSelectedArticleId}
               onValidateOperation={handleValidateOperation}
-              onRequestAISuggestion={handleRequestAISuggestion}
+              onStartAIConsent={handleStartAIConsent}
+              onConfirmAIConsent={handleConfirmAIConsent}
+              onCancelAIConsent={handleCancelAIConsent}
+              onAcceptAIProposal={handleAcceptAIProposal}
+              onDismissAIProposal={handleDismissAIProposal}
+              aiProposalAuditLog={aiProposalAuditLog}
+              activeAIConsent={activeAIConsent}
+              aiNoMatchByArticleId={aiNoMatchByArticleId}
               aiAvailable={Boolean(health?.aiProvider.available)}
               isBusy={isBusy}
               plan={activeIssuePlan ?? undefined}

@@ -1,10 +1,10 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 
 export const AI_CONSENT_TTL_MS = 2 * 60 * 1000;
 export const AI_CONSENT_DISCLOSURE_VERSION = 'gemini-minimized-v1';
-export const AI_CONSENT_PURPOSE = 'Suggest a layout archetype from minimized structural article metadata.';
-export const AI_CONSENT_SCOPE = 'Gemini receives editorial role, word/segment/table/footnote/image counts, segment roles, archetype content roles, and expected layout slot tokens only when they match a fixed FolioWeave allowlist (headline, subtitle, byline, heroImage, lead, heading, body, pullQuote, table, footnote, caption). Unknown slot labels are omitted. It does not receive source text, names, filenames, IDs, media, or source hashes.';
-export const AI_CONSENT_RETENTION = 'Google Gemini API terms vary by billing status and region. Unpaid service content may be used to improve Google products and reviewed by humans. Paid service prompts are not used for product improvement, but Google may retain prompts/responses for a limited period for abuse monitoring and legal requirements. Current official terms: https://ai.google.dev/gemini-api/terms ; https://ai.google.dev/gemini-api/docs/zdr';
+export const AI_CONSENT_PURPOSE = 'Minimize edilmiş yapısal makale üstverisinden uygun mizanpaj arketipi adaylarını önermek.';
+export const AI_CONSENT_SCOPE = 'Gemini yalnızca editoryal rol, kelime/bölüm/tablo/dipnot/görsel sayıları, bölüm rolleri, arketip içerik rolleri ve sabit FolioWeave izin listesiyle eşleşen mizanpaj yuva belirteçlerini (headline, subtitle, byline, heroImage, lead, heading, body, pullQuote, table, footnote, caption) alır. Bilinmeyen yuva etiketleri çıkarılır. Kaynak metin, yazar/kişi adları, dosya adları, kimlikler, medya veya kaynak özetleri (SHA-256) gönderilmez.';
+export const AI_CONSENT_RETENTION = 'Google Gemini API koşulları faturalandırma durumuna ve bölgeye göre değişir. Ücretsiz hizmet içeriği Google ürünlerini geliştirmek için kullanılabilir ve insan incelemesine tabi tutulabilir. Ücretli hizmet istemleri ürün geliştirme için kullanılmaz; ancak Google kötüye kullanım izleme ve yasal yükümlülükler kapsamında istem ve yanıtları sınırlı süre saklayabilir. Güncel resmi koşullar: https://ai.google.dev/gemini-api/terms ; https://ai.google.dev/gemini-api/docs/zdr';
 
 const MAX_SCOPE_ID_LENGTH = 256;
 const MAX_TOKEN_LENGTH = 256;
@@ -18,11 +18,16 @@ export interface AIConsentOptIn {
 }
 
 interface Grant {
+  grantId: string;
   projectId: string;
   articleId: string;
   sourceSha256: string;
   expiresAt: number;
 }
+
+export type AIConsentConsumeResult =
+  | { consumed: true; consentGrantId: string }
+  | { consumed: false };
 
 function isValidScopeId(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_SCOPE_ID_LENGTH && !CONTROL_OR_WHITESPACE.test(value);
@@ -68,7 +73,8 @@ export class AIConsentGrants {
       throw new Error('AI_CONSENT_CAPACITY_REACHED');
     }
     const token = randomBytes(32).toString('base64url');
-    this.grants.set(token, { projectId, articleId, sourceSha256, expiresAt: now + AI_CONSENT_TTL_MS });
+    const grantId = `grant-${randomUUID()}`;
+    this.grants.set(token, { grantId, projectId, articleId, sourceSha256, expiresAt: now + AI_CONSENT_TTL_MS });
     return token;
   }
 
@@ -78,16 +84,16 @@ export class AIConsentGrants {
     return this.grants.delete(token);
   }
 
-  consume(token: string, projectId: string, articleId: string, sourceSha256: string): boolean {
+  consumeWithReference(token: string, projectId: string, articleId: string, sourceSha256: string): AIConsentConsumeResult {
     const now = this.now();
     if (!isValidToken(token)) {
       this.sweep(now);
-      return false;
+      return { consumed: false };
     }
     const grant = this.grants.get(token);
     this.grants.delete(token);
     this.sweep(now);
-    return Boolean(
+    const matched = Boolean(
       grant &&
       grant.expiresAt > now &&
       isValidScopeId(projectId) &&
@@ -97,6 +103,11 @@ export class AIConsentGrants {
       grant.articleId === articleId &&
       grant.sourceSha256 === sourceSha256,
     );
+    return matched && grant ? { consumed: true, consentGrantId: grant.grantId } : { consumed: false };
+  }
+
+  consume(token: string, projectId: string, articleId: string, sourceSha256: string): boolean {
+    return this.consumeWithReference(token, projectId, articleId, sourceSha256).consumed;
   }
 
   private sweep(now: number = this.now()) {

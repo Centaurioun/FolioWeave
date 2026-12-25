@@ -8,9 +8,10 @@ import {
   Upload,
 } from 'lucide-react';
 import {
-  AIArticleProposal,
+  PersistedAIProposalAuditRecord,
   StructuredArticle,
 } from '../../packages/contracts/src/index.ts';
+import { AIProposalPanel, type ActiveAIConsentState } from './AIProposalPanel.tsx';
 
 interface ManuscriptLibraryViewProps {
   articles: StructuredArticle[];
@@ -18,8 +19,14 @@ interface ManuscriptLibraryViewProps {
   onSelectArticle: (articleId: string) => void;
   onUploadDocx: (file: File) => Promise<void>;
   onLoadFixture: (fixtureKey: string) => Promise<void>;
-  onRequestAISuggestion: (articleId: string) => Promise<void>;
-  aiProposalsByArticleId: Record<string, AIArticleProposal>;
+  onStartAIConsent: (articleId: string) => Promise<void>;
+  onConfirmAIConsent: () => Promise<void>;
+  onCancelAIConsent: () => void;
+  onAcceptAIProposal: (proposalId: string, archetypeId: string) => Promise<void>;
+  onDismissAIProposal: (proposalId: string) => Promise<void>;
+  aiProposalAuditLog: PersistedAIProposalAuditRecord[];
+  activeAIConsent: ActiveAIConsentState | null;
+  aiNoMatchByArticleId: Record<string, string>;
   aiAvailable: boolean;
   aiNotice: string;
   isBusy: boolean;
@@ -31,8 +38,14 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
   onSelectArticle,
   onUploadDocx,
   onLoadFixture,
-  onRequestAISuggestion,
-  aiProposalsByArticleId,
+  onStartAIConsent,
+  onConfirmAIConsent,
+  onCancelAIConsent,
+  onAcceptAIProposal,
+  onDismissAIProposal,
+  aiProposalAuditLog,
+  activeAIConsent,
+  aiNoMatchByArticleId,
   aiAvailable,
   aiNotice,
   isBusy,
@@ -59,9 +72,9 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
     });
   }, [currentArticle, blockSearch, roleFilter]);
 
-  const currentProposal = currentArticle
-    ? aiProposalsByArticleId[currentArticle.articleId]
-    : undefined;
+  const currentArticleNoMatch = currentArticle
+    ? aiNoMatchByArticleId[currentArticle.articleId] ?? null
+    : null;
 
   return (
     <div className="space-y-8">
@@ -204,7 +217,7 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                   <button
                     type="button"
                     disabled={isBusy}
-                    onClick={() => void onRequestAISuggestion(currentArticle.articleId)}
+                    onClick={() => void onStartAIConsent(currentArticle.articleId)}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded-md transition-colors whitespace-nowrap shrink-0"
                   >
                     <Sparkles className="w-3.5 h-3.5 text-[#9A3412]" />
@@ -216,20 +229,20 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                 </div>
               </div>
 
-              {/* AI Proposal Box if requested */}
-              {currentProposal && (
-                <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded-md space-y-2 text-xs">
-                  <div className="flex items-center justify-between font-mono tabular-nums text-[#1C1917]">
-                    <strong>GEMINI YAPISAL ÖNERİSİ (Onay Bekliyor)</strong>
-                    <span>Güven: {(currentProposal.confidence * 100).toFixed(0)}%</span>
-                  </div>
-                  <p className="text-[#292524]">{currentProposal.rationale}</p>
-                  <div className="font-mono text-[#57534E]">
-                    Önerilen Tür: <strong>{currentProposal.suggestedEditorialType}</strong> · Aday Arketipler:{' '}
-                    <strong>{currentProposal.recommendedArchetypeIds.join(', ')}</strong>
-                  </div>
-                </div>
-              )}
+              {/* Inline Consent, Actionable AI Proposal & Persisted Decision Log */}
+              <AIProposalPanel
+                article={currentArticle}
+                records={aiProposalAuditLog}
+                activeConsent={activeAIConsent}
+                noMatchMessage={currentArticleNoMatch}
+                aiAvailable={aiAvailable}
+                isBusy={isBusy}
+                onStartConsent={onStartAIConsent}
+                onConfirmConsent={onConfirmAIConsent}
+                onCancelConsent={onCancelAIConsent}
+                onAcceptProposal={onAcceptAIProposal}
+                onDismissProposal={onDismissAIProposal}
+              />
 
               {/* Loss Accounting Strip */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 py-3 px-4 bg-[#F3EFE6] border border-[#E7E2D8] rounded-md text-xs">

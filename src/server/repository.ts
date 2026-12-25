@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { constants as fsConstants, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, lstatSync, fstatSync, fsyncSync, chmodSync, existsSync, unlinkSync } from 'node:fs';
 import {
+  AIArticleProposal,
+  AIArticleProposalSchema,
   DesignProfile,
   DesignProfileSchema,
   IdmlInspectionReport,
@@ -12,6 +14,8 @@ import {
   IssueCompositionRecordV2Schema,
   LegacyIssueCompositionRecordSchema,
   LayoutArchetype,
+  PersistedAIProposalAuditRecord,
+  PersistedAIProposalAuditRecordSchema,
   ProjectRecord,
   ProjectRecordSchema,
   SCHEMA_VERSION,
@@ -42,6 +46,7 @@ export interface ProjectWorkspaceSnapshot {
   issueCompositions: IssueCompositionRecord[];
   designProfile: DesignProfile;
   archetypes: LayoutArchetype[];
+  aiProposalAuditLog: PersistedAIProposalAuditRecord[];
 }
 
 export function sanitizeFilename(rawName: string): string {
@@ -58,6 +63,7 @@ interface PersistedWorkspace {
   issuePlans: Array<[string, VersionedIssuePlan]>;
   designProfiles: Array<[string, DesignProfile]>;
   issueCompositions: Array<[string, IssueCompositionRecord]>;
+  aiProposalAuditLog?: Array<[string, PersistedAIProposalAuditRecord]>;
 }
 
 const SOURCE_FILE_ID = /^file-[a-f0-9]{8}$/;
@@ -72,6 +78,7 @@ export class ProjectRepository {
   private issuePlans = new Map<string, VersionedIssuePlan>();
   private designProfiles = new Map<string, DesignProfile>();
   private issueCompositions = new Map<string, IssueCompositionRecord>();
+  private aiProposalAuditLog = new Map<string, PersistedAIProposalAuditRecord>();
   private committedWorkspace: PersistedWorkspace | null = null;
   private committedFileBuffers = new Map<string, Buffer>();
   private persistenceUncertain = false;
@@ -134,7 +141,8 @@ export class ProjectRepository {
       try { manifestBytes = readFileSync(manifestFd, 'utf8'); } finally { closeSync(manifestFd); }
       const raw = JSON.parse(manifestBytes) as Partial<PersistedWorkspace>;
       if (raw.schemaVersion !== 1 || !Array.isArray(raw.projects) || !Array.isArray(raw.files) ||
-          !Array.isArray(raw.idmlReports) || !Array.isArray(raw.articles) || !Array.isArray(raw.issuePlans) || !Array.isArray(raw.designProfiles)) {
+          !Array.isArray(raw.idmlReports) || !Array.isArray(raw.articles) || !Array.isArray(raw.issuePlans) || !Array.isArray(raw.designProfiles) ||
+          (raw.aiProposalAuditLog !== undefined && !Array.isArray(raw.aiProposalAuditLog))) {
         throw new Error('Invalid project workspace manifest');
       }
       const parsed: PersistedWorkspace = {
@@ -146,6 +154,7 @@ export class ProjectRepository {
         issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
         designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
         issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
+        aiProposalAuditLog: (raw.aiProposalAuditLog ?? []).map(([id, value]) => [id, PersistedAIProposalAuditRecordSchema.parse(value)]),
       };
       const projectIds = new Set(parsed.projects.map((project) => project.projectId));
       const filesById = new Map<string, UploadedFileRecord>();
@@ -196,6 +205,12 @@ export class ProjectRepository {
       for (const [id, value] of parsed.issueCompositions) {
         if (id !== value.compositionId || !projectIds.has(value.projectId)) throw new Error('Persisted composition reference is invalid');
         this.issueCompositions.set(id, value);
+      }
+      for (const [id, value] of parsed.aiProposalAuditLog ?? []) {
+        if (id !== value.proposalId || !projectIds.has(value.projectId)) {
+          throw new Error('Persisted AI proposal reference is invalid');
+        }
+        this.aiProposalAuditLog.set(id, value);
       }
       this.initialized = true;
       this.rememberCommittedWorkspace(parsed);
@@ -424,6 +439,7 @@ export class ProjectRepository {
       issueCompositions,
       designProfile: workspaceDesignProfile,
       archetypes: workspaceDesignProfile.archetypes,
+      aiProposalAuditLog: this.listAIProposals(projectId),
     };
   }
 
@@ -745,6 +761,80 @@ export class ProjectRepository {
     this.persist();
   }
 
+  listAIProposals(projectId: string): PersistedAIProposalAuditRecord[] {
+    return [...this.aiProposalAuditLog.values()]
+      .filter((record) => record.projectId === projectId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  getAIProposal(proposalId: string): PersistedAIProposalAuditRecord | undefined {
+    return this.aiProposalAuditLog.get(proposalId);
+  }
+
+  recordAIProposal(input: {
+    projectId: string;
+    articleId: string;
+    sourceDigest: string;
+    consentGrantId: string;
+    proposal: AIArticleProposal;
+  }): PersistedAIProposalAuditRecord {
+    const snap = this.getWorkspaceSnapshot(input.projectId);
+    const article = snap?.articles.find((candidate) => candidate.articleId === input.articleId);
+    if (!snap || !article) throw new Error('AI_ARTICLE_NOT_FOUND');
+    const validatedProposal = AIArticleProposalSchema.parse(input.proposal);
+    const now = new Date().toISOString();
+    const record = PersistedAIProposalAuditRecordSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      proposalId: `aiprop-${crypto.randomUUID()}`,
+      projectId: input.projectId,
+      articleId: input.articleId,
+      sourceDigest: input.sourceDigest,
+      consentGrantId: input.consentGrantId,
+      proposal: validatedProposal,
+      decisionStatus: 'pending',
+      appliedArchetypeId: null,
+      createdAt: now,
+      updatedAt: now,
+      decidedAt: null,
+    });
+    this.aiProposalAuditLog.set(record.proposalId, record);
+    this.persist();
+    return record;
+  }
+
+  recordAIProposalDecision(input: {
+    projectId: string;
+    proposalId: string;
+    decision: 'accepted' | 'dismissed';
+    appliedArchetypeId?: string;
+  }): PersistedAIProposalAuditRecord {
+    const existing = this.aiProposalAuditLog.get(input.proposalId);
+    if (!existing || existing.projectId !== input.projectId) {
+      throw new Error('AI_PROPOSAL_NOT_FOUND');
+    }
+    const snap = this.getWorkspaceSnapshot(input.projectId);
+    const article = snap?.articles.find((candidate) => candidate.articleId === existing.articleId);
+    if (input.decision === 'accepted') {
+      if (!article || article.sourceSha256 !== existing.sourceDigest) {
+        throw new Error('AI_PROPOSAL_STALE');
+      }
+      if (!input.appliedArchetypeId || !existing.proposal.recommendedArchetypeIds.includes(input.appliedArchetypeId)) {
+        throw new Error('AI_PROPOSAL_ARCHETYPE_INVALID');
+      }
+    }
+    const now = new Date().toISOString();
+    const updated = PersistedAIProposalAuditRecordSchema.parse({
+      ...existing,
+      decisionStatus: input.decision,
+      appliedArchetypeId: input.decision === 'accepted' ? (input.appliedArchetypeId ?? null) : null,
+      updatedAt: now,
+      decidedAt: now,
+    });
+    this.aiProposalAuditLog.set(updated.proposalId, updated);
+    this.persist();
+    return updated;
+  }
+
   saveIssuePlan(plan: VersionedIssuePlan): void {
     // Validate the persisted contract before mutating repository state. In particular,
     // section identity and membership must survive both the in-memory and manifest paths.
@@ -790,6 +880,7 @@ export class ProjectRepository {
       issuePlans: [...this.issuePlans.entries()],
       designProfiles: [...this.designProfiles.entries()],
       issueCompositions: [...this.issueCompositions.entries()],
+      aiProposalAuditLog: [...this.aiProposalAuditLog.entries()],
     };
     const target = path.join(this.dataRoot, 'workspace-v1.json');
     const temporary = path.join(this.dataRoot, `.workspace-${crypto.randomUUID()}.tmp`);
@@ -834,6 +925,7 @@ export class ProjectRepository {
     this.issuePlans = new Map(state.issuePlans);
     this.designProfiles = new Map(state.designProfiles);
     this.issueCompositions = new Map(state.issueCompositions ?? []);
+    this.aiProposalAuditLog = new Map(state.aiProposalAuditLog ?? []);
   }
 }
 

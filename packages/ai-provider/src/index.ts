@@ -32,6 +32,53 @@ export function getAIProviderStatus(): AIProviderStatus {
   };
 }
 
+export interface MinimizedAIPayload {
+  articleSummary: {
+    deterministicRole: StructuredArticle['editorialType'];
+    totalWords: number;
+    segmentCount: number;
+    tablesCount: number;
+    footnotesCount: number;
+    imagesCount: number;
+    segmentRoles: string[];
+  };
+  archetypeCatalog: Array<{
+    option: number;
+    contentRole: LayoutArchetype['contentRole'];
+    expectedSlots: string[];
+  }>;
+}
+
+/**
+ * Builds the exact minimized structural JSON payload sent to Gemini.
+ * Names, manuscript prose, filenames, article/file identifiers, media,
+ * and source digests are intentionally excluded and remain strictly local.
+ */
+export function buildMinimizedAIPayload(
+  article: StructuredArticle,
+  availableArchetypes: ReadonlyArray<LayoutArchetype>,
+): MinimizedAIPayload {
+  const articleSummary = {
+    deterministicRole: article.editorialType,
+    totalWords: article.lossAccounting.totalWordsExtracted,
+    segmentCount: article.segments.length,
+    tablesCount: article.lossAccounting.tablesDetected,
+    footnotesCount: article.lossAccounting.footnotesDetected,
+    imagesCount: article.images.length,
+    segmentRoles: [...new Set(article.segments.map((s) => s.role))].sort(),
+  };
+
+  const archetypeCatalog = availableArchetypes.map((a, index) => ({
+    // IDs and user-authored labels may identify a publication or contain names.
+    // Send stable ordinal choices and safe structural attributes only.
+    option: index + 1,
+    contentRole: a.contentRole,
+    expectedSlots: a.expectedSlots.filter((slot) => STRUCTURAL_SLOT_ALLOWLIST.has(slot)),
+  }));
+
+  return { articleSummary, archetypeCatalog };
+}
+
 export async function suggestArticleArchetypeWithGemini(
   article: StructuredArticle,
   availableArchetypes: ReadonlyArray<LayoutArchetype>,
@@ -58,25 +105,10 @@ export async function suggestArticleArchetypeWithGemini(
     throw new Error('ARKETIP_LISTESI_BOS: Öneri yapılacak kayıtlı mizanpaj arketipi bulunamadı.');
   }
 
-  // Send only coarse structural metadata. Names, text, file/article identifiers,
-  // image references, and source digests remain local.
-  const boundedSummary = {
-    deterministicRole: article.editorialType,
-    totalWords: article.lossAccounting.totalWordsExtracted,
-    segmentCount: article.segments.length,
-    tablesCount: article.lossAccounting.tablesDetected,
-    footnotesCount: article.lossAccounting.footnotesDetected,
-    imagesCount: article.images.length,
-    segmentRoles: [...new Set(article.segments.map((s) => s.role))].sort(),
-  };
-
-  const archetypeCatalog = availableArchetypes.map((a) => ({
-    // IDs and user-authored labels may identify a publication or contain names.
-    // Send stable ordinal choices and safe structural attributes only.
-    option: availableArchetypes.indexOf(a) + 1,
-    contentRole: a.contentRole,
-    expectedSlots: a.expectedSlots.filter((slot) => STRUCTURAL_SLOT_ALLOWLIST.has(slot)),
-  }));
+  const { articleSummary: boundedSummary, archetypeCatalog } = buildMinimizedAIPayload(
+    article,
+    availableArchetypes,
+  );
 
   const modelName = status.configuredModel;
   const isGemini3Or4 = modelName.includes('gemini-3') || modelName.includes('gemini-4');

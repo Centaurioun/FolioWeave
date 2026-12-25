@@ -1,14 +1,21 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type {
-  AIArticleProposal,
   EditOperation,
   IssueCompositionRequest,
   IssuePlanArticleItem,
+  PersistedAIProposalAuditRecord,
   ProjectRecord,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
-import { api, type HealthResponse, type WorkspaceSnapshot } from '../lib/api.ts';
+import { api, ApiRequestError, type HealthResponse, type WorkspaceSnapshot } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
+import type { ActiveAIConsentState } from '../components/AIProposalPanel.tsx';
+
+export interface StagedAIProposalForPlanner {
+  proposalId: string;
+  articleId: string;
+  archetypeId: string;
+}
 
 export type NavSectionId =
   | 'kontrol-merkezi'
@@ -289,7 +296,9 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
   const [designerSelection, setDesignerSelection] = useState<DesignerWorkspaceSelection | null>(null);
-  const [aiProposals, setAiProposals] = useState<Record<string, AIArticleProposal>>({});
+  const [activeAIConsent, setActiveAIConsent] = useState<ActiveAIConsentState | null>(null);
+  const [aiNoMatchByArticleId, setAiNoMatchByArticleId] = useState<Record<string, string>>({});
+  const [stagedAIProposal, setStagedAIProposal] = useState<StagedAIProposalForPlanner | null>(null);
 
   // UI states
   const [isBusy, setIsBusy] = useState<boolean>(false);
@@ -585,38 +594,149 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     requestNavigation('mizanpaj-calisma-alani');
   };
 
-  const handleRequestAISuggestion = async (articleId: string) => {
+  const aiProposalAuditLog: PersistedAIProposalAuditRecord[] = snapshot?.aiProposalAuditLog ?? [];
+
+  const handleStartAIConsent = async (articleId: string) => {
+    if (!selectedProjectId) return;
     setIsBusy(true);
     setStatusBanner(null);
     try {
-      const { grant } = await apiClient.consentToAISuggestion({
+      const preview = await apiClient.getAIPayloadPreview({
         projectId: selectedProjectId,
         articleId,
+      });
+      const article = snapshot?.articles.find((candidate) => candidate.articleId === articleId);
+      setActiveAIConsent({
+        articleId,
+        articleTitle: article?.title ?? articleId,
+        preview,
+      });
+      setAiNoMatchByArticleId((prev) => {
+        if (!(articleId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[articleId];
+        return copy;
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: (err as Error).message,
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleCancelAIConsent = () => {
+    setActiveAIConsent(null);
+    setStatusBanner({
+      type: 'info',
+      text: 'Gemini isteği iptal edildi; hiçbir makale verisi gönderilmedi.',
+    });
+  };
+
+  const handleConfirmAIConsent = async () => {
+    if (!activeAIConsent || !selectedProjectId) return;
+    const { articleId, preview } = activeAIConsent;
+    setIsBusy(true);
+    setStatusBanner(null);
+    try {
+      const { grant } = await apiClient.issueAIConsent({
+        projectId: selectedProjectId,
+        articleId,
+        disclosureVersion: preview.disclosure.disclosureVersion,
       });
       const res = await apiClient.suggestArticleWithAI({
         projectId: selectedProjectId,
         articleId,
         grant,
       });
-      setAiProposals((prev) => ({
-        ...prev,
-        [articleId]: res.proposal,
-      }));
+      setActiveAIConsent(null);
+      if (res.aiProposalAuditLog) {
+        setSnapshot((prev) => (prev ? { ...prev, aiProposalAuditLog: res.aiProposalAuditLog } : prev));
+      } else {
+        await refreshWorkspace(selectedProjectId);
+      }
+      setAiNoMatchByArticleId((prev) => {
+        if (!(articleId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[articleId];
+        return copy;
+      });
       setStatusBanner({
         type: 'success',
-        text: `Gemini (${health?.aiProvider.configuredModel}) makale için mizanpaj arketipi önerisini üretti.`,
+        text: `Gemini (${health?.aiProvider.configuredModel ?? 'sunucu'}) makale için mizanpaj arketipi önerisini üretti ve projects-v1 yerel günlüğüne kaydetti.`,
       });
     } catch (err) {
-      if ((err as Error).message === 'AI_CONSENT_CANCELLED') {
+      setActiveAIConsent(null);
+      if (err instanceof ApiRequestError && err.code === 'AI_NO_MATCH') {
+        setAiNoMatchByArticleId((prev) => ({
+          ...prev,
+          [articleId]: err.message,
+        }));
         setStatusBanner({
           type: 'info',
-          text: 'Gemini isteği iptal edildi; hiçbir makale verisi gönderilmedi.',
+          text: err.message,
         });
-        setIsBusy(false);
         return;
       }
       setStatusBanner({
         type: 'info',
+        text: (err as Error).message,
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleAcceptAIProposal = async (proposalId: string, archetypeId: string) => {
+    if (!selectedProjectId) return;
+    setIsBusy(true);
+    setStatusBanner(null);
+    try {
+      const res = await apiClient.recordAIProposalDecision(proposalId, {
+        projectId: selectedProjectId,
+        decision: 'accepted',
+        appliedArchetypeId: archetypeId,
+      });
+      setSnapshot((prev) => (prev ? { ...prev, aiProposalAuditLog: res.aiProposalAuditLog } : prev));
+      setStagedAIProposal({
+        proposalId: res.record.proposalId,
+        articleId: res.record.articleId,
+        archetypeId,
+      });
+      requestNavigation('sayi-planlayici');
+      setStatusBanner({
+        type: 'success',
+        text: `AI önerisi (${archetypeId}) yerel denetim günlüğüne kabul edildi ve Sayı Planlayıcı taslağına aktarıldı. Kalıcı kayıt için planı kaydetmeyi unutmayın.`,
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: (err as Error).message,
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleDismissAIProposal = async (proposalId: string) => {
+    if (!selectedProjectId) return;
+    setIsBusy(true);
+    setStatusBanner(null);
+    try {
+      const res = await apiClient.recordAIProposalDecision(proposalId, {
+        projectId: selectedProjectId,
+        decision: 'dismissed',
+      });
+      setSnapshot((prev) => (prev ? { ...prev, aiProposalAuditLog: res.aiProposalAuditLog } : prev));
+      setStatusBanner({
+        type: 'info',
+        text: 'AI önerisi reddedildi ve karar projects-v1 yerel günlüğüne kaydedildi.',
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
         text: (err as Error).message,
       });
     } finally {
@@ -662,7 +782,11 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     setSelectedArticleId,
     designerSelection,
     setDesignerSelection,
-    aiProposals,
+    aiProposalAuditLog,
+    activeAIConsent,
+    aiNoMatchByArticleId,
+    stagedAIProposal,
+    clearStagedAIProposal: () => setStagedAIProposal(null),
     isBusy,
     statusBanner,
     clearStatusBanner: () => setStatusBanner(null),
@@ -685,7 +809,11 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     handleComposeIssue,
     handleValidateOperation,
     openDesignerSelection,
-    handleRequestAISuggestion,
+    handleStartAIConsent,
+    handleConfirmAIConsent,
+    handleCancelAIConsent,
+    handleAcceptAIProposal,
+    handleDismissAIProposal,
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,

@@ -9,6 +9,7 @@ import {
   IssueCompositionRecordV2,
   IssueCompositionRequest,
   LayoutArchetype,
+  PersistedAIProposalAuditRecord,
   ProjectRecord,
   StoryContinuationPlanningResult,
   StoryFlowAnalysis,
@@ -46,6 +47,52 @@ export interface WorkspaceSnapshot {
   issueCompositions: IssueCompositionRecord[];
   designProfile: DesignProfile;
   archetypes: LayoutArchetype[];
+  aiProposalAuditLog?: PersistedAIProposalAuditRecord[];
+}
+
+export interface AIDisclosureInfo {
+  provider: string;
+  purpose: string;
+  scope: string;
+  retention: string;
+  disclosureVersion: string;
+}
+
+export interface AIPayloadPreviewResponse {
+  projectId: string;
+  articleId: string;
+  sourceDigest: string;
+  disclosure: AIDisclosureInfo;
+  minimizedPayload: {
+    articleSummary: {
+      deterministicRole: StructuredArticle['editorialType'];
+      totalWords: number;
+      segmentCount: number;
+      tablesCount: number;
+      footnotesCount: number;
+      imagesCount: number;
+      segmentRoles: string[];
+    };
+    archetypeCatalog: Array<{
+      option: number;
+      contentRole: LayoutArchetype['contentRole'];
+      expectedSlots: string[];
+    }>;
+  };
+}
+
+export class ApiRequestError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly outcome?: string;
+
+  constructor(message: string, status: number, code: string, outcome?: string) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.code = code;
+    this.outcome = outcome;
+  }
 }
 
 export interface GeneratedArtifactRecord {
@@ -125,7 +172,18 @@ export interface StoryFlowRequestIdentity {
 async function handleJson<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `İstek başarısız oldu (HTTP ${res.status})`);
+    const code = typeof data.code === 'string'
+      ? data.code
+      : typeof data.error === 'string'
+      ? data.error
+      : `HTTP_${res.status}`;
+    const message = typeof data.message === 'string' && data.message.trim().length > 0
+      ? data.message
+      : typeof data.error === 'string' && data.error.trim().length > 0
+      ? data.error
+      : `İstek başarısız oldu (HTTP ${res.status})`;
+    const outcome = typeof data.outcome === 'string' ? data.outcome : undefined;
+    throw new ApiRequestError(message, res.status, code, outcome);
   }
   return data as T;
 }
@@ -309,25 +367,73 @@ export const api = {
     return fetch(`/api/compositions/${encodeURIComponent(compositionId)}?${query}`).then((response) => handleJson(response));
   },
 
+  getAIPayloadPreview(payload: {
+    projectId: string;
+    articleId: string;
+  }): Promise<AIPayloadPreviewResponse> {
+    const query = new URLSearchParams({
+      projectId: payload.projectId,
+      articleId: payload.articleId,
+    });
+    return fetch(`/api/ai/payload-preview?${query}`, { cache: 'no-store' }).then((r) =>
+      handleJson<AIPayloadPreviewResponse>(r)
+    );
+  },
+
+  issueAIConsent(payload: {
+    projectId: string;
+    articleId: string;
+    disclosureVersion: string;
+  }): Promise<{ grant: string; expiresInMs: number }> {
+    return fetch('/api/ai/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, confirmed: true }),
+    }).then((r) => handleJson<{ grant: string; expiresInMs: number }>(r));
+  },
+
   suggestArticleWithAI(payload: {
     projectId: string;
     articleId: string;
     grant: string;
-  }): Promise<{ proposal: AIArticleProposal }> {
+  }): Promise<{
+    proposal: AIArticleProposal;
+    record?: PersistedAIProposalAuditRecord;
+    aiProposalAuditLog?: PersistedAIProposalAuditRecord[];
+  }> {
     return fetch('/api/ai/suggest-article', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }).then((r) => handleJson<{ proposal: AIArticleProposal }>(r));
+    }).then((r) =>
+      handleJson<{
+        proposal: AIArticleProposal;
+        record?: PersistedAIProposalAuditRecord;
+        aiProposalAuditLog?: PersistedAIProposalAuditRecord[];
+      }>(r)
+    );
   },
 
-  async consentToAISuggestion(payload: { projectId: string; articleId: string }): Promise<{ grant: string; expiresInMs: number }> {
-    const disclosure = await fetch('/api/ai/disclosure').then((r) => handleJson<{ provider: string; purpose: string; scope: string; retention: string; disclosureVersion: string }>(r));
-    const approved = window.confirm(`${disclosure.provider} — açık onay\n\nAmaç: ${disclosure.purpose}\n\nGönderilecek veri: ${disclosure.scope}\n\nSaklama ve kullanım: ${disclosure.retention}\n\nDevam ederseniz bu makale için iki dakika içinde tek kullanımlık onay verilir.`);
-    if (!approved) throw new Error('AI_CONSENT_CANCELLED');
-    return fetch('/api/ai/consent', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...payload, confirmed: true, disclosureVersion: disclosure.disclosureVersion }),
-    }).then((r) => handleJson<{ grant: string; expiresInMs: number }>(r));
+  recordAIProposalDecision(
+    proposalId: string,
+    payload: {
+      projectId: string;
+      decision: 'accepted' | 'dismissed';
+      appliedArchetypeId?: string;
+    }
+  ): Promise<{
+    record: PersistedAIProposalAuditRecord;
+    aiProposalAuditLog: PersistedAIProposalAuditRecord[];
+  }> {
+    return fetch(`/api/ai/proposals/${encodeURIComponent(proposalId)}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then((r) =>
+      handleJson<{
+        record: PersistedAIProposalAuditRecord;
+        aiProposalAuditLog: PersistedAIProposalAuditRecord[];
+      }>(r)
+    );
   },
 };
