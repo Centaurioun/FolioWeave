@@ -135,9 +135,10 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
     });
     if (!Array.isArray(status.data) || status.data.length !== 1 || status.nextCursor != null) fail();
     const server: unknown = (status.data as unknown[])[0];
+    const allowedTools = ['system_status', 'list_projects', 'get_project_overview', 'get_job_status'];
     if (!object(server) || server.name !== options.serverName || !object(server.tools) ||
-        !['system_status', 'list_projects', 'get_project_overview', 'get_job_status']
-          .every(name => object((server.tools as RecordValue)[name])) || server.toolsError != null) fail();
+        Object.keys(server.tools).length !== allowedTools.length ||
+        !allowedTools.every(name => object((server.tools as RecordValue)[name])) || server.toolsError != null) fail();
     async function call(tool: string, args: RecordValue) {
       return request('mcpServer/tool/call', { threadId, server: options.serverName, tool, arguments: args });
     }
