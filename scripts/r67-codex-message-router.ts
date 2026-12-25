@@ -6,6 +6,7 @@ const object = (v: unknown): v is ObjectValue => typeof v === 'object' && v !== 
 const nonempty = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
 const MAX_FRAME = 1024 * 1024;
 const MAX_NOTIFICATIONS = 32;
+const MAX_FRAME_FRAGMENTS = 4096;
 const MAX_TOTAL_BYTES = 8 * MAX_FRAME;
 type Pending = {
   stage: ProbeStage; id: number; started: number;
@@ -30,7 +31,11 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
   let failure: ProbeFailure | null = null;
   let stage: ProbeStage = 'process_start';
   let nextId = 0;
-  let frame = Buffer.alloc(0);
+  // Grow geometrically so fragmented input copies each byte only a bounded
+  // number of times. The fragment cap also bounds per-frame event overhead.
+  let frame = Buffer.alloc(4096);
+  let frameLength = 0;
+  let frameFragments = 0;
   let totalBytes = 0;
   let notifications = 0;
   let threadId: string | null = null;
@@ -111,6 +116,12 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
   }
   input.on('data', (chunk: Buffer | string) => {
     if (failure) return;
+    if (!Buffer.isBuffer(chunk) && typeof chunk !== 'string') { fail('invalid_frame'); return; }
+    if (typeof chunk === 'string' &&
+        (chunk.length > MAX_TOTAL_BYTES - totalBytes ||
+         Buffer.byteLength(chunk, 'utf8') > MAX_TOTAL_BYTES - totalBytes)) {
+      fail('frame_limit'); return;
+    }
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     totalBytes += bytes.length;
     if (totalBytes > MAX_TOTAL_BYTES) { fail('frame_limit'); return; }
@@ -118,13 +129,26 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
     while (offset < bytes.length && !failure) {
       const end = bytes.indexOf(10, offset);
       const stop = end < 0 ? bytes.length : end;
-      if (frame.length + stop - offset > MAX_FRAME) { fail('frame_limit'); return; }
-      frame = Buffer.concat([frame, bytes.subarray(offset, stop)]);
+      const count = stop - offset;
+      const required = frameLength + count;
+      if (required > MAX_FRAME || (count > 0 && ++frameFragments > MAX_FRAME_FRAGMENTS)) {
+        fail('frame_limit'); return;
+      }
+      if (required > frame.length) {
+        let capacity = frame.length;
+        while (capacity < required) capacity = Math.min(MAX_FRAME, capacity * 2);
+        const grown = Buffer.alloc(capacity);
+        frame.copy(grown, 0, 0, frameLength);
+        frame = grown;
+      }
+      bytes.copy(frame, frameLength, offset, stop);
+      frameLength = required;
       if (end < 0) break;
       let decoded: string;
-      try { decoded = new TextDecoder('utf-8', {fatal:true}).decode(frame); }
+      try { decoded = new TextDecoder('utf-8', {fatal:true}).decode(frame.subarray(0, frameLength)); }
       catch { fail('invalid_utf8'); return; }
-      frame = Buffer.alloc(0);
+      frameLength = 0;
+      frameFragments = 0;
       let parsed: unknown;
       try { parsed = JSON.parse(decoded); } catch { fail('invalid_json'); return; }
       receive(parsed);
@@ -135,7 +159,7 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
   input.on('end', () => {
     ended = true;
     if (failure) return;
-    if (frame.length) { fail('invalid_frame'); return; }
+    if (frameLength) { fail('invalid_frame'); return; }
     if (pending || !closing) { fail('eof'); return; }
     finishResolve?.();
   });

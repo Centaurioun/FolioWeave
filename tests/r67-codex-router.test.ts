@@ -152,3 +152,53 @@ test('shutdown deadline rejects a stream that does not close', async () => {
   await assert.rejects(router.finish(10), (error: any) => error.stage === 'shutdown' && error.code === 'timeout');
   input.end();
 });
+test('bounds fragmented frames and never echoes peer values', async () => {
+  const {router,input} = setup();
+  const pending = router.request('initialize','initialize',{},100);
+  input.write('PRIVATE_CANARY');
+  for (let i = 0; i < 4096; i++) input.write(Buffer.from('X'));
+  await assert.rejects(pending, (error: any) => {
+    assert.equal(error.code,'frame_limit');
+    assert.doesNotMatch(String(error) + JSON.stringify(error), /PRIVATE_CANARY/);
+    return true;
+  });
+  input.end();
+});
+test('decodes UTF-8 split across byte fragments', async () => {
+  const {router,input} = setup();
+  const pending = router.request('initialize','initialize',{},1000);
+  const bytes = Buffer.from(JSON.stringify({id:1,result:{text:'é🙂'}}) + '\n');
+  for (const byte of bytes) input.write(Buffer.from([byte]));
+  assert.deepEqual(await pending,{text:'é🙂'});
+  router.assertHealthy();
+  input.end();
+});
+test('accepts a full sized frame and rejects an oversized frame across chunks', async () => {
+  const valid = setup();
+  const result = valid.router.request('initialize','initialize',{},1000);
+  const prefix = '{"id":1,"result":{"text":"';
+  const suffix = '"}}';
+  const payload = 'x'.repeat(1024 * 1024 - Buffer.byteLength(prefix + suffix));
+  valid.input.write(prefix);
+  valid.input.write(payload);
+  valid.input.write(suffix + '\n');
+  assert.equal((await result).text,payload);
+  valid.input.end();
+  const invalid = setup();
+  const rejected = invalid.router.request('initialize','initialize',{},1000);
+  invalid.input.write('x'.repeat(1024 * 1024));
+  invalid.input.write('x');
+  await assert.rejects(rejected, (error: any) => error.code === 'frame_limit');
+  invalid.input.end();
+});
+test('RPC errors disclose only the fixed failure fields', async () => {
+  const {router,emit} = setup();
+  const pending = router.request('initialize','initialize',{},1000);
+  emit({id:1,error:{code:'PRIVATE_CANARY',message:'PRIVATE_CANARY',data:{path:'/PRIVATE_CANARY'}}});
+  await assert.rejects(pending, (error: any) => {
+    assert.equal(error.code,'rpc_error');
+    assert.doesNotMatch([String(error),error.stack,JSON.stringify(error)].join(' '), /PRIVATE_CANARY/);
+    assert.deepEqual(Object.keys(error.toJSON()).sort(), ['code','elapsedMs','method','requestId','stage']);
+    return true;
+  });
+});
