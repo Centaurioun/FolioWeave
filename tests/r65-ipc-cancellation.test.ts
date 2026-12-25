@@ -120,3 +120,52 @@ test('malformed cancellation closes the transport', async () => {
   }));
   await transport.close();
 });
+
+for (const id of [0, ''] as const) {
+  test('rejects unsupported cancellation ID ' + JSON.stringify(id) + ' at stdio ingress', async () => {
+    const c = channel(), input = new PassThrough(), output = new PassThrough();
+    const running = forwardReadIpcStdio(c.port, input, output);
+    const rejected = assert.rejects(running);
+    input.end([request(id), cancel(id)].map(v => JSON.stringify(v) + '\n').join(''));
+    await rejected;
+    assert.deepEqual(c.sent, [request(id)]);
+  });
+
+  test('rejects unsupported cancellation ID ' + JSON.stringify(id) + ' in RPC transport', async () => {
+    const c = channel(), transport = createReadIpcRpcTransport(c.port);
+    await transport.start();
+    await transport.send(request(id));
+    await assert.rejects(transport.send(cancel(id)));
+    assert.deepEqual(c.sent, [request(id)]);
+    await transport.close();
+  });
+}
+
+test('ordinary request ID zero remains valid', async () => {
+  const c = channel(), transport = createReadIpcRpcTransport(c.port);
+  const delivered: unknown[] = [];
+  transport.onmessage = m => delivered.push(m);
+  await transport.start();
+  const initialize = { jsonrpc: '2.0' as const, id: 0, method: 'initialize', params: {} };
+  await transport.send(initialize);
+  await c.deliver(response(0));
+  assert.deepEqual(c.sent, [initialize]);
+  assert.deepEqual(delivered, [response(0)]);
+  await transport.close();
+});
+
+for (const id of [0, ''] as const) {
+  test('rejects unsupported incoming cancellation ID ' + JSON.stringify(id), async () => {
+    const c = channel(), transport = createReadIpcRpcTransport(c.port);
+    const delivered: unknown[] = [];
+    let closed = false;
+    transport.onmessage = m => delivered.push(m);
+    transport.onclose = () => { closed = true; };
+    await transport.start();
+    await c.deliver(request(id));
+    await c.deliver(cancel(id));
+    assert.deepEqual(delivered, [request(id)]);
+    assert.equal(closed, true);
+    await transport.close();
+  });
+}
