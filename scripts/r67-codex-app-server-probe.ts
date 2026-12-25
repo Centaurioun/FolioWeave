@@ -6,9 +6,10 @@ import { constants as fsConstants, createReadStream, lstatSync, readFileSync, re
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:net';
 import { ReadIpcClientConfigSchema } from '../src/server/mcp/read-ipc-contract.ts';
-import { ReadId } from '../src/server/mcp/read-contract.ts';
+import { ReadId, READ_SCHEMA_VERSION } from '../src/server/mcp/read-contract.ts';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
-import { ProbeFailure, stageMethod, ProbeReceiptSchema, validateProbeSocketPaths, validateProbeTempParent, type ProbeJournal, type ProbeMethod, type ProbeStage, type ProbeCode } from './r67-codex-probe-diagnostics.ts';
+import { consumeProbeJournal, ProbeFailure, stageMethod, ProbeReceiptSchema, validateProbeSocketPaths, validateProbeTempParent, type ProbeJournal, type ProbeMethod, type ProbeStage, type ProbeCode } from './r67-codex-probe-diagnostics.ts';
 import { tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
 import type { Writable } from 'node:stream';
@@ -18,6 +19,7 @@ const CODEX_BINARY = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/Cod
 const NODE = '/opt/homebrew/Cellar/node/26.12.1/bin/node';
 const NODE_SHA256 = '9af7e24478e538455cf4af53a2607f1b79304bd5e25458b041fb855c3c167991';
 const CODEX_SHA256 = 'f1216cc853fff4bb8a82febef6aa2b6f5569741df1d35fd69c778127b9e1e268';
+export const R67_BRIDGE_SHA256 = '667b55615b38fadabcca5a8c10fc253eacf7a10785c621a92cb4cc16f56a315f';
 const BRIDGE_ENV = 'FW_READ_IPC_CONFIG';
 // Trusted, version-specific Homebrew library directories observed from the pinned
 // Node executable's linkage. Their contents rely on the host package installation
@@ -539,6 +541,22 @@ export async function runSandboxPreflight(root: string, socketPath: string, home
   }
 }
 
+/** Validate the fixed synthetic scenario without opening a file or socket. */
+export function validateR67SyntheticInputs(root: string, ipc: unknown, fixture: unknown, bridgeSha256: string) {
+  const parsed = ReadIpcClientConfigSchema.safeParse(ipc);
+  const parsedFixture = FixtureSchema.safeParse(fixture);
+  const binding = { workspaceId:'workspace-1', serviceId:'service-1', runtimeVersion:'runtime-1',
+    schemaVersion:READ_SCHEMA_VERSION, authorityGeneration:'generation-1' };
+  if (!parsed.success || !parsedFixture.success ||
+      !isDeepStrictEqual(parsed.data.binding, binding) || parsed.data.sessionId !== 'session-1' ||
+      parsed.data.socketPath !== path.join(root,'read.sock') ||
+      !isDeepStrictEqual(parsedFixture.data, {projectId:'project-1',jobId:'job-1',forbiddenProjectId:'project-2'}) ||
+      bridgeSha256 !== R67_BRIDGE_SHA256) {
+    throw new ProbeFailure('preflight','preflight_failed',null,0);
+  }
+  return { ipcConfig:parsed.data, fixture:parsedFixture.data };
+}
+
 /** macOS only. Caller supplies a fresh private temporary root and a synthetic bridge. */
 export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   if (options?.authorization !== 'R67_SYNTHETIC_ONLY') throw new Error('OPT_IN_REQUIRED');
@@ -547,12 +565,9 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   // Consume the in-memory capability before any filesystem access or launch.
   // The reservation module binds it to the durable attempt and journal run ID.
   consumeR67Attempt(options.attempt, options.journal.runId);
+  consumeProbeJournal(options.journal, root, options.journal.runId);
   if (process.platform !== 'darwin') throw new Error('MACOS_REQUIRED');
-  const fixture = FixtureSchema.safeParse(options.fixture);
-  if (!fixture.success) throw new Error('INVALID_SYNTHETIC_FIXTURE');
-  const parsed = ReadIpcClientConfigSchema.safeParse(options.ipcConfig);
-  if (!parsed.success) throw new Error('INVALID_ISOLATED_INPUT');
-  const ipcConfig = parsed.data;
+  const { ipcConfig, fixture } = validateR67SyntheticInputs(root, options.ipcConfig, options.fixture, bridgeSha256);
   const { socketPath } = ipcConfig;
   validateProbeSocketPaths(root, socketPath);
   validateProbeTempParent(path.dirname(root));
@@ -629,5 +644,5 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   });
   // On any setup or probe failure, retain the synthetic root and its known
   // codex-home/work/home/tmp entries for the caller to inspect and dispose.
-  return runOwnedProbeProtocol(child, { serverName: SERVER, expectedCommand: bridgeCommand, expectedArgs: bridgeArgs, fixture: fixture.data, cwd, timeoutMs: 45_000, stageTimeoutMs: 15_000 }, options.receipt, options.journal, journalIndex, gate);
+  return runOwnedProbeProtocol(child, { serverName: SERVER, expectedCommand: bridgeCommand, expectedArgs: bridgeArgs, fixture, cwd, timeoutMs: 45_000, stageTimeoutMs: 15_000 }, options.receipt, options.journal, journalIndex, gate);
 }

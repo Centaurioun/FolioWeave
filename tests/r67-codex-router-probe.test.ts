@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createProbeReceipt, runOwnedProbeProtocol, runIsolatedCodexProbe } from '../scripts/r67-codex-app-server-probe.ts';
+import { createProbeReceipt, runOwnedProbeProtocol, runIsolatedCodexProbe, validateR67SyntheticInputs, R67_BRIDGE_SHA256 } from '../scripts/r67-codex-app-server-probe.ts';
 import { ProbeFailure } from '../scripts/r67-codex-probe-diagnostics.ts';
 const fixture = {projectId:'project-1',jobId:'job-1',forbiddenProjectId:'project-2'};
 const options = {serverName:'folio',expectedCommand:'bridge',expectedArgs:['shim'],fixture,timeoutMs:5000,stageTimeoutMs:800};
@@ -222,4 +222,21 @@ test('isolated launch rejects mismatched journal and receipt before consuming an
     root:'/synthetic/never-opened',journal:{root:'/synthetic/never-opened',runId:'different'} as never,
     receipt,fixture,ipcConfig:{},bridgeSha256:'0'.repeat(64),
   }), (error: unknown) => error instanceof ProbeFailure && error.code === 'preflight_failed');
+});
+test('synthetic input policy rejects changed bindings, fixture, socket and bridge digest', () => {
+  const root = '/private/tmp/synthetic-root';
+  const ipc = {socketPath:root + '/read.sock',sessionId:'session-1',secret:'A'.repeat(43),
+    binding:{workspaceId:'workspace-1',serviceId:'service-1',runtimeVersion:'runtime-1',
+      schemaVersion:'1.0.0',authorityGeneration:'generation-1'}};
+  assert.deepEqual(validateR67SyntheticInputs(root,ipc,fixture,R67_BRIDGE_SHA256).fixture,fixture);
+  for (const [config,scenario,digest] of [
+    [{...ipc,sessionId:'other'},fixture,R67_BRIDGE_SHA256],
+    [{...ipc,socketPath:root + '/other.sock'},fixture,R67_BRIDGE_SHA256],
+    [{...ipc,binding:{...ipc.binding,workspaceId:'other'}},fixture,R67_BRIDGE_SHA256],
+    [ipc,{...fixture,projectId:'other'},R67_BRIDGE_SHA256],
+    [ipc,fixture,'0'.repeat(64)],
+  ] as const) {
+    assert.throws(() => validateR67SyntheticInputs(root,config,scenario,digest),
+      (error: unknown) => error instanceof ProbeFailure && error.code === 'preflight_failed');
+  }
 });

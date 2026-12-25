@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
+import { mkdtempSync, realpathSync, mkdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { createProbeJournal, consumeProbeJournal } from '../scripts/r67-codex-probe-diagnostics.ts';
 import { createMessageRouter } from '../scripts/r67-codex-message-router.ts';
 
 function setup() {
@@ -225,4 +230,16 @@ test('rejects notification floods on the first disallowed event', async () => {
   await assert.rejects(pending, (error: any) =>
     error.code === 'unexpected_notification' && !JSON.stringify(error).includes('PRIVATE_CANARY'));
   input.end();
+});
+test('journal capability rejects structural copies and can be consumed only once', () => {
+  const parent = mkdtempSync(path.join(realpathSync(tmpdir()),'r67-journal-test-'));
+  const runId = randomUUID();
+  const root = path.join(parent,'fw-r66-codex-' + runId);
+  mkdirSync(root,{mode:0o700});
+  try {
+    const journal = createProbeJournal(root,runId);
+    assert.throws(() => consumeProbeJournal({...journal},root,runId), /R67_INVALID_PROBE_JOURNAL/);
+    consumeProbeJournal(journal,root,runId);
+    assert.throws(() => consumeProbeJournal(journal,root,runId), /R67_INVALID_PROBE_JOURNAL/);
+  } finally { rmSync(parent,{recursive:true,force:true}); }
 });
