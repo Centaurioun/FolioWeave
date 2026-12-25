@@ -43,6 +43,8 @@ const SnapshotSchema = z.object({
   schemaVersion: z.literal(1),
   sequence: z.number().int().nonnegative(),
   lastDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  journalByteOffset: z.number().int().nonnegative().optional(),
+  lastLineByteLength: z.number().int().nonnegative().optional(),
   jobs: z.array(NativeJobRecordSchema),
 }).strict();
 type DiskEvent = ReturnType<typeof DiskEventSchema.parse>;
@@ -71,6 +73,10 @@ export class NativeJobStore {
   private diagnostics: string[] = [];
   private sequence = 0;
   private lastDigest = ZERO_DIGEST;
+  private journalDev: number | null = null;
+  private journalIno: number | null = null;
+  private journalByteOffset = 0;
+  private lastLineByteLength = 0;
   private loaded = false;
   private poisoned = false;
   private writeQueue: Promise<unknown> = Promise.resolve();
@@ -101,8 +107,8 @@ export class NativeJobStore {
     }
 
     const journalPath = path.join(this.root, 'jobs.journal');
-    let bytes: Buffer;
-    try { bytes = await readPrivateFile(journalPath); }
+    let opened: Awaited<ReturnType<typeof openPrivateReadHandle>>;
+    try { opened = await openPrivateReadHandle(journalPath); }
     catch (error) {
       if (isMissing(error)) {
         if (checkpoint && checkpoint.sequence > 0) throw new Error('Native job snapshot exists without its journal; writes are blocked');
@@ -111,42 +117,138 @@ export class NativeJobStore {
       }
       throw error;
     }
-    const completeLength = bytes.lastIndexOf(0x0a) + 1;
-    const completeBytes = bytes.subarray(0, completeLength);
-    const tailBytes = bytes.subarray(completeLength);
-    if (tailBytes.length > 0) {
-      this.diagnostics.push('Final unterminated journal bytes were preserved in a private recovery sidecar; only this uncommitted suffix was removed from the active journal.');
-      await this.preserveTornTail(tailBytes);
-      const before = await lstat(journalPath);
-      const handle = await open(journalPath, constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0));
-      try {
-        const after = await handle.stat();
-        if (!after.isFile() || before.dev !== after.dev || before.ino !== after.ino || after.nlink !== 1 || (after.mode & 0o077) !== 0) {
-          throw new Error('Native job journal changed before torn-tail recovery');
+
+    try {
+      let completeLength: number;
+      let tailBytes: Buffer;
+      ({ completeLength, tailBytes } = await findCompleteJournalLength(opened.handle, opened.stat.size));
+      if (tailBytes.length > 0) {
+        this.diagnostics.push('Final unterminated journal bytes were preserved in a private recovery sidecar; only this uncommitted suffix was removed from the active journal.');
+        await this.preserveTornTail(tailBytes);
+        const before = await lstat(journalPath);
+        const writeHandle = await open(journalPath, constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0));
+        try {
+          const after = await writeHandle.stat();
+          if (!after.isFile() || before.dev !== after.dev || before.ino !== after.ino || after.nlink !== 1 || (after.mode & 0o077) !== 0) {
+            throw new Error('Native job journal changed before torn-tail recovery');
+          }
+          await writeHandle.truncate(completeLength);
+          await writeHandle.sync();
+        } finally { await writeHandle.close(); }
+        await this.syncRootDirectory();
+      }
+
+      const canAnchorFromSnapshot = Boolean(
+        checkpoint &&
+        checkpoint.sequence > 0 &&
+        checkpoint.journalByteOffset !== undefined &&
+        checkpoint.lastLineByteLength !== undefined,
+      );
+
+      if (canAnchorFromSnapshot && checkpoint) {
+        const snapOffset = checkpoint.journalByteOffset!;
+        const snapLineLen = checkpoint.lastLineByteLength!;
+        if (snapOffset > completeLength) throw this.corrupt('snapshot checkpoint is beyond valid journal history');
+        if (snapLineLen <= 0 || snapLineLen > snapOffset) throw this.corrupt('snapshot does not match journal checkpoint');
+        const boundaryEvent = await readAndVerifyBoundaryEvent(
+          opened.handle,
+          snapOffset,
+          snapLineLen,
+          checkpoint.sequence,
+          checkpoint.lastDigest,
+          () => this.corrupt('snapshot does not match journal checkpoint'),
+        );
+        const checkpointJob = checkpoint.jobs.find((job) => job.jobId === boundaryEvent.jobId);
+        if (!checkpointJob || canonicalJson(checkpointJob) !== canonicalJson(boundaryEvent.job)) {
+          throw this.corrupt('snapshot does not match journal checkpoint');
         }
-        await handle.truncate(completeLength);
-        await handle.sync();
-      } finally { await handle.close(); }
-      await this.syncRootDirectory();
+        for (const job of checkpoint.jobs) this.installProjection(job);
+        this.sequence = checkpoint.sequence;
+        this.lastDigest = checkpoint.lastDigest;
+        this.journalByteOffset = snapOffset;
+        this.lastLineByteLength = snapLineLen;
+
+        if (completeLength > snapOffset) {
+          const tailRegion = await readExact(opened.handle, snapOffset, completeLength - snapOffset);
+          this.replayBufferLines(tailRegion, snapOffset);
+        }
+      } else {
+        let checkpointMatched = checkpoint?.sequence === 0;
+        if (checkpointMatched && checkpoint?.lastDigest !== ZERO_DIGEST) throw this.corrupt('snapshot genesis digest mismatch');
+        const completeBytes = completeLength > 0 ? await readExact(opened.handle, 0, completeLength) : Buffer.alloc(0);
+        this.replayBufferLines(completeBytes, 0, (sequence) => {
+          if (checkpoint?.sequence === sequence) {
+            if (checkpoint.lastDigest !== this.lastDigest || canonicalJobs(checkpoint.jobs) !== canonicalJobs([...this.jobs.values()])) {
+              throw this.corrupt('snapshot does not match journal checkpoint');
+            }
+            checkpointMatched = true;
+          }
+        });
+        if (checkpoint && !checkpointMatched) throw this.corrupt('snapshot checkpoint is beyond valid journal history');
+      }
+
+      this.journalDev = opened.stat.dev;
+      this.journalIno = opened.stat.ino;
+      this.loaded = true;
+    } finally {
+      await opened.handle.close();
+    }
+  }
+
+  /**
+   * Explicitly audits the full journal hash chain from sequence 1 (genesis) and
+   * cross-checks `jobs.snapshot` if present. Intended for offline integrity audits.
+   */
+  async auditFullChain(): Promise<{ sequence: number; lastDigest: string; eventCount: number; journalByteOffset: number }> {
+    const auditStore = new NativeJobStore(this.root, this.options);
+    await mkdir(auditStore.root, { recursive: true, mode: 0o700 });
+    const rootStat = await lstat(auditStore.root);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (rootStat.mode & 0o077) !== 0) {
+      throw new Error('Native job store root must be a private, non-symlink directory');
+    }
+    const snapshotPath = path.join(auditStore.root, 'jobs.snapshot');
+    let checkpoint: Snapshot | undefined;
+    try {
+      const raw = (await readPrivateFile(snapshotPath)).toString('utf8');
+      try { checkpoint = SnapshotSchema.parse(JSON.parse(raw)); }
+      catch { throw new Error('Native job snapshot is corrupt or has an unknown schema'); }
+      if (new Set(checkpoint.jobs.map((job) => job.jobId)).size !== checkpoint.jobs.length) throw new Error('Native job snapshot contains duplicate job IDs');
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+    }
+    const journalPath = path.join(auditStore.root, 'jobs.journal');
+    let bytes: Buffer;
+    try { bytes = await readPrivateFile(journalPath); }
+    catch (error) {
+      if (isMissing(error)) {
+        if (checkpoint && checkpoint.sequence > 0) throw new Error('Native job snapshot exists without its journal; writes are blocked');
+        return { sequence: 0, lastDigest: ZERO_DIGEST, eventCount: 0, journalByteOffset: 0 };
+      }
+      throw error;
+    }
+    if (bytes.length > 0 && bytes.at(-1) !== 0x0a) {
+      throw auditStore.corrupt('unterminated trailing bytes detected during full-chain audit');
     }
     let checkpointMatched = checkpoint?.sequence === 0;
-    if (checkpointMatched && checkpoint?.lastDigest !== ZERO_DIGEST) throw this.corrupt('snapshot genesis digest mismatch');
-    for (const line of completeBytes.toString('utf8').split('\n').filter(Boolean)) {
-      let event: DiskEvent;
-      try { event = DiskEventSchema.parse(JSON.parse(line)); }
-      catch { throw this.corrupt('complete journal record is invalid'); }
-      if (event.sequence !== this.sequence + 1) throw this.corrupt('journal sequence gap');
-      if (event.previousDigest !== this.lastDigest) throw this.corrupt('journal hash-chain predecessor mismatch');
-      const { digest, ...body } = event;
-      if (hash(canonicalJson(body)) !== digest) throw this.corrupt('journal digest mismatch');
-      this.applyEvent(event);
-      if (checkpoint?.sequence === this.sequence) {
-        if (checkpoint.lastDigest !== this.lastDigest || canonicalJobs(checkpoint.jobs) !== canonicalJobs([...this.jobs.values()])) throw this.corrupt('snapshot does not match journal checkpoint');
+    if (checkpointMatched && checkpoint?.lastDigest !== ZERO_DIGEST) throw auditStore.corrupt('snapshot genesis digest mismatch');
+    auditStore.replayBufferLines(bytes, 0, (sequence) => {
+      if (checkpoint?.sequence === sequence) {
+        if (checkpoint.lastDigest !== auditStore.lastDigest ||
+            canonicalJobs(checkpoint.jobs) !== canonicalJobs([...auditStore.jobs.values()]) ||
+            (checkpoint.journalByteOffset !== undefined && checkpoint.journalByteOffset !== auditStore.journalByteOffset) ||
+            (checkpoint.lastLineByteLength !== undefined && checkpoint.lastLineByteLength !== auditStore.lastLineByteLength)) {
+          throw auditStore.corrupt('snapshot does not match journal checkpoint');
+        }
         checkpointMatched = true;
       }
-    }
-    if (checkpoint && !checkpointMatched) throw this.corrupt('snapshot checkpoint is beyond valid journal history');
-    this.loaded = true;
+    });
+    if (checkpoint && !checkpointMatched) throw auditStore.corrupt('snapshot checkpoint is beyond valid journal history');
+    return {
+      sequence: auditStore.sequence,
+      lastDigest: auditStore.lastDigest,
+      eventCount: auditStore.sequence,
+      journalByteOffset: auditStore.journalByteOffset,
+    };
   }
 
   async create(input: Omit<NativeJobRecord, 'schemaVersion' | 'jobId' | 'state' | 'jobVersion' | 'createdAt' | 'updatedAt' | 'idmlInddLineage'>): Promise<NativeJobRecord> {
@@ -331,7 +433,85 @@ export class NativeJobStore {
       this.diagnostics = [...staging.diagnostics];
       this.sequence = staging.sequence;
       this.lastDigest = staging.lastDigest;
+      this.journalDev = staging.journalDev;
+      this.journalIno = staging.journalIno;
+      this.journalByteOffset = staging.journalByteOffset;
+      this.lastLineByteLength = staging.lastLineByteLength;
       this.loaded = true;
+    };
+    const result = this.writeQueue.then(work);
+    this.writeQueue = result.catch(() => undefined);
+    return result;
+  }
+
+  /**
+   * Incrementally synchronizes any newly appended events from `jobs.journal` since the
+   * last verified byte offset. Fails closed and poisons on truncation, inode replacement,
+   * boundary digest mismatch, or uncommitted non-newline tail.
+   */
+  async syncTail(): Promise<void> {
+    const work = async () => {
+      if (this.poisoned) throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
+      if (!this.loaded) {
+        await this.load();
+        return;
+      }
+      const journalPath = path.join(this.root, 'jobs.journal');
+      let opened: Awaited<ReturnType<typeof openPrivateReadHandle>>;
+      try { opened = await openPrivateReadHandle(journalPath); }
+      catch (error) {
+        if (isMissing(error) && this.sequence === 0) return;
+        this.poisoned = true;
+        throw new Error('Native job journal changed or disappeared since load; stale writer is blocked');
+      }
+      try {
+        const size = opened.stat.size;
+        if (size === 0) {
+          if (this.sequence === 0) return;
+          this.poisoned = true;
+          throw new Error('Native job journal lost its committed history; stale writer is blocked');
+        }
+        if (this.sequence > 0) {
+          if (this.journalIno !== null && (opened.stat.dev !== this.journalDev || opened.stat.ino !== this.journalIno)) {
+            this.poisoned = true;
+            throw new Error('Native job journal changed or disappeared since load; stale writer is blocked');
+          }
+          if (size < this.journalByteOffset) {
+            this.poisoned = true;
+            throw new Error('Native job journal lost its committed history; stale writer is blocked');
+          }
+          try {
+            await readAndVerifyBoundaryEvent(
+              opened.handle,
+              this.journalByteOffset,
+              this.lastLineByteLength,
+              this.sequence,
+              this.lastDigest,
+              () => new Error('head mismatch'),
+            );
+          } catch {
+            this.poisoned = true;
+            throw new Error('Native job journal head differs from the loaded projection; stale writer is blocked');
+          }
+        }
+        if (size === this.journalByteOffset) return;
+        const lastByte = await readExact(opened.handle, size - 1, 1);
+        if (lastByte[0] !== 0x0a) {
+          this.poisoned = true;
+          throw new Error('Native job journal has an uncommitted tail; writes are blocked');
+        }
+        const tailBytes = await readExact(opened.handle, this.journalByteOffset, size - this.journalByteOffset);
+        try {
+          this.replayBufferLines(tailBytes, this.journalByteOffset);
+        } catch (error) {
+          this.poisoned = true;
+          throw error;
+        }
+        this.journalDev = opened.stat.dev;
+        this.journalIno = opened.stat.ino;
+      } finally {
+        await opened.handle.close();
+      }
     };
     const result = this.writeQueue.then(work);
     this.writeQueue = result.catch(() => undefined);
@@ -345,7 +525,7 @@ export class NativeJobStore {
       jobVersion: job.jobVersion, state: job.state, occurredAt: job.updatedAt, previousDigest: this.lastDigest, job,
     };
     const event = DiskEventSchema.parse({ ...base, digest: hash(canonicalJson(base)) });
-    const line = `${JSON.stringify(event)}\n`;
+    const lineBuf = Buffer.from(`${JSON.stringify(event)}\n`, 'utf8');
     const lockPath = path.join(this.root, 'jobs.writer-lock');
     const lock = await acquireWriterLock(lockPath);
     try {
@@ -358,19 +538,28 @@ export class NativeJobStore {
         throw new Error('Native job journal must be a private regular file');
       }
       const handle = await open(journalPath, constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
+      let openedDev = 0;
+      let openedIno = 0;
       try {
         const opened = await handle.stat();
         if (!opened.isFile() || opened.nlink !== 1 || (opened.mode & 0o077) !== 0 ||
-            (priorStat && (opened.dev !== priorStat.dev || opened.ino !== priorStat.ino))) {
+            (priorStat && (opened.dev !== priorStat.dev || opened.ino !== priorStat.ino)) ||
+            opened.size !== this.journalByteOffset) {
           throw new Error('Native job journal changed during open');
         }
-        await handle.writeFile(line);
+        openedDev = opened.dev;
+        openedIno = opened.ino;
+        await handle.writeFile(lineBuf);
         await this.options.fault?.('journal-write');
         await handle.sync();
         await this.options.fault?.('journal-sync');
       } catch (error) { this.poisoned = true; throw error; }
       finally { await handle.close(); }
       this.applyEvent(event);
+      this.journalDev = openedDev;
+      this.journalIno = openedIno;
+      this.journalByteOffset += lineBuf.length;
+      this.lastLineByteLength = lineBuf.length;
       if (this.sequence % this.options.snapshotEvery === 0) {
         try { await this.writeSnapshot(); }
         catch (error) { this.poisoned = true; throw error; }
@@ -378,6 +567,32 @@ export class NativeJobStore {
     } finally {
       await lock.close();
       await rm(lockPath, { force: true });
+    }
+  }
+
+  private replayBufferLines(buf: Buffer, baseOffset: number, onEvent?: (sequence: number) => void): void {
+    let offset = 0;
+    while (offset < buf.length) {
+      const nlIndex = buf.indexOf(0x0a, offset);
+      const lineEnd = nlIndex === -1 ? buf.length : nlIndex;
+      const lineByteLength = (nlIndex === -1 ? buf.length : nlIndex + 1) - offset;
+      if (lineEnd > offset) {
+        const line = buf.subarray(offset, lineEnd).toString('utf8');
+        let event: DiskEvent;
+        try { event = DiskEventSchema.parse(JSON.parse(line)); }
+        catch { throw this.corrupt('complete journal record is invalid'); }
+        if (event.sequence !== this.sequence + 1) throw this.corrupt('journal sequence gap');
+        if (event.previousDigest !== this.lastDigest) throw this.corrupt('journal hash-chain predecessor mismatch');
+        const { digest, ...body } = event;
+        if (hash(canonicalJson(body)) !== digest) throw this.corrupt('journal digest mismatch');
+        this.applyEvent(event);
+        this.journalByteOffset = baseOffset + offset + lineByteLength;
+        this.lastLineByteLength = lineByteLength;
+        onEvent?.(this.sequence);
+      } else {
+        this.journalByteOffset = baseOffset + offset + lineByteLength;
+      }
+      offset += lineByteLength;
     }
   }
 
@@ -433,7 +648,14 @@ export class NativeJobStore {
   }
 
   private async writeSnapshot(): Promise<void> {
-    const snapshot = SnapshotSchema.parse({ schemaVersion: 1, sequence: this.sequence, lastDigest: this.lastDigest, jobs: [...this.jobs.values()] });
+    const snapshot = SnapshotSchema.parse({
+      schemaVersion: 1,
+      sequence: this.sequence,
+      lastDigest: this.lastDigest,
+      journalByteOffset: this.journalByteOffset,
+      lastLineByteLength: this.lastLineByteLength,
+      jobs: [...this.jobs.values()],
+    });
     const target = path.join(this.root, 'jobs.snapshot');
     const temp = path.join(this.root, `.jobs.snapshot.${randomUUID()}.tmp`);
     const handle = await open(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
@@ -450,29 +672,63 @@ export class NativeJobStore {
 
   private async assertJournalHeadMatchesMemory(): Promise<void> {
     const journalPath = path.join(this.root, 'jobs.journal');
-    let bytes: Buffer;
-    try { bytes = await readPrivateFile(journalPath); }
+    let opened: Awaited<ReturnType<typeof openPrivateReadHandle>>;
+    try { opened = await openPrivateReadHandle(journalPath); }
     catch (error) {
       if (isMissing(error) && this.sequence === 0) return;
       this.poisoned = true;
       throw new Error('Native job journal changed or disappeared since load; stale writer is blocked');
     }
-    if (bytes.length === 0) {
-      if (this.sequence === 0) return;
-      this.poisoned = true;
-      throw new Error('Native job journal lost its committed history; stale writer is blocked');
-    }
-    if (bytes.at(-1) !== 0x0a) {
-      this.poisoned = true;
-      throw new Error('Native job journal has an uncommitted tail; writes are blocked');
-    }
-    const lines = bytes.toString('utf8').trimEnd().split('\n');
     try {
-      const last = DiskEventSchema.parse(JSON.parse(lines.at(-1)!));
-      if (last.sequence !== this.sequence || last.digest !== this.lastDigest) throw new Error('head mismatch');
-    } catch {
-      this.poisoned = true;
-      throw new Error('Native job journal head differs from the loaded projection; stale writer is blocked');
+      const size = opened.stat.size;
+      if (size === 0) {
+        if (this.sequence === 0) return;
+        this.poisoned = true;
+        throw new Error('Native job journal lost its committed history; stale writer is blocked');
+      }
+      if (this.sequence === 0) {
+        const lastByte = await readExact(opened.handle, size - 1, 1);
+        this.poisoned = true;
+        if (lastByte[0] !== 0x0a) {
+          throw new Error('Native job journal has an uncommitted tail; writes are blocked');
+        }
+        throw new Error('Native job journal head differs from the loaded projection; stale writer is blocked');
+      }
+      if (this.journalIno !== null && (opened.stat.dev !== this.journalDev || opened.stat.ino !== this.journalIno)) {
+        this.poisoned = true;
+        throw new Error('Native job journal changed or disappeared since load; stale writer is blocked');
+      }
+      if (size < this.journalByteOffset) {
+        this.poisoned = true;
+        throw new Error('Native job journal lost its committed history; stale writer is blocked');
+      }
+      if (size !== this.journalByteOffset) {
+        const lastByte = await readExact(opened.handle, size - 1, 1);
+        this.poisoned = true;
+        if (lastByte[0] !== 0x0a) {
+          throw new Error('Native job journal has an uncommitted tail; writes are blocked');
+        }
+        throw new Error('Native job journal head differs from the loaded projection; stale writer is blocked');
+      }
+      try {
+        await readAndVerifyBoundaryEvent(
+          opened.handle,
+          this.journalByteOffset,
+          this.lastLineByteLength,
+          this.sequence,
+          this.lastDigest,
+          () => new Error('head mismatch'),
+          () => new Error('uncommitted tail'),
+        );
+      } catch (error) {
+        this.poisoned = true;
+        if (error instanceof Error && error.message === 'uncommitted tail') {
+          throw new Error('Native job journal has an uncommitted tail; writes are blocked');
+        }
+        throw new Error('Native job journal head differs from the loaded projection; stale writer is blocked');
+      }
+    } finally {
+      await opened.handle.close();
     }
   }
 
@@ -527,7 +783,7 @@ async function lstatOptional(filePath: string) {
   try { return await lstat(filePath); }
   catch (error) { if (isMissing(error)) return undefined; throw error; }
 }
-async function readPrivateFile(filePath: string): Promise<Buffer> {
+async function openPrivateReadHandle(filePath: string) {
   const before = await lstat(filePath);
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
     throw new Error(`Native job store file is not private and regular: ${path.basename(filePath)}`);
@@ -538,6 +794,77 @@ async function readPrivateFile(filePath: string): Promise<Buffer> {
     if (!after.isFile() || after.nlink !== 1 || (after.mode & 0o077) !== 0 || before.dev !== after.dev || before.ino !== after.ino) {
       throw new Error(`Native job store file changed during read: ${path.basename(filePath)}`);
     }
+    return { handle, stat: after };
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    throw error;
+  }
+}
+async function readExact(handle: Awaited<ReturnType<typeof open>>, offset: number, length: number): Promise<Buffer> {
+  if (length === 0) return Buffer.alloc(0);
+  const buffer = Buffer.allocUnsafe(length);
+  let total = 0;
+  while (total < length) {
+    const { bytesRead } = await handle.read(buffer, total, length - total, offset + total);
+    if (bytesRead <= 0) throw new Error('Unexpected EOF while reading native job journal');
+    total += bytesRead;
+  }
+  return buffer;
+}
+async function findCompleteJournalLength(
+  handle: Awaited<ReturnType<typeof open>>,
+  fileSize: number,
+): Promise<{ completeLength: number; tailBytes: Buffer }> {
+  if (fileSize === 0) return { completeLength: 0, tailBytes: Buffer.alloc(0) };
+  const lastByte = await readExact(handle, fileSize - 1, 1);
+  if (lastByte[0] === 0x0a) return { completeLength: fileSize, tailBytes: Buffer.alloc(0) };
+  const chunkSize = 65536;
+  let cursor = fileSize;
+  while (cursor > 0) {
+    const start = Math.max(0, cursor - chunkSize);
+    const chunk = await readExact(handle, start, cursor - start);
+    const nl = chunk.lastIndexOf(0x0a);
+    if (nl !== -1) {
+      const completeLength = start + nl + 1;
+      const tailBytes = await readExact(handle, completeLength, fileSize - completeLength);
+      return { completeLength, tailBytes };
+    }
+    cursor = start;
+  }
+  const tailBytes = await readExact(handle, 0, fileSize);
+  return { completeLength: 0, tailBytes };
+}
+async function readAndVerifyBoundaryEvent(
+  handle: Awaited<ReturnType<typeof open>>,
+  byteOffset: number,
+  lineByteLength: number,
+  expectedSequence: number,
+  expectedDigest: string,
+  onMismatch: () => Error,
+  onUncommittedTail?: () => Error,
+): Promise<DiskEvent> {
+  if (lineByteLength <= 0 || lineByteLength > byteOffset) throw onMismatch();
+  const lineStart = byteOffset - lineByteLength;
+  const readStart = lineStart > 0 ? lineStart - 1 : 0;
+  const readLen = lineByteLength + (lineStart > 0 ? 1 : 0);
+  const slice = await readExact(handle, readStart, readLen);
+  if (slice.at(-1) !== 0x0a) throw (onUncommittedTail ?? onMismatch)();
+  if (lineStart > 0 && slice[0] !== 0x0a) throw onMismatch();
+  const lineBytes = slice.subarray(lineStart > 0 ? 1 : 0, slice.length - 1);
+  let event: DiskEvent;
+  try {
+    event = DiskEventSchema.parse(JSON.parse(lineBytes.toString('utf8')));
+  } catch {
+    throw onMismatch();
+  }
+  if (event.sequence !== expectedSequence || event.digest !== expectedDigest) throw onMismatch();
+  const { digest, ...body } = event;
+  if (hash(canonicalJson(body)) !== digest) throw onMismatch();
+  return event;
+}
+async function readPrivateFile(filePath: string): Promise<Buffer> {
+  const { handle } = await openPrivateReadHandle(filePath);
+  try {
     return await handle.readFile();
   } finally { await handle.close(); }
 }

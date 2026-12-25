@@ -128,6 +128,7 @@ export interface ApprovalClaimJournalOptions {
   now?: () => number;
   lockTimeoutMs?: number;
   approvalStorePath?: string;
+  maxCachedClaimHistories?: number;
   fault?: (point: string) => void | Promise<void>;
 }
 
@@ -261,7 +262,7 @@ async function lstatOptional(filePath: string) {
   }
 }
 
-async function readPrivateFile(filePath: string): Promise<Buffer> {
+async function openPrivateReadHandle(filePath: string) {
   const before = await lstat(filePath);
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
     throw new Error(`Approval claim journal file is not private and regular: ${path.basename(filePath)}`);
@@ -273,6 +274,28 @@ async function readPrivateFile(filePath: string): Promise<Buffer> {
         before.dev !== after.dev || before.ino !== after.ino) {
       throw new Error(`Approval claim journal file changed during read: ${path.basename(filePath)}`);
     }
+    return { handle, stat: after };
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+async function readExact(handle: Awaited<ReturnType<typeof open>>, offset: number, length: number): Promise<Buffer> {
+  if (length === 0) return Buffer.alloc(0);
+  const buffer = Buffer.allocUnsafe(length);
+  let total = 0;
+  while (total < length) {
+    const { bytesRead } = await handle.read(buffer, total, length - total, offset + total);
+    if (bytesRead <= 0) throw new Error('Unexpected EOF while reading approval claim journal');
+    total += bytesRead;
+  }
+  return buffer;
+}
+
+async function readPrivateFile(filePath: string): Promise<Buffer> {
+  const { handle } = await openPrivateReadHandle(filePath);
+  try {
     return await handle.readFile();
   } finally {
     await handle.close();
@@ -293,6 +316,7 @@ export class ApprovalClaimJournal {
   private readonly now: () => number;
   private readonly lockTimeoutMs: number;
   private readonly approvalStorePath?: string;
+  private readonly maxCachedClaimHistories: number;
   private readonly fault?: (point: string) => void | Promise<void>;
   private readonly claims = new Map<string, ApprovalClaimRecord>();
   private readonly claimByIdempotency = new Map<string, string>();
@@ -301,6 +325,10 @@ export class ApprovalClaimJournal {
   private diagnostics: string[] = [];
   private sequence = 0;
   private lastDigest = ZERO_DIGEST;
+  private journalDev: number | null = null;
+  private journalIno: number | null = null;
+  private journalByteOffset = 0;
+  private lastLineByteLength = 0;
   private loaded = false;
   private poisoned = false;
   private queue: Promise<unknown> = Promise.resolve();
@@ -313,6 +341,11 @@ export class ApprovalClaimJournal {
     this.now = options.now ?? Date.now;
     this.lockTimeoutMs = options.lockTimeoutMs ?? 3000;
     this.approvalStorePath = options.approvalStorePath ? path.resolve(options.approvalStorePath) : undefined;
+    const maxHistories = options.maxCachedClaimHistories ?? 256;
+    if (!Number.isSafeInteger(maxHistories) || maxHistories < 0) {
+      throw new Error('maxCachedClaimHistories must be a non-negative safe integer');
+    }
+    this.maxCachedClaimHistories = maxHistories;
     this.fault = options.fault;
   }
 
@@ -344,15 +377,22 @@ export class ApprovalClaimJournal {
     }
 
     const journalPath = path.join(this.root, 'approval-claims.journal');
-    let bytes: Buffer;
+    let opened: Awaited<ReturnType<typeof openPrivateReadHandle>>;
     try {
-      bytes = await readPrivateFile(journalPath);
+      opened = await openPrivateReadHandle(journalPath);
     } catch (error) {
       if (isMissing(error)) {
         this.loaded = true;
         return;
       }
       throw error;
+    }
+
+    let bytes: Buffer;
+    try {
+      bytes = await opened.handle.readFile();
+    } finally {
+      await opened.handle.close();
     }
 
     const completeLength = bytes.lastIndexOf(0x0a) + 1;
@@ -379,10 +419,9 @@ export class ApprovalClaimJournal {
       await this.syncRootDirectory();
     }
 
-    const lines = completeBytes.toString('utf8').split('\n').filter(Boolean);
-    for (const line of lines) {
-      this.replayLine(line);
-    }
+    this.replayBufferLines(completeBytes, 0);
+    this.journalDev = opened.stat.dev;
+    this.journalIno = opened.stat.ino;
     this.loaded = true;
   }
 
@@ -405,8 +444,36 @@ export class ApprovalClaimJournal {
 
   async getClaimHistory(claimId: string): Promise<ApprovalClaimEvent[]> {
     this.assertLoaded();
-    const history = this.claimHistories.get(claimId) ?? [];
-    return history.map((event) => ({ ...event }));
+    if (!this.claims.has(claimId)) return [];
+    const cached = this.claimHistories.get(claimId);
+    if (cached) {
+      this.claimHistories.delete(claimId);
+      this.claimHistories.set(claimId, cached);
+      return cached.map((event) => ({ ...event }));
+    }
+    const journalPath = path.join(this.root, 'approval-claims.journal');
+    let bytes: Buffer;
+    try {
+      bytes = await readPrivateFile(journalPath);
+    } catch (error) {
+      if (isMissing(error)) return [];
+      throw error;
+    }
+    const needle = `"claimId":${JSON.stringify(claimId)}`;
+    const matched: ApprovalClaimEvent[] = [];
+    for (const line of bytes.toString('utf8').split('\n')) {
+      if (!line || !line.includes(needle)) continue;
+      try {
+        const event = ApprovalClaimEventSchema.parse(JSON.parse(line));
+        if (event.claimId === claimId) matched.push(event);
+      } catch {
+        // Ignore non-matching or partial trailing lines during read-only history lookup.
+      }
+    }
+    if (matched.length > 0 && this.maxCachedClaimHistories > 0) {
+      this.cacheClaimHistory(claimId, matched);
+    }
+    return matched.map((event) => ({ ...event }));
   }
 
   /**
@@ -438,8 +505,8 @@ export class ApprovalClaimJournal {
 
       return this.withWriterLock(async () => {
         await this.syncFromDiskLocked();
-        await deps.approvalStore.reload();
-        await deps.jobStore.reload();
+        await deps.approvalStore.syncIfChanged();
+        await deps.jobStore.syncTail();
 
         const reconciled: ApprovalClaimRecord[] = [];
         for (const claim of [...this.claims.values()]) {
@@ -589,7 +656,7 @@ export class ApprovalClaimJournal {
             'INVALID_CLAIM_DISPATCH_STATE',
           );
         }
-        await jobStore.reload();
+        await jobStore.syncTail();
         const job = await jobStore.get(claim.jobId);
         if (!job || job.state !== 'queued') {
           throw new ApprovalAdmissionError(
@@ -626,7 +693,7 @@ export class ApprovalClaimJournal {
             'INVALID_CLAIM_UNKNOWN_OUTCOME_STATE',
           );
         }
-        await jobStore.reload();
+        await jobStore.syncTail();
         const job = await jobStore.get(claim.jobId);
         if (job && job.state === 'running') {
           await jobStore.transition(job.jobId, 'unknown-outcome');
@@ -692,7 +759,7 @@ export class ApprovalClaimJournal {
             );
           }
           if (claim.jobId) {
-            await jobStore.reload();
+            await jobStore.syncTail();
             const job = await jobStore.get(claim.jobId);
             if (job && (job.state === 'reconciliation-required' || job.state === 'unknown-outcome')) {
               await jobStore.transition(job.jobId, 'succeeded', {
@@ -708,7 +775,7 @@ export class ApprovalClaimJournal {
           });
         }
         if (claim.jobId) {
-          await jobStore.reload();
+          await jobStore.syncTail();
           const job = await jobStore.get(claim.jobId);
           if (job && (job.state === 'reconciliation-required' || job.state === 'unknown-outcome')) {
             await jobStore.transition(job.jobId, 'failed', { failureCode: resolution.reason });
@@ -769,7 +836,7 @@ export class ApprovalClaimJournal {
 
       return this.withWriterLock(async () => {
         await this.syncFromDiskLocked();
-        await params.jobStore.reload();
+        await params.jobStore.syncTail();
         const idemKey = idempotencyKey(params.projectId, params.idempotencyKey);
 
         // 1. Check existing claim commitment for (projectId, idempotencyKey)
@@ -880,8 +947,8 @@ export class ApprovalClaimJournal {
           }
         }
 
-        // 3. Reload authoritative approval record and validate before Phase 1
-        await params.approvalStore.reload();
+        // 3. Sync authoritative approval record if changed and validate before Phase 1
+        await params.approvalStore.syncIfChanged();
         const approvalRecord = await params.approvalStore.get(params.approvalId);
         if (!approvalRecord) {
           throw new ApprovalAdmissionError('ERR_APPROVAL_NOT_ACTIVE', 422, 'APPROVAL_NOT_FOUND');
@@ -1146,7 +1213,7 @@ export class ApprovalClaimJournal {
     };
     const digest = sha256Utf8NfcJson(base);
     const event = ApprovalClaimEventSchema.parse({ ...base, digest });
-    const line = `${JSON.stringify(event)}\n`;
+    const lineBuf = Buffer.from(`${JSON.stringify(event)}\n`, 'utf8');
 
     const journalPath = path.join(this.root, 'approval-claims.journal');
     const priorStat = await lstatOptional(journalPath);
@@ -1158,13 +1225,18 @@ export class ApprovalClaimJournal {
       constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0),
       0o600,
     );
+    let openedDev = 0;
+    let openedIno = 0;
     try {
       const opened = await handle.stat();
       if (!opened.isFile() || opened.nlink !== 1 || (opened.mode & 0o077) !== 0 ||
-          (priorStat && (opened.dev !== priorStat.dev || opened.ino !== priorStat.ino))) {
+          (priorStat && (opened.dev !== priorStat.dev || opened.ino !== priorStat.ino)) ||
+          opened.size !== this.journalByteOffset) {
         throw new Error('Approval claim journal changed during open');
       }
-      await handle.writeFile(line);
+      openedDev = opened.dev;
+      openedIno = opened.ino;
+      await handle.writeFile(lineBuf);
       await this.fault?.('claim-journal-write');
       await handle.sync();
       await this.fault?.('claim-journal-sync');
@@ -1175,7 +1247,40 @@ export class ApprovalClaimJournal {
       await handle.close();
     }
     this.applyEvent(event);
+    this.journalDev = openedDev;
+    this.journalIno = openedIno;
+    this.journalByteOffset += lineBuf.length;
+    this.lastLineByteLength = lineBuf.length;
     return cloneClaim(this.claims.get(event.claimId)!);
+  }
+
+  private replayBufferLines(buf: Buffer, baseOffset: number): void {
+    let offset = 0;
+    while (offset < buf.length) {
+      const nlIndex = buf.indexOf(0x0a, offset);
+      const lineEnd = nlIndex === -1 ? buf.length : nlIndex;
+      const lineByteLength = (nlIndex === -1 ? buf.length : nlIndex + 1) - offset;
+      if (lineEnd > offset) {
+        const line = buf.subarray(offset, lineEnd).toString('utf8');
+        this.replayLine(line);
+        this.journalByteOffset = baseOffset + offset + lineByteLength;
+        this.lastLineByteLength = lineByteLength;
+      } else {
+        this.journalByteOffset = baseOffset + offset + lineByteLength;
+      }
+      offset += lineByteLength;
+    }
+  }
+
+  private cacheClaimHistory(claimId: string, history: ApprovalClaimEvent[]): void {
+    if (this.maxCachedClaimHistories <= 0) return;
+    this.claimHistories.delete(claimId);
+    this.claimHistories.set(claimId, history);
+    while (this.claimHistories.size > this.maxCachedClaimHistories) {
+      const oldest = this.claimHistories.keys().next().value;
+      if (oldest === undefined) break;
+      this.claimHistories.delete(oldest);
+    }
   }
 
   private replayLine(line: string): void {
@@ -1272,54 +1377,81 @@ export class ApprovalClaimJournal {
     };
     this.claims.set(event.claimId, updated);
     this.claimByIdempotency.set(idem, event.claimId);
-    const history = this.claimHistories.get(event.claimId) ?? [];
-    history.push(event);
-    this.claimHistories.set(event.claimId, history);
+    const existingHistory = this.claimHistories.get(event.claimId);
+    if (existingHistory) {
+      existingHistory.push(event);
+      this.cacheClaimHistory(event.claimId, existingHistory);
+    } else if (!prior && this.maxCachedClaimHistories > 0) {
+      this.cacheClaimHistory(event.claimId, [event]);
+    }
     this.sequence = event.sequence;
     this.lastDigest = event.digest;
   }
 
   private async syncFromDiskLocked(): Promise<void> {
     const journalPath = path.join(this.root, 'approval-claims.journal');
-    let bytes: Buffer;
+    let opened: Awaited<ReturnType<typeof openPrivateReadHandle>>;
     try {
-      bytes = await readPrivateFile(journalPath);
+      opened = await openPrivateReadHandle(journalPath);
     } catch (error) {
       if (isMissing(error) && this.sequence === 0) return;
       this.poisoned = true;
       throw this.corrupt('approval claim journal disappeared or became unreadable');
     }
-    if (bytes.length === 0) {
-      if (this.sequence === 0) return;
-      this.poisoned = true;
-      throw this.corrupt('approval claim journal lost its committed history');
-    }
-    if (bytes.at(-1) !== 0x0a) {
-      this.poisoned = true;
-      throw this.corrupt('approval claim journal has an uncommitted tail during live write');
-    }
-    const lines = bytes.toString('utf8').split('\n').filter(Boolean);
-    if (lines.length < this.sequence) {
-      this.poisoned = true;
-      throw this.corrupt('approval claim journal shrank behind in-memory sequence');
-    }
-    // Verify committed prefix at our known sequence still matches before replaying newer events.
-    if (this.sequence > 0) {
-      const boundaryLine = lines[this.sequence - 1];
-      let boundaryEvent: ApprovalClaimEvent;
-      try {
-        boundaryEvent = ApprovalClaimEventSchema.parse(JSON.parse(boundaryLine!));
-      } catch {
+    try {
+      const size = opened.stat.size;
+      if (size === 0) {
+        if (this.sequence === 0) return;
         this.poisoned = true;
-        throw this.corrupt('approval claim journal boundary event is corrupt');
+        throw this.corrupt('approval claim journal lost its committed history');
       }
-      if (boundaryEvent.sequence !== this.sequence || boundaryEvent.digest !== this.lastDigest) {
+      const lastByte = await readExact(opened.handle, size - 1, 1);
+      if (lastByte[0] !== 0x0a) {
         this.poisoned = true;
-        throw this.corrupt('approval claim journal history diverged from loaded projection');
+        throw this.corrupt('approval claim journal has an uncommitted tail during live write');
       }
-    }
-    for (let i = this.sequence; i < lines.length; i += 1) {
-      this.replayLine(lines[i]!);
+      if (this.sequence > 0) {
+        if (this.journalIno !== null && (opened.stat.dev !== this.journalDev || opened.stat.ino !== this.journalIno)) {
+          this.poisoned = true;
+          throw this.corrupt('approval claim journal history diverged from loaded projection');
+        }
+        if (size < this.journalByteOffset) {
+          this.poisoned = true;
+          throw this.corrupt('approval claim journal shrank behind in-memory sequence');
+        }
+        if (this.lastLineByteLength <= 0 || this.lastLineByteLength > this.journalByteOffset) {
+          this.poisoned = true;
+          throw this.corrupt('approval claim journal boundary event is corrupt');
+        }
+        const lineStart = this.journalByteOffset - this.lastLineByteLength;
+        const readStart = lineStart > 0 ? lineStart - 1 : 0;
+        const readLen = this.lastLineByteLength + (lineStart > 0 ? 1 : 0);
+        const slice = await readExact(opened.handle, readStart, readLen);
+        if (slice.at(-1) !== 0x0a || (lineStart > 0 && slice[0] !== 0x0a)) {
+          this.poisoned = true;
+          throw this.corrupt('approval claim journal history diverged from loaded projection');
+        }
+        const boundaryLine = slice.subarray(lineStart > 0 ? 1 : 0, slice.length - 1).toString('utf8');
+        let boundaryEvent: ApprovalClaimEvent;
+        try {
+          boundaryEvent = ApprovalClaimEventSchema.parse(JSON.parse(boundaryLine));
+        } catch {
+          this.poisoned = true;
+          throw this.corrupt('approval claim journal boundary event is corrupt');
+        }
+        if (boundaryEvent.sequence !== this.sequence || boundaryEvent.digest !== this.lastDigest) {
+          this.poisoned = true;
+          throw this.corrupt('approval claim journal history diverged from loaded projection');
+        }
+      }
+      if (size > this.journalByteOffset) {
+        const tailBytes = await readExact(opened.handle, this.journalByteOffset, size - this.journalByteOffset);
+        this.replayBufferLines(tailBytes, this.journalByteOffset);
+        this.journalDev = opened.stat.dev;
+        this.journalIno = opened.stat.ino;
+      }
+    } finally {
+      await opened.handle.close();
     }
   }
 

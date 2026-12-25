@@ -201,6 +201,9 @@ function sameScope(a: ApprovalScope, b: ApprovalScope): boolean {
 
 type PersistenceHook = (commitSnapshot: () => Promise<void>) => Promise<void>;
 type AfterRenameHook = () => Promise<void>;
+type SnapshotStat =
+  | { exists: false }
+  | { exists: true; dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint };
 
 /**
  * Stores approval events; this class does not authenticate actors. Callers must pass
@@ -208,13 +211,15 @@ type AfterRenameHook = () => Promise<void>;
  * actorId is audit data, never evidence that a caller is currently authenticated.
  * Mutations serialize both in-process (`writeQueue`) and across local processes via
  * `O_CREAT | O_EXCL | O_NOFOLLOW` lock fencing (`approval.writer-lock`), reloading
- * authoritative disk state before applying any state transition.
+ * authoritative disk state when changed before applying any state transition.
  */
 export class LocalApprovalStore {
   private records: ApprovalRecord[] = [];
+  private recordsById = new Map<string, ApprovalRecord>();
+  private snapshotStat: SnapshotStat | null = null;
   private loaded = false;
   private poisoned = false;
-  private loadPromise?: Promise<ApprovalRecord[]>;
+  private loadPromise?: Promise<{ rows: ApprovalRecord[]; stat: SnapshotStat }>;
   private writeQueue: Promise<void> = Promise.resolve();
   private readonly now: () => number;
   private readonly persistenceHook?: PersistenceHook;
@@ -251,9 +256,9 @@ export class LocalApprovalStore {
   async load(): Promise<ApprovalRecord[]> {
     if (this.poisoned) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
     if (this.loaded) return this.records.map(cloneRecord);
-    if (!this.loadPromise) this.loadPromise = this.readStore();
-    const rows = await this.loadPromise;
-    this.records = rows;
+    if (!this.loadPromise) this.loadPromise = this.readStoreWithStat();
+    const { rows, stat } = await this.loadPromise;
+    this.installRecords(rows, stat);
     this.loaded = true;
     return this.records.map(cloneRecord);
   }
@@ -261,9 +266,25 @@ export class LocalApprovalStore {
   async reload(): Promise<ApprovalRecord[]> {
     return this.serialized(async () => {
       if (this.poisoned) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
-      this.records = await this.readStore();
+      const { rows, stat } = await this.readStoreWithStat();
+      this.installRecords(rows, stat);
       this.loaded = true;
       return this.records.map(cloneRecord);
+    });
+  }
+
+  /**
+   * Reloads from disk only if the underlying file's `(dev, ino, size, mtimeNs)` metadata
+   * differs from the last verified snapshot. Returns `true` if a disk reload occurred.
+   */
+  async syncIfChanged(): Promise<boolean> {
+    return this.serialized(async () => {
+      if (this.poisoned) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
+      if (await this.isSnapshotCurrent()) return false;
+      const { rows, stat } = await this.readStoreWithStat();
+      this.installRecords(rows, stat);
+      this.loaded = true;
+      return true;
     });
   }
 
@@ -284,7 +305,7 @@ export class LocalApprovalStore {
           revokedAt: null,
           consumedAt: null,
         };
-        await this.commitSnapshot([...this.records.map(cloneRecord), record]);
+        await this.commitSnapshot([...this.records, record]);
         return cloneRecord(record);
       });
     });
@@ -292,7 +313,7 @@ export class LocalApprovalStore {
 
   async get(approvalId: string): Promise<ApprovalRecord | null> {
     return this.serialized(async () => {
-      const record = this.records.find((row) => row.approvalId === approvalId);
+      const record = this.recordsById.get(approvalId);
       return record ? cloneRecord(record) : null;
     });
   }
@@ -305,9 +326,11 @@ export class LocalApprovalStore {
         if (record.actorId !== actorId) throw new Error('APPROVAL_ACTOR_MISMATCH');
         if (record.revokedAt) throw new Error('APPROVAL_ALREADY_REVOKED');
         if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
-        const nextRecords = this.records.map(cloneRecord);
-        const nextRecord = nextRecords.find((row) => row.approvalId === approvalId)!;
+        const nextRecord = cloneRecord(record);
         nextRecord.revokedAt = new Date(this.now()).toISOString();
+        const nextRecords = this.records.slice();
+        const index = nextRecords.indexOf(record);
+        nextRecords[index] = nextRecord;
         await this.commitSnapshot(nextRecords);
         return cloneRecord(nextRecord);
       });
@@ -323,7 +346,7 @@ export class LocalApprovalStore {
         return false;
       }
       if (typeof actorId !== 'string' || !actorId.trim()) return false;
-      const record = this.records.find((row) => row.approvalId === approvalId);
+      const record = this.recordsById.get(approvalId);
       if (!record || record.actorId !== actorId || !sameScope(record.scope, scope)) return false;
       if (Date.parse(record.expiresAt) <= this.now()) return false;
       if (record.revokedAt || record.consumedAt) return false;
@@ -344,7 +367,7 @@ export class LocalApprovalStore {
       for (const value of [expected.approvedAt, expected.expiresAt, expected.consumedAt]) {
         if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) return false;
       }
-      const record = this.records.find((row) => row.approvalId === expected.approvalId);
+      const record = this.recordsById.get(expected.approvalId);
       if (!record || record.actorId !== expected.actorId || record.revokedAt !== null || !record.consumedAt ||
           record.createdAt !== expected.approvedAt || record.expiresAt !== expected.expiresAt || record.consumedAt !== expected.consumedAt) return false;
       const consumedAt = Date.parse(record.consumedAt);
@@ -364,9 +387,11 @@ export class LocalApprovalStore {
         if (Date.parse(record.expiresAt) <= this.now()) throw new Error('APPROVAL_EXPIRED');
         if (record.revokedAt) throw new Error('APPROVAL_REVOKED');
         if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
-        const nextRecords = this.records.map(cloneRecord);
-        const nextRecord = nextRecords.find((row) => row.approvalId === approvalId)!;
+        const nextRecord = cloneRecord(record);
         nextRecord.consumedAt = new Date(this.now()).toISOString();
+        const nextRecords = this.records.slice();
+        const index = nextRecords.indexOf(record);
+        nextRecords[index] = nextRecord;
         await this.commitSnapshot(nextRecords);
         return cloneRecord(nextRecord);
       });
@@ -376,8 +401,11 @@ export class LocalApprovalStore {
   private async withWriterLock<T>(action: () => Promise<T>): Promise<T> {
     const lockHandle = await this.acquireWriterLock();
     try {
-      this.records = await this.readStore();
-      this.loaded = true;
+      if (!(await this.isSnapshotCurrent())) {
+        const { rows, stat } = await this.readStoreWithStat();
+        this.installRecords(rows, stat);
+        this.loaded = true;
+      }
       return await action();
     } finally {
       await lockHandle.close().catch(() => undefined);
@@ -454,16 +482,42 @@ export class LocalApprovalStore {
 
   private findRecord(approvalId: string): ApprovalRecord {
     requireNonEmpty(approvalId, 'approval_id');
-    const record = this.records.find((row) => row.approvalId === approvalId);
+    const record = this.recordsById.get(approvalId);
     if (!record) throw new Error('APPROVAL_NOT_FOUND');
     return record;
   }
 
-  private async readStore(): Promise<ApprovalRecord[]> {
+  private installRecords(rows: ApprovalRecord[], stat: SnapshotStat | null): void {
+    this.records = rows;
+    this.recordsById = new Map(rows.map((row) => [row.approvalId, row]));
+    this.snapshotStat = stat;
+  }
+
+  private async isSnapshotCurrent(): Promise<boolean> {
+    if (!this.loaded || !this.snapshotStat) return false;
     try {
-      const info = await lstat(this.storagePath);
+      const info = await lstat(this.storagePath, { bigint: true });
+      if (!info.isFile() || info.isSymbolicLink() || (Number(info.mode) & 0o077) !== 0) return false;
+      return (
+        this.snapshotStat.exists &&
+        info.dev === this.snapshotStat.dev &&
+        info.ino === this.snapshotStat.ino &&
+        info.size === this.snapshotStat.size &&
+        info.mtimeNs === this.snapshotStat.mtimeNs
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return !this.snapshotStat.exists;
+      }
+      return false;
+    }
+  }
+
+  private async readStoreWithStat(): Promise<{ rows: ApprovalRecord[]; stat: SnapshotStat }> {
+    try {
+      const info = await lstat(this.storagePath, { bigint: true });
       if (!info.isFile() || info.isSymbolicLink()) throw new Error('APPROVAL_STORE_NOT_REGULAR_FILE');
-      if ((info.mode & 0o077) !== 0) throw new Error('APPROVAL_STORE_PERMISSIONS_TOO_BROAD');
+      if ((Number(info.mode) & 0o077) !== 0) throw new Error('APPROVAL_STORE_PERMISSIONS_TOO_BROAD');
       const text = await readFile(this.storagePath, 'utf8');
       let parsed: unknown;
       try { parsed = JSON.parse(text); } catch { throw new Error('APPROVAL_STORE_CORRUPT_JSON'); }
@@ -477,21 +531,35 @@ export class LocalApprovalStore {
       if (new Set(rows.map((row) => row.approvalId)).size !== rows.length) {
         throw new Error('APPROVAL_STORE_DUPLICATE_ID');
       }
-      return rows;
+      return {
+        rows,
+        stat: {
+          exists: true,
+          dev: info.dev,
+          ino: info.ino,
+          size: info.size,
+          mtimeNs: info.mtimeNs,
+        },
+      };
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { rows: [], stat: { exists: false } };
+      }
       throw error;
     }
   }
 
   private async commitSnapshot(nextRecords: ApprovalRecord[]): Promise<void> {
+    const previousStat = this.snapshotStat;
+    this.snapshotStat = null;
     try {
       await this.persist(nextRecords);
-      this.records = nextRecords.map(cloneRecord);
+      this.installRecords(nextRecords, this.snapshotStat);
       this.loaded = true;
     } catch (error) {
+      this.snapshotStat = previousStat;
       if (error && typeof error === 'object' && 'approvalStoreStateUncertain' in error) {
-        this.records = [];
+        this.installRecords([], null);
         this.loaded = false;
         this.loadPromise = undefined;
         this.poisoned = true;
@@ -500,11 +568,12 @@ export class LocalApprovalStore {
       // A write can fail after rename (for example, during directory fsync). Re-read
       // the authoritative file so memory follows whichever snapshot actually landed.
       try {
-        this.records = await this.readStore();
+        const { rows, stat } = await this.readStoreWithStat();
+        this.installRecords(rows, stat);
         this.loaded = true;
       } catch {
         // If disk state cannot be established, refuse all operations until restart.
-        this.records = [];
+        this.installRecords([], null);
         this.loaded = false;
         this.loadPromise = undefined;
         this.poisoned = true;
@@ -526,7 +595,7 @@ export class LocalApprovalStore {
     const directory = path.dirname(this.storagePath);
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const temporaryPath = `${this.storagePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    const bytes = Buffer.from(JSON.stringify({ schemaVersion: SCHEMA_VERSION, records }, null, 2) + '\n');
+    const bytes = Buffer.from(`${JSON.stringify({ schemaVersion: SCHEMA_VERSION, records })}\n`);
     let handle: Awaited<ReturnType<typeof open>> | undefined;
     let renamed = false;
     try {
@@ -541,6 +610,14 @@ export class LocalApprovalStore {
       await chmod(this.storagePath, 0o600);
       const directoryHandle = await open(directory, fsConstants.O_RDONLY);
       try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
+      const info = await lstat(this.storagePath, { bigint: true });
+      this.snapshotStat = {
+        exists: true,
+        dev: info.dev,
+        ino: info.ino,
+        size: info.size,
+        mtimeNs: info.mtimeNs,
+      };
     } catch (error) {
       if (handle) await handle.close().catch(() => undefined);
       await unlink(temporaryPath).catch(() => undefined);

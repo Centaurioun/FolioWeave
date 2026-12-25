@@ -111,8 +111,17 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
   let closed = false;
   let poisoned = false;
   const now = () => timestamp((options.now ?? Date.now)());
-  const get = (sql: string, ...args: (string | number | null)[]) => db.prepare(sql).get(...args) as Row | undefined;
-  const run = (sql: string, ...args: (string | number | null)[]) => db.prepare(sql).run(...args);
+  const stmtCache = new Map<string, ReturnType<DatabaseSync['prepare']>>();
+  const prepare = (sql: string) => {
+    let stmt = stmtCache.get(sql);
+    if (!stmt) {
+      stmt = db.prepare(sql);
+      stmtCache.set(sql, stmt);
+    }
+    return stmt;
+  };
+  const get = (sql: string, ...args: (string | number | null)[]) => prepare(sql).get(...args) as Row | undefined;
+  const run = (sql: string, ...args: (string | number | null)[]) => prepare(sql).run(...args);
   const identity = [root, String(rootStat.dev), String(rootStat.ino), String(dbStat.dev), String(dbStat.ino)];
   function verifyIdentity() {
     const r = privateDirectory(root), d = privateDatabase(path);
@@ -140,17 +149,26 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
     }
     verifyIdentity();
     if (get('PRAGMA synchronous')?.synchronous !== 2) fail('SYNC_MODE');
-  } catch (e) { db.close(); throw e; }
+  } catch (e) { stmtCache.clear(); db.close(); throw e; }
 
   function transaction<T>(fn: () => T): T {
     if (closed || poisoned) fail('CLOSED_OR_UNCERTAIN');
-    verifyIdentity();
     db.exec('BEGIN IMMEDIATE');
     let result: T;
     try { verifyIdentity(); result = fn(); }
     catch (e) { try { db.exec('ROLLBACK'); } catch { poisoned = true; } throw e; }
     try { db.exec('COMMIT'); }
     catch (e) { poisoned = true; try { db.exec('ROLLBACK'); } catch {} throw e; }
+    return result;
+  }
+  function readTransaction<T>(fn: () => T): T {
+    if (closed || poisoned) fail('CLOSED_OR_UNCERTAIN');
+    db.exec('BEGIN DEFERRED');
+    let result: T;
+    try { verifyIdentity(); result = fn(); }
+    catch (e) { try { db.exec('ROLLBACK'); } catch { poisoned = true; } throw e; }
+    try { db.exec('COMMIT'); }
+    catch (e) { try { db.exec('ROLLBACK'); } catch { poisoned = true; } throw e; }
     return result;
   }
   function audit(event: string, runId: string, detail: object, at: number) {
@@ -508,7 +526,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
       });
     },
     getRun(runId: string, actorId: string) {
-      return transaction(() => {
+      return readTransaction(() => {
         const row = owned(runId, actorId);
         return { runId: String(row.run_id), actorId: String(row.actor_id), scope: JSON.parse(String(row.scope_json)) as unknown,
           scopeDigest: String(row.scope_digest), state: String(row.state) as RunState,
@@ -519,7 +537,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
      * can inspect the latest admission and reservation without guessing IDs.
      * This projection is read in the same transaction as the run state. */
     getRunStatus(runId: string, actorId: string) {
-      return transaction(() => {
+      return readTransaction(() => {
         const row = owned(runId, actorId);
         const a = get('SELECT admission_id,job_id,state FROM admissions WHERE run_id=? ORDER BY rowid DESC LIMIT 1', runId);
         const r = a ? get('SELECT reservation_id,state FROM reservations WHERE admission_id=?', a.admission_id) : undefined;
@@ -534,7 +552,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
       });
     },
     getAdmission(runId: string, actorId: string, admissionId: string) {
-      return transaction(() => {
+      return readTransaction(() => {
         owned(runId, actorId);
         const a = admission(runId, admissionId);
         const p = get('SELECT * FROM approvals WHERE approval_id=?', a.approval_id!) ?? fail('INVALID_APPROVAL');
@@ -542,6 +560,6 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
           requestDigest: String(a.request_digest), issuedAt: Number(p.issued_at), expiresAt: Number(p.expires_at), state: String(a.state) };
       });
     },
-    close() { if (!closed) { db.close(); closed = true; } }
+    close() { if (!closed) { stmtCache.clear(); db.close(); closed = true; } }
   };
 }
