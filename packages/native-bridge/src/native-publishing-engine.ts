@@ -346,8 +346,9 @@ function verifyNativePublishingApproval(
   outputScope: string,
   approvedPdfExportPreset: string,
   composedIdmlSha256: string | null,
+  approvalHmacKey?: string,
 ): boolean {
-  const key = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
+  const key = approvalHmacKey ?? process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
   if (!key || !approval) return false;
   const fingerprint = request.expectedDocumentFingerprint ?? request.semanticContext.fingerprint;
   if (
@@ -1171,6 +1172,7 @@ export async function executeCoordinatedNativePublishingPipeline(
   trustedDataRoot: string,
   prepareHostLock: PrepareNativeHostLock,
   assertDispatchFresh: () => void,
+  approvalHmacKey?: string,
 ): Promise<NativePublishingEngineReceipt> {
   if (typeof commitDispatchIntent !== 'function' || typeof prepareHostLock !== 'function' ||
       typeof assertDispatchFresh !== 'function' || !trustedDataRoot || !path.isAbsolute(trustedDataRoot)) {
@@ -1196,18 +1198,25 @@ export async function executeCoordinatedNativePublishingPipeline(
   return await executeNativePublishingPipelineInternal({
     ...request,
     options: { ...options, recoveryStore: new DurableRecoveryStore(canonicalRoot) },
-  }, commitDispatchIntent, prepareHostLock, assertDispatchFresh);
+  }, commitDispatchIntent, prepareHostLock, assertDispatchFresh, approvalHmacKey);
 }
 
 // Test-only entry. A supplied runner is mandatory, so this path can never
 // fall back to the AppleEvent runner.
 export async function executeSyntheticNativePublishingPipeline(
   request: NativePublishingRequest,
+  approvalHmacKey?: string,
 ): Promise<NativePublishingEngineReceipt> {
   if (!process.env.NODE_TEST_CONTEXT || typeof request.options?.runner !== 'function') {
     throw new Error('ERR_SYNTHETIC_NATIVE_TEST_RUNNER_REQUIRED');
   }
-  return await executeNativePublishingPipelineInternal(request);
+  return await executeNativePublishingPipelineInternal(
+    request,
+    undefined,
+    undefined,
+    undefined,
+    approvalHmacKey,
+  );
 }
 
 async function executeNativePublishingPipelineInternal(
@@ -1215,6 +1224,7 @@ async function executeNativePublishingPipelineInternal(
   commitDispatchIntent?: CommitNativeDispatchIntent,
   prepareHostLock?: PrepareNativeHostLock,
   assertDispatchFresh?: () => void,
+  approvalHmacKey?: string,
 ): Promise<NativePublishingEngineReceipt> {
   if (request.composedIdmlPath && request.templateInddPath) {
     throw new Error(
@@ -1281,7 +1291,7 @@ async function executeNativePublishingPipelineInternal(
   }
   const composedIdmlSha256 = composedIdmlStatBefore ? composedIdmlStatBefore.sha256 : null;
 
-  if (!verifyNativePublishingApproval(request.approval, request, docxStat.sha256, templateInddSha256, expectedOutputScope, approvedPdfExportPreset, composedIdmlSha256)) {
+  if (!verifyNativePublishingApproval(request.approval, request, docxStat.sha256, templateInddSha256, expectedOutputScope, approvedPdfExportPreset, composedIdmlSha256, approvalHmacKey)) {
     throw new Error('ONAY_GEREKLI: missing, unverifiable, expired, or scope-mismatched native publishing approval');
   }
 

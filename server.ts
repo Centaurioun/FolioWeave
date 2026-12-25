@@ -1526,11 +1526,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
     execute: async (authority, input) => {
       // The coordinator owns the durable reservation and terminal outcome. No
       // legacy job admission or caller supplied native request is accepted.
-      if (!approvalHmacKey || process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY !== approvalHmacKey) {
+      if (!approvalHmacKey) {
         throw new Error('EXECUTION_AUTHORITY_NATIVE_KEY_UNAVAILABLE');
       }
       const worker = createCoordinatedNativeWorker<ReturnType<typeof executionProjection>>({
         trustedDataRoot: executionAuthorityRoot,
+        approvalHmacKey,
         resolveRequest: async (execution) => {
           // Capture before any asynchronous resolver work. Repository records
           // are application-owned and changed cooperatively on this JS thread.
@@ -2320,13 +2321,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
   return app;
 }
 
-async function startServer() {
+export async function startServer() {
   const dataRoot = getDefaultDataRoot();
   const approvalKey = await loadNativeApprovalKey({ dataRoot });
-  if (approvalKey) process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
   try {
-    const app = await createAppServer({ dataRoot });
+    const app = await createAppServer({
+      dataRoot,
+      ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
+    });
     const port = Number(process.env.PORT) || 3000;
 
     if (process.env.NODE_ENV !== 'production') {
@@ -2359,6 +2362,7 @@ async function startServer() {
     process.once('SIGINT', handleInterrupt);
     listener.once('close', lease.releaseSync);
     process.once('exit', lease.releaseSync);
+    return listener;
   } catch (error) {
     lease.releaseSync();
     throw error;

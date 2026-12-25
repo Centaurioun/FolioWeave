@@ -111,11 +111,15 @@ function plistVersion(xml: string): string | undefined {
   return validVersion(value) ? value : undefined;
 }
 
-function readBinaryPlistVersion(plistPath: string): Promise<string | undefined> {
+export function readBinaryPlistVersion(
+  plistPath: string,
+  execFileImpl: typeof execFile = execFile,
+): Promise<string | undefined> {
   return new Promise((resolve) => {
     // Fixed macOS metadata parser, fixed key and argv, no shell and no app launch.
-    execFile('/usr/bin/plutil', ['-extract', 'CFBundleShortVersionString', 'raw', '-o', '-', plistPath], {
+    execFileImpl('/usr/bin/plutil', ['-extract', 'CFBundleShortVersionString', 'raw', '-o', '-', plistPath], {
       encoding: 'utf8', timeout: 1_500, maxBuffer: 4_096, shell: false, windowsHide: true,
+      env: { PATH: '/usr/bin:/bin' },
     }, (error, stdout) => resolve(!error && validVersion(stdout.trim()) ? stdout.trim() : undefined));
   });
 }
