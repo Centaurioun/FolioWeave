@@ -12,11 +12,11 @@ import {
   digestIssueCompositionProposal,
   IssueCompositionRecordV2Schema,
   SCHEMA_VERSION,
+  type StructuredArticle,
 } from '../packages/contracts/src/index.ts';
 import { analyzeStoryFlows, solveOverflowLayout, type EditorialFlowBlock } from '../packages/story-flow/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/multi-frame.ts';
-import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
 import { OVERFLOW_SAFE_V1_PROFILE_CONTENT, OVERFLOW_SAFE_V1_PROFILE_REF } from '../src/server/overflow-composition-profile.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
@@ -48,33 +48,19 @@ async function uniqueDocx(index: number): Promise<Buffer> {
 const PAIRING_SECRET = 'synthetic-native-publish-pairing-secret';
 const APPROVAL_KEY = 'synthetic-native-publish-hmac-key-32-bytes-minimum';
 
-function mapLedgerBlock(block: Awaited<ReturnType<typeof buildDocxContentLedger>>['blocks'][number]): EditorialFlowBlock {
-  const style = (block.styleName ?? '').toLowerCase();
-  let role: EditorialFlowBlock['role'] = 'body';
-  let headingLevel: number | null = null;
-  if (block.kind !== 'paragraph' || block.classification === 'unsupported') role = 'unsupported';
-  else if (style === 'title' || style === 'baslik' || style === 'headline') { role = 'headline'; headingLevel = 1; }
-  else if (style === 'subtitle' || style === 'altbaslik' || style === 'deck') { role = 'subtitle'; headingLevel = 2; }
-  else if (style.includes('byline') || style.includes('author') || style.includes('yazar')) role = 'byline';
-  else if (style.includes('lead') || style.includes('spot')) role = 'lead';
-  else if (style.includes('quote') || style.includes('alinti') || style.includes('pullquote')) role = 'pullQuote';
-  else {
-    const match = style.match(/heading\s*([1-6])/i) || style.match(/^h([1-6])$/i);
-    if (match) { role = 'heading'; headingLevel = Number(match[1]); }
-  }
-  return { sourceBlockId: block.id, orderIndex: block.sourceOrder, role, text: block.text,
-    styleName: block.styleName ?? null, headingLevel };
-}
-
-async function syntheticOverflowLayout(input: {
+function syntheticOverflowLayout(input: {
   report: Awaited<ReturnType<typeof inspectIdmlBuffer>>;
-  storyId: string; sourceSha256: string; planVersion: number; docx: Buffer; articleId: string; sourceFileId: string;
+  storyId: string; sourceSha256: string; planVersion: number; segments: StructuredArticle['segments'];
 }) {
-  const { report, storyId, sourceSha256, planVersion } = input;
-  const ledger = await buildDocxContentLedger(input.docx, {
-    articleId: input.articleId, sourceFileId: input.sourceFileId, fileName: 'composition-source.docx',
-  });
-  const blocks = ledger.blocks.map(mapLedgerBlock);
+  const { report, storyId, sourceSha256, planVersion, segments } = input;
+  const blocks: EditorialFlowBlock[] = segments.map((segment, index) => ({
+    sourceBlockId: segment.sourceBlockId,
+    orderIndex: index,
+    role: segment.role,
+    text: segment.text,
+    styleName: segment.styleName ?? null,
+    headingLevel: segment.headingLevel ?? null,
+  }));
   const activeFrames = report.textFrames.filter(frame => frame.parentStoryId === storyId && frame.isVisible && frame.spreadType === 'document-spread');
   if (activeFrames.length !== 1) throw new Error('Expected one synthetic source frame');
   const initialFrame = activeFrames[0]!;
@@ -517,8 +503,8 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   };
   assert.equal(body.composition.derivativeSha256, '27508870fa87ec552bbf13a518d087cf18a1500524285281a763467906312139');
   assert.deepEqual(body.composition.producerBinding.profileRef, OVERFLOW_SAFE_V1_PROFILE_REF);
-  assert.equal(body.composition.producerBinding.overflowLayoutSha256, '078891796ea0dadabb093735d0d493d4f4fe04bd5c5ce5e3d0d3e16e1e82193a');
-  assert.equal(body.composition.producerBinding.sourceTextHash, '539b0895b0f09f736621cce88f66b2e5e8531f7e28f508f7bc74fdd210774a23');
+  assert.equal(body.composition.producerBinding.overflowLayoutSha256, 'cb7ac88c4406148eb13b3d171cac2d5e98807f481a4f9c796264bc3a4c097db6');
+  assert.equal(body.composition.producerBinding.sourceTextHash, 'd2181458d919d9527ed919c429fd8d30663b13abcc26672f2bd2b364868061ed');
   assert.equal(body.composition.producerBinding.frameAssignmentsHash, 'c9363129794a665ec4ff93dc3a796b937ceec10d417f996e69af84e01e117faa');
   assert.equal(body.composition.producerBinding.typographyHash, '4a234c7fe4963c70532902cf21eeeb4dc97a74b8abb938958e09d8e2c6afdd67');
   assert.ok(Object.isFrozen(OVERFLOW_SAFE_V1_PROFILE_CONTENT));
@@ -589,9 +575,9 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   });
   assert.equal(legacy.status, 409);
   assert.equal((await legacy.json() as { error: string }).error, 'EXECUTION_AUTHORITY_REQUIRED');
-  const overflowLayoutJson = await syntheticOverflowLayout({
+  const overflowLayoutJson = syntheticOverflowLayout({
     report: layout.idmlReport, storyId: pair.targetStoryId, sourceSha256: layout.file.sha256,
-    planVersion: plan.version, docx: pair.docxBuffer, articleId: docx.article.articleId, sourceFileId: docx.file.fileId,
+    planVersion: plan.version, segments: docx.article.segments,
   });
   assert.equal(createHash('sha256').update(overflowLayoutJson).digest('hex'), body.composition.producerBinding.overflowLayoutSha256);
   const scopeRequest = {

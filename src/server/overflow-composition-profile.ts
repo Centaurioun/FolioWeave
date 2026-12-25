@@ -62,22 +62,17 @@ export function resolveOverflowSafeProfile(reference: CompositionProfileRef): ty
   return OVERFLOW_SAFE_V1_PROFILE_CONTENT;
 }
 
-function mapLedgerBlock(block: Awaited<ReturnType<typeof buildDocxContentLedger>>['blocks'][number]): EditorialFlowBlock {
-  const style = (block.styleName ?? '').toLowerCase();
-  let role: EditorialFlowBlock['role'] = 'body';
-  let headingLevel: number | null = null;
-  if (block.kind !== 'paragraph' || block.classification === 'unsupported') role = 'unsupported';
-  else if (style === 'title' || style === 'baslik' || style === 'headline') { role = 'headline'; headingLevel = 1; }
-  else if (style === 'subtitle' || style === 'altbaslik' || style === 'deck') { role = 'subtitle'; headingLevel = 2; }
-  else if (style.includes('byline') || style.includes('author') || style.includes('yazar')) role = 'byline';
-  else if (style.includes('lead') || style.includes('spot')) role = 'lead';
-  else if (style.includes('quote') || style.includes('alinti') || style.includes('pullquote')) role = 'pullQuote';
-  else {
-    const match = style.match(/heading\s*([1-6])/i) || style.match(/^h([1-6])$/i);
-    if (match) { role = 'heading'; headingLevel = Number(match[1]); }
-  }
-  return { sourceBlockId: block.id, orderIndex: block.sourceOrder, role, text: block.text,
-    styleName: block.styleName ?? null, headingLevel };
+function isEmptySpacerLedgerParagraph(
+  block: Awaited<ReturnType<typeof buildDocxContentLedger>>['blocks'][number],
+): boolean {
+  return (
+    block.kind === 'paragraph' &&
+    block.text.length === 0 &&
+    block.media.length === 0 &&
+    block.revisions.length === 0 &&
+    block.noteReferences.length === 0 &&
+    block.unsupportedConstructs.length === 0
+  );
 }
 
 export interface OverflowSafeCompositionResult {
@@ -130,16 +125,35 @@ export async function composeOverflowSafeV1(input: {
   const profile = resolveOverflowSafeProfile(reference);
   if (request.mode !== 'single' || request.articles.length !== 1) throw new CompositionRefusalError('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
   const item = request.articles[0]!;
-  if (item.articleId !== article.articleId || item.docxFileId !== article.sourceFileId || item.docxSha256 !== article.sourceSha256) {
+  const sourceDocxSha256 = sha256(sourceDocxBytes);
+  if (item.articleId !== article.articleId || item.docxFileId !== article.sourceFileId ||
+      item.docxSha256 !== article.sourceSha256 || sourceDocxSha256 !== article.sourceSha256 ||
+      sourceDocxSha256 !== item.docxSha256) {
     throw new CompositionRefusalError('OVERFLOW_SOURCE_ARTICLE_IDENTITY_MISMATCH');
   }
   const ledger = await buildDocxContentLedger(sourceDocxBytes, {
     articleId: article.articleId, sourceFileId: article.sourceFileId, fileName: 'composition-source.docx',
   });
   if (ledger.accounting.unsupportedConstructCount > 0) throw new CompositionRefusalError('OVERFLOW_UNSUPPORTED_DOCX_CONTENT');
-  const blocks = ledger.blocks.map(mapLedgerBlock);
+  const ledgerTexts = ledger.blocks
+    .filter((block) => !isEmptySpacerLedgerParagraph(block))
+    .map((block) => block.text);
+  const segmentTexts = article.segments.map((segment) => segment.text);
+  if (ledgerTexts.length !== segmentTexts.length || ledgerTexts.some((text, index) => text !== segmentTexts[index])) {
+    throw new CompositionRefusalError('OVERFLOW_SOURCE_BLOCK_BINDING_MISMATCH');
+  }
+  const blocks: EditorialFlowBlock[] = article.segments.map((segment, index) => ({
+    sourceBlockId: segment.sourceBlockId,
+    orderIndex: index,
+    role: segment.role,
+    text: segment.text,
+    styleName: segment.styleName ?? null,
+    headingLevel: segment.headingLevel ?? null,
+  }));
   if (blocks.length !== item.blocks.length || blocks.some((block, index) =>
-    `block-${index + 1}` !== item.blocks[index]?.sourceBlockId || block.orderIndex !== item.blocks[index]?.orderIndex || block.role !== item.blocks[index]?.role)) {
+    block.sourceBlockId !== item.blocks[index]?.sourceBlockId ||
+    block.orderIndex !== item.blocks[index]?.orderIndex ||
+    block.role !== item.blocks[index]?.role)) {
     throw new CompositionRefusalError('OVERFLOW_SOURCE_BLOCK_BINDING_MISMATCH');
   }
 
