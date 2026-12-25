@@ -1,10 +1,34 @@
 import crypto from 'node:crypto';
-import { XMLParser } from 'fast-xml-parser';
 import {
   assertXmlSafeNoEntities,
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
+import {
+  collectAcceptedText,
+  collectAllText,
+  decodeXmlAttribute,
+  extractDirectText,
+  extractRawNotes,
+  extractSpecialInlineToken,
+  getAttr as attr,
+  getChildren as children,
+  getTagName as tag,
+  HYPERLINK_RELATIONSHIP_TYPE,
+  IMAGE_RELATIONSHIP_TYPE,
+  isTag as is,
+  isTogglePropertyOn as isOn,
+  isUnsupportedConstructFlag,
+  ORDERED_XML_PARSER as parser,
+  parseRelationships,
+  resolvePartTarget,
+  selectAlternateContentBranch,
+  traverseTableNode,
+  type ArchiveEntries,
+  type OrderedXmlNode as XmlNode,
+  type RelationshipMap,
+  type TraversedTable,
+} from './ooxml-traversal.ts';
 
 export interface ContentLedgerOptions {
   articleId?: string;
@@ -17,7 +41,6 @@ export interface ContentLedgerOptions {
   maxCompressionRatio?: number;
 }
 
-type XmlNode = Record<string, any> & { ':@'?: Record<string, string> };
 type InlineStyle = { bold: boolean; italic: boolean; underline: boolean; characterStyle: string | null };
 
 export interface ContentLedgerRun {
@@ -144,84 +167,8 @@ export interface DocxContentLedger {
   accounting: { blockCount: number; runCount: number; topLevelRunCount: number; tableRunCount: number; noteRunCount: number; hyperlinkCount: number; noteReferenceCount: number; mediaReferenceCount: number; revisionCount: number; unsupportedConstructCount: number; reviewRequiredBlocks: number; unsupportedBlocks: number };
 }
 
-const parser = new XMLParser({
-  ignoreAttributes: false, attributeNamePrefix: '@_', preserveOrder: true,
-  processEntities: false, trimValues: false, parseTagValue: false,
-});
-
-function tag(node: XmlNode): string | null { return Object.keys(node).find((key) => key !== ':@' && key !== '#text') ?? null; }
-function children(node: XmlNode): XmlNode[] {
-  const name = tag(node); if (!name) return [];
-  const value = node[name]; return Array.isArray(value) ? value : [];
-}
-function attr(node: XmlNode, name: string): string | null {
-  const attrs = node[':@'] ?? {};
-  for (const [key, value] of Object.entries(attrs)) if (key === `@_${name}` || key.endsWith(`:${name}`)) return String(value);
-  return null;
-}
-function is(node: XmlNode, name: string): boolean { const value = tag(node); return value === name || value?.endsWith(`:${name}`) === true; }
 function digest(value: string | Buffer): string { return crypto.createHash('sha256').update(value).digest('hex'); }
-function xmlText(nodes: XmlNode[]): string {
-  return nodes.map((node) => '#text' in node ? String(node['#text']) : '').join('');
-}
-function collectText(nodes: XmlNode[]): string {
-  let text = '';
-  for (const node of nodes) {
-    if (is(node, 't') || is(node, 'delText')) text += getTextElement(node);
-    else if (is(node, 'tab')) text += '\t';
-    else if (is(node, 'br') || is(node, 'cr')) text += '\n';
-    else text += collectText(children(node));
-  }
-  return text;
-}
-function collectAcceptedText(nodes: XmlNode[]): string {
-  let text = '';
-  for (const node of nodes) {
-    if (is(node, 'del') || is(node, 'moveFrom')) continue;
-    if (is(node, 'delText')) continue;
-    if (is(node, 't')) text += getTextElement(node);
-    else if (is(node, 'tab')) text += '\t';
-    else if (is(node, 'br') || is(node, 'cr')) text += '\n';
-    else text += collectAcceptedText(children(node));
-  }
-  return text;
-}
-function getTextElement(node: XmlNode): string { return xmlText(children(node)); }
-function decodeXmlAttribute(value: string): string {
-  const entities: Record<string, string> = { '&quot;': '"', '&apos;': "'", '&amp;': '&', '&lt;': '<', '&gt;': '>' };
-  return value.replace(/&(?:quot|apos|amp|lt|gt);/g, (entity) => entities[entity] ?? entity);
-}
-function isOn(node: XmlNode): boolean { const value = attr(node, 'val'); return value !== '0' && value !== 'false' && value !== 'none'; }
-
-function parseRelationships(entries: Map<string, { buffer: Buffer }>, partPath: string): RelationshipMap {
-  const slash = partPath.lastIndexOf('/');
-  const relPath = `${partPath.slice(0, slash)}/_rels/${partPath.slice(slash + 1)}.rels`;
-  const entry = entries.get(relPath);
-  if (!entry) return new Map();
-  const tree = parser.parse(entry.buffer.toString('utf8')) as XmlNode[];
-  const output = new Map<string, { target: string; external: boolean; type: string | null }>();
-  for (const root of tree) for (const relationship of children(root)) {
-    if (!is(relationship, 'Relationship')) continue;
-    const id = attr(relationship, 'Id'); const target = attr(relationship, 'Target');
-    if (id && target) {
-      const previous = output.get(id);
-      output.set(id, { target, external: attr(relationship, 'TargetMode') === 'External', type: attr(relationship, 'Type'), ...(previous ? { ambiguous: true } : {}) });
-    }
-  }
-  return output;
-}
-
-function resolvePartTarget(sourcePart: string, target: string): string | null {
-  if (target.startsWith('/') || /^[a-z][a-z0-9+.-]*:/i.test(target)) return null;
-  const parts = `${sourcePart.slice(0, sourcePart.lastIndexOf('/') + 1)}${target}`.split('/');
-  const result: string[] = [];
-  for (const part of parts) {
-    if (!part || part === '.') continue;
-    if (part === '..') { if (result.length === 0) return null; result.pop(); }
-    else result.push(part);
-  }
-  return result.join('/');
-}
+function getTextElement(node: XmlNode): string { return extractDirectText(children(node)); }
 
 interface ParagraphResult { text: string; runs: ContentLedgerRun[]; hyperlinks: ContentLedgerBlock['hyperlinks']; fieldReferences: ContentLedgerFieldReference[]; noteReferences: ContentLedgerBlock['noteReferences']; mediaIds: string[]; revisions: Array<Omit<ContentLedgerBlockRevision, 'sourcePath'>>; unsupported: string[]; styleName: string | null }
 
@@ -275,78 +222,75 @@ function parseParagraph(node: XmlNode, blockId: string, sourcePath: string, rels
       } else if (is(child, 't') || is(child, 'delText')) {
         const value = getTextElement(child);
         if (is(child, 'delText')) {
-          const start = out.text.length;
           out.revisions.push({ kind: 'deletion', revisionId: null, author: null, date: null, text: value, startUtf16: null, endUtf16: null });
           mark(sourcePath, 'tracked-deletion', 'review-required', unsupportedAll, out.unsupported);
         } else pushText(value, style, revision, hyperlinkTarget);
-      } else if (is(child, 'tab')) pushText('\t', style, revision, hyperlinkTarget);
-      else if (is(child, 'br') || is(child, 'cr')) pushText('\n', style, revision, hyperlinkTarget);
-      else if (is(child, 'softHyphen')) pushText('\u00ad', style, revision, hyperlinkTarget);
-      else if (is(child, 'noBreakHyphen')) pushText('\u2011', style, revision, hyperlinkTarget);
-      else if (is(child, 'sym')) {
-        const rawChar = attr(child, 'char'); const codePoint = rawChar ? Number.parseInt(rawChar, 16) : NaN;
-        if (Number.isInteger(codePoint) && codePoint > 0 && codePoint <= 0x10ffff && !(codePoint >= 0xd800 && codePoint <= 0xdfff)) {
-          pushText(String.fromCodePoint(codePoint), style, revision, hyperlinkTarget);
-          mark(sourcePath, 'symbol-font-dependent-character', 'review-required', unsupportedAll, out.unsupported);
-        } else mark(sourcePath, 'symbol-character-invalid', 'unsupported', unsupportedAll, out.unsupported);
-      } else if (is(child, 'ptab')) {
-        pushText('\t', style, revision, hyperlinkTarget);
-        mark(sourcePath, 'positional-tab-layout', 'review-required', unsupportedAll, out.unsupported);
-      } else if (is(child, 'lastRenderedPageBreak')) mark(sourcePath, 'rendered-page-break-hint', 'review-required', unsupportedAll, out.unsupported);
-      else if (is(child, 'footnoteReference') || is(child, 'endnoteReference')) {
-        const noteKind = is(child, 'endnoteReference') ? 'endnote' : 'footnote'; const noteId = attr(child, 'id');
-        if (noteId) out.noteReferences.push({ kind: noteKind, noteId, startUtf16: out.text.length, endUtf16: out.text.length, sourcePath });
-        mark(sourcePath, `${noteKind}-reference`, 'review-required', unsupportedAll, out.unsupported);
-      } else if (is(child, 'hyperlink')) {
-        const rid = attr(child, 'id'); const relationship = rid ? rels.get(rid) : undefined;
-        const target = relationship && relationship.type === HYPERLINK_RELATIONSHIP_TYPE && !relationship.ambiguous ? (relationship.external ? relationship.target : resolvePartTarget('word/document.xml', relationship.target)) : null;
-        const begin = out.text.length; walk(children(child), style, revision, target);
-        out.hyperlinks.push({ relationshipId: rid, target, displayText: out.text.slice(begin), startUtf16: begin, endUtf16: out.text.length, sourcePath });
-        if (!target) mark(sourcePath, relationship?.ambiguous ? 'hyperlink-relationship-ambiguous' : relationship && relationship.type !== HYPERLINK_RELATIONSHIP_TYPE ? 'hyperlink-relationship-type-mismatch' : 'hyperlink-target-unresolved', 'review-required', unsupportedAll, out.unsupported);
-      } else if (is(child, 'ins') || is(child, 'del') || is(child, 'moveTo') || is(child, 'moveFrom')) {
-        const kind = is(child, 'ins') || is(child, 'moveTo') ? 'insertion' : 'deletion';
-        const begin = out.text.length; const revText: string[] = [];
-        if (kind === 'insertion') walk(children(child), style, 'accepted-insertion', hyperlinkTarget);
-        else {
-          const collectDeleted = (items: XmlNode[]) => { for (const item of items) { if (is(item, 'delText') || is(item, 't')) revText.push(getTextElement(item)); else collectDeleted(children(item)); } };
-          collectDeleted(children(child));
-        }
-        out.revisions.push({ kind, revisionId: attr(child, 'id'), author: attr(child, 'author'), date: attr(child, 'date'), text: kind === 'insertion' ? out.text.slice(begin) : revText.join(''), startUtf16: kind === 'insertion' ? begin : null, endUtf16: kind === 'insertion' ? out.text.length : null });
-        mark(sourcePath, `tracked-${kind}`, 'review-required', unsupportedAll, out.unsupported);
-      } else if (is(child, 'drawing') || is(child, 'pict')) {
-        const findBlips = (items: XmlNode[]) => { for (const item of items) { if (is(item, 'blip')) { const rid = attr(item, 'embed'); if (rid) out.mediaIds.push(rid); } else findBlips(children(item)); } };
-        findBlips(children(child));
-        mark(sourcePath, 'embedded-image-reference', 'review-required', unsupportedAll, out.unsupported, collectText(children(child)) || null);
-      } else if (is(child, 'fldSimple')) {
-        const startUtf16 = out.text.length;
-        const startCodePoint = codePointCursor;
-        walk(children(child), style, revision, hyperlinkTarget);
-        const cachedResult = out.text.slice(startUtf16);
-        const rawInstruction = attr(child, 'instr');
-        const instruction = rawInstruction === null ? null : decodeXmlAttribute(rawInstruction);
-        if (instruction) {
-          out.fieldReferences.push({
-            instruction,
-            cachedResult,
-            startUtf16,
-            endUtf16: out.text.length,
-            startCodePoint,
-            endCodePoint: codePointCursor,
-            sourcePath: `${sourcePath}/fldSimple[${out.fieldReferences.length}]`,
-            revision,
-          });
-          mark(sourcePath, 'simple-field-instruction', 'review-required', unsupportedAll, out.unsupported);
-        } else {
-          mark(sourcePath, 'simple-field-instruction-missing', 'unsupported', unsupportedAll, out.unsupported);
-        }
-      } else if (is(child, 'object') || is(child, 'oMath') || is(child, 'oMathPara') || is(child, 'sdt') || is(child, 'AlternateContent')) {
-        const construct = tag(child) ?? 'unknown';
-        const ambiguousAlternative = is(child, 'AlternateContent');
-        mark(sourcePath, construct, 'unsupported', unsupportedAll, out.unsupported, collectText(children(child)) || null);
-        if (!ambiguousAlternative) walk(children(child), style, revision, hyperlinkTarget);
-      } else if (is(child, 'instrText')) mark(sourcePath, 'complex-field-instruction', 'unsupported', unsupportedAll, out.unsupported);
-      else if (children(child).length) walk(children(child), style, revision, hyperlinkTarget);
-      else mark(sourcePath, `unhandled-word-element:${tag(child) ?? 'unknown'}`, 'review-required', unsupportedAll, out.unsupported);
+      } else {
+        const specialToken = extractSpecialInlineToken(child);
+        if (specialToken) {
+          if (specialToken.text) pushText(specialToken.text, style, revision, hyperlinkTarget);
+          if (specialToken.flag && specialToken.disposition) {
+            mark(sourcePath, specialToken.flag, specialToken.disposition, unsupportedAll, out.unsupported);
+          }
+        } else if (is(child, 'lastRenderedPageBreak')) mark(sourcePath, 'rendered-page-break-hint', 'review-required', unsupportedAll, out.unsupported);
+        else if (is(child, 'footnoteReference') || is(child, 'endnoteReference')) {
+          const noteKind = is(child, 'endnoteReference') ? 'endnote' : 'footnote'; const noteId = attr(child, 'id');
+          if (noteId) out.noteReferences.push({ kind: noteKind, noteId, startUtf16: out.text.length, endUtf16: out.text.length, sourcePath });
+          mark(sourcePath, `${noteKind}-reference`, 'review-required', unsupportedAll, out.unsupported);
+        } else if (is(child, 'hyperlink')) {
+          const rid = attr(child, 'id'); const relationship = rid ? rels.get(rid) : undefined;
+          const target = relationship && relationship.type === HYPERLINK_RELATIONSHIP_TYPE && !relationship.ambiguous ? (relationship.external ? relationship.target : resolvePartTarget('word/document.xml', relationship.target)) : null;
+          const begin = out.text.length; walk(children(child), style, revision, target);
+          out.hyperlinks.push({ relationshipId: rid, target, displayText: out.text.slice(begin), startUtf16: begin, endUtf16: out.text.length, sourcePath });
+          if (!target) mark(sourcePath, relationship?.ambiguous ? 'hyperlink-relationship-ambiguous' : relationship && relationship.type !== HYPERLINK_RELATIONSHIP_TYPE ? 'hyperlink-relationship-type-mismatch' : 'hyperlink-target-unresolved', 'review-required', unsupportedAll, out.unsupported);
+        } else if (is(child, 'ins') || is(child, 'del') || is(child, 'moveTo') || is(child, 'moveFrom')) {
+          const kind = is(child, 'ins') || is(child, 'moveTo') ? 'insertion' : 'deletion';
+          const begin = out.text.length; const revText: string[] = [];
+          if (kind === 'insertion') walk(children(child), style, 'accepted-insertion', hyperlinkTarget);
+          else {
+            const collectDeleted = (items: XmlNode[]) => { for (const item of items) { if (is(item, 'delText') || is(item, 't')) revText.push(getTextElement(item)); else collectDeleted(children(item)); } };
+            collectDeleted(children(child));
+          }
+          out.revisions.push({ kind, revisionId: attr(child, 'id'), author: attr(child, 'author'), date: attr(child, 'date'), text: kind === 'insertion' ? out.text.slice(begin) : revText.join(''), startUtf16: kind === 'insertion' ? begin : null, endUtf16: kind === 'insertion' ? out.text.length : null });
+          mark(sourcePath, `tracked-${kind}`, 'review-required', unsupportedAll, out.unsupported);
+        } else if (is(child, 'drawing') || is(child, 'pict')) {
+          const findBlips = (items: XmlNode[]) => { for (const item of items) { if (is(item, 'blip')) { const rid = attr(item, 'embed'); if (rid) out.mediaIds.push(rid); } else findBlips(children(item)); } };
+          findBlips(children(child));
+          mark(sourcePath, 'embedded-image-reference', 'review-required', unsupportedAll, out.unsupported, collectAllText(children(child)) || null);
+        } else if (is(child, 'fldSimple')) {
+          const startUtf16 = out.text.length;
+          const startCodePoint = codePointCursor;
+          walk(children(child), style, revision, hyperlinkTarget);
+          const cachedResult = out.text.slice(startUtf16);
+          const rawInstruction = attr(child, 'instr');
+          const instruction = rawInstruction === null ? null : decodeXmlAttribute(rawInstruction);
+          if (instruction) {
+            out.fieldReferences.push({
+              instruction,
+              cachedResult,
+              startUtf16,
+              endUtf16: out.text.length,
+              startCodePoint,
+              endCodePoint: codePointCursor,
+              sourcePath: `${sourcePath}/fldSimple[${out.fieldReferences.length}]`,
+              revision,
+            });
+            mark(sourcePath, 'simple-field-instruction', 'review-required', unsupportedAll, out.unsupported);
+          } else {
+            mark(sourcePath, 'simple-field-instruction-missing', 'unsupported', unsupportedAll, out.unsupported);
+          }
+        } else if (is(child, 'object') || is(child, 'oMath') || is(child, 'oMathPara') || is(child, 'sdt') || is(child, 'AlternateContent')) {
+          const construct = tag(child) ?? 'unknown';
+          const ambiguousAlternative = is(child, 'AlternateContent');
+          const evidenceNodes = ambiguousAlternative
+            ? selectAlternateContentBranch(children(child)).children
+            : children(child);
+          mark(sourcePath, construct, 'unsupported', unsupportedAll, out.unsupported, collectAllText(evidenceNodes) || null);
+          if (!ambiguousAlternative) walk(children(child), style, revision, hyperlinkTarget);
+        } else if (is(child, 'instrText')) mark(sourcePath, 'complex-field-instruction', 'unsupported', unsupportedAll, out.unsupported);
+        else if (children(child).length) walk(children(child), style, revision, hyperlinkTarget);
+        else mark(sourcePath, `unhandled-word-element:${tag(child) ?? 'unknown'}`, 'review-required', unsupportedAll, out.unsupported);
+      }
     }
   };
   walk(children(node), { bold: false, italic: false, underline: false, characterStyle: null }, null, null);
@@ -359,11 +303,6 @@ function mark(sourcePath: string, construct: string, disposition: 'review-requir
   local.push(construct);
   if (!all.some((item) => item.sourcePath === sourcePath && item.construct === construct)) all.push({ sourcePath, construct, disposition, evidenceText });
 }
-
-type RelationshipMap = Map<string, { target: string; external: boolean; type: string | null; ambiguous?: boolean }>;
-type ArchiveEntries = Map<string, { buffer: Buffer }>;
-const HYPERLINK_RELATIONSHIP_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink';
-const IMAGE_RELATIONSHIP_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/image';
 
 function describeMedia(relationshipId: string, sourcePart: string, text: string, styleName: string | null, rels: RelationshipMap, entries: ArchiveEntries): ContentLedgerMedia {
   const relationship = rels.get(relationshipId);
@@ -385,86 +324,90 @@ function tableParagraphs(table: ContentLedgerTable): ContentLedgerParagraph[] {
   )));
 }
 
+function toLedgerTable(traversed: TraversedTable<ContentLedgerParagraph>): ContentLedgerTable {
+  const rows: ContentLedgerTable['rows'] = traversed.rows.map((row) => ({
+    sourceOrder: row.sourceOrder,
+    cells: row.cells.map((cell) => {
+      const nestedTables = cell.nestedTables.map(toLedgerTable);
+      let nestedIdx = 0;
+      const contents: ContentLedgerCell['contents'] = cell.contents.map((item) =>
+        item.kind === 'paragraph'
+          ? { kind: 'paragraph', sourceOrder: item.sourceOrder, paragraph: item.paragraph }
+          : { kind: 'table', sourceOrder: item.sourceOrder, table: nestedTables[nestedIdx++]! }
+      );
+      const cellText = contents
+        .map((content) => (content.kind === 'paragraph' ? content.paragraph.text : getTableText(content.table)))
+        .join('\n');
+      return {
+        sourceOrder: cell.sourceOrder,
+        text: cellText,
+        paragraphs: cell.paragraphs,
+        nestedTables,
+        contents,
+      };
+    }),
+  }));
+  return {
+    rows,
+    classification: traversed.hasUnsupportedConstruct ? 'unsupported' : 'review-required',
+    unsupportedConstructs: traversed.unsupportedFlags,
+  };
+}
+
 function parseTable(node: XmlNode, prefix: string, rels: RelationshipMap, entries: ArchiveEntries, unsupported: ContentLedgerLedgerUnsupported): ContentLedgerTable {
-  const rows: ContentLedgerTable['rows'] = [];
-  const localUnsupported: string[] = [];
-  let rowIndex = 0;
-  for (const row of children(node).filter((item) => is(item, 'tr'))) {
-    const cells: ContentLedgerCell[] = []; let cellIndex = 0;
-    for (const cell of children(row).filter((item) => is(item, 'tc'))) {
-      const paragraphs: ContentLedgerCell['paragraphs'] = []; const nestedTables: ContentLedgerTable[] = [];
-      const contents: ContentLedgerCell['contents'] = [];
-      for (const item of children(cell)) {
-        if ('#text' in item) {
-          const directText = String(item['#text'] ?? '');
-          if (directText.trim()) mark(`${prefix}/tr[${rowIndex}]/tc[${cellIndex}]`, 'table-cell-child-unsupported:#text', 'unsupported', unsupported, localUnsupported, directText);
-        } else if (is(item, 'p')) {
-          const pPath = `${prefix}/tr[${rowIndex}]/tc[${cellIndex}]/p[${paragraphs.length}]`;
-          const pId = `cell-${digest(pPath).slice(0, 12)}`;
-          const p = parseParagraph(item, pId, pPath, rels, unsupported);
-          const media = p.mediaIds.map((relationshipId) => describeMedia(relationshipId, 'word/document.xml', p.text, p.styleName, rels, entries));
-          for (const asset of media) if (!asset.target || !asset.sha256) mark(pPath, `media-target-unresolved:${asset.relationshipId}`, 'review-required', unsupported, p.unsupported);
-          const paragraph: ContentLedgerParagraph = {
-            sourceOrder: paragraphs.length, sourcePath: pPath, styleName: p.styleName, text: p.text, runs: p.runs,
-            hyperlinks: p.hyperlinks, fieldReferences: p.fieldReferences, noteReferences: p.noteReferences, media,
-            revisions: p.revisions.map((revision) => ({ ...revision, sourcePath: pPath })),
-            unsupportedConstructs: [...new Set(p.unsupported)],
-          };
-          paragraphs.push(paragraph); contents.push({ kind: 'paragraph', sourceOrder: contents.length, paragraph });
-          localUnsupported.push(...p.unsupported);
-        } else if (is(item, 'tbl')) {
-          const nested = parseTable(item, `${prefix}/tr[${rowIndex}]/tc[${cellIndex}]/tbl[${nestedTables.length}]`, rels, entries, unsupported);
-          nestedTables.push(nested); contents.push({ kind: 'table', sourceOrder: contents.length, table: nested });
-          localUnsupported.push(...nested.unsupportedConstructs);
-        } else if (is(item, 'tcPr')) {
-          for (const property of children(item)) {
-            const propertyPath = `${prefix}/tr[${rowIndex}]/tc[${cellIndex}]`;
-            if (is(property, 'gridSpan') || is(property, 'vMerge') || is(property, 'hMerge')) {
-              const construct = `merged-or-spanned-table-cell:${tag(property)}`;
-              mark(propertyPath, construct, 'unsupported', unsupported, localUnsupported);
-            } else if (!('#text' in property) && tag(property)) {
-              mark(propertyPath, `table-cell-property-review:${tag(property)}`, 'review-required', unsupported, localUnsupported);
-            }
-          }
-        } else {
-          const childTag = tag(item) ?? 'unknown';
-          const childPath = `${prefix}/tr[${rowIndex}]/tc[${cellIndex}]`;
-          mark(childPath, `table-cell-child-unsupported:${childTag}`, 'unsupported', unsupported, localUnsupported, collectText(children(item)) || null);
-        }
-      }
-      const cellText = contents.map((content) => content.kind === 'paragraph' ? content.paragraph.text : getTableText(content.table)).join('\n');
-      cells.push({ sourceOrder: cellIndex++, text: cellText, paragraphs, nestedTables, contents });
-    }
-    rows.push({ sourceOrder: rowIndex++, cells });
-  }
-  const uniqueUnsupported = [...new Set(localUnsupported)];
-  return { rows, classification: uniqueUnsupported.some((construct) => /(?:^|:)(object|oMath|oMathPara|sdt|AlternateContent|complex-field-instruction|simple-field-instruction-missing)$/.test(construct) || construct.startsWith('merged-or-spanned-table-cell:') || construct.startsWith('table-cell-child-unsupported:')) ? 'unsupported' : 'review-required', unsupportedConstructs: uniqueUnsupported };
+  const traversed = traverseTableNode<ContentLedgerParagraph>(node, prefix, {
+    parseParagraph: (pNode, pPath, pIndex) => {
+      const pId = `cell-${digest(pPath).slice(0, 12)}`;
+      const p = parseParagraph(pNode, pId, pPath, rels, unsupported);
+      const media = p.mediaIds.map((relationshipId) => describeMedia(relationshipId, 'word/document.xml', p.text, p.styleName, rels, entries));
+      for (const asset of media) if (!asset.target || !asset.sha256) mark(pPath, `media-target-unresolved:${asset.relationshipId}`, 'review-required', unsupported, p.unsupported);
+      const paragraph: ContentLedgerParagraph = {
+        sourceOrder: pIndex,
+        sourcePath: pPath,
+        styleName: p.styleName,
+        text: p.text,
+        runs: p.runs,
+        hyperlinks: p.hyperlinks,
+        fieldReferences: p.fieldReferences,
+        noteReferences: p.noteReferences,
+        media,
+        revisions: p.revisions.map((revision) => ({ ...revision, sourcePath: pPath })),
+        unsupportedConstructs: [...new Set(p.unsupported)],
+      };
+      return {
+        paragraph,
+        unsupportedFlags: p.unsupported,
+        hasUnsupportedConstruct: p.unsupported.some(isUnsupportedConstructFlag),
+      };
+    },
+    onIssue: (sourcePath, construct, disposition, evidenceText) => {
+      mark(sourcePath, construct, disposition, unsupported, [], evidenceText);
+    },
+  });
+  return toLedgerTable(traversed);
 }
 
 function parseNotes(entries: ArchiveEntries, partPath: 'word/footnotes.xml' | 'word/endnotes.xml', kind: 'footnote' | 'endnote', unsupported: ContentLedgerLedgerUnsupported): DocxContentLedger['notes'] {
-  const entry = entries.get(partPath); if (!entry) return [];
-  const output: DocxContentLedger['notes'] = []; const tree = parser.parse(entry.buffer.toString('utf8')) as XmlNode[];
-  for (const root of tree) for (const note of children(root)) {
-    if (!is(note, kind)) continue;
-    const id = attr(note, 'id'); if (!id || ['0', '-1'].includes(id) || attr(note, 'type')?.includes('Separator')) continue;
+  const rawNotes = extractRawNotes(entries, partPath, kind);
+  const output: DocxContentLedger['notes'] = [];
+  for (const rawNote of rawNotes) {
     const text: string[] = []; const runs: ContentLedgerRun[] = []; const hyperlinks: ContentLedgerNote['hyperlinks'] = [];
     const fieldReferences: ContentLedgerFieldReference[] = [];
     const noteReferences: ContentLedgerNote['noteReferences'] = []; const media: ContentLedgerMedia[] = [];
     const revisions: ContentLedgerBlockRevision[] = []; const unsupportedConstructs: string[] = [];
-    const rels = parseRelationships(entries, partPath);
-    for (const p of children(note).filter((item) => is(item, 'p'))) {
-      const sourcePath = `${partPath}/${kind}[${id}]/p[${text.length}]`;
-      const parsed = parseParagraph(p, `${kind}-${id}-p-${text.length}`, sourcePath, rels, unsupported);
+    for (const p of rawNote.paragraphs) {
+      const sourcePath = `${partPath}/${kind}[${rawNote.id}]/p[${text.length}]`;
+      const parsed = parseParagraph(p, `${kind}-${rawNote.id}-p-${text.length}`, sourcePath, rawNote.rels, unsupported);
       text.push(parsed.text); runs.push(...parsed.runs); hyperlinks.push(...parsed.hyperlinks); fieldReferences.push(...parsed.fieldReferences); noteReferences.push(...parsed.noteReferences);
       for (const relationshipId of parsed.mediaIds) {
-        const asset = describeMedia(relationshipId, partPath, parsed.text, parsed.styleName, rels, entries);
+        const asset = describeMedia(relationshipId, partPath, parsed.text, parsed.styleName, rawNote.rels, entries);
         media.push(asset);
         if (!asset.target || !asset.sha256) mark(sourcePath, `media-target-unresolved:${relationshipId}`, 'review-required', unsupported, parsed.unsupported);
       }
       revisions.push(...parsed.revisions.map((revision) => ({ ...revision, sourcePath })));
       unsupportedConstructs.push(...parsed.unsupported);
     }
-    output.push({ kind, id, text: text.join('\n'), referencedBy: [], runs, hyperlinks, fieldReferences, noteReferences, media, revisions, unsupportedConstructs: [...new Set(unsupportedConstructs)] });
+    output.push({ kind, id: rawNote.id, text: text.join('\n'), referencedBy: [], runs, hyperlinks, fieldReferences, noteReferences, media, revisions, unsupportedConstructs: [...new Set(unsupportedConstructs)] });
   }
   return output;
 }
@@ -492,7 +435,7 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
     if ('#text' in item || is(item, 'sectPr')) continue;
     if (!is(item, 'p') && !is(item, 'tbl')) {
       const sourcePath = `${partPath}/body/${tag(item) ?? 'unknown'}[${order}]`;
-      const construct = tag(item) ?? 'unknown'; const evidenceText = collectText(children(item)) || null;
+      const construct = tag(item) ?? 'unknown'; const evidenceText = collectAllText(children(item)) || null;
       textIdentityBlocks.push(collectAcceptedText(children(item)));
       mark(sourcePath, construct, 'unsupported', unsupported, [], evidenceText);
       blocks.push({ id: `docx:block:${order}:${digest(`${sourcePath}\0${construct}\0${evidenceText ?? ''}`).slice(0, 16)}`, sourcePart: partPath, sourcePath, sourceOrder: order++, kind: 'paragraph', styleName: null, text: evidenceText ?? '', runs: [], hyperlinks: [], fieldReferences: [], noteReferences: [], table: null, media: [], revisions: [], classification: 'unsupported', unsupportedConstructs: [construct] });
@@ -517,7 +460,7 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
     const fieldReferences = [...(parsed?.fieldReferences ?? []), ...nestedParagraphs.flatMap((paragraph) => paragraph.fieldReferences ?? [])];
     const noteReferences = [...(parsed?.noteReferences ?? []), ...nestedParagraphs.flatMap((paragraph) => paragraph.noteReferences)];
     const revisions = [...(parsed?.revisions.map((revision) => ({ ...revision, sourcePath })) ?? []), ...nestedParagraphs.flatMap((paragraph) => paragraph.revisions)];
-    const classification = table?.classification === 'unsupported' || localUnsupported.some((value) => /(?:^|:)(object|oMath|oMathPara|sdt|AlternateContent|complex-field-instruction|simple-field-instruction-missing)$/.test(value))
+    const classification = table?.classification === 'unsupported' || localUnsupported.some(isUnsupportedConstructFlag)
       ? 'unsupported' : localUnsupported.length > 0 || media.length > 0 || parsed?.revisions.length || parsed?.noteReferences.length || parsed?.hyperlinks.length || table
         ? 'review-required' : 'supported-text';
     const block: ContentLedgerBlock = {
@@ -547,7 +490,7 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
   for (const [name, entry] of [...entries.entries()].sort(([left], [right]) => left.localeCompare(right))) {
     if (!name.startsWith('word/') || !name.endsWith('.xml') || modeledParts.has(name)) continue;
     const partTree = parser.parse(entry.buffer.toString('utf8')) as XmlNode[];
-    const evidenceText = collectText(partTree);
+    const evidenceText = collectAllText(partTree);
     if (!evidenceText) continue;
     textIdentityBlocks.push(collectAcceptedText(partTree));
     const sourcePath = `${name}/unmodeled-text`;
