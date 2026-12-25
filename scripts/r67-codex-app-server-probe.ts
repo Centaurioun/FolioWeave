@@ -1,4 +1,5 @@
 import { createMessageRouter } from './r67-codex-message-router.ts';
+import { consumeR67Attempt, type claimR67Attempt } from './r67-attempt-reservation.ts';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { access, lstat, mkdir, mkdtemp, readdir, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { constants as fsConstants, createReadStream, lstatSync, readFileSync, realpathSync } from 'node:fs';
@@ -237,6 +238,7 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
 
 export interface IsolatedProbeOptions {
   authorization: 'R67_SYNTHETIC_ONLY';
+  attempt: ReturnType<typeof claimR67Attempt>;
   root: string;
   ipcConfig: unknown;
   /** Digest of the staged bridge, independently established by the trusted lead. */
@@ -541,9 +543,12 @@ export async function runSandboxPreflight(root: string, socketPath: string, home
 /** macOS only. Caller supplies a fresh private temporary root and a synthetic bridge. */
 export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   if (options?.authorization !== 'R67_SYNTHETIC_ONLY') throw new Error('OPT_IN_REQUIRED');
-  if (process.platform !== 'darwin') throw new Error('MACOS_REQUIRED');
   const { root, bridgeSha256 } = options;
   if (!options.journal || options.journal.root !== root || (options.receipt && options.journal.runId !== options.receipt.runId)) throw new ProbeFailure('preflight','preflight_failed',null,0);
+  // Consume the in-memory capability before any filesystem access or launch.
+  // The reservation module binds it to the durable attempt and journal run ID.
+  consumeR67Attempt(options.attempt, options.journal.runId);
+  if (process.platform !== 'darwin') throw new Error('MACOS_REQUIRED');
   const fixture = FixtureSchema.safeParse(options.fixture);
   if (!fixture.success) throw new Error('INVALID_SYNTHETIC_FIXTURE');
   const parsed = ReadIpcClientConfigSchema.safeParse(options.ipcConfig);

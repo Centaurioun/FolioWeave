@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createProbeReceipt, runOwnedProbeProtocol } from '../scripts/r67-codex-app-server-probe.ts';
+import { createProbeReceipt, runOwnedProbeProtocol, runIsolatedCodexProbe } from '../scripts/r67-codex-app-server-probe.ts';
 import { ProbeFailure } from '../scripts/r67-codex-probe-diagnostics.ts';
 const fixture = {projectId:'project-1',jobId:'job-1',forbiddenProjectId:'project-2'};
 const options = {serverName:'folio',expectedCommand:'bridge',expectedArgs:['shim'],fixture,timeoutMs:5000,stageTimeoutMs:800};
@@ -196,4 +196,21 @@ test('uncertain cleanup retains the primary failure without signalling the group
       await closed;
     }
   }
+});
+test('isolated launch rejects a forged attempt before accessing the host', async () => {
+  const receipt = createProbeReceipt();
+  const root = '/synthetic/never-opened';
+  const journal = {root,runId:receipt.runId};
+  await assert.rejects(runIsolatedCodexProbe({
+    authorization:'R67_SYNTHETIC_ONLY',attempt: {} as never,
+    root,journal:journal as never,receipt,fixture,ipcConfig:{},bridgeSha256:'0'.repeat(64),
+  }), (error: unknown) => error instanceof Error && error.message === 'R67_RESERVATION_INVALID_CAPABILITY');
+});
+test('isolated launch rejects mismatched journal and receipt before consuming an attempt', async () => {
+  const receipt = createProbeReceipt();
+  await assert.rejects(runIsolatedCodexProbe({
+    authorization:'R67_SYNTHETIC_ONLY',attempt:{} as never,
+    root:'/synthetic/never-opened',journal:{root:'/synthetic/never-opened',runId:'different'} as never,
+    receipt,fixture,ipcConfig:{},bridgeSha256:'0'.repeat(64),
+  }), (error: unknown) => error instanceof ProbeFailure && error.code === 'preflight_failed');
 });
