@@ -124,7 +124,7 @@ export class UniformSpatialGrid2D {
       const row = this.cells.get(cy);
       if (!row) continue;
       for (let cx = minCx; cx <= maxCx; cx++) {
-        const bucket = row.get(cx);
+        const bucket: number[] | undefined = row.get(cx);
         if (!bucket) continue;
         for (let i = 0; i < bucket.length; i++) {
           const idx = bucket[i];
@@ -170,7 +170,7 @@ export class UniformSpatialGrid2D {
       const row = this.cells.get(cy);
       if (!row) continue;
       for (let cx = minCx; cx <= maxCx; cx++) {
-        const bucket = row.get(cx);
+        const bucket: number[] | undefined = row.get(cx);
         if (!bucket) continue;
         for (let i = 0; i < bucket.length; i++) {
           const idx = bucket[i];
