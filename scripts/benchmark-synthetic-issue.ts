@@ -1,13 +1,25 @@
 import { performance } from 'node:perf_hooks';
 import os from 'node:os';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import JSZip from 'jszip';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { composeIdmlStory } from '../packages/idml-core/src/composer/index.ts';
 import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import { extractPublicationLayoutFeatures } from '../packages/design-dna/src/index.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import {
+  DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+  analyzeStoryFlows,
+  solveOverflowLayout,
+  type EditorialFlowBlock,
+  type LayoutFrameGeometry,
+  type OccupiedFrame,
+  type OverflowExpansionPolicy,
+  type ReservedRegion,
+} from '../packages/story-flow/src/index.ts';
 
-interface SummaryStats {
+export interface SummaryStats {
   minMs: number;
   medianMs: number;
   p95Ms: number;
@@ -15,7 +27,7 @@ interface SummaryStats {
   samplesMs: number[];
 }
 
-interface IssueBenchmarkResult {
+export interface IssueBenchmarkResult {
   pageCount: number;
   spreadCount: number;
   activeStoryCount: number;
@@ -28,6 +40,7 @@ interface IssueBenchmarkResult {
     composeMs: number;
     ingestPlusComposeMs: number;
     designDnaMs: number;
+    storyFlowGraphMs: number;
     rssBytes: number;
     heapUsedBytes: number;
   };
@@ -36,12 +49,113 @@ interface IssueBenchmarkResult {
     compose: SummaryStats;
     ingestPlusCompose: SummaryStats;
     designDna: SummaryStats;
+    storyFlowGraph: SummaryStats;
     peakRssBytes: number;
     peakHeapUsedBytes: number;
   };
   targetP95Ms: number;
   meetsIngestPlusComposeTarget: boolean;
 }
+
+export interface StoryFlowSyntheticCorpusSpec {
+  readonly corpusId: string;
+  readonly storyCount: number;
+  readonly spreadCount: number;
+  readonly pageCount: number;
+  readonly wordCount: number;
+  readonly obstaclesPerPage: number;
+  readonly isOption1TriggerCorpus: boolean;
+}
+
+export interface StoryFlowStageMetrics {
+  readonly coldMs: number;
+  readonly warm: SummaryStats;
+  readonly coldRssBytes: number;
+  readonly coldHeapUsedBytes: number;
+  readonly peakRssBytes: number;
+  readonly peakHeapUsedBytes: number;
+  readonly peakTransientHeapGrowthBytes: number;
+}
+
+export interface StoryFlowPaginationCorpusResult {
+  readonly corpus: StoryFlowSyntheticCorpusSpec;
+  readonly warmRuns: number;
+  readonly fixtureBuildMs: number;
+  readonly idmlBytes: number;
+  readonly blockCount: number;
+  readonly actualWordCount: number;
+  readonly totalObstacles: number;
+  readonly analyzeStoryFlows: StoryFlowStageMetrics & {
+    readonly analyzedStoryCount: number;
+  };
+  readonly solveOverflowLayout: StoryFlowStageMetrics & {
+    readonly status: 'fit' | 'overflow-refused';
+    readonly fidelityExactMatch: boolean;
+    readonly totalPagesUsed: number;
+    readonly totalFramesUsed: number;
+    readonly generatedFramesCount: number;
+    readonly generatedPagesCount: number;
+  };
+}
+
+export interface Option1PromotionBreach {
+  readonly corpusId: string;
+  readonly metric:
+    | 'solveOverflowLayoutWarmP95Ms'
+    | 'analyzeStoryFlowsWarmP95Ms'
+    | 'transientHeapGrowthBytes';
+  readonly observed: number;
+  readonly threshold: number;
+  readonly unit: 'ms' | 'bytes';
+}
+
+export interface Option1PromotionGateResult {
+  readonly option1Id: typeof OPTION_1_PROMOTION_ID;
+  readonly baselineSha: typeof BASELINE_SHA;
+  readonly thresholds: typeof STORY_FLOW_REVISIT_THRESHOLDS;
+  readonly evaluatedCorpusIds: readonly string[];
+  readonly shouldPromoteOption1: boolean;
+  readonly breaches: readonly Option1PromotionBreach[];
+}
+
+export const BASELINE_SHA = 'c6e644f' as const;
+export const OPTION_1_PROMOTION_ID = 'option_1_cached_segmenter_and_indexed_scans' as const;
+
+export const STORY_FLOW_REVISIT_THRESHOLDS = Object.freeze({
+  solveOverflowLayoutWarmP95Ms: 500,
+  analyzeStoryFlowsWarmP95Ms: 100,
+  transientHeapGrowthBytes: 128 * 1024 * 1024, // 128 MiB
+});
+
+export const STORY_FLOW_SYNTHETIC_CORPORA: readonly StoryFlowSyntheticCorpusSpec[] = Object.freeze([
+  Object.freeze({
+    corpusId: '20-stories-1000w-10obs',
+    storyCount: 20,
+    spreadCount: 10,
+    pageCount: 20,
+    wordCount: 1000,
+    obstaclesPerPage: 10,
+    isOption1TriggerCorpus: false,
+  }),
+  Object.freeze({
+    corpusId: '50-stories-2500w-25obs',
+    storyCount: 50,
+    spreadCount: 25,
+    pageCount: 50,
+    wordCount: 2500,
+    obstaclesPerPage: 25,
+    isOption1TriggerCorpus: true,
+  }),
+  Object.freeze({
+    corpusId: '100-stories-5000w-40obs',
+    storyCount: 100,
+    spreadCount: 50,
+    pageCount: 100,
+    wordCount: 5000,
+    obstaclesPerPage: 40,
+    isOption1TriggerCorpus: true,
+  }),
+]);
 
 const TARGET_INGEST_PLUS_COMPOSE_P95_MS = 5000;
 const WARM_RUNS = 5;
@@ -50,7 +164,7 @@ function round2(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
-function summarize(samples: number[]): SummaryStats {
+export function summarize(samples: number[]): SummaryStats {
   const sorted = [...samples].sort((a, b) => a - b);
   const n = sorted.length;
   const median =
@@ -72,7 +186,7 @@ function summarize(samples: number[]): SummaryStats {
  * (`pageCount / 2` facing-page spreads), each spread carrying two active
  * editable stories plus one orphan story (`Self="uc29"`) and one master spread.
  */
-async function buildScaledSyntheticIdml(pageCount: number): Promise<Buffer> {
+export async function buildScaledSyntheticIdml(pageCount: number): Promise<Buffer> {
   if (pageCount % 2 !== 0 || pageCount < 2) {
     throw new Error(`pageCount must be an even integer >= 2, got ${pageCount}`);
   }
@@ -290,6 +404,9 @@ async function runSingleIteration(
   extractPublicationLayoutFeatures(report);
   const tDna = performance.now();
 
+  analyzeStoryFlows(report);
+  const tStoryFlowGraph = performance.now();
+
   const mem = process.memoryUsage();
   const ingestMs = tIngest - t0;
   const composeMs = tCompose - tIngest;
@@ -298,6 +415,7 @@ async function runSingleIteration(
     composeMs,
     ingestPlusComposeMs: ingestMs + composeMs,
     designDnaMs: tDna - tCompose,
+    storyFlowGraphMs: tStoryFlowGraph - tDna,
     rssBytes: mem.rss,
     heapUsedBytes: mem.heapUsed,
   };
@@ -317,6 +435,7 @@ async function benchmarkPageCount(pageCount: number): Promise<IssueBenchmarkResu
   const composeSamples: number[] = [];
   const ingestPlusComposeSamples: number[] = [];
   const dnaSamples: number[] = [];
+  const storyFlowGraphSamples: number[] = [];
   let peakRssBytes = coldRaw.rssBytes;
   let peakHeapUsedBytes = coldRaw.heapUsedBytes;
 
@@ -326,6 +445,7 @@ async function benchmarkPageCount(pageCount: number): Promise<IssueBenchmarkResu
     composeSamples.push(sample.composeMs);
     ingestPlusComposeSamples.push(sample.ingestPlusComposeMs);
     dnaSamples.push(sample.designDnaMs);
+    storyFlowGraphSamples.push(sample.storyFlowGraphMs);
     if (sample.rssBytes > peakRssBytes) peakRssBytes = sample.rssBytes;
     if (sample.heapUsedBytes > peakHeapUsedBytes) peakHeapUsedBytes = sample.heapUsedBytes;
   }
@@ -344,6 +464,7 @@ async function benchmarkPageCount(pageCount: number): Promise<IssueBenchmarkResu
       composeMs: round2(coldRaw.composeMs),
       ingestPlusComposeMs: round2(coldRaw.ingestPlusComposeMs),
       designDnaMs: round2(coldRaw.designDnaMs),
+      storyFlowGraphMs: round2(coldRaw.storyFlowGraphMs),
       rssBytes: coldRaw.rssBytes,
       heapUsedBytes: coldRaw.heapUsedBytes,
     },
@@ -352,6 +473,7 @@ async function benchmarkPageCount(pageCount: number): Promise<IssueBenchmarkResu
       compose: summarize(composeSamples),
       ingestPlusCompose,
       designDna: summarize(dnaSamples),
+      storyFlowGraph: summarize(storyFlowGraphSamples),
       peakRssBytes,
       peakHeapUsedBytes,
     },
@@ -360,15 +482,420 @@ async function benchmarkPageCount(pageCount: number): Promise<IssueBenchmarkResu
   };
 }
 
-async function main() {
-  const results: IssueBenchmarkResult[] = [];
-  for (const pageCount of [48, 96]) {
-    results.push(await benchmarkPageCount(pageCount));
+/**
+ * Deterministic Turkish vocabulary containing both precomposed characters
+ * (ğ, ş, ı, İ, ö, ü, ç) and NFD combining marks (I\u0307, g\u0306, s\u0327, c\u0327, o\u0308, u\u0308)
+ * so grapheme-cluster segmentation in `tr-TR` is realistically exercised.
+ */
+const TURKISH_COMBINING_TOKENS: readonly string[] = Object.freeze([
+  'I\u0307stanbul',
+  'C\u0327ag\u0306das\u0327',
+  'tipografi',
+  'o\u0308lc\u0327u\u0308lu\u0308',
+  'mimarlık',
+  'su\u0308tun',
+  'bos\u0327luk',
+  'dengesi',
+  'Ig\u0306dır',
+  'kültür',
+  'yayın',
+  'tasarım',
+  'sayfa',
+  'akıs\u0327ı',
+  'o\u0308yku\u0308',
+  'c\u0327erc\u0327eve',
+  'okunaklılık',
+  'harf',
+  'aralıg\u0306ı',
+  'basım',
+  'editoryal',
+  'du\u0308zenleme',
+  'metin',
+  'satır',
+]);
+
+const TURKISH_PULL_QUOTES: readonly string[] = Object.freeze([
+  '“I\u0307yi bir sayfa akıs\u0327ı, okurun go\u0308zu\u0308nu\u0308 yormadan anlamı tas\u0327ır.”',
+  '“C\u0327ag\u0306das\u0327 dergicilikte o\u0308lc\u0327u\u0308lu\u0308 bos\u0327luk, tipografinin sessiz ritmidir.”',
+  '“Harflerin dengesi, u\u0308retim su\u0308recinde tek bir karakteri bile kaybetmeden korunur.”',
+]);
+
+function countWords(text: string): number {
+  const trimmed = text.trim();
+  return trimmed.length === 0 ? 0 : trimmed.split(/\s+/).length;
+}
+
+/**
+ * Builds a deterministic Turkish editorial manuscript with exact `targetWordCount`
+ * words, combining marks, headings, body paragraphs, and periodic pull quotes.
+ */
+export function buildSyntheticTurkishManuscriptBlocks(
+  targetWordCount: number
+): { blocks: EditorialFlowBlock[]; actualWordCount: number } {
+  if (!Number.isInteger(targetWordCount) || targetWordCount < 20) {
+    throw new Error(`targetWordCount must be an integer >= 20, got ${targetWordCount}`);
   }
 
+  const blocks: EditorialFlowBlock[] = [];
+  let orderIndex = 0;
+  let wordsRemaining = targetWordCount;
+
+  const pushBlock = (
+    role: EditorialFlowBlock['role'],
+    text: string,
+    styleName: string,
+    headingLevel: number | null = null
+  ) => {
+    const wc = countWords(text);
+    blocks.push({
+      sourceBlockId: `syn-block-${orderIndex + 1}`,
+      orderIndex,
+      role,
+      text,
+      styleName,
+      headingLevel,
+    });
+    orderIndex += 1;
+    wordsRemaining -= wc;
+  };
+
+  pushBlock(
+    'headline',
+    'I\u0307stanbul ve Ig\u0306dır Ekseninde C\u0327ag\u0306das\u0327 Tipografi Dosyası',
+    'Baslik_Ana',
+    1
+  );
+  pushBlock(
+    'byline',
+    'Hazırlayan: C\u0327ag\u0306la S\u0327ahin — O\u0308zel Aras\u0327tırma',
+    'Spot_Giris'
+  );
+
+  let tokenCursor = 0;
+  let paragraphIndex = 0;
+
+  while (wordsRemaining > 0) {
+    if (paragraphIndex > 0 && paragraphIndex % 6 === 0 && wordsRemaining >= 16) {
+      const headingWords = ['Bo\u0308lu\u0308m', `${Math.floor(paragraphIndex / 6)}:`, 'Tipografi', 'Dengesi'];
+      pushBlock('heading', headingWords.join(' '), 'Baslik_Ana', 2);
+    }
+
+    if (paragraphIndex > 0 && paragraphIndex % 4 === 0) {
+      const quote = TURKISH_PULL_QUOTES[Math.floor(paragraphIndex / 4) % TURKISH_PULL_QUOTES.length]!;
+      const quoteWords = countWords(quote);
+      if (wordsRemaining >= quoteWords) {
+        pushBlock('pullQuote', quote, 'Spot_Giris');
+        if (wordsRemaining <= 0) break;
+      }
+    }
+
+    const desiredBodyWords = Math.min(wordsRemaining, 65);
+    const words: string[] = [];
+    for (let i = 0; i < desiredBodyWords; i++) {
+      const raw = TURKISH_COMBINING_TOKENS[tokenCursor % TURKISH_COMBINING_TOKENS.length]!;
+      tokenCursor += 1;
+      const isSentenceEnd = (i + 1) % 13 === 0 || i === desiredBodyWords - 1;
+      words.push(isSentenceEnd ? `${raw}.` : raw);
+    }
+    pushBlock('body', words.join(' '), 'Govde_Metin');
+    paragraphIndex += 1;
+  }
+
+  const actualWordCount = blocks.reduce((acc, b) => acc + countWords(b.text), 0);
+  return { blocks, actualWordCount };
+}
+
+/**
+ * Builds deterministic `reservedRegions` and `occupiedFrames` (`obstaclesPerPage`
+ * total per page) distributed across `pageCount` pages while leaving a clear
+ * lower-right slot on every page so `findNonOverlappingSlotOnPage` performs
+ * full obstacle overlap scanning and succeeds in placing continuation frames.
+ */
+export function buildSyntheticPageObstacles(
+  pageCount: number,
+  obstaclesPerPage: number
+): { reservedRegions: ReservedRegion[]; occupiedFrames: OccupiedFrame[] } {
+  const reservedRegions: ReservedRegion[] = [];
+  const occupiedFrames: OccupiedFrame[] = [];
+
+  for (let pageIndex = 0; pageIndex < pageCount; pageIndex++) {
+    for (let k = 0; k < obstaclesPerPage; k++) {
+      const col = k % 8;
+      const row = Math.floor(k / 8);
+      const left = 40 + col * 34 + (row % 2) * 5;
+      const top = 40 + row * 24 + (col % 3) * 3;
+      const boundsPt = {
+        top,
+        left,
+        bottom: top + 14,
+        right: left + 24,
+      };
+      if (k % 2 === 0) {
+        reservedRegions.push({
+          id: `res_p${pageIndex}_${k}`,
+          pageIndex,
+          boundsPt,
+          reason: 'synthetic-callout-obstacle',
+        });
+      } else {
+        occupiedFrames.push({
+          frameId: `occ_p${pageIndex}_${k}`,
+          pageIndex,
+          boundsPt,
+        });
+      }
+    }
+  }
+
+  return { reservedRegions, occupiedFrames };
+}
+
+export async function benchmarkStoryFlowCorpus(
+  corpus: StoryFlowSyntheticCorpusSpec,
+  warmRuns = WARM_RUNS
+): Promise<StoryFlowPaginationCorpusResult> {
+  const tBuildStart = performance.now();
+  const idmlBuffer = await buildScaledSyntheticIdml(corpus.pageCount);
+  const report = await inspectIdmlBuffer(idmlBuffer, {
+    fileId: `bench-sf-idml-${corpus.corpusId}`,
+    fileName: `synthetic-${corpus.corpusId}.idml`,
+    isSampleData: true,
+  });
+  const { blocks, actualWordCount } = buildSyntheticTurkishManuscriptBlocks(corpus.wordCount);
+  const { reservedRegions, occupiedFrames } = buildSyntheticPageObstacles(
+    corpus.pageCount,
+    corpus.obstaclesPerPage
+  );
+  const fixtureBuildMs = round2(performance.now() - tBuildStart);
+
+  // Measure analyzeStoryFlows (1 cold + warmRuns)
+  const measureAnalyze = () => {
+    const heapBefore = process.memoryUsage().heapUsed;
+    const t0 = performance.now();
+    const flows = analyzeStoryFlows(report);
+    const elapsedMs = performance.now() - t0;
+    const mem = process.memoryUsage();
+    return {
+      elapsedMs,
+      rssBytes: mem.rss,
+      heapUsedBytes: mem.heapUsed,
+      transientHeapGrowthBytes: Math.max(0, mem.heapUsed - heapBefore),
+      analyzedStoryCount: flows.length,
+    };
+  };
+
+  const coldAnalyze = measureAnalyze();
+  const warmAnalyzeSamples: number[] = [];
+  let analyzePeakRss = coldAnalyze.rssBytes;
+  let analyzePeakHeap = coldAnalyze.heapUsedBytes;
+  let analyzePeakGrowth = coldAnalyze.transientHeapGrowthBytes;
+
+  for (let i = 0; i < warmRuns; i++) {
+    const sample = measureAnalyze();
+    warmAnalyzeSamples.push(sample.elapsedMs);
+    if (sample.rssBytes > analyzePeakRss) analyzePeakRss = sample.rssBytes;
+    if (sample.heapUsedBytes > analyzePeakHeap) analyzePeakHeap = sample.heapUsedBytes;
+    if (sample.transientHeapGrowthBytes > analyzePeakGrowth) {
+      analyzePeakGrowth = sample.transientHeapGrowthBytes;
+    }
+  }
+
+  // Configure solveOverflowLayout input for multi-frame & multi-page Turkish pagination
+  const pageBoundsPt = { top: 0, left: 0, bottom: 841.89, right: 595.28 };
+  const initialFrames: LayoutFrameGeometry[] = [
+    {
+      frameId: 'tf_p1',
+      pageIndex: 0,
+      pageId: 'u_pg_1',
+      spreadId: 'u_sp_1',
+      widthPt: 220,
+      heightPt: 260,
+      columnCount: 1,
+      columnGutterPt: 12,
+      topPt: 500,
+      leftPt: 330,
+      pageBoundsPt,
+    },
+  ];
+  const policy: OverflowExpansionPolicy = {
+    allowFrameExpansion: true,
+    allowPageExpansion: true,
+    maxContinuationFrames: corpus.pageCount * 2,
+    maxContinuationPages: corpus.pageCount,
+    targetPageBudget: corpus.pageCount + 30,
+    templatePageGeometry: {
+      pageWidthPt: 595.28,
+      pageHeightPt: 841.89,
+      frameWidthPt: 220,
+      frameHeightPt: 260,
+      columnCount: 1,
+      columnGutterPt: 12,
+    },
+    continuationFrameGapPt: 8,
+  };
+
+  const measureSolve = () => {
+    const heapBefore = process.memoryUsage().heapUsed;
+    const t0 = performance.now();
+    const result = solveOverflowLayout({
+      storyId: 'story_p1',
+      blocks,
+      initialFrames,
+      typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+      policy,
+      existingTotalPageCount: corpus.pageCount,
+      pageBoundsPt,
+      reservedRegions,
+      occupiedFrames,
+      continuationFrameGapPt: 8,
+    });
+    const elapsedMs = performance.now() - t0;
+    const mem = process.memoryUsage();
+    return {
+      elapsedMs,
+      rssBytes: mem.rss,
+      heapUsedBytes: mem.heapUsed,
+      transientHeapGrowthBytes: Math.max(0, mem.heapUsed - heapBefore),
+      result,
+    };
+  };
+
+  const coldSolve = measureSolve();
+  const warmSolveSamples: number[] = [];
+  let solvePeakRss = coldSolve.rssBytes;
+  let solvePeakHeap = coldSolve.heapUsedBytes;
+  let solvePeakGrowth = coldSolve.transientHeapGrowthBytes;
+
+  for (let i = 0; i < warmRuns; i++) {
+    const sample = measureSolve();
+    warmSolveSamples.push(sample.elapsedMs);
+    if (sample.rssBytes > solvePeakRss) solvePeakRss = sample.rssBytes;
+    if (sample.heapUsedBytes > solvePeakHeap) solvePeakHeap = sample.heapUsedBytes;
+    if (sample.transientHeapGrowthBytes > solvePeakGrowth) {
+      solvePeakGrowth = sample.transientHeapGrowthBytes;
+    }
+  }
+
+  return {
+    corpus,
+    warmRuns,
+    fixtureBuildMs,
+    idmlBytes: idmlBuffer.byteLength,
+    blockCount: blocks.length,
+    actualWordCount,
+    totalObstacles: reservedRegions.length + occupiedFrames.length,
+    analyzeStoryFlows: {
+      coldMs: round2(coldAnalyze.elapsedMs),
+      warm: summarize(warmAnalyzeSamples),
+      coldRssBytes: coldAnalyze.rssBytes,
+      coldHeapUsedBytes: coldAnalyze.heapUsedBytes,
+      peakRssBytes: analyzePeakRss,
+      peakHeapUsedBytes: analyzePeakHeap,
+      peakTransientHeapGrowthBytes: analyzePeakGrowth,
+      analyzedStoryCount: coldAnalyze.analyzedStoryCount,
+    },
+    solveOverflowLayout: {
+      coldMs: round2(coldSolve.elapsedMs),
+      warm: summarize(warmSolveSamples),
+      coldRssBytes: coldSolve.rssBytes,
+      coldHeapUsedBytes: coldSolve.heapUsedBytes,
+      peakRssBytes: solvePeakRss,
+      peakHeapUsedBytes: solvePeakHeap,
+      peakTransientHeapGrowthBytes: solvePeakGrowth,
+      status: coldSolve.result.status,
+      fidelityExactMatch: coldSolve.result.fidelityCheck.exactMatch,
+      totalPagesUsed: coldSolve.result.totalPagesUsed,
+      totalFramesUsed: coldSolve.result.totalFramesUsed,
+      generatedFramesCount: coldSolve.result.generatedFrames.length,
+      generatedPagesCount: coldSolve.result.generatedPages.length,
+    },
+  };
+}
+
+/**
+ * Evaluates whether measured story-flow pagination telemetry on the 50-story or
+ * 5,000-word synthetic corpora breaches any Option 1 promotion threshold.
+ */
+export function evaluateOption1PromotionGate(
+  corpusResults: readonly StoryFlowPaginationCorpusResult[],
+  thresholds = STORY_FLOW_REVISIT_THRESHOLDS
+): Option1PromotionGateResult {
+  const breaches: Option1PromotionBreach[] = [];
+  const evaluatedCorpusIds: string[] = [];
+
+  for (const entry of corpusResults) {
+    const isTriggerCorpus =
+      entry.corpus.isOption1TriggerCorpus ||
+      entry.corpus.storyCount >= 50 ||
+      entry.corpus.wordCount >= 5000;
+    if (!isTriggerCorpus) continue;
+
+    evaluatedCorpusIds.push(entry.corpus.corpusId);
+
+    if (entry.solveOverflowLayout.warm.p95Ms > thresholds.solveOverflowLayoutWarmP95Ms) {
+      breaches.push({
+        corpusId: entry.corpus.corpusId,
+        metric: 'solveOverflowLayoutWarmP95Ms',
+        observed: entry.solveOverflowLayout.warm.p95Ms,
+        threshold: thresholds.solveOverflowLayoutWarmP95Ms,
+        unit: 'ms',
+      });
+    }
+
+    if (entry.analyzeStoryFlows.warm.p95Ms > thresholds.analyzeStoryFlowsWarmP95Ms) {
+      breaches.push({
+        corpusId: entry.corpus.corpusId,
+        metric: 'analyzeStoryFlowsWarmP95Ms',
+        observed: entry.analyzeStoryFlows.warm.p95Ms,
+        threshold: thresholds.analyzeStoryFlowsWarmP95Ms,
+        unit: 'ms',
+      });
+    }
+
+    const maxTransientGrowth = Math.max(
+      entry.analyzeStoryFlows.peakTransientHeapGrowthBytes,
+      entry.solveOverflowLayout.peakTransientHeapGrowthBytes
+    );
+    if (maxTransientGrowth > thresholds.transientHeapGrowthBytes) {
+      breaches.push({
+        corpusId: entry.corpus.corpusId,
+        metric: 'transientHeapGrowthBytes',
+        observed: maxTransientGrowth,
+        threshold: thresholds.transientHeapGrowthBytes,
+        unit: 'bytes',
+      });
+    }
+  }
+
+  return {
+    option1Id: OPTION_1_PROMOTION_ID,
+    baselineSha: BASELINE_SHA,
+    thresholds: STORY_FLOW_REVISIT_THRESHOLDS,
+    evaluatedCorpusIds,
+    shouldPromoteOption1: breaches.length > 0,
+    breaches,
+  };
+}
+
+async function main() {
+  const storyFlowOnly = process.argv.includes('--story-flow-only');
+  const results: IssueBenchmarkResult[] = [];
+  if (!storyFlowOnly) {
+    for (const pageCount of [48, 96]) {
+      results.push(await benchmarkPageCount(pageCount));
+    }
+  }
+
+  const storyFlowPagination: StoryFlowPaginationCorpusResult[] = [];
+  for (const corpus of STORY_FLOW_SYNTHETIC_CORPORA) {
+    storyFlowPagination.push(await benchmarkStoryFlowCorpus(corpus));
+  }
+  const option1PromotionGate = evaluateOption1PromotionGate(storyFlowPagination);
+
   const payload = {
-    schemaVersion: 1,
-    benchmarkId: 'FW-6.5.1-synthetic-baseline',
+    schemaVersion: 2,
+    benchmarkId: 'FW-6.5.1-synthetic-baseline-with-story-flow-pagination',
+    baselineSha: BASELINE_SHA,
     measuredAt: new Date().toISOString(),
     environment: {
       nodeVersion: process.version,
@@ -383,12 +910,17 @@ async function main() {
       nativePdfProofExport: 'NOT_MEASURED — awaiting Owner-authorized FW-1.6.1/FW-6.4.2',
     },
     results,
+    storyFlowPagination,
+    option1PromotionGate,
   };
 
   console.log(JSON.stringify(payload, null, 2));
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const currentFilePath = fileURLToPath(import.meta.url);
+if (process.argv[1] && resolve(process.argv[1]) === currentFilePath) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
