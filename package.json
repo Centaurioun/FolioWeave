@@ -20,7 +20,7 @@
     "native:approval-key:init": "tsx tools/native-inspector/init-native-approval-key.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js packages/*/.tsbuild",
-    "lint": "tsc --noEmit",
+    "lint": "tsc -b",
     "typecheck:refs": "tsc -b",
     "test": "tsx scripts/run-unit-tests.ts",
     "e2e": "node tests/e2e/run.mjs"
