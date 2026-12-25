@@ -182,6 +182,14 @@ async function normalizeAllowedSystemPrefix(absolutePath: string): Promise<strin
   return absolutePath;
 }
 
+function getErrnoCode(err: unknown): string | undefined {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === 'string' ? code : undefined;
+  }
+  return undefined;
+}
+
 async function assertNoUnsafeSymlinkPrefix(targetDir: string): Promise<void> {
   const resolved = path.resolve(targetDir);
   const root = path.parse(resolved).root;
@@ -192,8 +200,8 @@ async function assertNoUnsafeSymlinkPrefix(targetDir: string): Promise<void> {
     let st;
     try {
       st = await lstat(current);
-    } catch (err: any) {
-      if (err?.code === 'ENOENT') {
+    } catch (err: unknown) {
+      if (getErrnoCode(err) === 'ENOENT') {
         break;
       }
       throw err;
@@ -246,8 +254,8 @@ async function verifyLockFileIdentityAndLockId(
   expectedIdentity: LockFileIdentity | undefined,
   expectedLockId: string,
 ): Promise<LockFileVerificationResult> {
-  const before = await lstat(lockFilePath).catch((err: any) => {
-    if (err?.code === 'ENOENT') return null;
+  const before = await lstat(lockFilePath).catch((err: unknown) => {
+    if (getErrnoCode(err) === 'ENOENT') return null;
     throw err;
   });
   if (!before) {
@@ -263,9 +271,9 @@ async function verifyLockFileIdentityAndLockId(
   let handle;
   try {
     handle = await open(lockFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-  } catch (err: any) {
-    if (err?.code === 'ENOENT') return 'missing';
-    if (err?.code === 'ELOOP') return 'unsafe';
+  } catch (err: unknown) {
+    if (getErrnoCode(err) === 'ENOENT') return 'missing';
+    if (getErrnoCode(err) === 'ELOOP') return 'unsafe';
     throw err;
   }
 
@@ -412,8 +420,8 @@ export class DurableHostLockHandle {
         }
       }
       if (verification === 'match') {
-        await unlink(this._lockFilePath).catch((err: any) => {
-          if (err?.code !== 'ENOENT') throw err;
+        await unlink(this._lockFilePath).catch((err: unknown) => {
+          if (getErrnoCode(err) !== 'ENOENT') throw err;
         });
       }
     } finally {
@@ -508,9 +516,9 @@ export function probeProcessState(pid: number): ProcessProbeState {
   try {
     process.kill(pid, 0);
     return 'alive';
-  } catch (err: any) {
-    if (err?.code === 'ESRCH') return 'dead';
-    if (err?.code === 'EPERM') return 'alive';
+  } catch (err: unknown) {
+    if (getErrnoCode(err) === 'ESRCH') return 'dead';
+    if (getErrnoCode(err) === 'EPERM') return 'alive';
     return 'unknown';
   }
 }
@@ -714,8 +722,8 @@ async function acquireDurableHostLockInternal(
     const directory = await open(lockDir, fsConstants.O_RDONLY);
     try { await directory.sync(); } finally { await directory.close(); }
     return new DurableHostLockHandle(initialPayload, lockFilePath, heartbeatIntervalMs, fileIdentity);
-  } catch (err: any) {
-    if (err?.code !== 'EEXIST') {
+  } catch (err: unknown) {
+    if (getErrnoCode(err) !== 'EEXIST') {
       throw err;
     }
   }

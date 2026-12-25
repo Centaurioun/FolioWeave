@@ -719,10 +719,13 @@ function parseWorkspace(bytes: Buffer): { files: Array<{ fileId: string; sizeByt
   try {
     const value = JSON.parse(bytes.toString('utf8')) as { schemaVersion?: unknown; files?: unknown };
     if (value.schemaVersion !== 1 || !Array.isArray(value.files)) throw new Error();
-    const files = value.files.map((raw: any) => {
-      if (!raw || typeof raw !== 'object' || typeof raw.fileId !== 'string' || !SOURCE_ID.test(raw.fileId) ||
-          !Number.isSafeInteger(raw.sizeBytes) || raw.sizeBytes < 0 || typeof raw.sha256 !== 'string' || !HASH.test(raw.sha256)) throw new Error();
-      return { fileId: raw.fileId as string, sizeBytes: raw.sizeBytes as number, sha256: raw.sha256 as string };
+    const files = value.files.map((raw: unknown) => {
+      if (!raw || typeof raw !== 'object') throw new Error();
+      const record = raw as Record<string, unknown>;
+      if (typeof record.fileId !== 'string' || !SOURCE_ID.test(record.fileId) ||
+          typeof record.sizeBytes !== 'number' || !Number.isSafeInteger(record.sizeBytes) || record.sizeBytes < 0 ||
+          typeof record.sha256 !== 'string' || !HASH.test(record.sha256)) throw new Error();
+      return { fileId: record.fileId, sizeBytes: record.sizeBytes, sha256: record.sha256 };
     });
     return { files };
   } catch { throw new Error('Workspace manifest is invalid for backup'); }

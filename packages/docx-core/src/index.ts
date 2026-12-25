@@ -118,7 +118,7 @@ export interface DocxParseOptions {
 }
 
 interface OrderedXmlNode {
-  [tagName: string]: any;
+  [tagName: string]: OrderedXmlNode[] | Record<string, string> | string | undefined;
   ':@'?: Record<string, string>;
 }
 

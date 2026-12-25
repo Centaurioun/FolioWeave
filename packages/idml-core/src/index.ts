@@ -322,14 +322,14 @@ export async function loadAndValidateZipArchive(
 
   // Step 3: Validate normalized and original entry names
   for (const name of entryNames) {
-    const zipObj = zip.files[name];
-    const unsafeOrig = (zipObj as any)?.unsafeOriginalName;
+    const zipObj = zip.files[name] as JSZip.JSZipObject & JsZipObjectInternals;
+    const unsafeOrig = zipObj?.unsafeOriginalName;
     if (
       isUnsafeArchivePath(name) ||
       (typeof unsafeOrig === 'string' && isUnsafeArchivePath(unsafeOrig))
     ) {
       throw new Error(
-        `GUVENSIZ_ARSIV_YOLU: Arşiv içinde geçersiz veya dizin aşımı (Zip-Slip) içeren yol tespit edildi: "${unsafeOrig || name}".`
+        `GUVENSIZ_ARSIV_YOLU: Arşiv içinde geçersiz veya dizin aşımı (Zip-Slip) içeren yol tespit edildi: "${typeof unsafeOrig === 'string' && unsafeOrig ? unsafeOrig : name}".`
       );
     }
   }
@@ -339,10 +339,10 @@ export async function loadAndValidateZipArchive(
   let totalUncompressedBytes = 0;
 
   for (const name of entryNames) {
-    const zipObj = zip.files[name];
+    const zipObj = zip.files[name] as JSZip.JSZipObject & JsZipObjectInternals;
     if (zipObj.dir) continue;
 
-    const internalData = (zipObj as any)._data;
+    const internalData = zipObj._data;
     const declaredCompressed =
       typeof internalData?.compressedSize === 'number' && internalData.compressedSize > 0
         ? internalData.compressedSize
@@ -435,21 +435,43 @@ function parseBoundsAttribute(rawBounds: unknown): {
   return null;
 }
 
-function extractBoundsFromGeometry(node: Record<string, any>): {
+type XmlNode = Record<string, unknown>;
+
+interface JsZipObjectInternals {
+  unsafeOriginalName?: unknown;
+  _data?: {
+    compressedSize?: unknown;
+    uncompressedSize?: unknown;
+  };
+}
+
+function isXmlNode(value: unknown): value is XmlNode {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function asXmlNode(value: unknown): XmlNode | undefined {
+  return isXmlNode(value) ? value : undefined;
+}
+
+function toXmlNodeArray(value: unknown): XmlNode[] {
+  return toArray(value as unknown | unknown[] | undefined).filter(isXmlNode);
+}
+
+function extractBoundsFromGeometry(node: XmlNode): {
   top: number;
   left: number;
   bottom: number;
   right: number;
 } | null {
-  const rawPathGeometry = node.Properties?.PathGeometry;
+  const rawPathGeometry = asXmlNode(asXmlNode(node.Properties)?.PathGeometry);
   if (rawPathGeometry !== undefined) {
-    const geomTypes = toArray(rawPathGeometry?.GeometryPathType);
+    const geomTypes = toXmlNodeArray(rawPathGeometry.GeometryPathType);
     const xs: number[] = [];
     const ys: number[] = [];
     for (const gt of geomTypes) {
-      const points = toArray(gt?.PathPointArray?.PathPointType);
+      const points = toXmlNodeArray(asXmlNode(gt.PathPointArray)?.PathPointType);
       for (const pt of points) {
-        const anchor = pt?.['@_Anchor'];
+        const anchor = pt['@_Anchor'];
         if (typeof anchor !== 'string') return null;
         const parts = anchor.trim().split(/\s+/);
         if (parts.length !== 2) return null;
@@ -472,7 +494,7 @@ function extractBoundsFromGeometry(node: Record<string, any>): {
 }
 
 function resolveNodeBoundsInSpread(
-  node: Record<string, any>,
+  node: XmlNode,
   parentTransformChain: TransformResolution[]
 ): { rawBounds: { top: number; left: number; bottom: number; right: number }; worldBounds: { top: number; left: number; bottom: number; right: number } | null; polygon: Point2D[] } | null {
   const localBounds = extractBoundsFromGeometry(node);
@@ -509,7 +531,7 @@ function extractTextFromContentNode(contentNode: unknown): string {
 
 interface DiscoveredFrameItem {
   kind: 'textFrame' | 'graphicFrame';
-  node: Record<string, any>;
+  node: XmlNode;
   parentGroupId: string | null;
   nestingDepth: number;
   visible: boolean;
@@ -528,7 +550,7 @@ function isVisibleAttribute(value: unknown): boolean {
  * across Spread, Page, and arbitrarily nested Group containers.
  */
 function collectFramesRecursively(
-  container: Record<string, any>,
+  container: XmlNode,
   parentGroupId: string | null = null,
   nestingDepth = 0,
   acc: DiscoveredFrameItem[] = [],
@@ -537,47 +559,41 @@ function collectFramesRecursively(
 ): DiscoveredFrameItem[] {
   if (!container || typeof container !== 'object') return acc;
 
-  for (const tf of toArray(container.TextFrame)) {
-    if (tf && typeof tf === 'object') {
+  for (const tf of toXmlNodeArray(container.TextFrame)) {
+    acc.push({
+      kind: 'textFrame',
+      node: tf,
+      parentGroupId,
+      nestingDepth,
+      visible: ancestorsVisible && isVisibleAttribute(tf['@_Visible']),
+      transformChain: [...parentTransformChain, parseAffineTransform(tf['@_ItemTransform'])],
+    });
+  }
+
+  for (const shapeTag of ['Rectangle', 'Oval', 'Polygon'] as const) {
+    for (const shapeNode of toXmlNodeArray(container[shapeTag])) {
       acc.push({
-        kind: 'textFrame',
-        node: tf,
+        kind: 'graphicFrame',
+        node: shapeNode,
         parentGroupId,
         nestingDepth,
-        visible: ancestorsVisible && isVisibleAttribute(tf['@_Visible']),
-        transformChain: [...parentTransformChain, parseAffineTransform(tf['@_ItemTransform'])],
+        visible: ancestorsVisible && isVisibleAttribute(shapeNode['@_Visible']),
+        transformChain: [...parentTransformChain, parseAffineTransform(shapeNode['@_ItemTransform'])],
       });
     }
   }
 
-  for (const shapeTag of ['Rectangle', 'Oval', 'Polygon'] as const) {
-    for (const shapeNode of toArray(container[shapeTag])) {
-      if (shapeNode && typeof shapeNode === 'object') {
-        acc.push({
-          kind: 'graphicFrame',
-          node: shapeNode,
-          parentGroupId,
-          nestingDepth,
-          visible: ancestorsVisible && isVisibleAttribute(shapeNode['@_Visible']),
-          transformChain: [...parentTransformChain, parseAffineTransform(shapeNode['@_ItemTransform'])],
-        });
-      }
-    }
-  }
-
   // Recurse into nested <Group> elements
-  for (const grp of toArray(container.Group)) {
-    if (grp && typeof grp === 'object') {
-      const groupId = grp['@_Self'] ? String(grp['@_Self']) : parentGroupId ?? 'group';
-      collectFramesRecursively(
-        grp,
-        groupId,
-        nestingDepth + 1,
-        acc,
-        ancestorsVisible && isVisibleAttribute(grp['@_Visible']),
-        [...parentTransformChain, parseAffineTransform(grp['@_ItemTransform'])]
-      );
-    }
+  for (const grp of toXmlNodeArray(container.Group)) {
+    const groupId = grp['@_Self'] ? String(grp['@_Self']) : parentGroupId ?? 'group';
+    collectFramesRecursively(
+      grp,
+      groupId,
+      nestingDepth + 1,
+      acc,
+      ancestorsVisible && isVisibleAttribute(grp['@_Visible']),
+      [...parentTransformChain, parseAffineTransform(grp['@_ItemTransform'])]
+    );
   }
 
   return acc;
@@ -656,27 +672,29 @@ export async function inspectIdmlBuffer(
     });
   };
 
-  let designMapDoc: any;
+  let designMapDoc: XmlNode | undefined;
   try {
-    designMapDoc = xmlParser.parse(rawFiles.get('designmap.xml')!);
+    designMapDoc = asXmlNode(xmlParser.parse(rawFiles.get('designmap.xml')!));
   } catch (err) {
     throw new Error(`XML_AYRISTIRMA_HATASI: designmap.xml ayrıştırılamadı (${(err as Error).message}).`);
   }
 
-  const docNode = designMapDoc?.Document;
+  const docNode = asXmlNode(designMapDoc?.Document);
   if (!docNode) {
     throw new Error('GECERSIZ_IDML_DESIGNMAP: designmap.xml kök <Document> öğesi içermiyor.');
   }
 
   const idmlVersion = typeof docNode['@_DOMVersion'] === 'string' ? docNode['@_DOMVersion'] : null;
 
-  const declaredStoryRefs = toArray(docNode['idPkg:Story']).map((n: any) => n?.['@_src']).filter(Boolean);
-  const declaredSpreadRefs = toArray(docNode['idPkg:Spread']).map((n: any) => n?.['@_src']).filter(Boolean);
-  const declaredMasterRefs = toArray(docNode['idPkg:MasterSpread']).map((n: any) => n?.['@_src']).filter(Boolean);
-  const declaredLayerRefs = toArray(docNode['idPkg:Layer']).map((n: any) => n?.['@_src']).filter(Boolean);
+  const extractSrcRefs = (nodes: XmlNode[]): string[] =>
+    nodes.map((n) => n['@_src']).filter((src): src is string => typeof src === 'string' && src.length > 0);
+  const declaredStoryRefs = extractSrcRefs(toXmlNodeArray(docNode['idPkg:Story']));
+  const declaredSpreadRefs = extractSrcRefs(toXmlNodeArray(docNode['idPkg:Spread']));
+  const declaredMasterRefs = extractSrcRefs(toXmlNodeArray(docNode['idPkg:MasterSpread']));
+  const declaredLayerRefs = extractSrcRefs(toXmlNodeArray(docNode['idPkg:Layer']));
   const layerVisibility = new Map<string, boolean>();
-  for (const layer of toArray(docNode.Layer)) {
-    const layerId = typeof layer?.['@_Self'] === 'string' ? layer['@_Self'] : undefined;
+  for (const layer of toXmlNodeArray(docNode.Layer)) {
+    const layerId = typeof layer['@_Self'] === 'string' ? layer['@_Self'] : undefined;
     if (layerId) layerVisibility.set(layerId, isVisibleAttribute(layer['@_Visible']));
   }
 
@@ -695,15 +713,15 @@ export async function inspectIdmlBuffer(
   for (const ref of declaredLayerRefs) {
     const xmlText = rawFiles.get(ref);
     if (!xmlText) continue;
-    let parsedLayer: any;
+    let parsedLayer: XmlNode | undefined;
     try {
-      parsedLayer = xmlParser.parse(xmlText);
+      parsedLayer = asXmlNode(xmlParser.parse(xmlText));
     } catch (err) {
       throw new Error(`XML_AYRISTIRMA_HATASI: "${ref}" ayrıştırılamadı (${(err as Error).message}).`);
     }
-    const layerRoot = parsedLayer?.['idPkg:Layer'] ?? parsedLayer;
-    for (const layer of toArray(layerRoot?.Layer)) {
-      const layerId = typeof layer?.['@_Self'] === 'string' ? layer['@_Self'] : undefined;
+    const layerRoot = asXmlNode(parsedLayer?.['idPkg:Layer']) ?? parsedLayer;
+    for (const layer of toXmlNodeArray(layerRoot?.Layer)) {
+      const layerId = typeof layer['@_Self'] === 'string' ? layer['@_Self'] : undefined;
       if (layerId) layerVisibility.set(layerId, isVisibleAttribute(layer['@_Visible']));
     }
   }
@@ -728,23 +746,23 @@ export async function inspectIdmlBuffer(
     const xmlText = rawFiles.get(entry.path);
     if (!xmlText) continue;
 
-    let parsed: any;
+    let parsed: XmlNode | undefined;
     try {
-      parsed = xmlParser.parse(xmlText);
+      parsed = asXmlNode(xmlParser.parse(xmlText));
     } catch (err) {
       throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${(err as Error).message}).`);
     }
 
-    const pkgNode = parsed['idPkg:Spread'] || parsed['idPkg:MasterSpread'] || parsed;
-    const spreadNode = pkgNode?.Spread || pkgNode?.MasterSpread;
+    const pkgNode = asXmlNode(parsed?.['idPkg:Spread']) ?? asXmlNode(parsed?.['idPkg:MasterSpread']) ?? parsed;
+    const spreadNode = asXmlNode(pkgNode?.Spread) ?? asXmlNode(pkgNode?.MasterSpread);
     if (!spreadNode) continue;
 
     const spreadType: 'document-spread' | 'master-spread' =
       entry.category === 'master-spread' ? 'master-spread' : 'document-spread';
     const spreadId = String(spreadNode['@_Self'] || entry.path);
 
-    const pageNodes = toArray(spreadNode.Page);
-    const pageGeometries = pageNodes.map((p: any) => {
+    const pageNodes = toXmlNodeArray(spreadNode.Page);
+    const pageGeometries = pageNodes.map((p: XmlNode) => {
       const localBounds = parseBoundsAttribute(p['@_GeometricBounds']);
       const transform = parseAffineTransform(p['@_ItemTransform']);
       if (!localBounds || transform.status !== 'resolved') return { rawBounds: localBounds, worldBounds: null, polygon: null };
@@ -755,7 +773,7 @@ export async function inspectIdmlBuffer(
         return { rawBounds: localBounds, worldBounds: null, polygon: null };
       }
     });
-    const pages = pageNodes.map((p: any, idx: number) => ({
+    const pages = pageNodes.map((p: XmlNode, idx: number) => ({
       pageId: String(p['@_Self'] || `${spreadId}_page_${idx + 1}`),
       name: String(p['@_Name'] || `${idx + 1}`),
       appliedMaster:
@@ -812,7 +830,7 @@ export async function inspectIdmlBuffer(
         const nextFrameId =
           rawNext && rawNext !== 'n' && String(rawNext).trim() !== '' ? String(rawNext) : null;
 
-        const colCountRaw = tf.TextFramePreference?.['@_TextColumnCount'];
+        const colCountRaw = asXmlNode(tf.TextFramePreference)?.['@_TextColumnCount'];
         const columnCount = colCountRaw ? Number(colCountRaw) : undefined;
         const resolvedGeometry = resolveNodeBoundsInSpread(tf, item.transformChain.slice(0, -1));
         const bounds = resolvedGeometry?.rawBounds ?? null;
@@ -903,7 +921,7 @@ export async function inspectIdmlBuffer(
         });
       } else {
         const rect = item.node;
-        const imgNode = rect.Image || rect.PDF || rect.EPS;
+        const imgNode = asXmlNode(rect.Image) ?? asXmlNode(rect.PDF) ?? asXmlNode(rect.EPS);
         const contentType = rect['@_ContentType'] ? String(rect['@_ContentType']) : undefined;
         if (!imgNode && contentType !== 'GraphicType') continue;
 
@@ -923,8 +941,9 @@ export async function inspectIdmlBuffer(
           );
         }
 
-        const linkUri = imgNode?.Link?.['@_LinkResourceURI']
-          ? String(imgNode.Link['@_LinkResourceURI'])
+        const linkNode = asXmlNode(imgNode?.Link);
+        const linkUri = linkNode?.['@_LinkResourceURI']
+          ? String(linkNode['@_LinkResourceURI'])
           : null;
 
         if (!linkUri) {
@@ -999,21 +1018,21 @@ export async function inspectIdmlBuffer(
     const xmlText = rawFiles.get(entry.path);
     if (!xmlText) continue;
 
-    let parsed: any;
+    let parsed: XmlNode | undefined;
     try {
-      parsed = xmlParser.parse(xmlText);
+      parsed = asXmlNode(xmlParser.parse(xmlText));
     } catch (err) {
       throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${(err as Error).message}).`);
     }
 
-    const pkgNode = parsed['idPkg:Story'] || parsed;
-    const storyNode = pkgNode?.Story;
+    const pkgNode = asXmlNode(parsed?.['idPkg:Story']) ?? parsed;
+    const storyNode = asXmlNode(pkgNode?.Story);
     if (!storyNode) continue;
 
     const storyId = String(storyNode['@_Self'] || '');
     if (!storyId) continue;
 
-    const pRanges = toArray(storyNode.ParagraphStyleRange);
+    const pRanges = toXmlNodeArray(storyNode.ParagraphStyleRange);
     const appliedPStyles = new Set<string>();
     const appliedCStyles = new Set<string>();
     const unsupportedSet = new Set<string>();
@@ -1029,7 +1048,7 @@ export async function inspectIdmlBuffer(
       if (pr.Note) unsupportedSet.add('Note');
       if (pr.AnchoredObjectSetting) unsupportedSet.add('AnchoredObject');
 
-      const cRanges = toArray(pr.CharacterStyleRange);
+      const cRanges = toXmlNodeArray(pr.CharacterStyleRange);
       for (const cr of cRanges) {
         if (cr['@_AppliedCharacterStyle']) {
           appliedCStyles.add(String(cr['@_AppliedCharacterStyle']));
@@ -1346,37 +1365,42 @@ export async function inspectIdmlBuffer(
       const root = stylesDoc['idPkg:Styles'] || stylesDoc;
 
       const collectStyles = (
-        groupNode: any,
+        groupNode: unknown,
         tagName: string,
         subGroupTag: string,
         kind: IdmlStyleRecord['kind']
       ) => {
-        if (!groupNode) return;
-        const direct = toArray(groupNode[tagName]);
+        const group = asXmlNode(groupNode);
+        if (!group) return;
+        const direct = toXmlNodeArray(group[tagName]);
         for (const s of direct) {
           const styleId = String(s['@_Self'] || '');
           if (!styleId) continue;
-          const fontProp = s.Properties?.AppliedFont;
+          const props = asXmlNode(s.Properties);
+          const fontProp = props?.AppliedFont;
+          const fontPropNode = asXmlNode(fontProp);
           const fontFamily =
             typeof fontProp === 'string'
               ? fontProp
-              : fontProp?.['#text']
-              ? String(fontProp['#text'])
+              : fontPropNode?.['#text']
+              ? String(fontPropNode['#text'])
               : null;
           const pointSize = s['@_PointSize'] ? Number(s['@_PointSize']) : null;
-          const leadingProp = s.Properties?.Leading;
+          const leadingProp = props?.Leading;
+          const leadingPropNode = asXmlNode(leadingProp);
           const leading =
             typeof leadingProp === 'string' || typeof leadingProp === 'number'
               ? String(leadingProp)
-              : leadingProp?.['#text']
-              ? String(leadingProp['#text'])
+              : leadingPropNode?.['#text']
+              ? String(leadingPropNode['#text'])
               : null;
-          const basedOnProp = s.Properties?.BasedOn;
+          const basedOnProp = props?.BasedOn;
+          const basedOnPropNode = asXmlNode(basedOnProp);
           const basedOn =
             typeof basedOnProp === 'string'
               ? basedOnProp
-              : basedOnProp?.['#text']
-              ? String(basedOnProp['#text'])
+              : basedOnPropNode?.['#text']
+              ? String(basedOnPropNode['#text'])
               : null;
 
           styles.push({
@@ -1389,7 +1413,7 @@ export async function inspectIdmlBuffer(
             leading,
           });
         }
-        for (const sub of toArray(groupNode[subGroupTag])) {
+        for (const sub of toXmlNodeArray(group[subGroupTag])) {
           collectStyles(sub, tagName, subGroupTag, kind);
         }
       };
