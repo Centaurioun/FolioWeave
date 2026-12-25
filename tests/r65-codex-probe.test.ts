@@ -37,7 +37,11 @@ function mockChild(mode: string, detached = false) {
         return reply(m.id,{config:{mcp_servers:servers,secret:'DO_NOT_EMIT'}});
       }
       if (m.method === 'thread/start') return reply(m.id,{thread:{id:'thread-1',ephemeral:true}});
-      if (m.method === 'mcpServerStatus/list') return reply(m.id,{data:[{name:'folio',tools:{system_status:{name:'system_status'},list_projects:{name:'list_projects'},get_project_overview:{name:'get_project_overview'},get_job_status:{name:'get_job_status'}},authStatus:'none'}],nextCursor:null});
+      if (m.method === 'mcpServerStatus/list') {
+        const tools = {system_status:{name:'system_status'},list_projects:{name:'list_projects'},get_project_overview:{name:'get_project_overview'},get_job_status:{name:'get_job_status'}};
+        if (process.env.MODE === 'extra-tool') tools.mutate_project = {name:'mutate_project'};
+        return reply(m.id,{data:[{name:'folio',tools,authStatus:'none'}],nextCursor:null});
+      }
       if (m.method === 'mcpServer/tool/call') {
         const {tool,arguments:args} = m.params;
         let result;
@@ -212,4 +216,10 @@ test('owned probe preserves an unresponsive group and reports its PID', async ()
       await closed;
     }
   }
+});
+
+test('probe rejects an additional discovered tool', async () => {
+  await assert.rejects(runProbeProtocol(mockChild('extra-tool'), {
+    serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], fixture, timeoutMs:2000,
+  }), /PROBE_PROTOCOL_FAILED/);
 });
