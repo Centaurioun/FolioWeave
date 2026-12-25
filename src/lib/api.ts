@@ -1,5 +1,6 @@
 import {
   AIArticleProposal,
+  CompiledManuscriptCompositionContract,
   DesignProfile,
   EditOperation,
   IdmlInspectionReport,
@@ -154,6 +155,26 @@ export const api = {
   getProjectSnapshot(projectId: string): Promise<WorkspaceSnapshot> {
     return fetch(`/api/projects/${encodeURIComponent(projectId)}`).then((r) =>
       handleJson<WorkspaceSnapshot>(r)
+    );
+  },
+
+  getCompiledManuscript(
+    projectId: string,
+    articleId: string
+  ): Promise<{
+    contract: CompiledManuscriptCompositionContract;
+    lossReport: Record<string, unknown>;
+    lossReportDigest: string;
+  }> {
+    return fetch(
+      `/api/projects/${encodeURIComponent(projectId)}/articles/${encodeURIComponent(articleId)}/compiled-manuscript`,
+      { cache: 'no-store' }
+    ).then((r) =>
+      handleJson<{
+        contract: CompiledManuscriptCompositionContract;
+        lossReport: Record<string, unknown>;
+        lossReportDigest: string;
+      }>(r)
     );
   },
 

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, FileText, Layers, Loader2, ShieldCheck } from 'lucide-react';
+import { api } from '../lib/api.ts';
 import {
   ContentSegment,
   digestIssueCompositionProposal,
@@ -75,6 +76,7 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
   const [confirmedProposal, setConfirmedProposal] = useState<IssueCompositionRequest | null>(null);
   const [confirmedProposalInputsKey, setConfirmedProposalInputsKey] = useState('');
   const [digestPending, setDigestPending] = useState(false);
+  const [compiledDigestsByKey, setCompiledDigestsByKey] = useState<Record<string, string>>({});
   const sourceIdml = idmlSources.find((file) => file.fileId === sourceIdmlFileId);
   const plannedArticleIds = new Set(plan.articles.map((item) => item.articleId));
   const selectedArticles = selectedArticleIds.map((id) => articles.find((article) => article.articleId === id)).filter((article): article is StructuredArticle => Boolean(article));
@@ -103,6 +105,38 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
     const allowed = new Set(articles.filter((article) => !article.isSampleData && plannedArticleIds.has(article.articleId)).map((article) => article.articleId));
     setSelectedArticleIds((previous) => previous.filter((articleId) => allowed.has(articleId)));
   }, [articles, plan]);
+
+  const selectedArticleKeys = selectedArticles
+    .map((article) => `${article.articleId}:${article.sourceSha256}`)
+    .join('|');
+
+  useEffect(() => {
+    let cancelled = false;
+    const missing = selectedArticles.filter(
+      (article) => !compiledDigestsByKey[`${article.articleId}:${article.sourceSha256}`],
+    );
+    if (missing.length === 0) return;
+    void Promise.all(
+      missing.map(async (article) => {
+        try {
+          const compiled = await api.getCompiledManuscript(projectId, article.articleId);
+          return [`${article.articleId}:${article.sourceSha256}` as string, compiled.lossReportDigest] as const;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((entries) => {
+      if (cancelled) return;
+      const validEntries = entries.filter((entry): entry is readonly [string, string] => entry !== null);
+      if (validEntries.length === 0) return;
+      setCompiledDigestsByKey((previous) => {
+        const next = { ...previous };
+        for (const [key, digest] of validEntries) next[key] = digest;
+        return next;
+      });
+    });
+    return () => { cancelled = true; };
+  }, [projectId, selectedArticleKeys]);
 
   const articleReadiness = selectedArticles.map((article) => {
     const blocks = [...article.segments].sort((a, b) => a.orderIndex - b.orderIndex);
@@ -147,6 +181,19 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
   const createProposalRequest = async () => {
     if (!sourceIdml || !modeCountValid || !allReady) return;
     const idempotencyKey = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const compiledByArticleId = new Map(
+      await Promise.all(
+        articleReadiness.map(async ({ article }) => {
+          const cacheKey = `${article.articleId}:${article.sourceSha256}`;
+          const cachedDigest = compiledDigestsByKey[cacheKey];
+          if (cachedDigest) {
+            return [article.articleId, cachedDigest] as const;
+          }
+          const compiled = await api.getCompiledManuscript(projectId, article.articleId);
+          return [article.articleId, compiled.lossReportDigest] as const;
+        })
+      )
+    );
     const proposal = {
       schemaVersion: SCHEMA_VERSION,
       projectId,
@@ -162,11 +209,16 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
           const value = { role: block.role, paragraphStyleId: mapping!.styleId!, ...(mapping!.characterStyleId ? { characterStyleId: mapping!.characterStyleId } : {}) };
           roleMappings.set(block.role, value);
         }
+        const lossReportDigest = compiledByArticleId.get(article.articleId);
+        if (!lossReportDigest) {
+          throw new Error('Kayıp muhasebesi özeti alınamadı.');
+        }
         return {
           articleId: article.articleId,
           docxFileId: article.sourceFileId,
           docxSha256: article.sourceSha256,
           targetStoryId,
+          lossReportDigest,
           roleStyleMappings: [...roleMappings.values()],
           blocks: blocks.map((block) => ({ sourceBlockId: block.sourceBlockId, orderIndex: block.orderIndex, role: block.role, preservationStatus: block.preservationStatus })),
         };

@@ -1,10 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CompiledManuscriptCompositionContractSchema,
+  CompositionCapabilityFlagsSchema,
+  CompositionEmphasisStyleMappingsSchema,
+  CompositionJobMetadataSchema,
+  DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
   IssueCompositionRequestSchema,
   IssueCompositionRecordSchema,
   IssueCompositionRecordV2Schema,
   canonicalizeIssueCompositionProposal,
+  digestDocxLossAccountingReport,
   digestIssueCompositionProposal,
   isIssueCompositionRecordComplete,
   SCHEMA_VERSION,
@@ -92,4 +98,94 @@ test('legacy records remain readable but only complete V2 records can satisfy co
   assert.equal(isIssueCompositionRecordComplete(complete), true);
   assert.equal(isIssueCompositionRecordComplete({ ...complete, derivativeArtifactId: undefined }), false);
   assert.equal(isIssueCompositionRecordComplete({ ...complete, lifecycleStatus: 'reconciliation-required' }), false);
+});
+
+test('validates CompiledManuscriptCompositionContract, capability flags, emphasis mappings, and loss-report digest', async () => {
+  assert.deepEqual(CompositionCapabilityFlagsSchema.parse({}), DEFAULT_COMPOSITION_CAPABILITY_FLAGS);
+  assert.equal(DEFAULT_COMPOSITION_CAPABILITY_FLAGS.inlineRuns, true);
+  assert.equal(DEFAULT_COMPOSITION_CAPABILITY_FLAGS.tables, false);
+  assert.equal(DEFAULT_COMPOSITION_CAPABILITY_FLAGS.notes, false);
+  assert.equal(DEFAULT_COMPOSITION_CAPABILITY_FLAGS.media, false);
+  assert.equal(DEFAULT_COMPOSITION_CAPABILITY_FLAGS.hyperlinks, false);
+
+  const emphasis = CompositionEmphasisStyleMappingsSchema.parse({
+    bold: 'CharacterStyle/Konusmaci_Kalin',
+    italic: 'CharacterStyle/Vurgu_Italik',
+  });
+  assert.equal(emphasis.bold, 'CharacterStyle/Konusmaci_Kalin');
+
+  const sampleReport = {
+    format: 'folioweave-docx-loss-accounting-report',
+    version: 1,
+    sourceSha256: hash('a'),
+    overallDisposition: 'supported',
+    summary: {
+      totalSourceBlocks: 1, supportedBlocks: 1, reviewRequiredBlocks: 0, unsupportedBlocks: 0,
+      totalCharacters: 11, preservedCharacters: 11, reviewRequiredCharacters: 0, unsupportedCharacters: 0,
+      totalCodePoints: 11, tableCount: 0, footnoteCount: 0, endnoteCount: 0, mediaAssetCount: 0, fieldReferenceCount: 0,
+    },
+    findings: [],
+  };
+  const digestA = await digestDocxLossAccountingReport(sampleReport);
+  const digestB = await digestDocxLossAccountingReport({ ...sampleReport, findings: [] });
+  assert.match(digestA, /^[0-9a-f]{64}$/);
+  assert.equal(digestA, digestB);
+
+  const contract = CompiledManuscriptCompositionContractSchema.parse({
+    schemaVersion: SCHEMA_VERSION,
+    format: 'folioweave-compiled-manuscript-composition-contract',
+    articleId: 'article-1',
+    docxFileId: 'docx-1',
+    docxSha256: hash('a'),
+    irMetadata: {
+      irSchemaVersion: SCHEMA_VERSION,
+      irFormat: 'folioweave-docx-fidelity-ir',
+      sourceBytesSha256: hash('a'),
+      sourceTextSha256: hash('b'),
+      representationSha256: hash('c'),
+      lossReportDigest: digestA,
+      lossReportDisposition: 'supported',
+    },
+    blocks: [{
+      sourceBlockId: 'block-1',
+      orderIndex: 0,
+      kind: 'paragraph',
+      role: 'body',
+      text: 'Hello bold!',
+      codePointCount: 11,
+      classification: 'supported-text',
+      runs: [
+        { id: 'block-1:run-0', sourceOrder: 0, text: 'Hello ', startUtf16: 0, endUtf16: 6, startCodePoint: 0, endCodePoint: 6, formatting: { bold: false, italic: false, underline: false, characterStyle: null }, revision: null },
+        { id: 'block-1:run-1', sourceOrder: 1, text: 'bold!', startUtf16: 6, endUtf16: 11, startCodePoint: 6, endCodePoint: 11, formatting: { bold: true, italic: false, underline: false, characterStyle: null }, revision: null },
+      ],
+      unsupportedConstructs: [],
+    }],
+    emphasisStyleMappings: emphasis,
+    capabilities: DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
+  });
+  assert.equal(contract.blocks[0]!.runs.length, 2);
+
+  const jobMeta = CompositionJobMetadataSchema.parse({
+    compiledIrSchemaVersion: SCHEMA_VERSION,
+    capabilities: DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
+    articleLossReportDigests: [{
+      articleId: 'article-1',
+      lossReportDigest: digestA,
+      irRepresentationSha256: hash('c'),
+    }],
+  });
+  assert.equal(jobMeta.compiledIrSchemaVersion, SCHEMA_VERSION);
+
+  const enrichedRequest = IssueCompositionRequestSchema.parse({
+    ...proposal,
+    mode: 'single',
+    capabilities: DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
+    articles: [{
+      ...article(1),
+      lossReportDigest: digestA,
+      emphasisStyleMappings: emphasis,
+      compiledManuscript: contract,
+    }],
+  });
+  assert.equal(enrichedRequest.articles[0]!.lossReportDigest, digestA);
 });

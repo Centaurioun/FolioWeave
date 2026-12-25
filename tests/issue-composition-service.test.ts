@@ -16,14 +16,54 @@ import { IssueCompositionService, type IssueCompositionServiceDependencies } fro
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { compileDocxFidelity, parseDocxBuffer } from '../packages/docx-core/src/index.ts';
+import { computeDocxLossReportDigest } from '../src/server/compiled-manuscript-composition.ts';
+import JSZip from 'jszip';
 
 const hash = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
+
+async function makeMinimalDocx(text: string, options: { bold?: boolean } = {}): Promise<Buffer> {
+  const zip = new JSZip();
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`);
+  zip.file('_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`);
+  const rPr = options.bold ? '<w:rPr><w:b/></w:rPr>' : '';
+  zip.file('word/document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r>${rPr}<w:t>${text}</w:t></w:r></w:p>
+  </w:body>
+</w:document>`);
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+
+const PLAIN_DOCX_BUFFERS = await Promise.all([
+  makeMinimalDocx('Paragraph 1'),
+  makeMinimalDocx('Paragraph 2'),
+]);
+const BOLD_DOCX_BUFFER = await makeMinimalDocx('Paragraph 1', { bold: true });
+const PLAIN_LOSS_DIGESTS = await Promise.all(
+  PLAIN_DOCX_BUFFERS.map(async (buf, index) => {
+    const compiled = await compileDocxFidelity(buf, { articleId: `article-${index + 1}`, sourceFileId: `docx-${index + 1}` });
+    return computeDocxLossReportDigest(compiled.lossReport);
+  }),
+);
+const BOLD_LOSS_DIGEST = computeDocxLossReportDigest(
+  (await compileDocxFidelity(BOLD_DOCX_BUFFER, { articleId: 'article-1', sourceFileId: 'docx-1' })).lossReport,
+);
 const qcReport = (request: IssueCompositionRequest, source: Buffer, output: Buffer) => ({
   status: 'passed' as const, sourceSha256: hash(source), outputSha256: hash(output), sourceBytesPreserved: true as const,
   verifiedStories: request.articles.map((article) => article.targetStoryId), unchangedEntryCount: 1, nativeLayoutVerified: false as const,
 });
 
-async function proposal(idempotencyKey = 'compose-key-0001'): Promise<IssueCompositionRequest> {
+async function proposal(idempotencyKey = 'compose-key-0001', options: { emphasized?: boolean } = {}): Promise<IssueCompositionRequest> {
   const proposal = {
     schemaVersion: SCHEMA_VERSION,
     projectId: 'project-live',
@@ -32,14 +72,19 @@ async function proposal(idempotencyKey = 'compose-key-0001'): Promise<IssueCompo
     planId: 'plan-1',
     planVersion: 2,
     mode: 'issue' as const,
-    articles: [0, 1].map((index) => ({
-      articleId: `article-${index + 1}`,
-      docxFileId: `docx-${index + 1}`,
-      docxSha256: hash(Buffer.from(`source docx ${index + 1}`)),
-      targetStoryId: `story-${index + 1}`,
-      roleStyleMappings: [{ role: 'body' as const, paragraphStyleId: `body-${index + 1}` }],
-      blocks: [{ sourceBlockId: `block-${index + 1}`, orderIndex: 0, role: 'body' as const, preservationStatus: 'preserved' as const }],
-    })),
+    articles: [0, 1].map((index) => {
+      const docxBytes = index === 0 && options.emphasized ? BOLD_DOCX_BUFFER : PLAIN_DOCX_BUFFERS[index]!;
+      const lossReportDigest = index === 0 && options.emphasized ? BOLD_LOSS_DIGEST : PLAIN_LOSS_DIGESTS[index]!;
+      return {
+        articleId: `article-${index + 1}`,
+        docxFileId: `docx-${index + 1}`,
+        docxSha256: hash(docxBytes),
+        targetStoryId: `story-${index + 1}`,
+        lossReportDigest,
+        roleStyleMappings: [{ role: 'body' as const, paragraphStyleId: `body-${index + 1}` }],
+        blocks: [{ sourceBlockId: `block-${index + 1}`, orderIndex: 0, role: 'body' as const, preservationStatus: 'preserved' as const }],
+      };
+    }),
     idempotencyKey,
   };
   return { ...proposal, proposalDigest: await digestIssueCompositionProposal(proposal) } as IssueCompositionRequest;
@@ -48,7 +93,7 @@ async function proposal(idempotencyKey = 'compose-key-0001'): Promise<IssueCompo
 function fixture(options: { failAt?: string; emphasized?: boolean } = {}) {
   const idmlBytes = Buffer.from('source idml');
   const articleContexts = [0, 1].map((index) => {
-    const docxBytes = Buffer.from(`source docx ${index + 1}`);
+    const docxBytes = index === 0 && options.emphasized ? BOLD_DOCX_BUFFER : PLAIN_DOCX_BUFFERS[index]!;
     const sha256 = hash(docxBytes);
     const article = {
       articleId: `article-${index + 1}`, sourceFileId: `docx-${index + 1}`, sourceSha256: sha256,
@@ -56,13 +101,12 @@ function fixture(options: { failAt?: string; emphasized?: boolean } = {}) {
       segments: [{ sourceBlockId: `block-${index + 1}`, role: 'body', text: `Paragraph ${index + 1}`,
         preservationStatus: 'preserved', unsupportedFormattingFlags: [],
         revisions: [], referencedFootnoteIds: [], tableMetadata: null,
-        inlineFormatting: { isPartialRunFormatting: false, hasBold: false, hasItalic: false, hasUnderline: false, hasLinks: false, hasFootnoteRefs: false },
+        inlineFormatting: { isPartialRunFormatting: false, hasBold: Boolean(index === 0 && options.emphasized), hasItalic: false, hasUnderline: false, hasLinks: false, hasFootnoteRefs: false },
         paragraphFormatting: { hasParagraphDefaultBold: false, hasParagraphDefaultItalic: false } }],
     };
     const file = { fileId: `docx-${index + 1}`, projectId: 'project-live', kind: 'docx', status: 'parsed', sha256, sizeBytes: docxBytes.length, isSampleData: false };
     return { article, file, bytes: docxBytes };
   });
-  if (options.emphasized) articleContexts[0]!.article.segments[0]!.inlineFormatting.hasBold = true;
   const context = {
     project: { projectId: 'project-live', name: 'Live', publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false },
     sourceIdml: { fileId: 'idml-1', projectId: 'project-live', kind: 'idml', status: 'parsed', sha256: hash(idmlBytes), sizeBytes: idmlBytes.length, isSampleData: false },
@@ -178,7 +222,7 @@ test('stores pending record before job success, then returns only a verified com
 
 test('server refuses emphasized source content without an explicit character style before creating a job', async () => {
   const f = fixture({ emphasized: true });
-  await assert.rejects(new IssueCompositionService(f.deps).compose(await proposal()), /COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED/);
+  await assert.rejects(new IssueCompositionService(f.deps).compose(await proposal('compose-key-0001', { emphasized: true })), /COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED/);
   assert.equal(f.getComposeCount(), 0);
   assert.equal(f.jobs.size, 0);
   assert.equal(f.artifacts.filter((artifact) => artifact.kind === 'derivative').length, 0);
@@ -283,12 +327,14 @@ test('restart resumes succeeded job from durable pending record and artifacts wi
       estimatedPages: { min: 1, max: 1, source: 'heuristic-unmeasured' }, targetIssueFileId: idml.file.fileId,
       targetStoryId: 'u320', bindingStatus: 'confirmed', locked: false, reviewRequired: false }],
   });
+  const compiledDocx = await compileDocxFidelity(docxBytes, { articleId: article.articleId, sourceFileId: docx.file.fileId });
   const baseRequest = {
     schemaVersion: SCHEMA_VERSION, projectId: project.projectId,
     idmlSourceFileId: idml.file.fileId, idmlSourceSha256: idml.file.sha256,
     planId: plan.planId, planVersion: 2, mode: 'single' as const,
     articles: [{ articleId: article.articleId, docxFileId: docx.file.fileId, docxSha256: docx.file.sha256,
-      targetStoryId: 'u320', roleStyleMappings: [...new Set(article.segments.map((segment) => segment.role))].map((role) => ({ role, paragraphStyleId: `style-${role}` })),
+      targetStoryId: 'u320', lossReportDigest: computeDocxLossReportDigest(compiledDocx.lossReport),
+      roleStyleMappings: [...new Set(article.segments.map((segment) => segment.role))].map((role) => ({ role, paragraphStyleId: `style-${role}` })),
       blocks: article.segments.map((segment, orderIndex) => ({ sourceBlockId: segment.sourceBlockId, orderIndex, role: segment.role, preservationStatus: segment.preservationStatus })) }],
     idempotencyKey: 'restart-idempotency-key',
   };
