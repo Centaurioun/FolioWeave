@@ -36,3 +36,16 @@ test('list projection stops once the result limit is exceeded', async () => {
   assert.equal(reads, READ_MAX_PROJECTS + 1);
   assert.equal(snapshot?.projects.length, READ_MAX_PROJECTS + 1);
 });
+
+test('accepts the grant boundary and rejects excess capabilities without parsing entries', () => {
+  assert.equal(ReadIdentitySchema.safeParse(identity(EXPECTED_MAX_GRANTS)).success, true);
+  let reads = 0;
+  const capabilities = new Proxy(Array(5).fill('system_status'), {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && /^\d+$/.test(prop)) reads++;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  assert.equal(ReadIdentitySchema.safeParse({ ...identity(0), capabilities }).success, false);
+  assert.equal(reads, 0);
+});

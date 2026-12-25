@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { ProjectRepository } from '../repository.ts';
 import {
-  ReadBindingSchema, ReadIdentitySchema, ReadRequestSchema, JobProjectionSchema, ProjectProjectionSchema,
+  READ_MAX_PROJECTS, ReadBindingSchema, ReadIdentitySchema, ReadRequestSchema, JobProjectionSchema, ProjectProjectionSchema,
   type JobProjection, type ReadBinding, type ReadIdentity, type ReadSnapshotSource,
 } from './read-contract.ts';
 
@@ -32,10 +32,13 @@ export function createRepositoryReadSnapshotSource(options: {
           ? [request.projectId] : [];
       if (request.kind === 'get_project_overview' && !projectIds.length) return null;
       for (const projectId of projectIds) {
+        if (signal?.aborted) return null;
         const summary = options.repository.getProjectMetadataSummary(projectId);
         if (!summary) continue;
         if (summary.projectId !== projectId) throw new Error('Project projection identity mismatch');
         projects.push(ProjectProjectionSchema.parse(summary));
+        // Preserve one overflow item so the service returns RESULT_TOO_LARGE.
+        if (projects.length > READ_MAX_PROJECTS) break;
       }
       if (request.kind === 'get_job_status') {
         if (!identity.jobIds.includes(request.jobId)) return null;
