@@ -12,6 +12,7 @@ import {
 } from './read-ipc-contract.ts';
 import { createReadIpcFrameChannel, createReadIpcRpcTransport } from './read-ipc-frames.ts';
 import { createReadOnlyMcpHostSession } from './read-host.ts';
+import { createReadSourceWorkGroup } from './read-service.ts';
 
 const Token = z.string().regex(/^[A-Za-z0-9_-]{43}$/).refine(s =>
   Buffer.from(s, 'base64url').length === 32 && Buffer.from(s, 'base64url').toString('base64url') === s);
@@ -84,6 +85,7 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
 
   const sockets = new Set<Socket>();
   const sessions = new Set<{ close(): Promise<void> }>();
+  const sourceWork = createReadSourceWorkGroup();
   // A disconnected socket cannot cancel an arbitrary host resolver. Keep its
   // slot until it settles, including lookups made during read revalidation.
   const lookups = new Set<Promise<unknown>>();
@@ -142,7 +144,7 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
         }),
       };
       const host = await createReadOnlyMcpHostSession({ authority, credential: initialCredential,
-        binding, source: options.source, transport: createReadIpcRpcTransport(channel) });
+        binding, source: options.source, work: sourceWork, transport: createReadIpcRpcTransport(channel) });
       if (socket.destroyed || closing) { await host.close(); return; }
       session = host;
       sessions.add(host);
@@ -171,6 +173,9 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
   return { close() {
     return closePromise ??= (async () => {
       closing = true;
+      // Close admission immediately. Capture rejection while socket and
+      // listener cleanup proceeds so an unresolved source stays charged.
+      const sourceDrain = sourceWork.close().then(() => null, error => error as Error);
       for (const socket of sockets) socket.destroy();
       await Promise.allSettled([...sessions].map(s => s.close()));
       await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
@@ -178,6 +183,8 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
         const current = await lstat(options.socketPath);
         if (current.dev === own.dev && current.ino === own.ino && current.isSocket()) await unlink(options.socketPath);
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      const sourceError = await sourceDrain;
+      if (sourceError) throw sourceError;
       if (lookups.size) {
         let timer: NodeJS.Timeout | undefined;
         try {

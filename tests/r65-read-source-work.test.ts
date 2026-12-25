@@ -69,3 +69,44 @@ test('oversized grants and projections are rejected before unbounded validation'
   const result = await second.query({kind:'system_status'});
   assert.equal(result.status === 'ERROR' && result.error.code, 'INVALID_PROJECTION');
 });
+
+test('listener close reports noncooperative source after its client disconnects', { timeout: 8000 }, async () => {
+  const { mkdtemp, realpath, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const { randomBytes } = await import('node:crypto');
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { connectReadIpc, listenReadIpc } = await import('../src/server/mcp/read-ipc-auth.ts');
+  const { createReadIpcRpcTransport } = await import('../src/server/mcp/read-ipc-frames.ts');
+  const { createReadSessionAuthority } = await import('../src/server/mcp/read-session-authority.ts');
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-work-')));
+  const socketPath = path.join(dir, 'read.sock');
+  const authority = createReadSessionAuthority({ binding });
+  const credential = authority.issue(identity, 60_000);
+  const secret = randomBytes(32).toString('base64url');
+  let release!: (v: ReadSnapshot) => void;
+  let started!: () => void;
+  const starting = new Promise<void>(resolve => { started = resolve; });
+  const held = new Promise<ReadSnapshot>(resolve => { release = resolve; });
+  const host = await listenReadIpc({ socketPath, binding, authority,
+    resolveSession: () => ({ secret, readCredential: credential }),
+    source: { async read() { started(); return held; } },
+  });
+  const client = new Client({ name:'test', version:'1' });
+  try {
+    await client.connect(createReadIpcRpcTransport(await connectReadIpc({
+      socketPath, binding, sessionId:'session', secret,
+    })));
+    const call = client.callTool({name:'system_status', arguments:{}}).catch(() => null);
+    await starting;
+    await client.close();
+    await call;
+    await assert.rejects(host.close(), /unresolved source work/);
+  } finally {
+    release(snapshot);
+    await client.close();
+    await host.close().catch(() => {});
+    authority.close();
+    await rm(dir, { recursive:true, force:true });
+  }
+});
