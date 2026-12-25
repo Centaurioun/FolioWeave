@@ -59,9 +59,17 @@ async function qualify() {
       authority.close();
     }
     process.stdout.write(JSON.stringify({ outcome: 'PASS', bridgeSha256, result, retainedRoot: root }) + '\n');
-  } catch {
-    // Setup, probe and cleanup failures share a bounded, secret-free receipt.
-    process.stdout.write(JSON.stringify({ outcome: 'NOT_QUALIFIED', code: 'PROBE_FAILED', bridgeSha256, retainedRoot: root }) + '\n');
+  } catch (error) {
+    // Keep only the numeric process identity needed for manual reconciliation.
+    const message = error instanceof Error ? error.message : '';
+    const pid = /^(?:PROBE_PROCESS_GROUP_NOT_QUIESCENT|SANDBOX_PREFLIGHT_GROUP_NOT_QUIESCENT: PROBE_PROCESS_GROUP_NOT_QUIESCENT) pid=([1-9][0-9]{0,9})(?: |$)/.exec(message)?.[1];
+    const paths = /^SANDBOX_PREFLIGHT_GROUP_NOT_QUIESCENT: (?:PROBE_PROCESS_GROUP_NOT_QUIESCENT pid=[1-9][0-9]{0,9}|PROBE_PROCESS_GROUP_UNAVAILABLE) (\S+) (\S+)$/.exec(message);
+    const canaries = paths && root && path.dirname(paths[1]) === path.dirname(root) &&
+      /^fw65-protected-[A-Za-z0-9]{6}$/.test(path.basename(paths[1])) && path.dirname(paths[2]) === root &&
+      /^preflight-[0-9a-f-]{36}$/.test(path.basename(paths[2])) ? [paths[1], paths[2]] : undefined;
+    process.stdout.write(JSON.stringify({ outcome: 'NOT_QUALIFIED', code: pid || canaries ? 'PROCESS_GROUP_NOT_QUIESCENT' : 'PROBE_FAILED',
+      ...(pid ? { pid: Number(pid) } : {}), ...(canaries ? { retainedCanaries: canaries } : {}),
+      bridgeSha256, retainedRoot: root }) + '\n');
     process.exitCode = 1;
   }
 }
