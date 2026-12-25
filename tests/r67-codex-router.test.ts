@@ -1,0 +1,92 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
+import { createMessageRouter } from '../scripts/r67-codex-message-router.ts';
+
+function setup() {
+  const input = new PassThrough();
+  const sent: unknown[] = [];
+  const router = createMessageRouter(input, message => sent.push(message));
+  const emit = (value: unknown) => input.write(JSON.stringify(value) + '\n');
+  return {input, sent, router, emit};
+}
+test('routes an interleaved thread notification before its response', async () => {
+  const {router, emit} = setup();
+  const response = router.request('thread', 'thread/start', {}, 1000);
+  emit({method:'thread/started',params:{thread:{id:'t',sessionId:'s',ephemeral:true,cwd:'/tmp',turns:[]}}});
+  emit({id:1,result:{thread:{id:'t'}}});
+  assert.deepEqual(await response, {thread:{id:'t'}});
+  router.assertHealthy();
+});
+test('rejects a server request without answering or leaking peer data', async () => {
+  const {router,emit,sent} = setup();
+  const response = router.request('initialize','initialize',{},1000);
+  emit({id:42,method:'secret/private',params:{secret:'PRIVATE'}});
+  await assert.rejects(response, (error: any) => error.code === 'unexpected_request' && !JSON.stringify(error).includes('PRIVATE'));
+  assert.equal(sent.length,1);
+});
+test('detects duplicate and idle frames after a response', async () => {
+  const {router,emit} = setup();
+  const response = router.request('initialize','initialize',{},1000);
+  emit({id:1,result:{ok:true}});
+  await response;
+  emit({id:1,result:{ok:true}});
+  assert.throws(() => router.assertHealthy(), (error: any) => error.code === 'id_mismatch');
+});
+test('rejects wrong thread identity and cancelled late responses', async () => {
+  const {router,emit} = setup();
+  const response = router.request('thread','thread/start',{},1000);
+  emit({method:'thread/started',params:{thread:{id:'a',sessionId:'s',ephemeral:true,cwd:'/tmp',turns:[]}}});
+  emit({id:1,result:{thread:{id:'b'}}});
+  await assert.rejects(response, (error: any) => error.code === 'result_mismatch');
+  const second = setup();
+  const controller = new AbortController();
+  const pending = second.router.request('initialize','initialize',{},1000,controller.signal);
+  controller.abort();
+  await assert.rejects(pending, (error: any) => error.code === 'cancelled');
+  second.emit({id:1,result:{}});
+  assert.throws(() => second.router.assertHealthy());
+});
+test('accepts a matching lifecycle status after thread response and rejects malformed status', async () => {
+  const {router,emit} = setup();
+  const response = router.request('thread','thread/start',{},1000);
+  emit({id:1,result:{thread:{id:'t'}}});
+  await response;
+  emit({method:'thread/status/changed',params:{threadId:'t',status:{type:'active',activeFlags:['waitingOnApproval']}}});
+  router.assertHealthy();
+  emit({method:'thread/status/changed',params:{threadId:'t',status:{type:'active',activeFlags:['secret']}}});
+  assert.throws(() => router.assertHealthy(), (error: any) => error.code === 'unexpected_notification');
+});
+test('enforces framing, byte limits and fixed diagnostics', async () => {
+  for (const [bytes, code] of [
+    [Buffer.from([0xff,10]),'invalid_utf8'],
+    [Buffer.from('{PRIVATE\n'),'invalid_json'],
+    [Buffer.alloc(1024 * 1024 + 1, 120),'frame_limit'],
+    [Buffer.from('null\n'),'invalid_frame'],
+  ] as const) {
+    const {router,input} = setup();
+    const pending = router.request('initialize','initialize',{},1000);
+    input.write(bytes);
+    await assert.rejects(pending, (error: any) => error.code === code && !JSON.stringify(error).includes('PRIVATE'));
+  }
+});
+test('reads through shutdown and rejects trailing responses', async () => {
+  const {router,input,emit} = setup();
+  const pending = router.request('initialize','initialize',{},1000);
+  emit({id:1,result:{}});
+  await pending;
+  const finished = router.finish(1000);
+  emit({id:1,result:{}});
+  input.end();
+  await assert.rejects(finished, (error: any) => error.code === 'id_mismatch');
+});
+test('accepts clean EOF only during shutdown', async () => {
+  const {router,input} = setup();
+  const pending = router.request('initialize','initialize',{},1000);
+  input.end();
+  await assert.rejects(pending, (error: any) => error.code === 'eof');
+  const next = setup();
+  const finished = next.router.finish(1000);
+  next.input.end();
+  await finished;
+});

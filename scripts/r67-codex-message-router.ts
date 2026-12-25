@@ -1,0 +1,162 @@
+import type { Readable } from 'node:stream';
+import { ProbeFailure, type ProbeCode, type ProbeStage } from './r67-codex-probe-diagnostics.ts';
+
+type ObjectValue = Record<string, unknown>;
+const object = (v: unknown): v is ObjectValue => typeof v === 'object' && v !== null && !Array.isArray(v);
+const nonempty = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
+const MAX_FRAME = 1024 * 1024;
+const MAX_NOTIFICATIONS = 32;
+const MAX_TOTAL_BYTES = 8 * MAX_FRAME;
+type Pending = {
+  stage: ProbeStage; id: number; started: number;
+  resolve(value: ObjectValue): void; reject(error: ProbeFailure): void;
+  cleanup(): void;
+};
+
+/** One reader for the entire process lifetime. Only the probe's lifecycle events
+ * are accepted. Peer strings and payloads never enter errors or diagnostics. */
+export function createMessageRouter(input: Readable, send: (message: ObjectValue) => void) {
+  let pending: Pending | null = null;
+  let failure: ProbeFailure | null = null;
+  let stage: ProbeStage = 'process_start';
+  let nextId = 0;
+  let frame = Buffer.alloc(0);
+  let totalBytes = 0;
+  let notifications = 0;
+  let threadId: string | null = null;
+  let startedSeen = false;
+  let ended = false;
+  let closing = false;
+  let finishResolve: (() => void) | undefined;
+  let finishReject: ((error: ProbeFailure) => void) | undefined;
+  const fail = (code: ProbeCode): ProbeFailure => {
+    if (!failure) {
+      const elapsed = pending ? Math.min(60_000, Math.round(performance.now() - pending.started)) : 0;
+      failure = new ProbeFailure(pending?.stage ?? stage, code, pending?.id ?? null, elapsed);
+      if (pending) {
+        const p = pending; pending = null; p.cleanup(); p.reject(failure);
+      }
+      finishReject?.(failure);
+    }
+    return failure;
+  };
+  function receive(message: unknown) {
+    if (failure) return;
+    if (!object(message)) { fail('invalid_frame'); return; }
+    // A method with an id is a server request, even when the id matches ours.
+    if ('method' in message) {
+      if ('id' in message) { fail('unexpected_request'); return; }
+      if (++notifications > MAX_NOTIFICATIONS) { fail('notification_limit'); return; }
+      if (message.method !== 'thread/started' && message.method !== 'thread/status/changed') {
+        fail('unexpected_notification'); return;
+      }
+      if (!object(message.params)) { fail('invalid_frame'); return; }
+      if (message.method === 'thread/started') {
+        const thread = message.params.thread;
+        const starting = pending?.stage === 'thread';
+        if (startedSeen || (!starting && !threadId) || !object(thread) ||
+            !nonempty(thread.id) || !nonempty(thread.sessionId) || thread.ephemeral !== true ||
+            !nonempty(thread.cwd) || !Array.isArray(thread.turns) || thread.turns.length !== 0 ||
+            (threadId !== null && threadId !== thread.id)) {
+          fail('result_mismatch'); return;
+        }
+        startedSeen = true; threadId = thread.id; return;
+      }
+      if (message.method === 'thread/status/changed') {
+        const status = message.params.status;
+        const validStatus = object(status) && (
+          status.type === 'notLoaded' || status.type === 'idle' || status.type === 'systemError' ||
+          (status.type === 'active' && Array.isArray(status.activeFlags) &&
+            status.activeFlags.every(flag => flag === 'waitingOnApproval' || flag === 'waitingOnUserInput'))
+        );
+        if (!threadId || message.params.threadId !== threadId || !validStatus) {
+          fail('unexpected_notification'); return;
+        }
+        return;
+      }
+      fail('unexpected_notification'); return;
+    }
+    if (!('id' in message) || ('result' in message) === ('error' in message)) {
+      fail('invalid_frame'); return;
+    }
+    if (!pending || message.id !== pending.id) { fail('id_mismatch'); return; }
+    if ('error' in message) { fail('rpc_error'); return; }
+    if (!object(message.result)) { fail('result_mismatch'); return; }
+    if (pending.stage === 'thread') {
+      const thread = message.result.thread;
+      if (!object(thread) || !nonempty(thread.id) || (threadId !== null && thread.id !== threadId)) {
+        fail('result_mismatch'); return;
+      }
+      threadId = thread.id;
+    }
+    const p = pending; pending = null; p.cleanup(); p.resolve(message.result);
+  }
+  input.on('data', (chunk: Buffer | string) => {
+    if (failure) return;
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += bytes.length;
+    if (totalBytes > MAX_TOTAL_BYTES) { fail('frame_limit'); return; }
+    let offset = 0;
+    while (offset < bytes.length && !failure) {
+      const end = bytes.indexOf(10, offset);
+      const stop = end < 0 ? bytes.length : end;
+      if (frame.length + stop - offset > MAX_FRAME) { fail('frame_limit'); return; }
+      frame = Buffer.concat([frame, bytes.subarray(offset, stop)]);
+      if (end < 0) break;
+      let decoded: string;
+      try { decoded = new TextDecoder('utf-8', {fatal:true}).decode(frame); }
+      catch { fail('invalid_utf8'); return; }
+      frame = Buffer.alloc(0);
+      let parsed: unknown;
+      try { parsed = JSON.parse(decoded); } catch { fail('invalid_json'); return; }
+      receive(parsed);
+      offset = end + 1;
+    }
+  });
+  input.on('error', () => fail('process_error'));
+  input.on('end', () => {
+    ended = true;
+    if (failure) return;
+    if (frame.length) { fail('invalid_frame'); return; }
+    if (pending || !closing) { fail('eof'); return; }
+    finishResolve?.();
+  });
+  input.on('close', () => { if (!ended && !failure) fail('eof'); });
+  function assertHealthy() { if (failure) throw failure; }
+  function request(next: ProbeStage, method: string, params: ObjectValue, timeoutMs: number, signal?: AbortSignal): Promise<ObjectValue> {
+    try {
+      assertHealthy();
+      if (pending || closing || ended || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) {
+        throw fail('invalid_frame');
+      }
+      stage = next;
+      if (signal?.aborted) throw fail('cancelled');
+      const id = ++nextId;
+      if (id > 9) throw fail('invalid_frame');
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => fail('timeout'), timeoutMs);
+        const abort = () => fail('cancelled');
+        pending = {stage:next,id,started:performance.now(),resolve,reject,
+          cleanup() { clearTimeout(timer); signal?.removeEventListener('abort',abort); }};
+        signal?.addEventListener('abort',abort,{once:true});
+        try { send({id,method,params}); } catch { fail('process_error'); }
+      });
+    } catch (error) { return Promise.reject(error); }
+  }
+  /** Keep reading until EOF, including frames delivered after the last response. */
+  function finish(timeoutMs: number): Promise<void> {
+    try { assertHealthy(); } catch (error) { return Promise.reject(error); }
+    if (pending || ended || closing) return Promise.reject(fail('invalid_frame'));
+    stage = 'shutdown'; closing = true;
+    return new Promise((resolve,reject) => {
+      const timer = setTimeout(() => fail('not_quiescent'),timeoutMs);
+      finishResolve = () => { clearTimeout(timer); resolve(); };
+      finishReject = error => { clearTimeout(timer); reject(error); };
+    });
+  }
+  return {request, assertHealthy, finish,
+    notifyInitialized() {
+      assertHealthy();
+      try { send({method:'initialized'}); } catch { throw fail('process_error'); }
+    }};
+}

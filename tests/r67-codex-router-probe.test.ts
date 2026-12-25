@@ -1,0 +1,103 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createProbeReceipt, runOwnedProbeProtocol } from '../scripts/r67-codex-app-server-probe.ts';
+import { ProbeFailure } from '../scripts/r67-codex-probe-diagnostics.ts';
+const fixture = {projectId:'project-1',jobId:'job-1',forbiddenProjectId:'project-2'};
+const options = {serverName:'folio',expectedCommand:'bridge',expectedArgs:['shim'],fixture,timeoutMs:5000,stageTimeoutMs:800};
+// The child only speaks a synthetic local protocol. Its secret appears in every
+// response and stderr to detect accidental copying into receipts or errors.
+function mock(stage = '', fault = '', stuck = false) {
+  const program = `
+    if (process.env.STUCK) setInterval(() => {}, 1000);
+    const rl = require('node:readline').createInterface({input:process.stdin});
+    const secret = 'CANARY_SECRET_/Users/private/token';
+    rl.on('close', () => {
+      if (process.env.FAULT === 'exit-nonzero') process.exitCode = 7;
+      if (process.env.FAULT === 'exit-signal') process.kill(process.pid,'SIGTERM');
+    });
+    const thread = {id:'thread-1',sessionId:'session-1',ephemeral:true,cwd:'/synthetic/work',turns:[]};
+    process.stderr.write(secret);
+    const reply = (id,result) => process.stdout.write(JSON.stringify({id,result,secret})+'\\n');
+    rl.on('line', line => {
+      const m = JSON.parse(line);
+      if (process.env.FAULT === 'abort-late') process.stderr.write('REQUEST');
+      if (m.method === 'initialized') return;
+      let stage = ({initialize:'initialize','config/read':'config','thread/start':'thread','mcpServerStatus/list':'discovery'})[m.method];
+      if (m.method === 'mcpServer/tool/call') {
+        const tool = m.params.tool;
+        stage = tool === 'system_status' ? 'status' : tool === 'list_projects' ? 'projects' :
+          tool === 'get_job_status' ? 'job' : m.params.arguments.projectId === 'project-2' ? 'denial' : 'overview';
+      }
+      if (stage === process.env.STAGE) {
+        switch (process.env.FAULT) {
+          case 'timeout': return;
+          case 'eof': return process.exit(3);
+          case 'utf8': return process.stdout.write(Buffer.from([0xff,10]));
+          case 'json': return process.stdout.write('{'+secret+'\\n');
+          case 'frame': return process.stdout.write('x'.repeat(1048577));
+          case 'id': return reply(999,{secret});
+          case 'typed-id': return reply(String(m.id),{secret});
+          case 'partial': process.stdout.write('{"id":'); return process.stdout.end();
+          case 'duplicate': reply(m.id,{userAgent:'codex',codexHome:'/synthetic/home',platformFamily:'unix',platformOs:'macos'}); return reply(m.id,{secret});
+          case 'late': return setTimeout(() => reply(m.id,{secret}),1200);
+          case 'abort-late': process.stderr.write('READY'); return setTimeout(() => reply(m.id,{secret}),80);
+          case 'bad-notification': return process.stdout.write(JSON.stringify({method:'thread/started',params:{thread:{id:secret}}})+'\\n');
+          case 'mismatched-notification': process.stdout.write(JSON.stringify({method:'thread/started',params:{thread:{...thread,id:'other'}}})+'\\n'); return reply(m.id,{thread,approvalPolicy:'never',sandbox:{type:'readOnly',networkAccess:false}});
+          case 'bad-policy': return reply(m.id,{thread,approvalPolicy:'on-request',sandbox:{type:'readOnly',networkAccess:false}});
+          case 'bad-sandbox': return reply(m.id,{thread,approvalPolicy:'never',sandbox:{type:'dangerFullAccess'}});
+          case 'rpc': return process.stdout.write(JSON.stringify({id:m.id,error:{message:secret}})+'\\n');
+          case 'request': return process.stdout.write(JSON.stringify({id:9,method:secret})+'\\n');
+          case 'notification': return process.stdout.write(JSON.stringify({method:secret})+'\\n');
+          case 'shape': return reply(m.id,{secret});
+          case 'budget': for (let i=0;i<9;i++) process.stdout.write(JSON.stringify({method:'thread/started',params:{secret}})+'\\n'); return;
+          case 'version': return reply(m.id,{serverInfo:{version:{secret}}});
+        }
+      }
+      if (stage === 'initialize') return reply(m.id,{userAgent:'codex',codexHome:'/synthetic/home',platformFamily:'unix',platformOs:'macos'});
+      if (stage === 'config') return reply(m.id,{config:{mcp_servers:{folio:{command:'bridge',args:['shim'],env_vars:['FW_READ_IPC_CONFIG'],secret}}}});
+      if (stage === 'thread') {
+        process.stdout.write(JSON.stringify({method:'thread/started',params:{thread}})+'\\n');
+        return reply(m.id,{thread,approvalPolicy:'never',sandbox:{type:'readOnly',networkAccess:false}});
+      }
+      if (stage === 'discovery') return reply(m.id,{data:[{name:'folio',tools:{system_status:{},list_projects:{},get_project_overview:{},get_job_status:{}}}]});
+      const kinds = {status:'system_status',projects:'list_projects',overview:'get_project_overview',job:'get_job_status'};
+      const data = {status:{readOnly:true},projects:[{projectId:'project-1'}],overview:{projectId:'project-1'},job:{jobId:'job-1'}};
+      const result = stage === 'denial' ? {status:'ERROR',error:{code:'FORBIDDEN',secret}} :
+        {status:'OK',kind:kinds[stage],data:data[stage]};
+      reply(m.id,{isError:stage === 'denial',structuredContent:{result}});
+    });
+  `;
+  return spawn(process.execPath,['-e',program],{detached:true,stdio:['pipe','pipe','pipe'],env:{STAGE:stage,FAULT:fault,STUCK:stuck ? '1' : ''}});
+}
+
+test('successful synthetic run exposes only bounded facts', async () => {
+  const receipt = createProbeReceipt();
+  const result = await runOwnedProbeProtocol(mock(),options,receipt);
+  assert.equal(result.forbiddenVerified,true);
+  assert.equal(receipt.cleanup,'closed');
+  assert.equal(receipt.stage,'shutdown');
+  assert.equal(receipt.lastCompletedStage,'shutdown');
+  assert.equal(receipt.responseReceived,false);
+  assert.doesNotMatch(JSON.stringify({result,receipt}),/CANARY_SECRET|project-1|job-1|thread-1|bridge|\/Users/);
+});
+
+for (const [fault, code] of [
+  ['utf8','invalid_utf8'], ['json','invalid_json'], ['frame','frame_limit'],
+  ['id','id_mismatch'], ['typed-id','id_mismatch'], ['rpc','rpc_error'],
+  ['request','unexpected_request'], ['notification','unexpected_notification'],
+  ['mismatched-notification','result_mismatch'], ['bad-policy','result_mismatch'],
+  ['bad-sandbox','result_mismatch'], ['timeout','timeout'],
+] as const) {
+  test('synthetic probe rejects ' + fault, async () => {
+    const stage = fault === 'mismatched-notification' || fault === 'bad-policy' || fault === 'bad-sandbox' ? 'thread' : 'initialize';
+    const receipt = createProbeReceipt();
+    await assert.rejects(runOwnedProbeProtocol(mock(stage,fault),options,receipt), (error: unknown) => {
+      assert.ok(error instanceof ProbeFailure);
+      assert.equal(error.code,code);
+      assert.doesNotMatch(JSON.stringify({error,receipt}), /CANARY_SECRET|\/Users\/private/);
+      return true;
+    });
+    assert.equal(receipt.cleanup,'closed');
+  });
+}
