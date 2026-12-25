@@ -74,3 +74,18 @@ The full local canonical suite passed 1,268/1,268, the production build
 completed, and Chromium E2E passed 24/24. These runs used the corrected code
 at `888969761de46a9b3194b68407cf1ba18f277086`; this amendment changes only
 documentation. Exact-head hosted CI remains a separate publication gate.
+
+## Sequential Builder–Critic record
+
+The boundary builder and independent critic were separate GPT-6 Luna Medium
+agents. The lead owns publication. Candidate identities below are commits in
+the boundary branch; the independent final verifier is a third agent.
+
+| Cycle | Candidate and review disposition |
+| --- | --- |
+| 1 — architecture | `cdc073b80418e1ea4d8c370d1db0a69ca9bbb3bc`: scoped IPC architecture; documentation clarified synthetic-only stdio at `eff29f760a244f3f465714b57ff84d81174b2ee1`. `8767a09593f41285bc555482f61dbdf36eefa538` closed canceled oversized replies. |
+| 2 — transport | `cb7b270a139a60ffba91a53873774ddbbaccb825` reconstructs tool responses after critic found extra envelope fields; closure passed. |
+| 3 — disclosure | `cb06ad865d3bc65c3f7f5d51499c15b5f456a6de` reconstructs non-tool envelopes. Critic accepted the documented trusted-SDK metadata boundary. |
+| 4 — adversarial matrix | `72cd332993a86c4e2d8b20453ca5e55b4b9566f9` added SDK cancellation coverage; `fa3cad19c36db9df68e124ee76c8992e1aa3cbeb` bounded test waits. Closure passed. |
+| 5 — resource and authority | `b6ce5cb3a4a6c2b8015f7f49b60b9723184440d5` corrected unknown-method error codes; critic passed scoped IPC authority and bounds. |
+| 6 — integrated qualification | `013999e7afba364a18502b03abdfb5f324e80744` recorded focused evidence; critic passed the scoped review. Final verification found zero-ID cancellation failure; `888969761de46a9b3194b68407cf1ba18f277086` corrected it and the separate final verifier passed. |
