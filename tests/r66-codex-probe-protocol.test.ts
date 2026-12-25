@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { mkdtempSync, mkdirSync, readFileSync, statSync, rmSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { createProbeReceipt, runOwnedProbeProtocol, runProbeProtocol } from '../scripts/r66-codex-app-server-probe.ts';
-import { ProbeFailure, type ProbeStage } from '../scripts/r66-codex-probe-diagnostics.ts';
+import { createProbeJournal, ProbeFailure, type ProbeStage } from '../scripts/r66-codex-probe-diagnostics.ts';
 
 const fixture = {projectId:'project-1',jobId:'job-1',forbiddenProjectId:'project-2'};
 const options = {serverName:'folio',expectedCommand:'bridge',expectedArgs:['shim'],fixture,timeoutMs:5000,stageTimeoutMs:800};
@@ -13,6 +17,10 @@ function mock(stage = '', fault = '', stuck = false) {
     if (process.env.STUCK) setInterval(() => {}, 1000);
     const rl = require('node:readline').createInterface({input:process.stdin});
     const secret = 'CANARY_SECRET_/Users/private/token';
+    rl.on('close', () => {
+      if (process.env.FAULT === 'exit-nonzero') process.exitCode = 7;
+      if (process.env.FAULT === 'exit-signal') process.kill(process.pid,'SIGTERM');
+    });
     const thread = {id:'thread-1',sessionId:'session-1',ephemeral:true,cwd:'/synthetic/work',turns:[]};
     process.stderr.write(secret);
     const reply = (id,result) => process.stdout.write(JSON.stringify({id,result,secret})+'\\n');
@@ -223,4 +231,88 @@ test('already cancelled requests are never sent', async () => {
   await assert.rejects(runOwnedProbeProtocol(child,{...options,signal:controller.signal},receipt), (e: unknown) =>
     e instanceof ProbeFailure && e.code === 'cancelled');
   assert.equal(receipt.cleanup,'closed');
+});
+
+for (const fault of ['exit-nonzero','exit-signal']) {
+  test('successful protocol rejects ' + fault + ' at shutdown', async () => {
+    const receipt = createProbeReceipt();
+    await assert.rejects(runOwnedProbeProtocol(mock('',fault),options,receipt), (e: unknown) =>
+      e instanceof ProbeFailure && e.stage === 'shutdown' && e.code === 'process_error');
+    assert.equal(receipt.cleanup,'closed');
+    assert.equal(receipt.lastCompletedStage,'denial');
+  });
+}
+test('private journal retains identity and location on an uncertain group', async () => {
+  const runId = randomUUID();
+  const parent = mkdtempSync(path.join(realpathSync(tmpdir()),'fw-r66-test-'));
+  const root = path.join(parent,'fw-r66-codex-' + runId);
+  mkdirSync(root,{mode:0o700});
+  const child = mock('config','rpc',true);
+  try {
+    const journal = createProbeJournal(root,runId);
+    const index = journal.intent('preflight',[path.join(root,'synthetic-canary')]);
+    const receipt = createProbeReceipt();
+    // The journal is keyed to the same local run ID in production.
+    await assert.rejects(runOwnedProbeProtocol(child,options,receipt,journal,index), (e: unknown) =>
+      e instanceof ProbeFailure && e.stage === 'config' && e.code === 'rpc_error');
+    const file = path.join(root,'probe-recovery.json');
+    const privateData = JSON.parse(readFileSync(file,'utf8'));
+    assert.equal(statSync(file).mode & 0o777,0o600);
+    assert.equal(privateData.root,root);
+    assert.equal(privateData.runId,runId);
+    assert.equal(privateData.groups[0].pid,child.pid);
+    assert.equal(privateData.groups[0].pgid,child.pid);
+    assert.equal(privateData.groups[0].state,'not_quiescent');
+    assert.ok(privateData.groups[0].startSha256);
+    assert.ok(privateData.groups[0].executableSha256);
+    assert.doesNotMatch(JSON.stringify(privateData),/CANARY_SECRET|project-1/);
+    assert.doesNotMatch(JSON.stringify(receipt),/Users|synthetic-canary|fw-r66-codex/);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.ref();
+      const exit = new Promise<void>(resolve => child.once('exit', () => resolve()));
+      child.kill('SIGKILL'); await exit;
+    }
+    rmSync(parent,{recursive:true,force:true});
+  }
+});
+test('journal creation fails closed for a reused or incorrectly named root', () => {
+  const parent = mkdtempSync(path.join(realpathSync(tmpdir()),'fw-r66-test-'));
+  try {
+    assert.throws(() => createProbeJournal(parent,randomUUID()));
+    const runId = randomUUID();
+    const root = path.join(parent,'fw-r66-codex-' + runId);
+    mkdirSync(root,{mode:0o700});
+    createProbeJournal(root,runId);
+    assert.throws(() => createProbeJournal(root,runId));
+  } finally { rmSync(parent,{recursive:true,force:true}); }
+});
+
+test('journal persistence failure preserves a live child without signalling it', async () => {
+  const runId = randomUUID();
+  const parent = mkdtempSync(path.join(realpathSync(tmpdir()),'fw-r66-test-'));
+  const root = path.join(parent,'fw-r66-codex-' + runId);
+  mkdirSync(root,{mode:0o700});
+  const child = mock('initialize','hang',true);
+  try {
+    const journal = createProbeJournal(root,runId);
+    const index = journal.intent('app_server');
+    const failed = {...journal, spawned() { throw new Error('CANARY_SECRET'); }};
+    const receipt = createProbeReceipt();
+    await assert.rejects(runOwnedProbeProtocol(child,options,receipt,failed,index), (e: unknown) =>
+      e instanceof ProbeFailure && e.code === 'not_quiescent');
+    assert.equal(receipt.cleanup,'not_quiescent');
+    assert.equal(child.signalCode,null);
+    assert.doesNotThrow(() => process.kill(child.pid!,0));
+    const privateData = JSON.parse(readFileSync(path.join(root,'probe-recovery.json'),'utf8'));
+    assert.equal(privateData.groups[0].state,'intent');
+    assert.doesNotMatch(JSON.stringify(receipt),/CANARY_SECRET|fw-r66-codex/);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.ref();
+      const exit = new Promise<void>(resolve => child.once('exit', () => resolve()));
+      child.kill('SIGKILL'); await exit;
+    }
+    rmSync(parent,{recursive:true,force:true});
+  }
 });

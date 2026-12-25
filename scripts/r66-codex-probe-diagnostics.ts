@@ -48,3 +48,99 @@ export class ProbeFailure extends Error {
   }
   toJSON() { return { stage:this.stage, code:this.code, method:this.method, requestId:this.requestId, elapsedMs:this.elapsedMs }; }
 }
+
+// Private local recovery journal. Its contents never enter the public DTO.
+import { closeSync, fsyncSync, lstatSync, openSync, realpathSync, renameSync, writeFileSync, unlinkSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import path from 'node:path';
+
+type Phase = 'preflight' | 'app_server';
+type GroupState = 'intent' | 'spawned' | 'closed' | 'not_quiescent' | 'unobserved';
+interface PrivateGroup {
+  phase: Phase;
+  state: GroupState;
+  pid: number | null;
+  pgid: number | null;
+  startSha256: string | null;
+  executableSha256: string | null;
+  canaries: string[];
+  exitCode: number | null;
+  signal: string | null;
+}
+export interface ProbeJournal {
+  readonly root: string;
+  readonly runId: string;
+  intent(phase: Phase, canaries?: string[]): number;
+  spawned(index: number, pid: number | undefined): void;
+  finish(index: number, state: GroupState, exitCode: number | null, signal: string | null): void;
+}
+const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+function processIdentity(pid: number, field: 'lstart=' | 'comm='): string | null {
+  try {
+    // Only the digest is retained. ps is a bounded, read-only local query.
+    const value = execFileSync('/bin/ps', ['-p',String(pid),'-o',field], {
+      encoding:'utf8', timeout:1000, maxBuffer:4096, stdio:['ignore','pipe','ignore'],
+      env:{PATH:'/usr/bin:/bin',LC_ALL:'C'},
+    }).trim();
+    return value ? digest(value) : null;
+  } catch { return null; }
+}
+export function createProbeJournal(root: string, runId: string): ProbeJournal {
+  const safeId = z.string().uuid().parse(runId);
+  const initial = lstatSync(root);
+  const uid = process.getuid?.();
+  if (realpathSync(root) !== root || !initial.isDirectory() || initial.isSymbolicLink() ||
+      initial.uid !== uid || (initial.mode & 0o777) !== 0o700 ||
+      path.basename(root) !== 'fw-r66-codex-' + safeId) throw new Error('PRIVATE_JOURNAL_UNAVAILABLE');
+  const file = path.join(root,'probe-recovery.json');
+  const groups: PrivateGroup[] = [];
+  function persist(first = false) {
+    const current = lstatSync(root);
+    if (current.dev !== initial.dev || current.ino !== initial.ino || current.uid !== uid ||
+        (current.mode & 0o777) !== 0o700 || !current.isDirectory() || realpathSync(root) !== root) {
+      throw new Error('PRIVATE_JOURNAL_UNAVAILABLE');
+    }
+    const temp = first ? file : path.join(root, '.recovery-' + randomUUID());
+    let fd: number | undefined;
+    try {
+      fd = openSync(temp,'wx',0o600);
+      writeFileSync(fd, JSON.stringify({version:1,runId:safeId,root,groups}));
+      fsyncSync(fd);
+      closeSync(fd); fd = undefined;
+      if (!first) renameSync(temp,file);
+      const dir = openSync(root,'r');
+      try { fsyncSync(dir); } finally { closeSync(dir); }
+    } catch {
+      if (fd !== undefined) closeSync(fd);
+      if (!first) { try { unlinkSync(temp); } catch {} }
+      throw new Error('PRIVATE_JOURNAL_UNAVAILABLE');
+    }
+  }
+  persist(true);
+  return {root,runId:safeId,
+    intent(phase,canaries = []) {
+      groups.push({phase,state:'intent',pid:null,pgid:null,startSha256:null,executableSha256:null,
+        canaries:[...canaries],exitCode:null,signal:null});
+      persist(); return groups.length - 1;
+    },
+    spawned(index,pid) {
+      const g = groups[index];
+      if (!g || g.state !== 'intent') throw new Error('PRIVATE_JOURNAL_UNAVAILABLE');
+      if (pid && Number.isSafeInteger(pid) && pid > 1) {
+        g.pid = pid; g.pgid = pid;
+        // Persist numeric ownership before attempting the optional identity queries.
+        g.state = 'spawned'; persist();
+        g.startSha256 = processIdentity(pid,'lstart=');
+        g.executableSha256 = processIdentity(pid,'comm=');
+      } else g.state = 'unobserved';
+      persist();
+    },
+    finish(index,state,exitCode,signal) {
+      const g = groups[index];
+      if (!g) throw new Error('PRIVATE_JOURNAL_UNAVAILABLE');
+      Object.assign(g,{state,exitCode,signal});
+      persist();
+    },
+  };
+}

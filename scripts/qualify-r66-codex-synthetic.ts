@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createReadSessionAuthority } from '../src/server/mcp/read-session-authority.ts';
 import { listenReadIpc } from '../src/server/mcp/read-ipc-auth.ts';
 import { READ_SCHEMA_VERSION, type ReadBinding, type ReadIdentity, type ReadSnapshotSource } from '../src/server/mcp/read-contract.ts';
-import { ProbeFailure, ProbeReceiptSchema, ProbeFailureSchema } from './r66-codex-probe-diagnostics.ts';
+import { ProbeFailure, ProbeReceiptSchema, ProbeFailureSchema, createProbeJournal } from './r66-codex-probe-diagnostics.ts';
 import { createProbeReceipt, runIsolatedCodexProbe } from './r66-codex-app-server-probe.ts';
 
 // One explicit synthetic attempt. This never uses a user repository, credentials,
@@ -20,7 +20,9 @@ async function qualify() {
     if (process.argv[2] !== '--authorize-synthetic-r66-once' || process.argv.length !== 3) {
       throw new Error('EXPLICIT_SYNTHETIC_OPT_IN_REQUIRED');
     }
-    root = realpathSync(mkdtempSync(path.join(tmpdir(), 'fw-r66-codex-')));
+    root = path.join(realpathSync(tmpdir()), 'fw-r66-codex-' + receipt.runId);
+    mkdirSync(root, {mode:0o700});
+    const journal = createProbeJournal(root, receipt.runId);
     const bridge = path.join(root, 'bridge.mjs');
     execFileSync(path.resolve('node_modules/.bin/esbuild'), [
       'scripts/r65-read-ipc-bridge.ts', '--bundle', '--platform=node', '--format=esm',
@@ -53,7 +55,7 @@ async function qualify() {
         resolveSession: id => id === 'session-1' ? { secret, readCredential } : null });
       let probeFailed = false;
       try {
-        result = await runIsolatedCodexProbe({ authorization: 'R66_SYNTHETIC_ONLY', root, bridgeSha256, receipt,
+        result = await runIsolatedCodexProbe({ authorization: 'R66_SYNTHETIC_ONLY', root, bridgeSha256, receipt, journal,
           ipcConfig: { socketPath, binding, sessionId: 'session-1', secret },
           fixture: { projectId: 'project-1', jobId: 'job-1', forbiddenProjectId: 'project-2' } });
       } catch (error) {

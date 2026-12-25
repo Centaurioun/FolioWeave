@@ -6,7 +6,7 @@ import { createServer, type Server } from 'node:net';
 import { ReadIpcClientConfigSchema } from '../src/server/mcp/read-ipc-contract.ts';
 import { ReadId } from '../src/server/mcp/read-contract.ts';
 import { z } from 'zod';
-import { ProbeFailure, stageMethod, ProbeReceiptSchema, type ProbeMethod, type ProbeStage, type ProbeCode } from './r66-codex-probe-diagnostics.ts';
+import { ProbeFailure, stageMethod, ProbeReceiptSchema, type ProbeJournal, type ProbeMethod, type ProbeStage, type ProbeCode } from './r66-codex-probe-diagnostics.ts';
 import { tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
 
@@ -289,6 +289,7 @@ export interface IsolatedProbeOptions {
   bridgeSha256: string;
   fixture: ProbeFixture;
   receipt?: ProbeReceipt;
+  journal: ProbeJournal;
 }
 
 function quote(value: string): string { return JSON.stringify(value); }
@@ -330,13 +331,23 @@ export function formatSandboxProfile(root: string, socketPath: string, home: str
  * checks existence. No terminating signal is sent to a PID or process group.
  * Group IDs may be recycled, so a surviving or inaccessible group is uncertain.
  * Processes that leave the group and OS services are outside this observation. */
-async function withOwnedGroup<T>(child: ChildProcessWithoutNullStreams, work: () => Promise<T>, receipt?: ProbeReceipt): Promise<T> {
+async function withOwnedGroup<T>(child: ChildProcessWithoutNullStreams, work: () => Promise<T>, receipt?: ProbeReceipt,
+  journal?: ProbeJournal, journalIndex?: number): Promise<T> {
   child.on('error', () => {});
   child.stdin.on('error', () => {});
+  if (journal && journalIndex !== undefined) {
+    try { journal.spawned(journalIndex, child.pid); }
+    catch {
+      if (receipt) receipt.cleanup = 'not_quiescent';
+      child.unref(); child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
+      throw new ProbeFailure('process_start','not_quiescent',null,0);
+    }
+  }
   const pid = child.pid;
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
   if (!pid || pid <= 1) {
     if (receipt) receipt.cleanup = 'unobserved';
+    if (journal && journalIndex !== undefined) journal.finish(journalIndex,'unobserved',null,null);
     child.stdin.end();
     throw new ProbeFailure('process_start', 'process_error', null, 0);
   }
@@ -347,6 +358,7 @@ async function withOwnedGroup<T>(child: ChildProcessWithoutNullStreams, work: ()
     child.stdout.destroy();
     child.stderr.destroy();
     if (receipt) receipt.cleanup = 'not_quiescent';
+    if (journal && journalIndex !== undefined) journal.finish(journalIndex,'not_quiescent',child.exitCode,child.signalCode);
     throw new ProbeFailure('process_start', 'not_quiescent', null, 0);
   }
   let primary: unknown;
@@ -369,7 +381,13 @@ async function withOwnedGroup<T>(child: ChildProcessWithoutNullStreams, work: ()
     let absent = false;
     try { process.kill(-pid, 0); }
     catch (error) { absent = (error as NodeJS.ErrnoException).code === 'ESRCH'; }
-    if (!didClose || !absent) {
+    const uncertain = !didClose || !absent;
+    let journalFailed = false;
+    if (journal && journalIndex !== undefined) {
+      try { journal.finish(journalIndex, uncertain ? 'not_quiescent' : 'closed', child.exitCode, child.signalCode); }
+      catch { journalFailed = true; }
+    }
+    if (uncertain || journalFailed) {
       // Release local handles without signalling a potentially recycled group.
       child.unref();
       child.stdin.destroy();
@@ -377,7 +395,12 @@ async function withOwnedGroup<T>(child: ChildProcessWithoutNullStreams, work: ()
       child.stderr.destroy();
       if (receipt) receipt.cleanup = 'not_quiescent';
       if (!primary) throw new ProbeFailure('shutdown', 'not_quiescent', null, 2000);
-    } else if (receipt) { receipt.cleanup = 'closed'; if (!primary) receipt.lastCompletedStage = 'shutdown'; }
+    } else {
+      if (receipt) receipt.cleanup = 'closed';
+      if (!primary && (child.exitCode !== 0 || child.signalCode !== null)) throw new ProbeFailure('shutdown','process_error',null,
+        Math.min(60_000, Math.round(performance.now() - shutdownStarted)));
+      if (receipt && !primary) receipt.lastCompletedStage = 'shutdown';
+    }
     if (receipt) {
       if (!primary) receipt.elapsedMs = Math.min(60_000, Math.round(performance.now() - shutdownStarted));
       observeProbeExit(receipt, child);
@@ -385,8 +408,8 @@ async function withOwnedGroup<T>(child: ChildProcessWithoutNullStreams, work: ()
   }
 }
 
-export async function runOwnedProbeProtocol(child: ChildProcessWithoutNullStreams, options: ProbeProtocolOptions, receipt = createProbeReceipt()) {
-  return withOwnedGroup(child, () => runProbeProtocol(child, options, true, receipt), receipt);
+export async function runOwnedProbeProtocol(child: ChildProcessWithoutNullStreams, options: ProbeProtocolOptions, receipt = createProbeReceipt(), journal?: ProbeJournal, journalIndex?: number) {
+  return withOwnedGroup(child, () => runProbeProtocol(child, options, true, receipt), receipt, journal, journalIndex);
 }
 
 async function fileSha256(file: string): Promise<string> {
@@ -396,7 +419,8 @@ async function fileSha256(file: string): Promise<string> {
 }
 
 /** No bypass is available. Exercise the actual policy using synthetic data only. */
-export async function runSandboxPreflight(root: string, socketPath: string, home: string) {
+export async function runSandboxPreflight(root: string, socketPath: string, home: string, journal: ProbeJournal) {
+  if (journal.root !== root) throw new ProbeFailure('preflight','preflight_failed',null,0);
   const parent = await realpath(path.dirname(root));
   const temporary = await realpath(tmpdir());
   const rootStat = await lstat(root);
@@ -456,6 +480,7 @@ export async function runSandboxPreflight(root: string, socketPath: string, home
       if (r.status !== 0) process.exit(1);
       process.stdout.write(r.stdout);
     `;
+    const journalIndex = journal.intent('preflight',[protectedDir, writeCanary]);
     const child = spawn('/usr/bin/sandbox-exec', [
       '-p', buildSandboxProfile(root, socketPath, home), NODE, '-e', outer, nested,
       writeCanary, socketPath, canary, String(address.port),
@@ -479,7 +504,7 @@ export async function runSandboxPreflight(root: string, socketPath: string, home
       })();
       try { return await Promise.race([collect, deadline]); }
       finally { clearTimeout(timer!); }
-    }, preflightReceipt).finally(() => {
+    }, preflightReceipt, journal, journalIndex).finally(() => {
       if (preflightReceipt.cleanup === 'not_quiescent' || preflightReceipt.cleanup === 'unobserved') preserveCanaries = true;
     });
     const observed: unknown = JSON.parse(stdout);
@@ -514,6 +539,7 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   if (options?.authorization !== 'R66_SYNTHETIC_ONLY') throw new Error('OPT_IN_REQUIRED');
   if (process.platform !== 'darwin') throw new Error('MACOS_REQUIRED');
   const { root, bridgeSha256 } = options;
+  if (!options.journal || options.journal.root !== root || (options.receipt && options.journal.runId !== options.receipt.runId)) throw new ProbeFailure('preflight','preflight_failed',null,0);
   const fixture = FixtureSchema.safeParse(options.fixture);
   if (!fixture.success) throw new Error('INVALID_SYNTHETIC_FIXTURE');
   const parsed = ReadIpcClientConfigSchema.safeParse(options.ipcConfig);
@@ -554,13 +580,13 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
     throw new Error('INVALID_ISOLATED_ROOT');
   }
   const entries = await readdir(root);
-  if (entries.length !== 2 || !entries.includes('bridge.mjs') || !entries.includes(path.basename(socketPath))) {
+  if (entries.length !== 3 || !entries.includes('probe-recovery.json') || !entries.includes('bridge.mjs') || !entries.includes(path.basename(socketPath))) {
     throw new Error('REUSED_ISOLATED_ROOT');
   }
   const socketStat = await lstat(socketPath);
   if (!socketStat.isSocket() || socketStat.uid !== process.getuid?.()) throw new Error('INVALID_SYNTHETIC_SOCKET');
   try {
-    await runSandboxPreflight(root, socketPath, home);
+    await runSandboxPreflight(root, socketPath, home, options.journal);
     if (options.receipt) { options.receipt.sandbox = 'passed'; options.receipt.lastCompletedStage = 'preflight'; }
   } catch (error) {
     if (options.receipt) options.receipt.sandbox = error instanceof ProbeFailure && error.code === 'not_quiescent' ? 'not_quiescent' : 'failed';
@@ -583,6 +609,7 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   ].join('\n');
   await writeFile(path.join(codexHome, 'config.toml'), config, { mode: 0o600, flag: 'wx' });
   const profile = buildSandboxProfile(root, socketPath, home);
+  const journalIndex = options.journal.intent('app_server');
   const child = spawn('/usr/bin/sandbox-exec', ['-p', profile, CODEX_BINARY, 'app-server'], {
     cwd, env: {
       HOME: isolatedHome, CODEX_HOME: codexHome, TMPDIR: tmp + '/',
@@ -592,5 +619,5 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   });
   // On any setup or probe failure, retain the synthetic root and its known
   // codex-home/work/home/tmp entries for the caller to inspect and dispose.
-  return runOwnedProbeProtocol(child, { serverName: SERVER, expectedCommand: bridgeCommand, expectedArgs: bridgeArgs, fixture: fixture.data, cwd, timeoutMs: 45_000, stageTimeoutMs: 15_000 }, options.receipt);
+  return runOwnedProbeProtocol(child, { serverName: SERVER, expectedCommand: bridgeCommand, expectedArgs: bridgeArgs, fixture: fixture.data, cwd, timeoutMs: 45_000, stageTimeoutMs: 15_000 }, options.receipt, options.journal, journalIndex);
 }
