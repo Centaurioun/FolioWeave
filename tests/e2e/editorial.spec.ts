@@ -481,11 +481,28 @@ test('keeps navigation, proof panes, filenames, and focus usable at required wid
 });
 
 test('announces upload errors and passes axe checks on empty and comparison states', async ({ page }) => {
-  const checkA11y = async () => {
+  test.setTimeout(60_000);
+  const checkA11y = async (contextLabel: string) => {
     await page.mouse.move(0, 0);
-    await page.waitForTimeout(200);
-    return new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
+    await page.waitForTimeout(150);
+    const results = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+      .analyze();
+    expect(results.violations, `${contextLabel}\n${JSON.stringify(results.violations, null, 2)}`).toEqual([]);
   };
+
+  const allSections: Array<{ label: string; pattern: RegExp }> = [
+    { label: '01 Kontrol Merkezi', pattern: /Kontrol Merkezi/ },
+    { label: '02 Dergi Arşivi', pattern: /Dergi Arşivi/ },
+    { label: '03 Tasarım DNA', pattern: /Tasarım DNA/ },
+    { label: '04 İçerik Kütüphanesi', pattern: /İçerik Kütüphanesi/ },
+    { label: '05 Sayı Planlayıcı', pattern: /Sayı Planlayıcı/ },
+    { label: '06 Mizanpaj Çalışma Alanı', pattern: /Mizanpaj Çalışma Alanı/ },
+    { label: '07 Kalite Kontrol', pattern: /Kalite Kontrol/ },
+    { label: '08 Dışa Aktarım', pattern: /Dışa Aktarım/ },
+    { label: '09 Ayarlar', pattern: /Ayarlar/ },
+  ];
+
   await page.goto('/');
   await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
   await page.getByLabel('Proje Çalışma Adı *').fill('G2 A11y Empty Project');
@@ -493,20 +510,52 @@ test('announces upload errors and passes axe checks on empty and comparison stat
   await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
   await expect(page.getByRole('heading', { name: 'G2 A11y Empty Project' })).toBeVisible();
   await page.getByRole('button', { name: 'Kapat' }).click();
-  let results = await checkA11y();
-  expect(results.violations, JSON.stringify(results.violations, null, 2)).toEqual([]);
+
+  for (const section of allSections) {
+    await openSection(page, section.pattern);
+    if (section.label === '07 Kalite Kontrol') {
+      await expect(page.getByText('Henüz DOCX yazması yok')).toBeVisible();
+      await expect(page.getByText(/Henüz gerçek IDML sayısı içe aktarılmadı/)).toBeVisible();
+      await expect(page.getByText('Tüm IDML paketleri hatasız doğrulandı.')).toHaveCount(0);
+    }
+    await checkA11y(`empty project :: ${section.label}`);
+  }
 
   await openSyntheticProject(page);
-  await openSection(page, /Mizanpaj Çalışma Alanı/);
-  await page.getByRole('button', { name: 'Yan Yana Karşılaştır' }).click();
-  results = await checkA11y();
-  expect(results.violations, JSON.stringify(results.violations, null, 2)).toEqual([]);
-
-  await openSection(page, /Sayı Planlayıcı/);
-  results = await checkA11y();
-  expect(results.violations, JSON.stringify(results.violations, null, 2)).toEqual([]);
+  for (const section of allSections) {
+    await openSection(page, section.pattern);
+    if (section.label === '06 Mizanpaj Çalışma Alanı') {
+      await page.getByRole('button', { name: 'Yan Yana Karşılaştır' }).click();
+    }
+    await checkA11y(`populated project :: ${section.label}`);
+  }
 
   await openSection(page, /Kontrol Merkezi/);
-  await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({ name: 'synthetic-invalid.idml', mimeType: 'application/octet-stream', buffer: Buffer.from('synthetic invalid archive') });
+  const uploadButton = page.getByRole('button', { name: /Gerçek Dosya Yükle/ });
+  await expect(uploadButton).toBeVisible();
+  await uploadButton.focus();
+  await expect(uploadButton).toBeFocused();
+  const enterChooserPromise = page.waitForEvent('filechooser');
+  await page.keyboard.press('Enter');
+  const enterChooser = await enterChooserPromise;
+  await enterChooser.setFiles({
+    name: 'synthetic-invalid.idml',
+    mimeType: 'application/octet-stream',
+    buffer: Buffer.from('synthetic invalid archive'),
+  });
   await expect(page.getByRole('alert')).toContainText('Dosya Reddedildi');
+  await expect(uploadButton).toHaveAttribute('aria-describedby', 'global-status-banner');
+
+  await openSection(page, /İçerik Kütüphanesi/);
+  const docxUploadButton = page.getByRole('button', { name: 'DOCX Yazması Yükle' });
+  await docxUploadButton.focus();
+  await expect(docxUploadButton).toBeFocused();
+  const spaceChooserPromise = page.waitForEvent('filechooser');
+  await page.keyboard.press('Space');
+  const spaceChooser = await spaceChooserPromise;
+  expect(spaceChooser.isMultiple()).toBe(false);
+
+  await page.setViewportSize({ width: 375, height: 900 });
+  const fileInputDisplay = await page.locator('input[type="file"]').first().evaluate((el) => getComputedStyle(el).display);
+  expect(fileInputDisplay).toBe('none');
 });
