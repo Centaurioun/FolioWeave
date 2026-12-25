@@ -107,7 +107,7 @@ export async function validateIssueCompositionOutput(
     const root = parser.parse(entry.buffer.toString('utf8'));
     const story = root.Story ?? root['idPkg:Story']?.Story;
     if (attr(story, 'Self') !== expected.storyId) throw new Error(`QC_OUTPUT_STORY_ID_MISMATCH:${expected.storyId}`);
-    assertSupportedChildren(story, ['ParagraphStyleRange'], expected.storyId);
+    assertSupportedChildren(story, ['ParagraphStyleRange', 'Properties', 'StoryPreference', 'InCopyExportOption'], expected.storyId);
     const ranges = list(story?.ParagraphStyleRange);
     if (ranges.length !== expected.paragraphs.length) throw new Error(`QC_PARAGRAPH_BOUNDARY_MISMATCH:${expected.storyId}`);
     const paragraphMarkCount = ranges.reduce((count: number, range: any) =>

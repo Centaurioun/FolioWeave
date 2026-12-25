@@ -158,3 +158,42 @@ test('independent QC verifies ordered character runs and paragraph terminators',
   const qc = await validateIssueCompositionOutput(source, composed.buffer, [{ storyId: 'u201', paragraphs }]);
   assert.equal(qc.status, 'passed');
 });
+
+test('QC accepts standard IDML Story metadata children preserved by composeIdmlStories while rejecting unlisted Story children', async () => {
+  const zip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('three-active-stories'));
+  const name = 'Stories/Story_batch_a.xml';
+  const xml = await zip.file(name)!.async('string');
+  const withMetadata = xml
+    .replace(
+      '<ParagraphStyleRange',
+      '<Properties><Label><KeyValuePair Key="author" Value="Editorial"/></Label></Properties><StoryPreference OpticalMarginAlignment="false" OpticalMarginSize="12" FrameType="TextFrameType"/><ParagraphStyleRange',
+    )
+    .replace(
+      '</Story>',
+      '<InCopyExportOption IncludeGraphicProxies="true" IncludeAllResources="false"/></Story>',
+    );
+  zip.file(name, withMetadata);
+  const source = await zip.generateAsync({ type: 'nodebuffer' });
+  const sourceCopy = Buffer.from(source);
+
+  const composed = await composeIdmlStories({ source, replacements: expected });
+  const outputZip = await JSZip.loadAsync(composed.buffer);
+  const composedXml = await outputZip.file(name)!.async('string');
+  assert.ok(composedXml.includes('<Properties><Label><KeyValuePair Key="author" Value="Editorial"/></Label></Properties>'));
+  assert.ok(composedXml.includes('<StoryPreference OpticalMarginAlignment="false" OpticalMarginSize="12" FrameType="TextFrameType"/>'));
+  assert.ok(composedXml.includes('<InCopyExportOption IncludeGraphicProxies="true" IncludeAllResources="false"/>'));
+
+  const qc = await validateIssueCompositionOutput(source, composed.buffer, expected);
+  assert.equal(qc.status, 'passed');
+  assert.equal(qc.nativeLayoutVerified, false);
+  assert.equal(qc.sourceBytesPreserved, true);
+  assert.deepEqual(source, sourceCopy);
+
+  // Unlisted direct Story child (e.g. Table) must still be rejected.
+  outputZip.file(name, composedXml.replace('</Story>', '<Table><Cell><Content>unlisted</Content></Cell></Table></Story>'));
+  await assert.rejects(
+    validateIssueCompositionOutput(source, await outputZip.generateAsync({ type: 'nodebuffer' }), expected),
+    /QC_UNSUPPORTED_STORY_STRUCTURE:batch_a:Table/,
+  );
+});
+
