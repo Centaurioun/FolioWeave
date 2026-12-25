@@ -19,6 +19,12 @@ export function consumeProbeJournal(journal: ProbeJournal, root: string, runId: 
 
 import { z } from 'zod';
 import { ProbeStageSchema, ProbeCodeSchema } from './r66-codex-probe-diagnostics.ts';
+const R68ContractDiagnosticSchema = z.object({
+  classification:z.enum(['INVALID_PROTOCOL_SHAPE','VALID_PROTOCOL_POLICY_DENIED','VALID_PROTOCOL_POLICY_ALLOWED']),
+  field:z.enum(['status','serverName','installationId','environmentId','none','unknown','envelope']),
+  reason:z.enum(['none','missing','type','nullability','enum','length','policy_state','unexpected_field','invalid_envelope']),
+  unknownFieldCount:z.number().int().min(0).max(32),
+}).strict();
 
 // Literal method names from the pinned Codex 0.180.0-alpha.5.1 generated
 // ServerNotification and ServerRequest unions. Never append peer values.
@@ -137,6 +143,7 @@ export const R67DiagnosticSchema = z.object({
   encodedBytes: z.number().int().min(0).max(1024 * 1024),
   correlation: z.enum(['none','matched','mismatched','unusable']),
   requestId: z.number().int().min(1).max(9).nullable(),
+  contract: R68ContractDiagnosticSchema.optional(),
 }).strict();
 export type R67Diagnostic = z.infer<typeof R67DiagnosticSchema>;
 export type R67DiagnosticMethod = z.infer<typeof R67DiagnosticMethodSchema>;
