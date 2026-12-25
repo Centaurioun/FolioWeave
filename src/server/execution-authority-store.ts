@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { COORDINATED_HOST_LOCK_PATH, validateDispatchHostBinding, validateRecoveryProof, validateLockRelease,
   preIntentBindingDigest, type PreIntentBinding, type TrustedPreIntentVerifier,
@@ -544,4 +544,220 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
     },
     close() { if (!closed) { db.close(); closed = true; } }
   };
+}
+
+const NON_QUIESCENT_RUN_STATES = ['reserved', 'retiring', 'dispatching', 'unknown'] as const;
+
+function assertCanonicalAbsolutePath(value: string): string {
+  if (typeof value !== 'string' || !isAbsolute(value) || resolve(value) !== value) {
+    fail('INVALID_OPTIONS');
+  }
+  return value;
+}
+
+function assertIntegrityAndQuiescence(db: DatabaseSync): void {
+  const integrityRows = db.prepare('PRAGMA integrity_check').all() as Row[];
+  if (integrityRows.length !== 1 || integrityRows[0]?.integrity_check !== 'ok') {
+    fail('INTEGRITY_CHECK_FAILED');
+  }
+  const idRow = db.prepare('SELECT * FROM identity WHERE singleton=1').get() as Row | undefined;
+  if (!idRow || idRow.version !== 4 || typeof idRow.generation !== 'string') {
+    fail('IDENTITY_MISMATCH');
+  }
+  const activeRun = db.prepare(
+    `SELECT run_id, state FROM runs WHERE state IN (${NON_QUIESCENT_RUN_STATES.map(() => '?').join(',')}) LIMIT 1`,
+  ).get(...NON_QUIESCENT_RUN_STATES) as Row | undefined;
+  if (activeRun) {
+    throw new Error(
+      `EXECUTION_AUTHORITY_NOT_QUIESCENT: run ${String(activeRun.run_id)} is in non-terminal state '${String(activeRun.state)}'`,
+    );
+  }
+  const activeReservation = db.prepare(
+    `SELECT reservation_id, state, host_slot FROM reservations WHERE host_slot IS NOT NULL OR state IN (${NON_QUIESCENT_RUN_STATES.map(() => '?').join(',')}) LIMIT 1`,
+  ).get(...NON_QUIESCENT_RUN_STATES) as Row | undefined;
+  if (activeReservation) {
+    throw new Error(
+      `EXECUTION_AUTHORITY_NOT_QUIESCENT: reservation ${String(activeReservation.reservation_id)} is still active (state='${String(activeReservation.state)}')`,
+    );
+  }
+  const incompleteReceipt = db.prepare(
+    'SELECT reservation_id FROM recovery_receipts WHERE release_json IS NULL LIMIT 1',
+  ).get() as Row | undefined;
+  if (incompleteReceipt) {
+    throw new Error(
+      `EXECUTION_AUTHORITY_NOT_QUIESCENT: recovery receipt for reservation ${String(incompleteReceipt.reservation_id)} is incomplete`,
+    );
+  }
+}
+
+function openVerifiedAuthorityDbForOfflineInspection(sourceRoot: string): { db: DatabaseSync; dbPath: string } {
+  const root = assertCanonicalAbsolutePath(sourceRoot);
+  if (!existsSync(root)) fail('NOT_INITIALIZED');
+  const rootStat = privateDirectory(root);
+  const dbPath = join(root, 'execution-authority-v1.sqlite');
+  if (!existsSync(dbPath)) fail('NOT_INITIALIZED');
+  const dbStat = privateDatabase(dbPath);
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;');
+    const row = db.prepare('SELECT * FROM identity WHERE singleton=1').get() as Row | undefined;
+    if (!row || row.version !== 4 || row.root !== root ||
+        row.root_dev !== String(rootStat.dev) || row.root_ino !== String(rootStat.ino) ||
+        row.db_dev !== String(dbStat.dev) || row.db_ino !== String(dbStat.ino) ||
+        typeof row.generation !== 'string') {
+      fail('IDENTITY_MISMATCH');
+    }
+    const mode = db.prepare('PRAGMA journal_mode').get() as Row | undefined;
+    if (!mode || mode.journal_mode !== 'wal') fail('JOURNAL_MODE');
+    assertIntegrityAndQuiescence(db);
+    return { db, dbPath };
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+/**
+ * Verifies offline that execution-authority-v1 passes integrity checks and has no
+ * non-quiescent runs, active host reservations, or incomplete recovery receipts.
+ */
+export function assertExecutionAuthorityQuiescentForBackup(sourceRoot: string): void {
+  const { db } = openVerifiedAuthorityDbForOfflineInspection(sourceRoot);
+  db.close();
+}
+
+/**
+ * Produces a self-contained SQLite snapshot via VACUUM INTO so WAL frames are
+ * committed into a single verified file without copying WAL/SHM sidecars.
+ */
+export function snapshotExecutionAuthorityForBackup(sourceRoot: string, destinationDbPath: string): void {
+  const dest = assertCanonicalAbsolutePath(destinationDbPath);
+  if (existsSync(dest)) {
+    throw new Error('EXECUTION_AUTHORITY_SNAPSHOT_DESTINATION_EXISTS');
+  }
+  const { db } = openVerifiedAuthorityDbForOfflineInspection(sourceRoot);
+  try {
+    const escaped = dest.replace(/'/g, "''");
+    db.exec(`VACUUM INTO '${escaped}'`);
+  } finally {
+    db.close();
+  }
+  chmodSync(dest, 0o600);
+}
+
+/**
+ * Validates a staged execution-authority SQLite file before atomic restore publish.
+ */
+export function validateStagedExecutionAuthority(dbPath: string): void {
+  const target = assertCanonicalAbsolutePath(dbPath);
+  privateDatabase(target);
+  const db = new DatabaseSync(target);
+  try {
+    db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;');
+    assertIntegrityAndQuiescence(db);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Restore-only offline helper: after staging publishes to the target dataRoot under
+ * the exclusive data lease, verifies integrity, re-binds the singleton identity row
+ * to the restored directory and database inodes with a fresh generation, and retires
+ * any remaining non-terminal authorizations while preserving immutable audit and
+ * retirement rows.
+ */
+export function rebindRestoredExecutionAuthority(authorityRoot: string, nowFn: () => number = Date.now): void {
+  const root = assertCanonicalAbsolutePath(authorityRoot);
+  const rootStat = privateDirectory(root);
+  const dbPath = join(root, 'execution-authority-v1.sqlite');
+  const dbStat = privateDatabase(dbPath);
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;');
+    assertIntegrityAndQuiescence(db);
+    db.exec('PRAGMA journal_mode=WAL;');
+    const mode = db.prepare('PRAGMA journal_mode').get() as Row | undefined;
+    if (!mode || mode.journal_mode !== 'wal') fail('JOURNAL_MODE');
+    if ((db.prepare('PRAGMA synchronous').get() as Row | undefined)?.synchronous !== 2) fail('SYNC_MODE');
+
+    const freshGeneration = randomUUID();
+    const at = timestamp(nowFn());
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare(
+        'UPDATE identity SET root=?, root_dev=?, root_ino=?, db_dev=?, db_ino=?, generation=? WHERE singleton=1',
+      ).run(root, String(rootStat.dev), String(rootStat.ino), String(dbStat.dev), String(dbStat.ino), freshGeneration);
+
+      // Retire any remaining pre-restore approved/queued runs so no pre-restore
+      // authorization can be replayed after restore.
+      const pendingRuns = db.prepare(
+        "SELECT * FROM runs WHERE state IN ('approved', 'queued')",
+      ).all() as Row[];
+      for (const runRow of pendingRuns) {
+        const runId = String(runRow.run_id);
+        const actorId = String(runRow.actor_id);
+        const queuedAdmission = db.prepare(
+          "SELECT * FROM admissions WHERE run_id=? AND state='queued' ORDER BY rowid DESC LIMIT 1",
+        ).get(runId) as Row | undefined;
+        const approvalRow = queuedAdmission
+          ? (db.prepare('SELECT * FROM approvals WHERE approval_id=?').get(queuedAdmission.approval_id) as Row | undefined)
+          : (db.prepare('SELECT * FROM approvals WHERE run_id=? AND used=0 ORDER BY rowid DESC LIMIT 1').get(runId) as Row | undefined);
+        if (approvalRow) {
+          const record = {
+            generation: freshGeneration,
+            runId,
+            actorId,
+            approvalId: approvalRow.approval_id,
+            predecessorRetirementDigest: approvalRow.retirement_digest,
+            reason: 'restore-fenced',
+            admissionId: queuedAdmission?.admission_id ?? null,
+            reservationId: null,
+            scopeDigest: runRow.scope_digest,
+            at,
+            nonce: randomUUID(),
+          };
+          const recordJson = canonical(record);
+          const retirementDigest = sha(recordJson);
+          db.prepare('INSERT INTO retirements VALUES(?,?,?,?,?,?)').run(
+            retirementDigest,
+            runId,
+            approvalRow.approval_id,
+            queuedAdmission?.admission_id ?? null,
+            null,
+            recordJson,
+          );
+          if (queuedAdmission) {
+            db.prepare("UPDATE admissions SET state='retired' WHERE admission_id=?").run(queuedAdmission.admission_id);
+          }
+          db.prepare('UPDATE approvals SET used=1 WHERE approval_id=?').run(approvalRow.approval_id);
+          db.prepare("UPDATE runs SET state='retired', retirement_digest=? WHERE run_id=?").run(retirementDigest, runId);
+          db.prepare('INSERT INTO audit(at,event,run_id,detail) VALUES(?,?,?,?)').run(
+            at,
+            'retired',
+            runId,
+            canonical({
+              approvalId: approvalRow.approval_id,
+              admissionId: queuedAdmission?.admission_id ?? null,
+              reservationId: null,
+              retirementDigest,
+              actorId,
+              reason: 'restore-fenced',
+            }),
+          );
+        }
+      }
+      db.prepare('UPDATE approvals SET used=1 WHERE used=0').run();
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore rollback error */ }
+      throw error;
+    }
+  } finally {
+    db.close();
+  }
+  chmodSync(dbPath, 0o600);
+  // Confirm the restored authority opens cleanly under normal runtime identity verification.
+  const verified = openExecutionAuthority({ dataRoot: root, now: nowFn });
+  verified.close();
 }

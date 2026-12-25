@@ -19,19 +19,36 @@ The running server holds an exclusive process-level lease for its configured dat
 
 ## Durable-store policy
 
+Application backups use manifest `schemaVersion: 2`. Legacy `schemaVersion: 1` bundles omit `execution-authority-v1` and `approval-claims-v1` and are rejected fail-closed on restore until migrated or recreated with a `schemaVersion: 2` backup.
+
 | Store | Backup behavior | Reason / restore handling |
 | --- | --- | --- |
 | `projects-v1` | Included and validated | Workspace metadata and immutable source blobs; project references and source hashes are checked. |
 | `artifacts-v1` | Included and validated | Artifact manifest and source, derivative and report objects; content hashes and job/project references are checked. Materialization inode/path references are removed because the copies are excluded and can be regenerated. |
 | `native-jobs-v1` | Included and recovered without replay | Snapshot, hash-chained journal and recovery-tail sidecars preserve audit/reconciliation evidence. No native operation is replayed. Queued work becomes failed with a restore-required reason; running/unknown outcomes require reconciliation. A writer lock makes backup refuse. |
-| Approval records | Excluded; reauthorization required | Persisted grants must not reactivate after restore. A private restore marker selects a new empty approval file on every restart and overrides `FOLIOWEAVE_APPROVAL_STORE_PATH` while the marker remains. The external file is not read, copied, or modified. |
+| `execution-authority-v1` | Included as clean SQLite snapshot; re-bound without replay | Backed up via `VACUUM INTO` so committed WAL state is captured in a single verified SQLite file without WAL/SHM sidecars. Backup refuses if any run is in a non-terminal active state (`reserved`, `retiring`, `dispatching`, `unknown`), if any host reservation or `recovery_receipts` row is incomplete, if `recovery-receipts/` contains `.in-progress` or unmatched `.prepared` receipts, or if a `DurableRecoveryStore` barrier is active. On restore, `PRAGMA integrity_check` is verified before publish; after atomic publish under the exclusive data lease, the restore-only helper re-binds the singleton `identity` row (`root`, `root_dev`, `root_ino`, `db_dev`, `db_ino`) with a fresh `generation`, retires any remaining `approved`/`queued` authorizations, and preserves immutable `audit` and `retirements` rows. |
+| `approval-claims-v1` | Included as verified audit history | Hash-chained `approval-claims.journal` and recovery tails preserve admission/reconciliation audit history. Backup refuses if `claims.writer-lock` exists, if the journal has an uncommitted torn tail, or if any claim is in an active non-terminal state (`claim_pending`, `approval_consumed`, `job_admitted`, `dispatched`, `unknown_outcome`, `reconciliation_required`). |
+| `native-approval-hmac.key` | Excluded; rotate and reauthorize (`excluded-rotate-and-reauthorize`) | Signing key material is never copied into backups. A non-reversible SHA-256 fingerprint is recorded in the manifest and copied to `application-restore-state-v1.json` so startup fencing blocks accidental reuse of the pre-restore key. |
+| Approval records | Excluded; reauthorization required | Persisted grants must not reactivate after restore. While `application-restore-state-v1.json` remains present, the server overrides `FOLIOWEAVE_APPROVAL_STORE_PATH` and uses a single isolated `approval-records-restored-<approvalStoreId>.json` file inside the restored `dataRoot`, reusing that same isolated file across restarts until an operator clears the marker. The external file is not read, copied, or modified. |
 | Native discovery/session journal | Excluded; recreate empty | Credentials and one-use session state are not portable recovery state. |
 | `native-materializations` | Excluded; regenerate | Derived copies are rebuildable from included source/artifact evidence. |
 | `native-worker` locks | Excluded as ephemeral | Runtime locks must not be carried into a new process. |
 | Configured stores outside `dataRoot` | Excluded | The bundle does not follow arbitrary path configuration or copy external files. |
-| Unclassified data-root entries | Excluded | Only the three explicit store roots above are copied. Existing application data remains untouched. |
+| Unclassified data-root entries | Excluded | Only the explicit authoritative stores above are copied. Existing application data remains untouched. |
 
-After restore, review interrupted jobs and reauthorize any action through the normal approval flow. The restore marker intentionally remains until an operator has reviewed the authorization boundary. The marker is schema-validated; malformed or unsafe markers fail closed rather than falling back to an old configured approval file.
+### Post-restore fencing and key rotation
+
+After `restore-application` publishes a new `dataRoot`, it writes a private `0600` marker at `<dataRoot>/application-restore-state-v1.json` (`schemaVersion: 2`). While this marker is active:
+
+1. **Approval store isolation**: `resolveApprovalStorePath` ignores `FOLIOWEAVE_APPROVAL_STORE_PATH` and consistently resolves to `<dataRoot>/approval-records-restored-<approvalStoreId>.json` across restarts.
+2. **External authority and key fencing**: Server startup refuses external `executionAuthorityRoot` paths outside `<dataRoot>/execution-authority-v1`, refuses external `FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE` paths outside `<dataRoot>/native-approval-hmac.key`, refuses ambient `FOLIOWEAVE_APPROVAL_HMAC_KEY` environment overrides, and refuses any key whose fingerprint matches the pre-restore `native-approval-hmac.key`.
+3. **Fail-closed marker validation**: Malformed, tampered, symlinked, or non-`0600` markers fail closed rather than falling back to external paths.
+
+To resume normal operation after restore:
+1. Unset any inherited `FOLIOWEAVE_APPROVAL_HMAC_KEY` and `FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE` environment variables pointing to pre-restore keys.
+2. Provision a fresh signing key inside the restored `dataRoot` with `FOLIOWEAVE_DATA_DIR="/new/private/folio-data" npm run native:approval-key:init` (or `tsx tools/native-inspector/init-native-approval-key.ts`).
+3. Start the server against the restored `dataRoot`, review interrupted jobs and execution-authority audit history, and reauthorize any needed actions through the normal approval flow.
+4. Only after verifying key rotation and the authorization boundary, remove `<dataRoot>/application-restore-state-v1.json` if you intend to return to custom external store configuration.
 
 ## Encryption decision and operational limits
 

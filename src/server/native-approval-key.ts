@@ -5,6 +5,12 @@ import path from 'node:path';
 import os from 'node:os';
 
 const KEY_BYTES = 32;
+const FENCED_KEY_FINGERPRINT_DOMAIN = 'FolioWeave/fenced-approval-key-v1\0';
+
+/** Computes a non-reversible, domain-separated SHA-256 fingerprint for restore-time key fencing. */
+export function computeApprovalKeyFingerprint(key: string): string {
+  return crypto.createHash('sha256').update(FENCED_KEY_FINGERPRINT_DOMAIN, 'utf8').update(key, 'utf8').digest('hex');
+}
 
 type ApprovalPathOwnerKind = 'ancestor-directory' | 'private-directory' | 'key-file';
 

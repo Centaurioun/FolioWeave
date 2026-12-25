@@ -8,7 +8,16 @@ import { z } from 'zod';
 import { ProjectRepository } from './repository.ts';
 import { LocalArtifactStore } from './artifact-store.ts';
 import { NativeJobStore } from './native-job-store.ts';
+import { ApprovalClaimJournal } from './approval-claim-journal.ts';
+import {
+  assertExecutionAuthorityQuiescentForBackup,
+  rebindRestoredExecutionAuthority,
+  snapshotExecutionAuthorityForBackup,
+  validateStagedExecutionAuthority,
+} from './execution-authority-store.ts';
+import { computeApprovalKeyFingerprint } from './native-approval-key.ts';
 import { NativeArtifactMetadataSchema, type NativeArtifactMetadata } from '../../packages/contracts/src/index.ts';
+import { DurableRecoveryStore, type DurableJobRecord } from '../../packages/native-bridge/src/recovery-engine.ts';
 
 const BACKUP_MANIFEST = 'backup-manifest-v1.json';
 const WORKSPACE = 'workspace-v1.json';
@@ -23,10 +32,17 @@ const APPLICATION_MANIFEST = 'application-backup-manifest-v1.json';
 const APPLICATION_FORMAT = 'folioweave-application-backup-v1';
 const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
 const APP_STORE_ROOTS = ['projects-v1', 'artifacts-v1', 'native-jobs-v1'] as const;
+const OPTIONAL_APP_STORE_ROOTS = ['execution-authority-v1', 'approval-claims-v1'] as const;
+const ALL_APP_STORE_ROOTS = [...APP_STORE_ROOTS, ...OPTIONAL_APP_STORE_ROOTS] as const;
+const TERMINAL_CLAIM_STATES = new Set(['reconciled_completed', 'reconciled_aborted', 'rejected_before_consume']);
+const TERMINAL_DURABLE_RECOVERY_STATES = new Set(['COMPLETED', 'RECONCILED', 'FAILED']);
 export const APP_DISPOSITIONS = [
   { id: 'projects', disposition: 'included-and-validated' },
   { id: 'artifacts', disposition: 'included-and-validated' },
   { id: 'native-jobs', disposition: 'included-recovered-no-replay' },
+  { id: 'execution-authority-v1', disposition: 'included-audit-rebound-no-replay' },
+  { id: 'approval-claims-v1', disposition: 'included-audit-no-replay' },
+  { id: 'native-approval-hmac.key', disposition: 'excluded-rotate-and-reauthorize' },
   { id: 'native-job-writer-lock', disposition: 'refuse-if-present' },
   { id: 'approvals', disposition: 'excluded-reauthorize' },
   { id: 'native-discovery', disposition: 'excluded-recreate-empty' },
@@ -55,13 +71,14 @@ export const BackupManifestSchema = z.object({
   files: z.array(BackupFileSchema).min(1).max(DEFAULT_MAX_FILES),
 }).strict();
 export const ApplicationManifestSchema = z.object({
-  schemaVersion: z.literal(1),
+  schemaVersion: z.literal(2),
   format: z.literal(APPLICATION_FORMAT),
   backupId: z.string().uuid(),
   createdAt: z.string().datetime(),
   fileCount: z.number().int().positive().max(DEFAULT_MAX_FILES),
   totalBytes: z.number().int().nonnegative().max(DEFAULT_MAX_BYTES),
   stores: z.array(z.object({ id: z.string().min(1).max(64), disposition: z.string().min(1).max(64) }).strict()).length(APP_DISPOSITIONS.length),
+  fencedApprovalKeyFingerprints: z.array(z.string().regex(HASH)).max(4).optional(),
   files: z.array(BackupFileSchema).min(1).max(DEFAULT_MAX_FILES),
 }).strict();
 
@@ -416,7 +433,7 @@ export async function restoreLocalBackup(backupRoot: string, destination: string
   finally { await lease.release(); }
 }
 
-/** Creates a cold, application-wide snapshot of the three authoritative data stores. */
+/** Creates a cold, application-wide snapshot of all authoritative data stores. */
 export async function createApplicationBackup(dataRoot: string, destination: string, options: LocalBackupOptions = {}): Promise<LocalBackupResult> {
   const maxBytes = checkedLimit(options.maxBytes ?? DEFAULT_MAX_BYTES, DEFAULT_MAX_BYTES, 'maxBytes');
   const maxFiles = checkedLimit(options.maxFiles ?? DEFAULT_MAX_FILES, DEFAULT_MAX_FILES, 'maxFiles');
@@ -428,6 +445,25 @@ export async function createApplicationBackup(dataRoot: string, destination: str
   if (await exists(target)) throw new Error('Application backup destination already exists');
   const lease = await acquireLocalDataLease(source);
   try {
+    // Quiescence checks across coordinated recovery barriers, execution-authority-v1,
+    // recovery-receipts/, and approval-claims-v1 before reserving destination.
+    await assertNoDurableRecoveryBarriers(source);
+    const authoritySource = join(source, 'execution-authority-v1');
+    const hasExecutionAuthority = await exists(authoritySource);
+    if (hasExecutionAuthority) {
+      await requirePrivateDirectory(authoritySource, 'execution-authority-v1 store');
+      await assertNoDurableRecoveryBarriers(authoritySource);
+      await assertRecoveryReceiptsQuiescent(join(authoritySource, 'recovery-receipts'));
+      assertExecutionAuthorityQuiescentForBackup(authoritySource);
+    }
+    const claimSource = join(source, 'approval-claims-v1');
+    const hasApprovalClaims = await exists(claimSource);
+    if (hasApprovalClaims) {
+      await requirePrivateDirectory(claimSource, 'approval-claims-v1 store');
+      await assertApprovalClaimsQuiescent(claimSource, maxBytes);
+    }
+    const fencedApprovalKeyFingerprints = await collectFencedApprovalKeyFingerprints(source);
+
     await mkdir(target, { mode: 0o700 });
     await chmod(target, 0o700);
     const payload = join(target, 'payload');
@@ -439,20 +475,34 @@ export async function createApplicationBackup(dataRoot: string, destination: str
       await requirePrivateDirectory(from, `${storeRoot} store`);
       await collectApplicationStore(from, to, storeRoot, files, maxBytes, maxFiles);
     }
+    if (hasExecutionAuthority) {
+      const authorityDest = join(payload, 'execution-authority-v1');
+      await mkdir(authorityDest, { mode: 0o700 });
+      const snapshotDbPath = join(authorityDest, 'execution-authority-v1.sqlite');
+      snapshotExecutionAuthorityForBackup(authoritySource, snapshotDbPath);
+      const dbBytes = await readPrivateFile(snapshotDbPath, maxBytes, 'execution-authority-v1/execution-authority-v1.sqlite');
+      files.push({ path: 'execution-authority-v1/execution-authority-v1.sqlite', bytes: dbBytes, sha256: digest(dbBytes) });
+    }
+    if (hasApprovalClaims) {
+      const claimsDest = join(payload, 'approval-claims-v1');
+      await collectApplicationStore(claimSource, claimsDest, 'approval-claims-v1', files, maxBytes, maxFiles);
+    }
     if (files.length === 0) throw new Error('Application backup has no durable payload');
     const totalBytes = files.reduce((sum, file) => sum + file.bytes.length, 0);
     if (totalBytes > maxBytes || files.length > maxFiles) throw new Error('Application backup exceeds configured file or byte limit');
-    await normalizeAndValidateApplicationPayload(payload);
+    await normalizeAndValidateApplicationPayload(payload, maxBytes);
     // Re-read normalized payload bytes for the authoritative bundle hashes.
     const normalizedFiles = await enumerateApplicationPayload(payload, maxBytes, maxFiles);
     const normalizedBytes = normalizedFiles.reduce((sum, file) => sum + file.bytes.length, 0);
     if (normalizedBytes > maxBytes) throw new Error('Application backup exceeds configured byte limit');
     await syncTreeDirectories(payload);
     const manifest = ApplicationManifestSchema.parse({
-      schemaVersion: 1, format: APPLICATION_FORMAT, backupId: randomUUID(),
+      schemaVersion: 2, format: APPLICATION_FORMAT, backupId: randomUUID(),
       createdAt: (options.now ?? (() => new Date()))().toISOString(),
       fileCount: normalizedFiles.length, totalBytes: normalizedBytes,
-      stores: APP_DISPOSITIONS, files: normalizedFiles.map(({ path, bytes, sha256 }) => ({ path, sha256, sizeBytes: bytes.length })),
+      stores: APP_DISPOSITIONS,
+      ...(fencedApprovalKeyFingerprints.length > 0 ? { fencedApprovalKeyFingerprints } : {}),
+      files: normalizedFiles.map(({ path, bytes, sha256 }) => ({ path, sha256, sizeBytes: bytes.length })),
     });
     await writePrivateFile(join(target, APPLICATION_MANIFEST), Buffer.from(JSON.stringify(manifest)));
     await syncDirectory(target);
@@ -472,8 +522,14 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
   if (await exists(target)) throw new Error('Restore destination already exists');
   const manifestPath = join(backup, APPLICATION_MANIFEST);
   const manifestBytes = await readPrivateFile(manifestPath, MAX_MANIFEST_BYTES, 'application backup manifest');
+  let rawManifest: unknown;
+  try { rawManifest = JSON.parse(manifestBytes.toString('utf8')); }
+  catch { throw new Error('Application backup manifest is invalid or incomplete'); }
+  if (rawManifest && typeof rawManifest === 'object' && !Array.isArray(rawManifest) && (rawManifest as Record<string, unknown>).schemaVersion === 1) {
+    throw new Error('Legacy application backup manifest (schemaVersion 1) is unsupported because it omits execution-authority-v1 and approval-claims-v1; create a schemaVersion 2 backup or migrate explicitly');
+  }
   let manifest: z.infer<typeof ApplicationManifestSchema>;
-  try { manifest = ApplicationManifestSchema.parse(JSON.parse(manifestBytes.toString('utf8'))); }
+  try { manifest = ApplicationManifestSchema.parse(rawManifest); }
   catch { throw new Error('Application backup manifest is invalid or incomplete'); }
   const rootEntries = (await readdir(backup)).sort();
   if (rootEntries.join('\0') !== [APPLICATION_MANIFEST, 'payload'].sort().join('\0')) {
@@ -496,10 +552,12 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
   const payload = join(backup, 'payload');
   await requirePrivateDirectory(payload, 'application backup payload');
   const payloadRoots = (await readdir(payload)).sort();
-  if (payloadRoots.join('\0') !== [...APP_STORE_ROOTS].sort().join('\0')) {
+  const hasMissingMandatory = APP_STORE_ROOTS.some(root => !payloadRoots.includes(root));
+  const hasUnexpectedRoot = payloadRoots.some(root => !ALL_APP_STORE_ROOTS.includes(root as typeof ALL_APP_STORE_ROOTS[number]));
+  if (hasMissingMandatory || hasUnexpectedRoot) {
     throw new Error('Application backup payload has missing or unexpected store roots');
   }
-  for (const storeRoot of APP_STORE_ROOTS) await requirePrivateDirectory(join(payload, storeRoot), `${storeRoot} backup store`);
+  for (const storeRoot of payloadRoots) await requirePrivateDirectory(join(payload, storeRoot), `${storeRoot} backup store`);
   const actualFiles = await enumerateApplicationPayload(payload, maxBytes, maxFiles);
   if (actualFiles.length !== manifest.files.length || actualFiles.some(file => !seen.has(file.path))) {
     throw new Error('Application backup payload is incomplete or contains unmanifested files');
@@ -511,28 +569,43 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
       throw new Error(`Application backup payload integrity check failed: ${file.path}`);
     }
   }
+  const hasExecutionAuthority = payloadRoots.includes('execution-authority-v1');
+  if (hasExecutionAuthority && !seen.has('execution-authority-v1/execution-authority-v1.sqlite')) {
+    throw new Error('Application backup payload is missing execution-authority-v1/execution-authority-v1.sqlite');
+  }
   const lease = await acquireLocalDataLease(target);
   const staged = join(parent, `.${basename(target)}.restore-${randomUUID()}`);
   try {
     await mkdir(staged, { mode: 0o700 });
-    for (const storeRoot of APP_STORE_ROOTS) await mkdir(join(staged, storeRoot), { mode: 0o700 });
+    for (const storeRoot of payloadRoots) await mkdir(join(staged, storeRoot), { mode: 0o700 });
     for (const file of actualFiles) {
       const destinationPath = join(staged, ...file.path.split('/'));
       await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });
       await writePrivateFile(destinationPath, file.bytes);
     }
-    await normalizeAndValidateApplicationPayload(staged);
+    await normalizeAndValidateApplicationPayload(staged, maxBytes);
+    if (hasExecutionAuthority) {
+      await mkdir(join(staged, 'execution-authority-v1', 'recovery-receipts'), { mode: 0o700 });
+    }
     await writePrivateFile(join(staged, APPLICATION_RESTORE_STATE), Buffer.from(JSON.stringify({
-      schemaVersion: 1,
+      schemaVersion: 2,
       format: 'folioweave-restore-state-v1',
       approvalStoreId: randomUUID(),
       authorizationResetRequired: true,
+      fencedExternalExecutionAuthority: true,
+      fencedExternalApprovalKey: true,
+      fencedApprovalKeyFingerprints: manifest.fencedApprovalKeyFingerprints ?? [],
     })));
     await syncTreeDirectories(staged);
     const reservation = await reserveNewDirectory(target);
     try { await rename(staged, target); }
     catch (error) { await removeOwnedEmptyDirectory(target, reservation).catch(() => undefined); throw error; }
     await chmod(target, 0o700);
+    if (hasExecutionAuthority) {
+      const nowFn = options.now ? () => options.now!().getTime() : Date.now;
+      rebindRestoredExecutionAuthority(join(target, 'execution-authority-v1'), nowFn);
+      await syncTreeDirectories(join(target, 'execution-authority-v1'));
+    }
     await syncDirectory(parent);
     return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes, manifestPath };
   } catch (error) {
@@ -590,7 +663,93 @@ async function enumerateApplicationPayload(payload: string, maxBytes: number, ma
   return result;
 }
 
-async function normalizeAndValidateApplicationPayload(payload: string): Promise<void> {
+async function assertNoDurableRecoveryBarriers(rootDir: string): Promise<void> {
+  const recoveryStore = new DurableRecoveryStore(rootDir);
+  const recoveryDir = recoveryStore.storeDirectory;
+  if (!(await exists(recoveryDir))) return;
+  const dirStat = await lstat(recoveryDir);
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink() || !ownedByCurrentUser(dirStat.uid)) {
+    throw new Error(`Unsafe DurableRecoveryStore directory at ${recoveryDir}`);
+  }
+  const activeBarrier = await recoveryStore.getActiveBarrier();
+  if (activeBarrier) {
+    throw new Error(
+      `Backup refused: active DurableRecoveryStore barrier for job ${activeBarrier.jobId} (state=${activeBarrier.state}); reconcile before backup`,
+    );
+  }
+  for (const name of (await readdir(recoveryDir)).sort()) {
+    if (!name.startsWith('job-') || !name.endsWith('.json')) continue;
+    const recordPath = join(recoveryDir, name);
+    const bytes = await readPrivateFile(recordPath, MAX_MANIFEST_BYTES, `recovery record ${name}`);
+    let record: DurableJobRecord;
+    try {
+      const parsed = JSON.parse(bytes.toString('utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+      record = parsed as DurableJobRecord;
+    } catch {
+      throw new Error(`Backup refused: corrupt DurableRecoveryStore record ${name}`);
+    }
+    if (record.barrierActive || !TERMINAL_DURABLE_RECOVERY_STATES.has(record.state)) {
+      throw new Error(
+        `Backup refused: unresolved DurableRecoveryStore record for job ${record.jobId ?? name} (state=${String(record.state)})`,
+      );
+    }
+  }
+}
+
+async function assertRecoveryReceiptsQuiescent(receiptsDir: string): Promise<void> {
+  if (!(await exists(receiptsDir))) return;
+  await requirePrivateDirectory(receiptsDir, 'recovery-receipts directory');
+  const entries = (await readdir(receiptsDir)).sort();
+  const prepared = new Set<string>();
+  const released = new Set<string>();
+  for (const name of entries) {
+    if (name.endsWith('.in-progress')) {
+      throw new Error(`Backup refused: coordinated recovery is in progress (${name})`);
+    }
+    if (name.endsWith('.prepared')) {
+      prepared.add(name.slice(0, -'.prepared'.length));
+    } else if (name.endsWith('.released')) {
+      released.add(name.slice(0, -'.released'.length));
+    }
+  }
+  for (const digestId of prepared) {
+    if (!released.has(digestId)) {
+      throw new Error(`Backup refused: uncompleted coordinated recovery receipt (${digestId}.prepared)`);
+    }
+  }
+}
+
+async function assertApprovalClaimsQuiescent(claimsRoot: string, maxBytes: number): Promise<void> {
+  if (await exists(join(claimsRoot, 'claims.writer-lock'))) {
+    throw new Error('Backup refused: approval-claims-v1 has an active claims.writer-lock');
+  }
+  const journalPath = join(claimsRoot, 'approval-claims.journal');
+  if (await exists(journalPath)) {
+    const bytes = await readPrivateFile(journalPath, maxBytes, 'approval-claims-v1/approval-claims.journal');
+    if (bytes.length > 0 && bytes[bytes.length - 1] !== 0x0a) {
+      throw new Error('Backup refused: approval-claims-v1 journal has an uncommitted torn tail; reconcile before backup');
+    }
+  }
+  const journal = new ApprovalClaimJournal(claimsRoot);
+  await journal.load();
+  for (const claim of await journal.listClaims()) {
+    if (!TERMINAL_CLAIM_STATES.has(claim.state)) {
+      throw new Error(`Backup refused: approval-claims-v1 contains active non-terminal claim ${claim.claimId} (state=${claim.state})`);
+    }
+  }
+}
+
+async function collectFencedApprovalKeyFingerprints(dataRoot: string): Promise<string[]> {
+  const keyPath = join(dataRoot, 'native-approval-hmac.key');
+  if (!(await exists(keyPath))) return [];
+  const bytes = await readPrivateFile(keyPath, 1024, 'native-approval-hmac.key');
+  const trimmed = bytes.toString('utf8').trim();
+  if (!trimmed) return [];
+  return [computeApprovalKeyFingerprint(trimmed)];
+}
+
+async function normalizeAndValidateApplicationPayload(payload: string, maxBytes = DEFAULT_MAX_BYTES): Promise<void> {
   for (const root of APP_STORE_ROOTS) await requirePrivateDirectory(join(payload, root), `restored ${root} store`);
   const projectRoot = join(payload, 'projects-v1');
   const workspaceBytes = await readPrivateFile(join(projectRoot, WORKSPACE), MAX_MANIFEST_BYTES, 'workspace manifest');
@@ -655,6 +814,18 @@ async function normalizeAndValidateApplicationPayload(payload: string): Promise<
     const normalized = await jobStore.get(job.jobId);
     if (normalized?.state === 'running' || normalized?.state === 'unknown-outcome') throw new Error('Native job backup contains unresolved work after recovery');
   }
+
+  const authorityRoot = join(payload, 'execution-authority-v1');
+  if (await exists(authorityRoot)) {
+    await requirePrivateDirectory(authorityRoot, 'restored execution-authority-v1 store');
+    validateStagedExecutionAuthority(join(authorityRoot, 'execution-authority-v1.sqlite'));
+  }
+
+  const claimsRoot = join(payload, 'approval-claims-v1');
+  if (await exists(claimsRoot)) {
+    await requirePrivateDirectory(claimsRoot, 'restored approval-claims-v1 store');
+    await assertApprovalClaimsQuiescent(claimsRoot, maxBytes);
+  }
 }
 
 async function replacePrivateFile(filePath: string, bytes: Buffer): Promise<void> {
@@ -702,13 +873,20 @@ function validateApplicationFilePath(value: string): void {
     if (parts.length === 1 && ['jobs.snapshot', 'jobs.journal'].includes(parts[0]!)) return;
     if (parts.length === 1 && /^jobs\.recovery-tail\.[a-f0-9-]{36}$/.test(parts[0]!)) return;
   }
+  if (store === 'execution-authority-v1') {
+    if (parts.length === 1 && parts[0] === 'execution-authority-v1.sqlite') return;
+  }
+  if (store === 'approval-claims-v1') {
+    if (parts.length === 1 && parts[0] === 'approval-claims.journal') return;
+    if (parts.length === 1 && /^claims\.recovery-tail\.[a-f0-9-]{36}$/.test(parts[0]!)) return;
+  }
   throw new Error('Application backup contains an unsupported store path');
 }
 
 function validateApplicationPath(value: string): void {
   if (typeof value !== 'string' || value.includes('\\') || value.includes('\0') || value.startsWith('/') || value.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('Application backup contains an unsafe path');
   const [store, ...parts] = value.split('/');
-  if (APP_STORE_ROOTS.includes(store as typeof APP_STORE_ROOTS[number]) && parts.length === 0) return;
+  if (ALL_APP_STORE_ROOTS.includes(store as typeof ALL_APP_STORE_ROOTS[number]) && parts.length === 0) return;
   if (store === 'projects-v1' && parts.length === 1 && parts[0] === SOURCES) return;
   if (store === 'artifacts-v1' && parts.length === 1 && parts[0] === 'objects') return;
   if (store === 'artifacts-v1' && parts.length === 2 && parts[0] === 'objects' && ['source', 'derivative', 'report'].includes(parts[1]!)) return;

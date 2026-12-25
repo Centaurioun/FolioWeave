@@ -43,7 +43,7 @@ import {
   suggestArticleArchetypeWithGemini,
 } from './packages/ai-provider/src/index.ts';
 import { signNativePublishingApproval, type NativePublishingApproval, type NativePublishingRequest, type AdmissionClaimBinding } from './packages/native-bridge/src/native-publishing-engine.ts';
-import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
+import { computeApprovalKeyFingerprint, initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
 import {
   buildNonIdmlZipBuffer,
   buildSampleSourceProofPdfBuffer,
@@ -248,32 +248,125 @@ function hasSameOriginLoopbackRequest(req: express.Request): boolean {
 }
 
 const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
+const SHA256_HEX = /^[a-f0-9]{64}$/;
 
-export function resolveApprovalStorePath(dataRoot: string, configuredPath?: string): string {
+export interface ApplicationRestoreState {
+  readonly schemaVersion: 1 | 2;
+  readonly format: 'folioweave-restore-state-v1';
+  readonly approvalStoreId: string;
+  readonly authorizationResetRequired: true;
+  readonly fencedExternalExecutionAuthority: true;
+  readonly fencedExternalApprovalKey: true;
+  readonly fencedApprovalKeyFingerprints: readonly string[];
+}
+
+export function readApplicationRestoreState(dataRoot: string): ApplicationRestoreState | null {
   const root = path.resolve(dataRoot);
   const restoreMarker = path.join(root, APPLICATION_RESTORE_STATE);
+  let metadata;
   try {
-    const metadata = lstatSync(restoreMarker);
-    if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.nlink !== 1 || (metadata.mode & 0o077) !== 0 ||
-        (typeof process.getuid === 'function' && metadata.uid !== process.getuid())) throw new Error('Restored application authorization marker is unsafe');
-    let marker: unknown;
-    try { marker = JSON.parse(readFileSync(restoreMarker, 'utf8')); }
-    catch { throw new Error('Restored application authorization marker is corrupt'); }
-    if (!marker || typeof marker !== 'object' || Array.isArray(marker)) throw new Error('Restored application authorization marker is invalid');
-    const value = marker as Record<string, unknown>;
-    const keys = Object.keys(value).sort();
-    if (keys.join('|') !== 'approvalStoreId|authorizationResetRequired|format|schemaVersion' || value.schemaVersion !== 1 ||
+    metadata = lstatSync(restoreMarker);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.nlink !== 1 || (metadata.mode & 0o077) !== 0 ||
+      (typeof process.getuid === 'function' && metadata.uid !== process.getuid())) {
+    throw new Error('Restored application authorization marker is unsafe');
+  }
+  let marker: unknown;
+  try { marker = JSON.parse(readFileSync(restoreMarker, 'utf8')); }
+  catch { throw new Error('Restored application authorization marker is corrupt'); }
+  if (!marker || typeof marker !== 'object' || Array.isArray(marker)) {
+    throw new Error('Restored application authorization marker is invalid');
+  }
+  const value = marker as Record<string, unknown>;
+  const keys = Object.keys(value).sort();
+  if (value.schemaVersion === 1) {
+    if (keys.join('|') !== 'approvalStoreId|authorizationResetRequired|format|schemaVersion' ||
         value.format !== 'folioweave-restore-state-v1' || value.authorizationResetRequired !== true ||
         typeof value.approvalStoreId !== 'string' || !/^[a-f0-9-]{36}$/.test(value.approvalStoreId)) {
       throw new Error('Restored application authorization marker is invalid');
     }
-    // This persistent marker intentionally overrides external paths until an operator
-    // explicitly clears it after choosing a fresh, reviewed approval store.
-    return path.join(root, `approval-records-restored-${value.approvalStoreId}.json`);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return {
+      schemaVersion: 1,
+      format: 'folioweave-restore-state-v1',
+      approvalStoreId: value.approvalStoreId,
+      authorizationResetRequired: true,
+      fencedExternalExecutionAuthority: true,
+      fencedExternalApprovalKey: true,
+      fencedApprovalKeyFingerprints: [],
+    };
+  }
+  if (value.schemaVersion === 2) {
+    if (keys.join('|') !== 'approvalStoreId|authorizationResetRequired|fencedApprovalKeyFingerprints|fencedExternalApprovalKey|fencedExternalExecutionAuthority|format|schemaVersion' ||
+        value.format !== 'folioweave-restore-state-v1' || value.authorizationResetRequired !== true ||
+        value.fencedExternalExecutionAuthority !== true || value.fencedExternalApprovalKey !== true ||
+        typeof value.approvalStoreId !== 'string' || !/^[a-f0-9-]{36}$/.test(value.approvalStoreId) ||
+        !Array.isArray(value.fencedApprovalKeyFingerprints) || value.fencedApprovalKeyFingerprints.length > 4 ||
+        value.fencedApprovalKeyFingerprints.some((item) => typeof item !== 'string' || !SHA256_HEX.test(item))) {
+      throw new Error('Restored application authorization marker is invalid');
+    }
+    return {
+      schemaVersion: 2,
+      format: 'folioweave-restore-state-v1',
+      approvalStoreId: value.approvalStoreId,
+      authorizationResetRequired: true,
+      fencedExternalExecutionAuthority: true,
+      fencedExternalApprovalKey: true,
+      fencedApprovalKeyFingerprints: [...value.fencedApprovalKeyFingerprints],
+    };
+  }
+  throw new Error('Restored application authorization marker is invalid');
+}
+
+export function resolveApprovalStorePath(dataRoot: string, configuredPath?: string): string {
+  const root = path.resolve(dataRoot);
+  const restoreState = readApplicationRestoreState(root);
+  if (restoreState) {
+    // This persistent marker intentionally overrides external paths and reuses a
+    // single isolated restored approval store across restarts until an operator
+    // explicitly clears it after reviewing the authorization boundary.
+    return path.join(root, `approval-records-restored-${restoreState.approvalStoreId}.json`);
   }
   return path.resolve(configuredPath || path.join(root, 'approval-records-v1.json'));
+}
+
+function assertRestoreFencingForServerStartup(
+  dataRoot: string,
+  restoreState: ApplicationRestoreState,
+  options: Pick<AppServerOptions, 'executionAuthorityRoot' | 'approvalHmacKey'>,
+): void {
+  const defaultAuthorityRoot = path.join(dataRoot, 'execution-authority-v1');
+  if (restoreState.fencedExternalExecutionAuthority && options.executionAuthorityRoot !== undefined &&
+      path.resolve(options.executionAuthorityRoot) !== defaultAuthorityRoot) {
+    throw new Error(
+      'RESTORE_FENCING_EXTERNAL_EXECUTION_AUTHORITY_FORBIDDEN: restored dataRoot refuses external executionAuthorityRoot while application-restore-state-v1.json is active',
+    );
+  }
+  const defaultKeyFile = path.join(dataRoot, 'native-approval-hmac.key');
+  const configuredKeyFile = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
+  if (restoreState.fencedExternalApprovalKey && configuredKeyFile &&
+      path.resolve(configuredKeyFile) !== defaultKeyFile) {
+    throw new Error(
+      'RESTORE_FENCING_EXTERNAL_APPROVAL_KEY_FILE_FORBIDDEN: restored dataRoot refuses external FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE while application-restore-state-v1.json is active',
+    );
+  }
+  if (restoreState.fencedExternalApprovalKey && process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY && options.approvalHmacKey === undefined) {
+    throw new Error(
+      'RESTORE_FENCING_APPROVAL_KEY_ENV_OVERRIDE_FORBIDDEN: restored dataRoot refuses ambient FOLIOWEAVE_APPROVAL_HMAC_KEY while application-restore-state-v1.json is active; rotate the key inside dataRoot and clear the restore marker',
+    );
+  }
+}
+
+function assertRestoredApprovalKeyAllowed(restoreState: ApplicationRestoreState, approvalHmacKey: string): void {
+  if (restoreState.fencedApprovalKeyFingerprints.length === 0) return;
+  const fingerprint = computeApprovalKeyFingerprint(approvalHmacKey);
+  if (restoreState.fencedApprovalKeyFingerprints.includes(fingerprint)) {
+    throw new Error(
+      'RESTORE_FENCING_PRE_RESTORE_APPROVAL_KEY_FORBIDDEN: pre-restore approval HMAC signing key cannot be reused after restore; rotate to a fresh key',
+    );
+  }
 }
 
 function getDefaultApprovalStorePath(dataRoot = getDefaultDataRoot()): string {
@@ -285,7 +378,14 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const storyFlowReviewService = new StoryFlowReviewService(repository);
   const aiConsentGrants = new AIConsentGrants(options.now);
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
+  const restoreState = readApplicationRestoreState(dataRoot);
+  if (restoreState) {
+    assertRestoreFencingForServerStartup(dataRoot, restoreState, options);
+  }
   const approvalHmacKey = await loadNativeApprovalKey({ envKey: options.approvalHmacKey, dataRoot });
+  if (restoreState && approvalHmacKey) {
+    assertRestoredApprovalKeyAllowed(restoreState, approvalHmacKey);
+  }
   await repository.ensureInitialized();
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...(options.now ? { now: options.now } : {}),
@@ -2322,11 +2422,18 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
 async function startServer() {
   const dataRoot = getDefaultDataRoot();
+  const restoreState = readApplicationRestoreState(dataRoot);
+  if (restoreState) {
+    assertRestoreFencingForServerStartup(dataRoot, restoreState, {});
+  }
   const approvalKey = await loadNativeApprovalKey({ dataRoot });
+  if (restoreState && approvalKey) {
+    assertRestoredApprovalKeyAllowed(restoreState, approvalKey);
+  }
   if (approvalKey) process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
   try {
-    const app = await createAppServer({ dataRoot });
+    const app = await createAppServer({ dataRoot, ...(approvalKey ? { approvalHmacKey: approvalKey } : {}) });
     const port = Number(process.env.PORT) || 3000;
 
     if (process.env.NODE_ENV !== 'production') {
