@@ -128,11 +128,17 @@ test('bounded correlation, cancellation, concurrency and error containment', asy
   const before = sent.length;
   await boundary.send({ jsonrpc: '2.0', id: 2, error: { code: -32603, message: 'PRIVATE_SENTINEL' } });
   assert.equal(sent.length, before);
+  await boundary.send({ jsonrpc: '2.0', id: 2, result: { data: 'x'.repeat(50000) } });
+  assert.equal(sent.length, before);
   await boundary.send({ jsonrpc: '2.0', id: 3, error: { code: -32603, message: 'PRIVATE_SENTINEL', data: 'secret' } });
   assert.equal(JSON.stringify(sent.at(-1)).includes('PRIVATE_SENTINEL'), false);
   await boundary.send({ jsonrpc: '2.0', id: 4, result: { data: 'x'.repeat(50000) } });
   assert.ok('error' in sent.at(-1)!);
   assert.ok(Buffer.byteLength(JSON.stringify(sent.at(-1))) <= READ_BOUNDARY.errorBytes);
+  await boundary.send({ jsonrpc: '2.0', id: 5, error: { code: -32602, message: 'private' } });
+  const last = sent.at(-1)!;
+  assert.ok('id' in last && last.id === 5);
+  assert.equal(closed, 0);
   receive({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'system_status', arguments: {} } });
   assert.equal(closed, 1);
   await boundary.close();

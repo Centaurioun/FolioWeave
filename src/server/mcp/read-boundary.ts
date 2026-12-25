@@ -165,6 +165,7 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
       if (!boundedReadJson(value, READ_BOUNDARY.outputBytes, true)) {
         const descriptor = value && typeof value === 'object' ? Object.getOwnPropertyDescriptor(value, 'id') : undefined;
         const id = descriptor && 'value' in descriptor ? descriptor.value : undefined;
+        if (validId(id) && canceled.has(id)) return;
         if (!validId(id) || !active.has(id)) { fail(); throw invalid(); }
         release(id);
         try { await raw.send(errorReply(id, -32603)); } catch { fail(); throw invalid(); }
