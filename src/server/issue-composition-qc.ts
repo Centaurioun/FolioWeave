@@ -36,8 +36,16 @@ const LIMITS: ZipSecurityLimits = {
 };
 const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', textNodeName: '#text', parseTagValue: false, trimValues: false });
 const list = <T>(value: T | T[] | undefined): T[] => value === undefined ? [] : Array.isArray(value) ? value : [value];
+type XmlNode = Record<string, unknown>;
+const asXmlNode = (value: unknown): XmlNode | undefined =>
+  typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as XmlNode) : undefined;
+const listXmlNodes = (value: unknown): XmlNode[] =>
+  list(value).map(asXmlNode).filter((node): node is XmlNode => node !== undefined);
 const sha = (value: Buffer) => crypto.createHash('sha256').update(value).digest('hex');
-const attr = (node: any, name: string) => node?.[`@_${name}`] ?? node?.[`@_idPkg:${name}`];
+const attr = (node: unknown, name: string): unknown => {
+  const obj = asXmlNode(node);
+  return obj?.[`@_${name}`] ?? obj?.[`@_idPkg:${name}`];
+};
 // Match the writer's supported Story/paragraph/run subset. Unaccounted child
 // elements or direct text must not disappear behind an otherwise matching ledger.
 function assertSupportedChildren(node: unknown, allowed: readonly string[], storyId: string, allowText = false, allowedAttributes?: readonly string[]): void {
@@ -58,7 +66,7 @@ const decodeContents = (value: unknown): string => {
   if (value === undefined || value === null) return '';
   if (typeof value === 'string' || typeof value === 'number') return String(value);
   if (Array.isArray(value)) return value.map(decodeContents).join('');
-  if (typeof value === 'object') return decodeContents((value as any)['#text']);
+  if (typeof value === 'object') return decodeContents(asXmlNode(value)?.['#text']);
   return '';
 };
 
@@ -108,10 +116,10 @@ export async function validateIssueCompositionOutput(
     const story = root.Story ?? root['idPkg:Story']?.Story;
     if (attr(story, 'Self') !== expected.storyId) throw new Error(`QC_OUTPUT_STORY_ID_MISMATCH:${expected.storyId}`);
     assertSupportedChildren(story, ['ParagraphStyleRange'], expected.storyId);
-    const ranges = list(story?.ParagraphStyleRange);
+    const ranges = listXmlNodes(asXmlNode(story)?.ParagraphStyleRange);
     if (ranges.length !== expected.paragraphs.length) throw new Error(`QC_PARAGRAPH_BOUNDARY_MISMATCH:${expected.storyId}`);
-    const paragraphMarkCount = ranges.reduce((count: number, range: any) =>
-      count + list(range.CharacterStyleRange).reduce((runCount: number, run: any) => runCount + list(run.Br).length, 0), 0);
+    const paragraphMarkCount = ranges.reduce((count: number, range: XmlNode) =>
+      count + listXmlNodes(range.CharacterStyleRange).reduce((runCount: number, run: XmlNode) => runCount + list(run.Br).length, 0), 0);
     if (paragraphMarkCount !== Math.max(0, expected.paragraphs.length - 1)) {
       throw new Error(`QC_PARAGRAPH_MARK_COUNT_MISMATCH:${expected.storyId}`);
     }
@@ -122,25 +130,25 @@ export async function validateIssueCompositionOutput(
       }
       const paragraphStyleExists = outputReport.styles.some((style) => style.kind === 'paragraph' && style.styleId === expected.paragraphs[i].paragraphStyleId);
       if (!paragraphStyleExists) throw new Error(`QC_STYLE_REFERENCE_MISSING:${expected.storyId}:${i}`);
-      const characterRanges = list(ranges[i].CharacterStyleRange);
+      const characterRanges = listXmlNodes(ranges[i].CharacterStyleRange);
       for (const range of characterRanges) {
         assertSupportedChildren(range, ['Content', 'Br'], expected.storyId, false, ['AppliedCharacterStyle']);
         for (const content of list(range.Content)) assertSupportedChildren(content, [], expected.storyId, true, []);
       }
-      const text = characterRanges.map((range: any) => list(range.Content).map(decodeContents).join('')).join('');
+      const text = characterRanges.map((range: XmlNode) => list(range.Content).map(decodeContents).join('')).join('');
       const expectedText = expected.paragraphs[i].text.replace(/\r\n?|\n/g, '\u2028');
       if (text !== expectedText) throw new Error(`QC_TEXT_MISMATCH:${expected.storyId}:${i}`);
       const expectedRuns = expected.paragraphs[i].characterRuns?.map((run) => ({
         text: run.text.replace(/\r\n?|\n/g, '\u2028'),
         characterStyleId: run.characterStyleId ?? expected.paragraphs[i].characterStyleId,
       }));
-      const actualRuns = characterRanges.map((range: any) => ({
+      const actualRuns = characterRanges.map((range: XmlNode) => ({
         text: list(range.Content).map(decodeContents).join(''),
         characterStyleId: attr(range, 'AppliedCharacterStyle') as string | undefined,
       }));
       const allMapped = expectedRuns
         ? JSON.stringify(actualRuns) === JSON.stringify(expectedRuns)
-        : characterRanges.length > 0 && characterRanges.every((range: any) => attr(range, 'AppliedCharacterStyle') === expected.paragraphs[i].characterStyleId);
+        : characterRanges.length > 0 && characterRanges.every((range: XmlNode) => attr(range, 'AppliedCharacterStyle') === expected.paragraphs[i].characterStyleId);
       const expectedCharacterStyles = new Set([
         ...(expected.paragraphs[i].characterStyleId ? [expected.paragraphs[i].characterStyleId] : []),
         ...(expectedRuns ?? []).flatMap((run) => run.characterStyleId ? [run.characterStyleId] : []),
