@@ -329,10 +329,19 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     text: string;
   } | null>(null);
 
+  const effectiveIdmlFile = useMemo(
+    () => idmlFiles.find((f) => f.fileId === selectedIdmlFileId) ?? idmlFiles[0],
+    [idmlFiles, selectedIdmlFileId]
+  );
+  const effectivePdfFile = useMemo(
+    () => pdfFiles.find((f) => f.fileId === selectedPdfFileId) ?? pdfFiles[0],
+    [pdfFiles, selectedPdfFileId]
+  );
+
   const activeReport = useMemo(() => {
-    const id = selectedIdmlFileId || idmlFiles[0]?.fileId;
+    const id = effectiveIdmlFile?.fileId;
     return id ? idmlReports[id] : undefined;
-  }, [idmlFiles, idmlReports, selectedIdmlFileId]);
+  }, [effectiveIdmlFile, idmlReports]);
 
   const activeSpread = useMemo(() => {
     if (!activeReport) return null;
@@ -440,7 +449,8 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   };
 
   const handleCompose = async (request: IssueCompositionRequest) => {
-    if (!selectedIdmlFileId || !onComposeIssue || !plan || request.projectId !== projectId || request.planId !== plan.planId || request.planVersion !== plan.version || request.idmlSourceFileId !== selectedIdmlFileId) {
+    const effectiveIdmlFileId = effectiveIdmlFile?.fileId ?? '';
+    if (!effectiveIdmlFileId || !onComposeIssue || !plan || request.projectId !== projectId || request.planId !== plan.planId || request.planVersion !== plan.version || request.idmlSourceFileId !== effectiveIdmlFileId) {
       setComposerStatus('refused');
       setComposerMessage('Proje, IDML kaynağı veya sayı planı teklif onayından sonra değişti.');
       setComposerConfirmed(false);
@@ -533,7 +543,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
             </label>
             <select
               id="workspace-idml-select"
-              value={activeReport?.fileId ?? ''}
+              value={effectiveIdmlFile?.fileId ?? ''}
               onChange={(e) => {
                 setSelectedIdmlFileId(e.target.value);
                 setSelectedSpreadIndex(0);
@@ -639,7 +649,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
         {/* COLUMN 2: SAYFA / PROVA CANVAS (5 cols) */}
         <div className={`${previewMode === 'comparison' ? 'xl:col-span-9' : 'xl:col-span-5'} min-w-0 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-4 space-y-4`}>
           {previewMode === 'comparison' ? (
-            <EditorialComparisonView mode="comparison" files={files} report={activeReport} selectedPdfFileId={selectedPdfFileId} onSelectPdf={setSelectedPdfFileId}>
+            <EditorialComparisonView mode="comparison" files={files} report={activeReport} selectedPdfFileId={effectivePdfFile?.fileId ?? ''} onSelectPdf={setSelectedPdfFileId}>
               {activeSpread ? <div className="border border-[#D6CEBE] bg-[#EBE6DF] p-4 rounded-md"><div className="mb-2 text-xs font-mono">Forma: {activeSpread.spreadId} · Sayfalar: {activeSpread.pages.map((p) => p.name).join(" – ")}</div><StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} layers={geometryLayers} findings={activeReport?.findings} onSelectFrame={handleSelectFrame} />{activeReport && <StructuralGeometryInspector report={activeReport} spreadId={activeSpread.spreadId} selectedFrameId={selectedFrameId} layers={geometryLayers} onToggleLayer={toggleGeometryLayer} onSelectFrame={handleSelectFrame} />}</div> : <p className="p-12 text-center text-sm">Görüntülenecek IDML formasını bulunamadı.</p>}
             </EditorialComparisonView>
           ) : previewMode === 'source-pdf' ? (
@@ -651,7 +661,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                 {pdfFiles.length > 1 && (
                   <select
                     aria-label="Kaynak PDF dosyası seçin"
-                    value={selectedPdfFileId}
+                    value={effectivePdfFile?.fileId ?? ''}
                     onChange={(e) => setSelectedPdfFileId(e.target.value)}
                     className="px-2 py-1 bg-white border border-[#93C5FD] rounded text-xs"
                   >
@@ -664,7 +674,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                 )}
               </div>
 
-              {pdfFiles.length === 0 ? (
+              {!effectivePdfFile ? (
                 <div className="p-12 text-center text-sm text-[#57534E] border border-dashed border-[#D6CEBE] rounded">
                   Henüz yüklenmiş bir kaynak PDF provası yok.
                 </div>
@@ -672,7 +682,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                 <div className="border border-[#D6CEBE] rounded bg-white overflow-hidden">
                   <object
                     data={`/api/files/${encodeURIComponent(
-                      selectedPdfFileId || pdfFiles[0].fileId
+                      effectivePdfFile.fileId
                     )}/download?inline=1`}
                     type="application/pdf"
                     className="w-full h-[520px]"
@@ -684,11 +694,11 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                       </p>
                       <a
                         href={`/api/files/${encodeURIComponent(
-                          selectedPdfFileId || pdfFiles[0].fileId
+                          effectivePdfFile.fileId
                         )}/download`}
                         className="inline-block px-4 py-2 bg-[#1C1917] text-white rounded"
                       >
-                        Kaynak PDF Dosyasını İndir ({pdfFiles[0].originalName})
+                        Kaynak PDF Dosyasını İndir ({effectivePdfFile.originalName})
                       </a>
                     </div>
                   </object>
@@ -892,7 +902,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
           projectId={projectId}
           plan={plan}
           idmlSources={idmlFiles.filter((file) => !file.isSampleData)}
-          sourceIdmlFileId={selectedIdmlFileId}
+          sourceIdmlFileId={effectiveIdmlFile?.fileId ?? ''}
           onSourceIdmlFileIdChange={(fileId) => {
             setSelectedIdmlFileId(fileId);
             setComposerMappings([]);

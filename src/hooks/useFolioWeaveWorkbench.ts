@@ -330,6 +330,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         setStatusBanner({ type: 'info', text: outcome.blockedMessage });
         return false;
       }
+      setDesignerSelection(null);
       setSelectedProjectId(outcome.nextProjectId);
       return true;
     },

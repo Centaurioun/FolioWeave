@@ -590,6 +590,7 @@ export default function App() {
           {/* VIEW 06: MİZANPAJ ÇALIŞMA ALANI */}
           {activeNav === 'mizanpaj-calisma-alani' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><LayoutWorkspaceView
+              key={selectedProjectId}
               projectId={selectedProjectId}
               files={snapshot.files}
               idmlReports={snapshot.idmlReports}

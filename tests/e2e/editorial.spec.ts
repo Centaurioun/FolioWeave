@@ -1,6 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
-import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../../packages/fixtures/src/index.ts';
+import { buildSampleSourceProofPdfBuffer, buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../../packages/fixtures/src/index.ts';
 
 const syntheticProject = '[G2 SYNTHETIC TEST] Editorial E2E workspace';
 const projectSelect = 'Aktif Yayın Projesi';
@@ -509,4 +509,86 @@ test('announces upload errors and passes axe checks on empty and comparison stat
   await openSection(page, /Kontrol Merkezi/);
   await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({ name: 'synthetic-invalid.idml', mimeType: 'application/octet-stream', buffer: Buffer.from('synthetic invalid archive') });
   await expect(page.getByRole('alert')).toContainText('Dosya Reddedildi');
+});
+
+test('switches between single-file projects in LayoutWorkspaceView without blanking or leaking PDFs', async ({ page }) => {
+  const suffix = Date.now();
+  const projectAName = `[Layout Switch E2E A] ${suffix}`;
+  const projectBName = `[Layout Switch E2E B] ${suffix}`;
+
+  const createSingleFileProject = async (
+    name: string,
+    idmlName: string,
+    idmlVariant: 'two-stories-with-orphan' | 'threaded-story',
+    pdfName: string
+  ) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+    await page.getByLabel('Proje Çalışma Adı *').fill(name);
+    await page.getByLabel('Dergi / Yayın Adı *').fill('Synthetic Switch Press');
+    await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+    await expect(page.getByRole('heading', { name })).toBeVisible();
+
+    const upload = async (fileName: string, buffer: Buffer) => {
+      const chooserPromise = page.waitForEvent('filechooser');
+      await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+      const chooser = await chooserPromise;
+      await chooser.setFiles({ name: fileName, mimeType: 'application/octet-stream', buffer });
+      await expect(page.getByRole('status')).toContainText(fileName);
+    };
+
+    await upload(idmlName, await buildSyntheticIdmlBuffer(idmlVariant));
+    await openSection(page, /Kontrol Merkezi/);
+    await upload(pdfName, buildSampleSourceProofPdfBuffer());
+
+    const projectsResponse = await page.request.get('/api/projects');
+    const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
+    const created = projects.find((candidate) => candidate.name === name);
+    expect(created).toBeTruthy();
+    const snapshot = await (await page.request.get(`/api/projects/${created!.projectId}`)).json();
+    const idmlFile = snapshot.files.find((file: { kind: string }) => file.kind === 'idml') as { fileId: string; originalName: string };
+    const pdfFile = snapshot.files.find((file: { kind: string }) => file.kind === 'pdf') as { fileId: string; originalName: string };
+    const report = snapshot.idmlReports[idmlFile.fileId] as { spreads: Array<{ spreadId: string }>; stories: Array<{ storyId: string }> };
+    return { projectId: created!.projectId, idmlFile, pdfFile, spreadId: report.spreads[0]!.spreadId, storyId: report.stories[0]!.storyId };
+  };
+
+  const projectA = await createSingleFileProject(projectAName, 'switch-project-a.idml', 'two-stories-with-orphan', 'switch-project-a.pdf');
+  const projectB = await createSingleFileProject(projectBName, 'switch-project-b.idml', 'threaded-story', 'switch-project-b.pdf');
+
+  await page.getByLabel(projectSelect).selectOption(projectA.projectId);
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+
+  const idmlSelect = page.locator('#workspace-idml-select');
+  await expect(idmlSelect).toHaveValue(projectA.idmlFile.fileId);
+  await expect(page.getByRole('button', { name: new RegExp(`Forma ${projectA.spreadId}`) })).toBeVisible();
+  await expect(page.getByRole('button', { name: new RegExp(`Story Self="${projectA.storyId}"`) })).toBeVisible();
+  await expect(page.locator('#structural-spread-canvas')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Kaynak PDF Provası (1)' }).click();
+  const pdfObject = page.locator('object[aria-label="Kaynak PDF Provası Görüntüleyici"]');
+  await expect(pdfObject).toHaveAttribute('data', `/api/files/${encodeURIComponent(projectA.pdfFile.fileId)}/download?inline=1`);
+  await expect(pdfObject.locator('a')).toHaveAttribute('href', `/api/files/${encodeURIComponent(projectA.pdfFile.fileId)}/download`);
+  await expect(pdfObject.locator('a')).toContainText('Kaynak PDF Dosyasını İndir (switch-project-a.pdf)');
+
+  // Switch directly to Project B while LayoutWorkspaceView remains open.
+  await page.getByLabel(projectSelect).selectOption(projectB.projectId);
+  await expect(idmlSelect).toHaveValue(projectB.idmlFile.fileId);
+  await expect(page.getByRole('button', { name: new RegExp(`Forma ${projectB.spreadId}`) })).toBeVisible();
+  await expect(page.getByRole('button', { name: new RegExp(`Story Self="${projectB.storyId}"`) })).toBeVisible();
+  await expect(page.locator('#structural-spread-canvas')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Kaynak PDF Provası (1)' }).click();
+  await expect(pdfObject).toHaveAttribute('data', `/api/files/${encodeURIComponent(projectB.pdfFile.fileId)}/download?inline=1`);
+  await expect(pdfObject.locator('a')).toHaveAttribute('href', `/api/files/${encodeURIComponent(projectB.pdfFile.fileId)}/download`);
+  await expect(pdfObject.locator('a')).toContainText('Kaynak PDF Dosyasını İndir (switch-project-b.pdf)');
+
+  // Verify download label also tracks PDF selection in multi-PDF projects.
+  await page.getByLabel(projectSelect).selectOption({ label: syntheticProject });
+  await page.getByRole('button', { name: 'Kaynak PDF Provası (2)' }).click();
+  const sourcePdfSelect = page.getByLabel('Kaynak PDF dosyası seçin');
+  await sourcePdfSelect.selectOption({ label: 'G2-synthetic-proof-alternate.pdf' });
+  const alternatePdfId = await sourcePdfSelect.inputValue();
+  await expect(pdfObject).toHaveAttribute('data', `/api/files/${encodeURIComponent(alternatePdfId)}/download?inline=1`);
+  await expect(pdfObject.locator('a')).toHaveAttribute('href', `/api/files/${encodeURIComponent(alternatePdfId)}/download`);
+  await expect(pdfObject.locator('a')).toContainText('Kaynak PDF Dosyasını İndir (G2-synthetic-proof-alternate.pdf)');
 });
