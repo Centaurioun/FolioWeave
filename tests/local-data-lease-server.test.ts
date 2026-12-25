@@ -22,7 +22,7 @@ test('the server entrypoint holds the same cold-snapshot lease used by applicati
   const dataRoot = path.join(temp, 'new', 'nested', 'data');
   const backup = path.join(temp, 'backup');
   const port = await unusedPort();
-  const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
+  const child = spawn(process.execPath, ['--experimental-strip-types', 'server.ts'], {
     cwd: process.cwd(),
     env: {
       ...process.env,

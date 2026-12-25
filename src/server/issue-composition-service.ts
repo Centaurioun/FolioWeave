@@ -110,8 +110,11 @@ function requestDigest(request: IssueCompositionRequest): string {
 /** Cross-store coordinator. NativeJobStore owns key/digest idempotency; repo records are commit evidence. */
 export class IssueCompositionService {
   private readonly inFlight = new Map<string, { digest: string; promise: Promise<CompleteCompositionRecord> }>();
+  private readonly dependencies: IssueCompositionServiceDependencies;
 
-  constructor(private readonly dependencies: IssueCompositionServiceDependencies) {}
+  constructor(dependencies: IssueCompositionServiceDependencies) {
+    this.dependencies = dependencies;
+  }
 
   async compose(input: IssueCompositionRequest): Promise<CompleteCompositionRecord> {
     const request = IssueCompositionRequestSchema.parse(input);

@@ -1,10 +1,10 @@
 import {
-  SynthesizedDesignRule,
+  type SynthesizedDesignRule,
   SynthesizedDesignRuleSchema,
-  LayoutProvenance,
-  DesignEra,
+  type LayoutProvenance,
+  type DesignEra,
 } from '../../../contracts/src/index.ts';
-import { ExtractedPublicationFeatures } from '../extractor/types.ts';
+import { type ExtractedPublicationFeatures } from '../extractor/types.ts';
 import { DETERMINISTIC_EXTRACTION_TIMESTAMP } from '../canonical.ts';
 
 export function synthesizeDesignRules(

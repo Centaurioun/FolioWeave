@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import {
-  ArchetypeLibrary,
+  type ArchetypeLibrary,
   ArchetypeRetrievalRequestSchema,
   SCHEMA_VERSION,
 } from '../../../contracts/src/index.ts';

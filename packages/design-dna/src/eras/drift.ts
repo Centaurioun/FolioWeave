@@ -1,7 +1,7 @@
 import {
   SCHEMA_VERSION,
-  DesignEra,
-  StyleDriftReport,
+  type DesignEra,
+  type StyleDriftReport,
   StyleDriftReportSchema,
 } from '../../../contracts/src/index.ts';
 

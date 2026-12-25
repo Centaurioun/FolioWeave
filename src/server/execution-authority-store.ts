@@ -4,7 +4,7 @@ import { closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync } f
 import { isAbsolute, join, resolve } from 'node:path';
 import { COORDINATED_HOST_LOCK_PATH, validateDispatchHostBinding, validateRecoveryProof, validateLockRelease,
   preIntentBindingDigest, type PreIntentBinding, type TrustedPreIntentVerifier,
-  type DispatchHostBinding, type RecoveryBinding, type TrustedRecoveryVerifier } from './execution-authority-reconciliation.js';
+  type DispatchHostBinding, type RecoveryBinding, type TrustedRecoveryVerifier } from './execution-authority-reconciliation.ts';
 
 type Outcome = 'succeeded' | 'failed' | 'unknown';
 type Row = Record<string, string | number | null>;
@@ -394,7 +394,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
       const runId = id(input.runId), actorId = id(input.actorId), reservationId = id(input.reservationId);
       const snapshot = transaction(() => recoverySnapshot(runId, actorId, reservationId));
       if (!snapshot.receipt) return fail('RECOVERY_NOT_PREPARED');
-      const saved = JSON.parse(String(snapshot.receipt.proof_json)) as { proof: import('./execution-authority-reconciliation.js').VerifiedRecoveryProof; preparedAt: number };
+      const saved = JSON.parse(String(snapshot.receipt.proof_json)) as { proof: import('./execution-authority-reconciliation.ts').VerifiedRecoveryProof; preparedAt: number };
       const proof = validateRecoveryProof(snapshot.binding, saved.proof, saved.preparedAt);
       if (snapshot.terminal) return { outcome: proof.outcome, completed: true as const };
       if (!options.recoveryVerifier) return fail('RECOVERY_VERIFIER_REQUIRED');

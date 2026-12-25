@@ -36,7 +36,7 @@ function runStdioSubprocess(env: Record<string, string | undefined>) {
     if (value === undefined) delete childEnv[key];
     else childEnv[key] = value;
   }
-  return spawnSync(process.execPath, ['--import', 'tsx', 'src/server/mcp/stdio.ts'], {
+  return spawnSync(process.execPath, ['--experimental-strip-types', 'src/server/mcp/stdio.ts'], {
     cwd: process.cwd(),
     env: childEnv,
     input: '',
@@ -336,7 +336,7 @@ test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWE
 
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: ['--import', 'tsx', 'src/server/mcp/stdio.ts'],
+    args: ['--experimental-strip-types', 'src/server/mcp/stdio.ts'],
     cwd: process.cwd(),
     env: childEnv,
     stderr: 'pipe',

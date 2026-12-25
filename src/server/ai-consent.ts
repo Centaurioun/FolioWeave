@@ -48,7 +48,11 @@ export function validateAIConsentOptIn(optIn: unknown): optIn is AIConsentOptIn 
  */
 export class AIConsentGrants {
   private readonly grants = new Map<string, Grant>();
-  constructor(private readonly now: () => number = Date.now) {}
+  private readonly now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.now = now;
+  }
 
   get activeGrantCount(): number {
     this.sweep();

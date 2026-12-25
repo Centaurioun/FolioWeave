@@ -27,7 +27,7 @@ test('separate processes serialize lock identity checks and removal against acqu
         await writeFile(marker, 'yes');
       });
     `;
-    child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, lock, acquired], {
+    child = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script, lock, acquired], {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stderr = '';

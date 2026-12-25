@@ -4,7 +4,7 @@ import {
   assertXmlSafeNoEntities,
   inspectIdmlBuffer,
   loadAndValidateZipArchive,
-  ZipSecurityLimits,
+  type ZipSecurityLimits,
 } from '../../packages/idml-core/src/index.ts';
 
 export interface ExpectedStoryParagraph {

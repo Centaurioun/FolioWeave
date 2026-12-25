@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import {
-  ArchetypeRetrievalResult,
+  type ArchetypeRetrievalResult,
   ArchetypeRetrievalResultSchema,
   LayoutProvenanceSchema,
   SCHEMA_VERSION,

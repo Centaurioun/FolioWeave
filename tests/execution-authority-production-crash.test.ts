@@ -6,8 +6,8 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.js';
-import { testAuthorityOptions } from './fixtures/r60-authority-crash.js';
+import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.ts';
+import { testAuthorityOptions } from './fixtures/r60-authority-crash.ts';
 
 const actorId = 'synthetic-actor';
 const tables = ['runs', 'approvals', 'admissions', 'reservations', 'pre_intent_bindings',
@@ -22,7 +22,7 @@ function snapshot(root: string) {
 async function killAtCommit(root: string, action: string, side: 'before' | 'after', args: object,
   beforeBarrier: () => ReturnType<typeof snapshot>) {
   const child = fork(new URL('./fixtures/r60-authority-crash.ts', import.meta.url),
-    [JSON.stringify({ root, action, side, args })], { execArgv: ['--import', 'tsx'], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    [JSON.stringify({ root, action, side, args })], { execArgv: ['--experimental-strip-types'], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   let stderr = '', stdout = '';
   child.stderr?.on('data', chunk => { stderr += String(chunk); });
   const timeout = setTimeout(() => child.kill('SIGKILL'), 15_000);

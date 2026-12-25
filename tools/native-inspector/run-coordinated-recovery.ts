@@ -10,15 +10,15 @@ import { pathToFileURL } from 'node:url';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { z } from 'zod';
-import { releaseStoppedPreIntentHostLock } from '../../packages/native-bridge/src/durable-host-lock.js';
-import { DurableRecoveryStore } from '../../packages/native-bridge/src/recovery-engine.js';
-import { createOsascriptAppleEventRunner } from '../../packages/native-bridge/src/appleevent-runner.js';
-import { loadNativeApprovalKey } from '../../src/server/native-approval-key.js';
-import { openExecutionAuthority } from '../../src/server/execution-authority-store.js';
-import { createCoordinatedRecoveryReceipts } from '../../src/server/coordinated-recovery-verifier.js';
-import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, preIntentBindingDigest, type RecoveryBinding } from '../../src/server/execution-authority-reconciliation.js';
-import { postCoordinatorRequest, readCoordinatorCookie, validateCoordinatorOrigin } from './execution-coordinator-client.js';
-import { reconcileCoordinatedExecution } from './reconcile-coordinated-execution.js';
+import { releaseStoppedPreIntentHostLock } from '../../packages/native-bridge/src/durable-host-lock.ts';
+import { DurableRecoveryStore } from '../../packages/native-bridge/src/recovery-engine.ts';
+import { createOsascriptAppleEventRunner } from '../../packages/native-bridge/src/appleevent-runner.ts';
+import { loadNativeApprovalKey } from '../../src/server/native-approval-key.ts';
+import { openExecutionAuthority } from '../../src/server/execution-authority-store.ts';
+import { createCoordinatedRecoveryReceipts } from '../../src/server/coordinated-recovery-verifier.ts';
+import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, preIntentBindingDigest, type RecoveryBinding } from '../../src/server/execution-authority-reconciliation.ts';
+import { postCoordinatorRequest, readCoordinatorCookie, validateCoordinatorOrigin } from './execution-coordinator-client.ts';
+import { reconcileCoordinatedExecution } from './reconcile-coordinated-execution.ts';
 
 const bindingSchema = z.strictObject({
   generation: z.string().min(1), runId: z.string().min(1), actorId: z.string().min(1),

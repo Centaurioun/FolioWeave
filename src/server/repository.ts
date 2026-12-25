@@ -3,23 +3,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { constants as fsConstants, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, lstatSync, fstatSync, fsyncSync, chmodSync, existsSync, unlinkSync } from 'node:fs';
 import {
-  DesignProfile,
+  type DesignProfile,
   DesignProfileSchema,
-  IdmlInspectionReport,
+  type IdmlInspectionReport,
   IdmlInspectionReportSchema,
-  IssueCompositionRecord,
+  type IssueCompositionRecord,
   IssueCompositionRecordSchema,
   IssueCompositionRecordV2Schema,
   LegacyIssueCompositionRecordSchema,
-  LayoutArchetype,
-  ProjectRecord,
+  type LayoutArchetype,
+  type ProjectRecord,
   ProjectRecordSchema,
   SCHEMA_VERSION,
-  StructuredArticle,
+  type StructuredArticle,
   StructuredArticleSchema,
-  UploadedFileRecord,
+  type UploadedFileRecord,
   UploadedFileRecordSchema,
-  VersionedIssuePlan,
+  type VersionedIssuePlan,
   VersionedIssuePlanSchema,
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
@@ -79,13 +79,15 @@ export class ProjectRepository {
   private initializing = false;
   private initializationPromise: Promise<void> | null = null;
   private dataRoot: string;
+  private readonly fault?: (stage: 'manifest-write' | 'manifest-rename' | 'manifest-directory-fsync') => void;
 
   constructor(
     dataRoot = path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1'),
-    private readonly fault?: (stage: 'manifest-write' | 'manifest-rename' | 'manifest-directory-fsync') => void,
+    fault?: (stage: 'manifest-write' | 'manifest-rename' | 'manifest-directory-fsync') => void,
   ) {
     if (!path.isAbsolute(dataRoot)) throw new Error('Project data root must be absolute');
     this.dataRoot = path.resolve(dataRoot);
+    this.fault = fault;
   }
 
   get isInitialized(): boolean {

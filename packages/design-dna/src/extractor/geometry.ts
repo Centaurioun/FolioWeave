@@ -1,5 +1,5 @@
-import { IdmlSpreadRecord, IdmlTextFrameRecord, IdmlImageFrameRecord } from '../../../contracts/src/index.ts';
-import { ExtractedPageGeometry } from './types.ts';
+import { type IdmlSpreadRecord, type IdmlTextFrameRecord, type IdmlImageFrameRecord } from '../../../contracts/src/index.ts';
+import { type ExtractedPageGeometry } from './types.ts';
 import { polygonMatchesBounds } from './geometry-evidence.ts';
 
 const PT_TO_MM = 25.4 / 72;

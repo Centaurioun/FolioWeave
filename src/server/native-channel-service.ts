@@ -39,8 +39,10 @@ export class NativeHostChannelService {
   private readonly now: () => number;
   private readonly catalog: TrustedNativeCatalog;
   private readonly pendingAccepts = new Map<string, Promise<NativeChannelAcceptResult>>();
+  private readonly options: NativeChannelServiceOptions;
 
-  constructor(private readonly options: NativeChannelServiceOptions) {
+  constructor(options: NativeChannelServiceOptions) {
+    this.options = options;
     this.now = options.now ?? Date.now;
     this.sessions = options.sessions ?? new NativeChannelSessionManager(this.now);
     this.catalog = new TrustedNativeCatalog({

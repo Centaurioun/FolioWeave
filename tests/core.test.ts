@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import {
-  EditOperation,
+  type EditOperation,
   SCHEMA_VERSION,
   validateStoryTarget,
-  VersionedIssuePlan,
+  type VersionedIssuePlan,
 } from '../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';

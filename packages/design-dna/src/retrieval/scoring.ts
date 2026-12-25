@@ -1,7 +1,7 @@
 import {
-  ArchetypeRetrievalRequest,
-  ProvenanceRichLayoutArchetype,
-  ScoredCandidateArchetype,
+  type ArchetypeRetrievalRequest,
+  type ProvenanceRichLayoutArchetype,
+  type ScoredCandidateArchetype,
 } from '../../../contracts/src/index.ts';
 
 export function scoreCandidateArchetype(

@@ -19,7 +19,7 @@ test('local backup CLI and policy disclose that backup payloads are plaintext un
   await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
   await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
 
-  const result = spawnSync(process.execPath, ['--import', 'tsx', 'tools/local-backup.ts', 'create-application', dataRoot, backup], {
+  const result = spawnSync(process.execPath, ['--experimental-strip-types', 'tools/local-backup.ts', 'create-application', dataRoot, backup], {
     cwd: process.cwd(), encoding: 'utf8', timeout: 30_000,
   });
   assert.equal(result.status, 0, result.stderr);

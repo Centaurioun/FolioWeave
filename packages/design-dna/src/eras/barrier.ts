@@ -1,6 +1,6 @@
 import {
-  ProvenanceRichLayoutArchetype,
-  SynthesizedDesignRule,
+  type ProvenanceRichLayoutArchetype,
+  type SynthesizedDesignRule,
 } from '../../../contracts/src/index.ts';
 
 export type EraScopedCandidate =

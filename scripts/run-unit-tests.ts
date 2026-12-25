@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { lstatSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -7,6 +8,16 @@ const excludedPath = /(?:^|\/)(?:node_modules|dist|build|coverage|\.cache|cache|
 const isUnitTestPath = (path: string) =>
   /^tests\/[^/]+\.test\.ts$/.test(path)
   || /^packages\/[^/]+\/src\/.+\.test\.ts$/.test(path);
+const isolatedTestContentPattern = new RegExp([
+  String.raw`\.tsx['"]`,
+  String.raw`['"](?:node:)?child_process['"]`,
+  String.raw`\bStdioClientTransport\b`,
+  String.raw`\bprocess\.env\.[A-Za-z0-9_]+\s*=`,
+  String.raw`\bprocess\.env\[[^\]]+\]\s*=`,
+  String.raw`\bdelete\s+process\.env\b`,
+  String.raw`\bprocess\.chdir\s*\(`,
+  String.raw`\bprocess\.exit\s*\(`,
+].join('|'));
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const runnerPath = fileURLToPath(import.meta.url);
@@ -66,6 +77,30 @@ export function discoverUnitTestFiles(repositoryRoot: string): string[] {
   return candidates;
 }
 
+export interface UnitTestTiers {
+  readonly standard: string[];
+  readonly isolated: string[];
+}
+
+export function resolveTestConcurrency(): number {
+  return Math.max(1, availableParallelism());
+}
+
+export function requiresProcessIsolation(repositoryRoot: string, relativePath: string): boolean {
+  const source = readFileSync(join(repositoryRoot, relativePath), 'utf8');
+  return isolatedTestContentPattern.test(source);
+}
+
+export function partitionUnitTestFiles(repositoryRoot: string, testFiles: readonly string[]): UnitTestTiers {
+  const standard: string[] = [];
+  const isolated: string[] = [];
+  for (const file of testFiles) {
+    if (requiresProcessIsolation(repositoryRoot, file)) isolated.push(file);
+    else standard.push(file);
+  }
+  return { standard, isolated };
+}
+
 export function runTestProcess(command: string, args: string[], cwd: string): number {
   const result = spawnSync(command, args, { cwd, stdio: 'inherit' });
   return result.status ?? 1;
@@ -80,7 +115,42 @@ export function runDiscoveredTests(
     console.error('No unit test files were discovered.');
     return 1;
   }
-  return launch(process.execPath, ['--import', 'tsx', '--test', ...testFiles], repositoryRoot);
+  const { standard, isolated } = partitionUnitTestFiles(repositoryRoot, testFiles);
+  const concurrency = resolveTestConcurrency();
+  let exitCode = 0;
+
+  if (standard.length > 0) {
+    const status = launch(
+      process.execPath,
+      [
+        '--experimental-strip-types',
+        '--experimental-test-isolation=none',
+        `--test-concurrency=${concurrency}`,
+        '--test',
+        ...standard,
+      ],
+      repositoryRoot,
+    );
+    if (status !== 0 && exitCode === 0) exitCode = status;
+  }
+
+  if (isolated.length > 0) {
+    const status = launch(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--experimental-test-isolation=process',
+        `--test-concurrency=${concurrency}`,
+        '--test',
+        ...isolated,
+      ],
+      repositoryRoot,
+    );
+    if (status !== 0 && exitCode === 0) exitCode = status;
+  }
+
+  return exitCode;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === runnerPath) {

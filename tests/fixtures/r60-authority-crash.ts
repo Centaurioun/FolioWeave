@@ -1,8 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { writeSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { openExecutionAuthority } from '../../src/server/execution-authority-store.js';
-import { recoveryBindingDigest, preIntentBindingDigest } from '../../src/server/execution-authority-reconciliation.js';
+import { openExecutionAuthority } from '../../src/server/execution-authority-store.ts';
+import { recoveryBindingDigest, preIntentBindingDigest } from '../../src/server/execution-authority-reconciliation.ts';
 
 export const testAuthorityOptions = {
   now: () => 1000,

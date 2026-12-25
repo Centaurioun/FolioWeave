@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  EditOperation,
+  type EditOperation,
   SCHEMA_VERSION,
-  SemanticDocumentContext,
+  type SemanticDocumentContext,
   validatePreserveConstraints,
   validateStoryTarget,
 } from '../packages/contracts/src/index.ts';

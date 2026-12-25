@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import {
-  DesignProfile,
-  LayoutArchetype,
+  type DesignProfile,
+  type LayoutArchetype,
   SCHEMA_VERSION,
 } from '../../contracts/src/index.ts';
 import {

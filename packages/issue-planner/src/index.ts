@@ -1,12 +1,12 @@
 import {
-  IdmlInspectionReport,
-  IssueSectionConstraint,
-  IssuePlanArticleItem,
-  LayoutArchetype,
-  PageRangeEstimate,
+  type IdmlInspectionReport,
+  type IssueSectionConstraint,
+  type IssuePlanArticleItem,
+  type LayoutArchetype,
+  type PageRangeEstimate,
   SCHEMA_VERSION,
-  StructuredArticle,
-  VersionedIssuePlan,
+  type StructuredArticle,
+  type VersionedIssuePlan,
   VersionedIssuePlanSchema,
 } from '../../contracts/src/index.ts';
 

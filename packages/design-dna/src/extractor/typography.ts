@@ -1,5 +1,5 @@
-import { IdmlStoryRecord, IdmlStyleRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
-import { ExtractedTypographyHierarchy } from './types.ts';
+import { type IdmlStoryRecord, type IdmlStyleRecord, type IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
+import { type ExtractedTypographyHierarchy } from './types.ts';
 
 export function extractTypographyHierarchy(
   stories: IdmlStoryRecord[],

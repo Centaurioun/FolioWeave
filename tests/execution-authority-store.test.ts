@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, symlinkSync, cpSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fork, type ChildProcess } from 'node:child_process';
-import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.js';
+import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.ts';
 
 type Store = ReturnType<typeof openExecutionAuthority>;
 const digest = (c: string) => c.repeat(64);
@@ -26,7 +26,7 @@ type Action = 'reserve' | 'retire' | 'beginDispatch';
 type Reply = { type: string; ok: boolean; result?: Record<string, string>; error?: string };
 function child(dataRoot: string, action: Action, args: Record<string, string>) {
   const proc = fork(new URL('./fixtures/r59-authority-child.ts', import.meta.url),
-    [JSON.stringify({ dataRoot, action, args })], { execArgv: ['--import', 'tsx'], stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+    [JSON.stringify({ dataRoot, action, args })], { execArgv: ['--experimental-strip-types'], stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
   let stderr = '';
   proc.stderr?.on('data', chunk => { stderr += String(chunk); });
   let readyResolve!: () => void;

@@ -27,10 +27,21 @@ const ID = /^art_[a-f0-9-]{36}$/;
 
 /** Creates a new private, byte-identical IDML copy. Published copies are retained on every uncertain outcome. */
 export class NativeDerivativeMaterializer {
-  constructor(private readonly workspace: string, private readonly artifacts: ArtifactAccess,
-    private readonly jobs: JobAccess, private readonly registry: MaterializationRegistry,
-    private readonly options: NativeDerivativeMaterializerOptions = {}) {
+  private readonly workspace: string;
+  private readonly artifacts: ArtifactAccess;
+  private readonly jobs: JobAccess;
+  private readonly registry: MaterializationRegistry;
+  private readonly options: NativeDerivativeMaterializerOptions;
+
+  constructor(workspace: string, artifacts: ArtifactAccess,
+    jobs: JobAccess, registry: MaterializationRegistry,
+    options: NativeDerivativeMaterializerOptions = {}) {
     if (!path.isAbsolute(workspace)) throw new Error('Materialization workspace must be absolute');
+    this.workspace = workspace;
+    this.artifacts = artifacts;
+    this.jobs = jobs;
+    this.registry = registry;
+    this.options = options;
   }
 
   async materialize(artifactId: string): Promise<MaterializedDerivative> {

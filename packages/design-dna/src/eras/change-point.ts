@@ -1,11 +1,11 @@
 import {
   SCHEMA_VERSION,
-  DesignEra,
+  type DesignEra,
   DesignEraSchema,
 } from '../../../contracts/src/index.ts';
-import { ExtractedPublicationFeatures } from '../extractor/types.ts';
+import { type ExtractedPublicationFeatures } from '../extractor/types.ts';
 import { extractPublicationLayoutFeatures } from '../extractor/index.ts';
-import { IdmlInspectionReport } from '../../../contracts/src/index.ts';
+import { type IdmlInspectionReport } from '../../../contracts/src/index.ts';
 
 function isInspectionReport(item: unknown): item is IdmlInspectionReport {
   return typeof item === 'object' && item !== null && 'previewMode' in item;

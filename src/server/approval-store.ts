@@ -221,9 +221,10 @@ export class LocalApprovalStore {
   private readonly afterRenameHook?: AfterRenameHook;
   private readonly lockPath: string;
   private readonly lockTimeoutMs: number;
+  private readonly storagePath: string;
 
   constructor(
-    private readonly storagePath: string,
+    storagePath: string,
     options: {
       now?: () => number;
       persistenceHook?: PersistenceHook;
@@ -233,6 +234,7 @@ export class LocalApprovalStore {
     } = {}
   ) {
     if (!path.isAbsolute(storagePath)) throw new Error('APPROVAL_STORE_PATH_MUST_BE_ABSOLUTE');
+    this.storagePath = storagePath;
     this.now = options.now ?? Date.now;
     this.persistenceHook = options.persistenceHook;
     this.afterRenameHook = options.afterRenameHook;

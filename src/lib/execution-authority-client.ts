@@ -15,8 +15,15 @@ export interface ExecutionAuthorityRequests {
 }
 
 export class ExecutionAuthorityClientError extends Error {
-  constructor(readonly status: number, readonly code: string, readonly action?: string) {
+  readonly status: number;
+  readonly code: string;
+  readonly action?: string;
+
+  constructor(status: number, code: string, action?: string) {
     super(code);
+    this.status = status;
+    this.code = code;
+    this.action = action;
   }
 }
 

@@ -30,11 +30,14 @@ export type DurableAdmissionErrorCode =
   | 'ERR_OUTPUT_POLICY_VIOLATION';
 
 export class DurableAdmissionVerificationError extends Error {
+  readonly code: DurableAdmissionErrorCode;
+
   constructor(
-    readonly code: DurableAdmissionErrorCode,
+    code: DurableAdmissionErrorCode,
     message: string,
   ) {
     super(`${code}: ${message}`);
+    this.code = code;
     this.name = 'DurableAdmissionVerificationError';
   }
 }

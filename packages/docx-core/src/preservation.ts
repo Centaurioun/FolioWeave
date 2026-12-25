@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
 import {
-  StructuredArticle,
+  type StructuredArticle,
   StructuredArticleSchema,
 } from '../../contracts/src/index.ts';
 import type { DocxContentLedger } from './content-ledger.ts';
 import {
-  DocxFidelityCompilationResult,
+  type DocxFidelityCompilationResult,
   DocxFidelityCompilationResultSchema,
   DocxFidelityIRSchema,
   DocxLossAccountingReportSchema,

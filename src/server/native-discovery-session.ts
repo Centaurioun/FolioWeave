@@ -26,8 +26,12 @@ export class NativeDiscoverySessionStore {
   private queue: Promise<void> = Promise.resolve();
   private queued = 0;
   private readonly rate = new Map<string, { start: number; count: number }>();
-  constructor(private readonly journalPath: string, private readonly options: { now?: () => number; enabled?: boolean; fault?: (point: string) => void } = {}) {
+  private readonly journalPath: string;
+  private readonly options: { now?: () => number; enabled?: boolean; fault?: (point: string) => void };
+  constructor(journalPath: string, options: { now?: () => number; enabled?: boolean; fault?: (point: string) => void } = {}) {
     if (!path.isAbsolute(journalPath)) throw new Error('Discovery journal path must be absolute');
+    this.journalPath = journalPath;
+    this.options = options;
   }
   get enabled(): boolean { return this.options.enabled === true && this.ready && !this.blocked; }
   async activationReady(): Promise<boolean> {

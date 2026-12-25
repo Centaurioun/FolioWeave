@@ -2,16 +2,16 @@ import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import { XMLParser } from 'fast-xml-parser';
 import {
-  IdmlImageFrameRecord,
-  IdmlInspectionReport,
+  type IdmlImageFrameRecord,
+  type IdmlInspectionReport,
   IdmlInspectionReportSchema,
-  IdmlSpreadRecord,
-  IdmlStoryRecord,
-  IdmlStyleRecord,
-  IdmlTextFrameRecord,
-  IdmlValidationFinding,
+  type IdmlSpreadRecord,
+  type IdmlStoryRecord,
+  type IdmlStyleRecord,
+  type IdmlTextFrameRecord,
+  type IdmlValidationFinding,
   SCHEMA_VERSION,
-  ZipManifestEntry,
+  type ZipManifestEntry,
 } from '../../contracts/src/index.ts';
 import {
   boundsToPolygon,

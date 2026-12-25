@@ -3,10 +3,10 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
-import { LocalPairing } from '../src/server/local-pairing.js';
-import { LocalApprovalStore } from '../src/server/approval-store.js';
-import { NativeJobStore, IdempotencyConflictError } from '../src/server/native-job-store.js';
-import { consumeTrustedResolvedNativeTarget } from '../packages/native-bridge/src/target-resolver.js';
+import { LocalPairing } from '../src/server/local-pairing.ts';
+import { LocalApprovalStore } from '../src/server/approval-store.ts';
+import { NativeJobStore, IdempotencyConflictError } from '../src/server/native-job-store.ts';
+import { consumeTrustedResolvedNativeTarget } from '../packages/native-bridge/src/target-resolver.ts';
 
 const digest = (character: string) => character.repeat(64);
 const pairingSecret = 'synthetic-fixture-secret-with-32-bytes-minimum';

@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { discoverUnitTestFiles, runDiscoveredTests, runTestProcess, sortUniquePaths } from '../scripts/run-unit-tests.ts';
+import { discoverUnitTestFiles, partitionUnitTestFiles, runDiscoveredTests, runTestProcess, sortUniquePaths } from '../scripts/run-unit-tests.ts';
 
 const repositoryRoot = process.cwd();
 const packageRegression = 'packages/design-dna/src/correctness-regression.test.ts';
@@ -170,5 +170,86 @@ test('child failure propagates and a non-Git directory fails explicitly', () => 
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(nonGit, { recursive: true, force: true });
+  }
+});
+
+test('tiered partitioning covers 100% of discovered repository tests with zero overlap and zero omissions', () => {
+  const discovered = discoverUnitTestFiles(repositoryRoot);
+  const { standard, isolated } = partitionUnitTestFiles(repositoryRoot, discovered);
+  assert.ok(standard.length > 0, 'standard tier must not be empty');
+  assert.ok(isolated.length > 0, 'isolated tier must not be empty');
+  const overlap = standard.filter((file) => isolated.includes(file));
+  assert.deepEqual(overlap, [], 'standard and isolated tiers must be disjoint');
+  assert.deepEqual(sortUniquePaths([...standard, ...isolated]), discovered);
+  assert.equal(standard.length + isolated.length, discovered.length);
+  assert.ok(isolated.includes('tests/r65-mcp-client-process.test.ts'));
+  assert.ok(isolated.includes('tests/r65-mcp-repository-process.test.ts'));
+  assert.ok(isolated.includes(discoveryRegression));
+});
+
+test('newly added standard and isolated tests route automatically without a static allowlist', () => {
+  const root = createRepository([
+    'tests/alpha-standard.test.ts',
+    'tests/beta-tsx.test.ts',
+    'tests/gamma-subprocess.test.ts',
+    'tests/delta-env.test.ts',
+  ], {
+    contents: {
+      'tests/alpha-standard.test.ts': "import test from 'node:test'; test('standard', () => {});",
+      'tests/beta-tsx.test.ts': "import { View } from '../src/View.tsx'; console.log(View);",
+      'tests/gamma-subprocess.test.ts': "import { spawnSync } from 'node:child_process'; console.log(spawnSync);",
+      'tests/delta-env.test.ts': "process.env.TEST_MUTATION = '1';",
+    },
+  });
+  try {
+    const discovered = discoverUnitTestFiles(root);
+    const tiers = partitionUnitTestFiles(root, discovered);
+    assert.deepEqual(tiers.standard, ['tests/alpha-standard.test.ts']);
+    assert.deepEqual(tiers.isolated, [
+      'tests/beta-tsx.test.ts',
+      'tests/delta-env.test.ts',
+      'tests/gamma-subprocess.test.ts',
+    ]);
+    const invocations: string[][] = [];
+    const status = runDiscoveredTests(root, (_command, args) => {
+      invocations.push(args);
+      return 0;
+    });
+    assert.equal(status, 0);
+    assert.equal(invocations.length, 2);
+    assert.ok(invocations[0]!.includes('--experimental-strip-types'));
+    assert.ok(invocations[0]!.includes('--experimental-test-isolation=none'));
+    assert.ok(invocations[0]!.some((arg) => arg.startsWith('--test-concurrency=')));
+    assert.deepEqual(invocations[0]!.slice(invocations[0]!.indexOf('--test') + 1), tiers.standard);
+    assert.ok(invocations[1]!.includes('--import'));
+    assert.ok(invocations[1]!.includes('tsx'));
+    assert.ok(invocations[1]!.includes('--experimental-test-isolation=process'));
+    assert.ok(invocations[1]!.some((arg) => arg.startsWith('--test-concurrency=')));
+    assert.deepEqual(invocations[1]!.slice(invocations[1]!.indexOf('--test') + 1), tiers.isolated);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a failure in either the standard tier or the isolated tier propagates a non-zero exit code', () => {
+  const root = createRepository([
+    'tests/standard-one.test.ts',
+    'tests/isolated-one.test.ts',
+  ], {
+    contents: {
+      'tests/standard-one.test.ts': "import test from 'node:test'; test('std', () => {});",
+      'tests/isolated-one.test.ts': "import { spawnSync } from 'node:child_process'; console.log(spawnSync);",
+    },
+  });
+  try {
+    const standardFail = runDiscoveredTests(root, (_command, args) =>
+      args.includes('--experimental-test-isolation=none') ? 11 : 0);
+    assert.equal(standardFail, 11);
+
+    const isolatedFail = runDiscoveredTests(root, (_command, args) =>
+      args.includes('--experimental-test-isolation=process') ? 17 : 0);
+    assert.equal(isolatedFail, 17);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

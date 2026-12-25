@@ -7,9 +7,9 @@ import {
   DesignEraSchema,
   IssueCompositionRoleStyleMappingSchema,
   LayoutProvenanceSchema,
-  ProvenanceRichLayoutArchetype,
+  type ProvenanceRichLayoutArchetype,
   SCHEMA_VERSION,
-  SynthesizedDesignRule,
+  type SynthesizedDesignRule,
 } from '../packages/contracts/src/index.ts';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
@@ -19,7 +19,7 @@ import {
 } from '../packages/issue-planner/src/design-dna-adapter.ts';
 import {
   ArchetypeLibraryStore,
-  DesignDnaCorpusEntry,
+  type DesignDnaCorpusEntry,
   DesignDnaCorpusEntrySchema,
   admitDesignDnaCorpusManifest,
   admitDesignDnaCorpusSource,

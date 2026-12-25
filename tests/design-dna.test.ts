@@ -15,7 +15,7 @@ import {
   assertNoCrossEraContamination,
   rankArchetypesForContent,
   retrieveAndRankArchetypes,
-  ExtractedPublicationFeatures,
+  type ExtractedPublicationFeatures,
 } from '../packages/design-dna/src/index.ts';
 import {
   ProvenanceRichLayoutArchetypeSchema,
@@ -24,7 +24,7 @@ import {
   DesignEraSchema,
   StyleDriftReportSchema,
   ArchetypeRetrievalResultSchema,
-  ArchetypeRetrievalRequest,
+  type ArchetypeRetrievalRequest,
 } from '../packages/contracts/src/index.ts';
 
 test('Design DNA: Feature Extraction across single pages, spreads, and margins (#15)', async () => {

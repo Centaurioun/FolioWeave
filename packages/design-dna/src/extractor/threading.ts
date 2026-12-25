@@ -1,5 +1,5 @@
-import { IdmlStoryRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
-import { ExtractedStoryThreading } from './types.ts';
+import { type IdmlStoryRecord, type IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
+import { type ExtractedStoryThreading } from './types.ts';
 
 export function extractStoryThreading(
   stories: IdmlStoryRecord[],

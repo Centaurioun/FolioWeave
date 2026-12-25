@@ -1,5 +1,5 @@
-import { IdmlImageFrameRecord } from '../../../contracts/src/index.ts';
-import { ExtractedImageOccupancy, ExtractedImageFrameItem, ExtractedPageGeometry } from './types.ts';
+import { type IdmlImageFrameRecord } from '../../../contracts/src/index.ts';
+import { type ExtractedImageOccupancy, type ExtractedImageFrameItem, type ExtractedPageGeometry } from './types.ts';
 import { resolveFramePage, usableFrameBounds } from './geometry-evidence.ts';
 
 type Rect={top:number;left:number;bottom:number;right:number};

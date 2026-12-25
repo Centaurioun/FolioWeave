@@ -35,8 +35,13 @@ export type StoryFlowAnalysisRequest = z.infer<typeof StoryFlowAnalysisRequestSc
 export type StoryFlowContinuationRequest = z.infer<typeof StoryFlowContinuationRequestSchema>;
 
 export class StoryFlowServiceError extends Error {
-  constructor(readonly status: number, readonly code: string) {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string) {
     super(code);
+    this.status = status;
+    this.code = code;
     this.name = 'StoryFlowServiceError';
   }
 }
@@ -58,7 +63,11 @@ function refusedResult(plan: VersionedIssuePlan, sourceIdmlSha256: string, code:
 }
 
 export class StoryFlowReviewService {
-  constructor(private readonly repository: ProjectRepository) {}
+  private readonly repository: ProjectRepository;
+
+  constructor(repository: ProjectRepository) {
+    this.repository = repository;
+  }
 
   async analyze(projectId: string, requestInput: unknown) {
     const parsed = StoryFlowAnalysisRequestSchema.safeParse(requestInput);

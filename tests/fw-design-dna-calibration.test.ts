@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  DesignEra,
+  type DesignEra,
   DesignEraSchema,
-  ProvenanceRichLayoutArchetype,
+  type ProvenanceRichLayoutArchetype,
   SCHEMA_VERSION,
 } from '../packages/contracts/src/index.ts';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';

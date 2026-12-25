@@ -4,8 +4,8 @@ import { fork } from 'node:child_process';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.js';
-import { preIntentBindingDigest } from '../src/server/execution-authority-reconciliation.js';
+import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.ts';
+import { preIntentBindingDigest } from '../src/server/execution-authority-reconciliation.ts';
 
 const actorId = 'synthetic-actor';
 function setup(t: test.TestContext) {
@@ -37,7 +37,7 @@ test('death after prebinding requires fenced, authenticated release before retir
   x.store.close();
   const child = fork(new URL('./fixtures/r59-preintent-child.ts', import.meta.url),
     [JSON.stringify({ dataRoot: x.root, runId: x.runId, reservationId: x.reservationId, jobId: x.jobId })],
-    { execArgv: ['--import', 'tsx'], stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+    { execArgv: ['--experimental-strip-types'], stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
   let stderr = '';
   child.stderr?.on('data', chunk => { stderr += String(chunk); });
   const timeout = setTimeout(() => child.kill('SIGKILL'), 15_000);

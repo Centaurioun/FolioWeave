@@ -58,7 +58,7 @@ test('R65 real bridge reads initialized repository without opening editorial mat
       resolveSession: id => id === 'session-1' ? { secret, readCredential } : null });
     const before = tree(path.join(root, 'projects'));
     await client.connect(new StdioClientTransport({ command: process.execPath,
-      args: ['--import', 'tsx', path.resolve('scripts/r65-read-ipc-bridge.ts')],
+      args: ['--experimental-strip-types', path.resolve('scripts/r65-read-ipc-bridge.ts')],
       env: { ...process.env, FW_READ_IPC_CONFIG: JSON.stringify({ socketPath, binding, sessionId: 'session-1', secret }) } as Record<string, string>,
       stderr: 'pipe' }), { timeout: 5000 });
     for (const [name, args, expected] of [
@@ -102,7 +102,7 @@ test('R65 real bridge refuses uninitialized repository without creating it', { t
     host = await listenReadIpc({ socketPath, binding, authority, source,
       resolveSession: id => id === 'session-1' ? { secret, readCredential } : null });
     await client.connect(new StdioClientTransport({ command: process.execPath,
-      args: ['--import', 'tsx', path.resolve('scripts/r65-read-ipc-bridge.ts')],
+      args: ['--experimental-strip-types', path.resolve('scripts/r65-read-ipc-bridge.ts')],
       env: { ...process.env, FW_READ_IPC_CONFIG: JSON.stringify({ socketPath, binding, sessionId: 'session-1', secret }) } as Record<string, string>,
       stderr: 'pipe' }), { timeout: 5000 });
     const response = await client.callTool({ name: 'system_status', arguments: {} }, undefined, { timeout: 6000 });

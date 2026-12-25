@@ -1,4 +1,4 @@
-import { openExecutionAuthority } from '../../src/server/execution-authority-store.js';
+import { openExecutionAuthority } from '../../src/server/execution-authority-store.ts';
 
 const { dataRoot, runId, reservationId, jobId } = JSON.parse(process.argv[2]);
 const store = openExecutionAuthority({ dataRoot });

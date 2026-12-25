@@ -2,23 +2,23 @@ import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import { z } from 'zod';
 import {
-  EditOperation,
+  type EditOperation,
   EditorialContentRoleSchema,
-  IdmlInspectionReport,
+  type IdmlInspectionReport,
   ProjectRecordSchema,
   SCHEMA_VERSION,
-  SemanticDocumentContext,
-  StructuredArticle,
-  UploadedFileRecord,
+  type SemanticDocumentContext,
+  type StructuredArticle,
+  type UploadedFileRecord,
   UploadedFileRecordSchema,
   validateStoryTarget,
-  VersionedIssuePlan,
+  type VersionedIssuePlan,
   VersionedIssuePlanSchema,
 } from '../../contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../idml-core/src/index.ts';
 import {
   compileDocxFidelity,
-  DocxFidelityCompilationResult,
+  type DocxFidelityCompilationResult,
   parseDocxBuffer,
 } from '../../docx-core/src/index.ts';
 import {
@@ -28,14 +28,14 @@ import {
 import {
   evaluateSyntheticPilotObservation,
   PILOT_READ_ONLY_CAPABILITIES,
-  PilotHostObservation,
-  PilotProbeRequest,
+  type PilotHostObservation,
+  type PilotProbeRequest,
   PilotProbeRequestSchema,
-  PilotTrustedContext,
+  type PilotTrustedContext,
 } from '../../native-bridge/src/pilot-protocol.ts';
 import {
   buildIssueProductionOutput,
-  IssueProductionOutput,
+  type IssueProductionOutput,
 } from '../../../src/server/production-output.ts';
 
 /**

@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import JSZip from 'jszip';
 import {
-  EditOperation,
+  type EditOperation,
   SCHEMA_VERSION,
-  SemanticDocumentContext,
+  type SemanticDocumentContext,
   UploadedFileRecordSchema,
   validateStoryTarget,
 } from '../packages/contracts/src/index.ts';
@@ -13,7 +13,7 @@ import {
   assertXmlSafeNoEntities,
   inspectIdmlBuffer,
   inspectRawZipCentralDirectory,
-  ZipSecurityLimits,
+  type ZipSecurityLimits,
 } from '../packages/idml-core/src/index.ts';
 import {
   compileDocxFidelity,
@@ -22,9 +22,9 @@ import {
 import {
   evaluateSyntheticPilotObservation,
   PILOT_READ_ONLY_CAPABILITIES,
-  PilotHostObservation,
+  type PilotHostObservation,
   PilotProbeRequestSchema,
-  PilotTrustedContext,
+  type PilotTrustedContext,
 } from '../packages/native-bridge/src/pilot-protocol.ts';
 import {
   buildSyntheticGoldenIssueSuite,

@@ -66,10 +66,16 @@ function freezeSnapshot<T>(value: T): FrozenScope<T> {
 }
 
 export class ExecutionCoordinator<Scope> {
+  private readonly authority: ExecutionAuthorityPort<Scope>;
+  private readonly worker: TrustedExecutionWorker<Scope>;
+
   constructor(
-    private readonly authority: ExecutionAuthorityPort<Scope>,
-    private readonly worker: TrustedExecutionWorker<Scope>,
-  ) {}
+    authority: ExecutionAuthorityPort<Scope>,
+    worker: TrustedExecutionWorker<Scope>,
+  ) {
+    this.authority = authority;
+    this.worker = worker;
+  }
 
   async execute(input: { runId: string; actorId: string; admissionId: string }): Promise<{
     runId: string;

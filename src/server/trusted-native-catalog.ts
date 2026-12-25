@@ -85,7 +85,11 @@ function parseRequest(input: unknown): TrustedCatalogRequest {
  * after restart, ambiguous mappings, or changed state all refuse before dispatch.
  */
 export class TrustedNativeCatalog {
-  constructor(readonly options: TrustedNativeCatalogOptions) {}
+  readonly options: TrustedNativeCatalogOptions;
+
+  constructor(options: TrustedNativeCatalogOptions) {
+    this.options = options;
+  }
 
   async resolve(input: unknown): Promise<TrustedCatalogResolution> {
     const request = parseRequest(input);

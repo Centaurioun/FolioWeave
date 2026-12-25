@@ -36,8 +36,11 @@ export interface ObservedChannelSession {
  */
 export class NativeChannelSessionManager {
   private readonly sessions = new Map<string, StoredSession>();
+  private readonly now: () => number;
 
-  constructor(private readonly now: () => number = Date.now) {}
+  constructor(now: () => number = Date.now) {
+    this.now = now;
+  }
 
   issue(targetValue: unknown, pluginSha256: string, expectedHostVersion: string, expectedUxpVersion: string, lifetimeMs = 60_000): HostChannelTicket {
     if (this.sessions.size >= MAX_RETAINED_SESSIONS) throw new Error('Host channel session capacity reached; restart is required to clear replay state');

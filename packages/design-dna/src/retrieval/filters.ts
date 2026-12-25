@@ -1,7 +1,7 @@
 import {
-  ArchetypeRetrievalRequest,
-  ProvenanceRichLayoutArchetype,
-  NoMatchDiagnosticReason,
+  type ArchetypeRetrievalRequest,
+  type ProvenanceRichLayoutArchetype,
+  type NoMatchDiagnosticReason,
 } from '../../../contracts/src/index.ts';
 
 export interface HardFilterEvaluation {

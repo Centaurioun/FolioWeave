@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import {
-  RendererAdapter,
-  RenderJobRequest,
-  RenderStatus,
-  RenderArtifact,
+  type RendererAdapter,
+  type RenderJobRequest,
+  type RenderStatus,
+  type RenderArtifact,
 } from '../../contracts/src/index.ts';
 
 export * from './native-audit.ts';

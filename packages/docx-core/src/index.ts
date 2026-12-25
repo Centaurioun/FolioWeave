@@ -1,18 +1,18 @@
 import crypto from 'node:crypto';
 import { XMLParser } from 'fast-xml-parser';
 import {
-  ContentSegment,
-  ContentSegmentRole,
-  DocxTrackedRevision,
-  EditorialContentRole,
+  type ContentSegment,
+  type ContentSegmentRole,
+  type DocxTrackedRevision,
+  type EditorialContentRole,
   SCHEMA_VERSION,
-  StructuredArticle,
+  type StructuredArticle,
   StructuredArticleSchema,
 } from '../../contracts/src/index.ts';
 import {
   assertXmlSafeNoEntities,
   loadAndValidateZipArchive,
-  ZipSecurityLimits,
+  type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 
 export { buildDocxContentLedger } from './content-ledger.ts';

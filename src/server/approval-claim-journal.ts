@@ -62,13 +62,20 @@ export type AdmissionErrorCode =
   | 'JOURNAL_CORRUPT_RECONCILIATION_REQUIRED';
 
 export class ApprovalAdmissionError extends Error {
+  readonly code: AdmissionErrorCode;
+  readonly httpStatus: number;
+  readonly reason: string;
+
   constructor(
-    readonly code: AdmissionErrorCode,
-    readonly httpStatus: number,
-    readonly reason: string,
+    code: AdmissionErrorCode,
+    httpStatus: number,
+    reason: string,
     message?: string,
   ) {
     super(message ?? `${code}: ${reason}`);
+    this.code = code;
+    this.httpStatus = httpStatus;
+    this.reason = reason;
     this.name = 'ApprovalAdmissionError';
   }
 }

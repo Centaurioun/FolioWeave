@@ -1,10 +1,10 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
-  AIArticleProposal,
+  type AIArticleProposal,
   AIArticleProposalSchema,
-  LayoutArchetype,
+  type LayoutArchetype,
   SCHEMA_VERSION,
-  StructuredArticle,
+  type StructuredArticle,
 } from '../../contracts/src/index.ts';
 
 const STRUCTURAL_SLOT_ALLOWLIST = new Set([

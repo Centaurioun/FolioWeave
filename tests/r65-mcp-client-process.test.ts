@@ -70,7 +70,7 @@ async function fixture() {
     clients.push(client);
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: ['--import', 'tsx', path.resolve('scripts/r65-read-ipc-bridge.ts')],
+      args: ['--experimental-strip-types', path.resolve('scripts/r65-read-ipc-bridge.ts')],
       env: { ...process.env, FW_READ_IPC_CONFIG: JSON.stringify(config) } as Record<string, string>,
       stderr: 'pipe',
     });

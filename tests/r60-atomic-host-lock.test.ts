@@ -50,7 +50,7 @@ for (const phase of ['before', 'after'] as const) {
       throw Error('fault was not reached');
     `;
     try {
-      const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], { encoding: 'utf8', timeout: 10000 });
+      const child = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script], { encoding: 'utf8', timeout: 10000 });
       assert.equal(child.signal, 'SIGKILL', child.stderr);
       const payload = JSON.parse(await readFile(lock, 'utf8'));
       assert.equal(payload.state, phase === 'before' ? 'reserved' : 'dispatched');
@@ -96,7 +96,7 @@ for (const fault of ['write', 'sync', 'substitute', 'stat'] as const) {
       assert.equal(called, false);
     `;
     try {
-      const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], { encoding: 'utf8', timeout: 10000 });
+      const child = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script], { encoding: 'utf8', timeout: 10000 });
       assert.equal(child.status, 0, child.stderr);
       const files = await readdir(dir);
       if (fault === 'stat' || fault === 'substitute') {

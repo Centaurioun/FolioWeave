@@ -18,7 +18,7 @@ import {
   NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
   buildResolvedTargetProjection,
   canonicalizeIssueCompositionProposal,
-  EditOperation,
+  type EditOperation,
   EditOperationSchema,
   IssuePlanArticleItemSchema,
   IssueSectionConstraintSchema,
@@ -27,7 +27,7 @@ import {
   isIssueCompositionRecordComplete,
   SCHEMA_VERSION,
   validateStoryTarget,
-  VersionedIssuePlan,
+  type VersionedIssuePlan,
   VersionedIssuePlanSchema,
 } from './packages/contracts/src/index.ts';
 import {
@@ -52,7 +52,7 @@ import {
 } from './packages/fixtures/src/index.ts';
 import { ProjectRepository, projectRepository } from './src/server/repository.ts';
 import { CompositionRefusalError, composeOverflowSafeV1, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
-import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
+import { LocalApprovalStore, type ApprovalScope } from './src/server/approval-store.ts';
 import {
   admitApprovedNativeOperation,
   ApprovalAdmissionError,

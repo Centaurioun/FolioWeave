@@ -6,13 +6,13 @@ import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { spawnSync } from 'node:child_process';
 import express from 'express';
-import { createAppServer } from '../server.js';
-import { LocalPairing } from '../src/server/local-pairing.js';
-import { registerExecutionAuthorityRoutes } from '../src/server/execution-authority-routes.js';
-import { openExecutionAuthority } from '../src/server/execution-authority-store.js';
-import { ExecutionCoordinator } from '../src/server/execution-coordinator.js';
-import { provisionExecutionAuthority } from '../tools/native-inspector/provision-execution-authority.js';
-import { callExecutionAuthority, ExecutionAuthorityClientError } from '../src/lib/execution-authority-client.js';
+import { createAppServer } from '../server.ts';
+import { LocalPairing } from '../src/server/local-pairing.ts';
+import { registerExecutionAuthorityRoutes } from '../src/server/execution-authority-routes.ts';
+import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
+import { ExecutionCoordinator } from '../src/server/execution-coordinator.ts';
+import { provisionExecutionAuthority } from '../tools/native-inspector/provision-execution-authority.ts';
+import { callExecutionAuthority, ExecutionAuthorityClientError } from '../src/lib/execution-authority-client.ts';
 
 function temporaryRoot(t: test.TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'fw-entrypoints-')));
@@ -81,7 +81,7 @@ test('legacy command refuses before loading key files or opening caller paths', 
   const command = 'tools/native-inspector/run-native-publishing-engine.ts';
   const env = { ...process.env, FOLIOWEAVE_APPROVAL_HMAC_KEY: '',
     FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE: join(root, 'missing-key') };
-  const run = (args: string[]) => spawnSync(process.execPath, ['--import', 'tsx', command, ...args], { env, encoding: 'utf8' });
+  const run = (args: string[]) => spawnSync(process.execPath, ['--experimental-strip-types', command, ...args], { env, encoding: 'utf8' });
   const help = run(['--help']);
   assert.equal(help.status, 0);
   assert.match(help.stdout, /authenticated.*execution-authority/);

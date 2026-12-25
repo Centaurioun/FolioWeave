@@ -7,10 +7,10 @@ import { mkdtempSync, realpathSync, rmSync, readFileSync, writeFileSync, copyFil
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { createCoordinatedRecoveryReceipts } from '../src/server/coordinated-recovery-verifier.js';
-import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, validateRecoveryProof, validateLockRelease, type RecoveryBinding } from '../src/server/execution-authority-reconciliation.js';
-import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.js';
-import { acquireDurableHostLock } from '../packages/native-bridge/src/durable-host-lock.js';
+import { createCoordinatedRecoveryReceipts } from '../src/server/coordinated-recovery-verifier.ts';
+import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, validateRecoveryProof, validateLockRelease, type RecoveryBinding } from '../src/server/execution-authority-reconciliation.ts';
+import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.ts';
+import { acquireDurableHostLock } from '../packages/native-bridge/src/durable-host-lock.ts';
 
 test('supported lock acquisitions serialize across processes on an isolated path', { timeout: 15000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'fw-r60-writers-'));
@@ -30,7 +30,7 @@ test('supported lock acquisitions serialize across processes on an isolated path
       process.stdout.write('conflict\\n');
     }
   `;
-  const children = ['first', 'second'].map(job => spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, lock, job], { stdio: ['pipe', 'pipe', 'pipe'] }));
+  const children = ['first', 'second'].map(job => spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script, lock, job], { stdio: ['pipe', 'pipe', 'pipe'] }));
   t.after(() => { for (const child of children) child.kill(); });
   const results = await Promise.all(children.map(child => new Promise<string>((resolve, reject) => {
     let stderr = '';

@@ -100,8 +100,11 @@ function producerComputeDigests(schemaDescriptor: unknown, envelope: Record<stri
 // ---------------------------------------------------------------------------
 
 class ContractAdmissionError extends Error {
-  constructor(readonly code: string, message: string) {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
     super(`${code}: ${message}`);
+    this.code = code;
     this.name = 'ContractAdmissionError';
   }
 }

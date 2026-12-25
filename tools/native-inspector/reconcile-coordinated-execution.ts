@@ -1,12 +1,12 @@
-import { DurableRecoveryStore, reconcileJob, releaseReconciledHostLock } from '../../packages/native-bridge/src/recovery-engine.js';
-import type { AppleEventScriptRunner } from '../../packages/native-bridge/src/appleevent-runner.js';
+import { DurableRecoveryStore, reconcileJob, releaseReconciledHostLock } from '../../packages/native-bridge/src/recovery-engine.ts';
+import type { AppleEventScriptRunner } from '../../packages/native-bridge/src/appleevent-runner.ts';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
-import { probeProcessState } from '../../packages/native-bridge/src/durable-host-lock.js';
-import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, type RecoveryBinding } from '../../src/server/execution-authority-reconciliation.js';
-import { createCoordinatedRecoveryReceipts } from '../../src/server/coordinated-recovery-verifier.js';
-import type { openExecutionAuthority } from '../../src/server/execution-authority-store.js';
+import { probeProcessState } from '../../packages/native-bridge/src/durable-host-lock.ts';
+import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, type RecoveryBinding } from '../../src/server/execution-authority-reconciliation.ts';
+import { createCoordinatedRecoveryReceipts } from '../../src/server/coordinated-recovery-verifier.ts';
+import type { openExecutionAuthority } from '../../src/server/execution-authority-store.ts';
 
 type Quiescence = NonNullable<Parameters<typeof reconcileJob>[1]>['operatorQuiescence'];
 type Authority = ReturnType<typeof openExecutionAuthority>;

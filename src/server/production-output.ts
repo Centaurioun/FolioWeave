@@ -1,21 +1,21 @@
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import {
-  IdmlInspectionReport,
-  IssuePlanArticleItem,
-  StructuredArticle,
+  type IdmlInspectionReport,
+  type IssuePlanArticleItem,
+  type StructuredArticle,
   StructuredArticleSchema,
-  UploadedFileRecord,
-  VersionedIssuePlan,
+  type UploadedFileRecord,
+  type VersionedIssuePlan,
   VersionedIssuePlanSchema,
 } from '../../packages/contracts/src/index.ts';
 import { buildArticleEditorialLedger } from '../../packages/docx-core/src/index.ts';
 import {
   buildOfflineProofBundle,
   evaluatePrintVisualPreflight,
-  HumanEditorialReviewRecord,
-  OfflineProofBundle,
-  PrintVisualPreflightInput,
+  type HumanEditorialReviewRecord,
+  type OfflineProofBundle,
+  type PrintVisualPreflightInput,
 } from '../../packages/renderer-contracts/src/index.ts';
 
 const sha256 = (bytes: Buffer): string => crypto.createHash('sha256').update(bytes).digest('hex');

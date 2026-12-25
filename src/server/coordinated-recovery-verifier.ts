@@ -4,7 +4,7 @@ import { open, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, type RecoveryBinding,
   preIntentBindingDigest, type PreIntentBinding, type TrustedPreIntentVerifier,
-  type TrustedRecoveryVerifier, type VerifiedRecoveryProof, type VerifiedLockRelease } from './execution-authority-reconciliation.js';
+  type TrustedRecoveryVerifier, type VerifiedRecoveryProof, type VerifiedLockRelease } from './execution-authority-reconciliation.ts';
 
 type Prepared = { kind: 'prepared'; bindingDigest: string; outcome: 'succeeded' | 'failed'; reconciledAt: number; sealedProofDigest: string };
 type Released = { kind: 'released'; bindingDigest: string; sealedProofDigest: string; releasedAt: number };
