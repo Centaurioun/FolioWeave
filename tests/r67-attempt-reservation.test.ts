@@ -164,3 +164,18 @@ test('launch capability is issuer-bound, journal-bound, and single use', () => {
     assert.throws(() => issuer.consume(second, second.runId), /INVALID_CAPABILITY/);
   } finally { f.close(); }
 });
+
+test('third attempt cannot reuse any earlier candidate tree', () => {
+  const f = fixture();
+  try {
+    const first = f.claim(f.options).finish({ outcome: 'failed', code: 'PROBE_FAILED' });
+    const second = f.commit('second');
+    review(f.root, 2, second, first.sha256);
+    const terminal = f.claim(second).finish({ outcome: 'failed', code: 'PROBE_FAILED' });
+    const reused = f.commit('initial');
+    assert.equal(reused.tree, f.options.tree);
+    assert.notEqual(reused.head, f.options.head);
+    review(f.root, 3, reused, terminal.sha256);
+    assert.throws(() => f.claim(reused), /CORRECTION_REQUIRED/);
+  } finally { f.close(); }
+});

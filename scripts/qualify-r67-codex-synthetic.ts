@@ -10,6 +10,10 @@ import { ProbeFailure, ProbeReceiptSchema, ProbeFailureSchema, createProbeJourna
 import { createProbeReceipt, runIsolatedCodexProbe } from './r67-codex-app-server-probe.ts';
 import { claimR67Attempt, type R67Receipt } from './r67-attempt-reservation.ts';
 
+const ESBUILD_SHA256 = '3e030ee2aa86ad3c33e5e95ae0e53bb03de40e0da35c9b1180a67de4a497cae5';
+const BRIDGE_SHA256 = '667b55615b38fadabcca5a8c10fc253eacf7a10785c621a92cb4cc16f56a315f';
+const sha256 = (file: string) => createHash('sha256').update(readFileSync(file)).digest('hex');
+
 // Explicit one-shot synthetic qualification. A durable claim precedes all
 // process launches; an interrupted process leaves a pending hold.
 async function qualify() {
@@ -39,13 +43,17 @@ async function qualify() {
     validateProbeSocketPaths(root, path.join(root,'read.sock'));
     const journal = createProbeJournal(root, receipt.runId);
     const bridge = path.join(root, 'bridge.mjs');
-    execFileSync(path.resolve('node_modules/.bin/esbuild'), [
-      'scripts/r65-read-ipc-bridge.ts', '--bundle', '--platform=node', '--format=esm',
+    if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('UNSUPPORTED_BUILD_HOST');
+    const esbuild = realpathSync(path.resolve('node_modules/@esbuild/darwin-arm64/bin/esbuild'));
+    if (sha256(esbuild) !== ESBUILD_SHA256) throw new Error('BUILD_TOOL_MISMATCH');
+    execFileSync(esbuild, [
+      'scripts/r65-read-ipc-bridge.ts', '--bundle', '--platform=node', '--format=esm', '--minify',
       '--banner:js=import {createRequire} from "node:module"; const require=createRequire(import.meta.url);',
       `--outfile=${bridge}`,
     ], { stdio: 'pipe', env: { PATH: [path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter), TMPDIR: tmpdir() } });
     chmodSync(bridge, 0o600);
-    const bridgeSha256 = createHash('sha256').update(readFileSync(bridge)).digest('hex');
+    const bridgeSha256 = sha256(bridge);
+    if (bridgeSha256 !== BRIDGE_SHA256) throw new Error('BRIDGE_DIGEST_MISMATCH');
     const binding: ReadBinding = { workspaceId: 'workspace-1', serviceId: 'service-1', runtimeVersion: 'runtime-1',
       schemaVersion: READ_SCHEMA_VERSION, authorityGeneration: 'generation-1' };
     const identity: ReadIdentity = { binding, actorId: 'actor-1',

@@ -182,6 +182,7 @@ function claimAtRoot(root: string, options: R67ClaimOptions) {
   const names = readdirSync(root);
   if (names.some(name => !/^(claim|terminal|review)-[1-3]\.json$/.test(name))) fail('UNEXPECTED_RECORD');
   let previous: { claim: ClaimRecord; digest: string } | undefined;
+  const usedHeads = new Set<string>(), usedTrees = new Set<string>();
   let ordinal = 1;
   for (; ordinal <= 3; ordinal++) {
     const record = readPrivate(root, 'claim-' + ordinal + '.json');
@@ -192,6 +193,8 @@ function claimAtRoot(root: string, options: R67ClaimOptions) {
       break;
     }
     const claim = parseClaim(record.value, ordinal);
+    if (usedHeads.has(claim.head) || usedTrees.has(claim.tree)) fail('CORRECTION_REQUIRED');
+    usedHeads.add(claim.head); usedTrees.add(claim.tree);
     if (previous) {
       if (claim.priorReceiptSha256 !== previous.digest || claim.head === previous.claim.head || claim.tree === previous.claim.tree ||
           claim.reviewSha256 !== readReview(root, ordinal, claim, previous.digest)) fail('BROKEN_CHAIN');
@@ -204,7 +207,7 @@ function claimAtRoot(root: string, options: R67ClaimOptions) {
   if (ordinal > 3) return fail('LIMIT_REACHED');
   let reviewSha256: string | null = null;
   if (previous) {
-    if (options.head === previous.claim.head || options.tree === previous.claim.tree) fail('CORRECTION_REQUIRED');
+    if (usedHeads.has(options.head) || usedTrees.has(options.tree)) fail('CORRECTION_REQUIRED');
     reviewSha256 = readReview(root, ordinal, options, previous.digest);
   }
   const claim: ClaimRecord = {
