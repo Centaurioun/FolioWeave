@@ -1,0 +1,18 @@
+{
+  "name": "@folioweave/docx-core",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Deterministic DOCX ZIP/XML parser, content ledger, and offline fidelity compiler",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@folioweave/contracts": "workspace:*",
+    "@folioweave/idml-core": "workspace:*",
+    "fast-xml-parser": "^5.11.2",
+    "zod": "^4.6.7"
+  }
+}

@@ -5,12 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Express } from 'express';
 import test from 'node:test';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { projectRepository } from '../src/server/repository.ts';
 import { createAppServer } from '../server.ts';
-import { PilotStaticUXPReportSchema } from '../packages/native-bridge/src/pilot-protocol.ts';
+import { PilotStaticUXPReportSchema } from '@folioweave/native-bridge';
 
 const SECRET = 'g1-host-channel-test-secret-0123456789';
 async function listen(app: Express) {

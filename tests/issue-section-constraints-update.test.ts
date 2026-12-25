@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { digestIssueCompositionProposal, SCHEMA_VERSION, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
-import { applyIssuePlanUpdate, type IssuePlanValidationContext } from '../packages/issue-planner/src/index.ts';
+import { digestIssueCompositionProposal, SCHEMA_VERSION, type VersionedIssuePlan } from '@folioweave/contracts';
+import { applyIssuePlanUpdate, type IssuePlanValidationContext } from '@folioweave/issue-planner';
 
 const context: IssuePlanValidationContext = {
   knownArticleIds: new Set(['article-a', 'article-b']),

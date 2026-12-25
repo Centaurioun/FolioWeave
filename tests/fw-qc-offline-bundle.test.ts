@@ -8,7 +8,7 @@ import {
   OPENTYPE_FSTYPE_RESTRICTED_LICENSE_BIT,
   HumanEditorialReviewRecordSchema,
   verifyHumanEditorialReviewRecord,
-} from '../packages/renderer-contracts/src/index.ts';
+} from '@folioweave/renderer-contracts';
 import {
   buildStructuralQcLintSummary,
   type IssueCompositionQcReport,

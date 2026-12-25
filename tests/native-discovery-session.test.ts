@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { HOST_DISCOVERY_CLASSIFICATION } from '../packages/native-bridge/src/host-discovery-protocol.ts';
+import { HOST_DISCOVERY_CLASSIFICATION } from '@folioweave/native-bridge';
 import { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
 import { NativeChannelSessionManager } from '../src/server/native-channel-session.ts';
 

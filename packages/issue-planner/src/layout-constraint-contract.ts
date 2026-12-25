@@ -5,7 +5,7 @@ import {
   LockedArticleConstraintSchema,
   OfflinePageFitEvidenceClassificationSchema,
   SCHEMA_VERSION,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 export const WritingDirectionSchema = z.enum(['ltr', 'rtl', 'auto', 'mixed']);
 export type WritingDirection = z.infer<typeof WritingDirectionSchema>;

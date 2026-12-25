@@ -4,7 +4,7 @@ import {
   assertXmlSafeNoEntities,
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
-} from '../../idml-core/src/index.ts';
+} from '@folioweave/idml-core';
 
 export interface ContentLedgerOptions {
   articleId?: string;

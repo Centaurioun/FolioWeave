@@ -7,14 +7,14 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { types as nodeTypes } from 'node:util';
-import { SCHEMA_VERSION, type VersionedIssuePlan } from '../../contracts/src/index.ts';
+import { SCHEMA_VERSION, type VersionedIssuePlan } from '@folioweave/contracts';
 import {
   A4NativeInspectionRequestSchema,
   safeParseA4NativeInspectionResponse,
   safeParseNativeInspectionExtension,
   type NativeInspectionExtension,
-} from '../../renderer-contracts/src/native-inspection.ts';
-import { normalizeNativeInspectorReport } from '../../renderer-contracts/src/native-inspector-report-normalizer.ts';
+} from '@folioweave/renderer-contracts';
+import { normalizeNativeInspectorReport } from '@folioweave/renderer-contracts';
 import type { DurableHostLockHandle } from './durable-host-lock.ts';
 import { resolveNativeTarget, type TrustedTargetEvidence } from './target-resolver.ts';
 

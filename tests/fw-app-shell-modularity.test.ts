@@ -22,7 +22,7 @@ import type {
   IdmlInspectionReport,
   ProjectRecord,
   VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 

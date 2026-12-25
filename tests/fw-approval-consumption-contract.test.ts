@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { ApprovalScopeContractSchema } from '../packages/contracts/src/index.ts';
+import { ApprovalScopeContractSchema } from '@folioweave/contracts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ARTIFACT_DIR = path.join(REPO_ROOT, 'docs', 'orchestration', 'runs', 'FW-H0-RUN-20261223-01', 'FW-1.3.1');

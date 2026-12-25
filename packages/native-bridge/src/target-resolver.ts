@@ -11,7 +11,7 @@ import {
   type NativeInspectionRequest,
   type NativeInspectionError,
   type VersionedIssuePlan,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 /** Trusted catalog evidence. This interface must only be populated inside the local worker boundary. */
 export interface TrustedTargetArtifact extends NativeArtifactMetadata {

@@ -18,11 +18,11 @@ import {
   LayoutArchetype,
   StructuredArticle,
   VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   estimateHeuristicPageRange,
   UNASSIGNED_ARCHETYPE_ID,
-} from '../../packages/issue-planner/src/index.ts';
+} from '@folioweave/issue-planner';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
 
 interface IssuePlannerViewProps {

@@ -5,7 +5,7 @@ import {
   LayoutArchetype,
   SCHEMA_VERSION,
   StructuredArticle,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 const STRUCTURAL_SLOT_ALLOWLIST = new Set([
   'headline', 'subtitle', 'byline', 'heroImage', 'lead', 'heading', 'body',

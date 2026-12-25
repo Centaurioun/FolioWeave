@@ -12,8 +12,8 @@ import {
 import {
   IdmlInspectionReport,
   UploadedFileRecord,
-} from '../../packages/contracts/src/index.ts';
-import { buildIdmlSpreadPreview } from '../../packages/idml-core/src/structural-preview.ts';
+} from '@folioweave/contracts';
+import { buildIdmlSpreadPreview } from '@folioweave/idml-core/structural-preview';
 
 interface IdmlInspectorViewProps {
   files: UploadedFileRecord[];

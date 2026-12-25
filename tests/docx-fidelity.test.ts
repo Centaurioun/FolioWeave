@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { StructuredArticle } from '../packages/contracts/src/index.ts';
-import { buildDocxFidelityLedger } from '../packages/docx-core/src/fidelity.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
-import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
+import type { StructuredArticle } from '@folioweave/contracts';
+import { buildDocxFidelityLedger } from '@folioweave/docx-core';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
+import { buildDocxContentLedger } from '@folioweave/docx-core';
 import JSZip from 'jszip';
 import crypto from 'node:crypto';
 

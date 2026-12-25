@@ -20,54 +20,54 @@ import {
   type IdmlInspectionReport,
   type SemanticDocumentContext,
   type VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   buildGeometryToleranceManifest,
   calculateStyleDrift,
   evaluateDriftSensitivity,
   evaluateGeometryWithinTolerance,
   extractPublicationLayoutFeatures,
-} from '../packages/design-dna/src/index.ts';
+} from '@folioweave/design-dna';
 import {
   parseDocxBuffer,
-} from '../packages/docx-core/src/index.ts';
+} from '@folioweave/docx-core';
 import {
   buildDocxContentLedger,
-} from '../packages/docx-core/src/content-ledger.ts';
+} from '@folioweave/docx-core';
 import {
   buildAcademicRichObjectInventory,
-} from '../packages/docx-core/src/rich-objects.ts';
+} from '@folioweave/docx-core';
 import {
   assertBookmarkMapSidecarValid,
   buildBookmarkMapSidecar,
   verifyBookmarkMapSidecarIntegrity,
-} from '../packages/docx-core/src/bookmark-sidecar.ts';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+} from '@folioweave/docx-core';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
 import {
   buildSyntheticGoldenIssueSuite,
   verifyCorpusManifestIntegrity,
-} from '../packages/fixtures/src/corpus-fixtures.ts';
+} from '@folioweave/fixtures';
 import {
   assertXmlSafeNoEntities,
   inspectIdmlBuffer,
   inspectRawZipCentralDirectory,
-} from '../packages/idml-core/src/index.ts';
+} from '@folioweave/idml-core';
 import {
   composeIdmlStory,
   ComposerRichObjectGuardError,
   rewriteStoryXml,
-} from '../packages/idml-core/src/composer/index.ts';
+} from '@folioweave/idml-core';
 import {
   acquireDurableHostLock,
-} from '../packages/native-bridge/src/durable-host-lock.ts';
+} from '@folioweave/native-bridge';
 import {
   runSyntheticNativePublishingPilot,
   SyntheticPilotError,
   type SyntheticPilotApprovalRecord,
-} from '../packages/native-bridge/src/native-publishing-engine.ts';
+} from '@folioweave/native-bridge';
 import {
   DurableRecoveryStore,
-} from '../packages/native-bridge/src/recovery-engine.ts';
+} from '@folioweave/native-bridge';
 import {
   admitApprovedNativeOperation,
   ApprovalAdmissionError,

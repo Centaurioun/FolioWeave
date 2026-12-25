@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   prepareDocxFieldReference,
-} from '../packages/docx-core/src/reference-preparation.ts';
+} from '@folioweave/docx-core';
 
 test('prepares a quoted HTTPS HYPERLINK field with dual Unicode offsets', () => {
   const input = Object.freeze({

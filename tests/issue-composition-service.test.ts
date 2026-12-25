@@ -10,12 +10,12 @@ import {
   type IssueCompositionRequest,
   type NativeArtifactMetadata,
   type NativeJobRecord,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import { IdempotencyConflictError, NativeJobStore } from '../src/server/native-job-store.ts';
 import { IssueCompositionService, type IssueCompositionServiceDependencies } from '../src/server/issue-composition-service.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
-import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
 
 const hash = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
 const qcReport = (request: IssueCompositionRequest, source: Buffer, output: Buffer) => ({

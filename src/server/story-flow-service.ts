@@ -8,10 +8,10 @@ import {
   type LockedArticleConstraint,
   type StoryContinuationPlanningResult,
   type VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
-import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
-import { planWholeIssue } from '../../packages/issue-planner/src/index.ts';
-import { analyzeStoryFlows, planStoryContinuation } from '../../packages/story-flow/src/index.ts';
+} from '@folioweave/contracts';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
+import { planWholeIssue } from '@folioweave/issue-planner';
+import { analyzeStoryFlows, planStoryContinuation } from '@folioweave/story-flow';
 import { ProjectRepository } from './repository.ts';
 
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i);

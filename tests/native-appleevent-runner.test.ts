@@ -11,7 +11,7 @@ import {
   executeGoalATask02NativeExperiment,
   type AppleEventDispatchInput,
   type AppleEventDispatchOutput,
-} from '../packages/native-bridge/src/appleevent-runner.ts';
+} from '@folioweave/native-bridge';
 
 const jsxSource = readFileSync(DEFAULT_HOST_RUNTIME_JSX_PATH, 'utf8');
 

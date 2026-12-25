@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { Express } from 'express';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { projectRepository } from '../src/server/repository.ts';

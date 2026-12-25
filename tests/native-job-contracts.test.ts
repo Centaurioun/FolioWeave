@@ -4,7 +4,7 @@ import {
   NativeJobRecordSchema,
   NativeJobStateSchema,
   isAllowedNativeJobTransition,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 const record = {
   schemaVersion: 1,

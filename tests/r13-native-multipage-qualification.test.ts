@@ -17,25 +17,25 @@ import {
   type IdmlInspectionReport,
   type SemanticDocumentContext,
   type VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
   buildTurkishMultiPageSyntheticPair,
   type SyntheticDocxVariant,
   type SyntheticIdmlVariant,
-} from '../packages/fixtures/src/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+} from '@folioweave/fixtures';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
 import {
   ComposedIdmlVerificationError,
   verifyNativeStoryTextFidelity,
-} from '../packages/native-bridge/src/composed-idml-verification.ts';
+} from '@folioweave/native-bridge';
 import {
   executeSyntheticNativePublishingPipeline as syntheticPipeline,
   type AdmissionClaimBinding,
   type NativePublishingApproval,
   type NativePublishingEngineReceipt,
-} from '../packages/native-bridge/src/native-publishing-engine.ts';
+} from '@folioweave/native-bridge';
 import {
   assertLivePdfQualificationAcceptance,
   exportNativePdfProof,
@@ -45,10 +45,10 @@ import {
   verifyOrderedPdfTextCoverage,
   type NativePdfProofReceipt,
   type PdfFileInspector,
-} from '../packages/native-bridge/src/pdf-proof-service.ts';
-import { DurableRecoveryStore } from '../packages/native-bridge/src/recovery-engine.ts';
-import { DocxPlacementError } from '../packages/native-bridge/src/story-placement-service.ts';
-import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
+} from '@folioweave/native-bridge';
+import { DurableRecoveryStore } from '@folioweave/native-bridge';
+import { DocxPlacementError } from '@folioweave/native-bridge';
+import { analyzeStoryFlows } from '@folioweave/story-flow';
 import { createAppServer } from '../server.ts';
 import { ApprovalClaimJournal } from '../src/server/approval-claim-journal.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';

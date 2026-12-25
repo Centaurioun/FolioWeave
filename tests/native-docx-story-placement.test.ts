@@ -5,13 +5,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import JSZip from 'jszip';
-import { compileDocxFidelity } from '../packages/docx-core/src/index.ts';
-import type { SemanticDocumentContext } from '../packages/contracts/src/index.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { compileDocxFidelity } from '@folioweave/docx-core';
+import type { SemanticDocumentContext } from '@folioweave/contracts';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
 import {
   DocxPlacementError,
   placeDocxIntoNativeStory,
-} from '../packages/native-bridge/src/story-placement-service.ts';
+} from '@folioweave/native-bridge';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
 test('Task #06: Native DOCX placement into authorized Story (success path)', async () => {

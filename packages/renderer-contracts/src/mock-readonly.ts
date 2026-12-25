@@ -8,7 +8,7 @@ import {
   type NativeInspectionRequest,
   type NativeInspectionEnvelope,
   type NativeTarget,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 const CAPABILITIES = Object.freeze(['inspect-read-only', 'inspect-geometry', 'inspect-stories', 'inspect-styles'] as const);
 const REQUEST_CAPABILITIES = new Set(['inspect-geometry', 'inspect-stories', 'inspect-styles']);

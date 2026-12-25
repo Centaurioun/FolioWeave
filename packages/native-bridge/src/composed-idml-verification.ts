@@ -3,8 +3,8 @@ import { z } from 'zod';
 import type {
   IdmlInspectionReport,
   IdmlTextFrameRecord,
-} from '../../contracts/src/index.ts';
-import type { TypographyLockSpec } from '../../story-flow/src/index.ts';
+} from '@folioweave/contracts';
+import type { TypographyLockSpec } from '@folioweave/story-flow';
 import type { AppleEventScriptRunner } from './appleevent-runner.ts';
 import { DocxPlacementError } from './story-placement-service.ts';
 

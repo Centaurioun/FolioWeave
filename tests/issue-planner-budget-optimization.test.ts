@@ -2,14 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BudgetValidationAndOptimizationReportSchema,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   buildSyntheticTwentyArticleCorpus as buildTwentyArticleCorpus,
   computePlacementSchedule,
   computeParityPadding,
   planWholeIssue,
   validateAndOptimizeIssueBudget,
-} from '../packages/issue-planner/src/index.ts';
+} from '@folioweave/issue-planner';
 
 test('#34 Page Budget & Parity: computeParityPadding calculates recto (odd) and verso (even) padding accurately', () => {
   assert.equal(computeParityPadding(1, 'recto'), 0);

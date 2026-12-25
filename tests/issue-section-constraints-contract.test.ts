@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { digestIssueCompositionProposal, SCHEMA_VERSION, VersionedIssuePlanSchema } from '../packages/contracts/src/index.ts';
+import { digestIssueCompositionProposal, SCHEMA_VERSION, VersionedIssuePlanSchema } from '@folioweave/contracts';
 
 function makePlan(sectionConstraints?: unknown, sectionIds: Array<string | undefined> = ['section-features', 'section-features']) {
   const articles = sectionIds.map((sectionId, index) => ({

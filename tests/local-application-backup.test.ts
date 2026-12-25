@@ -10,7 +10,7 @@ import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
 import { resolveApprovalStorePath } from '../server.ts';
 
 const hash = (letter: string) => letter.repeat(64);

@@ -1,4 +1,4 @@
-import { IdmlInspectionReport } from '../../../contracts/src/index.ts';
+import { IdmlInspectionReport } from '@folioweave/contracts';
 import { extractPageGeometries } from './geometry.ts';
 import { extractGridStructure } from './grids.ts';
 import { extractWhitespaceMetrics } from './whitespace.ts';

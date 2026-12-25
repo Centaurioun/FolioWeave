@@ -1,11 +1,11 @@
 import { performance } from 'node:perf_hooks';
 import os from 'node:os';
 import JSZip from 'jszip';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
-import { composeIdmlStory } from '../packages/idml-core/src/composer/index.ts';
-import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
-import { extractPublicationLayoutFeatures } from '../packages/design-dna/src/index.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
+import { composeIdmlStory } from '@folioweave/idml-core';
+import { parseDocxBuffer } from '@folioweave/docx-core';
+import { extractPublicationLayoutFeatures } from '@folioweave/design-dna';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
 
 interface SummaryStats {
   minMs: number;

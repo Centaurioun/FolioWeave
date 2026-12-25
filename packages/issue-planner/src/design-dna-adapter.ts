@@ -7,7 +7,7 @@ import {
   type EditorialContentRole,
   type IssuePlanArticleItem,
   type ManuscriptMetrics,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import { UNASSIGNED_ARCHETYPE_ID } from './index.ts';
 import { computeHeuristicPageRangeFromMetrics } from './page-fit.ts';
 

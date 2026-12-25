@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { StructuralGeometryInspector } from '../src/components/StructuralGeometryInspector.tsx';
 import { StructuralSpreadCanvas } from '../src/components/LayoutWorkspaceView.tsx';
 import { DEFAULT_GEOMETRY_LAYERS } from '../src/components/StructuralGeometryInspector.tsx';
-import type { IdmlInspectionReport } from '../packages/contracts/src/index.ts';
+import type { IdmlInspectionReport } from '@folioweave/contracts';
 
 const report = {
   fileId: 'synthetic-file',

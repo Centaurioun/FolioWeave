@@ -5,7 +5,7 @@ import test from 'node:test';
 import {
   NativeInspectionEnvelopeSchema,
   safeParseNativeInspectionEnvelope,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 const fixturePath = resolve('tests/fixtures/native-inspection-synthetic.json');
 

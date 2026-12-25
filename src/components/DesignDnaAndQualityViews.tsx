@@ -18,9 +18,9 @@ import {
   StructuredArticle,
   UploadedFileRecord,
   VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import { HealthResponse } from '../lib/api.ts';
-import { recommendArchetypes } from '../../packages/issue-planner/src/index.ts';
+import { recommendArchetypes } from '@folioweave/issue-planner';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
 
 export function resolveFindingWorkspaceSelection(report: IdmlInspectionReport, targetId?: string): DesignerWorkspaceSelection | null {

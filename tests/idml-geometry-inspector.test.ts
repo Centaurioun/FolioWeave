@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import JSZip from 'jszip';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
 
 test('IDML inspection assigns the transformed page and refuses missing ItemTransform identities', async () => {
   const source = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
@@ -50,7 +50,7 @@ test('legacy stored inspection reports parse unchanged without additive geometry
       pages: pages.map(({ rawBounds, worldBounds, coordinateFrame, ...page }) => page),
     })),
   };
-  const { IdmlInspectionReportSchema } = await import('../packages/contracts/src/index.ts');
+  const { IdmlInspectionReportSchema } = await import('@folioweave/contracts');
   assert.equal(IdmlInspectionReportSchema.safeParse(legacyShape).success, true);
 });
 

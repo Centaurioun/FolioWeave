@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
 import { ProjectRepository } from '../src/server/repository.ts';
 import {
   formatPreflightError,

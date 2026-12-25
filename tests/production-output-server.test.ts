@@ -5,8 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Express } from 'express';
 import test from 'node:test';
-import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { SCHEMA_VERSION } from '../packages/contracts/src/index.ts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
+import { SCHEMA_VERSION } from '@folioweave/contracts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createAppServer } from '../server.ts';
 

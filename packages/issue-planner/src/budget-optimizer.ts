@@ -14,7 +14,7 @@ import {
   SCHEMA_VERSION,
   type SectionStartPageParity,
   type VersionedIssuePlan,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import type { DesignDnaProvider } from './design-dna-adapter.ts';
 import { UNASSIGNED_ARCHETYPE_ID } from './index.ts';
 import { assertOfflinePageFitHonesty } from './page-fit.ts';

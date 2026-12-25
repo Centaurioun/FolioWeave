@@ -6,7 +6,7 @@ import {
   SCHEMA_VERSION,
   canonicalizeIssueCompositionProposal,
   isIssueCompositionRecordComplete,
-} from '../../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import type {
   CompositionProducerBinding,
   IssueCompositionRecord,
@@ -18,9 +18,9 @@ import type {
   StructuredArticle,
   UploadedFileRecord,
   VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import { IdempotencyConflictError } from './native-job-store.ts';
-import { buildDocxFidelityLedger } from '../../packages/docx-core/src/fidelity.ts';
+import { buildDocxFidelityLedger } from '@folioweave/docx-core';
 import { CompositionRefusalError, resolveOverflowSafeProfile } from './overflow-composition-profile.ts';
 
 type CompleteCompositionRecord = ReturnType<typeof IssueCompositionRecordV2Schema.parse>;

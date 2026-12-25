@@ -6,11 +6,11 @@ import path from 'node:path';
 import type { Express } from 'express';
 import test from 'node:test';
 import { AIConsentGrants, AI_CONSENT_TTL_MS } from '../src/server/ai-consent.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createAppServer } from '../server.ts';
-import { suggestArticleArchetypeWithGemini } from '../packages/ai-provider/src/index.ts';
-import { getSampleArchetypes } from '../packages/fixtures/src/index.ts';
+import { suggestArticleArchetypeWithGemini } from '@folioweave/ai-provider';
+import { getSampleArchetypes } from '@folioweave/fixtures';
 
 test('AI consent grants bind source digest, expire, revoke, and consume once', () => {
   let now = 100;

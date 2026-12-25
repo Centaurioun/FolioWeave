@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { composeIdmlStories, composeIdmlStory, extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
+import { composeIdmlStories, composeIdmlStory, extractStoryParagraphsFromXml } from '@folioweave/idml-core';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
 
 test('composes a single active simple Story and labels structural-only proof', async () => {
   const source = await buildSyntheticIdmlBuffer('minimal-valid');

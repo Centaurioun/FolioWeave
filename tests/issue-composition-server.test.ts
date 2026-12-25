@@ -7,16 +7,16 @@ import path from 'node:path';
 import JSZip from 'jszip';
 import type { Express } from 'express';
 import test from 'node:test';
-import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer, buildTurkishMultiPageSyntheticPair } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer, buildTurkishMultiPageSyntheticPair } from '@folioweave/fixtures';
 import {
   digestIssueCompositionProposal,
   IssueCompositionRecordV2Schema,
   SCHEMA_VERSION,
-} from '../packages/contracts/src/index.ts';
-import { analyzeStoryFlows, solveOverflowLayout, type EditorialFlowBlock } from '../packages/story-flow/src/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
-import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/multi-frame.ts';
-import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
+} from '@folioweave/contracts';
+import { analyzeStoryFlows, solveOverflowLayout, type EditorialFlowBlock } from '@folioweave/story-flow';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
+import { extractStoryParagraphsFromXml } from '@folioweave/idml-core';
+import { buildDocxContentLedger } from '@folioweave/docx-core';
 import { OVERFLOW_SAFE_V1_PROFILE_CONTENT, OVERFLOW_SAFE_V1_PROFILE_REF } from '../src/server/overflow-composition-profile.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';

@@ -5,7 +5,7 @@ import {
   EditorialContentRole,
   ProvenanceRichLayoutArchetype,
   SynthesizedDesignRule,
-} from '../../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import { DETERMINISTIC_EXTRACTION_TIMESTAMP } from '../canonical.ts';
 import { filterByDesignEraStrict } from '../eras/barrier.ts';
 

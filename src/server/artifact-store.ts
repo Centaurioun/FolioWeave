@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { mkdir, open, readFile, readdir, lstat, link, rename, unlink, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { NativeArtifactMetadata, NativeArtifactMetadataSchema, type NativeJobState } from '../../packages/contracts/src/index.ts';
+import { NativeArtifactMetadata, NativeArtifactMetadataSchema, type NativeJobState } from '@folioweave/contracts';
 
 const MANIFEST = 'artifact-manifest-v1.json';
 const ManifestSchema = z.object({ schemaVersion: z.literal(1), artifacts: z.array(NativeArtifactMetadataSchema) }).strict();

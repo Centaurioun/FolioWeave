@@ -4,35 +4,35 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import type { SemanticDocumentContext } from '../packages/contracts/src/index.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import type { SemanticDocumentContext } from '@folioweave/contracts';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
 import {
   safeCleanupDerivativeFiles,
   safeCloseTargetDocument,
-} from '../packages/native-bridge/src/cleanup.ts';
+} from '@folioweave/native-bridge';
 import {
   HostLockConflictError,
   NativeHostLock,
-} from '../packages/native-bridge/src/host-lock.ts';
-import { acquireDurableHostLock } from '../packages/native-bridge/src/durable-host-lock.ts';
+} from '@folioweave/native-bridge';
+import { acquireDurableHostLock } from '@folioweave/native-bridge';
 import {
   InddDerivativeError,
   produceEditableInddDerivative,
-} from '../packages/native-bridge/src/indd-derivative-service.ts';
+} from '@folioweave/native-bridge';
 import {
   assertHostIdleAndClean,
   HostPreflightError,
   validateTargetDocument,
-} from '../packages/native-bridge/src/preflight.ts';
+} from '@folioweave/native-bridge';
 import {
   DurableRecoveryStore,
   reconcileJob,
   releaseReconciledHostLock,
-} from '../packages/native-bridge/src/recovery-engine.ts';
+} from '@folioweave/native-bridge';
 import {
   DocxPlacementError,
   placeDocxIntoNativeStory,
-} from '../packages/native-bridge/src/story-placement-service.ts';
+} from '@folioweave/native-bridge';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
 test('Native Recovery: NativeHostLock acquire, inspect, and release', async () => {

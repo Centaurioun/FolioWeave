@@ -5,14 +5,14 @@ import {
   SCHEMA_VERSION,
   type ContentSegment,
   type StructuredArticle,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   assertOfflinePageFitHonesty,
   computeHeuristicPageRangeFromMetrics,
   extractManuscriptMetrics,
   OfflineHeuristicPageFitAdapter,
   type DocxFidelityIRLike,
-} from '../packages/issue-planner/src/index.ts';
+} from '@folioweave/issue-planner';
 
 function buildSegment(
   sourceBlockId: string,

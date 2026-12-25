@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { EditorialComparisonView } from '../src/components/EditorialComparisonView.tsx';
 import { DEFAULT_GEOMETRY_LAYERS, StructuralGeometryInspector } from '../src/components/StructuralGeometryInspector.tsx';
 import App from '../src/App.tsx';
-import type { IdmlInspectionReport, UploadedFileRecord } from '../packages/contracts/src/index.ts';
+import type { IdmlInspectionReport, UploadedFileRecord } from '@folioweave/contracts';
 
 const pdf: UploadedFileRecord = {
   fileId: 'proof-very-long-identifier-'.padEnd(88, 'p'), projectId: 'synthetic',

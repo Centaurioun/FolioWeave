@@ -1,9 +1,9 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { SemanticDocumentContext } from '../../packages/contracts/src/index.ts';
-import type { AppleEventScriptRunner } from '../../packages/native-bridge/src/appleevent-runner.ts';
-import type { ExpectedStyleMetric } from '../../packages/native-bridge/src/composed-idml-verification.ts';
+import type { SemanticDocumentContext } from '@folioweave/contracts';
+import type { AppleEventScriptRunner } from '@folioweave/native-bridge';
+import type { ExpectedStyleMetric } from '@folioweave/native-bridge';
 import {
   assertApprovedPdfExportPreset,
   executeSyntheticNativePublishingPipeline,
@@ -12,8 +12,8 @@ import {
   type NativeJobLifecycleHooks,
   type NativePublishingEngineReceipt,
   type NativePublishingApproval,
-} from '../../packages/native-bridge/src/native-publishing-engine.ts';
-import type { OverflowLayoutResult } from '../../packages/story-flow/src/index.ts';
+} from '@folioweave/native-bridge';
+import type { OverflowLayoutResult } from '@folioweave/story-flow';
 import { ApprovalClaimJournal } from '../../src/server/approval-claim-journal.ts';
 import { LocalApprovalStore } from '../../src/server/approval-store.ts';
 import {

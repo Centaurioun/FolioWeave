@@ -20,7 +20,7 @@ import {
   type LayoutFrameGeometry,
   type OverflowExpansionPolicy,
   type TypographyLockSpec,
-} from '../packages/story-flow/src/index.ts';
+} from '@folioweave/story-flow';
 import {
   allocateMultiFrameSlots,
   composeIdmlStories,
@@ -28,20 +28,20 @@ import {
   composeMultiFrameIdmlPackage,
   extractStoryParagraphsFromXml,
   validateOverflowLayoutBinding,
-} from '../packages/idml-core/src/composer/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
-import { buildDocxContentLedger } from '../packages/docx-core/src/index.ts';
+} from '@folioweave/idml-core';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
+import { buildDocxContentLedger } from '@folioweave/docx-core';
 import {
   FIXED_ZIP_DATE,
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
-} from '../packages/fixtures/src/index.ts';
-import { estimateFrameAwarePageFit } from '../packages/issue-planner/src/page-fit.ts';
+} from '@folioweave/fixtures';
+import { estimateFrameAwarePageFit } from '@folioweave/issue-planner';
 import {
   DocxPlacementError,
   placeDocxIntoNativeStory,
   validateOverflowLayoutBeforePlacement,
-} from '../packages/native-bridge/src/story-placement-service.ts';
+} from '@folioweave/native-bridge';
 
 function sha256(value: Buffer | string): string {
   return crypto.createHash('sha256').update(value).digest('hex');

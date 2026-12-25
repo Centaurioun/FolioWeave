@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { acquireLocalDataLease, createLocalBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
 
 async function tempRoot(prefix: string) {
   return mkdtemp(path.join(os.tmpdir(), prefix));

@@ -6,26 +6,26 @@ import {
   type SemanticDocumentContext,
   type StructuredArticle,
   type VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   OfflineHeuristicPageFitAdapter,
   recommendArchetypes,
-} from '../packages/issue-planner/src/index.ts';
+} from '@folioweave/issue-planner';
 import {
   computeLayoutConstraintHash,
   LayoutConstraintContractSchema,
   verifyLayoutConstraintContractIntegrity,
-} from '../packages/issue-planner/src/layout-constraint-contract.ts';
+} from '@folioweave/issue-planner/server';
 import {
   auditTurkishTypography,
   detectUnicodeScriptsAndDirection,
   toTurkishLowerCase,
   toTurkishUpperCase,
-} from '../packages/issue-planner/src/script-typography-checks.ts';
+} from '@folioweave/issue-planner/server';
 import {
   guardActiveStoryBinding,
   guardPaginationPlanProposal,
-} from '../packages/story-flow/src/index.ts';
+} from '@folioweave/story-flow';
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);

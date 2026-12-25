@@ -10,12 +10,12 @@ import {
   validateStoryTarget,
   type EditOperation,
   type SemanticDocumentContext,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import { IdempotencyConflictError, NativeJobStore } from '../src/server/native-job-store.ts';
-import { inspectResolvedNativeTarget } from '../packages/native-bridge/src/local-inspector.ts';
-import { resolveNativeTarget, type TrustedTargetEvidence } from '../packages/native-bridge/src/target-resolver.ts';
+import { inspectResolvedNativeTarget } from '@folioweave/native-bridge';
+import { resolveNativeTarget, type TrustedTargetEvidence } from '@folioweave/native-bridge';
 
 const ARTIFACT_DIR = path.resolve(
   process.cwd(),

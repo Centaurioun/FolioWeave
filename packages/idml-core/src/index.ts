@@ -12,7 +12,7 @@ import {
   IdmlValidationFinding,
   SCHEMA_VERSION,
   ZipManifestEntry,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   boundsToPolygon,
   composeTransformResolutions,
@@ -1503,3 +1503,6 @@ export async function inspectIdmlBuffer(
 
   return IdmlInspectionReportSchema.parse(report);
 }
+
+export * from './composer/index.ts';
+

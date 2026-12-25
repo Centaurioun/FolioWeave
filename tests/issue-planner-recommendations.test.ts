@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deriveArchetypesFromIdml, recommendArchetypes } from '../packages/issue-planner/src/index.ts';
-import { LayoutArchetype, StructuredArticle, SCHEMA_VERSION } from '../packages/contracts/src/index.ts';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+import { deriveArchetypesFromIdml, recommendArchetypes } from '@folioweave/issue-planner';
+import { LayoutArchetype, StructuredArticle, SCHEMA_VERSION } from '@folioweave/contracts';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
 
 function archetype(archetypeId: string, contentRole: LayoutArchetype['contentRole'], expectedSlots: string[]): LayoutArchetype {
   return {

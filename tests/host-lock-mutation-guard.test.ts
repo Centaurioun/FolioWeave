@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { withHostLockMutationGuard } from '../packages/native-bridge/src/durable-host-lock.ts';
+import { withHostLockMutationGuard } from '@folioweave/native-bridge';
 
 test('separate processes serialize lock identity checks and removal against acquisition', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'fw-guard-test-'));

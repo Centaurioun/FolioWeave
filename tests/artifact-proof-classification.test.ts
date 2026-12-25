@@ -3,9 +3,9 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { NativeArtifactMetadataSchema } from '../packages/contracts/src/index.ts';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { DryRunStructuralRendererAdapter } from '../packages/renderer-contracts/src/index.ts';
+import { NativeArtifactMetadataSchema } from '@folioweave/contracts';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
+import { DryRunStructuralRendererAdapter } from '@folioweave/renderer-contracts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 
 async function temporaryRoot() {

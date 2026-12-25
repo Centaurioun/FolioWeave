@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import {
   StructuredArticle,
   StructuredArticleSchema,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import type { DocxContentLedger } from './content-ledger.ts';
 import {
   DocxFidelityCompilationResult,

@@ -4,7 +4,7 @@ import {
   SCHEMA_VERSION,
   StyleDriftReport,
   StyleDriftReportSchema,
-} from '../../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   DETERMINISTIC_EXTRACTION_TIMESTAMP,
   computeDesignDnaSha256,

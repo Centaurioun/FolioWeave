@@ -14,7 +14,7 @@ import {
   releaseStoppedPreIntentHostLock,
   COORDINATED_HOST_LOCK_PATH,
   type HostLockPayload,
-} from '../packages/native-bridge/src/durable-host-lock.ts';
+} from '@folioweave/native-bridge';
 
 test('reserved host identity is exact and a live owner cannot be recovered', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'fw-prebound-lock-test-'));

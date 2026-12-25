@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createRepositoryReadSnapshotSource } from '../src/server/mcp/read-repository-projection.ts';
 import { createReadSessionAuthority } from '../src/server/mcp/read-session-authority.ts';

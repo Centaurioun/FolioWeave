@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { validateModalObservation } from '../packages/native-bridge/src/modal-observation.ts';
+import { validateModalObservation } from '@folioweave/native-bridge';
 
 const now = Date.now();
 const clear = () => ({
@@ -41,7 +41,7 @@ test('missing, legacy, malformed, contradictory and stale observations fail clos
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { assertHostIdleAndClean } from '../packages/native-bridge/src/preflight.ts';
+import { assertHostIdleAndClean } from '@folioweave/native-bridge';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
 test('host runtime and preflight reject unavailable, malformed and throwing modal properties', async () => {

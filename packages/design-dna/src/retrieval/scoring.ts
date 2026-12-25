@@ -2,7 +2,7 @@ import {
   ArchetypeRetrievalRequest,
   ProvenanceRichLayoutArchetype,
   ScoredCandidateArchetype,
-} from '../../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 export function scoreCandidateArchetype(
   candidate: ProvenanceRichLayoutArchetype,

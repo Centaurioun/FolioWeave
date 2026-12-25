@@ -10,13 +10,13 @@ import {
   ProvenanceRichLayoutArchetype,
   SCHEMA_VERSION,
   SynthesizedDesignRule,
-} from '../packages/contracts/src/index.ts';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+} from '@folioweave/contracts';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
 import {
   LiveDesignDnaAdapter,
   isVerifiedRealProvenance,
-} from '../packages/issue-planner/src/design-dna-adapter.ts';
+} from '@folioweave/issue-planner';
 import {
   ArchetypeLibraryStore,
   DesignDnaCorpusEntry,
@@ -40,7 +40,7 @@ import {
   toOfflinePlanningArchetype,
   toOfflinePlanningLibrary,
   validateDesignDnaConstraintBundle,
-} from '../packages/design-dna/src/index.ts';
+} from '@folioweave/design-dna';
 
 const SHA_SYNTH = 'a'.repeat(64);
 const SHA_REAL_1 = 'b'.repeat(64);

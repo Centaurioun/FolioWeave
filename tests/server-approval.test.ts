@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createServer, Server } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { EditOperation, SCHEMA_VERSION } from '../packages/contracts/src/index.ts';
+import { EditOperation, SCHEMA_VERSION } from '@folioweave/contracts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { createAppServer } from '../server.ts';
 import { projectRepository } from '../src/server/repository.ts';

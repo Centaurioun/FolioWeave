@@ -2,13 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import JSZip from 'jszip';
 import { XMLParser } from 'fast-xml-parser';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
 import {
   composeIdmlStories,
   composeIdmlStory,
   rewriteStoryXml,
-} from '../packages/idml-core/src/composer/index.ts';
+} from '@folioweave/idml-core';
 
 test('AST rewriter preserves XML declarations, PIs, attributes with >, comments, CDATA, and exact IDML sibling order', () => {
   const sourceXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

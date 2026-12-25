@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import JSZip from 'jszip';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
-import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
-import { prepareDocxTablePlacement } from '../packages/docx-core/src/table-preparation.ts';
-import type { ContentLedgerCell, ContentLedgerTable } from '../packages/docx-core/src/content-ledger.ts';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
+import { buildDocxContentLedger } from '@folioweave/docx-core';
+import { prepareDocxTablePlacement } from '@folioweave/docx-core';
+import type { ContentLedgerCell, ContentLedgerTable } from '@folioweave/docx-core';
 
 function tableText(table: ContentLedgerTable): string {
   return table.rows.map((row) => row.cells.map((item) => item.text).join('\t')).join('\n');

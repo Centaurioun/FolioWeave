@@ -6,7 +6,7 @@ import {
   SemanticDocumentContext,
   validatePreserveConstraints,
   validateStoryTarget,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 const framePath = 'frame:f1.parentStoryId';
 const snapshot = new Map<string, string | number | boolean | null>([

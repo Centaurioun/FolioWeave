@@ -17,8 +17,8 @@ import {
   type VersionedIssuePlan,
   type WholeIssuePlanningResult,
   WholeIssuePlanningResultSchema,
-} from '../../contracts/src/index.ts';
-import type { DocxContentLedger } from '../../docx-core/src/content-ledger.ts';
+} from '@folioweave/contracts';
+import type { DocxContentLedger } from '@folioweave/docx-core';
 import { classifyArticleStructure } from './article-classification.ts';
 import {
   computePlacementSchedule,

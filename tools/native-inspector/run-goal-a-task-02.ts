@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { executeGoalATask02NativeExperiment } from '../../packages/native-bridge/src/appleevent-runner.ts';
+import { executeGoalATask02NativeExperiment } from '@folioweave/native-bridge';
 
 function parseArgs(argv: string[]): { outputDir?: string; runId?: string; help?: boolean } {
   const out: { outputDir?: string; runId?: string; help?: boolean } = {};

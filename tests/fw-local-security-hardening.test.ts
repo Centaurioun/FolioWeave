@@ -28,7 +28,7 @@ import { isSafeLocalMutationRequest } from '../src/server/request-origin.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
 
 const VALID_SECRET = 'fw-hardening-secret-at-least-32-chars-01';
 const SHA_A = 'a'.repeat(64);

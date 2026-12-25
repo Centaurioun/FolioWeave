@@ -8,7 +8,7 @@ import {
   StructuredArticle,
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 export const UNASSIGNED_ARCHETYPE_ID = 'unassigned-archetype' as const;
 
@@ -403,7 +403,10 @@ export {
 export {
   assertOfflinePageFitHonesty,
   computeHeuristicPageRangeFromMetrics,
+  estimateFrameAwarePageFit,
   OfflineHeuristicPageFitAdapter,
+  type FrameAwarePageFitInput,
+  type FrameAwarePageFitResult,
   type PageFitMeasurementAdapter,
   type PageFitMeasurementInput,
 } from './page-fit.ts';
@@ -479,4 +482,4 @@ export {
   WholeIssuePlanningResultSchema,
   type WholeIssuePlanningResult,
   type StructuredArticle,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';

@@ -3,7 +3,7 @@ import {
   ProvenanceRichLayoutArchetype,
   SCHEMA_VERSION,
   SynthesizedDesignRule,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   DETERMINISTIC_EXTRACTION_TIMESTAMP,
   canonicalDesignDnaJson,

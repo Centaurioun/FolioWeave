@@ -32,7 +32,7 @@ import {
   type UploadedFileRecord,
   type VersionedIssuePlan,
   ApprovalClaimStateSchema,
-} from '../../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import type { ApprovalScope, LocalApprovalStore } from './approval-store.ts';
 import type { LocalPairingIdentity } from './local-pairing.ts';
 import { IdempotencyConflictError, type NativeJobStore } from './native-job-store.ts';

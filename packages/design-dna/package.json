@@ -1,8 +1,16 @@
 {
   "name": "@folioweave/design-dna",
   "version": "1.0.0",
+  "private": true,
   "description": "FolioWeave Studio Design DNA Engine: layout feature extraction, provenance-rich archetypes, eras, drift, and explainable retrieval",
   "type": "module",
   "main": "./src/index.ts",
-  "types": "./src/index.ts"
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@folioweave/contracts": "workspace:*",
+    "zod": "^4.6.7"
+  }
 }

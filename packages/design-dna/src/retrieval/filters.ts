@@ -2,7 +2,7 @@ import {
   ArchetypeRetrievalRequest,
   ProvenanceRichLayoutArchetype,
   NoMatchDiagnosticReason,
-} from '../../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 export interface HardFilterEvaluation {
   passed: boolean;

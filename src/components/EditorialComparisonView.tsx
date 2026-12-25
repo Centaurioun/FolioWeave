@@ -1,5 +1,5 @@
 import React from 'react';
-import type { IdmlInspectionReport, UploadedFileRecord } from '../../packages/contracts/src/index.ts';
+import type { IdmlInspectionReport, UploadedFileRecord } from '@folioweave/contracts';
 
 export type EditorialViewMode = 'idml-schematic' | 'source-pdf' | 'comparison';
 

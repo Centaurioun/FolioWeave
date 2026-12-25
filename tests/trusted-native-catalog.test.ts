@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { SCHEMA_VERSION, type NativeArtifactMetadata, type NativeJobRecord, type ProjectRecord, type UploadedFileRecord, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION, type NativeArtifactMetadata, type NativeJobRecord, type ProjectRecord, type UploadedFileRecord, type VersionedIssuePlan } from '@folioweave/contracts';
 import { TrustedNativeCatalog, type CatalogArtifactAccess, type CatalogJobAccess } from '../src/server/trusted-native-catalog.ts';
 
 const bytes = Buffer.from('synthetic IDML bytes');

@@ -7,7 +7,7 @@ import {
   NoMatchDiagnosticReason,
   ScoredCandidateArchetype,
   ProvenanceRichLayoutArchetype,
-} from '../../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import { ArchetypeLibraryStore } from '../archetypes/library.ts';
 import { assertNoCrossEraContamination, filterByDesignEraStrict } from '../eras/barrier.ts';
 import { evaluateHardConstraints } from './filters.ts';

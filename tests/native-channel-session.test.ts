@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { HOST_CHANNEL_CAPABILITIES, validateHostChannelReport } from '../packages/native-bridge/src/host-channel-protocol.ts';
+import { HOST_CHANNEL_CAPABILITIES, validateHostChannelReport } from '@folioweave/native-bridge';
 import { NativeChannelSessionManager } from '../src/server/native-channel-session.ts';
 
 const now = Date.parse('2026-10-24T12:00:00.000Z');

@@ -8,7 +8,7 @@ import {
   targetScopeDigest,
   type HostChannelTarget,
   type HostChannelTicket,
-} from '../../packages/native-bridge/src/host-channel-protocol.ts';
+} from '@folioweave/native-bridge';
 
 type SessionState = 'active' | 'consumed' | 'revoked' | 'expired';
 interface StoredSession {

@@ -4,7 +4,7 @@ import {
   NATIVE_AUDIT_REQUIRED_CHECKS,
   NativeAuditReportSchema,
   evaluateNativeAuditReport,
-} from '../packages/renderer-contracts/src/index.ts';
+} from '@folioweave/renderer-contracts';
 
 const source = { projectId: 'project-synthetic', documentId: 'doc-synthetic', artifactId: 'source-synthetic', sha256: 'a'.repeat(64) };
 const derivative = { ...source, artifactId: 'derivative-synthetic', sha256: 'b'.repeat(64) };

@@ -14,17 +14,19 @@ import {
   validateStoryTarget,
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
-} from '../../contracts/src/index.ts';
-import { inspectIdmlBuffer } from '../../idml-core/src/index.ts';
+} from '@folioweave/contracts';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
 import {
   compileDocxFidelity,
   DocxFidelityCompilationResult,
   parseDocxBuffer,
-} from '../../docx-core/src/index.ts';
+} from '@folioweave/docx-core';
 import {
   AdobeInDesignUxpRendererAdapter,
+  buildIssueProductionOutput,
   DryRunStructuralRendererAdapter,
-} from '../../renderer-contracts/src/index.ts';
+  IssueProductionOutput,
+} from '@folioweave/renderer-contracts';
 import {
   evaluateSyntheticPilotObservation,
   PILOT_READ_ONLY_CAPABILITIES,
@@ -32,11 +34,7 @@ import {
   PilotProbeRequest,
   PilotProbeRequestSchema,
   PilotTrustedContext,
-} from '../../native-bridge/src/pilot-protocol.ts';
-import {
-  buildIssueProductionOutput,
-  IssueProductionOutput,
-} from '../../../src/server/production-output.ts';
+} from '@folioweave/native-bridge';
 
 /**
  * FW-6.1.1 — Production Corpus Protocol, Admission Schemas & Redistributable

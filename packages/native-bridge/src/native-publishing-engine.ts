@@ -15,24 +15,24 @@ import {
   type EditOperation,
   type IdmlInspectionReport,
   type SemanticDocumentContext,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   buildDocxContentLedger,
   type DocxContentLedger,
-} from '../../docx-core/src/index.ts';
+} from '@folioweave/docx-core';
 import {
   extractStoryParagraphsFromXml,
   validateOverflowLayoutBinding,
-} from '../../idml-core/src/composer/index.ts';
+} from '@folioweave/idml-core';
 import {
   inspectIdmlBuffer,
   loadAndValidateZipArchive,
-} from '../../idml-core/src/index.ts';
+} from '@folioweave/idml-core';
 import {
   analyzeStoryFlows,
   computeOverflowSourceTextHash,
   type OverflowLayoutResult,
-} from '../../story-flow/src/index.ts';
+} from '@folioweave/story-flow';
 import {
   createOsascriptAppleEventRunner,
   DEFAULT_HOST_RUNTIME_JSX_PATH,

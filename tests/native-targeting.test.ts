@@ -10,9 +10,9 @@ import {
   type NativeArtifactMetadata,
   type NativeInspectionRequest,
   type VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
-import { inspectResolvedNativeTarget } from '../packages/native-bridge/src/local-inspector.ts';
-import { resolveNativeTarget, type TrustedTargetEvidence } from '../packages/native-bridge/src/target-resolver.ts';
+} from '@folioweave/contracts';
+import { inspectResolvedNativeTarget } from '@folioweave/native-bridge';
+import { resolveNativeTarget, type TrustedTargetEvidence } from '@folioweave/native-bridge';
 
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const sourceBytes = Buffer.from('synthetic source');

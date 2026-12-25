@@ -1,0 +1,18 @@
+{
+  "name": "@folioweave/renderer-contracts",
+  "version": "1.0.0",
+  "private": true,
+  "description": "RendererAdapter contracts, native inspection schema/normalizer, read-only mock inspector, audit taxonomy, and proof attestation",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@folioweave/contracts": "workspace:*",
+    "@folioweave/docx-core": "workspace:*",
+    "jszip": "^3.10.2",
+    "zod": "^4.6.7"
+  }
+}

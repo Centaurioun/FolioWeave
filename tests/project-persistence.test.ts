@@ -5,8 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ProjectRepository } from '../src/server/repository.ts';
-import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { SCHEMA_VERSION, type IssueCompositionRecord } from '../packages/contracts/src/index.ts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
+import { SCHEMA_VERSION, type IssueCompositionRecord } from '@folioweave/contracts';
 
 test('projects, original source bytes, parsed data, and plans survive repository restart', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-store-'));

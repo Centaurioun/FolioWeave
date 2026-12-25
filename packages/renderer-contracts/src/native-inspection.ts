@@ -8,8 +8,8 @@ import {
   SCHEMA_VERSION,
   type NativeInspectionEnvelope,
   type NativeInspectionError,
-} from '../../contracts/src/index.ts';
-import { inspectMockReadOnly } from '../../native-bridge/src/mock-readonly.ts';
+} from '@folioweave/contracts';
+import { inspectMockReadOnly } from './mock-readonly.ts';
 
 export const NATIVE_INSPECTION_CAPABILITIES = Object.freeze([
   'inspect-geometry',

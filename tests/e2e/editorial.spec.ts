@@ -1,6 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
-import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
 
 const syntheticProject = '[G2 SYNTHETIC TEST] Editorial E2E workspace';
 const projectSelect = 'Aktif Yayın Projesi';

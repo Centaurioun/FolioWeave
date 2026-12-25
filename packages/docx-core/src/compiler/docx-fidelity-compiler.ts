@@ -4,7 +4,7 @@ import {
   assertXmlSafeNoEntities,
   loadAndValidateZipArchive,
   ZipSecurityLimits,
-} from '../../../idml-core/src/index.ts';
+} from '@folioweave/idml-core';
 import { buildDocxContentLedger, DocxContentLedger } from '../content-ledger.ts';
 import { prepareCharacterRunMapping } from '../run-fidelity.ts';
 import { prepareDocxTablePlacement } from '../table-preparation.ts';

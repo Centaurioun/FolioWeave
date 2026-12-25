@@ -4,7 +4,7 @@ import { mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
 import { NativeDerivativeMaterializer, type ArtifactAccess, type JobAccess, type MaterializationRecord, type NativeDerivativeMaterializerOptions } from '../src/server/native-derivative-materializer.ts';
 
 const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');

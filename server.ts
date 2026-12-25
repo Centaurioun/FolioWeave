@@ -29,27 +29,27 @@ import {
   validateStoryTarget,
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
-} from './packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   applyIssuePlanUpdate,
   validateIssuePlanProposal,
-} from './packages/issue-planner/src/index.ts';
+} from '@folioweave/issue-planner';
 import {
   AdobeInDesignUxpRendererAdapter,
   DryRunStructuralRendererAdapter,
-} from './packages/renderer-contracts/src/index.ts';
+} from '@folioweave/renderer-contracts';
 import {
   getAIProviderStatus,
   suggestArticleArchetypeWithGemini,
-} from './packages/ai-provider/src/index.ts';
-import { signNativePublishingApproval, type NativePublishingApproval, type NativePublishingRequest, type AdmissionClaimBinding } from './packages/native-bridge/src/native-publishing-engine.ts';
+} from '@folioweave/ai-provider';
+import { signNativePublishingApproval, type NativePublishingApproval, type NativePublishingRequest, type AdmissionClaimBinding } from '@folioweave/native-bridge';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
 import {
   buildNonIdmlZipBuffer,
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
-} from './packages/fixtures/src/index.ts';
+} from '@folioweave/fixtures';
 import { ProjectRepository, projectRepository } from './src/server/repository.ts';
 import { CompositionRefusalError, composeOverflowSafeV1, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
 import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
@@ -64,19 +64,19 @@ import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore } from './src/server/artifact-store.ts';
 import { acquireLocalDataLease } from './src/server/local-backup.ts';
 import { IdempotencyConflictError, NativeJobStore } from './src/server/native-job-store.ts';
-import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
 import { TrustedNativeCatalog } from './src/server/trusted-native-catalog.ts';
-import { runSyntheticReadinessWorker } from './packages/native-bridge/src/synthetic-readiness-worker.ts';
+import { runSyntheticReadinessWorker } from '@folioweave/native-bridge';
 import { NativeHostChannelService, MAX_CHANNEL_REPORT_BYTES } from './src/server/native-channel-service.ts';
 import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
-import { UxpRuntimeVersionSchema } from './packages/native-bridge/src/host-discovery-protocol.ts';
+import { UxpRuntimeVersionSchema } from '@folioweave/native-bridge';
 import { isLoopbackHostAndOrigin } from './src/server/strict-json-object.ts';
 import { isSafeLocalMutationRequest } from './src/server/request-origin.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
-import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
-import { composeIdmlStories } from './packages/idml-core/src/composer/index.ts';
+import { buildDocxFidelityLedger } from '@folioweave/docx-core';
+import { composeIdmlStories } from '@folioweave/idml-core';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants, AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE } from './src/server/ai-consent.ts';
 import { StoryFlowReviewService, StoryFlowServiceError } from './src/server/story-flow-service.ts';
@@ -87,7 +87,7 @@ import { createCoordinatedNativeWorker } from './src/server/coordinated-native-w
 import { materializeExecutionInput } from './src/server/execution-input-materializer.ts';
 import { createExecutionDispatchFence } from './src/server/execution-dispatch-fence.ts';
 import { createCoordinatedRecoveryReceipts } from './src/server/coordinated-recovery-verifier.ts';
-import { validateOverflowLayoutBinding } from './packages/idml-core/src/composer/multi-frame.ts';
+import { validateOverflowLayoutBinding } from '@folioweave/idml-core';
 
 const upload = multer({
   storage: multer.memoryStorage(),

@@ -10,8 +10,8 @@ import {
   DocxLossAccountingReportSchema,
   DocxNativePlacementPlanSchema,
   DocxFidelityCompilationResultSchema,
-} from '../packages/docx-core/src/index.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+} from '@folioweave/docx-core';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
 
 function digest(data: string | Buffer): string {
   return crypto.createHash('sha256').update(data).digest('hex');

@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
-import { planWholeIssue } from '../packages/issue-planner/src/whole-issue-planner.ts';
-import { analyzeStoryFlows, planStoryContinuation } from '../packages/story-flow/src/index.ts';
-import { digestIssueCompositionProposal, SCHEMA_VERSION, type StructuredArticle, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
+import { planWholeIssue } from '@folioweave/issue-planner';
+import { analyzeStoryFlows, planStoryContinuation } from '@folioweave/story-flow';
+import { digestIssueCompositionProposal, SCHEMA_VERSION, type StructuredArticle, type VersionedIssuePlan } from '@folioweave/contracts';
 
 async function threadedReport() {
   return inspectIdmlBuffer(await buildSyntheticIdmlBuffer('threaded-story'), {

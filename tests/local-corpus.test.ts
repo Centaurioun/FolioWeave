@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
-import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
+import { parseDocxBuffer } from '@folioweave/docx-core';
 
 /**
  * Phase A.5 Task 5 — Local-Only Private Corpus Verification Harness

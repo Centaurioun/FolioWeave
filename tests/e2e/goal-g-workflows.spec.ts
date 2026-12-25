@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
 
 const projectSelect = 'Aktif Yayın Projesi';
 const sections = 'Ana Çalışma Alanı Bölümleri';

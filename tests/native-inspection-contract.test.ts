@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import * as contracts from '../packages/contracts/src/index.ts';
+import * as contracts from '@folioweave/contracts';
 
 const hash = (c: string) => c.repeat(64);
 const measured = (value: unknown) => ({ status: 'measured', value });

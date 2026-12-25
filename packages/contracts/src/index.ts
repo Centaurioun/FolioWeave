@@ -3685,3 +3685,6 @@ export const APPROVAL_CONSUMPTION_SCHEMA_DESCRIPTOR = {
     'AC-CONSUME-12',
   ],
 } as const;
+
+export * from './overflow-layout.ts';
+

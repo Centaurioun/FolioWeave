@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compareGeometryObservations, type GeometryObservationSet } from '../packages/idml-core/src/geometry/comparison.ts';
+import { compareGeometryObservations, type GeometryObservationSet } from '@folioweave/idml-core';
 
 const ptFrame = { frameId: 'spread-1', coordinateSpace: 'spread' as const, units: 'pt' as const, origin: 'top-left' as const, xAxisDirection: 'right' as const, yAxisDirection: 'down' as const };
 const mmFrame = { ...ptFrame, units: 'mm' as const };

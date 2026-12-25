@@ -5,7 +5,7 @@ import {
   LayoutProvenanceSchema,
   SCHEMA_VERSION,
   ScoredCandidateArchetypeSchema,
-} from '../../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   DETERMINISTIC_EXTRACTION_TIMESTAMP,
   computeDesignDnaSha256,

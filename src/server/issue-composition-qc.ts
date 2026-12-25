@@ -5,7 +5,7 @@ import {
   inspectIdmlBuffer,
   loadAndValidateZipArchive,
   ZipSecurityLimits,
-} from '../../packages/idml-core/src/index.ts';
+} from '@folioweave/idml-core';
 
 export interface ExpectedStoryParagraph {
   text: string;

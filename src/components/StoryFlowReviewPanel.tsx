@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { IdmlInspectionReport, StructuredArticle, UploadedFileRecord, VersionedIssuePlan } from '../../packages/contracts/src/index.ts';
+import type { IdmlInspectionReport, StructuredArticle, UploadedFileRecord, VersionedIssuePlan } from '@folioweave/contracts';
 import { api, StoryFlowAnalysisResponse, StoryFlowContinuationResponse } from '../lib/api.ts';
 
 interface StoryFlowReviewPanelProps {

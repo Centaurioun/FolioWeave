@@ -21,17 +21,17 @@ import {
   UploadedFileRecordSchema,
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
-} from '../../packages/contracts/src/index.ts';
-import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
-import { parseDocxBuffer } from '../../packages/docx-core/src/index.ts';
-import { deriveArchetypesFromIdml, estimateHeuristicPageRange } from '../../packages/issue-planner/src/index.ts';
+} from '@folioweave/contracts';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
+import { parseDocxBuffer } from '@folioweave/docx-core';
+import { deriveArchetypesFromIdml, estimateHeuristicPageRange } from '@folioweave/issue-planner';
 import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
   getSampleArchetypes,
   getSampleDesignProfile,
-} from '../../packages/fixtures/src/index.ts';
+} from '@folioweave/fixtures';
 
 export interface ProjectWorkspaceSnapshot {
   project: ProjectRecord;

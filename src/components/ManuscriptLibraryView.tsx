@@ -10,7 +10,7 @@ import {
 import {
   AIArticleProposal,
   StructuredArticle,
-} from '../../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 interface ManuscriptLibraryViewProps {
   articles: StructuredArticle[];

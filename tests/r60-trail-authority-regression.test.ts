@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createAppServer } from '../server.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
-import { SCHEMA_VERSION, VersionedIssuePlanSchema } from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION, VersionedIssuePlanSchema } from '@folioweave/contracts';
 
 test('structural plan confirmation works unpaired while native mutation remains gated', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-r60-trail-'));

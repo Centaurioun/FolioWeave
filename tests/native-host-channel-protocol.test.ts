@@ -11,7 +11,7 @@ import {
   sha256CanonicalJson,
   targetScopeDigest,
   validateHostChannelReport,
-} from '../packages/native-bridge/src/host-channel-protocol.ts';
+} from '@folioweave/native-bridge';
 
 const target = {
   projectId: 'project-1', fileId: 'file-1', sourceArtifactId: 'source-1', sourceSha256: 'a'.repeat(64),

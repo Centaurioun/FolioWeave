@@ -17,7 +17,7 @@ import {
   transformPoint,
   transformPolygon,
   translation,
-} from '../packages/idml-core/src/geometry.ts';
+} from '@folioweave/idml-core';
 
 const close = (actual: number, expected: number) => assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
 

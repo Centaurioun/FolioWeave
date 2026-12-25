@@ -3,7 +3,7 @@ import {
   ArchetypeLibrary,
   ArchetypeRetrievalRequestSchema,
   SCHEMA_VERSION,
-} from '../../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import { ArchetypeLibraryStore } from '../archetypes/library.ts';
 import {
   DETERMINISTIC_EXTRACTION_TIMESTAMP,

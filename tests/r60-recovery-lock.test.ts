@@ -10,7 +10,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { createCoordinatedRecoveryReceipts } from '../src/server/coordinated-recovery-verifier.js';
 import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, validateRecoveryProof, validateLockRelease, type RecoveryBinding } from '../src/server/execution-authority-reconciliation.js';
 import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.js';
-import { acquireDurableHostLock } from '../packages/native-bridge/src/durable-host-lock.js';
+import { acquireDurableHostLock } from '@folioweave/native-bridge';
 
 test('supported lock acquisitions serialize across processes on an isolated path', { timeout: 15000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'fw-r60-writers-'));

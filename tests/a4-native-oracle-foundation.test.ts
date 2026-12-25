@@ -7,8 +7,8 @@ import {
   A4NativeInspectionRequestSchema,
   NATIVE_INSPECTION_CAPABILITIES,
   safeParseA4NativeInspectionResponse,
-} from '../packages/renderer-contracts/src/native-inspection.ts';
-import { NativeInspectionBoundedRequestSchema, SCHEMA_VERSION } from '../packages/contracts/src/index.ts';
+} from '@folioweave/renderer-contracts';
+import { NativeInspectionBoundedRequestSchema, SCHEMA_VERSION } from '@folioweave/contracts';
 
 function inspection(): Record<string, unknown> {
   const baseInspection = JSON.parse(readFileSync(resolve('tests/fixtures/native-inspection-synthetic.json'), 'utf8')) as unknown;

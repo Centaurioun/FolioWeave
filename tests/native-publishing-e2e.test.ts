@@ -7,8 +7,8 @@ import test from 'node:test';
 import {
   canonicalizeUtf8NfcJson,
   type SemanticDocumentContext,
-} from '../packages/contracts/src/index.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+} from '@folioweave/contracts';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
 import {
   ensureSafePublishingDirectory,
   executeSyntheticNativePublishingPipeline as syntheticPipeline,
@@ -16,8 +16,8 @@ import {
   type AdmissionClaimVerifier,
   type NativeJobLifecycleHooks,
   type NativePublishingApproval,
-} from '../packages/native-bridge/src/native-publishing-engine.ts';
-import { DurableRecoveryStore, reconcileJob, releaseReconciledHostLock } from '../packages/native-bridge/src/recovery-engine.ts';
+} from '@folioweave/native-bridge';
+import { DurableRecoveryStore, reconcileJob, releaseReconciledHostLock } from '@folioweave/native-bridge';
 import { runSyntheticNativePublishingCli as syntheticCli } from '../tools/native-inspector/run-native-publishing-engine.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 

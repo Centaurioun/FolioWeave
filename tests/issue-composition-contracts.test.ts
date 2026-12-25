@@ -8,7 +8,7 @@ import {
   digestIssueCompositionProposal,
   isIssueCompositionRecordComplete,
   SCHEMA_VERSION,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 const hash = (letter: string) => letter.repeat(64);
 const block = (sourceBlockId: string, orderIndex: number, role = 'body') => ({

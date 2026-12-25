@@ -15,14 +15,14 @@ import {
   type IdmlInspectionReport,
   type SemanticDocumentContext,
   type VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
-import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+} from '@folioweave/contracts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
 import {
   executeSyntheticNativePublishingPipeline as syntheticPipeline,
   type AdmissionClaimBinding,
   type NativeJobLifecycleHooks,
   type NativePublishingApproval,
-} from '../packages/native-bridge/src/native-publishing-engine.ts';
+} from '@folioweave/native-bridge';
 import { createAppServer } from '../server.ts';
 import { ApprovalClaimJournal } from '../src/server/approval-claim-journal.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';

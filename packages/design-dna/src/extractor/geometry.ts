@@ -1,4 +1,4 @@
-import { IdmlSpreadRecord, IdmlTextFrameRecord, IdmlImageFrameRecord } from '../../../contracts/src/index.ts';
+import { IdmlSpreadRecord, IdmlTextFrameRecord, IdmlImageFrameRecord } from '@folioweave/contracts';
 import { ExtractedPageGeometry } from './types.ts';
 import { polygonMatchesBounds } from './geometry-evidence.ts';
 

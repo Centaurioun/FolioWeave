@@ -8,7 +8,7 @@ import {
   SCHEMA_VERSION,
   SynthesizedDesignRule,
   SynthesizedDesignRuleSchema,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 export type DesignDnaRoleStyleMapping = z.infer<typeof IssueCompositionRoleStyleMappingSchema>;
 import {

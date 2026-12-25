@@ -4,7 +4,7 @@ import {
   validateStoryTarget,
   type VersionedIssuePlan,
   VersionedIssuePlanSchema,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 export interface SourceProseSnapshot {
   articleId: string;

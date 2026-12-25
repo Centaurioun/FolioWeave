@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { NativeArtifactMetadataSchema } from '../packages/contracts/src/index.ts';
-import { NATIVE_AUDIT_REQUIRED_CHECKS, NativeProofAttestationSchema, evaluateProofAttestation } from '../packages/renderer-contracts/src/index.ts';
+import { NativeArtifactMetadataSchema } from '@folioweave/contracts';
+import { NATIVE_AUDIT_REQUIRED_CHECKS, NativeProofAttestationSchema, evaluateProofAttestation } from '@folioweave/renderer-contracts';
 
 const sha = (char: string) => char.repeat(64);
 

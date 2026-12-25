@@ -6,7 +6,7 @@ import {
   IdmlInddLineageScopeSchema,
   type IdmlInddLineageRecord,
   type IdmlInddLineageScope,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 export interface IdmlInddLineageValidationContext {
   readonly now: number;

@@ -18,8 +18,8 @@ import {
   type IdmlInspectionReport,
   type SemanticDocumentContext,
   type VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
-import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+} from '@folioweave/contracts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
 import {
   assertApprovedPdfExportPreset,
   APPROVED_PDF_EXPORT_PRESETS,
@@ -29,7 +29,7 @@ import {
   type AdmissionClaimBinding,
   type AdmissionClaimVerificationContext,
   type NativePublishingApproval,
-} from '../packages/native-bridge/src/native-publishing-engine.ts';
+} from '@folioweave/native-bridge';
 import { createAppServer } from '../server.ts';
 import {
   admitApprovedNativeOperation,

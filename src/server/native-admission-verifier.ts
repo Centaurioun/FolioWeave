@@ -9,13 +9,13 @@ import {
   buildAdmissionBindingDigestPayload,
   buildAdmissionRequestDigestPayload,
   canonicalizeUtf8NfcJson,
-} from '../../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import type {
   AdmissionClaimBinding,
   AdmissionClaimVerificationContext,
   NativeJobDispatchTransitionReceipt,
   NativeJobLifecycleHooks,
-} from '../../packages/native-bridge/src/native-publishing-engine.ts';
+} from '@folioweave/native-bridge';
 import type { ApprovalClaimJournal } from './approval-claim-journal.ts';
 import type { LocalApprovalStore } from './approval-store.ts';
 import type { NativeJobStore } from './native-job-store.ts';

@@ -5,10 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Express } from 'express';
 import test from 'node:test';
-import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { digestIssueCompositionProposal, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
-import { applyIssuePlanUpdate, planWholeIssue } from '../packages/issue-planner/src/index.ts';
-import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
+import { digestIssueCompositionProposal, type VersionedIssuePlan } from '@folioweave/contracts';
+import { applyIssuePlanUpdate, planWholeIssue } from '@folioweave/issue-planner';
+import { analyzeStoryFlows } from '@folioweave/story-flow';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createAppServer } from '../server.ts';
 

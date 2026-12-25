@@ -3,7 +3,7 @@ import {
   SynthesizedDesignRuleSchema,
   LayoutProvenance,
   DesignEra,
-} from '../../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import { ExtractedPublicationFeatures } from '../extractor/types.ts';
 import { DETERMINISTIC_EXTRACTION_TIMESTAMP } from '../canonical.ts';
 

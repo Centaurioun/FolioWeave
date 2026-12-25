@@ -1,0 +1,18 @@
+{
+  "name": "@folioweave/idml-core",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Deterministic IDML ZIP/XML inspector, affine geometry, structural preview, and derivative IDML composer",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./structural-preview": "./src/structural-preview.ts"
+  },
+  "dependencies": {
+    "@folioweave/contracts": "workspace:*",
+    "fast-xml-parser": "^5.11.2",
+    "jszip": "^3.10.2"
+  }
+}

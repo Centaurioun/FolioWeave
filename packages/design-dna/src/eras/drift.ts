@@ -3,7 +3,7 @@ import {
   DesignEra,
   StyleDriftReport,
   StyleDriftReportSchema,
-} from '../../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 export function calculateStyleDrift(
   eraA: DesignEra,

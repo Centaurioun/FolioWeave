@@ -2,8 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, mkdir, open, lstat, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
-import type { NativeArtifactMetadata, NativeJobRecord } from '../../packages/contracts/src/index.ts';
-import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
+import type { NativeArtifactMetadata, NativeJobRecord } from '@folioweave/contracts';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
 
 export interface ArtifactAccess {
   get(artifactId: string): Promise<NativeArtifactMetadata | null>;

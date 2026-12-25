@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { SCHEMA_VERSION } from '../../contracts/src/index.ts';
+import { SCHEMA_VERSION } from '@folioweave/contracts';
 import { WritingDirectionSchema, type WritingDirection } from './layout-constraint-contract.ts';
 
 export const DetectedScriptDirectionSchema = z.enum(['ltr', 'rtl', 'mixed', 'neutral']);

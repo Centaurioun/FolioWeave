@@ -4,6 +4,9 @@
   "version": "0.1.5-phase-a5",
   "packageManager": "bun@1.4.0",
   "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
     "dev": "tsx server.ts",
     "mcp:stdio": "tsx src/server/mcp/stdio.ts",
@@ -16,12 +19,23 @@
     "native:publish": "tsx tools/native-inspector/run-native-publishing-engine.ts",
     "native:approval-key:init": "tsx tools/native-inspector/init-native-approval-key.ts",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist server.js packages/*/.tsbuild",
     "lint": "tsc --noEmit",
+    "typecheck:refs": "tsc -b",
     "test": "tsx scripts/run-unit-tests.ts",
     "e2e": "node tests/e2e/run.mjs"
   },
   "dependencies": {
+    "@folioweave/ai-provider": "workspace:*",
+    "@folioweave/contracts": "workspace:*",
+    "@folioweave/design-dna": "workspace:*",
+    "@folioweave/docx-core": "workspace:*",
+    "@folioweave/fixtures": "workspace:*",
+    "@folioweave/idml-core": "workspace:*",
+    "@folioweave/issue-planner": "workspace:*",
+    "@folioweave/native-bridge": "workspace:*",
+    "@folioweave/renderer-contracts": "workspace:*",
+    "@folioweave/story-flow": "workspace:*",
     "@google/genai": "^2.4.0",
     "@modelcontextprotocol/sdk": "^1.25.2",
     "@tailwindcss/vite": "^4.3.3",

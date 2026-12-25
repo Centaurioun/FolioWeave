@@ -7,11 +7,11 @@ import {
   StructuredArticleSchema,
   ArticleClassificationReportSchema,
   ManuscriptMetricsSchema,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   classifyArticleStructure,
-} from '../packages/issue-planner/src/article-classification.ts';
-import type { DocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
+} from '@folioweave/issue-planner';
+import type { DocxContentLedger } from '@folioweave/docx-core';
 
 function createMockSegment(
   sourceBlockId: string,

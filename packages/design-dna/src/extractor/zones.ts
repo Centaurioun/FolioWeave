@@ -1,4 +1,4 @@
-import { IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
+import { IdmlTextFrameRecord } from '@folioweave/contracts';
 import { ExtractedPageGeometry, ExtractedTitlePlacementZones } from './types.ts';
 import { resolveFramePage, usableFrameBounds } from './geometry-evidence.ts';
 const empty=(availability:ExtractedTitlePlacementZones['availability']):ExtractedTitlePlacementZones=>({hasTitle:false,availability,titleFrameId:null,pageId:null,verticalZone:null,horizontalZone:null,normalizedCentroid:null,normalizedBounds:null});

@@ -7,26 +7,26 @@ import {
   SCHEMA_VERSION,
   validateStoryTarget,
   VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
-import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
+} from '@folioweave/contracts';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
+import { parseDocxBuffer } from '@folioweave/docx-core';
 import {
   applyIssuePlanUpdate,
   estimateHeuristicPageRange,
   UNASSIGNED_ARCHETYPE_ID,
   validateIssuePlanProposal,
-} from '../packages/issue-planner/src/index.ts';
+} from '@folioweave/issue-planner';
 import {
   AdobeInDesignUxpRendererAdapter,
   DryRunStructuralRendererAdapter,
-} from '../packages/renderer-contracts/src/index.ts';
-import { getAIProviderStatus } from '../packages/ai-provider/src/index.ts';
+} from '@folioweave/renderer-contracts';
+import { getAIProviderStatus } from '@folioweave/ai-provider';
 import {
   buildNonIdmlZipBuffer,
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
   getSampleArchetypes,
-} from '../packages/fixtures/src/index.ts';
+} from '@folioweave/fixtures';
 import { projectRepository } from '../src/server/repository.ts';
 
 test('1. Importing a well-formed non-IDML ZIP is rejected with an actionable reason', async () => {

@@ -4,12 +4,12 @@ import {
   validateStoryTarget,
   type EditOperation,
   type SemanticDocumentContext,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   buildDocxContentLedger,
   parseDocxBuffer,
   type DocxContentLedger,
-} from '../../docx-core/src/index.ts';
+} from '@folioweave/docx-core';
 import type { AppleEventScriptRunner } from './appleevent-runner.ts';
 import {
   computeOverflowFrameAssignmentsHash,
@@ -18,7 +18,7 @@ import {
   OverflowLayoutResultSchema,
   type OverflowDiagnostic,
   type OverflowLayoutResult,
-} from '../../story-flow/src/index.ts';
+} from '@folioweave/story-flow';
 
 export interface DocxPlacementBlock {
   readonly sourceOrder: number;

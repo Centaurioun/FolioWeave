@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import JSZip from 'jszip';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { composeIdmlStories } from '../packages/idml-core/src/composer/index.ts';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
+import { composeIdmlStories } from '@folioweave/idml-core';
 import { validateIssueCompositionOutput } from '../src/server/issue-composition-qc.ts';
 
 const expected = ['batch_a', 'batch_b', 'batch_c'].map((storyId, index) => ({

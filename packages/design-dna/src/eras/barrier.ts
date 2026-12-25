@@ -1,7 +1,7 @@
 import {
   ProvenanceRichLayoutArchetype,
   SynthesizedDesignRule,
-} from '../../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 export type EraScopedCandidate =
   | ProvenanceRichLayoutArchetype

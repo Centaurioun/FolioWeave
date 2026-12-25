@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   type StructuredArticle,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   buildSyntheticTwentyArticleCorpus as buildTwentyArticleCorpus,
   applyIssuePlanUpdate,
@@ -12,9 +12,9 @@ import {
   validateAndOptimizeIssueBudget,
   validateIssuePlanProposal,
   type DesignDnaArchetypeLike,
-} from '../packages/issue-planner/src/index.ts';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+} from '@folioweave/issue-planner';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
 
 function deepFreeze<T>(obj: T): T {
   if (obj === null || typeof obj !== 'object') return obj;

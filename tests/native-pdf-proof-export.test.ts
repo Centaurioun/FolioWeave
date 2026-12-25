@@ -6,7 +6,7 @@ import test from 'node:test';
 import {
   exportNativePdfProof,
   PdfProofExportError,
-} from '../packages/native-bridge/src/pdf-proof-service.ts';
+} from '@folioweave/native-bridge';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
 test('Task #08: Native PDF proof export (success path & honest classification)', async () => {

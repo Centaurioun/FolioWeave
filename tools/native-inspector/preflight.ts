@@ -1,4 +1,4 @@
-import { createMacOSHostInventorySource, inspectLocalInDesignHost } from '../../packages/native-bridge/src/pilot-preflight.ts';
+import { createMacOSHostInventorySource, inspectLocalInDesignHost } from '@folioweave/native-bridge';
 
 // Opt-in, read-only bundle inventory. It does not query or launch InDesign.
 const report = await inspectLocalInDesignHost(createMacOSHostInventorySource());

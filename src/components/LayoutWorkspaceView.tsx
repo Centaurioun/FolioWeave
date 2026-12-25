@@ -19,7 +19,7 @@ import {
   IssueCompositionRecord,
   VersionedIssuePlan,
   IssueCompositionRequest,
-} from '../../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import { EditableIssueComposerPanel, ComposerMapping } from './EditableIssueComposerPanel.tsx';
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';

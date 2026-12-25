@@ -6,7 +6,7 @@ import {
   PilotStaticUXPReportSchema,
   evaluateSyntheticPilotObservation,
   type PilotTrustedContext,
-} from '../packages/native-bridge/src/pilot-protocol.ts';
+} from '@folioweave/native-bridge';
 
 const now = Date.parse('2026-10-24T10:00:00.000Z');
 const target = {

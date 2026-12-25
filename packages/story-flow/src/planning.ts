@@ -20,11 +20,11 @@ import {
   type StoryContinuationPlanningResult,
   type VersionedIssuePlan,
   type WholeIssuePlanningResult,
-} from '../../contracts/src/index.ts';
-import { validateAndOptimizeIssueBudget } from '../../issue-planner/src/budget-optimizer.ts';
+} from '@folioweave/contracts';
+import { validateAndOptimizeIssueBudget } from '@folioweave/issue-planner';
 import { analyzeStoryFlows } from './graph.ts';
 
-export type { StoryContinuationAlternative, StoryContinuationDiagnostic, StoryContinuationPlanningResult, StoryFlowFitEvidence } from '../../contracts/src/index.ts';
+export type { StoryContinuationAlternative, StoryContinuationDiagnostic, StoryContinuationPlanningResult, StoryFlowFitEvidence } from '@folioweave/contracts';
 export type StoryContinuationDiagnosticCode = StoryContinuationDiagnostic['code'];
 
 export interface StoryContinuationPlanningInput {

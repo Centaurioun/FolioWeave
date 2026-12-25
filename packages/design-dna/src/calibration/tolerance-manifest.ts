@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { SCHEMA_VERSION } from '../../../contracts/src/index.ts';
+import { SCHEMA_VERSION } from '@folioweave/contracts';
 import {
   DETERMINISTIC_EXTRACTION_TIMESTAMP,
   computeDesignDnaSha256,

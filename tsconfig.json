@@ -4,7 +4,7 @@
     "experimentalDecorators": true,
     "useDefineForClassFields": false,
     "module": "ESNext",
-    "types": ["vite/client"],
+    "types": ["vite/client", "node"],
     "lib": [
       "ES2022",
       "DOM",
@@ -24,5 +24,17 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "exclude": ["dist"]
+  "exclude": ["dist", "packages/**/.tsbuild"],
+  "references": [
+    { "path": "./packages/contracts" },
+    { "path": "./packages/ai-provider" },
+    { "path": "./packages/design-dna" },
+    { "path": "./packages/idml-core" },
+    { "path": "./packages/renderer-contracts" },
+    { "path": "./packages/docx-core" },
+    { "path": "./packages/issue-planner" },
+    { "path": "./packages/story-flow" },
+    { "path": "./packages/native-bridge" },
+    { "path": "./packages/fixtures" }
+  ]
 }

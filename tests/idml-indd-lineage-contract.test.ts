@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { IdmlInddLineageRecordSchema } from '../packages/contracts/src/index.ts';
-import { idmlInddLineageApprovalScopeDigest, idmlInddLineageScopeDigest, evaluateIdmlInddLineage } from '../packages/native-bridge/src/idml-indd-lineage.ts';
+import { IdmlInddLineageRecordSchema } from '@folioweave/contracts';
+import { idmlInddLineageApprovalScopeDigest, idmlInddLineageScopeDigest, evaluateIdmlInddLineage } from '@folioweave/native-bridge';
 
 const now = Date.parse('2026-10-25T12:00:00.000Z');
 const sha = (letter: string) => letter.repeat(64);

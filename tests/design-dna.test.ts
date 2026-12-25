@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildSyntheticIdmlBuffer,
-} from '../packages/fixtures/src/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+} from '@folioweave/fixtures';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
 import {
   extractPublicationLayoutFeatures,
   extractLayoutFeatures,
@@ -16,7 +16,7 @@ import {
   rankArchetypesForContent,
   retrieveAndRankArchetypes,
   ExtractedPublicationFeatures,
-} from '../packages/design-dna/src/index.ts';
+} from '@folioweave/design-dna';
 import {
   ProvenanceRichLayoutArchetypeSchema,
   SynthesizedDesignRuleSchema,
@@ -25,7 +25,7 @@ import {
   StyleDriftReportSchema,
   ArchetypeRetrievalResultSchema,
   ArchetypeRetrievalRequest,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 test('Design DNA: Feature Extraction across single pages, spreads, and margins (#15)', async () => {
   const buf = await buildSyntheticIdmlBuffer('minimal-valid');

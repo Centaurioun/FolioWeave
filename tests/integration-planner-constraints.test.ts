@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildSyntheticTwentyArticleCorpus, planWholeIssue, validateAndOptimizeIssueBudget } from '../packages/issue-planner/src/index.ts';
-import { isVerifiedRealProvenance } from '../packages/issue-planner/src/design-dna-adapter.ts';
+import { buildSyntheticTwentyArticleCorpus, planWholeIssue, validateAndOptimizeIssueBudget } from '@folioweave/issue-planner';
+import { isVerifiedRealProvenance } from '@folioweave/issue-planner';
 
 function base() {
   return planWholeIssue({ planId: 'integration-constraints', projectId: 'synthetic', publicationId: 'synthetic',

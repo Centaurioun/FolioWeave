@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
-import { prepareDocxNotePlacement } from '../packages/docx-core/src/note-preparation.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { buildDocxContentLedger } from '@folioweave/docx-core';
+import { prepareDocxNotePlacement } from '@folioweave/docx-core';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
 
 test('note preparation preserves note anchors, source order, Unicode offsets and source bytes', async () => {
   const bytes = await buildSyntheticDocxBuffer('fidelity-ledger');

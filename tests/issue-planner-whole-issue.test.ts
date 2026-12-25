@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   WholeIssuePlanningResultSchema,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   buildSyntheticTwentyArticleCorpus as buildTwentyArticleCorpus,
   LiveDesignDnaAdapter,
@@ -10,7 +10,7 @@ import {
   planWholeIssue,
   UNASSIGNED_ARCHETYPE_ID,
   type DesignDnaArchetypeLike,
-} from '../packages/issue-planner/src/index.ts';
+} from '@folioweave/issue-planner';
 
 test('#32 Whole-Issue Planning: plans 20 articles deterministically into canonical sections in offline mode', () => {
   const articles = buildTwentyArticleCorpus();

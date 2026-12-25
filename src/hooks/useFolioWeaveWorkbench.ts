@@ -6,7 +6,7 @@ import type {
   IssuePlanArticleItem,
   ProjectRecord,
   VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import { api, type HealthResponse, type WorkspaceSnapshot } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
 

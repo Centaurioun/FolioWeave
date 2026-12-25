@@ -7,7 +7,7 @@ import {
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../index.ts';
-import type { IdmlInspectionReport } from '../../../contracts/src/index.ts';
+import type { IdmlInspectionReport } from '@folioweave/contracts';
 import {
   OverflowLayoutResultSchema,
   computeOverflowFrameAssignmentsHash,
@@ -15,7 +15,7 @@ import {
   computeOverflowTypographyHash,
   type OverflowLayoutBinding,
   type OverflowLayoutResult,
-} from '../../../story-flow/src/overflow-layout.ts';
+} from '@folioweave/contracts';
 import {
   rewriteStoryXml,
   type ComposeIdmlParagraph,

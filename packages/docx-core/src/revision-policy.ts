@@ -5,7 +5,7 @@ import {
   assertXmlSafeNoEntities,
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
-} from '../../idml-core/src/index.ts';
+} from '@folioweave/idml-core';
 import type { DocxContentLedger } from './content-ledger.ts';
 
 export const RevisionEditorialPolicySchema = z.enum([

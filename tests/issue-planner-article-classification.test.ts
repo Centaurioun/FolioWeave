@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import JSZip from 'jszip';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
-import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
-import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
+import { buildDocxContentLedger } from '@folioweave/docx-core';
+import { parseDocxBuffer } from '@folioweave/docx-core';
 import {
   classifyArticleStructure,
   ArticleClassificationReportSchema,
   ManuscriptMetricsSchema,
-} from '../packages/issue-planner/src/index.ts';
+} from '@folioweave/issue-planner';
 
 test('classification reports conservative field coverage, source block evidence, and passes Zod schema validation', async () => {
   const buffer = await buildSyntheticDocxBuffer('fidelity-ledger');

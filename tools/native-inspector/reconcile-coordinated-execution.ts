@@ -1,9 +1,9 @@
-import { DurableRecoveryStore, reconcileJob, releaseReconciledHostLock } from '../../packages/native-bridge/src/recovery-engine.js';
-import type { AppleEventScriptRunner } from '../../packages/native-bridge/src/appleevent-runner.js';
+import { DurableRecoveryStore, reconcileJob, releaseReconciledHostLock } from '@folioweave/native-bridge';
+import type { AppleEventScriptRunner } from '@folioweave/native-bridge';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
-import { probeProcessState } from '../../packages/native-bridge/src/durable-host-lock.js';
+import { probeProcessState } from '@folioweave/native-bridge';
 import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, type RecoveryBinding } from '../../src/server/execution-authority-reconciliation.js';
 import { createCoordinatedRecoveryReceipts } from '../../src/server/coordinated-recovery-verifier.js';
 import type { openExecutionAuthority } from '../../src/server/execution-authority-store.js';

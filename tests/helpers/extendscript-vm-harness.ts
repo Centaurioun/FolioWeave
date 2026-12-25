@@ -5,12 +5,12 @@ import path from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { inflateRawSync } from 'node:zlib';
 import { XMLParser } from 'fast-xml-parser';
-import { extractStoryParagraphsFromXml } from '../../packages/idml-core/src/composer/index.ts';
+import { extractStoryParagraphsFromXml } from '@folioweave/idml-core';
 import {
   DEFAULT_HOST_RUNTIME_JSX_PATH,
   type AppleEventDispatchInput,
   type AppleEventDispatchOutput,
-} from '../../packages/native-bridge/src/appleevent-runner.ts';
+} from '@folioweave/native-bridge';
 
 const jsxSource = readFileSync(DEFAULT_HOST_RUNTIME_JSX_PATH, 'utf8');
 

@@ -4,11 +4,15 @@ import {
   RenderJobRequest,
   RenderStatus,
   RenderArtifact,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 export * from './native-audit.ts';
 export * from './proof-attestation.ts';
 export * from './offline-proof-bundle.ts';
+export * from './mock-readonly.ts';
+export * from './native-inspection.ts';
+export * from './native-inspector-report-normalizer.ts';
+export * from './production-output.ts';
 
 /**
  * Dry-run structural validator adapter for development and Phase A verification.

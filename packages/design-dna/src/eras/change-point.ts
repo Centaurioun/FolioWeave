@@ -2,10 +2,10 @@ import {
   SCHEMA_VERSION,
   DesignEra,
   DesignEraSchema,
-} from '../../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import { ExtractedPublicationFeatures } from '../extractor/types.ts';
 import { extractPublicationLayoutFeatures } from '../extractor/index.ts';
-import { IdmlInspectionReport } from '../../../contracts/src/index.ts';
+import { IdmlInspectionReport } from '@folioweave/contracts';
 
 function isInspectionReport(item: unknown): item is IdmlInspectionReport {
   return typeof item === 'object' && item !== null && 'previewMode' in item;

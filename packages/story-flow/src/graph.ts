@@ -1,6 +1,6 @@
-import { SCHEMA_VERSION, StoryFlowAnalysisSchema, type IdmlInspectionReport, type IdmlTextFrameRecord, type StoryFlowAnalysis, type StoryFlowDiagnostic, type StoryFlowStatus } from '../../contracts/src/index.ts';
+import { SCHEMA_VERSION, StoryFlowAnalysisSchema, type IdmlInspectionReport, type IdmlTextFrameRecord, type StoryFlowAnalysis, type StoryFlowDiagnostic, type StoryFlowStatus } from '@folioweave/contracts';
 
-export type { StoryFlowAnalysis, StoryFlowDiagnostic, StoryFlowStatus } from '../../contracts/src/index.ts';
+export type { StoryFlowAnalysis, StoryFlowDiagnostic, StoryFlowStatus } from '@folioweave/contracts';
 export type StoryFlowDiagnosticCode = StoryFlowDiagnostic['code'];
 
 const compare = (a: string, b: string) => a.localeCompare(b, 'en');

@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
-import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
+import { parseDocxBuffer } from '@folioweave/docx-core';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
 import { buildIssueProductionOutput } from '../src/server/production-output.ts';
-import { SCHEMA_VERSION, UploadedFileRecord, VersionedIssuePlan } from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION, UploadedFileRecord, VersionedIssuePlan } from '@folioweave/contracts';
 
 const digest = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
 

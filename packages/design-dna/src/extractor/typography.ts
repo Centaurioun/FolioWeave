@@ -1,4 +1,4 @@
-import { IdmlStoryRecord, IdmlStyleRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
+import { IdmlStoryRecord, IdmlStyleRecord, IdmlTextFrameRecord } from '@folioweave/contracts';
 import { ExtractedTypographyHierarchy } from './types.ts';
 
 export function extractTypographyHierarchy(

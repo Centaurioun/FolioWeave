@@ -14,17 +14,17 @@ import {
   probeProcessState,
   validateHostIdentity,
   type HostLockPayload,
-} from '../packages/native-bridge/src/durable-host-lock.ts';
+} from '@folioweave/native-bridge';
 import {
   runSyntheticNativePublishingPilot,
   SyntheticPilotError,
   type SyntheticPilotApprovalRecord,
-} from '../packages/native-bridge/src/native-publishing-engine.ts';
+} from '@folioweave/native-bridge';
 import {
   assertNoAutoRetryAllowed,
   DurableRecoveryStore,
   reconcileJob,
-} from '../packages/native-bridge/src/recovery-engine.ts';
+} from '@folioweave/native-bridge';
 
 function sha256Hex(bytes: Buffer | string): string {
   return createHash('sha256').update(bytes).digest('hex');

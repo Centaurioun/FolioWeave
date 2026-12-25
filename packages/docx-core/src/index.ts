@@ -8,12 +8,12 @@ import {
   SCHEMA_VERSION,
   StructuredArticle,
   StructuredArticleSchema,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   assertXmlSafeNoEntities,
   loadAndValidateZipArchive,
   ZipSecurityLimits,
-} from '../../idml-core/src/index.ts';
+} from '@folioweave/idml-core';
 
 export { buildDocxContentLedger } from './content-ledger.ts';
 export type {
@@ -1137,3 +1137,9 @@ export function buildArticleEditorialLedger(article: StructuredArticle): {
     classificationReviewRequired: article.classificationReviewRequired,
   };
 }
+
+export * from './bookmark-sidecar.ts';
+export * from './fidelity.ts';
+export * from './revision-policy.ts';
+export * from './rich-objects.ts';
+

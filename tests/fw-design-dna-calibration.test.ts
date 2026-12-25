@@ -6,9 +6,9 @@ import {
   DesignEraSchema,
   ProvenanceRichLayoutArchetype,
   SCHEMA_VERSION,
-} from '../packages/contracts/src/index.ts';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+} from '@folioweave/contracts';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
 import {
   ArchetypeLibraryStore,
   CONSERVATIVE_DRIFT_SENSITIVITY_THRESHOLDS,
@@ -34,7 +34,7 @@ import {
   runDriftSensitivitySweep,
   validateGeometryToleranceManifest,
   verifyEditorialOverrideTrace,
-} from '../packages/design-dna/src/index.ts';
+} from '@folioweave/design-dna';
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);

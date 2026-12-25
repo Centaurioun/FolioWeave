@@ -1,13 +1,13 @@
 import crypto from 'node:crypto';
-import { buildDocxContentLedger } from '../../packages/docx-core/src/content-ledger.ts';
+import { buildDocxContentLedger } from '@folioweave/docx-core';
 import {
   composeMultiFrameIdmlFromOverflowLayout,
   extractStoryParagraphsFromXml,
-} from '../../packages/idml-core/src/composer/multi-frame.ts';
-import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
-import { analyzeStoryFlows, DEFAULT_TURKISH_TYPOGRAPHY_LOCK, solveOverflowLayout, type EditorialFlowBlock } from '../../packages/story-flow/src/index.ts';
-import { canonicalizeIssueCompositionProposal, type CompositionProfileRef, type IssueCompositionRequest } from '../../packages/contracts/src/index.ts';
-import type { StructuredArticle } from '../../packages/contracts/src/index.ts';
+} from '@folioweave/idml-core';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
+import { analyzeStoryFlows, DEFAULT_TURKISH_TYPOGRAPHY_LOCK, solveOverflowLayout, type EditorialFlowBlock } from '@folioweave/story-flow';
+import { canonicalizeIssueCompositionProposal, type CompositionProfileRef, type IssueCompositionRequest } from '@folioweave/contracts';
+import type { StructuredArticle } from '@folioweave/contracts';
 import JSZip from 'jszip';
 
 const sha256 = (value: Buffer | string) => crypto.createHash('sha256').update(value).digest('hex');

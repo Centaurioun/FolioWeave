@@ -1,15 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
-import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
-import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
+import { buildDocxContentLedger } from '@folioweave/docx-core';
+import { parseDocxBuffer } from '@folioweave/docx-core';
 import {
   classifyArticleStructure,
   ArticleClassificationReportSchema,
   ManuscriptMetricsSchema,
   type StructuredArticle,
-} from '../packages/issue-planner/src/index.ts';
+} from '@folioweave/issue-planner';
 
 function deepFreeze<T>(obj: T): T {
   if (obj === null || typeof obj !== 'object') return obj;

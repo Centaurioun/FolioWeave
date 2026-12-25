@@ -8,24 +8,24 @@ import {
   SemanticDocumentContext,
   UploadedFileRecordSchema,
   validateStoryTarget,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   assertXmlSafeNoEntities,
   inspectIdmlBuffer,
   inspectRawZipCentralDirectory,
   ZipSecurityLimits,
-} from '../packages/idml-core/src/index.ts';
+} from '@folioweave/idml-core';
 import {
   compileDocxFidelity,
   parseDocxBuffer,
-} from '../packages/docx-core/src/index.ts';
+} from '@folioweave/docx-core';
 import {
   evaluateSyntheticPilotObservation,
   PILOT_READ_ONLY_CAPABILITIES,
   PilotHostObservation,
   PilotProbeRequestSchema,
   PilotTrustedContext,
-} from '../packages/native-bridge/src/pilot-protocol.ts';
+} from '@folioweave/native-bridge';
 import {
   buildSyntheticGoldenIssueSuite,
   computeSha256,
@@ -34,7 +34,7 @@ import {
   DesignerTimingRecordSchema,
   evaluateSyntheticCorpusReadiness,
   verifyCorpusManifestIntegrity,
-} from '../packages/fixtures/src/corpus-fixtures.ts';
+} from '@folioweave/fixtures';
 import { buildIssueProductionOutput } from '../src/server/production-output.ts';
 
 test('FW-6.1.1 (1): Golden synthetic fixtures produce deterministic byte hashes and pass manifest SHA-256 verification', async () => {

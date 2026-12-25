@@ -11,7 +11,7 @@ import {
   type PageRangeEstimate,
   SCHEMA_VERSION,
   type StructuredArticle,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import { classifyArticleStructure } from './article-classification.ts';
 import {
   solveOverflowLayout,
@@ -21,7 +21,7 @@ import {
   type OverflowLayoutResult,
   type TypographyLockSpec,
   type ExistingFrameThreadLink,
-} from '../../story-flow/src/overflow-layout.ts';
+} from '@folioweave/contracts';
 
 export interface PageFitMeasurementInput {
   articleId: string;

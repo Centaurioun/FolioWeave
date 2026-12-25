@@ -9,8 +9,8 @@ import {
   evaluateLogicalManuscriptPreservation,
   parseDocxBuffer,
   verifyLogicalManuscriptPreservation,
-} from '../packages/docx-core/src/index.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+} from '@folioweave/docx-core';
+import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
 
 function sha256(data: Buffer | string): string {
   return crypto.createHash('sha256').update(data).digest('hex');

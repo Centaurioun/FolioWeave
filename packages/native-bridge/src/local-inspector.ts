@@ -7,7 +7,7 @@ import {
   type NativeInspectionError,
   type NativeInspectionRequest,
   type NativeTarget,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import { consumeTrustedResolvedNativeTarget, isTrustedResolvedNativeTarget, type ResolvedNativeTarget } from './target-resolver.ts';
 
 /**

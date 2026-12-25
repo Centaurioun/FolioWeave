@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import JSZip from 'jszip';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
 
 test('minimal-valid synthetic IDML resolves every page master to a packaged master spread', async () => {
   const bytes = await buildSyntheticIdmlBuffer('minimal-valid');

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { inspectIdmlBuffer, buildIdmlSpreadPreview } from '../packages/idml-core/src/index.ts';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
+import { inspectIdmlBuffer, buildIdmlSpreadPreview } from '@folioweave/idml-core';
 
 test('spread preview maps measured text and image frame bounds into a normalized approximate canvas', async () => {
   const report = await inspectIdmlBuffer(await buildSyntheticIdmlBuffer('two-stories-with-orphan'), {

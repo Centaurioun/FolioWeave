@@ -1,4 +1,4 @@
-import { IdmlTextFrameRecord, IdmlStyleRecord } from '../../../contracts/src/index.ts';
+import { IdmlTextFrameRecord, IdmlStyleRecord } from '@folioweave/contracts';
 import { ExtractedGridStructure, ExtractedPageGeometry } from './types.ts';
 import { resolveFramePage, usableFrameBounds } from './geometry-evidence.ts';
 

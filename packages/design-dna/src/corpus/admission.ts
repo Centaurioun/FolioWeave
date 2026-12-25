@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { SCHEMA_VERSION } from '../../../contracts/src/index.ts';
+import { SCHEMA_VERSION } from '@folioweave/contracts';
 
 export const DesignDnaCorpusKindSchema = z.enum([
   'synthetic-fixture',

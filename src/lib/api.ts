@@ -15,7 +15,7 @@ import {
   StructuredArticle,
   UploadedFileRecord,
   VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 
 export interface HealthResponse {
   status: string;

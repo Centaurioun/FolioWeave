@@ -41,7 +41,7 @@ import {
   type NativeInspectionRequest,
   type SemanticDocumentContext,
   type VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   buildArticleEditorialLedger,
   compileDocxFidelity,
@@ -49,18 +49,18 @@ import {
   DocxLossAccountingReportSchema,
   DocxNativePlacementPlanSchema,
   parseDocxBuffer,
-} from '../packages/docx-core/src/index.ts';
+} from '@folioweave/docx-core';
 import {
   ArchetypeLibraryStore,
   assertNoCrossEraContamination,
   toOfflinePlanningArchetype,
-} from '../packages/design-dna/src/index.ts';
+} from '@folioweave/design-dna';
 import {
   applyIssuePlanUpdate,
   validateIssuePlanProposal,
-} from '../packages/issue-planner/src/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
-import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
+} from '@folioweave/issue-planner';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
+import { analyzeStoryFlows } from '@folioweave/story-flow';
 import {
   AdobeInDesignUxpRendererAdapter,
   DryRunStructuralRendererAdapter,
@@ -69,7 +69,7 @@ import {
   NATIVE_AUDIT_REQUIRED_CHECKS,
   NativeAuditReportSchema,
   NativeProofAttestationSchema,
-} from '../packages/renderer-contracts/src/index.ts';
+} from '@folioweave/renderer-contracts';
 import {
   activationScopeDigest,
   HOST_CHANNEL_PROTOCOL_VERSION,
@@ -77,23 +77,23 @@ import {
   HostChannelTransportReportSchema,
   targetScopeDigest,
   validateHostChannelReport,
-} from '../packages/native-bridge/src/host-channel-protocol.ts';
+} from '@folioweave/native-bridge';
 import {
   HOST_DISCOVERY_CAPABILITY,
   HOST_DISCOVERY_PROTOCOL_VERSION,
   HostDiscoveryTicketSchema,
-} from '../packages/native-bridge/src/host-discovery-protocol.ts';
+} from '@folioweave/native-bridge';
 import {
   evaluateIdmlInddLineage,
   idmlInddLineageApprovalScopeDigest,
   idmlInddLineageScopeDigest,
-} from '../packages/native-bridge/src/idml-indd-lineage.ts';
-import { PilotProbeRequestSchema } from '../packages/native-bridge/src/pilot-protocol.ts';
-import { resolveNativeTarget, type TrustedTargetEvidence } from '../packages/native-bridge/src/target-resolver.ts';
-import { verifyAndHashRegularFile } from '../packages/native-bridge/src/appleevent-runner.ts';
-import { runSyntheticReadinessWorker } from '../packages/native-bridge/src/synthetic-readiness-worker.ts';
-import { isVerifiedRealProvenance } from '../packages/issue-planner/src/design-dna-adapter.ts';
-import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+} from '@folioweave/native-bridge';
+import { PilotProbeRequestSchema } from '@folioweave/native-bridge';
+import { resolveNativeTarget, type TrustedTargetEvidence } from '@folioweave/native-bridge';
+import { verifyAndHashRegularFile } from '@folioweave/native-bridge';
+import { runSyntheticReadinessWorker } from '@folioweave/native-bridge';
+import { isVerifiedRealProvenance } from '@folioweave/issue-planner';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
 import { AIConsentGrants } from '../src/server/ai-consent.ts';
 import { LocalApprovalStore, type ApprovalScope } from '../src/server/approval-store.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';

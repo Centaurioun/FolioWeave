@@ -9,7 +9,7 @@ import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
-} from '../../packages/fixtures/src/index.ts';
+} from '@folioweave/fixtures';
 
 const dataRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-g2-e2e-'));
 const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));

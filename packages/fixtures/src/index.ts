@@ -4,16 +4,16 @@ import {
   DesignProfile,
   LayoutArchetype,
   SCHEMA_VERSION,
-} from '../../contracts/src/index.ts';
+} from '@folioweave/contracts';
 import {
   buildDocxContentLedger,
   type DocxContentLedger,
-} from '../../docx-core/src/index.ts';
-import { inspectIdmlBuffer } from '../../idml-core/src/index.ts';
+} from '@folioweave/docx-core';
+import { inspectIdmlBuffer } from '@folioweave/idml-core';
 import {
   composeMultiFrameIdmlFromOverflowLayout,
   type ComposeMultiFrameFromOverflowLayoutResult,
-} from '../../idml-core/src/composer/index.ts';
+} from '@folioweave/idml-core';
 import {
   DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
   solveOverflowLayout,
@@ -21,7 +21,7 @@ import {
   type EditorialFlowBlockRole,
   type OverflowLayoutResult,
   type TypographyLockSpec,
-} from '../../story-flow/src/index.ts';
+} from '@folioweave/story-flow';
 
 /**
  * Generates synthetic, redistributable binary test fixtures for exercising the IDML and DOCX parsers.
@@ -1489,3 +1489,6 @@ export async function buildTurkishMultiPageSyntheticPair(options?: {
     expectedFontFamilies: ['Georgia', 'Arial'],
   };
 }
+
+export * from './corpus-fixtures.ts';
+

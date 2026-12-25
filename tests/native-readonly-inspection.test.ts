@@ -7,7 +7,7 @@ import {
   NativeInspectionExtensionSchema,
   inspectSyntheticNativeMetadata,
   safeParseNativeInspectionExtension,
-} from '../packages/renderer-contracts/src/native-inspection.ts';
+} from '@folioweave/renderer-contracts';
 
 function fixture(): unknown {
   const baseInspection = JSON.parse(readFileSync(resolve('tests/fixtures/native-inspection-synthetic.json'), 'utf8')) as unknown;

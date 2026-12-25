@@ -21,8 +21,8 @@ import {
   type IdmlInspectionReport,
   type SemanticDocumentContext,
   type VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+} from '@folioweave/contracts';
+import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
 import { createAppServer, resolveApprovalStorePath } from '../server.ts';
 import {
   admitApprovedNativeOperation,
