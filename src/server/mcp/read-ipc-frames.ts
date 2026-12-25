@@ -154,15 +154,62 @@ function checkedMessage(value: unknown): JSONRPCMessage {
   return message;
 }
 
+type RequestId = string | number;
+
+/** Canceled IDs stay retired for the entire connection. A late or duplicate
+ * response can then never be mistaken for a newer request using the same ID. */
+export function createReadIpcRequestWindow(onTimeout: () => void) {
+  const active = new Map<RequestId, ReturnType<typeof setTimeout>>();
+  const retired = new Set<RequestId>();
+  return {
+    get size() { return active.size; },
+    start(id: RequestId) {
+      if (active.has(id) || retired.has(id) || active.size >= READ_IPC_MAX_PENDING) throw invalid();
+      active.set(id, setTimeout(onTimeout, READ_IPC_REQUEST_MS));
+    },
+    cancel(id: RequestId) {
+      const timer = active.get(id);
+      if (!timer) return false;
+      if (retired.size >= READ_IPC_MAX_PENDING * 16) throw invalid();
+      clearTimeout(timer);
+      active.delete(id);
+      retired.add(id);
+      return true;
+    },
+    complete(id: RequestId) {
+      if (retired.has(id)) return false;
+      const timer = active.get(id);
+      if (!timer) throw invalid();
+      clearTimeout(timer);
+      active.delete(id);
+      return true;
+    },
+    clear() {
+      for (const timer of active.values()) clearTimeout(timer);
+      active.clear();
+      retired.clear();
+    },
+  };
+}
+
+/** Return the canceled request ID only for a valid MCP cancellation notification. */
+export function readIpcCancellationId(message: JSONRPCMessage): RequestId | undefined {
+  if (!('method' in message) || message.method !== 'notifications/cancelled') return undefined;
+  if ('id' in message || !message.params || typeof message.params !== 'object') throw invalid();
+  const id = (message.params as Record<string, unknown>).requestId;
+  if (typeof id === 'number' ? !Number.isSafeInteger(id) :
+    typeof id !== 'string' || Buffer.byteLength(id, 'utf8') > 128) throw invalid();
+  return id as RequestId;
+}
+
 export function createReadIpcRpcTransport(channel: ReadIpcFrameChannel): Transport {
   let started = false;
   let closed = false;
-  const outgoing = new Map<string | number, ReturnType<typeof setTimeout>>();
-  const incoming = new Map<string | number, ReturnType<typeof setTimeout>>();
+  const outgoing = createReadIpcRequestWindow(fail);
+  const incoming = createReadIpcRequestWindow(fail);
   function finish() {
     if (closed) return;
     closed = true;
-    for (const timer of [...outgoing.values(), ...incoming.values()]) clearTimeout(timer);
     outgoing.clear();
     incoming.clear();
     channel.close();
@@ -173,16 +220,6 @@ export function createReadIpcRpcTransport(channel: ReadIpcFrameChannel): Transpo
     transport.onerror?.(invalid());
     finish();
   }
-  function track(map: Map<string | number, ReturnType<typeof setTimeout>>, id: string | number) {
-    if (map.has(id) || map.size >= READ_IPC_MAX_PENDING) throw invalid();
-    map.set(id, setTimeout(fail, READ_IPC_REQUEST_MS));
-  }
-  function complete(map: Map<string | number, ReturnType<typeof setTimeout>>, id: string | number) {
-    const timer = map.get(id);
-    if (!timer) throw invalid();
-    clearTimeout(timer);
-    map.delete(id);
-  }
   const transport: Transport = {
     async start() {
       if (started || closed) throw invalid();
@@ -191,10 +228,13 @@ export function createReadIpcRpcTransport(channel: ReadIpcFrameChannel): Transpo
         try {
           while (!closed) {
             const message = checkedMessage(await channel.receive());
-            if ('method' in message && 'id' in message) track(incoming, message.id);
+            const canceled = readIpcCancellationId(message);
+            if (canceled !== undefined) {
+              if (!incoming.cancel(canceled)) continue;
+            } else if ('method' in message && 'id' in message) incoming.start(message.id);
             else if ('id' in message) {
               if (message.id === undefined) throw invalid();
-              complete(outgoing, message.id);
+              if (!outgoing.complete(message.id)) continue;
             }
             transport.onmessage?.(message);
           }
@@ -205,10 +245,13 @@ export function createReadIpcRpcTransport(channel: ReadIpcFrameChannel): Transpo
       try {
         if (!started || closed) throw invalid();
         const message = checkedMessage(raw);
-        if ('method' in message && 'id' in message) track(outgoing, message.id);
+        const canceled = readIpcCancellationId(message);
+        if (canceled !== undefined) {
+          if (!outgoing.cancel(canceled)) return;
+        } else if ('method' in message && 'id' in message) outgoing.start(message.id);
         else if ('id' in message) {
           if (message.id === undefined) throw invalid();
-          complete(incoming, message.id);
+          if (!incoming.complete(message.id)) return;
         }
         await channel.send(message);
       } catch { fail(); throw invalid(); }

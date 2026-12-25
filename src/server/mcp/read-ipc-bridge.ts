@@ -1,9 +1,10 @@
 import type { Readable, Writable } from 'node:stream';
 import { JSONRPCMessageSchema, type JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import {
-  READ_IPC_MAX_FRAME, READ_IPC_MAX_PENDING, READ_IPC_REQUEST_MS,
+  READ_IPC_MAX_FRAME,
   ReadIpcClientConfigSchema, type ReadIpcClientConfig, type ReadIpcFrameChannel,
 } from './read-ipc-contract.ts';
+import { createReadIpcRequestWindow, readIpcCancellationId } from './read-ipc-frames.ts';
 
 function parseMessage(value: unknown): JSONRPCMessage {
   const message = JSONRPCMessageSchema.parse(value);
@@ -29,20 +30,26 @@ function writeLine(output: Writable, bytes: Buffer): Promise<void> {
 export async function forwardReadIpcStdio(
   channel: ReadIpcFrameChannel, input: Readable, output: Writable,
 ): Promise<void> {
-  const pending = new Map<string, ReturnType<typeof setTimeout>>();
   let drained: (() => void) | undefined;
+  let writesPending = 0;
   let fail: ((error: Error) => void) | undefined;
   const failure = new Promise<never>((_, reject) => { fail = reject; });
   const onOutputError = (error: Error) => fail?.(error);
   output.on('error', onOutputError);
-  const key = (id: string | number) => JSON.stringify(id);
+  const timeout = () => fail?.(new Error('Request timed out'));
+  const outgoing = createReadIpcRequestWindow(timeout);
+  const incoming = createReadIpcRequestWindow(timeout);
+  const notifyDrained = () => { if (!outgoing.size && !incoming.size && !writesPending) drained?.(); };
   const send = async (line: Buffer) => {
     const message = parseMessage(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(line)));
-    if ('method' in message && 'id' in message) {
-      const id = key(message.id);
-      if (pending.has(id) || pending.size >= READ_IPC_MAX_PENDING) throw new Error('Invalid request window');
-      const timer = setTimeout(() => fail?.(new Error('Request timed out')), READ_IPC_REQUEST_MS);
-      pending.set(id, timer);
+    const canceled = readIpcCancellationId(message);
+    if (canceled !== undefined) {
+      if (!outgoing.cancel(canceled)) return;
+      notifyDrained();
+    } else if ('method' in message && 'id' in message) outgoing.start(message.id);
+    else if ('id' in message) {
+      if (message.id === undefined || !incoming.complete(message.id)) return;
+      notifyDrained();
     }
     await channel.send(message);
   };
@@ -67,30 +74,32 @@ export async function forwardReadIpcStdio(
       }
     }
     if (length) throw new Error('Incomplete input frame');
-    if (pending.size) await new Promise<void>(resolve => { drained = resolve; });
+    if (outgoing.size || incoming.size || writesPending) await new Promise<void>(resolve => { drained = resolve; });
   };
   const readChannel = async () => {
     for (;;) {
       const value = await channel.receive();
       const message = parseMessage(value);
+      const canceled = readIpcCancellationId(message);
+      if (canceled !== undefined) {
+        if (!incoming.cancel(canceled)) continue;
+      } else if ('method' in message && 'id' in message) incoming.start(message.id);
+      else if ('id' in message) {
+        if (message.id === undefined || !outgoing.complete(message.id)) continue;
+      }
       const line = Buffer.from(JSON.stringify(message) + '\n', 'utf8');
       if (line.length - 1 > READ_IPC_MAX_FRAME) throw new Error('Output frame too large');
-      await writeLine(output, line);
-      if ('id' in message && message.id !== undefined && !('method' in message)) {
-        const id = key(message.id);
-        const timer = pending.get(id);
-        if (timer) {
-          clearTimeout(timer);
-          pending.delete(id);
-          if (!pending.size) drained?.();
-        }
-      }
+      writesPending++;
+      try { await writeLine(output, line); }
+      finally { writesPending--; }
+      notifyDrained();
     }
   };
   try {
     await Promise.race([readInput(), readChannel(), failure]);
   } finally {
-    for (const timer of pending.values()) clearTimeout(timer);
+    outgoing.clear();
+    incoming.clear();
     channel.close();
     if (!input.readableEnded) input.destroy();
     output.off('error', onOutputError);

@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import { forwardReadIpcStdio } from '../src/server/mcp/read-ipc-bridge.ts';
-import { createReadIpcRpcTransport } from '../src/server/mcp/read-ipc-frames.ts';
+import { createReadIpcRpcTransport, createReadIpcRequestWindow } from '../src/server/mcp/read-ipc-frames.ts';
 import type { ReadIpcFrameChannel } from '../src/server/mcp/read-ipc-contract.ts';
 
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -55,5 +55,68 @@ test('RPC transport retires outgoing and incoming IDs and suppresses late respon
   assert.deepEqual(delivered, [request('in'), cancel('in')]);
   assert.deepEqual(c.sent, [request(1), cancel(1)]);
   await assert.rejects(transport.send(request(1)));
+  await transport.close();
+});
+
+test('EOF waits for the final response write to finish', async () => {
+  const c = channel(), input = new PassThrough();
+  let release: (() => void) | undefined;
+  const output = new Writable({ write(_chunk, _encoding, callback) { release = callback; } });
+  let finished = false;
+  const running = forwardReadIpcStdio(c.port, input, output).then(() => { finished = true; });
+  input.end(JSON.stringify(request(1)) + '\n');
+  await tick();
+  await c.deliver(response(1));
+  assert.ok(release);
+  assert.equal(finished, false);
+  release();
+  await running;
+});
+
+test('canceled IDs remain retired and bounded while distinct ID types remain independent', () => {
+  const window = createReadIpcRequestWindow(() => {});
+  try {
+    window.start(1);
+    window.start('1');
+    assert.equal(window.cancel(1), true);
+    assert.equal(window.complete(1), false);
+    assert.equal(window.complete('1'), true);
+    assert.throws(() => window.start(1));
+    for (let id = 2; id <= 256; id++) { window.start(id); window.cancel(id); }
+    window.start(257);
+    assert.throws(() => window.cancel(257));
+  } finally { window.clear(); }
+});
+
+test('cancel releases the EOF drain without waiting for a response', async () => {
+  const c = channel(), input = new PassThrough(), output = new PassThrough();
+  const running = forwardReadIpcStdio(c.port, input, output);
+  input.end([request(1), cancel(1)].map(v => JSON.stringify(v) + '\n').join(''));
+  await running;
+  assert.deepEqual(c.sent, [request(1), cancel(1)]);
+});
+
+test('cancellation cannot retire a different typed ID or a future request', async () => {
+  const c = channel(), transport = createReadIpcRpcTransport(c.port);
+  await transport.start();
+  await transport.send(request(1));
+  await transport.send(cancel('1'));
+  assert.deepEqual(c.sent, [request(1)]);
+  await transport.send(request('1'));
+  await transport.send(cancel('1'));
+  const delivered: unknown[] = [];
+  transport.onmessage = m => delivered.push(m);
+  await c.deliver(response('1'));
+  await c.deliver(response(1));
+  assert.deepEqual(delivered, [response(1)]);
+  await transport.close();
+});
+
+test('malformed cancellation closes the transport', async () => {
+  const c = channel(), transport = createReadIpcRpcTransport(c.port);
+  await transport.start();
+  await assert.rejects(transport.send({
+    jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1.5 },
+  }));
   await transport.close();
 });
