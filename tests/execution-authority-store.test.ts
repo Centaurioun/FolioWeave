@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, symlinkSync, cpSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fork, type ChildProcess } from 'node:child_process';
-import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.js';
+import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.ts';
 
 type Store = ReturnType<typeof openExecutionAuthority>;
 const digest = (c: string) => c.repeat(64);

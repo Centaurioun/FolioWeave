@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import JSZip from 'jszip';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
-import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
+import { buildDocxContentLedger } from '../packages/docx-core/src/index.ts';
 import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import {
   classifyArticleStructure,

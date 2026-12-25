@@ -1,0 +1,8 @@
+{
+  "name": "@folioweave/renderer-contracts",
+  "version": "1.0.0",
+  "description": "RendererAdapter implementations, native inspection schemas/normalizers, audit taxonomy, and proof attestation",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts"
+}

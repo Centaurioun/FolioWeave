@@ -7,15 +7,15 @@ import {
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../index.ts';
-import type { IdmlInspectionReport } from '../../../contracts/src/index.ts';
 import {
   OverflowLayoutResultSchema,
   computeOverflowFrameAssignmentsHash,
   computeOverflowSourceTextHash,
   computeOverflowTypographyHash,
+  type IdmlInspectionReport,
   type OverflowLayoutBinding,
   type OverflowLayoutResult,
-} from '../../../story-flow/src/overflow-layout.ts';
+} from '../../../contracts/src/index.ts';
 import {
   rewriteStoryXml,
   type ComposeIdmlParagraph,

@@ -22,7 +22,7 @@ import {
   type AdmissionClaimBinding,
   type NativeJobLifecycleHooks,
   type NativePublishingApproval,
-} from '../packages/native-bridge/src/native-publishing-engine.ts';
+} from '../packages/native-bridge/src/index.ts';
 import { createAppServer } from '../server.ts';
 import { ApprovalClaimJournal } from '../src/server/approval-claim-journal.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';

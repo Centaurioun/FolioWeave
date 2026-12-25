@@ -5,9 +5,9 @@ import test from 'node:test';
 import {
   NATIVE_INSPECTION_CAPABILITIES,
   NativeInspectionExtensionSchema,
-  inspectSyntheticNativeMetadata,
   safeParseNativeInspectionExtension,
-} from '../packages/renderer-contracts/src/native-inspection.ts';
+} from '../packages/renderer-contracts/src/index.ts';
+import { inspectSyntheticNativeMetadata } from '../packages/native-bridge/src/index.ts';
 
 function fixture(): unknown {
   const baseInspection = JSON.parse(readFileSync(resolve('tests/fixtures/native-inspection-synthetic.json'), 'utf8')) as unknown;

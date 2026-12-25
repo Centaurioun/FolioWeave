@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { idmlInddLineageApprovalScopeDigest, idmlInddLineageScopeDigest } from '../packages/native-bridge/src/idml-indd-lineage.ts';
+import { idmlInddLineageApprovalScopeDigest, idmlInddLineageScopeDigest } from '../packages/native-bridge/src/index.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 

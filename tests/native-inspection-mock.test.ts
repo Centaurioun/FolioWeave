@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as contracts from '../packages/contracts/src/index.ts';
-import { discoverMockCapabilities, inspectMockReadOnly } from '../packages/native-bridge/src/mock-readonly.ts';
+import { discoverMockCapabilities, inspectMockReadOnly } from '../packages/native-bridge/src/index.ts';
 
 const hash = (value: string) => value.repeat(64);
 const measured = <T extends contracts.NativeFieldValue['value']>(value: T): contracts.NativeFieldValue => ({ status: 'measured', value });

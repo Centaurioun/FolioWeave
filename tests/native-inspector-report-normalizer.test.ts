@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeNativeInspectorReport } from '../packages/renderer-contracts/src/native-inspector-report-normalizer.ts';
+import { normalizeNativeInspectorReport } from '../packages/renderer-contracts/src/index.ts';
 
 const request = {
   schemaVersion: '1.0.0',

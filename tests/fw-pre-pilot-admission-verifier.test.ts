@@ -29,7 +29,7 @@ import {
   type AdmissionClaimBinding,
   type AdmissionClaimVerificationContext,
   type NativePublishingApproval,
-} from '../packages/native-bridge/src/native-publishing-engine.ts';
+} from '../packages/native-bridge/src/index.ts';
 import { createAppServer } from '../server.ts';
 import {
   admitApprovedNativeOperation,

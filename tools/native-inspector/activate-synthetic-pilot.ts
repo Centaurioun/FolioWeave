@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PILOT_BASE_URL, PILOT_EVIDENCE_CLASSIFICATION } from './prepare-synthetic-pilot.ts';
-import { HOST_CHANNEL_CAPABILITIES, HostChannelTicketSchema, canonicalJson, targetScopeDigest } from '../../packages/native-bridge/src/host-channel-protocol.ts';
+import { HOST_CHANNEL_CAPABILITIES, HostChannelTicketSchema, canonicalJson, targetScopeDigest } from '../../packages/native-bridge/src/index.ts';
 
 export const PILOT_ACTIVATION_CONFIRMATION = 'I_AUTHORIZE_ONE_READ_ONLY_REPORT';
 const SCRIPT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');

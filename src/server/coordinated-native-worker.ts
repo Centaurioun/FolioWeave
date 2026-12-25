@@ -3,7 +3,7 @@ import {
   executeCoordinatedNativePublishingPipeline,
   type NativePublishingRequest,
   type NativeJobDispatchTransitionReceipt,
-} from '../../packages/native-bridge/src/native-publishing-engine.ts';
+} from '../../packages/native-bridge/src/index.ts';
 import type { TrustedExecutionInput, TrustedExecutionWorker } from './execution-coordinator.ts';
 
 /**

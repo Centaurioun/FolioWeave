@@ -7,7 +7,7 @@ import {
   A4NativeInspectionRequestSchema,
   NATIVE_INSPECTION_CAPABILITIES,
   safeParseA4NativeInspectionResponse,
-} from '../packages/renderer-contracts/src/native-inspection.ts';
+} from '../packages/renderer-contracts/src/index.ts';
 import { NativeInspectionBoundedRequestSchema, SCHEMA_VERSION } from '../packages/contracts/src/index.ts';
 
 function inspection(): Record<string, unknown> {

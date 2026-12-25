@@ -10,10 +10,12 @@ import {
   StructuredArticleSchema,
   VersionedIssuePlanSchema,
   WholeIssuePlanningResultSchema,
+  type BudgetValidationAndOptimizationReport,
   type HeuristicOversetRisk,
   type IdmlInspectionReport,
   type IssueSectionConstraint,
   type LockedArticleConstraint,
+  type PlannedArticlePlacement,
   type StructuredArticle,
   type StoryContinuationAlternative,
   type StoryContinuationDiagnostic,
@@ -21,11 +23,20 @@ import {
   type VersionedIssuePlan,
   type WholeIssuePlanningResult,
 } from '../../contracts/src/index.ts';
-import { validateAndOptimizeIssueBudget } from '../../issue-planner/src/budget-optimizer.ts';
 import { analyzeStoryFlows } from './graph.ts';
 
 export type { StoryContinuationAlternative, StoryContinuationDiagnostic, StoryContinuationPlanningResult, StoryFlowFitEvidence } from '../../contracts/src/index.ts';
 export type StoryContinuationDiagnosticCode = StoryContinuationDiagnostic['code'];
+
+export type IssueBudgetValidator = (input: {
+  plan: VersionedIssuePlan;
+  placements: readonly PlannedArticlePlacement[];
+  sectionConstraints?: readonly IssueSectionConstraint[];
+  sectionConstraintsUseStableIds?: boolean;
+  lockedArticles?: readonly LockedArticleConstraint[];
+  expectedVersion?: number;
+  humanApprovalGranted?: boolean;
+}) => BudgetValidationAndOptimizationReport;
 
 export interface StoryContinuationPlanningInput {
   report: IdmlInspectionReport;
@@ -39,6 +50,11 @@ export interface StoryContinuationPlanningInput {
   wholeIssueResult?: WholeIssuePlanningResult;
   sectionConstraints?: readonly IssueSectionConstraint[];
   lockedArticles?: readonly LockedArticleConstraint[];
+  /**
+   * Injected issue-budget validator (e.g. `validateAndOptimizeIssueBudget` from `@folioweave/issue-planner`)
+   * required whenever `wholeIssueResult` is provided so `story-flow` stays decoupled from `issue-planner`.
+   */
+  validateIssueBudget?: IssueBudgetValidator;
 }
 
 const unknownMeasurements = [
@@ -343,19 +359,23 @@ export async function planStoryContinuation(input: StoryContinuationPlanningInpu
         source: 'heuristic-unmeasured' as const,
         rationale: 'Hypothetical continuation page added for budget analysis; no fit was measured.',
       };
-      const budgetReport = validateAndOptimizeIssueBudget({
-        plan,
-        placements: wholeIssueResult.placements.map((candidate) => candidate.articleId === article.articleId
-          ? { ...candidate, estimatedPages: updatedRange, pageFitRecord: { ...candidate.pageFitRecord, estimatedPages: updatedRange, rationale: 'Hypothetical continuation page; native fit remains unmeasured.' } }
-          : candidate),
-        sectionConstraints: effectiveSectionConstraints,
-        sectionConstraintsUseStableIds: Boolean(plan.sectionConstraints?.length),
-        lockedArticles: effectiveLockedArticles,
-        expectedVersion: input.expectedPlanVersion,
-        humanApprovalGranted: plan.status === 'approved',
-      });
-      if (!budgetReport.feasible) fail('optimizer-infeasible', 'Existing whole-issue budget optimization reports a hard constraint conflict for the continuation scenario.');
-      continuationTotalMaxPages = budgetReport.totalMaxPages;
+      if (!input.validateIssueBudget) {
+        fail('optimizer-infeasible', 'Whole-issue budget validation callback is required to evaluate continuation against a whole-issue schedule.');
+      } else {
+        const budgetReport = input.validateIssueBudget({
+          plan,
+          placements: wholeIssueResult.placements.map((candidate) => candidate.articleId === article.articleId
+            ? { ...candidate, estimatedPages: updatedRange, pageFitRecord: { ...candidate.pageFitRecord, estimatedPages: updatedRange, rationale: 'Hypothetical continuation page; native fit remains unmeasured.' } }
+            : candidate),
+          sectionConstraints: effectiveSectionConstraints,
+          sectionConstraintsUseStableIds: Boolean(plan.sectionConstraints?.length),
+          lockedArticles: effectiveLockedArticles,
+          expectedVersion: input.expectedPlanVersion,
+          humanApprovalGranted: plan.status === 'approved',
+        });
+        if (!budgetReport.feasible) fail('optimizer-infeasible', 'Existing whole-issue budget optimization reports a hard constraint conflict for the continuation scenario.');
+        continuationTotalMaxPages = budgetReport.totalMaxPages;
+      }
     }
   }
 

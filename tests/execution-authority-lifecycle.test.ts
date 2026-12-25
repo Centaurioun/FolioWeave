@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.js';
+import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.ts';
 
 type Store = ReturnType<typeof openExecutionAuthority>;
 const hostBinding = (jobId: string) => ({ jobId, hostLockId: 'synthetic-lock', runDir: '/tmp/r59-synthetic-run' });

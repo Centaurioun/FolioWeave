@@ -1067,7 +1067,7 @@ const SHA256_CONSTANTS = computeSha256Constants();
  * Pure browser-safe FIPS 180-4 SHA-256 hex digest over UTF-8 encoded string.
  * Zero node:* imports, zero Date.now(), zero Math.random().
  */
-function sha256HexBrowserSafe(input: string): string {
+export function sha256HexBrowserSafe(input: string): string {
   const bytes = new TextEncoder().encode(input);
   const bitLen = bytes.length * 8;
   const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;

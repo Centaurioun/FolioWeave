@@ -29,13 +29,13 @@ import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import {
   ComposedIdmlVerificationError,
   verifyNativeStoryTextFidelity,
-} from '../packages/native-bridge/src/composed-idml-verification.ts';
+} from '../packages/native-bridge/src/index.ts';
 import {
   executeSyntheticNativePublishingPipeline as syntheticPipeline,
   type AdmissionClaimBinding,
   type NativePublishingApproval,
   type NativePublishingEngineReceipt,
-} from '../packages/native-bridge/src/native-publishing-engine.ts';
+} from '../packages/native-bridge/src/index.ts';
 import {
   assertLivePdfQualificationAcceptance,
   exportNativePdfProof,
@@ -45,9 +45,9 @@ import {
   verifyOrderedPdfTextCoverage,
   type NativePdfProofReceipt,
   type PdfFileInspector,
-} from '../packages/native-bridge/src/pdf-proof-service.ts';
-import { DurableRecoveryStore } from '../packages/native-bridge/src/recovery-engine.ts';
-import { DocxPlacementError } from '../packages/native-bridge/src/story-placement-service.ts';
+} from '../packages/native-bridge/src/index.ts';
+import { DurableRecoveryStore } from '../packages/native-bridge/src/index.ts';
+import { DocxPlacementError } from '../packages/native-bridge/src/index.ts';
 import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
 import { createAppServer } from '../server.ts';
 import { ApprovalClaimJournal } from '../src/server/approval-claim-journal.ts';

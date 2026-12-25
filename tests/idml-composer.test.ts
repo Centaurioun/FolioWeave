@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { composeIdmlStories, composeIdmlStory, extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/index.ts';
+import { composeIdmlStories, composeIdmlStory, extractStoryParagraphsFromXml } from '../packages/idml-core/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 
 test('composes a single active simple Story and labels structural-only proof', async () => {

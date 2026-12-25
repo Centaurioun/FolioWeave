@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
-import { buildDocxContentLedger } from '../../packages/docx-core/src/content-ledger.ts';
+import { buildDocxContentLedger } from '../../packages/docx-core/src/index.ts';
 import {
   composeMultiFrameIdmlFromOverflowLayout,
   extractStoryParagraphsFromXml,
-} from '../../packages/idml-core/src/composer/multi-frame.ts';
+} from '../../packages/idml-core/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { analyzeStoryFlows, DEFAULT_TURKISH_TYPOGRAPHY_LOCK, solveOverflowLayout, type EditorialFlowBlock } from '../../packages/story-flow/src/index.ts';
 import { canonicalizeIssueCompositionProposal, type CompositionProfileRef, type IssueCompositionRequest } from '../../packages/contracts/src/index.ts';

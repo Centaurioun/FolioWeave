@@ -1,15 +1,11 @@
-import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
   NativeInspectionEnvelopeSchema,
-  NativeInspectionErrorSchema,
   NativeInspectionRequestSchema,
   NativeInspectionLimitsSchema,
   SCHEMA_VERSION,
-  type NativeInspectionEnvelope,
   type NativeInspectionError,
 } from '../../contracts/src/index.ts';
-import { inspectMockReadOnly } from '../../native-bridge/src/mock-readonly.ts';
 
 export const NATIVE_INSPECTION_CAPABILITIES = Object.freeze([
   'inspect-geometry',
@@ -326,8 +322,6 @@ export type SyntheticNativeMetadataResult =
   | { readonly ok: true; readonly envelope: NativeInspectionExtension; readonly digest: string }
   | { readonly ok: false; readonly error: NativeInspectionError };
 
-const compareText = (left: string, right: string): number => left < right ? -1 : left > right ? 1 : 0;
-
 function normalizePlainJson(input: unknown, maxBytes: number): unknown | undefined {
   const ancestors = new Set<object>();
   let nodes = 0;
@@ -383,53 +377,4 @@ function canonical(value: unknown): string {
     return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(',')}}`;
   }
   return JSON.stringify(value);
-}
-
-function failure(code: NativeInspectionError['code'], message: string, requestId?: string): SyntheticNativeMetadataResult {
-  return { ok: false, error: NativeInspectionErrorSchema.parse({ schemaVersion: SCHEMA_VERSION, code, message, retryable: false, ...(requestId ? { requestId } : {}) }) };
-}
-
-/**
- * Synthetic-only integration harness. It delegates base target validation to the existing
- * read-only mock, then validates and deterministically orders the added native metadata fields.
- */
-export function inspectSyntheticNativeMetadata(
-  inputRequest: unknown,
-  input: unknown,
-  clock: () => string = () => new Date().toISOString(),
-): SyntheticNativeMetadataResult {
-  const normalizedRequest = normalizePlainJson(inputRequest, 16 * 1024);
-  if (normalizedRequest === undefined) return failure('INVALID_REQUEST', 'Request must be bounded plain JSON data.');
-  const request = NativeInspectionExtensionRequestSchema.safeParse(normalizedRequest);
-  if (!request.success) return failure('INVALID_REQUEST', 'Request does not match the inspect-only schema.');
-  const normalizedInput = normalizePlainJson(input, 1024 * 1024);
-  if (normalizedInput === undefined || normalizedInput === null || typeof normalizedInput !== 'object' || Array.isArray(normalizedInput)) {
-    return failure('INSPECTION_UNAVAILABLE', 'Synthetic metadata envelope must be a plain record.', request.data.requestId);
-  }
-  const source = normalizedInput as Record<string, unknown>;
-  const baseInspection = source.baseInspection as NativeInspectionEnvelope | undefined;
-  if (!baseInspection) return failure('INSPECTION_UNAVAILABLE', 'Base inspection is missing.', request.data.requestId);
-
-  const baseRequest = { ...request.data, capabilities: [...request.data.capabilities].filter((capability) => (CORE_CAPABILITIES as readonly string[]).includes(capability)) };
-  const base = inspectMockReadOnly(baseRequest, baseInspection, clock);
-  if (!base.ok) return { ok: false, error: base.error };
-  const candidate = {
-    ...source,
-    requestedCapabilities: request.data.capabilities,
-    baseInspection: base.envelope,
-    fonts: Array.isArray(source.fonts) ? [...source.fonts].sort((left, right) => compareText(String((left as { id?: unknown })?.id ?? ''), String((right as { id?: unknown })?.id ?? ''))) : source.fonts,
-    links: Array.isArray(source.links) ? [...source.links].sort((left, right) => compareText(String((left as { id?: unknown })?.id ?? ''), String((right as { id?: unknown })?.id ?? ''))) : source.links,
-    masterOverrides: Array.isArray(source.masterOverrides) ? [...source.masterOverrides].sort((left, right) => compareText(String((left as { objectId?: unknown })?.objectId ?? ''), String((right as { objectId?: unknown })?.objectId ?? ''))) : source.masterOverrides,
-  };
-  const parsed = safeParseNativeInspectionExtension(candidate);
-  if (!parsed.success) return failure('INCOMPLETE_INSPECTION', 'Synthetic metadata failed the strict extension contract.', request.data.requestId);
-
-  const { capturedAt: _capturedAt, ...stableBase } = parsed.data.baseInspection;
-  void _capturedAt;
-  const digestMaterial = {
-    ...parsed.data,
-    baseInspection: stableBase,
-  };
-  const digest = createHash('sha256').update(canonical(digestMaterial)).digest('hex');
-  return { ok: true, envelope: parsed.data, digest };
 }

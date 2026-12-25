@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createMacOSHostInventorySource, inspectLocalInDesignHost, type LocalHostInventorySource } from '../packages/native-bridge/src/pilot-preflight.ts';
+import { createMacOSHostInventorySource, inspectLocalInDesignHost, type LocalHostInventorySource } from '../packages/native-bridge/src/index.ts';
 
 function source(version?: string, overrides: Partial<LocalHostInventorySource> = {}): LocalHostInventorySource {
   return {

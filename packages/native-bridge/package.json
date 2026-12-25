@@ -1,0 +1,8 @@
+{
+  "name": "@folioweave/native-bridge",
+  "version": "1.0.0",
+  "description": "Gated AppleEvent/UXP host bridge contracts, synthetic readiness worker, durable host locks, and recovery engine",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts"
+}

@@ -15,7 +15,7 @@ import type {
   AdmissionClaimVerificationContext,
   NativeJobDispatchTransitionReceipt,
   NativeJobLifecycleHooks,
-} from '../../packages/native-bridge/src/native-publishing-engine.ts';
+} from '../../packages/native-bridge/src/index.ts';
 import type { ApprovalClaimJournal } from './approval-claim-journal.ts';
 import type { LocalApprovalStore } from './approval-store.ts';
 import type { NativeJobStore } from './native-job-store.ts';

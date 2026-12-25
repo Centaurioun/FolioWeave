@@ -77,22 +77,22 @@ import {
   HostChannelTransportReportSchema,
   targetScopeDigest,
   validateHostChannelReport,
-} from '../packages/native-bridge/src/host-channel-protocol.ts';
+} from '../packages/native-bridge/src/index.ts';
 import {
   HOST_DISCOVERY_CAPABILITY,
   HOST_DISCOVERY_PROTOCOL_VERSION,
   HostDiscoveryTicketSchema,
-} from '../packages/native-bridge/src/host-discovery-protocol.ts';
+} from '../packages/native-bridge/src/index.ts';
 import {
   evaluateIdmlInddLineage,
   idmlInddLineageApprovalScopeDigest,
   idmlInddLineageScopeDigest,
-} from '../packages/native-bridge/src/idml-indd-lineage.ts';
-import { PilotProbeRequestSchema } from '../packages/native-bridge/src/pilot-protocol.ts';
-import { resolveNativeTarget, type TrustedTargetEvidence } from '../packages/native-bridge/src/target-resolver.ts';
-import { verifyAndHashRegularFile } from '../packages/native-bridge/src/appleevent-runner.ts';
-import { runSyntheticReadinessWorker } from '../packages/native-bridge/src/synthetic-readiness-worker.ts';
-import { isVerifiedRealProvenance } from '../packages/issue-planner/src/design-dna-adapter.ts';
+} from '../packages/native-bridge/src/index.ts';
+import { PilotProbeRequestSchema } from '../packages/native-bridge/src/index.ts';
+import { resolveNativeTarget, type TrustedTargetEvidence } from '../packages/native-bridge/src/index.ts';
+import { verifyAndHashRegularFile } from '../packages/native-bridge/src/index.ts';
+import { runSyntheticReadinessWorker } from '../packages/native-bridge/src/index.ts';
+import { isVerifiedRealProvenance } from '../packages/issue-planner/src/index.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { AIConsentGrants } from '../src/server/ai-consent.ts';
 import { LocalApprovalStore, type ApprovalScope } from '../src/server/approval-store.ts';

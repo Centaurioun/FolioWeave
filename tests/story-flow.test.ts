@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
-import { planWholeIssue } from '../packages/issue-planner/src/whole-issue-planner.ts';
+import { planWholeIssue, validateAndOptimizeIssueBudget } from '../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows, planStoryContinuation } from '../packages/story-flow/src/index.ts';
 import { digestIssueCompositionProposal, SCHEMA_VERSION, type StructuredArticle, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
 
@@ -102,7 +102,7 @@ async function continuationInput(
     expectedPlanVersion: overrides.expectedPlanVersion ?? sourcePlan.version,
     expectedSourceIdmlSha256: overrides.expectedSourceIdmlSha256 ?? report.sha256,
     expectedTargetStoryId: overrides.expectedTargetStoryId ?? sourcePlan.articles.find((item) => item.articleId === sourceArticle.articleId)?.targetStoryId ?? '',
-    ...(overrides.wholeIssueResult ? { wholeIssueResult: overrides.wholeIssueResult } : {}),
+    ...(overrides.wholeIssueResult ? { wholeIssueResult: overrides.wholeIssueResult, validateIssueBudget: validateAndOptimizeIssueBudget } : {}),
     ...(overrides.sectionConstraints ? { sectionConstraints: overrides.sectionConstraints } : {}),
     ...(overrides.lockedArticles ? { lockedArticles: overrides.lockedArticles } : {}),
   };

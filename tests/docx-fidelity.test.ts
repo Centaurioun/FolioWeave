@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { StructuredArticle } from '../packages/contracts/src/index.ts';
-import { buildDocxFidelityLedger } from '../packages/docx-core/src/fidelity.ts';
+import { buildDocxFidelityLedger } from '../packages/docx-core/src/index.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
-import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
+import { buildDocxContentLedger } from '../packages/docx-core/src/index.ts';
 import JSZip from 'jszip';
 import crypto from 'node:crypto';
 

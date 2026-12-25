@@ -8,7 +8,7 @@ import {
   composeIdmlStories,
   composeIdmlStory,
   rewriteStoryXml,
-} from '../packages/idml-core/src/composer/index.ts';
+} from '../packages/idml-core/src/index.ts';
 
 test('AST rewriter preserves XML declarations, PIs, attributes with >, comments, CDATA, and exact IDML sibling order', () => {
   const sourceXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

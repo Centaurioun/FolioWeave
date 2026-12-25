@@ -16,7 +16,7 @@ import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import {
   LiveDesignDnaAdapter,
   isVerifiedRealProvenance,
-} from '../packages/issue-planner/src/design-dna-adapter.ts';
+} from '../packages/issue-planner/src/index.ts';
 import {
   ArchetypeLibraryStore,
   DesignDnaCorpusEntry,

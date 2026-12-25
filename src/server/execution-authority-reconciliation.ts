@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isAbsolute, resolve } from 'node:path';
 
-import { COORDINATED_HOST_LOCK_PATH } from '../../packages/native-bridge/src/durable-host-lock.js';
+import { COORDINATED_HOST_LOCK_PATH } from '../../packages/native-bridge/src/index.ts';
 export { COORDINATED_HOST_LOCK_PATH };
 
 export interface DispatchHostBinding {

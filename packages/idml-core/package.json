@@ -1,0 +1,8 @@
+{
+  "name": "@folioweave/idml-core",
+  "version": "1.0.0",
+  "description": "Deterministic IDML ZIP/XML inspector, affine geometry extractor, active story resolver, and derivative composer",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts"
+}

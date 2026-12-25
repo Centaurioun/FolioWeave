@@ -3,8 +3,8 @@ import test from 'node:test';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createOsascriptAppleEventRunner } from '../packages/native-bridge/src/appleevent-runner.ts';
-import { createFirstDocumentSpawnFence } from '../packages/native-bridge/src/native-dispatch-fence.ts';
+import { createOsascriptAppleEventRunner } from '../packages/native-bridge/src/index.ts';
+import { createFirstDocumentSpawnFence } from '../packages/native-bridge/src/index.ts';
 
 test('a change during host preflight prevents the first document command', async () => {
   let revision = 1;

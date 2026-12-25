@@ -17,7 +17,8 @@
     "native:approval-key:init": "tsx tools/native-inspector/init-native-approval-key.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit",
+    "check:boundaries": "tsx scripts/check-package-boundaries.ts",
+    "lint": "tsc --noEmit && tsx scripts/check-package-boundaries.ts",
     "test": "tsx scripts/run-unit-tests.ts",
     "e2e": "node tests/e2e/run.mjs"
   },

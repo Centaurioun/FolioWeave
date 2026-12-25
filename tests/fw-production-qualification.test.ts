@@ -33,20 +33,20 @@ import {
 } from '../packages/docx-core/src/index.ts';
 import {
   buildDocxContentLedger,
-} from '../packages/docx-core/src/content-ledger.ts';
+} from '../packages/docx-core/src/index.ts';
 import {
   buildAcademicRichObjectInventory,
-} from '../packages/docx-core/src/rich-objects.ts';
+} from '../packages/docx-core/src/index.ts';
 import {
   assertBookmarkMapSidecarValid,
   buildBookmarkMapSidecar,
   verifyBookmarkMapSidecarIntegrity,
-} from '../packages/docx-core/src/bookmark-sidecar.ts';
+} from '../packages/docx-core/src/index.ts';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import {
   buildSyntheticGoldenIssueSuite,
   verifyCorpusManifestIntegrity,
-} from '../packages/fixtures/src/corpus-fixtures.ts';
+} from '../packages/fixtures/src/index.ts';
 import {
   assertXmlSafeNoEntities,
   inspectIdmlBuffer,
@@ -56,18 +56,18 @@ import {
   composeIdmlStory,
   ComposerRichObjectGuardError,
   rewriteStoryXml,
-} from '../packages/idml-core/src/composer/index.ts';
+} from '../packages/idml-core/src/index.ts';
 import {
   acquireDurableHostLock,
-} from '../packages/native-bridge/src/durable-host-lock.ts';
+} from '../packages/native-bridge/src/index.ts';
 import {
   runSyntheticNativePublishingPilot,
   SyntheticPilotError,
   type SyntheticPilotApprovalRecord,
-} from '../packages/native-bridge/src/native-publishing-engine.ts';
+} from '../packages/native-bridge/src/index.ts';
 import {
   DurableRecoveryStore,
-} from '../packages/native-bridge/src/recovery-engine.ts';
+} from '../packages/native-bridge/src/index.ts';
 import {
   admitApprovedNativeOperation,
   ApprovalAdmissionError,

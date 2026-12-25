@@ -7,6 +7,8 @@ import {
 } from '../../contracts/src/index.ts';
 
 export * from './native-audit.ts';
+export * from './native-inspection.ts';
+export * from './native-inspector-report-normalizer.ts';
 export * from './proof-attestation.ts';
 export * from './offline-proof-bundle.ts';
 

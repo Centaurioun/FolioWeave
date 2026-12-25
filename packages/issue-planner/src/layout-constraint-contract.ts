@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { sha256HexBrowserSafe } from '../../contracts/src/index.ts';
 import {
   IssueSectionConstraintSchema,
   LockedArticleConstraintSchema,
@@ -74,7 +74,7 @@ export function canonicalizeLayoutConstraintContract(contract: LayoutConstraintC
  */
 export function computeLayoutConstraintHash(contract: LayoutConstraintContract): string {
   const canonical = canonicalizeLayoutConstraintContract(contract);
-  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+  return sha256HexBrowserSafe(canonical);
 }
 
 /**

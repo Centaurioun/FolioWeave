@@ -1,0 +1,8 @@
+{
+  "name": "@folioweave/ai-provider",
+  "version": "1.0.0",
+  "description": "Opt-in server-side @google/genai editorial classification and layout archetype proposal adapter",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts"
+}

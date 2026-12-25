@@ -9,30 +9,30 @@ import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import {
   safeCleanupDerivativeFiles,
   safeCloseTargetDocument,
-} from '../packages/native-bridge/src/cleanup.ts';
+} from '../packages/native-bridge/src/index.ts';
 import {
   HostLockConflictError,
   NativeHostLock,
-} from '../packages/native-bridge/src/host-lock.ts';
-import { acquireDurableHostLock } from '../packages/native-bridge/src/durable-host-lock.ts';
+} from '../packages/native-bridge/src/index.ts';
+import { acquireDurableHostLock } from '../packages/native-bridge/src/index.ts';
 import {
   InddDerivativeError,
   produceEditableInddDerivative,
-} from '../packages/native-bridge/src/indd-derivative-service.ts';
+} from '../packages/native-bridge/src/index.ts';
 import {
   assertHostIdleAndClean,
   HostPreflightError,
   validateTargetDocument,
-} from '../packages/native-bridge/src/preflight.ts';
+} from '../packages/native-bridge/src/index.ts';
 import {
   DurableRecoveryStore,
   reconcileJob,
   releaseReconciledHostLock,
-} from '../packages/native-bridge/src/recovery-engine.ts';
+} from '../packages/native-bridge/src/index.ts';
 import {
   DocxPlacementError,
   placeDocxIntoNativeStory,
-} from '../packages/native-bridge/src/story-placement-service.ts';
+} from '../packages/native-bridge/src/index.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
 test('Native Recovery: NativeHostLock acquire, inspect, and release', async () => {

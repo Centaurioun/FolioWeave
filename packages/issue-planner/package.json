@@ -1,0 +1,8 @@
+{
+  "name": "@folioweave/issue-planner",
+  "version": "1.0.0",
+  "description": "Heuristic page-range estimation, article classification, budget optimization, and versioned issue planning",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts"
+}

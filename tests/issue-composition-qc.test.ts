@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import JSZip from 'jszip';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { composeIdmlStories } from '../packages/idml-core/src/composer/index.ts';
+import { composeIdmlStories } from '../packages/idml-core/src/index.ts';
 import { validateIssueCompositionOutput } from '../src/server/issue-composition-qc.ts';
 
 const expected = ['batch_a', 'batch_b', 'batch_c'].map((storyId, index) => ({

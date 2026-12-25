@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { activateSyntheticPilot } from '../tools/native-inspector/activate-synthetic-pilot.ts';
 import { prepareSyntheticPilot } from '../tools/native-inspector/prepare-synthetic-pilot.ts';
-import { activationScopeDigest, HOST_CHANNEL_CAPABILITIES, targetScopeDigest } from '../packages/native-bridge/src/host-channel-protocol.ts';
+import { activationScopeDigest, HOST_CHANNEL_CAPABILITIES, targetScopeDigest } from '../packages/native-bridge/src/index.ts';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 

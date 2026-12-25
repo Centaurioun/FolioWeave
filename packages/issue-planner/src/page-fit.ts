@@ -2,26 +2,24 @@ import {
   type ArticleClassificationReport,
   type DesignDnaRecommendation,
   type EditorialContentRole,
+  type EditorialFlowBlock,
+  type ExistingFrameThreadLink,
   type HeuristicOversetRisk,
   type LayoutArchetype,
+  type LayoutFrameGeometry,
   type ManuscriptMetrics,
   type OfflinePageFitEvidenceClassification,
+  type OverflowExpansionPolicy,
+  type OverflowLayoutResult,
   type PageFitMeasurementRecord,
   PageFitMeasurementRecordSchema,
   type PageRangeEstimate,
   SCHEMA_VERSION,
+  solveOverflowLayout,
   type StructuredArticle,
+  type TypographyLockSpec,
 } from '../../contracts/src/index.ts';
 import { classifyArticleStructure } from './article-classification.ts';
-import {
-  solveOverflowLayout,
-  type EditorialFlowBlock,
-  type LayoutFrameGeometry,
-  type OverflowExpansionPolicy,
-  type OverflowLayoutResult,
-  type TypographyLockSpec,
-  type ExistingFrameThreadLink,
-} from '../../story-flow/src/overflow-layout.ts';
 
 export interface PageFitMeasurementInput {
   articleId: string;

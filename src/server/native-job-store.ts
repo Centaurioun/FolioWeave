@@ -12,7 +12,7 @@ import {
   type NativeJobState,
   type IdmlInddLineageRecord,
 } from '../../packages/contracts/src/index.ts';
-import { evaluateIdmlInddLineage, idmlInddLineageApprovalScopeDigest, idmlInddLineageScopeDigest } from '../../packages/native-bridge/src/idml-indd-lineage.ts';
+import { evaluateIdmlInddLineage, idmlInddLineageApprovalScopeDigest, idmlInddLineageScopeDigest } from '../../packages/native-bridge/src/index.ts';
 import type { LocalApprovalStore } from './approval-store.ts';
 
 const ZERO_DIGEST = '0'.repeat(64);

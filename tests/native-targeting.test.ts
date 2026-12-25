@@ -11,8 +11,8 @@ import {
   type NativeInspectionRequest,
   type VersionedIssuePlan,
 } from '../packages/contracts/src/index.ts';
-import { inspectResolvedNativeTarget } from '../packages/native-bridge/src/local-inspector.ts';
-import { resolveNativeTarget, type TrustedTargetEvidence } from '../packages/native-bridge/src/target-resolver.ts';
+import { inspectResolvedNativeTarget } from '../packages/native-bridge/src/index.ts';
+import { resolveNativeTarget, type TrustedTargetEvidence } from '../packages/native-bridge/src/index.ts';
 
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const sourceBytes = Buffer.from('synthetic source');

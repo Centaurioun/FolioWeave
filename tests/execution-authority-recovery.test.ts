@@ -4,8 +4,8 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.js';
-import { recoveryBindingDigest, COORDINATED_HOST_LOCK_PATH, type TrustedRecoveryVerifier } from '../src/server/execution-authority-reconciliation.js';
+import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.ts';
+import { recoveryBindingDigest, COORDINATED_HOST_LOCK_PATH, type TrustedRecoveryVerifier } from '../src/server/execution-authority-reconciliation.ts';
 
 function setup(t: test.TestContext) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'fw-recovery-')));

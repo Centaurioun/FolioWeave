@@ -1,4 +1,4 @@
-import { openExecutionAuthority } from '../../src/server/execution-authority-store.js';
+import { openExecutionAuthority } from '../../src/server/execution-authority-store.ts';
 
 const input = JSON.parse(process.argv[2]) as {
   dataRoot: string;

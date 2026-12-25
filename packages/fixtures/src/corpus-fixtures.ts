@@ -32,7 +32,7 @@ import {
   PilotProbeRequest,
   PilotProbeRequestSchema,
   PilotTrustedContext,
-} from '../../native-bridge/src/pilot-protocol.ts';
+} from '../../native-bridge/src/index.ts';
 import {
   buildIssueProductionOutput,
   IssueProductionOutput,

@@ -4,8 +4,8 @@ import { fork } from 'node:child_process';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.js';
-import { preIntentBindingDigest } from '../src/server/execution-authority-reconciliation.js';
+import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.ts';
+import { preIntentBindingDigest } from '../src/server/execution-authority-reconciliation.ts';
 
 const actorId = 'synthetic-actor';
 function setup(t: test.TestContext) {

@@ -28,7 +28,7 @@ import {
   composeMultiFrameIdmlPackage,
   extractStoryParagraphsFromXml,
   validateOverflowLayoutBinding,
-} from '../packages/idml-core/src/composer/index.ts';
+} from '../packages/idml-core/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { buildDocxContentLedger } from '../packages/docx-core/src/index.ts';
 import {
@@ -36,12 +36,12 @@ import {
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
 } from '../packages/fixtures/src/index.ts';
-import { estimateFrameAwarePageFit } from '../packages/issue-planner/src/page-fit.ts';
+import { estimateFrameAwarePageFit } from '../packages/issue-planner/src/index.ts';
 import {
   DocxPlacementError,
   placeDocxIntoNativeStory,
   validateOverflowLayoutBeforePlacement,
-} from '../packages/native-bridge/src/story-placement-service.ts';
+} from '../packages/native-bridge/src/index.ts';
 
 function sha256(value: Buffer | string): string {
   return crypto.createHash('sha256').update(value).digest('hex');

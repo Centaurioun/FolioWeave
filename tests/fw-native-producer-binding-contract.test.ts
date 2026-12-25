@@ -12,7 +12,7 @@ import {
   isValidNativeProducerAuthorityPair,
   sha256Utf8NfcJson,
 } from '../packages/contracts/src/index.ts';
-import { signNativePublishingApproval } from '../packages/native-bridge/src/native-publishing-engine.ts';
+import { signNativePublishingApproval } from '../packages/native-bridge/src/index.ts';
 
 const ARTIFACT_DIR = path.resolve(process.cwd(), 'docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.2');
 const CONTRACT_REF = {

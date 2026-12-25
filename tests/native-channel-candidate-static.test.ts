@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activationScopeDigest, targetScopeDigest } from '../packages/native-bridge/src/host-channel-protocol.ts';
+import { activationScopeDigest, targetScopeDigest } from '../packages/native-bridge/src/index.ts';
 
 const root = process.cwd();
 const manifest = JSON.parse(readFileSync(join(root, 'tools/native-inspector/channel-candidate/manifest.json'), 'utf8')) as Record<string, any>;

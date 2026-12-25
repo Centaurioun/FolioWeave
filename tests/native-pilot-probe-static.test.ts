@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PilotStaticUXPReportSchema } from '../packages/native-bridge/src/pilot-protocol.ts';
+import { PilotStaticUXPReportSchema } from '../packages/native-bridge/src/index.ts';
 
 const root = process.cwd();
 const manifest = JSON.parse(readFileSync(join(root, 'tools/native-inspector/pilot/manifest.json'), 'utf8')) as Record<string, unknown>;

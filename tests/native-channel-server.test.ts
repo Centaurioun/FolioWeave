@@ -10,7 +10,7 @@ import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { projectRepository } from '../src/server/repository.ts';
 import { createAppServer } from '../server.ts';
-import { PilotStaticUXPReportSchema } from '../packages/native-bridge/src/pilot-protocol.ts';
+import { PilotStaticUXPReportSchema } from '../packages/native-bridge/src/index.ts';
 
 const SECRET = 'g1-host-channel-test-secret-0123456789';
 async function listen(app: Express) {

@@ -20,7 +20,7 @@ import type {
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import { IdempotencyConflictError } from './native-job-store.ts';
-import { buildDocxFidelityLedger } from '../../packages/docx-core/src/fidelity.ts';
+import { buildDocxFidelityLedger } from '../../packages/docx-core/src/index.ts';
 import { CompositionRefusalError, resolveOverflowSafeProfile } from './overflow-composition-profile.ts';
 
 type CompleteCompositionRecord = ReturnType<typeof IssueCompositionRecordV2Schema.parse>;

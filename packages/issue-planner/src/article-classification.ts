@@ -12,7 +12,7 @@ import {
   type ManuscriptMetrics,
   type StructuredArticle,
 } from '../../contracts/src/index.ts';
-import type { ContentLedgerBlock, DocxContentLedger } from '../../docx-core/src/content-ledger.ts';
+import type { ContentLedgerBlock, DocxContentLedger } from '../../docx-core/src/index.ts';
 
 const ROLE_STYLE_PATTERNS: Array<{ role: ArticleRole; pattern: RegExp }> = [
   { role: 'headline', pattern: /^(?:title|headline|baslik|başlık)$/u },

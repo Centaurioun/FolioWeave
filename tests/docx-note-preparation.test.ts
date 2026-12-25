@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
-import { prepareDocxNotePlacement } from '../packages/docx-core/src/note-preparation.ts';
+import { buildDocxContentLedger } from '../packages/docx-core/src/index.ts';
+import { prepareDocxNotePlacement } from '../packages/docx-core/src/index.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 
 test('note preparation preserves note anchors, source order, Unicode offsets and source bytes', async () => {

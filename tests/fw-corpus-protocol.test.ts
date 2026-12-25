@@ -25,7 +25,7 @@ import {
   PilotHostObservation,
   PilotProbeRequestSchema,
   PilotTrustedContext,
-} from '../packages/native-bridge/src/pilot-protocol.ts';
+} from '../packages/native-bridge/src/index.ts';
 import {
   buildSyntheticGoldenIssueSuite,
   computeSha256,
@@ -34,7 +34,7 @@ import {
   DesignerTimingRecordSchema,
   evaluateSyntheticCorpusReadiness,
   verifyCorpusManifestIntegrity,
-} from '../packages/fixtures/src/corpus-fixtures.ts';
+} from '../packages/fixtures/src/index.ts';
 import { buildIssueProductionOutput } from '../src/server/production-output.ts';
 
 test('FW-6.1.1 (1): Golden synthetic fixtures produce deterministic byte hashes and pass manifest SHA-256 verification', async () => {

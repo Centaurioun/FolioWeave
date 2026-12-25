@@ -12,7 +12,7 @@ import {
   HostLockConflictError,
   HostLockStateError,
   type HostLockPayload,
-} from '../packages/native-bridge/src/durable-host-lock.ts';
+} from '../packages/native-bridge/src/index.ts';
 import {
   createOsascriptAppleEventRunner,
   DEFAULT_HOST_RUNTIME_JSX_PATH,
@@ -23,11 +23,11 @@ import {
   RunnerSandboxError,
   verifyAndHashRegularFile,
   type RunnerLifecycleEvent,
-} from '../packages/native-bridge/src/appleevent-runner.ts';
+} from '../packages/native-bridge/src/index.ts';
 import {
   runSyntheticReadinessWorker,
   type SyntheticWorkerInput,
-} from '../packages/native-bridge/src/synthetic-readiness-worker.ts';
+} from '../packages/native-bridge/src/index.ts';
 
 interface StubSpawnRecord {
   command: string;
@@ -756,7 +756,7 @@ test('repeated preflight gates retain separate exclusive IPC files', async () =>
     return child;
   }) as unknown as typeof import('node:child_process').spawn;
   try {
-    const { assertHostIdleAndClean } = await import('../packages/native-bridge/src/preflight.ts');
+    const { assertHostIdleAndClean } = await import('../packages/native-bridge/src/index.ts');
     const runner = createOsascriptAppleEventRunner({ executablePath: fx.stubBin, allowedBinaries: [fx.stubBin],
       hostRuntimeJsxPath: fx.scriptPath, allowedScriptRoot: fx.scriptDir, spawn: stubSpawn });
     await assertHostIdleAndClean(runner, { runDir: fx.runDir });

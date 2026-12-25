@@ -23,7 +23,7 @@ import {
 import {
   extractStoryParagraphsFromXml,
   validateOverflowLayoutBinding,
-} from '../../idml-core/src/composer/index.ts';
+} from '../../idml-core/src/index.ts';
 import {
   inspectIdmlBuffer,
   loadAndValidateZipArchive,

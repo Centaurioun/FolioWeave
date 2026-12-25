@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
-import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
-import { prepareCharacterRunMapping } from '../packages/docx-core/src/run-fidelity.ts';
+import { buildDocxContentLedger } from '../packages/docx-core/src/index.ts';
+import { prepareCharacterRunMapping } from '../packages/docx-core/src/index.ts';
 
 test('character run mapping preserves ordered styles and dual Unicode ranges without mutating source bytes', async () => {
   const base = await buildSyntheticDocxBuffer('fidelity-ledger');

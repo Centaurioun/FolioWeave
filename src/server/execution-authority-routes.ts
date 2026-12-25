@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Express, Request, Response } from 'express';
 import { z } from 'zod';
-import type { openExecutionAuthority } from './execution-authority-store.js';
+import type { openExecutionAuthority } from './execution-authority-store.ts';
 
 type Authority = ReturnType<typeof openExecutionAuthority>;
 

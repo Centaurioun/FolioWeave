@@ -4,7 +4,7 @@ import { mkdtemp, readFile, readdir, rm, stat, writeFile, rename } from 'node:fs
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { acquireDurableHostLock } from '../packages/native-bridge/src/durable-host-lock.ts';
+import { acquireDurableHostLock } from '../packages/native-bridge/src/index.ts';
 
 test('lock updates track the replacement inode and reject foreign replacements', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'fw-r60-lock-'));

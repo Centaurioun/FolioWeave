@@ -14,8 +14,8 @@ import {
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import { IdempotencyConflictError, NativeJobStore } from '../src/server/native-job-store.ts';
-import { inspectResolvedNativeTarget } from '../packages/native-bridge/src/local-inspector.ts';
-import { resolveNativeTarget, type TrustedTargetEvidence } from '../packages/native-bridge/src/target-resolver.ts';
+import { inspectResolvedNativeTarget } from '../packages/native-bridge/src/index.ts';
+import { resolveNativeTarget, type TrustedTargetEvidence } from '../packages/native-bridge/src/index.ts';
 
 const ARTIFACT_DIR = path.resolve(
   process.cwd(),

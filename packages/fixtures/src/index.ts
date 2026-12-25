@@ -9,11 +9,11 @@ import {
   buildDocxContentLedger,
   type DocxContentLedger,
 } from '../../docx-core/src/index.ts';
-import { inspectIdmlBuffer } from '../../idml-core/src/index.ts';
 import {
   composeMultiFrameIdmlFromOverflowLayout,
+  inspectIdmlBuffer,
   type ComposeMultiFrameFromOverflowLayoutResult,
-} from '../../idml-core/src/composer/index.ts';
+} from '../../idml-core/src/index.ts';
 import {
   DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
   solveOverflowLayout,
@@ -1489,3 +1489,5 @@ export async function buildTurkishMultiPageSyntheticPair(options?: {
     expectedFontFamilies: ['Georgia', 'Arial'],
   };
 }
+
+export * from './corpus-fixtures.ts';

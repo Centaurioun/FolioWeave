@@ -15,8 +15,8 @@ import {
 } from '../packages/contracts/src/index.ts';
 import { analyzeStoryFlows, solveOverflowLayout, type EditorialFlowBlock } from '../packages/story-flow/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
-import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/multi-frame.ts';
-import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
+import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/index.ts';
+import { buildDocxContentLedger } from '../packages/docx-core/src/index.ts';
 import { OVERFLOW_SAFE_V1_PROFILE_CONTENT, OVERFLOW_SAFE_V1_PROFILE_REF } from '../src/server/overflow-composition-profile.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';

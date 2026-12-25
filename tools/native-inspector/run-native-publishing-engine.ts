@@ -2,8 +2,8 @@ import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { SemanticDocumentContext } from '../../packages/contracts/src/index.ts';
-import type { AppleEventScriptRunner } from '../../packages/native-bridge/src/appleevent-runner.ts';
-import type { ExpectedStyleMetric } from '../../packages/native-bridge/src/composed-idml-verification.ts';
+import type { AppleEventScriptRunner } from '../../packages/native-bridge/src/index.ts';
+import type { ExpectedStyleMetric } from '../../packages/native-bridge/src/index.ts';
 import {
   assertApprovedPdfExportPreset,
   executeSyntheticNativePublishingPipeline,
@@ -12,7 +12,7 @@ import {
   type NativeJobLifecycleHooks,
   type NativePublishingEngineReceipt,
   type NativePublishingApproval,
-} from '../../packages/native-bridge/src/native-publishing-engine.ts';
+} from '../../packages/native-bridge/src/index.ts';
 import type { OverflowLayoutResult } from '../../packages/story-flow/src/index.ts';
 import { ApprovalClaimJournal } from '../../src/server/approval-claim-journal.ts';
 import { LocalApprovalStore } from '../../src/server/approval-store.ts';

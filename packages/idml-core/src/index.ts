@@ -54,8 +54,10 @@ export interface ValidatedZipEntry {
   buffer: Buffer;
 }
 
-export { buildIdmlSpreadPreview } from './structural-preview.ts';
-export type { IdmlStructuralPreviewItem, IdmlStructuralSpreadPreview } from './structural-preview.ts';
+export { buildIdmlSpreadPreview } from '../../contracts/src/index.ts';
+export type { IdmlStructuralPreviewItem, IdmlStructuralSpreadPreview } from '../../contracts/src/index.ts';
+export * from './composer/index.ts';
+export * from './composer/multi-frame.ts';
 
 const DEFAULT_MAX_COMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MB
 const DEFAULT_MAX_UNCOMPRESSED_BYTES = 80 * 1024 * 1024; // 80 MB

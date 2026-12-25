@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { spawn as nodeSpawn } from 'node:child_process';
 import { PassThrough } from 'node:stream';
-import { runSyntheticReadinessWorker } from '../packages/native-bridge/src/synthetic-readiness-worker.ts';
+import { runSyntheticReadinessWorker } from '../packages/native-bridge/src/index.ts';
 
 function syntheticScope() {
   return { projectId: 'project-1', documentId: 'document-1', sourceArtifactId: 'source-1', sourceSha256: 'a'.repeat(64),
@@ -22,7 +22,7 @@ test('fixed child returns a byte-bound mock receipt and reports exit', async () 
     const bytes = Buffer.from('synthetic IDML bytes only');
     await import('node:fs/promises').then(({ writeFile }) => writeFile(filePath, bytes, { mode: 0o600 }));
     const s = await stat(filePath);
-    const events: import('../packages/native-bridge/src/synthetic-readiness-worker.ts').SyntheticLifecycleEvent[] = [];
+    const events: import('../packages/native-bridge/src/index.ts').SyntheticLifecycleEvent[] = [];
     const spawnArgs: { command: string; args: readonly string[]; options: import('node:child_process').SpawnOptions } = { command: '', args: [], options: {} };
     const receipt = await runSyntheticReadinessWorker({
       jobId: 'job-1', scope: syntheticScope(), deadlineMs: 5000, materialization: {

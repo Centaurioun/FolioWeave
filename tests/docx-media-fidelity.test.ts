@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
-import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
-import { assertDocxMediaPreparationReady, buildDocxMediaLibrary } from '../packages/docx-core/src/media-preparation.ts';
+import { buildDocxContentLedger } from '../packages/docx-core/src/index.ts';
+import { assertDocxMediaPreparationReady, buildDocxMediaLibrary } from '../packages/docx-core/src/index.ts';
 
 test('media library preserves image provenance, caption evidence, rights uncertainty and source bytes', async () => {
   const source = await buildSyntheticDocxBuffer('fidelity-ledger');

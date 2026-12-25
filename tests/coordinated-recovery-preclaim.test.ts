@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, preIntentBindingDigest, type RecoveryBinding } from '../src/server/execution-authority-reconciliation.js';
-import { validateRecoveryAttestation } from '../tools/native-inspector/reconcile-coordinated-execution.js';
-import { readQuiescenceAttestation, runCoordinatedRecovery } from '../tools/native-inspector/run-coordinated-recovery.js';
+import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, preIntentBindingDigest, type RecoveryBinding } from '../src/server/execution-authority-reconciliation.ts';
+import { validateRecoveryAttestation } from '../tools/native-inspector/reconcile-coordinated-execution.ts';
+import { readQuiescenceAttestation, runCoordinatedRecovery } from '../tools/native-inspector/run-coordinated-recovery.ts';
 
 const binding: RecoveryBinding = { generation: 'g', runId: 'r', actorId: 'actor', admissionId: 'a',
   reservationId: 'res', scopeDigest: 'a'.repeat(64), jobId: 'job', hostLockId: 'lock',

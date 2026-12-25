@@ -11,7 +11,7 @@ import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import {
   DocxPlacementError,
   placeDocxIntoNativeStory,
-} from '../packages/native-bridge/src/story-placement-service.ts';
+} from '../packages/native-bridge/src/index.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
 test('Task #06: Native DOCX placement into authorized Story (success path)', async () => {

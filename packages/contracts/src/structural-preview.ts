@@ -1,4 +1,4 @@
-import type { IdmlInspectionReport } from '../../contracts/src/index.ts';
+import type { IdmlInspectionReport } from './index.ts';
 
 export interface IdmlStructuralPreviewItem {
   id: string;

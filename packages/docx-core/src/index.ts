@@ -15,6 +15,10 @@ import {
   ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 
+export * from './bookmark-sidecar.ts';
+export * from './fidelity.ts';
+export * from './revision-policy.ts';
+export * from './rich-objects.ts';
 export { buildDocxContentLedger } from './content-ledger.ts';
 export type {
   ContentLedgerBlock,

@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { provisionExecutionAuthority } from '../tools/native-inspector/provision-execution-authority.js';
-import { openExecutionAuthority } from '../src/server/execution-authority-store.js';
+import { provisionExecutionAuthority } from '../tools/native-inspector/provision-execution-authority.ts';
+import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 
 const confirm = '--confirm-initialize-execution-authority';
 function directory(t: test.TestContext) {

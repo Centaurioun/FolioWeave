@@ -42,7 +42,7 @@ import {
   getAIProviderStatus,
   suggestArticleArchetypeWithGemini,
 } from './packages/ai-provider/src/index.ts';
-import { signNativePublishingApproval, type NativePublishingApproval, type NativePublishingRequest, type AdmissionClaimBinding } from './packages/native-bridge/src/native-publishing-engine.ts';
+import { signNativePublishingApproval, type NativePublishingApproval, type NativePublishingRequest, type AdmissionClaimBinding } from './packages/native-bridge/src/index.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
 import {
   buildNonIdmlZipBuffer,
@@ -67,16 +67,16 @@ import { IdempotencyConflictError, NativeJobStore } from './src/server/native-jo
 import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
 import { TrustedNativeCatalog } from './src/server/trusted-native-catalog.ts';
-import { runSyntheticReadinessWorker } from './packages/native-bridge/src/synthetic-readiness-worker.ts';
+import { runSyntheticReadinessWorker } from './packages/native-bridge/src/index.ts';
 import { NativeHostChannelService, MAX_CHANNEL_REPORT_BYTES } from './src/server/native-channel-service.ts';
 import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
-import { UxpRuntimeVersionSchema } from './packages/native-bridge/src/host-discovery-protocol.ts';
+import { UxpRuntimeVersionSchema } from './packages/native-bridge/src/index.ts';
 import { isLoopbackHostAndOrigin } from './src/server/strict-json-object.ts';
 import { isSafeLocalMutationRequest } from './src/server/request-origin.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
-import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
-import { composeIdmlStories } from './packages/idml-core/src/composer/index.ts';
+import { buildDocxFidelityLedger } from './packages/docx-core/src/index.ts';
+import { composeIdmlStories } from './packages/idml-core/src/index.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants, AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE } from './src/server/ai-consent.ts';
 import { StoryFlowReviewService, StoryFlowServiceError } from './src/server/story-flow-service.ts';
@@ -87,7 +87,7 @@ import { createCoordinatedNativeWorker } from './src/server/coordinated-native-w
 import { materializeExecutionInput } from './src/server/execution-input-materializer.ts';
 import { createExecutionDispatchFence } from './src/server/execution-dispatch-fence.ts';
 import { createCoordinatedRecoveryReceipts } from './src/server/coordinated-recovery-verifier.ts';
-import { validateOverflowLayoutBinding } from './packages/idml-core/src/composer/multi-frame.ts';
+import { validateOverflowLayoutBinding } from './packages/idml-core/src/index.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),

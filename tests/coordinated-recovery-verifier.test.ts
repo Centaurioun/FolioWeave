@@ -4,8 +4,8 @@ import { mkdtempSync, realpathSync, rmSync, readFileSync, writeFileSync } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { createCoordinatedRecoveryReceipts } from '../src/server/coordinated-recovery-verifier.js';
-import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, type RecoveryBinding } from '../src/server/execution-authority-reconciliation.js';
+import { createCoordinatedRecoveryReceipts } from '../src/server/coordinated-recovery-verifier.ts';
+import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, type RecoveryBinding } from '../src/server/execution-authority-reconciliation.ts';
 
 function setup(t: test.TestContext) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'fw-receipts-')));
@@ -49,7 +49,7 @@ test('pre-intent release receipts bind owner and reject tampering', async t => {
   await f.operatorWriter.preIntentReleased(binding);
   await assert.rejects(f.preIntentVerifier.verifyPreIntentReleased({ ...binding, ownerPid: 12346 }));
   await assert.rejects(f.operatorWriter.preIntentReleased(binding));
-  const { preIntentBindingDigest } = await import('../src/server/execution-authority-reconciliation.js');
+  const { preIntentBindingDigest } = await import('../src/server/execution-authority-reconciliation.ts');
   const file = join(f.directory, preIntentBindingDigest(binding) + '.pre-intent-released');
   const envelope = JSON.parse(readFileSync(file, 'utf8'));
   envelope.payload = envelope.payload.replace('pre-intent-released', 'forged');

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createHostDiscoveryTicket, HOST_DISCOVERY_CLASSIFICATION, validateHostDiscoveryReport } from '../packages/native-bridge/src/host-discovery-protocol.ts';
+import { createHostDiscoveryTicket, HOST_DISCOVERY_CLASSIFICATION, validateHostDiscoveryReport } from '../packages/native-bridge/src/index.ts';
 
 test('Stage 0 accepts only a bounded zero-document transport claim', () => {
   const now = Date.now(); const ticket = createHostDiscoveryTicket('21.0.0', '8.0.0', now);

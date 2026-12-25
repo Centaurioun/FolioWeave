@@ -2,7 +2,7 @@ import { performance } from 'node:perf_hooks';
 import os from 'node:os';
 import JSZip from 'jszip';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
-import { composeIdmlStory } from '../packages/idml-core/src/composer/index.ts';
+import { composeIdmlStory } from '../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import { extractPublicationLayoutFeatures } from '../packages/design-dna/src/index.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';

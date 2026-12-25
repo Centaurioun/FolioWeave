@@ -16,8 +16,8 @@ import {
   type AdmissionClaimVerifier,
   type NativeJobLifecycleHooks,
   type NativePublishingApproval,
-} from '../packages/native-bridge/src/native-publishing-engine.ts';
-import { DurableRecoveryStore, reconcileJob, releaseReconciledHostLock } from '../packages/native-bridge/src/recovery-engine.ts';
+} from '../packages/native-bridge/src/index.ts';
+import { DurableRecoveryStore, reconcileJob, releaseReconciledHostLock } from '../packages/native-bridge/src/index.ts';
 import { runSyntheticNativePublishingCli as syntheticCli } from '../tools/native-inspector/run-native-publishing-engine.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 

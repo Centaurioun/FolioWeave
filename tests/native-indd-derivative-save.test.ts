@@ -6,7 +6,7 @@ import test from 'node:test';
 import {
   InddDerivativeError,
   produceEditableInddDerivative,
-} from '../packages/native-bridge/src/indd-derivative-service.ts';
+} from '../packages/native-bridge/src/index.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
 test('Task #07: Editable INDD derivative production (success path + reopen)', async () => {

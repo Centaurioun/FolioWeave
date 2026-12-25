@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { materializeExecutionInput } from '../src/server/execution-input-materializer.js';
+import { materializeExecutionInput } from '../src/server/execution-input-materializer.ts';
 
 test('execution input materialization binds bytes and refuses replacement or links', async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'fw-r59-input-')));

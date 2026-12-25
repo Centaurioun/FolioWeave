@@ -10,10 +10,10 @@ import {
   Upload,
 } from 'lucide-react';
 import {
+  buildIdmlSpreadPreview,
   IdmlInspectionReport,
   UploadedFileRecord,
 } from '../../packages/contracts/src/index.ts';
-import { buildIdmlSpreadPreview } from '../../packages/idml-core/src/structural-preview.ts';
 
 interface IdmlInspectorViewProps {
   files: UploadedFileRecord[];

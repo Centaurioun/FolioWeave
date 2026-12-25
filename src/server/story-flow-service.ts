@@ -10,7 +10,7 @@ import {
   type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
-import { planWholeIssue } from '../../packages/issue-planner/src/index.ts';
+import { planWholeIssue, validateAndOptimizeIssueBudget } from '../../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows, planStoryContinuation } from '../../packages/story-flow/src/index.ts';
 import { ProjectRepository } from './repository.ts';
 
@@ -122,6 +122,7 @@ export class StoryFlowReviewService {
         expectedSourceIdmlSha256: state.idmlFile.sha256,
         expectedTargetStoryId: request.storyId,
         wholeIssueResult: { ...schedule.result, plan: state.plan },
+        validateIssueBudget: validateAndOptimizeIssueBudget,
       });
     }
 

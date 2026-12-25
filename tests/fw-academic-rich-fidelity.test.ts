@@ -2,24 +2,24 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test from 'node:test';
 import JSZip from 'jszip';
-import type { DocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
+import type { DocxContentLedger } from '../packages/docx-core/src/index.ts';
 import {
   buildAcademicRichObjectInventory,
-} from '../packages/docx-core/src/rich-objects.ts';
+} from '../packages/docx-core/src/index.ts';
 import {
   assertBookmarkMapSidecarValid,
   buildBookmarkMapSidecar,
   verifyBookmarkMapSidecarIntegrity,
-} from '../packages/docx-core/src/bookmark-sidecar.ts';
+} from '../packages/docx-core/src/index.ts';
 import {
   assertNoUnapprovedRevisionRewrite,
   inspectTrackedChangesAndConflicts,
-} from '../packages/docx-core/src/revision-policy.ts';
+} from '../packages/docx-core/src/index.ts';
 import {
   ComposerRichObjectGuardError,
   inspectStoryRichObjectGuards,
   rewriteStoryXml,
-} from '../packages/idml-core/src/composer/index.ts';
+} from '../packages/idml-core/src/index.ts';
 
 function sha256(value: string | Buffer): string {
   return crypto.createHash('sha256').update(value).digest('hex');

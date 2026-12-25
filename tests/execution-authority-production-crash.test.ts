@@ -6,8 +6,8 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.js';
-import { testAuthorityOptions } from './fixtures/r60-authority-crash.js';
+import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.ts';
+import { testAuthorityOptions } from './fixtures/r60-authority-crash.ts';
 
 const actorId = 'synthetic-actor';
 const tables = ['runs', 'approvals', 'admissions', 'reservations', 'pre_intent_bindings',

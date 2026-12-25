@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { idmlInddLineageScopeDigest } from '../packages/native-bridge/src/idml-indd-lineage.ts';
+import { idmlInddLineageScopeDigest } from '../packages/native-bridge/src/index.ts';
 import { LocalApprovalStore, type ApprovalScope } from '../src/server/approval-store.ts';
 
 const baseScope = {

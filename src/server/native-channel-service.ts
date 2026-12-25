@@ -9,7 +9,7 @@ import {
   validateHostChannelReport,
   type HostChannelTarget,
   type HostChannelTicket,
-} from '../../packages/native-bridge/src/host-channel-protocol.ts';
+} from '../../packages/native-bridge/src/index.ts';
 import { NativeArtifactMetadataSchema, type NativeJobRecord } from '../../packages/contracts/src/index.ts';
 import { NativeChannelSessionManager } from './native-channel-session.ts';
 import { NativeJobStore } from './native-job-store.ts';

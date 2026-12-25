@@ -403,7 +403,10 @@ export {
 export {
   assertOfflinePageFitHonesty,
   computeHeuristicPageRangeFromMetrics,
+  estimateFrameAwarePageFit,
   OfflineHeuristicPageFitAdapter,
+  type FrameAwarePageFitInput,
+  type FrameAwarePageFitResult,
   type PageFitMeasurementAdapter,
   type PageFitMeasurementInput,
 } from './page-fit.ts';
@@ -420,9 +423,8 @@ export {
   planWholeIssue,
   type WholeIssuePlanningInput,
 } from './whole-issue-planner.ts';
-// Note: layout-constraint-contract.ts and script-typography-checks.ts are Node/server-only
-// modules (they import `node:crypto`) and must be imported directly rather than re-exported
-// from this browser-imported barrel.
+export * from './layout-constraint-contract.ts';
+export * from './script-typography-checks.ts';
 export {
   ArticleRoleSchema,
   type ArticleRole,

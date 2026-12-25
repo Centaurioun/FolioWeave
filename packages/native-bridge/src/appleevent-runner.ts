@@ -13,8 +13,8 @@ import {
   safeParseA4NativeInspectionResponse,
   safeParseNativeInspectionExtension,
   type NativeInspectionExtension,
-} from '../../renderer-contracts/src/native-inspection.ts';
-import { normalizeNativeInspectorReport } from '../../renderer-contracts/src/native-inspector-report-normalizer.ts';
+} from '../../renderer-contracts/src/index.ts';
+import { normalizeNativeInspectorReport } from '../../renderer-contracts/src/index.ts';
 import type { DurableHostLockHandle } from './durable-host-lock.ts';
 import { resolveNativeTarget, type TrustedTargetEvidence } from './target-resolver.ts';
 

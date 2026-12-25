@@ -10,8 +10,8 @@ import {
 } from '../packages/contracts/src/index.ts';
 import {
   classifyArticleStructure,
-} from '../packages/issue-planner/src/article-classification.ts';
-import type { DocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
+} from '../packages/issue-planner/src/index.ts';
+import type { DocxContentLedger } from '../packages/docx-core/src/index.ts';
 
 function createMockSegment(
   sourceBlockId: string,
