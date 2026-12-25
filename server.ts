@@ -21,10 +21,13 @@ import {
   EditOperation,
   EditOperationSchema,
   IssuePlanArticleItemSchema,
+  IssuePlanTransitionAuditRecord,
   IssueSectionConstraintSchema,
   IssueCompositionRequestSchema,
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
+  type LockedArticleConstraint,
+  ReviewedSectionTransitionSchema,
   SCHEMA_VERSION,
   validateStoryTarget,
   VersionedIssuePlan,
@@ -32,6 +35,7 @@ import {
 } from './packages/contracts/src/index.ts';
 import {
   applyIssuePlanUpdate,
+  planWholeIssue,
   validateIssuePlanProposal,
 } from './packages/issue-planner/src/index.ts';
 import {
@@ -122,6 +126,17 @@ const IssuePlanPatchRequestSchema = z.object({
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
+  reviewedTransition: ReviewedSectionTransitionSchema.optional(),
+}).strict();
+
+const IssuePlanOptimizePreviewRequestSchema = z.object({
+  planId: z.string().min(1).optional(),
+  expectedVersion: z.number().int().positive().optional(),
+  issueTitle: z.string().min(1),
+  issueNumber: z.string().min(1),
+  targetPageBudget: z.number().int().positive(),
+  articles: z.array(IssuePlanArticleItemSchema.strict()),
+  sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
 }).strict();
 
 export interface AppServerOptions {
@@ -1108,6 +1123,112 @@ export async function createAppServer(options: AppServerOptions = {}) {
     return res.json({ plan });
   });
 
+  // 11b. GET /api/issue-plans/:id/transitions (read-only audit history)
+  app.get('/api/issue-plans/:id/transitions', (req, res) => {
+    const plan = repository.getIssuePlan(req.params.id);
+    if (!plan) {
+      return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
+    }
+    return res.json({ transitions: repository.listIssuePlanTransitions(plan.planId) });
+  });
+
+  // 11c. POST /api/projects/:id/issue-plans/optimize-preview (read-only dry-run schedule & budget optimization)
+  app.post('/api/projects/:id/issue-plans/optimize-preview', (req, res) => {
+    try {
+      const snapshot = repository.getWorkspaceSnapshot(req.params.id);
+      if (!snapshot) {
+        return res.status(404).json({ error: `PROJE_BULUNAMADI: "${req.params.id}"` });
+      }
+      const parsed = IssuePlanOptimizePreviewRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'INVALID_OPTIMIZE_PREVIEW_REQUEST', details: parsed.error.issues });
+      }
+      const payload = parsed.data;
+      const existingPlan = payload.planId ? repository.getIssuePlan(payload.planId) : undefined;
+      if (payload.planId && (!existingPlan || existingPlan.projectId !== snapshot.project.projectId)) {
+        return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
+      }
+      if (
+        existingPlan &&
+        payload.expectedVersion !== undefined &&
+        existingPlan.version !== payload.expectedVersion
+      ) {
+        return res.status(409).json({
+          error: `SURUM_CAKISMASI (VERSION_CONFLICT): Plan sürümü değişmiş (beklenen: v${payload.expectedVersion}, mevcut: v${existingPlan.version}).`,
+        });
+      }
+
+      const articleById = new Map(snapshot.articles.map((article) => [article.articleId, article]));
+      const resolvedArticles = payload.articles.map((item) => {
+        const article = articleById.get(item.articleId);
+        if (!article) {
+          throw new Error(
+            `BILINMEYEN_MAKALE_REFERANSI: Sayı planındaki "${item.articleId}" kimlikli makale projede bulunamadı.`
+          );
+        }
+        return article;
+      });
+
+      const lockedArticles: LockedArticleConstraint[] = payload.articles
+        .filter((item) => item.locked)
+        .map((item) => ({
+          articleId: item.articleId,
+          lockedPosition: item.position,
+          lockedSectionLabel: item.sectionLabel,
+          ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
+          ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
+        }));
+
+      const hasConstraints = Boolean(payload.sectionConstraints && payload.sectionConstraints.length > 0);
+      const sectionIdByArticleId = hasConstraints
+        ? new Map(
+            payload.articles
+              .filter((item): item is typeof item & { sectionId: string } => Boolean(item.sectionId))
+              .map((item) => [item.articleId, item.sectionId])
+          )
+        : undefined;
+
+      const planningResult = planWholeIssue({
+        planId: payload.planId ?? existingPlan?.planId ?? `preview-${snapshot.project.projectId}`,
+        projectId: snapshot.project.projectId,
+        publicationId: existingPlan?.publicationId ?? `pub-${snapshot.project.projectId}`,
+        issueTitle: payload.issueTitle,
+        issueNumber: payload.issueNumber,
+        targetPageBudget: payload.targetPageBudget,
+        articles: resolvedArticles,
+        version: existingPlan?.version ?? 1,
+        updatedAt: existingPlan?.updatedAt ?? new Date(options.now ? options.now() : Date.now()).toISOString(),
+        isSampleData: snapshot.project.isSampleData,
+        fallbackArchetypes: snapshot.archetypes,
+        knownArticleIds: new Set(snapshot.articles.map((article) => article.articleId)),
+        knownArchetypeIds: new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId)),
+        inspectedIdmlByFileId: new Map(Object.entries(snapshot.idmlReports)),
+        lockedArticles,
+        requireAllKnownArticles: false,
+        ...(hasConstraints
+          ? {
+              sectionConstraints: payload.sectionConstraints,
+              sectionIdByArticleId,
+            }
+          : {}),
+      });
+
+      return res.json({
+        dryRun: true as const,
+        evidenceClassification: 'heuristic-unmeasured' as const,
+        nativeLayoutVerified: false as const,
+        placements: planningResult.placements,
+        sections: planningResult.sections,
+        budgetReport: planningResult.budgetReport,
+        candidatePlans: planningResult.candidatePlans,
+      });
+    } catch (err) {
+      const msg = (err as Error).message;
+      const status = msg.includes('SURUM_CAKISMASI') ? 409 : 422;
+      return res.status(status).json({ error: msg });
+    }
+  });
+
   // 12. PATCH /api/issue-plans/:id
   app.patch('/api/issue-plans/:id', (req, res) => {
     try {
@@ -1126,7 +1247,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       }
 
       const context = repository.getValidationContextForProject(existing.projectId);
-      const { plan, warnings } = applyIssuePlanUpdate(
+      const { plan, warnings, reviewedTransition } = applyIssuePlanUpdate(
         existing,
         payload.expectedVersion,
         {
@@ -1137,12 +1258,31 @@ export async function createAppServer(options: AppServerOptions = {}) {
           articles: payload.articles,
           sectionConstraints: payload.sectionConstraints,
           compositionProfileRef: payload.compositionProfileRef,
+          reviewedTransition: payload.reviewedTransition,
         },
         context
       );
 
-      repository.saveIssuePlan(plan);
-      return res.json({ plan, warnings });
+      const transitionRecord: IssuePlanTransitionAuditRecord | undefined = reviewedTransition
+        ? {
+            transitionId: `transition-${crypto.randomUUID()}`,
+            planId: plan.planId,
+            projectId: plan.projectId,
+            priorVersion: existing.version,
+            nextVersion: plan.version,
+            transitionType: reviewedTransition.transitionType,
+            affectedSectionIds: reviewedTransition.affectedSectionIds,
+            reason: reviewedTransition.reason,
+            recordedAt: plan.updatedAt,
+          }
+        : undefined;
+
+      repository.saveIssuePlan(plan, transitionRecord);
+      return res.json({
+        plan,
+        warnings,
+        ...(transitionRecord ? { transitionRecord } : {}),
+      });
     } catch (err) {
       const msg = (err as Error).message;
       const status = msg.includes('SURUM_CAKISMASI') ? 409 : 422;

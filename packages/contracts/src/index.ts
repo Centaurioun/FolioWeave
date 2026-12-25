@@ -717,6 +717,41 @@ export const VersionedIssuePlanSchema = z.object({
 
 export type VersionedIssuePlan = z.infer<typeof VersionedIssuePlanSchema>;
 
+export const ReviewedSectionTransitionKindSchema = z.enum([
+  'remove-section',
+  'reassign-membership',
+]);
+export type ReviewedSectionTransitionKind = z.infer<typeof ReviewedSectionTransitionKindSchema>;
+
+export const ReviewedSectionTransitionSchema = z.object({
+  transitionType: ReviewedSectionTransitionKindSchema,
+  affectedSectionIds: z.array(z.string().min(1)).min(1),
+  reason: z.string().trim().min(1),
+  confirmed: z.literal(true),
+}).strict().superRefine((value, ctx) => {
+  if (new Set(value.affectedSectionIds).size !== value.affectedSectionIds.length) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['affectedSectionIds'],
+      message: 'DUPLICATE_AFFECTED_SECTION_ID',
+    });
+  }
+});
+export type ReviewedSectionTransition = z.infer<typeof ReviewedSectionTransitionSchema>;
+
+export const IssuePlanTransitionAuditRecordSchema = z.object({
+  transitionId: z.string().min(1),
+  planId: z.string().min(1),
+  projectId: z.string().min(1),
+  priorVersion: z.number().int().positive(),
+  nextVersion: z.number().int().positive(),
+  transitionType: ReviewedSectionTransitionKindSchema,
+  affectedSectionIds: z.array(z.string().min(1)).min(1),
+  reason: z.string().min(1),
+  recordedAt: z.string().min(1),
+}).strict();
+export type IssuePlanTransitionAuditRecord = z.infer<typeof IssuePlanTransitionAuditRecordSchema>;
+
 // ---------------------------------------------------------------------------
 // 5. STRUCTURED EDIT OPERATION & SEMANTIC VALIDATOR (Section 6.4 & 6.5)
 // ---------------------------------------------------------------------------

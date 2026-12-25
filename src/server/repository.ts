@@ -10,6 +10,8 @@ import {
   IssueCompositionRecord,
   IssueCompositionRecordSchema,
   IssueCompositionRecordV2Schema,
+  IssuePlanTransitionAuditRecord,
+  IssuePlanTransitionAuditRecordSchema,
   LegacyIssueCompositionRecordSchema,
   LayoutArchetype,
   ProjectRecord,
@@ -58,6 +60,7 @@ interface PersistedWorkspace {
   issuePlans: Array<[string, VersionedIssuePlan]>;
   designProfiles: Array<[string, DesignProfile]>;
   issueCompositions: Array<[string, IssueCompositionRecord]>;
+  issuePlanTransitions?: IssuePlanTransitionAuditRecord[];
 }
 
 const SOURCE_FILE_ID = /^file-[a-f0-9]{8}$/;
@@ -72,6 +75,7 @@ export class ProjectRepository {
   private issuePlans = new Map<string, VersionedIssuePlan>();
   private designProfiles = new Map<string, DesignProfile>();
   private issueCompositions = new Map<string, IssueCompositionRecord>();
+  private issuePlanTransitions: IssuePlanTransitionAuditRecord[] = [];
   private committedWorkspace: PersistedWorkspace | null = null;
   private committedFileBuffers = new Map<string, Buffer>();
   private persistenceUncertain = false;
@@ -146,6 +150,9 @@ export class ProjectRepository {
         issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
         designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
         issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
+        ...(raw.issuePlanTransitions !== undefined
+          ? { issuePlanTransitions: raw.issuePlanTransitions.map((value) => IssuePlanTransitionAuditRecordSchema.parse(value)) }
+          : {}),
       };
       const projectIds = new Set(parsed.projects.map((project) => project.projectId));
       const filesById = new Map<string, UploadedFileRecord>();
@@ -196,6 +203,13 @@ export class ProjectRepository {
       for (const [id, value] of parsed.issueCompositions) {
         if (id !== value.compositionId || !projectIds.has(value.projectId)) throw new Error('Persisted composition reference is invalid');
         this.issueCompositions.set(id, value);
+      }
+      this.issuePlanTransitions = [];
+      for (const transition of parsed.issuePlanTransitions ?? []) {
+        if (!projectIds.has(transition.projectId) || !this.issuePlans.has(transition.planId)) {
+          throw new Error('Persisted issue plan transition reference is invalid');
+        }
+        this.issuePlanTransitions.push(transition);
       }
       this.initialized = true;
       this.rememberCommittedWorkspace(parsed);
@@ -745,7 +759,11 @@ export class ProjectRepository {
     this.persist();
   }
 
-  saveIssuePlan(plan: VersionedIssuePlan): void {
+  listIssuePlanTransitions(planId: string): IssuePlanTransitionAuditRecord[] {
+    return this.issuePlanTransitions.filter((record) => record.planId === planId);
+  }
+
+  saveIssuePlan(plan: VersionedIssuePlan, transitionRecord?: IssuePlanTransitionAuditRecord): void {
     // Validate the persisted contract before mutating repository state. In particular,
     // section identity and membership must survive both the in-memory and manifest paths.
     const parsed = VersionedIssuePlanSchema.parse(plan);
@@ -759,7 +777,16 @@ export class ProjectRepository {
         throw new Error(`SAYI_PLANI_BOLUM_KIMLIGI_BULUNAMADI:${item.sectionId}`);
       }
     }
+    const parsedTransition = transitionRecord
+      ? IssuePlanTransitionAuditRecordSchema.parse(transitionRecord)
+      : undefined;
+    if (parsedTransition && (parsedTransition.planId !== parsed.planId || parsedTransition.projectId !== parsed.projectId || parsedTransition.nextVersion !== parsed.version)) {
+      throw new Error('SAYI_PLANI_GECIS_KAYDI_KIMLIK_UYUSMAZLIGI');
+    }
     this.issuePlans.set(parsed.planId, parsed);
+    if (parsedTransition) {
+      this.issuePlanTransitions.push(parsedTransition);
+    }
     this.persist();
   }
 
@@ -790,6 +817,7 @@ export class ProjectRepository {
       issuePlans: [...this.issuePlans.entries()],
       designProfiles: [...this.designProfiles.entries()],
       issueCompositions: [...this.issueCompositions.entries()],
+      ...(this.issuePlanTransitions.length > 0 ? { issuePlanTransitions: [...this.issuePlanTransitions] } : {}),
     };
     const target = path.join(this.dataRoot, 'workspace-v1.json');
     const temporary = path.join(this.dataRoot, `.workspace-${crypto.randomUUID()}.tmp`);
@@ -834,6 +862,7 @@ export class ProjectRepository {
     this.issuePlans = new Map(state.issuePlans);
     this.designProfiles = new Map(state.designProfiles);
     this.issueCompositions = new Map(state.issueCompositions ?? []);
+    this.issuePlanTransitions = [...(state.issuePlanTransitions ?? [])];
   }
 }
 
