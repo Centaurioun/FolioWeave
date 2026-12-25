@@ -1,6 +1,57 @@
 import { IdmlStoryRecord, IdmlStyleRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
 import { ExtractedTypographyHierarchy } from './types.ts';
 
+function normalizeStyleName(value: string): { ascii: string; turkish: string } {
+  const raw = value.trim();
+  const ascii = raw
+    .replace(/[\u0130\u0131I]/g, 'i')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[\s_-]+/g, ' ');
+  const turkish = raw
+    .toLocaleLowerCase('tr-TR')
+    .normalize('NFC')
+    .replace(/[\s_-]+/gu, ' ');
+  return { ascii, turkish };
+}
+
+function classifyTypographyRole(styleName: string, size: number | null): string {
+  const { ascii, turkish } = normalizeStyleName(styleName);
+  const matches = (asciiPattern: RegExp, turkishPattern?: RegExp): boolean =>
+    asciiPattern.test(ascii) || (turkishPattern ? turkishPattern.test(turkish) : false);
+
+  if (matches(/\b(?:resim\s*alti|alt\s*yazi|fotograf\s*alti|caption|cutline)\b|resimalti|altyazi/, /\b(?:resim\s*altı|alt\s*yazı|fotoğraf\s*altı)\b|resimaltı|altyazı/u)) {
+    return 'caption';
+  }
+  if (matches(/\b(?:alt\s*baslik|subhead(?:ing)?|subtitle|spot|deck|dek)\b|altbaslik/, /\b(?:alt\s*başlık)\b|altbaşlık/u)) {
+    return 'subtitle';
+  }
+  if (matches(/\b(?:ara\s*baslik|h[2-6]|heading(?:\s*[1-6])?)\b|arabaslik/, /\b(?:ara\s*başlık)\b|arabaşlık/u)) {
+    return 'heading';
+  }
+  if (matches(/baslik|headline|title|\bhead\b/, /başlık/u)) {
+    return 'headline';
+  }
+  if (matches(/yazar|imza|byline|author|hazirlayan/, /hazırlayan/u)) {
+    return 'byline';
+  }
+  if (matches(/alinti|quote|pullquote/, /alıntı/u)) {
+    return 'pullquote';
+  }
+  if (matches(/dipnot|footnote/)) {
+    return 'footnote';
+  }
+  if (matches(/\b(?:body|normal|govde|metin|text|paragraf|duz\s*metin)\b|govde|metin/, /\b(?:gövde|düz\s*metin)\b|gövde/u)) {
+    return 'body';
+  }
+
+  if (size !== null && size >= 20) return 'headline';
+  if (size !== null && size >= 12 && size < 20) return 'subtitle';
+  if (size !== null && size < 8.5) return 'caption';
+  return 'unclassified';
+}
+
 export function extractTypographyHierarchy(
   stories: IdmlStoryRecord[],
   styles: IdmlStyleRecord[],
@@ -19,18 +70,10 @@ export function extractTypographyHierarchy(
   const appliedCharacterStyles = styles.filter((s) => s.kind === 'character' && (appliedCharacterIds.has(s.styleId) || appliedCharacterIds.has(s.name)));
 
   const detectedRoles = appliedParagraphStyles.map((style) => {
-    const name = style.name.toLowerCase();
     const size = typeof style.pointSize === 'number' && Number.isFinite(style.pointSize) && style.pointSize > 0 ? style.pointSize : null;
     const parsedLeading = style.leading === null ? null : Number.parseFloat(style.leading);
     const leading = parsedLeading !== null && Number.isFinite(parsedLeading) && parsedLeading > 0 ? parsedLeading : null;
-    let role = 'body';
-    if (/baslik|head|title/i.test(name) || (size !== null && size >= 20)) role = 'headline';
-    else if (/spot|alt|subhead|deck/i.test(name) || (size !== null && size >= 12 && size < 20)) role = 'subtitle';
-    else if (/yazar|imza|byline/i.test(name)) role = 'byline';
-    else if (/ara|h2|h3|heading/i.test(name)) role = 'heading';
-    else if (/alinti|quote|pullquote/i.test(name)) role = 'pullquote';
-    else if (/resim alti|caption/i.test(name) || (size !== null && size < 8.5)) role = 'caption';
-    else if (/dipnot|footnote/i.test(name)) role = 'footnote';
+    const role = classifyTypographyRole(style.name, size);
     return { role, styleName: style.name, fontFamily: style.fontFamily, pointSize: size, leading };
   });
 

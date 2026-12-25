@@ -76,3 +76,50 @@ test('IDML spreads become evidence-linked candidates for real project recommenda
   assert.ok(candidates.every((candidate) => candidate.sourceEvidence[0]?.sourceFileHash === report.sha256));
   assert.ok(candidates.every((candidate) => candidate.expectedSlots.length > 0));
 });
+
+test('deriveArchetypesFromIdml classifies Turkish compound styles without shadowing and handles uppercase English styles', () => {
+  const mockReport = {
+    schemaVersion: SCHEMA_VERSION,
+    fileId: 'tr-idml-1',
+    fileName: 'turkish-issue.idml',
+    sha256: 'c'.repeat(64),
+    status: 'parsed' as const,
+    isSampleData: true,
+    spreads: [
+      { spreadId: 'spread-tr', filePath: 'Spreads/Spread_tr.xml', spreadType: 'document-spread' as const, pageCount: 2, pages: [], textFrameIds: ['tf-1'], imageFrameIds: [] },
+      { spreadId: 'spread-en', filePath: 'Spreads/Spread_en.xml', spreadType: 'document-spread' as const, pageCount: 2, pages: [], textFrameIds: ['tf-2'], imageFrameIds: [] },
+    ],
+    textFrames: [
+      { frameId: 'tf-1', spreadId: 'spread-tr', spreadType: 'document-spread' as const, isVisible: true, parentStoryId: 'st-tr', parentStoryResolved: true, previousFrameId: null, nextFrameId: null, bounds: null },
+      { frameId: 'tf-2', spreadId: 'spread-en', spreadType: 'document-spread' as const, isVisible: true, parentStoryId: 'st-en', parentStoryResolved: true, previousFrameId: null, nextFrameId: null, bounds: null },
+    ],
+    imageFrames: [],
+    stories: [
+      {
+        storyId: 'st-tr',
+        filePath: 'Stories/Story_tr.xml',
+        isActive: true,
+        storyContext: 'document-active' as const,
+        appliedParagraphStyles: ['Alt Başlık', 'Ara Başlık', 'Resim Altı', 'Alıntı', 'İmza'],
+        appliedCharacterStyles: [],
+      },
+      {
+        storyId: 'st-en',
+        filePath: 'Stories/Story_en.xml',
+        isActive: true,
+        storyContext: 'document-active' as const,
+        appliedParagraphStyles: ['TITLE', 'SUBTITLE', 'HEADING 1', 'BYLINE', 'CAPTION'],
+        appliedCharacterStyles: [],
+      },
+    ],
+  };
+
+  const candidates = deriveArchetypesFromIdml(mockReport as never);
+  assert.equal(candidates.length, 2);
+
+  // Turkish compound styles must not shadow into headline
+  assert.deepEqual(candidates[0]!.expectedSlots, ['byline', 'caption', 'heading', 'pullQuote', 'subtitle']);
+  // Uppercase English styles with ASCII I must classify accurately
+  assert.deepEqual(candidates[1]!.expectedSlots, ['byline', 'caption', 'heading', 'headline', 'subtitle']);
+});
+

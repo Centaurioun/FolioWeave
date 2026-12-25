@@ -2,9 +2,21 @@ import { IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
 import { ExtractedPageGeometry, ExtractedTitlePlacementZones } from './types.ts';
 import { resolveFramePage, usableFrameBounds } from './geometry-evidence.ts';
 const empty=(availability:ExtractedTitlePlacementZones['availability']):ExtractedTitlePlacementZones=>({hasTitle:false,availability,titleFrameId:null,pageId:null,verticalZone:null,horizontalZone:null,normalizedCentroid:null,normalizedBounds:null});
+function normalizeObjectStyle(value:string):{ascii:string;turkish:string}{
+ const raw=value.trim();
+ const ascii=raw.replace(/[\u0130\u0131I]/g,'i').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[\s_-]+/g,' ');
+ const turkish=raw.toLocaleLowerCase('tr-TR').normalize('NFC').replace(/[\s_-]+/gu,' ');
+ return {ascii,turkish};
+}
+function isTitleObjectStyle(objectStyle:string|null|undefined):boolean{
+ if(!objectStyle)return false;
+ const {ascii,turkish}=normalizeObjectStyle(objectStyle);
+ if(/(?:subtitle|subhead|alt\s*baslik|altbaslik|ara\s*baslik|arabaslik)/i.test(ascii)||/(?:alt\s*başlık|altbaşlık|ara\s*başlık|arabaşlık)/u.test(turkish))return false;
+ return /(?:title|headline|baslik)/i.test(ascii)||/(?:title|headline|başlık)/u.test(turkish);
+}
 export function extractTitlePlacementZones(textFrames:IdmlTextFrameRecord[],pages:ExtractedPageGeometry[]):ExtractedTitlePlacementZones{
  if(!pages.length||pages.some(p=>!p.pageBounds))return empty('unknown');
- const candidates=textFrames.filter(f=>f.isVisible&&f.spreadType==='document-spread'&&/title|headline|baslik/i.test(f.objectStyle??''));
+ const candidates=textFrames.filter(f=>f.isVisible&&f.spreadType==='document-spread'&&isTitleObjectStyle(f.objectStyle));
  if(candidates.length===0)return empty('no-candidate');
  if(candidates.length!==1)return empty('unknown');
  const frame=candidates[0],b=usableFrameBounds(frame),page=resolveFramePage(frame,pages);

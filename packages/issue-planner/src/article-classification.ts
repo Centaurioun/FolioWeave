@@ -15,14 +15,14 @@ import {
 import type { ContentLedgerBlock, DocxContentLedger } from '../../docx-core/src/content-ledger.ts';
 
 const ROLE_STYLE_PATTERNS: Array<{ role: ArticleRole; pattern: RegExp }> = [
-  { role: 'headline', pattern: /^(?:title|headline|baslik|başlık)$/u },
-  { role: 'subtitle', pattern: /^(?:subtitle|altbaslik|altbaşlık|deck|dek|spot)$/u },
-  { role: 'byline', pattern: /(?:byline|author|yazar|hazirlayan|hazırlayan)/u },
+  { role: 'headline', pattern: /^(?:title|headline|ana\s*baslik|ana\s*başlık|baslik|başlık)$/u },
+  { role: 'subtitle', pattern: /^(?:subtitle|alt\s*baslik|alt\s*başlık|altbaslik|altbaşlık|deck|dek|spot)$/u },
+  { role: 'byline', pattern: /(?:byline|author|yazar|imza|hazirlayan|hazırlayan)/u },
   { role: 'pullQuote', pattern: /(?:pullquote|pull.?quote|alinti|alıntı)/u },
-  { role: 'caption', pattern: /(?:caption|cutline|resimalti|resim.?alt|figure|fotograf.?alti|fotoğraf.?altı)/u },
+  { role: 'caption', pattern: /(?:caption|cutline|resimalti|resim.?alt|figure|fotograf.?alti|fotoğraf.?altı|alt.?yazi|alt.?yazı|altyazi|altyazı)/u },
   { role: 'lead', pattern: /(?:^|[^a-z])(?:lead|opening|kicker|ustbaslik|üstbaşlık|giris|giriş|spot)(?:$|[^a-z])/u },
   { role: 'heading', pattern: /^(?:heading\s*[1-6]|h[1-6]|ara.?baslik|ara.?başlık)$/u },
-  { role: 'body', pattern: /(?:body|gövde|metin|text)/u },
+  { role: 'body', pattern: /(?:body|govde|gövde|metin|text)/u },
   { role: 'table', pattern: /(?:table|tablo)/u },
   { role: 'reference', pattern: /(?:kaynak(?:ca|ça|lar)?|referans(?:lar)?|bibliyo(?:grafya)?|citation|reference(?:s)?)/u },
 ];
@@ -50,20 +50,31 @@ const NON_SPEAKER_PREFIX = /^(?:not|kaynak|uyari|uyarı|bolum|bölüm|tablo|seki
 const REFERENCE_HEADING_REGEX = /^(?:kaynak(?:ça|ca|lar)?|referans(?:lar)?|bibliyo(?:grafya)?|references?|bibliography|notlar ve kaynaklar)\s*:?$/iu;
 const REFERENCE_ENTRY_REGEX = /^(?:\[\d+\]|\(\d+\)|\d+\.|\*|\u2022)\s+\S/u;
 
-function normalizedStyle(value: string | null | undefined): string {
-  return (value ?? '').toLocaleLowerCase('tr-TR').trim().replace(/[\s_-]+/gu, ' ');
+function normalizedStyle(value: string | null | undefined): { ascii: string; turkish: string } {
+  const raw = (value ?? '').trim();
+  const ascii = raw
+    .replace(/[\u0130\u0131I]/g, 'i')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[\s_-]+/g, ' ');
+  const turkish = raw
+    .toLocaleLowerCase('tr-TR')
+    .normalize('NFC')
+    .replace(/[\s_-]+/gu, ' ');
+  return { ascii, turkish };
 }
 
 function explicitStyleRole(styleName: string | null | undefined): ArticleRole | null {
-  const normalized = normalizedStyle(styleName);
-  if (!normalized) return null;
-  return ROLE_STYLE_PATTERNS.find(({ pattern }) => pattern.test(normalized))?.role ?? null;
+  const { ascii, turkish } = normalizedStyle(styleName);
+  if (!ascii && !turkish) return null;
+  return ROLE_STYLE_PATTERNS.find(({ pattern }) => pattern.test(ascii) || pattern.test(turkish))?.role ?? null;
 }
 
 function isStandardBodyStyle(styleName: string | null | undefined): boolean {
   if (!styleName) return false;
-  const normalized = normalizedStyle(styleName);
-  return STANDARD_BODY_STYLES.has(normalized);
+  const { ascii, turkish } = normalizedStyle(styleName);
+  return STANDARD_BODY_STYLES.has(ascii) || STANDARD_BODY_STYLES.has(turkish);
 }
 
 function sourceEvidence(

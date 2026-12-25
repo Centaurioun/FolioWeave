@@ -25,13 +25,22 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
       const expectedSlots = new Set<string>();
       for (const story of stories) {
         for (const styleName of story.appliedParagraphStyles) {
-          const normalized = normalizeSlot(styleName);
-          if (/headline|title|başlık/.test(normalized)) expectedSlots.add('headline');
-          else if (/subtitle|dek|spot|altbaşlık/.test(normalized)) expectedSlots.add('subtitle');
-          else if (/byline|author|yazar/.test(normalized)) expectedSlots.add('byline');
-          else if (/quote|alıntı/.test(normalized)) expectedSlots.add('pullQuote');
-          else if (/caption|altyazı/.test(normalized)) expectedSlots.add('caption');
-          else if (/heading|ara başlık/.test(normalized)) expectedSlots.add('heading');
+          const { ascii, turkish } = normalizeSlotForms(styleName);
+          const matches = (asciiPattern: RegExp, turkishPattern?: RegExp): boolean =>
+            asciiPattern.test(ascii) || (turkishPattern ? turkishPattern.test(turkish) : false);
+          if (matches(/caption|cutline|altyazi|resimalti|fotografalti/, /altyazı|resimaltı|fotoğrafaltı/u)) {
+            expectedSlots.add('caption');
+          } else if (matches(/subtitle|dek|spot|altbaslik/, /altbaşlık/u)) {
+            expectedSlots.add('subtitle');
+          } else if (matches(/heading|arabaslik/, /arabaşlık/u)) {
+            expectedSlots.add('heading');
+          } else if (matches(/headline|title|baslik/, /başlık/u)) {
+            expectedSlots.add('headline');
+          } else if (matches(/byline|author|yazar|imza/)) {
+            expectedSlots.add('byline');
+          } else if (matches(/quote|alinti/, /alıntı/u)) {
+            expectedSlots.add('pullQuote');
+          }
         }
       }
       if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
@@ -73,19 +82,29 @@ export interface ArchetypeRecommendation {
 const SLOT_ROLE_ALIASES: Record<string, string[]> = {
   headline: ['headline', 'title', 'başlık'],
   subtitle: ['subtitle', 'dek', 'spot', 'altbaşlık'],
-  byline: ['byline', 'author', 'yazar'],
+  byline: ['byline', 'author', 'yazar', 'imza'],
   lead: ['lead', 'opening', 'giriş', 'açılış'],
   heading: ['heading', 'section heading', 'ara başlık'],
   body: ['body', 'text', 'metin', 'gövde'],
   pullQuote: ['pullquote', 'pull quote', 'quote', 'alıntı'],
-  caption: ['caption', 'cutline', 'altyazı'],
+  caption: ['caption', 'cutline', 'altyazı', 'resimaltı'],
   table: ['table', 'tablo'],
   footnote: ['footnote', 'dipnot'],
   image: ['image', 'photo', 'visual', 'görsel', 'fotoğraf'],
 };
 
-function normalizeSlot(value: string): string {
-  return value.toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
+function normalizeSlotForms(value: string): { ascii: string; turkish: string } {
+  const ascii = value
+    .replace(/[\u0130\u0131I]/g, 'i')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[\s_-]+/g, '');
+  const turkish = value
+    .toLocaleLowerCase('tr-TR')
+    .normalize('NFC')
+    .replace(/[\s_-]+/gu, '');
+  return { ascii, turkish };
 }
 
 /**
@@ -109,11 +128,14 @@ export function recommendArchetypes(
     .filter((archetype) => archetype.status !== 'rejected')
     .map((archetype) => {
       const matches = archetype.expectedSlots.filter((slot) => {
-        const normalized = normalizeSlot(slot);
+        const slotForms = normalizeSlotForms(slot);
         return Object.entries(SLOT_ROLE_ALIASES).some(
           ([role, aliases]) =>
             presentRoles.has(role) &&
-            aliases.some((alias) => normalizeSlot(alias) === normalized)
+            aliases.some((alias) => {
+              const aliasForms = normalizeSlotForms(alias);
+              return aliasForms.ascii === slotForms.ascii || aliasForms.turkish === slotForms.turkish;
+            })
         );
       });
       const roleMatch = archetype.contentRole === article.editorialType;

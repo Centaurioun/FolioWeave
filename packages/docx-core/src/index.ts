@@ -515,32 +515,46 @@ function extractTableSummary(tblChildren: OrderedXmlNode[]): {
   };
 }
 
+function normalizeDocxStyle(value: string | null | undefined): { ascii: string; compact: string } {
+  const ascii = (value ?? '')
+    .trim()
+    .replace(/[\u0130\u0131I]/g, 'i')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[\s_-]+/g, ' ');
+  return { ascii, compact: ascii.replace(/\s+/g, '') };
+}
+
 function inferRoleAndHeading(
   styleVal: string | null,
   text: string,
   nonEmptyParagraphIndex: number
 ): { role: ContentSegmentRole; headingLevel: number | null } {
-  const s = (styleVal ?? '').toLowerCase();
+  const { ascii, compact } = normalizeDocxStyle(styleVal);
   const trimmedForHeuristic = text.trim();
-  if (s === 'title' || s === 'baslik' || s === 'headline') {
+  if (compact === 'title' || compact === 'baslik' || compact === 'anabaslik' || compact === 'headline') {
     return { role: 'headline', headingLevel: 1 };
   }
-  if (s === 'subtitle' || s === 'altbaslik' || s === 'deck') {
+  if (compact === 'subtitle' || compact === 'altbaslik' || compact === 'deck' || compact === 'dek') {
     return { role: 'subtitle', headingLevel: 2 };
   }
-  if (s.includes('byline') || s.includes('author') || s.includes('yazar')) {
+  if (compact.includes('byline') || compact.includes('author') || compact.includes('yazar') || compact.includes('imza')) {
     return { role: 'byline', headingLevel: null };
   }
-  if (s.includes('quote') || s.includes('alinti') || s.includes('pullquote')) {
+  if (compact.includes('quote') || compact.includes('alinti') || compact.includes('pullquote')) {
     return { role: 'pullQuote', headingLevel: null };
   }
-  if (s.includes('caption') || s.includes('resimalti') || s.includes('figure')) {
+  if (compact.includes('caption') || compact.includes('resimalti') || compact.includes('altyazi') || compact.includes('figure')) {
     return { role: 'caption', headingLevel: null };
   }
-  if (s.includes('lead') || s.includes('spot')) {
+  if (compact.includes('lead') || compact.includes('spot')) {
     return { role: 'lead', headingLevel: null };
   }
-  const headingMatch = s.match(/heading\s*([1-6])/i) || s.match(/^h([1-6])$/i);
+  if (compact === 'arabaslik') {
+    return { role: 'heading', headingLevel: 2 };
+  }
+  const headingMatch = ascii.match(/heading\s*([1-6])/i) || ascii.match(/^h([1-6])$/i);
   if (headingMatch) {
     const level = Number(headingMatch[1]);
     if (level === 1 && nonEmptyParagraphIndex === 0) {

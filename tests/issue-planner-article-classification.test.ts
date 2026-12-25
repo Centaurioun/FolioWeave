@@ -700,3 +700,109 @@ test('essay with discourse colon run-in headings (Önemli:, Sonuç:) remains cla
   assert.equal(report.articleType.value, 'essay');
   assert.equal(report.sectionRole?.value, 'essay');
 });
+
+test('Turkish compound styles and capitalized English Word styles classify without tr-TR I-to-ı corruption', async () => {
+  const buildStyledDocx = async (paragraphs: Array<{ style: string; text: string }>) => {
+    const zip = new JSZip();
+    zip.file(
+      '[Content_Types].xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+    );
+    zip.file(
+      '_rels/.rels',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`
+    );
+    const bodyXml = paragraphs
+      .map((p) => `<w:p><w:pPr><w:pStyle w:val="${p.style}"/></w:pPr><w:r><w:t>${p.text}</w:t></w:r></w:p>`)
+      .join('');
+    zip.file(
+      'word/document.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>${bodyXml}</w:body>
+</w:document>`
+    );
+    return zip.generateAsync({ type: 'nodebuffer' });
+  };
+
+  // 1. Turkish compound styles with diacritics and İ/ı
+  const trBuffer = await buildStyledDocx([
+    { style: 'Başlık', text: 'İstanbul Mimarisinde Işık ve Gölge' },
+    { style: 'Alt Başlık', text: 'Tarihi yarımadada çağdaş restorasyon notları' },
+    { style: 'İmza', text: 'İpek Yıldırım' },
+    { style: 'Ara Başlık', text: 'Birinci Bölüm' },
+    { style: 'Gövde Metni', text: 'Kentin katmanlı hafızası yapıların cephelerinde okunur.' },
+    { style: 'Alıntı', text: 'Mimarlık, ışığın mekânda bıraktığı izdir.' },
+    { style: 'Resim Altı', text: 'Şekil 1: Süleymaniye avlusu.' },
+  ]);
+  const trArticle = await parseDocxBuffer(trBuffer, {
+    articleId: 'tr-compound-styles',
+    sourceFileId: 'tr-compound-file',
+    fileName: 'tr-compound.docx',
+    isSampleData: true,
+  });
+  const trReport = classifyArticleStructure(trArticle);
+
+  assert.equal(trReport.headline.status, 'classified');
+  assert.equal(trReport.subtitleSpot?.status, 'classified');
+  assert.equal(trReport.byline?.status, 'classified');
+  assert.equal(trReport.body.status, 'classified');
+  assert.equal(trReport.captions.status, 'classified');
+  assert.deepEqual(
+    trReport.editorialRoles.map((r) => [r.role, r.status]),
+    [
+      ['headline', 'classified'],
+      ['subtitle', 'classified'],
+      ['byline', 'classified'],
+      ['heading', 'classified'],
+      ['body', 'classified'],
+      ['pullQuote', 'classified'],
+      ['caption', 'classified'],
+    ]
+  );
+
+  // 2. Capitalized English styles with ASCII I
+  const enBuffer = await buildStyledDocx([
+    { style: 'TITLE', text: 'Editorial Typography in Practice' },
+    { style: 'SUBTITLE', text: 'How style normalization preserves structure' },
+    { style: 'BYLINE', text: 'Iris Miller' },
+    { style: 'HEADING 1', text: 'Introduction' },
+    { style: 'Body Text First Indent', text: 'First paragraph using standard Word indent style.' },
+    { style: 'Body Text Indent', text: 'Second paragraph using indented body text style.' },
+    { style: 'CAPTION', text: 'Figure 1: Sample spread.' },
+  ]);
+  const enArticle = await parseDocxBuffer(enBuffer, {
+    articleId: 'en-capitalized-styles',
+    sourceFileId: 'en-capitalized-file',
+    fileName: 'en-capitalized.docx',
+    isSampleData: true,
+  });
+  const enReport = classifyArticleStructure(enArticle);
+
+  assert.equal(enReport.headline.status, 'classified');
+  assert.equal(enReport.subtitleSpot?.status, 'classified');
+  assert.equal(enReport.byline?.status, 'classified');
+  assert.equal(enReport.body.status, 'classified');
+  assert.equal(enReport.captions.status, 'classified');
+  assert.deepEqual(
+    enReport.editorialRoles.map((r) => [r.role, r.status]),
+    [
+      ['headline', 'classified'],
+      ['subtitle', 'classified'],
+      ['byline', 'classified'],
+      ['heading', 'classified'],
+      ['body', 'classified'],
+      ['body', 'classified'],
+      ['caption', 'classified'],
+    ]
+  );
+});
+

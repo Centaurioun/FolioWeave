@@ -181,3 +181,100 @@ test('ambiguous or missing image page ownership does not fall back to a differen
   const image={frameId:'unassigned',spreadId:'spread-1',spreadType:'document-spread',isVisible:true,pageName:'unknown',linkedResourceUri:null,bounds:{top:10,left:10,bottom:20,right:20}} as never;
   assert.equal(extractImageOccupancy([image],pages).imageOccupancyRatio,null);
 });
+
+test('Turkish style roles classify accurately, isolate unmatched styles as unclassified, and preserve primary body tokens', () => {
+  const styles = [
+    { styleId: 's-headline', name: 'Başlık', kind: 'paragraph', basedOn: null, fontFamily: 'Playfair Display', pointSize: 28, leading: '32pt' },
+    { styleId: 's-subtitle', name: 'Alt Başlık', kind: 'paragraph', basedOn: null, fontFamily: 'Playfair Display', pointSize: 15, leading: '18pt' },
+    { styleId: 's-heading', name: 'Ara Başlık', kind: 'paragraph', basedOn: null, fontFamily: 'Source Sans 3', pointSize: 13, leading: '16pt' },
+    { styleId: 's-caption', name: 'Resim Altı', kind: 'paragraph', basedOn: null, fontFamily: 'Source Sans 3', pointSize: 9, leading: '11pt' },
+    { styleId: 's-pullquote', name: 'Alıntı', kind: 'paragraph', basedOn: null, fontFamily: 'Playfair Display', pointSize: 14, leading: '18pt' },
+    { styleId: 's-byline', name: 'İmza', kind: 'paragraph', basedOn: null, fontFamily: 'Source Sans 3', pointSize: 10, leading: '12pt' },
+    { styleId: 's-footnote', name: 'Dipnot', kind: 'paragraph', basedOn: null, fontFamily: 'Source Serif 4', pointSize: 8, leading: '10pt' },
+    { styleId: 's-body', name: 'Gövde Metni', kind: 'paragraph', basedOn: null, fontFamily: 'Source Serif 4', pointSize: 10, leading: '14pt' },
+    { styleId: 's-unmatched', name: 'Künye Kutu', kind: 'paragraph', basedOn: null, fontFamily: 'Source Sans 3', pointSize: 10, leading: '12pt' },
+  ];
+  const stories = [{
+    storyId: 'story-tr',
+    filePath: 'Stories/Story_tr.xml',
+    characterCount: 500,
+    wordCount: 80,
+    paragraphCount: 9,
+    sampleExcerpt: '',
+    appliedParagraphStyles: styles.map((s) => s.styleId),
+    appliedCharacterStyles: [],
+    referencedByFrameIds: ['frame-tr'],
+    referencedOnSpreadIds: ['spread-1'],
+    isActive: true,
+    storyContext: 'document-active',
+    unsupportedConstructs: [],
+  }];
+  const frames = [{
+    frameId: 'frame-tr',
+    spreadId: 'spread-1',
+    spreadType: 'document-spread',
+    isVisible: true,
+    parentStoryId: 'story-tr',
+    parentStoryResolved: true,
+    previousFrameId: null,
+    nextFrameId: null,
+    bounds: { top: 0, left: 0, bottom: 100, right: 100 },
+  }];
+
+  const result = extractTypographyHierarchy(stories as never, styles as never, frames as never);
+  const roleByStyle = new Map(result.detectedRoles.map((r) => [r.styleName, r.role]));
+
+  assert.equal(roleByStyle.get('Başlık'), 'headline');
+  assert.equal(roleByStyle.get('Alt Başlık'), 'subtitle');
+  assert.equal(roleByStyle.get('Ara Başlık'), 'heading');
+  assert.equal(roleByStyle.get('Resim Altı'), 'caption');
+  assert.equal(roleByStyle.get('Alıntı'), 'pullquote');
+  assert.equal(roleByStyle.get('İmza'), 'byline');
+  assert.equal(roleByStyle.get('Dipnot'), 'footnote');
+  assert.equal(roleByStyle.get('Gövde Metni'), 'body');
+  assert.equal(roleByStyle.get('Künye Kutu'), 'unclassified');
+
+  assert.equal(result.primaryBodyFontFamily, 'Source Serif 4');
+  assert.equal(result.primaryBodyPointSizePt, 10);
+  assert.equal(result.primaryBodyLeadingPt, 14);
+  assert.equal(result.primaryHeadingFontFamily, 'Playfair Display');
+  assert.equal(result.primaryHeadingPointSizePt, 28);
+});
+
+test('extractTitlePlacementZones returns observed for Turkish Başlık and Ana Başlık object styles', () => {
+  const pages = extractPageGeometries({
+    ...baseSpread,
+    pages: [{ ...baseSpread.pages[0], geometricBounds: { top: 0, left: 0, bottom: 200, right: 100 } }],
+  } as never, [], []);
+
+  const baslikFrame = {
+    frameId: 'title-tr',
+    spreadId: 'spread-1',
+    spreadType: 'document-spread',
+    isVisible: true,
+    pageName: 'unnumbered',
+    bounds: { top: 10, left: 10, bottom: 40, right: 90 },
+    objectStyle: 'Başlık',
+  };
+  const altBaslikFrame = {
+    frameId: 'subtitle-tr',
+    spreadId: 'spread-1',
+    spreadType: 'document-spread',
+    isVisible: true,
+    pageName: 'unnumbered',
+    bounds: { top: 45, left: 10, bottom: 65, right: 90 },
+    objectStyle: 'Alt Başlık',
+  };
+
+  const zoneBaslik = extractTitlePlacementZones([baslikFrame, altBaslikFrame] as never, pages);
+  assert.equal(zoneBaslik.availability, 'observed');
+  assert.equal(zoneBaslik.hasTitle, true);
+  assert.equal(zoneBaslik.titleFrameId, 'title-tr');
+
+  const anaBaslikFrame = { ...baslikFrame, frameId: 'ana-title-tr', objectStyle: 'Ana Başlık' };
+  const zoneAnaBaslik = extractTitlePlacementZones([anaBaslikFrame] as never, pages);
+  assert.equal(zoneAnaBaslik.availability, 'observed');
+  assert.equal(zoneAnaBaslik.hasTitle, true);
+  assert.equal(zoneAnaBaslik.titleFrameId, 'ana-title-tr');
+});
+
