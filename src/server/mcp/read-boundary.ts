@@ -1,0 +1,210 @@
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import { JSONRPCMessageSchema, InitializeRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { z } from 'zod';
+import { ReadId, ReadResultSchema } from './read-contract.ts';
+
+export const READ_BOUNDARY = {
+  frameBytes: 40_960, inputBytes: 2_048, outputBytes: 32_768,
+  errorBytes: 512, depth: 16, items: 2_048, pending: 16, idBytes: 128,
+} as const;
+
+type Id = string | number;
+const invalid = () => new Error('Invalid read boundary message');
+
+// Check structure before JSON.stringify or SDK schema traversal. Accessors and
+// non-JSON values are never evaluated. Final encoding accounts for escaping.
+export function boundedReadJson(value: unknown, maxBytes: number, allowOptionalUndefined = false): boolean {
+  let items = 0, bytes = 0;
+  const seen = new Set<object>();
+  function visit(v: unknown, depth: number): boolean {
+    if (++items > READ_BOUNDARY.items || depth > READ_BOUNDARY.depth) return false;
+    if (v === null || typeof v === 'boolean') return true;
+    if (typeof v === 'number') return Number.isFinite(v);
+    if (typeof v === 'string') {
+      if (v.length > maxBytes) return false;
+      bytes += Buffer.byteLength(v);
+      return bytes <= maxBytes;
+    }
+    if (typeof v !== 'object' || seen.has(v)) return false;
+    const proto = Object.getPrototypeOf(v);
+    if (Array.isArray(v) ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) return false;
+    seen.add(v);
+    const keys = Object.keys(v);
+    if (keys.length > READ_BOUNDARY.items || (Array.isArray(v) && v.length !== keys.length)) return false;
+    for (const key of keys) {
+      bytes += Buffer.byteLength(key);
+      if (bytes > maxBytes) return false;
+      const descriptor = Object.getOwnPropertyDescriptor(v, key);
+      if (!descriptor || !('value' in descriptor)) return false;
+      if (allowOptionalUndefined && !Array.isArray(v) && descriptor.value === undefined) continue;
+      if (!visit(descriptor.value, depth + 1)) return false;
+    }
+    seen.delete(v);
+    return true;
+  }
+  try {
+    return visit(value, 0) && Buffer.byteLength(JSON.stringify(value)) <= maxBytes;
+  } catch { return false; }
+}
+
+function validId(id: unknown): id is Id {
+  return typeof id === 'number' ? Number.isSafeInteger(id) :
+    typeof id === 'string' && Buffer.byteLength(id) <= READ_BOUNDARY.idBytes;
+}
+const empty = z.object({}).strict();
+const tools = new Map<string, z.ZodTypeAny>([
+  ['system_status', empty], ['list_projects', empty],
+  ['get_project_overview', z.object({ projectId: ReadId }).strict()],
+  ['get_job_status', z.object({ jobId: ReadId }).strict()],
+]);
+const call = z.object({ name: z.string(), arguments: z.unknown().optional() }).strict();
+const list = z.object({}).strict();
+
+function validRequest(message: JSONRPCMessage): boolean {
+  if (!('method' in message)) return false;
+  const params = message.params;
+  switch (message.method) {
+    case 'initialize': return 'id' in message && InitializeRequestSchema.safeParse(message).success;
+    case 'ping':
+    case 'tools/list': return 'id' in message && list.safeParse(params ?? {}).success;
+    case 'tools/call': {
+      if (!('id' in message)) return false;
+      const parsed = call.safeParse(params);
+      if (!parsed.success) return false;
+      const schema = tools.get(parsed.data.name);
+      return !!schema && schema.safeParse(parsed.data.arguments === undefined ? {} : parsed.data.arguments).success;
+    }
+    case 'notifications/initialized': return !('id' in message) && list.safeParse(params ?? {}).success;
+    case 'notifications/cancelled': {
+      if ('id' in message) return false;
+      const parsed = z.object({ requestId: z.union([z.string(), z.number()]), reason: z.string().max(128).optional() }).strict().safeParse(params);
+      return parsed.success && !!parsed.data.requestId && validId(parsed.data.requestId);
+    }
+    default: return false;
+  }
+}
+
+function errorReply(id: Id, code: number): JSONRPCMessage {
+  return { jsonrpc: '2.0', id, error: { code, message: code === -32601 ? 'Method not found' :
+    code === -32602 ? 'Invalid params' : 'Internal error' } };
+}
+
+/** Wrap the host transport before the SDK sees requests. Only bounded,
+ * correlated responses can leave it. A malformed uncorrelatable frame closes
+ * the connection. The query service remains responsible for authorization. */
+export function createReadBoundaryTransport(raw: Transport): Transport {
+  const active = new Map<Id, JSONRPCMessage>(), canceled = new Set<Id>();
+  let negotiated = false, initialized = false;
+  const timers = new Map<Id, ReturnType<typeof setTimeout>>();
+  let rejecting = 0;
+  function release(id: Id) {
+    const timer = timers.get(id);
+    if (timer) clearTimeout(timer);
+    timers.delete(id);
+    active.delete(id);
+  }
+  let closed = false, started = false;
+  function finish() {
+    if (closed) return;
+    closed = true;
+    for (const timer of timers.values()) clearTimeout(timer);
+    timers.clear(); active.clear(); canceled.clear();
+    void raw.close().catch(() => {});
+    transport.onclose?.();
+  }
+  function fail() { transport.onerror?.(invalid()); finish(); }
+  function reject(id: Id, code: number) {
+    if (rejecting >= READ_BOUNDARY.pending) { fail(); return; }
+    rejecting++;
+    void raw.send(errorReply(id, code)).catch(fail).finally(() => { rejecting--; });
+  }
+  const transport: Transport = {
+    async start() {
+      if (started || closed) throw invalid();
+      started = true;
+      raw.onclose = finish;
+      raw.onerror = fail;
+      raw.onmessage = value => {
+        if (closed) return;
+        if (!boundedReadJson(value, READ_BOUNDARY.frameBytes)) { fail(); return; }
+        const parsed = JSONRPCMessageSchema.safeParse(value);
+        if (!parsed.success) { fail(); return; }
+        const message = value as JSONRPCMessage;
+        if (!('method' in message) || ('id' in message && !validId(message.id))) { fail(); return; }
+        if ('id' in message && (active.has(message.id) || canceled.has(message.id))) { fail(); return; }
+        const keys = Object.keys(message);
+        const envelope = keys.every(key => ['jsonrpc', 'id', 'method', 'params'].includes(key));
+        const needsInit = message.method === 'tools/call' || message.method === 'tools/list';
+        const badPhase = (message.method === 'initialize' && (negotiated || [...active.values()].some(m => 'method' in m && m.method === 'initialize'))) ||
+          (message.method === 'notifications/initialized' && (!negotiated || initialized));
+        if (!envelope || badPhase || (needsInit && !initialized) || !boundedReadJson(value, READ_BOUNDARY.inputBytes) || !validRequest(message)) {
+          if ('id' in message) reject(message.id, -32602);
+          else fail();
+          return;
+        }
+        if ('id' in message) {
+          if (active.size >= READ_BOUNDARY.pending) { reject(message.id, -32603); return; }
+          active.set(message.id, message);
+          timers.set(message.id, setTimeout(fail, 5_000));
+        } else if (message.method === 'notifications/initialized') {
+          initialized = true;
+        } else if (message.method === 'notifications/cancelled') {
+          const id = (message.params as { requestId: Id }).requestId;
+          if (!active.has(id)) return;
+          release(id);
+          if (canceled.size >= READ_BOUNDARY.pending * 16) { fail(); return; }
+          canceled.add(id);
+        }
+        transport.onmessage?.(message);
+      };
+      try { await raw.start(); } catch { fail(); throw invalid(); }
+    },
+    async send(value) {
+      if (closed || !started) throw invalid();
+      if (!boundedReadJson(value, READ_BOUNDARY.outputBytes, true)) {
+        const descriptor = value && typeof value === 'object' ? Object.getOwnPropertyDescriptor(value, 'id') : undefined;
+        const id = descriptor && 'value' in descriptor ? descriptor.value : undefined;
+        if (!validId(id) || !active.has(id)) { fail(); throw invalid(); }
+        release(id);
+        try { await raw.send(errorReply(id, -32603)); } catch { fail(); throw invalid(); }
+        return;
+      }
+      if (!('id' in value) || 'method' in value || !validId(value.id)) { fail(); throw invalid(); }
+      const id = value.id;
+      if (canceled.has(id)) return;
+      const request = active.get(id);
+      if (!request) { fail(); throw invalid(); }
+      release(id);
+      if ('method' in request && request.method === 'initialize' && !("error" in value)) negotiated = true;
+      let response: JSONRPCMessage = value;
+      if (value && !('error' in value) && request && 'method' in request && request.method === 'tools/call') {
+        const result = 'result' in value ? value.result : undefined;
+        const structured = result?.structuredContent as { result?: unknown } | undefined;
+        const parsed = ReadResultSchema.safeParse(structured?.result);
+        const name = (request.params as { name?: string } | undefined)?.name;
+        const content = result?.content as Array<{ type?: string; text?: string }> | undefined;
+        const args = (request.params as { arguments?: Record<string, unknown> } | undefined)?.arguments;
+        const projection = parsed.success ? parsed.data : undefined;
+        const matches = projection && (projection.status === 'ERROR' || (projection.kind === name &&
+          (projection.kind !== 'get_project_overview' || projection.data.projectId === args?.projectId) &&
+          (projection.kind !== 'get_job_status' || projection.data.jobId === args?.jobId)));
+        if (!matches || !Array.isArray(content) || content.length !== 1 || content[0]?.type !== 'text' ||
+          content[0].text !== JSON.stringify(projection) || !!result?.isError !== (projection?.status === 'ERROR')) {
+          response = errorReply(id, -32603);
+        }
+      } else if ('error' in value) {
+        const code = [-32601, -32602].includes(value.error.code) ? value.error.code : -32603;
+        response = errorReply(id, code);
+      } else if (!boundedReadJson(value, READ_BOUNDARY.outputBytes, true)) {
+        response = errorReply(id, -32603);
+      }
+      if (!boundedReadJson(response, 'error' in response ? READ_BOUNDARY.errorBytes : READ_BOUNDARY.outputBytes, true)) {
+        fail(); throw invalid();
+      }
+      try { await raw.send(response); } catch { fail(); throw invalid(); }
+    },
+    async close() { finish(); },
+  };
+  return transport;
+}
