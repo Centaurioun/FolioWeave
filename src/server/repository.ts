@@ -63,6 +63,15 @@ interface PersistedWorkspace {
 const SOURCE_FILE_ID = /^file-[a-f0-9]{8}$/;
 const MAX_WORKSPACE_MANIFEST_BYTES = 64 * 1024 * 1024;
 
+export class WorkspaceNotInitializedError extends Error {
+  readonly code = 'WORKSPACE_NOT_INITIALIZED' as const;
+
+  constructor(message = 'Persisted project workspace is not initialized') {
+    super(message);
+    this.name = 'WorkspaceNotInitializedError';
+  }
+}
+
 export class ProjectRepository {
   private projects = new Map<string, ProjectRecord>();
   private files = new Map<string, UploadedFileRecord>();
@@ -107,49 +116,83 @@ export class ProjectRepository {
     this.initializing = true;
     this.initializationPromise = this.initializeWorkspace().finally(() => {
       this.initializing = false;
+      if (!this.initialized) this.initializationPromise = null;
     });
     return this.initializationPromise;
   }
 
-  private async initializeWorkspace(): Promise<void> {
+  /**
+   * Load an already-initialized workspace manifest strictly read-only.
+   * Never creates directories, modifies permissions, seeds demo data, or persists files.
+   */
+  async loadReadOnly(): Promise<void> {
     if (this.initialized) return;
-    mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
-    const rootStat = lstatSync(this.dataRoot);
-    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
-    if ((rootStat.mode & 0o077) !== 0) chmodSync(this.dataRoot, 0o700);
-    const blobsDir = path.join(this.dataRoot, 'source-bytes');
-    mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
-    const blobStat = lstatSync(blobsDir);
-    if (!blobStat.isDirectory() || blobStat.isSymbolicLink()) throw new Error('Unsafe project source storage directory');
-    if ((blobStat.mode & 0o077) !== 0) chmodSync(blobsDir, 0o700);
-    const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
+    if (this.initializationPromise) return this.initializationPromise;
+    this.initializing = true;
+    this.initializationPromise = Promise.resolve()
+      .then(() => this.loadWorkspaceReadOnly())
+      .finally(() => {
+        this.initializing = false;
+        if (!this.initialized) this.initializationPromise = null;
+      });
+    return this.initializationPromise;
+  }
+
+  private clearInMemoryWorkspace(): void {
+    this.projects.clear();
+    this.files.clear();
+    this.fileBuffers.clear();
+    this.idmlReports.clear();
+    this.articles.clear();
+    this.issuePlans.clear();
+    this.designProfiles.clear();
+    this.issueCompositions.clear();
+  }
+
+  private loadPersistedWorkspace(blobsDir: string, manifestPath: string, requirePrivateBlobsDir: boolean): void {
+    const manifestStat = lstatSync(manifestPath);
+    if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1 || (manifestStat.mode & 0o077) !== 0) {
+      throw new Error('Unsafe persisted project manifest');
+    }
+    if (manifestStat.size > MAX_WORKSPACE_MANIFEST_BYTES) throw new Error('Persisted project manifest exceeds the supported size limit');
+    const manifestFd = openSync(manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    let manifestBytes: string;
+    try { manifestBytes = readFileSync(manifestFd, 'utf8'); } finally { closeSync(manifestFd); }
+    const raw = JSON.parse(manifestBytes) as Partial<PersistedWorkspace>;
+    if (raw.schemaVersion !== 1 || !Array.isArray(raw.projects) || !Array.isArray(raw.files) ||
+        !Array.isArray(raw.idmlReports) || !Array.isArray(raw.articles) || !Array.isArray(raw.issuePlans) || !Array.isArray(raw.designProfiles)) {
+      throw new Error('Invalid project workspace manifest');
+    }
+    const parsed: PersistedWorkspace = {
+      schemaVersion: 1,
+      projects: raw.projects.map((value) => ProjectRecordSchema.parse(value)),
+      files: raw.files.map((value) => UploadedFileRecordSchema.parse(value)),
+      idmlReports: raw.idmlReports.map(([id, value]) => [id, IdmlInspectionReportSchema.parse(value)]),
+      articles: raw.articles.map(([id, value]) => [id, StructuredArticleSchema.parse(value)]),
+      issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
+      designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
+      issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
+    };
+
+    if (requirePrivateBlobsDir) {
+      try {
+        const blobStat = lstatSync(blobsDir);
+        if (!blobStat.isDirectory() || blobStat.isSymbolicLink() || (blobStat.mode & 0o077) !== 0) {
+          throw new Error('Unsafe project source storage directory');
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && parsed.files.length === 0) {
+          // Empty file list does not require an existing source-bytes directory in read-only mode.
+        } else {
+          throw error;
+        }
+      }
+    }
+
+    const projectIds = new Set(parsed.projects.map((project) => project.projectId));
+    const filesById = new Map<string, UploadedFileRecord>();
+    if (projectIds.size !== parsed.projects.length) throw new Error('Persisted project manifest contains duplicate project IDs');
     try {
-      const manifestStat = lstatSync(manifestPath);
-      if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1 || (manifestStat.mode & 0o077) !== 0) {
-        throw new Error('Unsafe persisted project manifest');
-      }
-      if (manifestStat.size > MAX_WORKSPACE_MANIFEST_BYTES) throw new Error('Persisted project manifest exceeds the supported size limit');
-      const manifestFd = openSync(manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-      let manifestBytes: string;
-      try { manifestBytes = readFileSync(manifestFd, 'utf8'); } finally { closeSync(manifestFd); }
-      const raw = JSON.parse(manifestBytes) as Partial<PersistedWorkspace>;
-      if (raw.schemaVersion !== 1 || !Array.isArray(raw.projects) || !Array.isArray(raw.files) ||
-          !Array.isArray(raw.idmlReports) || !Array.isArray(raw.articles) || !Array.isArray(raw.issuePlans) || !Array.isArray(raw.designProfiles)) {
-        throw new Error('Invalid project workspace manifest');
-      }
-      const parsed: PersistedWorkspace = {
-        schemaVersion: 1,
-        projects: raw.projects.map((value) => ProjectRecordSchema.parse(value)),
-        files: raw.files.map((value) => UploadedFileRecordSchema.parse(value)),
-        idmlReports: raw.idmlReports.map(([id, value]) => [id, IdmlInspectionReportSchema.parse(value)]),
-        articles: raw.articles.map(([id, value]) => [id, StructuredArticleSchema.parse(value)]),
-        issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
-        designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
-        issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
-      };
-      const projectIds = new Set(parsed.projects.map((project) => project.projectId));
-      const filesById = new Map<string, UploadedFileRecord>();
-      if (projectIds.size !== parsed.projects.length) throw new Error('Persisted project manifest contains duplicate project IDs');
       for (const project of parsed.projects) this.projects.set(project.projectId, project);
       for (const file of parsed.files) {
         if (!SOURCE_FILE_ID.test(file.fileId) || !projectIds.has(file.projectId) || filesById.has(file.fileId)) {
@@ -197,8 +240,55 @@ export class ProjectRepository {
         if (id !== value.compositionId || !projectIds.has(value.projectId)) throw new Error('Persisted composition reference is invalid');
         this.issueCompositions.set(id, value);
       }
-      this.initialized = true;
-      this.rememberCommittedWorkspace(parsed);
+    } catch (error) {
+      this.clearInMemoryWorkspace();
+      throw error;
+    }
+    this.initialized = true;
+    this.rememberCommittedWorkspace(parsed);
+  }
+
+  private loadWorkspaceReadOnly(): void {
+    if (this.initialized) return;
+    let rootStat;
+    try {
+      rootStat = lstatSync(this.dataRoot);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new WorkspaceNotInitializedError();
+      }
+      throw error;
+    }
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (rootStat.mode & 0o077) !== 0) {
+      throw new Error('Unsafe project persistence root');
+    }
+    const blobsDir = path.join(this.dataRoot, 'source-bytes');
+    const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
+    try {
+      lstatSync(manifestPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new WorkspaceNotInitializedError();
+      }
+      throw error;
+    }
+    this.loadPersistedWorkspace(blobsDir, manifestPath, true);
+  }
+
+  private async initializeWorkspace(): Promise<void> {
+    if (this.initialized) return;
+    mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
+    const rootStat = lstatSync(this.dataRoot);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
+    if ((rootStat.mode & 0o077) !== 0) chmodSync(this.dataRoot, 0o700);
+    const blobsDir = path.join(this.dataRoot, 'source-bytes');
+    mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
+    const blobStat = lstatSync(blobsDir);
+    if (!blobStat.isDirectory() || blobStat.isSymbolicLink()) throw new Error('Unsafe project source storage directory');
+    if ((blobStat.mode & 0o077) !== 0) chmodSync(blobsDir, 0o700);
+    const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
+    try {
+      this.loadPersistedWorkspace(blobsDir, manifestPath, false);
       return;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || existsSync(manifestPath)) throw error;

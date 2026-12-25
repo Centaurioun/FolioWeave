@@ -5,17 +5,24 @@ import { fileURLToPath } from 'node:url';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { ProjectRepository } from '../repository.ts';
+import { acquireLocalDataLease, LocalDataLeaseConflictError, type LocalDataLease } from '../local-backup.ts';
+import { ProjectRepository, WorkspaceNotInitializedError } from '../repository.ts';
 import { createFolioWeaveMcpServer } from './server.ts';
 
+export const LEGACY_STDIO_MCP_OPT_IN_ENV = 'FOLIOWEAVE_ENABLE_LEGACY_STDIO_MCP' as const;
+
 export type McpPreflightErrorCode =
+  | 'LEGACY_STDIO_DISABLED'
   | 'DATA_DIR_MALFORMED'
   | 'DATA_DIR_NOT_ABSOLUTE'
   | 'DATA_DIR_NOT_FOUND'
   | 'DATA_DIR_NOT_DIRECTORY'
   | 'DATA_DIR_SYMLINK'
   | 'DATA_DIR_UNOWNED'
-  | 'DATA_DIR_NOT_WRITABLE';
+  | 'DATA_DIR_NOT_WRITABLE'
+  | 'DATA_DIR_PERMISSIONS'
+  | 'WORKSPACE_NOT_INITIALIZED'
+  | 'DATA_LEASE_CONFLICT';
 
 export type McpDataDirSource = 'env' | 'default';
 
@@ -23,9 +30,24 @@ export interface McpStdioErrorPayload {
   error: 'MCP_STDIO_PREFLIGHT_FAILED';
   code: McpPreflightErrorCode | 'MCP_INIT_FAILED';
   message: string;
-  envVar: 'FOLIOWEAVE_DATA_DIR';
+  envVar: 'FOLIOWEAVE_DATA_DIR' | typeof LEGACY_STDIO_MCP_OPT_IN_ENV;
   source?: McpDataDirSource;
 }
+
+const PREFLIGHT_ERROR_MESSAGES: Readonly<Record<McpPreflightErrorCode | 'MCP_INIT_FAILED', string>> = Object.freeze({
+  LEGACY_STDIO_DISABLED: 'Legacy standalone STDIO MCP server is disabled by default; set FOLIOWEAVE_ENABLE_LEGACY_STDIO_MCP=1 to opt in.',
+  DATA_DIR_MALFORMED: 'FOLIOWEAVE_DATA_DIR must be a valid canonical absolute directory path.',
+  DATA_DIR_NOT_ABSOLUTE: 'FOLIOWEAVE_DATA_DIR must be an absolute directory path.',
+  DATA_DIR_NOT_FOUND: 'FOLIOWEAVE_DATA_DIR does not exist.',
+  DATA_DIR_NOT_DIRECTORY: 'FOLIOWEAVE_DATA_DIR must be a directory.',
+  DATA_DIR_SYMLINK: 'FOLIOWEAVE_DATA_DIR and its workspace entries must not be symbolic links.',
+  DATA_DIR_UNOWNED: 'FOLIOWEAVE_DATA_DIR and its workspace entries must be owned by the current OS user.',
+  DATA_DIR_NOT_WRITABLE: 'FOLIOWEAVE_DATA_DIR and its workspace entries must be accessible to the current OS user.',
+  DATA_DIR_PERMISSIONS: 'FOLIOWEAVE_DATA_DIR and its workspace entries must not grant group or world permissions.',
+  WORKSPACE_NOT_INITIALIZED: 'Workspace is not initialized; an existing projects-v1/workspace-v1.json is required for read-only MCP startup.',
+  DATA_LEASE_CONFLICT: 'Workspace local data lease is currently held by another process or has a stale lock.',
+  MCP_INIT_FAILED: 'Failed to initialize legacy STDIO MCP server.',
+});
 
 export interface PreflightMcpDataDirOptions {
   env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
@@ -47,9 +69,9 @@ export interface StartStdioMcpServerOptions extends PreflightMcpDataDirOptions {
 
 export class McpPreflightError extends Error {
   readonly code: McpPreflightErrorCode;
-  readonly source: McpDataDirSource;
+  readonly source?: McpDataDirSource;
 
-  constructor(code: McpPreflightErrorCode, message: string, source: McpDataDirSource) {
+  constructor(code: McpPreflightErrorCode, message: string, source?: McpDataDirSource) {
     super(message);
     this.name = 'McpPreflightError';
     this.code = code;
@@ -140,6 +162,9 @@ function assertWritableOwnedDirectory(dirPath: string, stat: Stats, source: McpD
   if ((stat.mode & 0o700) !== 0o700) {
     throw new McpPreflightError('DATA_DIR_NOT_WRITABLE', `${label} must grant owner read/write/execute permissions: ${dirPath}`, source);
   }
+  if ((stat.mode & 0o077) !== 0) {
+    throw new McpPreflightError('DATA_DIR_PERMISSIONS', `${label} must not grant group or world permissions: ${dirPath}`, source);
+  }
   try {
     accessSync(dirPath, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
   } catch {
@@ -183,6 +208,9 @@ function validateOptionalExistingManifest(filePath: string, source: McpDataDirSo
   }
   if (!ownedByCurrentUser(stat.uid)) {
     throw new McpPreflightError('DATA_DIR_UNOWNED', `Workspace manifest must be owned by the current OS user: ${filePath}`, source);
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    throw new McpPreflightError('DATA_DIR_PERMISSIONS', `Workspace manifest must not grant group or world permissions: ${filePath}`, source);
   }
   try {
     accessSync(filePath, fsConstants.R_OK);
@@ -271,29 +299,87 @@ export function formatPreflightError(error: unknown): McpStdioErrorPayload {
     return {
       error: 'MCP_STDIO_PREFLIGHT_FAILED',
       code: error.code,
-      message: error.message,
-      envVar: 'FOLIOWEAVE_DATA_DIR',
-      source: error.source,
+      message: PREFLIGHT_ERROR_MESSAGES[error.code],
+      envVar: error.code === 'LEGACY_STDIO_DISABLED' ? LEGACY_STDIO_MCP_OPT_IN_ENV : 'FOLIOWEAVE_DATA_DIR',
+      ...(error.source ? { source: error.source } : {}),
     };
   }
   return {
     error: 'MCP_STDIO_PREFLIGHT_FAILED',
     code: 'MCP_INIT_FAILED',
-    message: error instanceof Error ? error.message : String(error),
+    message: PREFLIGHT_ERROR_MESSAGES.MCP_INIT_FAILED,
     envVar: 'FOLIOWEAVE_DATA_DIR',
   };
 }
 
 export async function startStdioMcpServer(
   options: StartStdioMcpServerOptions = {},
-): Promise<{ server: McpServer; repository: ProjectRepository; preflight: ValidatedMcpDataDir }> {
-  const preflight = preflightMcpDataDir({ env: options.env, homeDir: options.homeDir });
-  const repository = new ProjectRepository(preflight.projectsRoot);
-  await repository.ensureInitialized();
-  const server = createFolioWeaveMcpServer(repository);
-  const transport = options.transport ?? (options.createTransport ? options.createTransport() : new StdioServerTransport());
-  await server.connect(transport);
-  return { server, repository, preflight };
+): Promise<{ server: McpServer; repository: ProjectRepository; preflight: ValidatedMcpDataDir; lease: LocalDataLease }> {
+  const env = options.env ?? process.env;
+  if (env[LEGACY_STDIO_MCP_OPT_IN_ENV] !== '1') {
+    throw new McpPreflightError(
+      'LEGACY_STDIO_DISABLED',
+      PREFLIGHT_ERROR_MESSAGES.LEGACY_STDIO_DISABLED,
+    );
+  }
+
+  const preflight = preflightMcpDataDir({ env, homeDir: options.homeDir });
+  let lease: LocalDataLease;
+  try {
+    lease = await acquireLocalDataLease(preflight.canonicalDataDir, {
+      createRoot: false,
+      adjustRootPermissions: false,
+    });
+  } catch (error) {
+    if (error instanceof LocalDataLeaseConflictError) {
+      throw new McpPreflightError(
+        'DATA_LEASE_CONFLICT',
+        PREFLIGHT_ERROR_MESSAGES.DATA_LEASE_CONFLICT,
+        preflight.source,
+      );
+    }
+    throw error;
+  }
+
+  try {
+    const repository = new ProjectRepository(preflight.projectsRoot);
+    try {
+      await repository.loadReadOnly();
+    } catch (error) {
+      if (error instanceof WorkspaceNotInitializedError) {
+        throw new McpPreflightError(
+          'WORKSPACE_NOT_INITIALIZED',
+          PREFLIGHT_ERROR_MESSAGES.WORKSPACE_NOT_INITIALIZED,
+          preflight.source,
+        );
+      }
+      throw error;
+    }
+
+    const server = createFolioWeaveMcpServer(repository);
+    const transport = options.transport ?? (options.createTransport ? options.createTransport() : new StdioServerTransport());
+    await server.connect(transport);
+
+    const originalClose = server.close.bind(server);
+    server.close = async () => {
+      try {
+        await originalClose();
+      } finally {
+        lease.releaseSync();
+      }
+    };
+
+    const previousOnClose = transport.onclose;
+    transport.onclose = () => {
+      lease.releaseSync();
+      previousOnClose?.();
+    };
+
+    return { server, repository, preflight, lease };
+  } catch (error) {
+    lease.releaseSync();
+    throw error;
+  }
 }
 
 function isDirectRun(): boolean {
@@ -307,9 +393,21 @@ function isDirectRun(): boolean {
 }
 
 if (isDirectRun()) {
-  startStdioMcpServer().catch((error: unknown) => {
-    const payload = formatPreflightError(error);
-    process.stderr.write(`${JSON.stringify(payload)}\n`);
-    process.exit(1);
-  });
+  startStdioMcpServer()
+    .then(({ server, lease }) => {
+      const shutdown = (signal: NodeJS.Signals) => {
+        void server.close().catch(() => undefined).finally(() => {
+          lease.releaseSync();
+          process.kill(process.pid, signal);
+        });
+      };
+      process.once('SIGTERM', () => shutdown('SIGTERM'));
+      process.once('SIGINT', () => shutdown('SIGINT'));
+      process.once('exit', lease.releaseSync);
+    })
+    .catch((error: unknown) => {
+      const payload = formatPreflightError(error);
+      process.stderr.write(`${JSON.stringify(payload)}\n`);
+      process.exit(1);
+    });
 }

@@ -1,9 +1,10 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { ProjectRepository } from '../repository.ts';
+import { READ_MAX_BYTES } from './read-contract.ts';
 
 const ProjectId = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/);
-export const MCP_OUTPUT_LIMITS = Object.freeze({ projects: 100, filesPerProject: 200, plansPerProject: 100 });
+export const MCP_OUTPUT_LIMITS = Object.freeze({ projects: 100, filesPerProject: 200, plansPerProject: 100, maxBytes: READ_MAX_BYTES });
 const BoundedId = z.string().min(1).max(128);
 const ShortText = z.string().min(1).max(256);
 const LongText = z.string().min(1).max(512);
@@ -17,6 +18,18 @@ const OverviewOutput = z.object({
   issuePlans: z.array(z.object({ planId: BoundedId, projectId: BoundedId, issueTitle: LongText, issueNumber: z.string().min(1).max(32), version: z.number().int().nonnegative(), status: z.enum(['proposed', 'approved', 'processing', 'structurally-validated', 'native-verified', 'failed']), targetPageBudget: z.number().int().nonnegative(), nativeLayoutVerified: z.boolean(), isSampleData: z.boolean() }).strict()),
   counts: z.object({ idmlReports: z.number(), articles: z.number(), compositions: z.number() }).strict(),
 }).strict();
+
+function serializeBoundedOutput(schema: z.ZodTypeAny, value: unknown, validationErrorText: string, byteLimitErrorText: string) {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) {
+    return { isError: true as const, content: [{ type: 'text' as const, text: validationErrorText }] };
+  }
+  const text = JSON.stringify(parsed.data);
+  if (Buffer.byteLength(text, 'utf8') > READ_MAX_BYTES) {
+    return { isError: true as const, content: [{ type: 'text' as const, text: byteLimitErrorText }] };
+  }
+  return { content: [{ type: 'text' as const, text }] };
+}
 
 /** Create a read-only MCP facade over the existing project repository. */
 export function createFolioWeaveMcpServer(repository: ProjectRepository): McpServer {
@@ -32,7 +45,12 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository): McpSer
     const projects = records.map(({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({
       projectId, name, publicationTitle, createdAt, isSampleData,
     }));
-    return { content: [{ type: 'text', text: JSON.stringify(ProjectListOutput.parse(projects)) }] };
+    return serializeBoundedOutput(
+      ProjectListOutput,
+      projects,
+      'Project list output failed validation',
+      'Project list result exceeds byte limit',
+    );
   });
 
   server.registerTool('get_project_overview', {
@@ -55,7 +73,12 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository): McpSer
       })),
       counts: { idmlReports: Object.keys(snapshot.idmlReports).length, articles: snapshot.articles.length, compositions: snapshot.issueCompositions.length },
     };
-    return { content: [{ type: 'text', text: JSON.stringify(OverviewOutput.parse(result)) }] };
+    return serializeBoundedOutput(
+      OverviewOutput,
+      result,
+      'Project overview output failed validation',
+      'Project overview result exceeds byte limit',
+    );
   });
   return server;
 }
