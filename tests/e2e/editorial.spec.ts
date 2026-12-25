@@ -480,12 +480,32 @@ test('keeps navigation, proof panes, filenames, and focus usable at required wid
   await expect(page.locator('#main-content')).toBeFocused();
 });
 
-test('announces upload errors and passes axe checks on empty and comparison states', async ({ page }) => {
-  const checkA11y = async () => {
+const ALL_WORKSPACE_SECTIONS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
+  { label: 'Kontrol Merkezi', pattern: /Kontrol Merkezi/ },
+  { label: 'Dergi Arşivi (IDML)', pattern: /Dergi Arşivi/ },
+  { label: "Tasarım DNA'sı", pattern: /Tasarım DNA'sı/ },
+  { label: 'İçerik Kütüphanesi (DOCX)', pattern: /İçerik Kütüphanesi/ },
+  { label: 'Sayı Planlayıcı', pattern: /Sayı Planlayıcı/ },
+  { label: 'Mizanpaj Çalışma Alanı', pattern: /Mizanpaj Çalışma Alanı/ },
+  { label: 'Kalite Kontrol', pattern: /Kalite Kontrol/ },
+  { label: 'Dışa Aktarım', pattern: /Dışa Aktarım/ },
+  { label: 'Ayarlar', pattern: /Ayarlar/ },
+];
+
+test('announces upload errors and passes axe checks across all 9 views in empty and populated states', async ({ page }) => {
+  test.setTimeout(90_000);
+  const checkA11y = async (contextLabel: string) => {
     await page.mouse.move(0, 0);
-    await page.waitForTimeout(200);
-    return new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
+    await page.waitForTimeout(150);
+    const results = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+      .analyze();
+    expect(
+      results.violations,
+      `${contextLabel} axe violations:\n${JSON.stringify(results.violations, null, 2)}`
+    ).toEqual([]);
   };
+
   await page.goto('/');
   await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
   await page.getByLabel('Proje Çalışma Adı *').fill('G2 A11y Empty Project');
@@ -493,20 +513,105 @@ test('announces upload errors and passes axe checks on empty and comparison stat
   await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
   await expect(page.getByRole('heading', { name: 'G2 A11y Empty Project' })).toBeVisible();
   await page.getByRole('button', { name: 'Kapat' }).click();
-  let results = await checkA11y();
-  expect(results.violations, JSON.stringify(results.violations, null, 2)).toEqual([]);
+
+  for (const section of ALL_WORKSPACE_SECTIONS) {
+    await openSection(page, section.pattern);
+    if (section.label === 'Kalite Kontrol') {
+      await expect(page.getByText('Henüz DOCX yazması içe aktarılmadı')).toBeVisible();
+      await expect(page.getByText(/Henüz gerçek IDML sayısı içe aktarılmadı/)).toBeVisible();
+      await expect(page.getByText('%100 (Sessiz silme yok)')).toHaveCount(0);
+      await expect(page.getByText('Tüm IDML paketleri hatasız doğrulandı.')).toHaveCount(0);
+    }
+    await checkA11y(`empty:${section.label}`);
+  }
 
   await openSyntheticProject(page);
-  await openSection(page, /Mizanpaj Çalışma Alanı/);
-  await page.getByRole('button', { name: 'Yan Yana Karşılaştır' }).click();
-  results = await checkA11y();
-  expect(results.violations, JSON.stringify(results.violations, null, 2)).toEqual([]);
-
-  await openSection(page, /Sayı Planlayıcı/);
-  results = await checkA11y();
-  expect(results.violations, JSON.stringify(results.violations, null, 2)).toEqual([]);
+  for (const section of ALL_WORKSPACE_SECTIONS) {
+    await openSection(page, section.pattern);
+    if (section.label === 'Mizanpaj Çalışma Alanı') {
+      await page.getByRole('button', { name: 'Yan Yana Karşılaştır' }).click();
+    }
+    await checkA11y(`populated:${section.label}`);
+  }
 
   await openSection(page, /Kontrol Merkezi/);
   await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({ name: 'synthetic-invalid.idml', mimeType: 'application/octet-stream', buffer: Buffer.from('synthetic invalid archive') });
   await expect(page.getByRole('alert')).toContainText('Dosya Reddedildi');
+});
+
+test('supports keyboard tab focus, visible focus ring, mobile sr-only clipping, and uploads on all 3 file inputs', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+  await page.getByLabel('Proje Çalışma Adı *').fill('G2 Keyboard Upload Project');
+  await page.getByLabel('Dergi / Yayın Adı *').fill('G2 Keyboard Press');
+  await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+  await expect(page.getByRole('heading', { name: 'G2 Keyboard Upload Project' })).toBeVisible();
+  await page.getByRole('button', { name: 'Kapat' }).click();
+
+  const tabToInput = async (labelPattern: RegExp) => {
+    const input = page.getByLabel(labelPattern);
+    await expect(input).toBeAttached();
+    await page.locator('#main-content').focus();
+    let reached = false;
+    for (let step = 0; step < 30; step += 1) {
+      await page.keyboard.press('Tab');
+      if (await input.evaluate((el) => document.activeElement === el)) {
+        reached = true;
+        break;
+      }
+    }
+    expect(reached, `Could not reach ${labelPattern} via Tab`).toBe(true);
+    await expect(input).toBeFocused();
+
+    const labelOutline = await input.evaluate((el) => {
+      const label = el.closest('label');
+      if (!label) return null;
+      const style = getComputedStyle(label);
+      return { outlineStyle: style.outlineStyle, outlineWidth: style.outlineWidth };
+    });
+    expect(labelOutline).not.toBeNull();
+    expect(labelOutline!.outlineStyle).not.toBe('none');
+    expect(parseFloat(labelOutline!.outlineWidth)).toBeGreaterThan(0);
+
+    return input;
+  };
+
+  // 1. Control Center upload input
+  await openSection(page, /Kontrol Merkezi/);
+  const controlInput = await tabToInput(/Gerçek Dosya Yükle/);
+  await page.setViewportSize({ width: 375, height: 900 });
+  const mobileBox = await controlInput.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    return { width: rect.width, height: rect.height };
+  });
+  expect(mobileBox.width).toBeLessThanOrEqual(1);
+  expect(mobileBox.height).toBeLessThanOrEqual(1);
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  await controlInput.setInputFiles({
+    name: 'kb-control-layout.idml',
+    mimeType: 'application/octet-stream',
+    buffer: await buildSyntheticIdmlBuffer('threaded-story'),
+  });
+  await expect(page.getByRole('status')).toContainText('kb-control-layout.idml');
+
+  // 2. Magazine Archive upload input
+  await openSection(page, /Dergi Arşivi/);
+  const archiveInput = await tabToInput(/IDML veya Kaynak PDF Yükle/);
+  await archiveInput.setInputFiles({
+    name: 'kb-archive-layout.idml',
+    mimeType: 'application/octet-stream',
+    buffer: await buildSyntheticIdmlBuffer('threaded-story'),
+  });
+  await expect(page.getByRole('status')).toContainText('kb-archive-layout.idml');
+
+  // 3. Manuscript Library upload input
+  await openSection(page, /İçerik Kütüphanesi/);
+  const docxInput = await tabToInput(/DOCX Yazması Yükle/);
+  await docxInput.setInputFiles({
+    name: 'kb-manuscript.docx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    buffer: await buildSyntheticDocxBuffer('plain-article'),
+  });
+  await expect(page.getByRole('status')).toContainText('kb-manuscript.docx');
 });

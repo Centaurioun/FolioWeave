@@ -110,13 +110,17 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3 shrink-0">
-          <label className="cursor-pointer inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-[#9A3412] hover:bg-[#7C2D12] rounded-md transition-colors whitespace-nowrap shrink-0">
+          <label
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-[#9A3412] rounded-md transition-colors whitespace-nowrap shrink-0 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-[#9A3412] ${
+              isBusy ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer hover:bg-[#7C2D12]'
+            }`}
+          >
             <Upload className="w-3.5 h-3.5" />
             <span>IDML veya Kaynak PDF Yükle</span>
             <input
               type="file"
               accept=".idml,.pdf,.indd,.zip"
-              className="hidden"
+              className="sr-only"
               disabled={isBusy}
               onChange={(e) => {
                 const file = e.target.files?.[0];

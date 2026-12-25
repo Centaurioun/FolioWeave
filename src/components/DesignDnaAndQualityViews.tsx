@@ -287,13 +287,19 @@ export const QualityControlView: React.FC<{
         </div>
         <div>
           <span className="text-[#625C56] block">DOCX Metin Hesap Verebilirliği</span>
-          <span className="text-base font-mono tabular-nums font-semibold text-[#137A3B]">
-            %100 (Sessiz silme yok)
-          </span>
+          {articles.length === 0 ? (
+            <span className="text-base font-mono tabular-nums font-semibold text-[#57534E]">
+              Henüz DOCX yazması içe aktarılmadı
+            </span>
+          ) : (
+            <span className="text-base font-mono tabular-nums font-semibold text-[#137A3B]">
+              %100 (Sessiz silme yok)
+            </span>
+          )}
         </div>
         <div>
           <span className="text-[#625C56] block">DOCX İnceleme Uyarıları</span>
-          <span className="text-base font-mono tabular-nums font-semibold text-[#D97706]">
+          <span className="text-base font-mono tabular-nums font-semibold text-[#92400E]">
             {totalDocxWarnings} uyarı
           </span>
         </div>
@@ -310,7 +316,11 @@ export const QualityControlView: React.FC<{
         <h2 className="text-base font-semibold text-[#1C1917]">
           1. IDML Yapısal ve Referans Bulguları ({allFindings.length})
         </h2>
-        {allFindings.length === 0 ? (
+        {reportList.length === 0 ? (
+          <p className="text-xs text-[#57534E]">
+            Henüz gerçek IDML sayısı içe aktarılmadı; doğrulama için Dergi Arşivi bölümünden bir IDML paketi yükleyin.
+          </p>
+        ) : allFindings.length === 0 ? (
           <p className="text-xs text-[#137A3B] flex items-center gap-1.5">
             <CheckCircle2 className="w-4 h-4" />
             Tüm IDML paketleri hatasız doğrulandı.
@@ -371,7 +381,7 @@ export const QualityControlView: React.FC<{
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#137A3B]">
                     {a.lossAccounting.preservedBlocks}
                   </td>
-                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#D97706]">
+                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#92400E]">
                     {a.lossAccounting.reviewRequiredBlocks}
                   </td>
                 </tr>
