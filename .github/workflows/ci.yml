@@ -43,4 +43,16 @@ jobs:
         run: bun run build
 
       - name: Run editorial browser regression suite
+        id: e2e
         run: bun run e2e
+
+      - name: Upload Playwright failure artifacts
+        if: failure() && steps.e2e.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: playwright-failure-artifacts
+          path: |
+            test-results/
+            playwright-report/
+          retention-days: 7
+          if-no-files-found: ignore

@@ -1,7 +1,7 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createServer as createViteServer } from 'vite';
+import express from 'express';
 import { createAppServer } from '../../server.ts';
 import { LocalApprovalStore } from '../../src/server/approval-store.ts';
 import { ProjectRepository } from '../../src/server/repository.ts';
@@ -14,8 +14,17 @@ import {
 const dataRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-g2-e2e-'));
 const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
 const port = Number(process.env.E2E_PORT);
+const useViteDev = process.env.E2E_USE_VITE_DEV === '1';
 
 async function start() {
+  const distPath = path.resolve(process.cwd(), 'dist');
+  const distIndexPath = path.join(distPath, 'index.html');
+  if (!useViteDev && !existsSync(distIndexPath)) {
+    throw new Error(
+      `Production frontend build not found at ${distIndexPath}. Run "bun run build" before "bun run e2e", or set E2E_USE_VITE_DEV=1 for local Vite dev debugging.`,
+    );
+  }
+
   const app = await createAppServer({
     projectRepository: repository,
     dataRoot,
@@ -42,13 +51,29 @@ async function start() {
   });
   await repository.ingestBuffer(legacyProject.projectId, 'G2-synthetic-legacy-layout.idml', await buildSyntheticIdmlBuffer('nested-groups-and-master'), false);
 
-  const vite = await createViteServer({ server: { middlewareMode: true, hmr: false }, appType: 'spa' });
-  app.use(vite.middlewares);
+  let closeFrontend: (() => Promise<void>) | undefined;
+  if (useViteDev) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({ server: { middlewareMode: true, hmr: false }, appType: 'spa' });
+    app.use(vite.middlewares);
+    closeFrontend = () => vite.close();
+  } else {
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(distIndexPath);
+    });
+  }
+
   const listener = app.listen(port, '127.0.0.1');
 
   const shutdown = () => {
     listener.close(() => {
-      void vite.close().finally(() => rmSync(dataRoot, { recursive: true, force: true }));
+      const cleanup = () => rmSync(dataRoot, { recursive: true, force: true });
+      if (closeFrontend) {
+        void closeFrontend().finally(cleanup);
+      } else {
+        cleanup();
+      }
     });
   };
   process.once('SIGTERM', shutdown);
