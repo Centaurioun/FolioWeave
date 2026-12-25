@@ -510,3 +510,92 @@ test('announces upload errors and passes axe checks on empty and comparison stat
   await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({ name: 'synthetic-invalid.idml', mimeType: 'application/octet-stream', buffer: Buffer.from('synthetic invalid archive') });
   await expect(page.getByRole('alert')).toContainText('Dosya Reddedildi');
 });
+
+test('removes unsaved sections, allows undoing draft sectionId, discards dirty drafts, and previews optimization read-only', async ({ page }) => {
+  const projectName = `[Planner Deadlock & Preview E2E] ${Date.now()}`;
+  await createSectionConstraintProject(page, projectName);
+  await page.getByRole('button', { name: 'Plana Ekle' }).click();
+
+  // Save initial article in plan so we have a clean persisted baseline
+  const projectsResponse = await page.request.get('/api/projects');
+  const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
+  const project = projects.find((candidate) => candidate.name === projectName);
+  expect(project).toBeTruthy();
+  const initialSnapshot = await (await page.request.get(`/api/projects/${project!.projectId}`)).json();
+  const plan = initialSnapshot.issuePlans[0];
+  expect(plan).toBeTruthy();
+
+  const initialSave = page.waitForResponse((response) => response.url().endsWith(`/api/issue-plans/${plan.planId}`) && response.request().method() === 'PATCH');
+  await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
+  expect((await initialSave).status()).toBe(200);
+  await expect(page.getByRole('button', { name: 'Taslağı bırak' })).toHaveCount(0);
+
+  // 1. Add an unsaved section -> Save disables while empty; remove button restores savable draft
+  await page.getByRole('button', { name: 'Bölüm kısıtı ekle' }).click();
+  await expect(page.getByRole('button', { name: /Doğrula ve Kaydet/ })).toBeDisabled();
+  const removeDraftBtn = page.getByRole('button', { name: /taslak bölümünü kaldır/i });
+  await expect(removeDraftBtn).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Taslağı bırak' })).toBeVisible();
+
+  // Assign article to draft section -> select MUST stay enabled before saving
+  const membership = page.getByLabel('Bölüm kimliği sıra 1');
+  const draftSectionId = await membership.locator('option').nth(1).getAttribute('value');
+  expect(draftSectionId).toBeTruthy();
+  await membership.selectOption(draftSectionId!);
+  await expect(membership).toBeEnabled();
+  // Undo misclick by selecting back to unassigned
+  await membership.selectOption('');
+  await expect(membership).toHaveValue('');
+  // Re-assign, then remove draft section -> article sectionId is cleared and Save is re-enabled
+  await membership.selectOption(draftSectionId!);
+  await removeDraftBtn.click();
+  await expect(page.getByRole('button', { name: /Doğrula ve Kaydet/ })).toBeEnabled();
+
+  // 2. Add a draft section, set verso parity, and run read-only Optimizer Preview
+  await page.getByRole('button', { name: 'Bölüm kısıtı ekle' }).click();
+  const membership2 = page.getByLabel('Bölüm kimliği sıra 1');
+  const draftSectionId2 = await membership2.locator('option').nth(1).getAttribute('value');
+  await membership2.selectOption(draftSectionId2!);
+  await page.getByLabel('Başlangıç yüzü').selectOption('verso');
+  await page.getByLabel('Hedef Forma / Sayfa Bütçesi').fill('1');
+
+  const beforePreviewPlan = (await (await page.request.get(`/api/issue-plans/${plan.planId}`)).json()).plan;
+  const previewResponsePromise = page.waitForResponse(
+    (response) => response.url().endsWith(`/api/projects/${project!.projectId}/issue-plans/optimize-preview`) && response.request().method() === 'POST'
+  );
+  await page.getByRole('button', { name: 'Optimizasyon Önizle' }).click();
+  const previewResponse = await previewResponsePromise;
+  expect(previewResponse.status()).toBe(200);
+
+  const previewRegion = page.locator('[aria-labelledby="optimizer-preview-heading"]');
+  await expect(previewRegion).toBeVisible();
+  await expect(previewRegion).toContainText('heuristic-unmeasured');
+  await expect(previewRegion).toContainText('nativeLayoutVerified: false');
+  await expect(previewRegion).toContainText('1 sayfa');
+  await expect(previewRegion).toContainText('OVERSUBSCRIBED_PAGE_BUDGET');
+
+  // Verify accessibility of the optimizer preview panel
+  const previewAudit = await new AxeBuilder({ page }).include('[aria-labelledby="optimizer-preview-heading"]').analyze();
+  expect(previewAudit.violations, JSON.stringify(previewAudit.violations, null, 2)).toEqual([]);
+
+  // Stored plan version must NOT change after read-only preview
+  const afterPreviewPlan = (await (await page.request.get(`/api/issue-plans/${plan.planId}`)).json()).plan;
+  expect(afterPreviewPlan.version).toBe(beforePreviewPlan.version);
+
+  // 3. Discard dirty draft via always-visible "Taslağı bırak" and verify navigation + project switching unblock
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  await expect(page.getByRole('status').filter({ hasText: 'Kaydedilmemiş sayı planı taslağı' })).toBeVisible();
+  await page.getByRole('button', { name: 'Taslağı bırak' }).click();
+  await expect(page.getByRole('button', { name: 'Taslağı bırak' })).toHaveCount(0);
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  await expect(page.getByRole('heading', { name: /Yapısal Forma Şeması/ })).toBeVisible();
+
+  await openSection(page, /Sayı Planlayıcı/);
+  await page.getByLabel('Sayı Başlığı').fill('Bırakılacak taslak başlığı');
+  await expect(page.getByRole('button', { name: 'Taslağı bırak' })).toBeVisible();
+  await page.getByRole('button', { name: 'Taslağı bırak' }).click();
+  await expect(page.getByRole('button', { name: 'Taslağı bırak' })).toHaveCount(0);
+  await page.getByLabel(projectSelect).selectOption({ label: syntheticProject });
+  await expect(page.getByLabel(projectSelect)).toHaveValue(/proj-/);
+});
+

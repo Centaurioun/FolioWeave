@@ -7,7 +7,9 @@ import {
   Download,
   Lock,
   Plus,
+  RotateCcw,
   Save,
+  SlidersHorizontal,
   Trash2,
   Unlock,
 } from 'lucide-react';
@@ -24,6 +26,10 @@ import {
   UNASSIGNED_ARCHETYPE_ID,
 } from '../../packages/issue-planner/src/index.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+import type {
+  IssuePlanOptimizePreviewRequest,
+  IssuePlanOptimizePreviewResponse,
+} from '../lib/api.ts';
 
 interface IssuePlannerViewProps {
   plan: VersionedIssuePlan | null;
@@ -42,6 +48,9 @@ interface IssuePlannerViewProps {
       sectionConstraints?: IssueSectionConstraint[];
     }
   ) => Promise<{ warnings: string[]; plan?: VersionedIssuePlan }>;
+  onPreviewOptimization?: (
+    payload: IssuePlanOptimizePreviewRequest
+  ) => Promise<IssuePlanOptimizePreviewResponse>;
   onUnsavedChangesChange?: (hasUnsavedChanges: boolean) => void;
   isBusy: boolean;
   onOpenLayoutSelection?: (selection: DesignerWorkspaceSelection) => void;
@@ -53,6 +62,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   archetypes,
   idmlReports,
   onSavePlan,
+  onPreviewOptimization,
   onUnsavedChangesChange,
   isBusy,
   onOpenLayoutSelection,
@@ -69,7 +79,30 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   const [planWarnings, setPlanWarnings] = useState<string[]>([]);
   const [externalPlanChanged, setExternalPlanChanged] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [previewResult, setPreviewResult] = useState<IssuePlanOptimizePreviewResponse | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [isPreviewing, setIsPreviewing] = useState(false);
+  const [previewDraftSignature, setPreviewDraftSignature] = useState<string | null>(null);
   const baselineRef = useRef<VersionedIssuePlan | null>(plan);
+
+  const persistedSectionIds = new Set(
+    (baselineRef.current?.sectionConstraints ?? []).map((section) => section.sectionId)
+  );
+  const persistedArticleSectionIds = new Map(
+    (baselineRef.current?.articles ?? [])
+      .filter((article) => Boolean(article.sectionId))
+      .map((article) => [article.articleId, article.sectionId!])
+  );
+  const currentDraftSignature = JSON.stringify({
+    issueTitle,
+    issueNumber,
+    targetPageBudget,
+    items,
+    sectionConstraints,
+  });
+  const isPreviewStale = Boolean(
+    previewResult && previewDraftSignature !== null && previewDraftSignature !== currentDraftSignature
+  );
 
   const hasUnsavedPlanChanges = Boolean(baselineRef.current && (
     issueTitle !== baselineRef.current.issueTitle ||
@@ -101,6 +134,9 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     baselineRef.current = plan;
     setExternalPlanChanged(false);
     setSaveError(null);
+    setPreviewResult(null);
+    setPreviewError(null);
+    setPreviewDraftSignature(null);
   }, [plan, isSaving, hasUnsavedPlanChanges]);
 
   const articleById = useMemo(() => {
@@ -184,6 +220,18 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     }]);
   };
 
+  const handleRemoveDraftSection = (sectionId: string) => {
+    if (isBusy || isSaving || persistedSectionIds.has(sectionId)) return;
+    const nextConstraints = sectionConstraints.filter((section) => section.sectionId !== sectionId);
+    setSectionConstraints(nextConstraints);
+    setItems((previous) => previous.map((item) =>
+      item.sectionId === sectionId ? { ...item, sectionId: undefined } : item
+    ));
+    if (nextConstraints.length === 0 && baselineRef.current?.sectionConstraints === undefined) {
+      setSectionConstraintsTouched(false);
+    }
+  };
+
   const updateSection = (sectionId: string, update: Partial<IssueSectionConstraint>) => {
     setSectionConstraintsTouched(true);
     setSectionConstraints((previous) => previous.map((section) =>
@@ -208,8 +256,10 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   };
 
   const handleArticleSectionChange = (index: number, sectionId: string) => {
+    const currentItem = items[index];
+    if (persistedArticleSectionIds.has(currentItem.articleId)) return;
     const destination = sectionConstraints.find((section) => section.sectionId === sectionId);
-    const currentId = items[index].sectionId;
+    const currentId = currentItem.sectionId;
     const current = sectionConstraints.find((section) => section.sectionId === currentId);
     if (current?.locked || destination?.locked) return;
     setSectionConstraintsTouched(true);
@@ -370,6 +420,32 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     }
   };
 
+  const handlePreviewOptimization = async () => {
+    if (!plan || !onPreviewOptimization) return;
+    setPreviewError(null);
+    setIsPreviewing(true);
+    try {
+      const signature = currentDraftSignature;
+      const result = await onPreviewOptimization({
+        planId: plan.planId,
+        expectedVersion: plan.version,
+        issueTitle: issueTitle || plan.issueTitle,
+        issueNumber: issueNumber || plan.issueNumber,
+        targetPageBudget,
+        articles: items,
+        ...(sectionConstraints.length > 0 ? { sectionConstraints } : {}),
+      });
+      setPreviewResult(result);
+      setPreviewDraftSignature(signature);
+    } catch (err) {
+      setPreviewError((err as Error).message);
+      setPreviewResult(null);
+      setPreviewDraftSignature(null);
+    } finally {
+      setIsPreviewing(false);
+    }
+  };
+
   const reloadCurrentPlan = () => {
     if (!plan) return;
     setIssueTitle(plan.issueTitle);
@@ -381,6 +457,10 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     baselineRef.current = plan;
     setExternalPlanChanged(false);
     setSaveError(null);
+    setSaveMessage(null);
+    setPreviewResult(null);
+    setPreviewError(null);
+    setPreviewDraftSignature(null);
   };
 
   if (!plan) {
@@ -408,6 +488,30 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3 shrink-0">
+          {hasUnsavedPlanChanges && (
+            <button
+              type="button"
+              disabled={isBusy || isSaving}
+              onClick={reloadCurrentPlan}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#7C2D12] border border-[#D97706] bg-[#FFFBEB] hover:bg-[#FEF3C7] rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Taslağı bırak</span>
+            </button>
+          )}
+
+          {onPreviewOptimization && (
+            <button
+              type="button"
+              disabled={isBusy || isSaving || isPreviewing || items.length === 0}
+              onClick={() => void handlePreviewOptimization()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1C1917] border border-[#D6CEBE] bg-[#FBF9F5] hover:bg-[#F3EFE6] rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>{isPreviewing ? 'Önizleniyor…' : 'Optimizasyon Önizle'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setShowJsonModal((v) => !v)}
@@ -485,14 +589,30 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
           <p className="rounded border border-dashed border-[#D6CEBE] p-3 text-xs text-[#625C56]">Bu plan için kalıcı bölüm kısıtı yok. Var olan bölüm etiketleri eski planlardan gelir; kısıt eklemeden bölüm kimliği veya kilit varsayılmaz.</p>
         ) : (
           <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-            {sectionConstraints.slice().sort((a, b) => (a.orderIndex ?? 0) - (b.orderIndex ?? 0)).map((section) => (
+            {sectionConstraints.slice().sort((a, b) => (a.orderIndex ?? 0) - (b.orderIndex ?? 0)).map((section) => {
+              const isPersistedSection = persistedSectionIds.has(section.sectionId);
+              return (
               <fieldset key={section.sectionId} className="min-w-0 rounded border border-[#E7E2D8] bg-[#FBF9F5] p-3" aria-label={`${section.sectionLabel} bölüm kısıtları`}>
-                <div className="mb-3 flex items-center justify-between gap-3">
-                  <legend className="max-w-[70%] truncate text-xs font-semibold text-[#1C1917]">{section.sectionLabel}</legend>
-                  <label className="inline-flex items-center gap-2 text-xs font-medium text-[#57534E]">
-                    <input type="checkbox" checked={section.locked ?? false} onChange={(event) => updateSection(section.sectionId, { locked: event.target.checked })} aria-label={`${section.sectionLabel} bölümünü kilitle`} className="accent-[#9A3412] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]" />
-                    Bölümü kilitle
-                  </label>
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <legend className="max-w-[60%] truncate text-xs font-semibold text-[#1C1917]">{section.sectionLabel}</legend>
+                  <div className="flex items-center gap-2">
+                    {!isPersistedSection && (
+                      <button
+                        type="button"
+                        disabled={isBusy || isSaving}
+                        onClick={() => handleRemoveDraftSection(section.sectionId)}
+                        aria-label={`${section.sectionLabel} taslak bölümünü kaldır`}
+                        className="inline-flex items-center gap-1 rounded border border-[#FCA5A5] bg-white px-2 py-1 text-[11px] font-medium text-[#B91C1C] hover:bg-[#FEE2E2] disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Taslak bölümü kaldır</span>
+                      </button>
+                    )}
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-[#57534E]">
+                      <input type="checkbox" checked={section.locked ?? false} onChange={(event) => updateSection(section.sectionId, { locked: event.target.checked })} aria-label={`${section.sectionLabel} bölümünü kilitle`} className="accent-[#9A3412] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]" />
+                      Bölümü kilitle
+                    </label>
+                  </div>
                 </div>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <label className="text-[11px] font-medium text-[#57534E]">Bölüm adı
@@ -529,7 +649,8 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                 </div>
                 <p className="mt-2 break-all text-[10px] font-mono text-[#78716C]">Sabit bölüm kimliği: {section.sectionId}</p>
               </fieldset>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
@@ -585,6 +706,157 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
           </span>
         </div>
       </div>
+
+      {/* Read-Only Optimizer Preview Panel */}
+      {(previewError || previewResult) && (
+        <section
+          aria-labelledby="optimizer-preview-heading"
+          className="space-y-4 rounded-md border border-[#D6CEBE] bg-white p-4"
+        >
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between border-b border-[#E7E2D8] pb-3">
+            <div>
+              <h2 id="optimizer-preview-heading" className="text-sm font-semibold text-[#1C1917]">
+                Salt Okunur Optimizasyon ve Bütçe Önizlemesi
+              </h2>
+              <p className="mt-1 text-xs text-[#57534E]">
+                Bu önizleme kayıtlı planı veya sürümü değiştirmez. Tüm sayfa tahminleri{' '}
+                <code className="font-mono text-[11px]">heuristic-unmeasured</code> sınıfındadır ve{' '}
+                <code className="font-mono text-[11px]">nativeLayoutVerified: false</code> taşır.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono shrink-0">
+              <span className="rounded bg-[#F3EFE6] px-2 py-1 text-[#57534E]">
+                heuristic-unmeasured
+              </span>
+              <span className="rounded bg-[#FEF3C7] px-2 py-1 text-[#92400E]">
+                nativeLayoutVerified: false
+              </span>
+            </div>
+          </div>
+
+          {previewError && (
+            <div role="alert" className="p-3 rounded border border-[#DC2626] bg-[#FEF2F2] text-xs text-[#991B1B] flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>Önizleme Hatası: {previewError}</span>
+            </div>
+          )}
+
+          {previewResult && (
+            <div className="space-y-4">
+              {isPreviewStale && (
+                <div role="status" className="p-2.5 rounded border border-[#D97706] bg-[#FFFBEB] text-xs text-[#92400E]">
+                  Son önizlemeden bu yana taslak değiştirildi; güncel sonuç için önizlemeyi yeniden çalıştırın.
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                <div className="rounded border border-[#E7E2D8] bg-[#FBF9F5] p-3">
+                  <div className="text-[11px] text-[#625C56]">Tahmini Sayfa Aralığı</div>
+                  <div className="mt-1 font-mono font-semibold text-[#1C1917] tabular-nums">
+                    {previewResult.budgetReport.totalMinPages} – {previewResult.budgetReport.totalMaxPages} s. / {previewResult.budgetReport.targetPageBudget} s.
+                  </div>
+                  <div className="mt-0.5 text-[10px] font-mono text-[#625C56]">
+                    {previewResult.evidenceClassification}
+                  </div>
+                </div>
+                <div className="rounded border border-[#E7E2D8] bg-[#FBF9F5] p-3">
+                  <div className="text-[11px] text-[#625C56]">Parite Boşluğu (Padding)</div>
+                  <div className="mt-1 font-mono font-semibold text-[#1C1917] tabular-nums">
+                    {previewResult.budgetReport.totalParityPaddingPages} sayfa
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-[#625C56]">
+                    Recto/verso ve sabit başlangıç farkları
+                  </div>
+                </div>
+                <div className="rounded border border-[#E7E2D8] bg-[#FBF9F5] p-3">
+                  <div className="text-[11px] text-[#625C56]">Kalan Sayfa Bütçesi</div>
+                  <div className="mt-1 font-mono font-semibold text-[#1C1917] tabular-nums">
+                    {previewResult.budgetReport.remainingMinBudgetPages} (min) / {previewResult.budgetReport.remainingMaxBudgetPages} (maks)
+                  </div>
+                  <div className="mt-0.5 text-[10px] font-mono text-[#625C56]">
+                    nativeLayoutVerified: {String(previewResult.nativeLayoutVerified)}
+                  </div>
+                </div>
+                <div className="rounded border border-[#E7E2D8] bg-[#FBF9F5] p-3">
+                  <div className="text-[11px] text-[#625C56]">Kısıt ve Bütçe Durumu</div>
+                  <div className={`mt-1 font-semibold ${previewResult.budgetReport.feasible ? 'text-[#137A3B]' : 'text-[#B91C1C]'}`}>
+                    {previewResult.budgetReport.feasible ? 'Uygun (Sezgisel)' : 'Çakışma / Aşım Tespit Edildi'}
+                  </div>
+                  <div className="mt-0.5 text-[10px] font-mono text-[#625C56]">
+                    {previewResult.budgetReport.diagnostics.length} tanılama · Sürüm v{previewResult.planVersion ?? plan.version} (değişmedi)
+                  </div>
+                </div>
+              </div>
+
+              {previewResult.budgetReport.diagnostics.length > 0 && (
+                <div className="space-y-1.5">
+                  <h3 className="text-xs font-semibold text-[#1C1917]">Kısıt ve Bütçe Tanılamaları</h3>
+                  <ul className="space-y-1.5 text-xs">
+                    {previewResult.budgetReport.diagnostics.map((diag, idx) => (
+                      <li
+                        key={`${diag.code}-${idx}`}
+                        className={`rounded border p-2.5 ${
+                          diag.severity === 'error'
+                            ? 'border-[#FCA5A5] bg-[#FEF2F2] text-[#991B1B]'
+                            : 'border-[#FCD34D] bg-[#FFFBEB] text-[#92400E]'
+                        }`}
+                      >
+                        <span className="font-mono font-semibold">[{diag.code}]</span> {diag.message}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {previewResult.budgetReport.warnings.length > 0 && (
+                <div className="rounded border border-[#E7E2D8] bg-[#FBF9F5] p-3 text-xs text-[#57534E]">
+                  <div className="font-semibold text-[#1C1917] mb-1">Önizleme Uyarıları</div>
+                  <ul className="list-disc list-inside space-y-0.5">
+                    {previewResult.budgetReport.warnings.map((warning, idx) => (
+                      <li key={idx}>{warning}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              <div className="overflow-x-auto border border-[#E7E2D8] rounded">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-[#E7E2D8] bg-[#FBF9F5] text-[#57534E]">
+                      <th className="py-2 px-3 font-semibold">Sıra</th>
+                      <th className="py-2 px-3 font-semibold">Bölüm</th>
+                      <th className="py-2 px-3 font-semibold">Makale</th>
+                      <th className="py-2 px-3 font-semibold text-right">Tahmini Sayfa (Min–Maks)</th>
+                      <th className="py-2 px-3 font-semibold text-right">Parite Boşluğu</th>
+                      <th className="py-2 px-3 font-semibold text-right">Kanıt Sınıfı</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E7E2D8] bg-white">
+                    {previewResult.placements.map((placement) => (
+                      <tr key={placement.articleId}>
+                        <td className="py-2 px-3 font-mono tabular-nums font-semibold">#{placement.position}</td>
+                        <td className="py-2 px-3 text-[#57534E]">{placement.sectionLabel}</td>
+                        <td className="py-2 px-3 font-medium text-[#1C1917]">
+                          {articleById.get(placement.articleId)?.title ?? placement.articleId}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">
+                          s.{placement.startPageMin}–{placement.endPageMin} / s.{placement.startPageMax}–{placement.endPageMax}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">
+                          +{placement.parityPaddingBeforeMin} s.
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono text-[11px] text-[#625C56]">
+                          {placement.estimatedPages.source}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* JSON Schema Preview Drawer */}
       {showJsonModal && (
@@ -643,6 +915,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                   const currentIdml = item.targetIssueFileId
                     ? idmlReports[item.targetIssueFileId]
                     : idmlReportList[0];
+                  const hasPersistedSectionId = persistedArticleSectionIds.has(item.articleId);
 
                   return (
                     <tr key={item.articleId} className="hover:bg-[#FBF9F5]">
@@ -663,8 +936,8 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                           <label className="mb-1 block text-[10px] text-[#625C56]">Kalıcı bölüm kimliği
                             <select
                               value={item.sectionId ?? ''}
-                              disabled={item.locked || Boolean(item.sectionId) || Boolean(sectionConstraints.find((section) => section.sectionId === item.sectionId)?.locked) || isBusy || isSaving}
-                              title={item.sectionId ? 'Kaydedilmiş üyeliği değiştirmek için ayrı bir bölüm geçişi incelemesi gerekir.' : undefined}
+                              disabled={item.locked || hasPersistedSectionId || Boolean(sectionConstraints.find((section) => section.sectionId === item.sectionId)?.locked) || isBusy || isSaving}
+                              title={hasPersistedSectionId ? 'Kaydedilmiş üyeliği değiştirmek için ayrı bir bölüm geçişi incelemesi gerekir.' : undefined}
                               aria-label={`Bölüm kimliği sıra ${item.position}`}
                               onChange={(event) => handleArticleSectionChange(idx, event.target.value)}
                               className="mt-1 w-full rounded border border-[#D6CEBE] bg-white px-2 py-1 text-[11px] text-[#1C1917] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412] disabled:opacity-60"

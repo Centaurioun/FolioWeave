@@ -1,5 +1,7 @@
 import {
   AIArticleProposal,
+  AlternativeIssuePlanProposal,
+  BudgetValidationAndOptimizationReport,
   DesignProfile,
   EditOperation,
   IdmlInspectionReport,
@@ -9,6 +11,8 @@ import {
   IssueCompositionRecordV2,
   IssueCompositionRequest,
   LayoutArchetype,
+  PlannedArticlePlacement,
+  PlannedSectionSummary,
   ProjectRecord,
   StoryContinuationPlanningResult,
   StoryFlowAnalysis,
@@ -82,6 +86,28 @@ export interface ValidateEditOperationResponse {
   nativeMutationEnabled?: boolean;
   message?: string;
   error?: string;
+}
+
+export interface IssuePlanOptimizePreviewRequest {
+  planId?: string;
+  expectedVersion?: number;
+  issueTitle?: string;
+  issueNumber?: string;
+  targetPageBudget: number;
+  articles: IssuePlanArticleItem[];
+  sectionConstraints?: IssueSectionConstraint[];
+}
+
+export interface IssuePlanOptimizePreviewResponse {
+  readOnlyPreview: true;
+  evidenceClassification: 'heuristic-unmeasured';
+  nativeLayoutVerified: false;
+  humanApprovalRequired: true;
+  planVersion: number | null;
+  placements: PlannedArticlePlacement[];
+  sections: PlannedSectionSummary[];
+  budgetReport: BudgetValidationAndOptimizationReport;
+  candidatePlans: AlternativeIssuePlanProposal[];
 }
 
 export interface StoryFlowAnalysisResponse {
@@ -237,6 +263,17 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }).then((r) => handleJson<{ plan: VersionedIssuePlan; warnings: string[] }>(r));
+  },
+
+  previewIssuePlanOptimization(
+    projectId: string,
+    payload: IssuePlanOptimizePreviewRequest
+  ): Promise<IssuePlanOptimizePreviewResponse> {
+    return fetch(`/api/projects/${encodeURIComponent(projectId)}/issue-plans/optimize-preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<IssuePlanOptimizePreviewResponse>(r));
   },
 
   validateEditOperation(payload: {

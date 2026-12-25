@@ -7,7 +7,12 @@ import type {
   ProjectRecord,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
-import { api, type HealthResponse, type WorkspaceSnapshot } from '../lib/api.ts';
+import {
+  api,
+  type HealthResponse,
+  type IssuePlanOptimizePreviewRequest,
+  type WorkspaceSnapshot,
+} from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
 
 export type NavSectionId =
@@ -522,6 +527,10 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     return { warnings: res.warnings, plan: res.plan };
   };
 
+  const handlePreviewIssuePlanOptimization = async (
+    payload: IssuePlanOptimizePreviewRequest
+  ) => apiClient.previewIssuePlanOptimization(selectedProjectId, payload);
+
   const handleComposeIssue = async (input: IssueCompositionRequest) => {
     if (!snapshot || snapshot.project.isSampleData) {
       throw new Error('Gerçek bir yayın projesi seçilmelidir; örnek proje salt okunurdur.');
@@ -682,6 +691,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     handleLoadFixture,
     handleCreateProject,
     handleSaveIssuePlan,
+    handlePreviewIssuePlanOptimization,
     handleComposeIssue,
     handleValidateOperation,
     openDesignerSelection,

@@ -80,6 +80,10 @@ import { composeIdmlStories } from './packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants, AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE } from './src/server/ai-consent.ts';
 import { StoryFlowReviewService, StoryFlowServiceError } from './src/server/story-flow-service.ts';
+import {
+  IssuePlanOptimizePreviewError,
+  previewIssuePlanOptimization,
+} from './src/server/issue-plan-optimizer-preview.ts';
 import { openExecutionAuthority } from './src/server/execution-authority-store.ts';
 import { registerExecutionAuthorityRoutes } from './src/server/execution-authority-routes.ts';
 import { ExecutionCoordinator } from './src/server/execution-coordinator.ts';
@@ -1147,6 +1151,30 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const msg = (err as Error).message;
       const status = msg.includes('SURUM_CAKISMASI') ? 409 : 422;
       return res.status(status).json({ error: msg });
+    }
+  });
+
+  // 12b. POST /api/projects/:id/issue-plans/optimize-preview (read-only dry-run schedule & budget preview)
+  app.post('/api/projects/:id/issue-plans/optimize-preview', async (req, res) => {
+    if (!isSafeLocalMutationRequest(req)) {
+      return res.status(403).json({ error: 'ISSUE_PLAN_PREVIEW_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const result = await previewIssuePlanOptimization(repository, req.params.id, req.body);
+      return res.json(result);
+    } catch (error) {
+      if (error instanceof IssuePlanOptimizePreviewError) {
+        return res.status(error.status).json({
+          error: error.code,
+          message: error.message,
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        });
+      }
+      return res.status(422).json({
+        error: 'OPTIMIZE_PREVIEW_FAILED',
+        message: (error as Error).message || 'Optimizasyon önizlemesi hesaplanamadı.',
+      });
     }
   });
 
