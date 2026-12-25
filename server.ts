@@ -88,6 +88,7 @@ import { materializeExecutionInput } from './src/server/execution-input-material
 import { createExecutionDispatchFence } from './src/server/execution-dispatch-fence.ts';
 import { createCoordinatedRecoveryReceipts } from './src/server/coordinated-recovery-verifier.ts';
 import { validateOverflowLayoutBinding } from './packages/idml-core/src/composer/multi-frame.ts';
+import { validateDesignDnaConstraintBundle } from './packages/design-dna/src/planning-compat.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -800,6 +801,36 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
     }
     return res.json(snap);
+  });
+
+  // 4b. GET /api/projects/:projectId/design-dna/bundle (Read-only validated DesignDnaConstraintBundle export)
+  app.get('/api/projects/:projectId/design-dna/bundle', (req, res) => {
+    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
+    if (!snap) {
+      return res.status(404).json({ error: 'Proje bulunamadı.' });
+    }
+    try {
+      const bundle = repository.buildProjectDesignDnaBundle(req.params.projectId);
+      if (!bundle) {
+        return res.status(404).json({
+          error: 'DESIGN_DNA_BUNDLE_UNAVAILABLE',
+          message: 'Bu projede Design DNA paketi oluşturmak için ayrıştırılmış geçerli bir .idml dosyası bulunamadı.',
+        });
+      }
+      const validation = validateDesignDnaConstraintBundle(bundle);
+      if (!validation.valid) {
+        return res.status(422).json({
+          error: 'INVALID_DESIGN_DNA_CONSTRAINT_BUNDLE',
+          details: validation.errors,
+        });
+      }
+      return res.status(200).json(validation.bundle);
+    } catch (err) {
+      return res.status(422).json({
+        error: 'DESIGN_DNA_BUNDLE_GENERATION_FAILED',
+        message: (err as Error).message,
+      });
+    }
   });
 
   // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.

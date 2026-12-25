@@ -5,6 +5,7 @@ import { constants as fsConstants, mkdirSync, openSync, closeSync, readFileSync,
 import {
   DesignProfile,
   DesignProfileSchema,
+  DesignRule,
   IdmlInspectionReport,
   IdmlInspectionReportSchema,
   IssueCompositionRecord,
@@ -25,6 +26,14 @@ import {
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../../packages/docx-core/src/index.ts';
 import { deriveArchetypesFromIdml, estimateHeuristicPageRange } from '../../packages/issue-planner/src/index.ts';
+import {
+  buildDesignDnaConstraintBundle,
+  deriveLayoutArchetypes,
+  extractPublicationLayoutFeatures,
+  synthesizeDesignRules,
+  type DesignDnaConstraintBundle,
+  type ExtractedPublicationFeatures,
+} from '../../packages/design-dna/src/index.ts';
 import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
@@ -514,6 +523,7 @@ export class ProjectRepository {
         };
         this.files.set(fileId, record);
         this.idmlReports.set(fileId, report);
+        this.refreshProjectDesignProfile(projectId);
         this.persist();
         return { file: record, idmlReport: report };
       } catch (err) {
@@ -657,6 +667,229 @@ export class ProjectRepository {
 
   getIdmlReport(fileId: string): IdmlInspectionReport | undefined {
     return this.idmlReports.get(fileId);
+  }
+
+  buildProjectDesignDnaBundle(projectId: string): DesignDnaConstraintBundle | null {
+    const project = this.projects.get(projectId);
+    if (!project) return null;
+
+    const extracted = this.extractProjectDesignDna(projectId);
+    if (!extracted) return null;
+
+    const isSyntheticCorpus =
+      project.isSampleData || extracted.reports.every((report) => report.isSampleData);
+    const corpusOrigin = isSyntheticCorpus ? 'synthetic' : 'real-held-out';
+    const calibrationStatus = isSyntheticCorpus
+      ? 'uncalibrated-synthetic'
+      : 'uncalibrated-real-held-out';
+
+    return buildDesignDnaConstraintBundle({
+      bundleId: `bundle-${project.projectId}`,
+      designEraId: extracted.designEraId,
+      publicationName: project.publicationTitle,
+      corpusOrigin,
+      calibrationStatus,
+      archetypes: extracted.archetypes,
+      rules: extracted.rules,
+      sourceCorpusHashes: extracted.distinctHashes,
+    });
+  }
+
+  private extractProjectDesignDna(projectId: string) {
+    const projectFileIds = new Set(
+      Array.from(this.files.values())
+        .filter((f) => f.projectId === projectId && f.kind === 'idml')
+        .map((f) => f.fileId)
+    );
+    const reports = Array.from(this.idmlReports.values())
+      .filter(
+        (report) =>
+          projectFileIds.has(report.fileId) &&
+          (report.status === 'parsed' || report.status === 'partially-parsed')
+      )
+      .sort(
+        (a, b) =>
+          a.sha256.toLowerCase().localeCompare(b.sha256.toLowerCase()) ||
+          a.fileId.localeCompare(b.fileId)
+      );
+
+    if (reports.length === 0) return null;
+
+    const designEraId = `era-${projectId}`;
+    const distinctHashes = Array.from(
+      new Set(reports.map((report) => report.sha256.toLowerCase()))
+    ).sort();
+    const featuresList: ExtractedPublicationFeatures[] = reports.map((report) =>
+      extractPublicationLayoutFeatures(report)
+    );
+    const archetypes = featuresList.flatMap((features) =>
+      deriveLayoutArchetypes(features, designEraId)
+    );
+    const rules = synthesizeDesignRules(featuresList, {
+      eraId: designEraId,
+      contributingIssueHashes: distinctHashes,
+    });
+
+    return {
+      designEraId,
+      reports,
+      distinctHashes,
+      featuresList,
+      archetypes,
+      rules,
+    };
+  }
+
+  private refreshProjectDesignProfile(projectId: string): void {
+    const project = this.projects.get(projectId);
+    const existingProfile = this.designProfiles.get(projectId);
+    if (!project || !existingProfile || project.isSampleData) return;
+
+    const extracted = this.extractProjectDesignDna(projectId);
+    if (!extracted) return;
+
+    const { featuresList, distinctHashes, rules } = extracted;
+
+    const positiveWidths = featuresList
+      .map((f) => f.aggregateBaselineGeometry.trimWidthMm)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+    const positiveHeights = featuresList
+      .map((f) => f.aggregateBaselineGeometry.trimHeightMm)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+
+    const pageDimensionsMm =
+      positiveWidths.length > 0 && positiveHeights.length > 0
+        ? {
+            width: Number(
+              (
+                positiveWidths.reduce((sum, v) => sum + v, 0) / positiveWidths.length
+              ).toFixed(1)
+            ),
+            height: Number(
+              (
+                positiveHeights.reduce((sum, v) => sum + v, 0) / positiveHeights.length
+              ).toFixed(1)
+            ),
+          }
+        : existingProfile.pageDimensionsMm;
+
+    const modePositiveNumber = (values: Array<number | null>): number | null => {
+      const observed = values.filter(
+        (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
+      );
+      if (observed.length === 0) return null;
+      const counts = new Map<number, number>();
+      for (const value of observed) counts.set(value, (counts.get(value) ?? 0) + 1);
+      return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0][0];
+    };
+
+    const primaryBodySizePt = modePositiveNumber(
+      featuresList.map((f) => f.aggregateBaselineTypography.primaryBodySizePt)
+    );
+    const primaryLeadingPt = modePositiveNumber(
+      featuresList.map((f) => f.aggregateBaselineTypography.primaryLeadingPt)
+    );
+    const defaultColumns = modePositiveNumber(
+      featuresList.map((f) => f.aggregateBaselineGeometry.defaultColumns)
+    );
+
+    const fontFamilySet = new Set<string>();
+    for (const features of featuresList) {
+      if (features.aggregateBaselineTypography.primaryBodyFontFamily) {
+        fontFamilySet.add(features.aggregateBaselineTypography.primaryBodyFontFamily);
+      }
+      if (features.aggregateBaselineTypography.primaryHeadlineFontFamily) {
+        fontFamilySet.add(features.aggregateBaselineTypography.primaryHeadlineFontFamily);
+      }
+      for (const spread of features.spreads) {
+        for (const role of spread.typography.detectedRoles) {
+          if (role.fontFamily && role.fontFamily.trim().length > 0) {
+            fontFamilySet.add(role.fontFamily.trim());
+          }
+        }
+      }
+    }
+    const fontFamilies = Array.from(fontFamilySet).sort((a, b) => a.localeCompare(b));
+
+    const observedMargins = featuresList
+      .map((f) => f.aggregateBaselineGeometry.defaultMarginsMm)
+      .filter((m): m is NonNullable<typeof m> => m !== null);
+    const avgMargins =
+      observedMargins.length > 0
+        ? {
+            top: Number(
+              (
+                observedMargins.reduce((s, m) => s + m.top, 0) / observedMargins.length
+              ).toFixed(1)
+            ),
+            bottom: Number(
+              (
+                observedMargins.reduce((s, m) => s + m.bottom, 0) / observedMargins.length
+              ).toFixed(1)
+            ),
+            inside: Number(
+              (
+                observedMargins.reduce((s, m) => s + m.inside, 0) / observedMargins.length
+              ).toFixed(1)
+            ),
+            outside: Number(
+              (
+                observedMargins.reduce((s, m) => s + m.outside, 0) / observedMargins.length
+              ).toFixed(1)
+            ),
+          }
+        : null;
+
+    let columnGrid = existingProfile.globalTokens.columnGrid;
+    if (defaultColumns !== null && avgMargins !== null) {
+      columnGrid = `${defaultColumns} sütun · Marjlar (üst/alt/iç/dış): ${avgMargins.top}/${avgMargins.bottom}/${avgMargins.inside}/${avgMargins.outside} mm`;
+    } else if (defaultColumns !== null) {
+      columnGrid = `${defaultColumns} sütun (marjlar IDML kaynağında ölçülmedi)`;
+    } else if (avgMargins !== null) {
+      columnGrid = `Marjlar (üst/alt/iç/dış): ${avgMargins.top}/${avgMargins.bottom}/${avgMargins.inside}/${avgMargins.outside} mm (sütun sayısı ölçülmedi)`;
+    } else {
+      columnGrid = 'Sütun ve marj bilgisi IDML kaynağında ölçülmedi (inferred-candidate)';
+    }
+
+    const mappedRules: DesignRule[] = rules.map((rule) => {
+      const refs = (rule.supportingSources ?? []).map(
+        (src) => `${src.issueId}${src.spreadId ? `/${src.spreadId}` : ''} (${src.sourceFileHash})`
+      );
+      if (refs.length === 0) {
+        refs.push(
+          `${rule.provenance.issueId}${rule.provenance.spreadId ? `/${rule.provenance.spreadId}` : ''} (${rule.provenance.sourceSha256})`
+        );
+      }
+      return {
+        ruleId: rule.ruleId,
+        category: rule.category,
+        title: rule.title,
+        rationale: rule.rationale,
+        enforcement: rule.enforcement,
+        supportCount: rule.supportCount,
+        confidence: null,
+        sourceReferences: refs,
+        status: 'inferred-candidate',
+      };
+    });
+
+    const updatedProfile = DesignProfileSchema.parse({
+      ...existingProfile,
+      version: '1.0.0-inferred',
+      issueLineageCount: distinctHashes.length,
+      pageDimensionsMm,
+      globalTokens: {
+        ...existingProfile.globalTokens,
+        fontFamilies,
+        primaryBodySizePt,
+        primaryLeadingPt,
+        columnGrid,
+      },
+      rules: mappedRules,
+      isSampleData: false,
+    });
+
+    this.designProfiles.set(projectId, updatedProfile);
   }
 
   getArticleByFileId(fileId: string): StructuredArticle | undefined {

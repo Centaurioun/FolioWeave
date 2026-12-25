@@ -92,6 +92,27 @@ export const DesignDnaView: React.FC<{
         </div>
       </div>
 
+      {/* Read-only candidate lifecycle notice */}
+      <div
+        role="status"
+        className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs text-[#57534E] flex items-start gap-3"
+      >
+        <Info className="w-4 h-4 shrink-0 mt-0.5 text-[#9A3412]" />
+        <div className="space-y-1">
+          <div className="font-semibold text-[#1C1917]">
+            Salt Okunur Tasarım DNA&apos;sı Görünümü · Aday İnceleme İş Akışı Sonraki Sürümde
+          </div>
+          <p>
+            IDML kaynaklarından deterministik olarak çıkarılan ölçümler, tasarım kuralları ve mizanpaj arketipleri{' '}
+            <code className="font-mono text-[#1C1917]">status: &quot;inferred-candidate&quot;</code> ve{' '}
+            <code className="font-mono text-[#1C1917]">reviewLifecycleStatus: &quot;inferred&quot;</code> durumunda
+            tutulur (<code className="font-mono text-[#1C1917]">calibratedNativeMeasurement: false</code>). Çıkarılan
+            adaylar otomatik olarak onaylanmaz; etkileşimli onaylama ve reddetme kontrolleri sonraki inceleme iş akışı
+            sürümünde eklenecektir.
+          </p>
+        </div>
+      </div>
+
       <section className="space-y-3" aria-labelledby="article-recommendations-heading">
         <h2 id="article-recommendations-heading" className="text-base font-semibold text-[#1C1917]">
           Makale İçin Arketip Önerileri ({articles.length})
@@ -187,7 +208,7 @@ export const DesignDnaView: React.FC<{
                 </div>
                 <h3 className="text-sm font-semibold text-[#1C1917]">{rule.title}</h3>
                 <p className="text-[#44403C] leading-relaxed">{rule.rationale}</p>
-                <div className="pt-1 text-[11px] font-mono text-[#625C56]">
+                <div className="pt-1 text-[11px] font-mono text-[#625C56] break-all">
                   Kaynak Kanıtı: {rule.sourceReferences.join(' · ')} (Destek: {rule.supportCount})
                 </div>
               </div>
