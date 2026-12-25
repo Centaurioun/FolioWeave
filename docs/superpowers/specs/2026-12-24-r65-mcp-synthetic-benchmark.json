@@ -1,0 +1,57 @@
+{
+  "benchmark": "R65 synthetic process boundary",
+  "coldConnections": {
+    "samples": 3,
+    "p50Ms": 172.929375,
+    "p95Ms": 190.224
+  },
+  "discovery": {
+    "samples": 3,
+    "p50Ms": 13.650750000000016,
+    "p95Ms": 21.32595900000001
+  },
+  "discoveryBytes": 24793,
+  "warmDirect": {
+    "samples": 400,
+    "p50Ms": 0.019499999999993634,
+    "p95Ms": 0.031959000000028936
+  },
+  "warmMcp": {
+    "samples": 400,
+    "p50Ms": 0.13108299999998962,
+    "p95Ms": 0.24025000000006003
+  },
+  "callsPerPath": 400,
+  "reconnects": 3,
+  "sizes": {
+    "system_status": {
+      "directBytes": 187,
+      "compatibilityTextBytes": 187,
+      "structuredBytes": 198,
+      "toolResultBytes": 473
+    },
+    "list_projects": {
+      "directBytes": 357,
+      "compatibilityTextBytes": 357,
+      "structuredBytes": 368,
+      "toolResultBytes": 833
+    },
+    "get_project_overview": {
+      "directBytes": 362,
+      "compatibilityTextBytes": 362,
+      "structuredBytes": 373,
+      "toolResultBytes": 843
+    },
+    "get_job_status": {
+      "directBytes": 225,
+      "compatibilityTextBytes": 225,
+      "structuredBytes": 236,
+      "toolResultBytes": 555
+    }
+  },
+  "parentRssBytes": 86862744,
+  "parentPeakRssKiB": 116288,
+  "childRssKiB": 81808,
+  "tokenizer": "unavailable; no token estimate",
+  "failures": 0
+}
