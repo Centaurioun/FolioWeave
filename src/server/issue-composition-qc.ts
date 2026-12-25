@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { XMLParser } from 'fast-xml-parser';
 import {
   assertXmlSafeNoEntities,
@@ -35,9 +36,55 @@ const LIMITS: ZipSecurityLimits = {
   maxEntries: 1500, maxCompressionRatio: 120,
 };
 const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', textNodeName: '#text', parseTagValue: false, trimValues: false });
+const STORY_METADATA_TAGS = ['Properties', 'StoryPreference', 'InCopyExportOption'] as const;
+const orderedParser = new XMLParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  textNodeName: '#text',
+  parseTagValue: false,
+  trimValues: false,
+  preserveOrder: true,
+  processEntities: false,
+  cdataPropName: '__cdata',
+  commentPropName: '__comment',
+});
 const list = <T>(value: T | T[] | undefined): T[] => value === undefined ? [] : Array.isArray(value) ? value : [value];
 const sha = (value: Buffer) => crypto.createHash('sha256').update(value).digest('hex');
 const attr = (node: any, name: string) => node?.[`@_${name}`] ?? node?.[`@_idPkg:${name}`];
+function extractStoryMetadataLayout(xml: string): {
+  before: Array<Record<string, unknown>>;
+  after: Array<Record<string, unknown>>;
+  interleaved: boolean;
+} {
+  const ast = orderedParser.parse(xml) as Array<Record<string, unknown>>;
+  const pkgNode = ast.find((node) => 'idPkg:Story' in node);
+  const storyContainer = pkgNode && Array.isArray(pkgNode['idPkg:Story'])
+    ? (pkgNode['idPkg:Story'] as Array<Record<string, unknown>>)
+    : ast;
+  const storyNode = storyContainer.find((node) => 'Story' in node);
+  if (!storyNode || !Array.isArray(storyNode.Story)) {
+    return { before: [], after: [], interleaved: false };
+  }
+  const before: Array<Record<string, unknown>> = [];
+  const after: Array<Record<string, unknown>> = [];
+  let seenParagraph = false;
+  let seenMetadataAfterParagraph = false;
+  let interleaved = false;
+  for (const child of storyNode.Story as Array<Record<string, unknown>>) {
+    if ('ParagraphStyleRange' in child) {
+      if (seenMetadataAfterParagraph) interleaved = true;
+      seenParagraph = true;
+    } else if (STORY_METADATA_TAGS.some((tag) => tag in child)) {
+      if (seenParagraph) {
+        seenMetadataAfterParagraph = true;
+        after.push(child);
+      } else {
+        before.push(child);
+      }
+    }
+  }
+  return { before, after, interleaved };
+}
 // Match the writer's supported Story/paragraph/run subset. Unaccounted child
 // elements or direct text must not disappear behind an otherwise matching ledger.
 function assertSupportedChildren(node: unknown, allowed: readonly string[], storyId: string, allowText = false, allowedAttributes?: readonly string[]): void {
@@ -102,12 +149,26 @@ export async function validateIssueCompositionOutput(
   }
 
   for (const [path, expected] of mapTargets) {
+    const sourceEntry = source.entries.get(path);
+    if (!sourceEntry) throw new Error(`QC_TARGET_STORY_MISSING:${expected.storyId}`);
     const entry = output.entries.get(path);
     if (!entry) throw new Error(`QC_OUTPUT_STORY_MISSING:${expected.storyId}`);
-    const root = parser.parse(entry.buffer.toString('utf8'));
+    const sourceXml = sourceEntry.buffer.toString('utf8');
+    const outputXml = entry.buffer.toString('utf8');
+    const root = parser.parse(outputXml);
     const story = root.Story ?? root['idPkg:Story']?.Story;
     if (attr(story, 'Self') !== expected.storyId) throw new Error(`QC_OUTPUT_STORY_ID_MISMATCH:${expected.storyId}`);
-    assertSupportedChildren(story, ['ParagraphStyleRange'], expected.storyId);
+    assertSupportedChildren(story, ['ParagraphStyleRange', ...STORY_METADATA_TAGS], expected.storyId);
+    const sourceMeta = extractStoryMetadataLayout(sourceXml);
+    const outputMeta = extractStoryMetadataLayout(outputXml);
+    if (
+      sourceMeta.interleaved ||
+      outputMeta.interleaved ||
+      !isDeepStrictEqual(sourceMeta.before, outputMeta.before) ||
+      !isDeepStrictEqual(sourceMeta.after, outputMeta.after)
+    ) {
+      throw new Error(`QC_UNSUPPORTED_STORY_STRUCTURE:${expected.storyId}`);
+    }
     const ranges = list(story?.ParagraphStyleRange);
     if (ranges.length !== expected.paragraphs.length) throw new Error(`QC_PARAGRAPH_BOUNDARY_MISMATCH:${expected.storyId}`);
     const paragraphMarkCount = ranges.reduce((count: number, range: any) =>

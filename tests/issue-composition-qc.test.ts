@@ -158,3 +158,116 @@ test('independent QC verifies ordered character runs and paragraph terminators',
   const qc = await validateIssueCompositionOutput(source, composed.buffer, [{ storyId: 'u201', paragraphs }]);
   assert.equal(qc.status, 'passed');
 });
+
+test('QC accepts preserved Properties, StoryPreference, and InCopyExportOption Story metadata children end-to-end', async () => {
+  const zip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('three-active-stories'));
+  const name = 'Stories/Story_batch_a.xml';
+  const xml = await zip.file(name)!.async('string');
+  const leadingMeta = [
+    '<Properties><Label><KeyValuePair Key="editorial-slot" Value="cover-lead"/></Label></Properties>',
+    '<StoryPreference OpticalMarginAlignment="false" OpticalMarginSize="12" FrameType="TextFrameType"/>',
+  ].join('');
+  const trailingMeta = '<InCopyExportOption IncludeGraphicProxies="true" IncludeAllResources="false"/>';
+  const withMetadata = xml
+    .replace('<ParagraphStyleRange ', `${leadingMeta}<ParagraphStyleRange `)
+    .replace('</Story>', `${trailingMeta}</Story>`);
+  zip.file(name, withMetadata);
+  const source = await zip.generateAsync({ type: 'nodebuffer' });
+
+  const composed = await composeIdmlStories({ source, replacements: expected });
+  const qc = await validateIssueCompositionOutput(source, composed.buffer, expected);
+  assert.equal(qc.status, 'passed');
+
+  const outZip = await JSZip.loadAsync(composed.buffer);
+  const outXml = await outZip.file(name)!.async('string');
+  assert.match(outXml, /<Properties><Label><KeyValuePair Key="editorial-slot" Value="cover-lead"\/><\/Label><\/Properties>/);
+  assert.match(outXml, /<StoryPreference OpticalMarginAlignment="false" OpticalMarginSize="12" FrameType="TextFrameType"\/>/);
+  assert.match(outXml, /<InCopyExportOption IncludeGraphicProxies="true" IncludeAllResources="false"\/>/);
+});
+
+test('QC rejects injected, removed, mutated, or reordered Story metadata children', async () => {
+  const zip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('three-active-stories'));
+  const name = 'Stories/Story_batch_a.xml';
+  const xml = await zip.file(name)!.async('string');
+  const leadingMeta = [
+    '<Properties><Label><KeyValuePair Key="editorial-slot" Value="cover-lead"/></Label></Properties>',
+    '<StoryPreference OpticalMarginAlignment="false" OpticalMarginSize="12"/>',
+  ].join('');
+  const trailingMeta = '<InCopyExportOption IncludeGraphicProxies="true" IncludeAllResources="false"/>';
+  zip.file(
+    name,
+    xml
+      .replace('<ParagraphStyleRange ', `${leadingMeta}<ParagraphStyleRange `)
+      .replace('</Story>', `${trailingMeta}</Story>`)
+  );
+  const source = await zip.generateAsync({ type: 'nodebuffer' });
+  const composed = await composeIdmlStories({ source, replacements: expected });
+
+  const mutations: Array<{ label: string; transform: (storyXml: string) => string }> = [
+    {
+      label: 'mutate nested Properties value',
+      transform: (s) => s.replace('Value="cover-lead"', 'Value="tampered"'),
+    },
+    {
+      label: 'mutate StoryPreference attribute',
+      transform: (s) => s.replace('OpticalMarginSize="12"', 'OpticalMarginSize="24"'),
+    },
+    {
+      label: 'inject extra metadata child',
+      transform: (s) => s.replace('</Story>', '<Properties><Label><KeyValuePair Key="injected" Value="1"/></Label></Properties></Story>'),
+    },
+    {
+      label: 'remove trailing InCopyExportOption',
+      transform: (s) => s.replace(/<InCopyExportOption[^>]*\/>/, ''),
+    },
+    {
+      label: 'move leading StoryPreference after paragraphs',
+      transform: (s) => {
+        const match = s.match(/<StoryPreference[^>]*\/>/)![0];
+        return s.replace(match, '').replace('</Story>', `${match}</Story>`);
+      },
+    },
+    {
+      label: 'inject unsupported Table child alongside valid metadata',
+      transform: (s) => s.replace('</Story>', '<Table><Cell><Content>unapproved</Content></Cell></Table></Story>'),
+    },
+    {
+      label: 'interleave StoryPreference between ParagraphStyleRange nodes',
+      transform: (s) => {
+        const match = s.match(/<StoryPreference[^>]*\/>/)![0];
+        return s.replace(match, '').replace('</ParagraphStyleRange><ParagraphStyleRange ', `</ParagraphStyleRange>${match}<ParagraphStyleRange `);
+      },
+    },
+  ];
+
+  for (const { label, transform } of mutations) {
+    const outZip = await JSZip.loadAsync(composed.buffer);
+    const outXml = await outZip.file(name)!.async('string');
+    const mutatedXml = transform(outXml);
+    assert.notEqual(mutatedXml, outXml, `mutation "${label}" should alter XML`);
+    outZip.file(name, mutatedXml);
+    await assert.rejects(
+      validateIssueCompositionOutput(source, await outZip.generateAsync({ type: 'nodebuffer' }), expected),
+      /QC_UNSUPPORTED_STORY_STRUCTURE:batch_a/,
+      `expected QC to reject: ${label}`
+    );
+  }
+});
+
+test('QC rejects output that injects Story metadata elements absent from source', async () => {
+  const { source, output } = await composedFixture();
+  for (const injected of [
+    '<Properties><Label><KeyValuePair Key="smuggled" Value="yes"/></Label></Properties>',
+    '<StoryPreference OpticalMarginAlignment="true"/>',
+    '<InCopyExportOption IncludeGraphicProxies="false"/>',
+  ]) {
+    const outZip = await JSZip.loadAsync(output);
+    const name = 'Stories/Story_batch_a.xml';
+    const xml = await outZip.file(name)!.async('string');
+    outZip.file(name, xml.replace('<ParagraphStyleRange ', `${injected}<ParagraphStyleRange `));
+    await assert.rejects(
+      validateIssueCompositionOutput(source, await outZip.generateAsync({ type: 'nodebuffer' }), expected),
+      /QC_UNSUPPORTED_STORY_STRUCTURE:batch_a/
+    );
+  }
+});
