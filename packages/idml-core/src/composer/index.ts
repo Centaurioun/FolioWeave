@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
-import JSZip from 'jszip';
 import { XMLBuilder, XMLParser, XMLValidator } from 'fast-xml-parser';
 import {
   assertXmlSafeNoEntities,
-  inspectIdmlBuffer,
-  loadAndValidateZipArchive,
+  getOrInspectIdmlSnapshot,
+  parseRawZipArchive,
+  readRawZipEntryDecompressed,
+  writeDeterministicZip,
   type ZipSecurityLimits,
+  type ZipWriteEntry,
 } from '../index.ts';
 
 /** Supported offline operation: replace all text in one simple active Story with plain text. */
@@ -507,65 +509,116 @@ export async function composeIdmlStories(request: ComposeIdmlStoriesRequest): Pr
   const ids = request.replacements.map((item) => item?.storyId);
   if (ids.some((id) => typeof id !== 'string' || !id || id.includes('/') || id.includes('\\') || id.includes('\0')) || new Set(ids).size !== ids.length) throw new Error('Duplicate or unsafe Story target.');
 
-  // Read and validate the source exactly once. All replacement XML is derived from
-  // these original entry bytes; the archive is rebuilt only after every target passes.
-  const report = await inspectIdmlBuffer(request.source, { fileId: 'batch-source', fileName: 'source.idml' });
-  const sourceEntries = (await loadAndValidateZipArchive(request.source, zipLimits)).entries;
+  // Use content-addressed cached inspection snapshot + zero-copy raw ZIP central directory.
+  // Untouched entries are never decompressed or re-deflated during composition.
+  const snapshot = await getOrInspectIdmlSnapshot(request.source, { fileId: 'batch-source', fileName: 'source.idml' });
+  const sourceRawZip = parseRawZipArchive(request.source, zipLimits);
   const targetXml = new Map<string, Buffer>();
+  const targetStoryIdByPath = new Map<string, string>();
+  let decompressedBytes = 0;
+
   for (const replacement of request.replacements) {
-    const matches = report.stories.filter((story) => story.storyId === replacement.storyId);
-    if (matches.length !== 1) throw new Error(`Target Story is missing or ambiguous: ${replacement.storyId}`);
-    const target = matches[0];
+    const matchCount = snapshot.storyCountsById.get(replacement.storyId) ?? 0;
+    const target = snapshot.storiesById.get(replacement.storyId);
+    if (matchCount !== 1 || !target) throw new Error(`Target Story is missing or ambiguous: ${replacement.storyId}`);
     if (!target.isActive || target.storyContext !== 'document-active' || target.editSafety !== 'safe-editable') {
       throw new Error(`Target Story is not an active editable document Story (${target.storyId}/${target.storyContext}/${target.editSafety}).`);
     }
     const paragraphs = normalizeParagraphs({ paragraphs: replacement.paragraphs, paragraphStyleId: replacement.paragraphStyleId, characterStyleId: replacement.characterStyleId });
     for (const paragraph of paragraphs) {
-      if (!report.styles.some((style) => style.styleId === paragraph.paragraphStyleId && style.kind === 'paragraph')) throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
-      if (paragraph.characterStyleId && !report.styles.some((style) => style.styleId === paragraph.characterStyleId && style.kind === 'character')) throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
+      if (!snapshot.paragraphStyleIds.has(paragraph.paragraphStyleId)) throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
+      if (paragraph.characterStyleId && !snapshot.characterStyleIds.has(paragraph.characterStyleId)) throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
       for (const run of paragraph.characterRuns ?? []) {
-        if (run.characterStyleId && !report.styles.some((style) => style.styleId === run.characterStyleId && style.kind === 'character')) {
+        if (run.characterStyleId && !snapshot.characterStyleIds.has(run.characterStyleId)) {
           throw new Error(`Character style ID does not resolve to a document character style: ${run.characterStyleId}`);
         }
       }
     }
-    const entry = sourceEntries.get(target.filePath);
-    if (!entry) throw new Error(`Target Story package entry is missing: ${replacement.storyId}`);
+    const rawEntry = sourceRawZip.entries.get(target.filePath);
+    if (!rawEntry) throw new Error(`Target Story package entry is missing: ${replacement.storyId}`);
     if (targetXml.has(target.filePath)) throw new Error(`Multiple target identities resolve to one Story entry: ${target.filePath}`);
-    targetXml.set(target.filePath, Buffer.from(rewriteStoryXml(entry.buffer.toString('utf8'), paragraphs), 'utf8'));
+    const entryBuf = await readRawZipEntryDecompressed(rawEntry, zipLimits, decompressedBytes);
+    decompressedBytes += entryBuf.byteLength;
+    targetXml.set(target.filePath, Buffer.from(rewriteStoryXml(entryBuf.toString('utf8'), paragraphs), 'utf8'));
+    targetStoryIdByPath.set(target.filePath, replacement.storyId);
   }
 
-  const zip = new JSZip();
-  const ordered = [...sourceEntries.entries()].sort(([a], [b]) => a === 'mimetype' ? -1 : b === 'mimetype' ? 1 : a.localeCompare(b));
-  if (ordered[0]?.[0] !== 'mimetype') throw new Error('IDML mimetype entry is missing.');
-  for (const [path, entry] of ordered) zip.file(path, targetXml.get(path) ?? entry.buffer, {
-    compression: path === 'mimetype' ? 'STORE' : 'DEFLATE',
-    date: deterministicZipDate,
-    // Directory entries are optional in ZIP/IDML. The hardened source loader
-    // exposes file entries only; do not let JSZip synthesize timestamped folders.
-    createFolders: false,
-  });
-  const output = await zip.generateAsync({ type: 'nodebuffer', mimeType: 'application/vnd.adobe.indesign-idml-package', compression: 'DEFLATE', compressionOptions: { level: 6 } });
-  const outReport = await inspectIdmlBuffer(output, { fileId: 'batch-output', fileName: 'composed.idml' });
-  for (const item of request.replacements) {
-    const before = report.stories.find((story) => story.storyId === item.storyId)!;
-    const after = outReport.stories.filter((story) => story.storyId === item.storyId);
-    if (after.length !== 1 || !after[0].isActive || after[0].storyContext !== 'document-active' || after[0].editSafety !== 'safe-editable') throw new Error(`Output Story failed independent structural reinspection: ${item.storyId}`);
-    if (JSON.stringify(after[0].referencedByFrameIds) !== JSON.stringify(before.referencedByFrameIds)) throw new Error(`Output Story frame identities changed: ${item.storyId}`);
-    const zipPath = after[0].filePath;
-    if (!targetXml.has(zipPath)) throw new Error(`Output Story path identity changed: ${item.storyId}`);
+  const orderedPaths = [...sourceRawZip.entries.keys()].sort((a, b) =>
+    a === 'mimetype' ? -1 : b === 'mimetype' ? 1 : a.localeCompare(b)
+  );
+  if (orderedPaths[0] !== 'mimetype') throw new Error('IDML mimetype entry is missing.');
+
+  const writeEntries: ZipWriteEntry[] = [];
+  for (const path of orderedPaths) {
+    const replacementBuf = targetXml.get(path);
+    if (replacementBuf) {
+      writeEntries.push({
+        kind: 'uncompressed',
+        path,
+        data: replacementBuf,
+        compression: 'DEFLATE',
+        compressionLevel: 6,
+      });
+      continue;
+    }
+    const srcRaw = sourceRawZip.entries.get(path)!;
+    if (path === 'mimetype' && srcRaw.compressionMethod !== 0) {
+      const mimeBytes = await readRawZipEntryDecompressed(srcRaw, zipLimits, 0);
+      writeEntries.push({
+        kind: 'uncompressed',
+        path,
+        data: mimeBytes,
+        compression: 'STORE',
+      });
+    } else {
+      writeEntries.push({
+        kind: 'raw-passthrough',
+        path,
+        compressionMethod: srcRaw.compressionMethod as 0 | 8,
+        crc32: srcRaw.crc32,
+        uncompressedSize: srcRaw.uncompressedSize,
+        compressedData: srcRaw.compressedData,
+      });
+    }
   }
-  const after = await loadAndValidateZipArchive(output, zipLimits);
-  for (const [path, entry] of sourceEntries) {
-    const result = after.entries.get(path);
-    if (!result) throw new Error(`Output package entry was removed: ${path}`);
-    if (targetXml.has(path)) {
-      if (!result.buffer.equals(targetXml.get(path)!)) throw new Error(`Output Story failed byte-level replacement verification: ${path}`);
-    } else if (!result.buffer.equals(entry.buffer)) throw new Error(`Untouched IDML package entry changed: ${path}`);
+
+  const output = writeDeterministicZip(writeEntries);
+  const afterRawZip = parseRawZipArchive(output, zipLimits);
+
+  // Verify package integrity: untouched entries by raw compressed stream + CRC32,
+  // replaced Story entries by decompressed byte equality + structural guard check.
+  for (const [path, srcRaw] of sourceRawZip.entries) {
+    const outRaw = afterRawZip.entries.get(path);
+    if (!outRaw) throw new Error(`Output package entry was removed: ${path}`);
+    const expectedBuf = targetXml.get(path);
+    if (expectedBuf) {
+      const outBuf = await readRawZipEntryDecompressed(outRaw, zipLimits, 0);
+      if (!outBuf.equals(expectedBuf)) throw new Error(`Output Story failed byte-level replacement verification: ${path}`);
+      const guard = inspectStoryRichObjectGuards(outBuf.toString('utf8'));
+      if (!guard.safeToCompose) {
+        throw new Error(`Output Story failed independent structural reinspection: ${targetStoryIdByPath.get(path)}`);
+      }
+    } else if (path === 'mimetype' && srcRaw.compressionMethod !== 0) {
+      const [srcMime, outMime] = await Promise.all([
+        readRawZipEntryDecompressed(srcRaw, zipLimits, 0),
+        readRawZipEntryDecompressed(outRaw, zipLimits, 0),
+      ]);
+      if (!outMime.equals(srcMime)) throw new Error(`Untouched IDML package entry changed: ${path}`);
+    } else if (
+      outRaw.compressionMethod !== srcRaw.compressionMethod ||
+      outRaw.crc32 !== srcRaw.crc32 ||
+      outRaw.uncompressedSize !== srcRaw.uncompressedSize ||
+      !outRaw.compressedData.equals(srcRaw.compressedData)
+    ) {
+      throw new Error(`Untouched IDML package entry changed: ${path}`);
+    }
   }
-  for (const path of after.entries.keys()) if (!sourceEntries.has(path)) throw new Error(`Output package entry was added: ${path}`);
+  for (const path of afterRawZip.entries.keys()) {
+    if (!sourceRawZip.entries.has(path)) throw new Error(`Output package entry was added: ${path}`);
+  }
+
   return {
-    buffer: output, sourceSha256: sha256(request.source), outputSha256: sha256(output), changedStoryIds: [...ids],
+    buffer: output, sourceSha256: snapshot.sha256, outputSha256: sha256(output), changedStoryIds: [...ids],
     warnings: ['Structural validation only; native InDesign layout and overset were not measured.'],
     overset: 'not-measured', nativeLayoutVerified: false, proofLabel: 'approximate-structural-idml',
   };

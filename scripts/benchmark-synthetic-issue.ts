@@ -1,11 +1,32 @@
 import { performance } from 'node:perf_hooks';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import JSZip from 'jszip';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
-import { composeIdmlStory } from '../packages/idml-core/src/composer/index.ts';
-import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
+import {
+  clearSharedIdmlSnapshotCache,
+  getSharedIdmlSnapshotCacheStats,
+  inspectIdmlBuffer,
+} from '../packages/idml-core/src/index.ts';
+import {
+  composeIdmlStories,
+  composeMultiFrameIdmlPackage,
+} from '../packages/idml-core/src/composer/index.ts';
+import {
+  clearSharedValidatedDocxCache,
+  compileDocxFidelity,
+  getSharedValidatedDocxCacheStats,
+  parseDocxBuffer,
+} from '../packages/docx-core/src/index.ts';
 import { extractPublicationLayoutFeatures } from '../packages/design-dna/src/index.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import {
+  SCHEMA_VERSION,
+  type StructuredArticle,
+  type UploadedFileRecord,
+  type VersionedIssuePlan,
+} from '../packages/contracts/src/index.ts';
+import { validateIssueCompositionOutput } from '../src/server/issue-composition-qc.ts';
+import { buildIssueProductionOutput } from '../src/server/production-output.ts';
+import { serverParsedArchiveCache } from '../src/server/parsed-archive-cache.ts';
 
 interface SummaryStats {
   minMs: number;
@@ -15,39 +36,56 @@ interface SummaryStats {
   samplesMs: number[];
 }
 
-interface IssueBenchmarkResult {
+interface StageTimings {
+  ingestMs: number;
+  multiArticleComposeMs: number;
+  multiFrameComposeMs: number;
+  qcMs: number;
+  docxFidelityMs: number;
+  bundleMs: number;
+  designDnaMs: number;
+  totalPipelineMs: number;
+  rssBytes: number;
+  heapUsedBytes: number;
+}
+
+interface MultiArticleBenchmarkResult {
+  articleCount: number;
   pageCount: number;
   spreadCount: number;
   activeStoryCount: number;
   idmlBytes: number;
-  docxBytes: number;
+  totalDocxBytes: number;
   warmRuns: number;
   fixtureBuildMs: number;
-  cold: {
-    ingestMs: number;
-    composeMs: number;
-    ingestPlusComposeMs: number;
-    designDnaMs: number;
-    rssBytes: number;
-    heapUsedBytes: number;
-  };
+  cold: StageTimings;
   warm: {
     ingest: SummaryStats;
-    compose: SummaryStats;
-    ingestPlusCompose: SummaryStats;
+    multiArticleCompose: SummaryStats;
+    multiFrameCompose: SummaryStats;
+    qc: SummaryStats;
+    docxFidelity: SummaryStats;
+    bundle: SummaryStats;
     designDna: SummaryStats;
+    totalPipeline: SummaryStats;
     peakRssBytes: number;
     peakHeapUsedBytes: number;
   };
-  targetP95Ms: number;
-  meetsIngestPlusComposeTarget: boolean;
+  cacheStatsAfterWarm: {
+    idml: ReturnType<typeof getSharedIdmlSnapshotCacheStats>;
+    docxArchive: ReturnType<typeof getSharedValidatedDocxCacheStats>;
+  };
 }
 
-const TARGET_INGEST_PLUS_COMPOSE_P95_MS = 5000;
-const WARM_RUNS = 5;
+const DEFAULT_ARTICLE_COUNTS = [20, 50, 100];
+const DEFAULT_WARM_RUNS = 3;
 
 function round2(value: number): number {
   return Math.round(value * 100) / 100;
+}
+
+function sha256(buf: Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
 function summarize(samples: number[]): SummaryStats {
@@ -67,6 +105,87 @@ function summarize(samples: number[]): SummaryStats {
   };
 }
 
+function escapeXmlText(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+/**
+ * Builds a deterministic synthetic DOCX buffer unique to `articleIndex` with
+ * Turkish `tr-TR` editorial prose, bold/italic character runs, and a small table.
+ */
+async function buildScaledSyntheticDocx(articleIndex: number): Promise<Buffer> {
+  const zip = new JSZip();
+  const pinnedDate = new Date('2000-01-01T00:00:00.000Z');
+  const put = (filePath: string, content: string) => {
+    zip.file(filePath, content, { date: pinnedDate, compression: 'DEFLATE' });
+  };
+
+  put(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+  );
+  put(
+    '_rels/.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`
+  );
+  put(
+    'word/_rels/document.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>`
+  );
+
+  const heading = escapeXmlText(`Makale ${articleIndex}: İstanbul ve Iğdır Mimari İncelemesi`);
+  const body1 = escapeXmlText(
+    `Makale #${articleIndex} gövde paragrafı — Çağdaş kültür, ölçülü tipografi ve şğüöçı İ karakterleri eksiksiz korunur.`
+  );
+  const body2 = escapeXmlText(
+    `İkinci paragraf (${articleIndex}): yapısal denetim, içerik defteri ve deterministik üretim paketi doğrulaması.`
+  );
+
+  put(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>${heading}</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Normal"/></w:pPr>
+      <w:r><w:t xml:space="preserve">${body1} </w:t></w:r>
+      <w:r><w:rPr><w:b/></w:rPr><w:t>Vurgulu metin.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Normal"/></w:pPr>
+      <w:r><w:t>${body2}</w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Bölüm</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Sayı ${articleIndex}</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:sectPr/>
+  </w:body>
+</w:document>`
+  );
+
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 6 } });
+}
+
 /**
  * Builds a deterministic synthetic IDML package with `pageCount` pages
  * (`pageCount / 2` facing-page spreads), each spread carrying two active
@@ -83,6 +202,7 @@ async function buildScaledSyntheticIdml(pageCount: number): Promise<Buffer> {
     zip.file(filePath, content, {
       date: pinnedDate,
       compression: store ? 'STORE' : 'DEFLATE',
+      createFolders: false,
     });
   };
 
@@ -183,7 +303,7 @@ async function buildScaledSyntheticIdml(pageCount: number): Promise<Buffer> {
       <MarginPreference ColumnCount="2" ColumnGutter="14" Top="36" Bottom="42" Left="42" Right="36"/>
     </Page>
     <Page Self="u_pg_${rightPage}" Name="${rightPage}" AppliedMaster="u_master_1" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0">
-      <MarginPreference ColumnCount="2" ColumnGutter="14" Top="36" Bottom="42" Left="36" Right="42"/>
+      <MarginPreference ColumnCount="2" ColumnGutter="14" Top="36" Bottom="42" Left="42" Right="36"/>
     </Page>
     <TextFrame Self="tf_p${leftPage}" ParentStory="${storyLeft}" PreviousTextFrame="n" NextTextFrame="n" Visible="true" ItemLayer="layer_body" GeometricBounds="48 -553 760 -36" ItemTransform="1 0 0 1 0 0" AppliedObjectStyle="ObjectStyle/Metin_Sutunu">
       <TextFramePreference TextColumnCount="2"/>
@@ -254,121 +374,279 @@ ${storyRefs}
 </Document>`
   );
 
-  return zip.generateAsync({ type: 'nodebuffer' });
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 6 } });
 }
 
 async function runSingleIteration(
   idmlBuffer: Buffer,
-  docxBuffer: Buffer,
-  pageCount: number,
+  docxBuffers: Buffer[],
+  articleCount: number,
   iterationLabel: string
-) {
-  const t0 = performance.now();
+): Promise<StageTimings> {
+  const tStart = performance.now();
+
+  // 1. Ingest: IDML inspection + DOCX parsing
+  const layoutFileId = `bench-idml-${articleCount}`;
   const report = await inspectIdmlBuffer(idmlBuffer, {
-    fileId: `bench-idml-${pageCount}-${iterationLabel}`,
-    fileName: `synthetic-${pageCount}p.idml`,
+    fileId: layoutFileId,
+    fileName: `synthetic-${articleCount}a.idml`,
     isSampleData: true,
   });
-  await parseDocxBuffer(docxBuffer, {
-    articleId: `bench-art-${pageCount}-${iterationLabel}`,
-    sourceFileId: `bench-docx-${pageCount}-${iterationLabel}`,
-    fileName: `synthetic-article.docx`,
-    isSampleData: true,
-  });
+
+  const articles: StructuredArticle[] = [];
+  const sourceDocxBytesByFileId = new Map<string, Buffer>();
+  for (let i = 0; i < articleCount; i++) {
+    const docxBuf = docxBuffers[i]!;
+    const sourceFileId = `bench-docx-${articleCount}-${i + 1}`;
+    const parsed = await parseDocxBuffer(docxBuf, {
+      articleId: `art-${articleCount}-${i + 1}`,
+      sourceFileId,
+      fileName: `article-${i + 1}.docx`,
+      isSampleData: true,
+    });
+    articles.push(parsed);
+    sourceDocxBytesByFileId.set(sourceFileId, docxBuf);
+  }
   const tIngest = performance.now();
 
-  await composeIdmlStory({
+  // 2. Multi-article composition across all active stories
+  const replacements = Array.from({ length: articleCount }, (_, idx) => ({
+    storyId: `story_p${idx + 1}`,
+    paragraphs: [
+      {
+        text: `Sayfa ${idx + 1} Güncellenmiş Başlık (${iterationLabel})`,
+        paragraphStyleId: 'ParagraphStyle/Baslik_Ana',
+      },
+      {
+        text: `Makale ${idx + 1}: Çağdaş düzenleme akışında şğüöçı İ karakterleri eksiksiz korunur.`,
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+      },
+    ],
+  }));
+
+  const multiComposed = await composeIdmlStories({
+    source: idmlBuffer,
+    replacements,
+  });
+  const tMultiCompose = performance.now();
+
+  // 3. Multi-frame composition (threading continuation on first spread)
+  await composeMultiFrameIdmlPackage({
     source: idmlBuffer,
     storyId: 'story_p1',
     paragraphs: [
-      { text: `Sayfa 1 Güncellenmiş Başlık (${iterationLabel})`, paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
-      { text: 'Çağdaş düzenleme akışında şğüöçı İ karakterleri korunur.', paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+      {
+        text: `Çoklu Çerçeve Başlık (${iterationLabel})`,
+        paragraphStyleId: 'ParagraphStyle/Baslik_Ana',
+      },
+      {
+        text: 'Birinci ve devam çerçevesi arasında şğüöçı İ metni korunur.',
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+      },
+    ],
+    frames: [
+      { frameId: 'tf_p1', spreadId: 'u_sp_1', pageId: 'u_pg_1' },
+      {
+        frameId: 'tf_p1_cont',
+        spreadId: 'u_sp_1',
+        pageId: 'u_pg_1',
+        geometricBounds: [400, 36, 760, 553],
+      },
     ],
   });
-  const tCompose = performance.now();
+  const tMultiFrame = performance.now();
 
+  // 4. Independent structural QC on multi-article composed IDML
+  await validateIssueCompositionOutput(idmlBuffer, multiComposed.buffer, replacements);
+  const tQc = performance.now();
+
+  // 5. DOCX Fidelity compilation across articles
+  for (let i = 0; i < articleCount; i++) {
+    await compileDocxFidelity(docxBuffers[i]!, {
+      articleId: `art-${articleCount}-${i + 1}`,
+      sourceFileId: `bench-docx-${articleCount}-${i + 1}`,
+      fileName: `article-${i + 1}.docx`,
+    });
+  }
+  const tDocxFidelity = performance.now();
+
+  // 6. Production output ZIP bundling (STORE for nested IDML/DOCX, DEFLATE 6 for JSON sidecars)
+  const layoutFile: UploadedFileRecord = {
+    fileId: layoutFileId,
+    projectId: 'bench-project',
+    originalName: `synthetic-${articleCount}a.idml`,
+    sanitizedName: `synthetic-${articleCount}a.idml`,
+    kind: 'idml',
+    mimeType: 'application/vnd.adobe.indesign-idml-package',
+    sizeBytes: idmlBuffer.byteLength,
+    sha256: sha256(idmlBuffer),
+    uploadedAt: '2026-01-01T00:00:00.000Z',
+    status: 'parsed',
+    proofKind: 'approximate-idml-preview',
+    isSampleData: true,
+  };
+  const plan: VersionedIssuePlan = {
+    schemaVersion: SCHEMA_VERSION,
+    planId: `bench-plan-${articleCount}`,
+    projectId: 'bench-project',
+    publicationId: 'bench-pub',
+    issueTitle: `Sentetik Sayı ${articleCount}`,
+    issueNumber: String(articleCount),
+    version: 1,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    status: 'approved',
+    targetPageBudget: articleCount,
+    createdBy: 'user-authored',
+    nativeLayoutVerified: false,
+    isSampleData: true,
+    articles: articles.map((article, idx) => ({
+      articleId: article.articleId,
+      position: idx + 1,
+      sectionLabel: 'Dosya',
+      archetypeCandidates: ['essay'],
+      estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' as const },
+      targetIssueFileId: layoutFileId,
+      targetStoryId: `story_p${idx + 1}`,
+      bindingStatus: 'confirmed' as const,
+      locked: true,
+      reviewRequired: false,
+    })),
+  };
+
+  await buildIssueProductionOutput({
+    projectId: 'bench-project',
+    plan,
+    layoutFile,
+    layoutBytes: idmlBuffer,
+    layoutReport: report,
+    articles,
+    sourceDocxBytesByFileId,
+  });
+  const tBundle = performance.now();
+
+  // 7. Design DNA feature extraction
   extractPublicationLayoutFeatures(report);
-  const tDna = performance.now();
+  const tEnd = performance.now();
 
   const mem = process.memoryUsage();
-  const ingestMs = tIngest - t0;
-  const composeMs = tCompose - tIngest;
   return {
-    ingestMs,
-    composeMs,
-    ingestPlusComposeMs: ingestMs + composeMs,
-    designDnaMs: tDna - tCompose,
+    ingestMs: round2(tIngest - tStart),
+    multiArticleComposeMs: round2(tMultiCompose - tIngest),
+    multiFrameComposeMs: round2(tMultiFrame - tMultiCompose),
+    qcMs: round2(tQc - tMultiFrame),
+    docxFidelityMs: round2(tDocxFidelity - tQc),
+    bundleMs: round2(tBundle - tDocxFidelity),
+    designDnaMs: round2(tEnd - tBundle),
+    totalPipelineMs: round2(tEnd - tStart),
     rssBytes: mem.rss,
     heapUsedBytes: mem.heapUsed,
   };
 }
 
-async function benchmarkPageCount(pageCount: number): Promise<IssueBenchmarkResult> {
+async function benchmarkArticleCount(
+  articleCount: number,
+  warmRuns: number
+): Promise<MultiArticleBenchmarkResult> {
+  const pageCount = articleCount % 2 === 0 ? articleCount : articleCount + 1;
   const tBuildStart = performance.now();
   const idmlBuffer = await buildScaledSyntheticIdml(pageCount);
-  const docxBuffer = await buildSyntheticDocxBuffer('complex-article');
+  const docxBuffers = await Promise.all(
+    Array.from({ length: articleCount }, (_, idx) => buildScaledSyntheticDocx(idx + 1))
+  );
+  const totalDocxBytes = docxBuffers.reduce((sum, buf) => sum + buf.byteLength, 0);
   const fixtureBuildMs = round2(performance.now() - tBuildStart);
 
-  // Cold run (1st invocation for this fixture size)
-  const coldRaw = await runSingleIteration(idmlBuffer, docxBuffer, pageCount, 'cold');
+  // Clear all caches before the cold-cache measurement
+  clearSharedIdmlSnapshotCache();
+  clearSharedValidatedDocxCache();
+  serverParsedArchiveCache.clear();
 
-  // Warm runs
+  const cold = await runSingleIteration(idmlBuffer, docxBuffers, articleCount, 'cold');
+
   const ingestSamples: number[] = [];
-  const composeSamples: number[] = [];
-  const ingestPlusComposeSamples: number[] = [];
-  const dnaSamples: number[] = [];
-  let peakRssBytes = coldRaw.rssBytes;
-  let peakHeapUsedBytes = coldRaw.heapUsedBytes;
+  const multiComposeSamples: number[] = [];
+  const multiFrameSamples: number[] = [];
+  const qcSamples: number[] = [];
+  const docxFidelitySamples: number[] = [];
+  const bundleSamples: number[] = [];
+  const designDnaSamples: number[] = [];
+  const totalSamples: number[] = [];
+  let peakRssBytes = cold.rssBytes;
+  let peakHeapUsedBytes = cold.heapUsedBytes;
 
-  for (let i = 1; i <= WARM_RUNS; i++) {
-    const sample = await runSingleIteration(idmlBuffer, docxBuffer, pageCount, `warm-${i}`);
+  for (let i = 1; i <= warmRuns; i++) {
+    const sample = await runSingleIteration(idmlBuffer, docxBuffers, articleCount, `warm-${i}`);
     ingestSamples.push(sample.ingestMs);
-    composeSamples.push(sample.composeMs);
-    ingestPlusComposeSamples.push(sample.ingestPlusComposeMs);
-    dnaSamples.push(sample.designDnaMs);
+    multiComposeSamples.push(sample.multiArticleComposeMs);
+    multiFrameSamples.push(sample.multiFrameComposeMs);
+    qcSamples.push(sample.qcMs);
+    docxFidelitySamples.push(sample.docxFidelityMs);
+    bundleSamples.push(sample.bundleMs);
+    designDnaSamples.push(sample.designDnaMs);
+    totalSamples.push(sample.totalPipelineMs);
     if (sample.rssBytes > peakRssBytes) peakRssBytes = sample.rssBytes;
     if (sample.heapUsedBytes > peakHeapUsedBytes) peakHeapUsedBytes = sample.heapUsedBytes;
   }
 
-  const ingestPlusCompose = summarize(ingestPlusComposeSamples);
   return {
+    articleCount,
     pageCount,
     spreadCount: pageCount / 2,
     activeStoryCount: pageCount,
     idmlBytes: idmlBuffer.byteLength,
-    docxBytes: docxBuffer.byteLength,
-    warmRuns: WARM_RUNS,
+    totalDocxBytes,
+    warmRuns,
     fixtureBuildMs,
-    cold: {
-      ingestMs: round2(coldRaw.ingestMs),
-      composeMs: round2(coldRaw.composeMs),
-      ingestPlusComposeMs: round2(coldRaw.ingestPlusComposeMs),
-      designDnaMs: round2(coldRaw.designDnaMs),
-      rssBytes: coldRaw.rssBytes,
-      heapUsedBytes: coldRaw.heapUsedBytes,
-    },
+    cold,
     warm: {
       ingest: summarize(ingestSamples),
-      compose: summarize(composeSamples),
-      ingestPlusCompose,
-      designDna: summarize(dnaSamples),
+      multiArticleCompose: summarize(multiComposeSamples),
+      multiFrameCompose: summarize(multiFrameSamples),
+      qc: summarize(qcSamples),
+      docxFidelity: summarize(docxFidelitySamples),
+      bundle: summarize(bundleSamples),
+      designDna: summarize(designDnaSamples),
+      totalPipeline: summarize(totalSamples),
       peakRssBytes,
       peakHeapUsedBytes,
     },
-    targetP95Ms: TARGET_INGEST_PLUS_COMPOSE_P95_MS,
-    meetsIngestPlusComposeTarget: ingestPlusCompose.p95Ms <= TARGET_INGEST_PLUS_COMPOSE_P95_MS,
+    cacheStatsAfterWarm: {
+      idml: getSharedIdmlSnapshotCacheStats(),
+      docxArchive: getSharedValidatedDocxCacheStats(),
+    },
   };
 }
 
+function parseCliArgs(argv: string[]): { articleCounts: number[]; warmRuns: number } {
+  let articleCounts = DEFAULT_ARTICLE_COUNTS;
+  let warmRuns = DEFAULT_WARM_RUNS;
+  for (const arg of argv) {
+    if (arg.startsWith('--articles=')) {
+      const parsed = arg
+        .slice('--articles='.length)
+        .split(',')
+        .map((v) => Number(v.trim()))
+        .filter((v) => Number.isInteger(v) && v >= 2);
+      if (parsed.length > 0) articleCounts = parsed;
+    } else if (arg.startsWith('--warm-runs=')) {
+      const parsed = Number(arg.slice('--warm-runs='.length));
+      if (Number.isInteger(parsed) && parsed >= 1) warmRuns = parsed;
+    }
+  }
+  return { articleCounts, warmRuns };
+}
+
 async function main() {
-  const results: IssueBenchmarkResult[] = [];
-  for (const pageCount of [48, 96]) {
-    results.push(await benchmarkPageCount(pageCount));
+  const { articleCounts, warmRuns } = parseCliArgs(process.argv.slice(2));
+  const results: MultiArticleBenchmarkResult[] = [];
+  for (const articleCount of articleCounts) {
+    results.push(await benchmarkArticleCount(articleCount, warmRuns));
   }
 
   const payload = {
-    schemaVersion: 1,
-    benchmarkId: 'FW-6.5.1-synthetic-baseline',
+    schemaVersion: 2,
+    benchmarkId: 'FW-6.5.2-content-addressed-cache-streaming-zip',
+    baselineSha: 'c6e644f',
     measuredAt: new Date().toISOString(),
     environment: {
       nodeVersion: process.version,

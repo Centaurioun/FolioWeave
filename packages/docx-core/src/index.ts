@@ -16,6 +16,14 @@ import {
 } from '../../idml-core/src/index.ts';
 
 export { buildDocxContentLedger } from './content-ledger.ts';
+export {
+  clearSharedValidatedDocxCache,
+  getOrLoadValidatedDocx,
+  getSharedValidatedDocxCacheStats,
+  resolveDocxSecurityLimits,
+  sharedValidatedDocxCache,
+  type ValidatedDocxArchiveSnapshot,
+} from './validated-docx-cache.ts';
 export type {
   ContentLedgerBlock,
   ContentLedgerCell,

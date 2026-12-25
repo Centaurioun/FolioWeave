@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
-import JSZip from 'jszip';
 import { XMLBuilder, XMLParser, XMLValidator } from 'fast-xml-parser';
 import {
   assertXmlSafeNoEntities,
+  getOrInspectIdmlSnapshot,
   inspectIdmlBuffer,
-  loadAndValidateZipArchive,
+  parseRawZipArchive,
+  readRawZipEntryDecompressed,
+  writeDeterministicZip,
   type ZipSecurityLimits,
+  type ZipWriteEntry,
 } from '../index.ts';
 import type { IdmlInspectionReport } from '../../../contracts/src/index.ts';
 import {
@@ -860,17 +863,18 @@ export async function composeMultiFrameIdmlPackage(
     seenFrameIds.add(frame.frameId);
   }
 
-  const report = await inspectIdmlBuffer(request.source, {
+  const snapshot = await getOrInspectIdmlSnapshot(request.source, {
     fileId: 'multiframe-source',
     fileName: 'source.idml',
   });
-  const sourceEntries = (await loadAndValidateZipArchive(request.source, zipLimits)).entries;
+  const report = snapshot.report;
+  const sourceRawZip = parseRawZipArchive(request.source, zipLimits);
 
-  const storyMatches = report.stories.filter((s) => s.storyId === request.storyId);
-  if (storyMatches.length !== 1) {
+  const storyCount = snapshot.storyCountsById.get(request.storyId) ?? 0;
+  const targetStory = snapshot.storiesById.get(request.storyId);
+  if (storyCount !== 1 || !targetStory) {
     throw new Error(`Target Story is missing or ambiguous: ${request.storyId}`);
   }
-  const targetStory = storyMatches[0]!;
   if (
     !targetStory.isActive ||
     targetStory.storyContext !== 'document-active' ||
@@ -887,42 +891,32 @@ export async function composeMultiFrameIdmlPackage(
     request.characterStyleId
   );
   for (const paragraph of paragraphs) {
-    if (!report.styles.some((s) => s.styleId === paragraph.paragraphStyleId && s.kind === 'paragraph')) {
+    if (!snapshot.paragraphStyleIds.has(paragraph.paragraphStyleId)) {
       throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
     }
     if (
       paragraph.characterStyleId &&
-      !report.styles.some((s) => s.styleId === paragraph.characterStyleId && s.kind === 'character')
+      !snapshot.characterStyleIds.has(paragraph.characterStyleId)
     ) {
       throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
     }
     for (const run of paragraph.characterRuns ?? []) {
-      if (run.characterStyleId && !report.styles.some((s) => s.styleId === run.characterStyleId && s.kind === 'character')) {
+      if (run.characterStyleId && !snapshot.characterStyleIds.has(run.characterStyleId)) {
         throw new Error(`Character style ID does not resolve to a document character style: ${run.characterStyleId}`);
       }
     }
   }
 
-  const existingFramesById = new Map(report.textFrames.map((f) => [f.frameId, f]));
-  const existingSpreadsById = new Map(report.spreads.map((s) => [s.spreadId, s]));
+  const existingFramesById = snapshot.framesById;
+  const existingSpreadsById = snapshot.spreadsById;
   const existingPagesById = new Map(
     report.spreads.flatMap((s) => s.pages.map((p) => [p.pageId, { page: p, spreadId: s.spreadId }]))
   );
-  const pageTransformsById = new Map<string, string>();
-  for (const [entryPath, entry] of sourceEntries) {
-    if (!entryPath.startsWith('Spreads/') || !entryPath.endsWith('.xml')) continue;
-    const parsed = geometryParser.parse(entry.buffer.toString('utf8')) as Record<string, any>;
-    const spreadNode = parsed['idPkg:Spread']?.Spread;
-    const pageNodes = Array.isArray(spreadNode?.Page) ? spreadNode.Page : spreadNode?.Page ? [spreadNode.Page] : [];
-    for (const child of pageNodes) {
-      const pageId = child?.['@_Self'];
-      const pageTransform = child?.['@_ItemTransform'];
-      if (typeof pageId === 'string' && typeof pageTransform === 'string') {
-        if (pageTransformsById.has(pageId)) throw new Error(`Duplicate Page ID in source IDML: ${pageId}`);
-        pageTransformsById.set(pageId, pageTransform);
-      }
-    }
+  if (snapshot.duplicatePageIds.size > 0) {
+    const firstDuplicate = snapshot.duplicatePageIds.values().next().value;
+    throw new Error(`Duplicate Page ID in source IDML: ${firstDuplicate}`);
   }
+  const pageTransformsById = snapshot.pageTransformsById;
 
   // Every currently linked frame for targetStory must remain explicitly accounted for.
   for (const existingRefId of targetStory.referencedByFrameIds) {
@@ -1018,12 +1012,13 @@ export async function composeMultiFrameIdmlPackage(
     }
   }
 
-  // Build updated Story XML using the existing AST-safe rewriter.
-  const storyEntry = sourceEntries.get(targetStory.filePath);
-  if (!storyEntry) {
+  // Build updated Story XML using the existing AST-safe rewriter (decompressing only target Story).
+  const storyRawEntry = sourceRawZip.entries.get(targetStory.filePath);
+  if (!storyRawEntry) {
     throw new Error(`Target Story package entry is missing: ${targetStory.filePath}`);
   }
-  const updatedStoryXml = rewriteStoryXml(storyEntry.buffer.toString('utf8'), paragraphs);
+  const storyBuffer = await readRawZipEntryDecompressed(storyRawEntry, zipLimits, 0);
+  const updatedStoryXml = rewriteStoryXml(storyBuffer.toString('utf8'), paragraphs);
   const updatedStoryBuf = Buffer.from(updatedStoryXml, 'utf8');
 
   // Verify Story XML round-trip preserves exact paragraph count, text, and style IDs.
@@ -1081,7 +1076,7 @@ export async function composeMultiFrameIdmlPackage(
       if (!NEW_SPREAD_PATH_REGEX.test(spreadPath)) {
         throw new Error(`Unsafe generated spread path: ${spreadPath}`);
       }
-      if (sourceEntries.has(spreadPath)) {
+      if (sourceRawZip.entries.has(spreadPath)) {
         throw new Error(`Generated spread path collides with existing archive entry: ${spreadPath}`);
       }
       addedSpreadPaths.push(spreadPath);
@@ -1092,12 +1087,13 @@ export async function composeMultiFrameIdmlPackage(
   addedSpreadPaths.sort((a, b) => a.localeCompare(b, 'en'));
   existingTargetSpreadPaths.sort((a, b) => a.localeCompare(b, 'en'));
 
-  const designMapEntry = sourceEntries.get('designmap.xml');
-  if (!designMapEntry) {
+  const designMapRawEntry = sourceRawZip.entries.get('designmap.xml');
+  if (!designMapRawEntry) {
     throw new Error('designmap.xml entry is missing from source IDML archive.');
   }
+  const designMapBuffer = await readRawZipEntryDecompressed(designMapRawEntry, zipLimits, 0);
   const { xml: updatedDesignMapXml, domVersion } = registerSpreadsInDesignMap(
-    designMapEntry.buffer.toString('utf8'),
+    designMapBuffer.toString('utf8'),
     addedSpreadPaths,
     existingTargetSpreadPaths
   );
@@ -1114,12 +1110,13 @@ export async function composeMultiFrameIdmlPackage(
 
   for (const mut of spreadMutations.values()) {
     if (mut.existingPath !== null) {
-      const srcSpread = sourceEntries.get(mut.existingPath);
-      if (!srcSpread) {
+      const srcSpreadRaw = sourceRawZip.entries.get(mut.existingPath);
+      if (!srcSpreadRaw) {
         throw new Error(`Existing spread entry missing from archive: ${mut.existingPath}`);
       }
+      const srcSpreadBuf = await readRawZipEntryDecompressed(srcSpreadRaw, zipLimits, 0);
       const xml = updateSpreadXml(
-        srcSpread.buffer.toString('utf8'),
+        srcSpreadBuf.toString('utf8'),
         mut.updates,
         [...mut.newPages.values()],
         mut.newFrames
@@ -1138,71 +1135,113 @@ export async function composeMultiFrameIdmlPackage(
     }
   }
 
-  // Assemble final deterministic ZIP archive.
-  const allEntries = new Map<string, Buffer>();
-  for (const [entryPath, entry] of sourceEntries) {
-    allEntries.set(entryPath, replacementEntries.get(entryPath) ?? entry.buffer);
-  }
-  for (const addedPath of addedSpreadPaths) {
-    allEntries.set(addedPath, replacementEntries.get(addedPath)!);
-  }
-
-  const ordered = [...allEntries.entries()].sort(([a], [b]) =>
+  // Assemble final deterministic ZIP archive with raw compressed-entry passthrough for untouched entries.
+  const allPaths = new Set<string>([...sourceRawZip.entries.keys(), ...addedSpreadPaths]);
+  const orderedPaths = [...allPaths].sort((a, b) =>
     a === 'mimetype' ? -1 : b === 'mimetype' ? 1 : a.localeCompare(b, 'en')
   );
-  if (ordered[0]?.[0] !== 'mimetype') {
+  if (orderedPaths[0] !== 'mimetype') {
     throw new Error('IDML mimetype entry is missing.');
   }
 
-  const zip = new JSZip();
-  for (const [entryPath, data] of ordered) {
-    zip.file(entryPath, data, {
-      compression: entryPath === 'mimetype' ? 'STORE' : 'DEFLATE',
-      date: deterministicZipDate,
-      createFolders: false,
-    });
+  const writeEntries: ZipWriteEntry[] = [];
+  for (const entryPath of orderedPaths) {
+    const replacementBuf = replacementEntries.get(entryPath);
+    if (replacementBuf) {
+      writeEntries.push({
+        kind: 'uncompressed',
+        path: entryPath,
+        data: replacementBuf,
+        compression: entryPath === 'mimetype' ? 'STORE' : 'DEFLATE',
+        compressionLevel: 6,
+      });
+      continue;
+    }
+    const srcRaw = sourceRawZip.entries.get(entryPath)!;
+    if (entryPath === 'mimetype' && srcRaw.compressionMethod !== 0) {
+      const mimeBytes = await readRawZipEntryDecompressed(srcRaw, zipLimits, 0);
+      writeEntries.push({
+        kind: 'uncompressed',
+        path: entryPath,
+        data: mimeBytes,
+        compression: 'STORE',
+      });
+    } else {
+      writeEntries.push({
+        kind: 'raw-passthrough',
+        path: entryPath,
+        compressionMethod: srcRaw.compressionMethod as 0 | 8,
+        crc32: srcRaw.crc32,
+        uncompressedSize: srcRaw.uncompressedSize,
+        compressedData: srcRaw.compressedData,
+      });
+    }
   }
-  const output = await zip.generateAsync({
-    type: 'nodebuffer',
-    mimeType: 'application/vnd.adobe.indesign-idml-package',
-    compression: 'DEFLATE',
-    compressionOptions: { level: 6 },
-  });
 
-  // Strict allowlist verification on rebuilt package.
-  const afterArchive = await loadAndValidateZipArchive(output, zipLimits);
+  const output = writeDeterministicZip(writeEntries);
+
+  // Strict allowlist verification on rebuilt package via raw Central Directory + selective decompression.
+  const afterRawZip = parseRawZipArchive(output, zipLimits);
   const addedSpreadSet = new Set(addedSpreadPaths);
   const modifiedPaths: string[] = [];
 
-  for (const [entryPath, entry] of sourceEntries) {
-    const outEntry = afterArchive.entries.get(entryPath);
-    if (!outEntry) {
+  for (const [entryPath, srcRaw] of sourceRawZip.entries) {
+    const outRaw = afterRawZip.entries.get(entryPath);
+    if (!outRaw) {
       throw new Error(`Output package entry was removed: ${entryPath}`);
     }
-    if (!outEntry.buffer.equals(entry.buffer)) {
+    const replacementBuf = replacementEntries.get(entryPath);
+    if (replacementBuf) {
       if (!allowedModifiedPaths.has(entryPath)) {
         throw new Error(`Untouched IDML package entry changed: ${entryPath}`);
       }
-      if (!outEntry.buffer.equals(replacementEntries.get(entryPath)!)) {
+      const outBuf = await readRawZipEntryDecompressed(outRaw, zipLimits, 0);
+      if (!outBuf.equals(replacementBuf)) {
         throw new Error(`Modified entry failed byte-level verification: ${entryPath}`);
       }
-      modifiedPaths.push(entryPath);
+      if (
+        outRaw.crc32 !== srcRaw.crc32 ||
+        outRaw.uncompressedSize !== srcRaw.uncompressedSize ||
+        !outRaw.compressedData.equals(srcRaw.compressedData)
+      ) {
+        modifiedPaths.push(entryPath);
+      }
+    } else if (entryPath === 'mimetype' && srcRaw.compressionMethod !== 0) {
+      const [srcMime, outMime] = await Promise.all([
+        readRawZipEntryDecompressed(srcRaw, zipLimits, 0),
+        readRawZipEntryDecompressed(outRaw, zipLimits, 0),
+      ]);
+      if (!outMime.equals(srcMime)) {
+        throw new Error(`Untouched IDML package entry changed: ${entryPath}`);
+      }
+    } else if (
+      outRaw.compressionMethod !== srcRaw.compressionMethod ||
+      outRaw.crc32 !== srcRaw.crc32 ||
+      outRaw.uncompressedSize !== srcRaw.uncompressedSize ||
+      !outRaw.compressedData.equals(srcRaw.compressedData)
+    ) {
+      throw new Error(`Untouched IDML package entry changed: ${entryPath}`);
     }
   }
-  for (const entryPath of afterArchive.entries.keys()) {
-    if (!sourceEntries.has(entryPath)) {
+  for (const entryPath of afterRawZip.entries.keys()) {
+    if (!sourceRawZip.entries.has(entryPath)) {
       if (!addedSpreadSet.has(entryPath)) {
         throw new Error(`Disallowed output package entry was added: ${entryPath}`);
       }
-      if (!afterArchive.entries.get(entryPath)!.buffer.equals(replacementEntries.get(entryPath)!)) {
+      const outBuf = await readRawZipEntryDecompressed(afterRawZip.entries.get(entryPath)!, zipLimits, 0);
+      if (!outBuf.equals(replacementEntries.get(entryPath)!)) {
         throw new Error(`Added spread entry failed byte-level verification: ${entryPath}`);
       }
     }
   }
-  if (sourceEntries.has('Resources/Styles.xml')) {
-    const beforeStyles = sourceEntries.get('Resources/Styles.xml')!.buffer;
-    const afterStyles = afterArchive.entries.get('Resources/Styles.xml')!.buffer;
-    if (!beforeStyles.equals(afterStyles)) {
+  if (sourceRawZip.entries.has('Resources/Styles.xml')) {
+    const beforeStyles = sourceRawZip.entries.get('Resources/Styles.xml')!;
+    const afterStyles = afterRawZip.entries.get('Resources/Styles.xml')!;
+    if (
+      beforeStyles.crc32 !== afterStyles.crc32 ||
+      beforeStyles.uncompressedSize !== afterStyles.uncompressedSize ||
+      !beforeStyles.compressedData.equals(afterStyles.compressedData)
+    ) {
       throw new Error('TYPOGRAPHY_MUTATION_FORBIDDEN: Resources/Styles.xml was modified.');
     }
   }

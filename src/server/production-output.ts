@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import JSZip from 'jszip';
 import {
   IdmlInspectionReport,
   IssuePlanArticleItem,
@@ -9,6 +8,10 @@ import {
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
 } from '../../packages/contracts/src/index.ts';
+import {
+  writeDeterministicZip,
+  type ZipWriteEntry,
+} from '../../packages/idml-core/src/index.ts';
 import { buildArticleEditorialLedger } from '../../packages/docx-core/src/index.ts';
 import {
   buildOfflineProofBundle,
@@ -20,7 +23,6 @@ import {
 
 const sha256 = (bytes: Buffer): string => crypto.createHash('sha256').update(bytes).digest('hex');
 const safeArticleKey = (articleId: string): string => sha256(Buffer.from(articleId, 'utf8')).slice(0, 20);
-const ZIP_DATE = new Date('2000-01-01T00:00:00.000Z');
 
 export interface IssueProductionOutputInput {
   projectId: string;
@@ -102,15 +104,26 @@ function validateInput(input: IssueProductionOutputInput): {
     if (!articlesById.has(articleId)) throw new Error(`Issue plan article is unavailable: ${articleId}`);
   }
 
+  const storiesById = new Map(input.layoutReport.stories.map(candidate => [candidate.storyId, candidate]));
+  const visibleFramesByStoryId = new Map<string, string[]>();
+  for (const frame of input.layoutReport.textFrames) {
+    if (frame.parentStoryId && frame.spreadType === 'document-spread' && frame.isVisible) {
+      let ids = visibleFramesByStoryId.get(frame.parentStoryId);
+      if (!ids) {
+        ids = [];
+        visibleFramesByStoryId.set(frame.parentStoryId, ids);
+      }
+      ids.push(frame.frameId);
+    }
+  }
+
   const warnings: string[] = [];
   const placements = plan.articles.map((item): PlacementRecord => {
     const notes = item.notes ? [item.notes] : [];
-    const story = item.targetStoryId ? input.layoutReport.stories.find(candidate => candidate.storyId === item.targetStoryId) : null;
+    const story = item.targetStoryId ? (storiesById.get(item.targetStoryId) ?? null) : null;
     const scopeMatches = item.targetIssueFileId === input.layoutFile.fileId;
     const storyActive = story?.isActive === true && story.storyContext === 'document-active';
-    const targetFrameIds = story ? input.layoutReport.textFrames
-      .filter(frame => frame.parentStoryId === story.storyId && frame.spreadType === 'document-spread' && frame.isVisible)
-      .map(frame => frame.frameId) : [];
+    const targetFrameIds = story ? [...(visibleFramesByStoryId.get(story.storyId) ?? [])] : [];
     if (!scopeMatches) {
       const message = `${item.articleId}: bağlı IDML kaynak dosyası yok veya farklı; çıktı eşleştirmesi inceleme bekliyor.`;
       warnings.push(message);
@@ -163,10 +176,27 @@ function validateInput(input: IssueProductionOutputInput): {
  */
 export async function buildIssueProductionOutput(input: IssueProductionOutputInput): Promise<IssueProductionOutput> {
   const { plan, articlesById, warnings, placements } = validateInput(input);
-  const zip = new JSZip();
-  const put = (path: string, bytes: Buffer | string) => zip.file(path, bytes, { date: ZIP_DATE, createFolders: false });
+  const zipEntries: ZipWriteEntry[] = [];
+  const putStoredArchive = (path: string, bytes: Buffer) => {
+    zipEntries.push({
+      kind: 'uncompressed',
+      path,
+      data: bytes,
+      compression: 'STORE',
+    });
+  };
+  const putDeflatedJson = (path: string, jsonText: string) => {
+    zipEntries.push({
+      kind: 'uncompressed',
+      path,
+      data: Buffer.from(jsonText, 'utf8'),
+      compression: 'DEFLATE',
+      compressionLevel: 6,
+    });
+  };
 
-  put('sources/layout.idml', input.layoutBytes);
+  // Already-compressed IDML container is stored without redundant DEFLATE re-compression.
+  putStoredArchive('sources/layout.idml', input.layoutBytes);
   const articleSourceFileIds: string[] = [];
   const sourceArticleSha256: Record<string, string> = {};
   const articleLedgers: Array<{ articleId: string; sourceFileId: string; sourceSha256: string; path: string }> = [];
@@ -176,7 +206,8 @@ export async function buildIssueProductionOutput(input: IssueProductionOutputInp
     if (sourceDocxBytes) {
       if (sha256(sourceDocxBytes) !== article.sourceSha256) throw new Error(`DOCX source hash mismatch: ${article.sourceFileId}`);
       const sourcePath = `sources/article-${safeArticleKey(article.articleId)}.docx`;
-      put(sourcePath, sourceDocxBytes);
+      // Already-compressed DOCX container is stored without redundant DEFLATE re-compression.
+      putStoredArchive(sourcePath, sourceDocxBytes);
       articleSourceFileIds.push(article.sourceFileId);
       sourceArticleSha256[article.sourceFileId] = article.sourceSha256;
     } else {
@@ -184,7 +215,7 @@ export async function buildIssueProductionOutput(input: IssueProductionOutputInp
     }
     const ledgerPath = `editorial/article-${safeArticleKey(article.articleId)}.json`;
     const ledger = buildArticleEditorialLedger(article);
-    put(ledgerPath, JSON.stringify(ledger, null, 2));
+    putDeflatedJson(ledgerPath, JSON.stringify(ledger, null, 2));
     articleLedgers.push({ articleId: article.articleId, sourceFileId: article.sourceFileId, sourceSha256: article.sourceSha256, path: ledgerPath });
   }
 
@@ -217,11 +248,8 @@ export async function buildIssueProductionOutput(input: IssueProductionOutputInp
     provenance,
     nativeLayoutVerified: false,
   };
-  put('manifest.json', JSON.stringify(manifest, null, 2));
-  const bytes = await zip.generateAsync({
-    type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 6 },
-    mimeType: 'application/zip', platform: 'UNIX',
-  });
+  putDeflatedJson('manifest.json', JSON.stringify(manifest, null, 2));
+  const bytes = writeDeterministicZip(zipEntries);
   const safeIssue = plan.issueNumber.replace(/[^a-zA-Z0-9_-]/g, '_') || 'issue';
   return {
     bytes,

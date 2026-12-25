@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
 import { XMLParser } from 'fast-xml-parser';
 import {
-  assertXmlSafeNoEntities,
-  loadAndValidateZipArchive,
-  type ZipSecurityLimits,
-} from '../../idml-core/src/index.ts';
+  getOrLoadValidatedDocx,
+  resolveDocxSecurityLimits,
+  type ValidatedDocxArchiveSnapshot,
+} from './validated-docx-cache.ts';
 
 export interface ContentLedgerOptions {
   articleId?: string;
@@ -15,6 +15,8 @@ export interface ContentLedgerOptions {
   maxSingleEntryUncompressedBytes?: number;
   maxEntries?: number;
   maxCompressionRatio?: number;
+  /** Optional pre-validated DOCX snapshot from the content-addressed cache. */
+  validatedDocx?: Readonly<ValidatedDocxArchiveSnapshot>;
 }
 
 type XmlNode = Record<string, any> & { ':@'?: Record<string, string> };
@@ -471,18 +473,13 @@ function parseNotes(entries: ArchiveEntries, partPath: 'word/footnotes.xml' | 'w
 
 /** Extracts a source-ordered fidelity ledger without changing source bytes or legacy Composer projections. */
 export async function buildDocxContentLedger(buffer: Buffer, options: ContentLedgerOptions = {}): Promise<DocxContentLedger> {
-  const maxUncompressed = options.maxUncompressedBytes ?? 60 * 1024 * 1024;
-  const limits: ZipSecurityLimits = {
-    archiveLabel: 'DOCX', maxCompressedBytes: options.maxCompressedBytes ?? 25 * 1024 * 1024,
-    maxUncompressedBytes: maxUncompressed,
-    maxSingleEntryUncompressedBytes: options.maxSingleEntryUncompressedBytes ?? Math.min(maxUncompressed, 25 * 1024 * 1024),
-    maxEntries: options.maxEntries ?? 1000, maxCompressionRatio: options.maxCompressionRatio ?? 120,
-  };
-  const { entries } = await loadAndValidateZipArchive(buffer, limits);
-  if (!entries.has('word/document.xml')) throw new Error('Invalid DOCX: word/document.xml is missing.');
-  for (const [name, entry] of entries) if (name.endsWith('.xml') || name.endsWith('.rels')) assertXmlSafeNoEntities(entry.buffer.toString('utf8'), name);
+  const limits = resolveDocxSecurityLimits(options);
+  const validated = options.validatedDocx ?? (await getOrLoadValidatedDocx(buffer, limits, {
+    missingDocumentError: 'Invalid DOCX: word/document.xml is missing.',
+  }));
+  const entries = validated.entries as unknown as Map<string, { buffer: Buffer }>;
   const partPath = 'word/document.xml'; const rels = parseRelationships(entries, partPath);
-  const document = parser.parse(entries.get(partPath)!.buffer.toString('utf8')) as XmlNode[];
+  const document = validated.documentAst as XmlNode[];
   let body: XmlNode | undefined;
   for (const root of document) for (const child of children(root)) if (is(child, 'body')) body = child;
   if (!body) throw new Error('Invalid DOCX: w:body is missing.');
