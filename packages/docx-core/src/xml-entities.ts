@@ -1,0 +1,46 @@
+const PREDEFINED_XML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+};
+
+const XML_ENTITY_PATTERN = /&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g;
+
+function isValidXml10CodePoint(codePoint: number): boolean {
+  if (!Number.isSafeInteger(codePoint)) return false;
+  return (
+    codePoint === 0x09 ||
+    codePoint === 0x0a ||
+    codePoint === 0x0d ||
+    (codePoint >= 0x20 && codePoint <= 0xd7ff) ||
+    (codePoint >= 0xe000 && codePoint <= 0xfffd) ||
+    (codePoint >= 0x10000 && codePoint <= 0x10ffff)
+  );
+}
+
+/**
+ * Decodes the five predefined XML 1.0 entities and valid XML 1.0 numeric
+ * character references in a single pass while keeping parser entity expansion
+ * disabled (`processEntities: false`).
+ */
+export function decodeXmlEntities(value: string): string {
+  if (!value.includes('&')) return value;
+  return value.replace(XML_ENTITY_PATTERN, (match, entity: string) => {
+    const predefined = PREDEFINED_XML_ENTITIES[entity];
+    if (predefined !== undefined) return predefined;
+
+    if (entity.startsWith('#x')) {
+      const codePoint = Number.parseInt(entity.slice(2), 16);
+      return isValidXml10CodePoint(codePoint) ? String.fromCodePoint(codePoint) : match;
+    }
+
+    if (entity.startsWith('#')) {
+      const codePoint = Number.parseInt(entity.slice(1), 10);
+      return isValidXml10CodePoint(codePoint) ? String.fromCodePoint(codePoint) : match;
+    }
+
+    return match;
+  });
+}

@@ -7,6 +7,7 @@ import {
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 import type { DocxContentLedger } from './content-ledger.ts';
+import { decodeXmlEntities } from './xml-entities.ts';
 
 export const RevisionEditorialPolicySchema = z.enum([
   'preserve-original',
@@ -137,7 +138,7 @@ function collectText(nodes: XmlNode[]): string {
     const local = getLocalName(name);
     if (local === 't') {
       for (const child of getChildren(node)) {
-        if ('#text' in child) out += String(child['#text'] ?? '');
+        if ('#text' in child) out += decodeXmlEntities(String(child['#text'] ?? ''));
       }
     } else if (local === 'tab') {
       out += '\t';
@@ -163,9 +164,10 @@ async function scanDocxComments(sourceDocxBytes: Buffer): Promise<CommentSummary
     if (getLocalName(getTagName(root) ?? '') !== 'comments') continue;
     for (const child of getChildren(root)) {
       if (getLocalName(getTagName(child) ?? '') !== 'comment') continue;
+      const rawAuthor = getAttr(child, 'author');
       results.push({
         id: getAttr(child, 'id') ?? `comment-${results.length + 1}`,
-        author: getAttr(child, 'author'),
+        author: rawAuthor === null ? null : decodeXmlEntities(rawAuthor),
         date: getAttr(child, 'date'),
         text: collectText(getChildren(child)),
       });

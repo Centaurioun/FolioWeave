@@ -5,6 +5,7 @@ import {
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
+import { decodeXmlEntities } from './xml-entities.ts';
 
 export interface ContentLedgerOptions {
   articleId?: string;
@@ -162,7 +163,7 @@ function attr(node: XmlNode, name: string): string | null {
 function is(node: XmlNode, name: string): boolean { const value = tag(node); return value === name || value?.endsWith(`:${name}`) === true; }
 function digest(value: string | Buffer): string { return crypto.createHash('sha256').update(value).digest('hex'); }
 function xmlText(nodes: XmlNode[]): string {
-  return nodes.map((node) => '#text' in node ? String(node['#text']) : '').join('');
+  return nodes.map((node) => '#text' in node ? decodeXmlEntities(String(node['#text'])) : '').join('');
 }
 function collectText(nodes: XmlNode[]): string {
   let text = '';
@@ -187,10 +188,6 @@ function collectAcceptedText(nodes: XmlNode[]): string {
   return text;
 }
 function getTextElement(node: XmlNode): string { return xmlText(children(node)); }
-function decodeXmlAttribute(value: string): string {
-  const entities: Record<string, string> = { '&quot;': '"', '&apos;': "'", '&amp;': '&', '&lt;': '<', '&gt;': '>' };
-  return value.replace(/&(?:quot|apos|amp|lt|gt);/g, (entity) => entities[entity] ?? entity);
-}
 function isOn(node: XmlNode): boolean { const value = attr(node, 'val'); return value !== '0' && value !== 'false' && value !== 'none'; }
 
 function parseRelationships(entries: Map<string, { buffer: Buffer }>, partPath: string): RelationshipMap {
@@ -202,7 +199,9 @@ function parseRelationships(entries: Map<string, { buffer: Buffer }>, partPath: 
   const output = new Map<string, { target: string; external: boolean; type: string | null }>();
   for (const root of tree) for (const relationship of children(root)) {
     if (!is(relationship, 'Relationship')) continue;
-    const id = attr(relationship, 'Id'); const target = attr(relationship, 'Target');
+    const id = attr(relationship, 'Id');
+    const rawTarget = attr(relationship, 'Target');
+    const target = rawTarget === null ? null : decodeXmlEntities(rawTarget);
     if (id && target) {
       const previous = output.get(id);
       output.set(id, { target, external: attr(relationship, 'TargetMode') === 'External', type: attr(relationship, 'Type'), ...(previous ? { ambiguous: true } : {}) });
@@ -311,7 +310,8 @@ function parseParagraph(node: XmlNode, blockId: string, sourcePath: string, rels
           const collectDeleted = (items: XmlNode[]) => { for (const item of items) { if (is(item, 'delText') || is(item, 't')) revText.push(getTextElement(item)); else collectDeleted(children(item)); } };
           collectDeleted(children(child));
         }
-        out.revisions.push({ kind, revisionId: attr(child, 'id'), author: attr(child, 'author'), date: attr(child, 'date'), text: kind === 'insertion' ? out.text.slice(begin) : revText.join(''), startUtf16: kind === 'insertion' ? begin : null, endUtf16: kind === 'insertion' ? out.text.length : null });
+        const rawAuthor = attr(child, 'author');
+        out.revisions.push({ kind, revisionId: attr(child, 'id'), author: rawAuthor === null ? null : decodeXmlEntities(rawAuthor), date: attr(child, 'date'), text: kind === 'insertion' ? out.text.slice(begin) : revText.join(''), startUtf16: kind === 'insertion' ? begin : null, endUtf16: kind === 'insertion' ? out.text.length : null });
         mark(sourcePath, `tracked-${kind}`, 'review-required', unsupportedAll, out.unsupported);
       } else if (is(child, 'drawing') || is(child, 'pict')) {
         const findBlips = (items: XmlNode[]) => { for (const item of items) { if (is(item, 'blip')) { const rid = attr(item, 'embed'); if (rid) out.mediaIds.push(rid); } else findBlips(children(item)); } };
@@ -323,7 +323,7 @@ function parseParagraph(node: XmlNode, blockId: string, sourcePath: string, rels
         walk(children(child), style, revision, hyperlinkTarget);
         const cachedResult = out.text.slice(startUtf16);
         const rawInstruction = attr(child, 'instr');
-        const instruction = rawInstruction === null ? null : decodeXmlAttribute(rawInstruction);
+        const instruction = rawInstruction === null ? null : decodeXmlEntities(rawInstruction);
         if (instruction) {
           out.fieldReferences.push({
             instruction,
@@ -396,7 +396,7 @@ function parseTable(node: XmlNode, prefix: string, rels: RelationshipMap, entrie
       const contents: ContentLedgerCell['contents'] = [];
       for (const item of children(cell)) {
         if ('#text' in item) {
-          const directText = String(item['#text'] ?? '');
+          const directText = decodeXmlEntities(String(item['#text'] ?? ''));
           if (directText.trim()) mark(`${prefix}/tr[${rowIndex}]/tc[${cellIndex}]`, 'table-cell-child-unsupported:#text', 'unsupported', unsupported, localUnsupported, directText);
         } else if (is(item, 'p')) {
           const pPath = `${prefix}/tr[${rowIndex}]/tc[${cellIndex}]/p[${paragraphs.length}]`;

@@ -14,6 +14,9 @@ import {
   loadAndValidateZipArchive,
   ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
+import { decodeXmlEntities } from './xml-entities.ts';
+
+export { decodeXmlEntities } from './xml-entities.ts';
 
 export { buildDocxContentLedger } from './content-ledger.ts';
 export type {
@@ -203,7 +206,7 @@ function extractDirectTextChildren(nodes: OrderedXmlNode[]): string {
   let out = '';
   for (const n of nodes) {
     if ('#text' in n && n['#text'] !== undefined) {
-      out += String(n['#text']);
+      out += decodeXmlEntities(String(n['#text']));
     }
   }
   return out;
@@ -377,7 +380,8 @@ function walkParagraphChildren(
       walkRunNode(children, acc, ctx);
     } else if (matchesTag(tag, 'ins')) {
       acc.hasTrackedChanges = true;
-      const author = getAttr(node, 'author');
+      const rawAuthor = getAttr(node, 'author');
+      const author = rawAuthor === null ? null : decodeXmlEntities(rawAuthor);
       const date = getAttr(node, 'date');
       const revBuf = { text: '' };
       walkParagraphChildren(children, acc, {
@@ -393,7 +397,8 @@ function walkParagraphChildren(
       });
     } else if (matchesTag(tag, 'del')) {
       acc.hasTrackedChanges = true;
-      const author = getAttr(node, 'author');
+      const rawAuthor = getAttr(node, 'author');
+      const author = rawAuthor === null ? null : decodeXmlEntities(rawAuthor);
       const date = getAttr(node, 'date');
       const revBuf = { text: '' };
       walkParagraphChildren(children, acc, {
@@ -410,7 +415,8 @@ function walkParagraphChildren(
     } else if (matchesTag(tag, 'moveFrom')) {
       acc.hasTrackedChanges = true;
       acc.unsupportedFlags.add('moveFrom');
-      const author = getAttr(node, 'author');
+      const rawAuthor = getAttr(node, 'author');
+      const author = rawAuthor === null ? null : decodeXmlEntities(rawAuthor);
       const date = getAttr(node, 'date');
       const revBuf = { text: '' };
       walkParagraphChildren(children, acc, {
@@ -427,7 +433,8 @@ function walkParagraphChildren(
     } else if (matchesTag(tag, 'moveTo')) {
       acc.hasTrackedChanges = true;
       acc.unsupportedFlags.add('moveTo');
-      const author = getAttr(node, 'author');
+      const rawAuthor = getAttr(node, 'author');
+      const author = rawAuthor === null ? null : decodeXmlEntities(rawAuthor);
       const date = getAttr(node, 'date');
       const revBuf = { text: '' };
       walkParagraphChildren(children, acc, {
@@ -655,7 +662,7 @@ export async function parseDocxBuffer(
     const arr = Array.isArray(relList) ? relList : relList ? [relList] : [];
     for (const r of arr) {
       if (r['@_Id'] && r['@_Target']) {
-        relMap.set(String(r['@_Id']), String(r['@_Target']));
+        relMap.set(String(r['@_Id']), decodeXmlEntities(String(r['@_Target'])));
       }
     }
   }
