@@ -244,7 +244,8 @@ function createIssuer(root: string) {
       issued.delete(attempt);
       verifyRepo(options, root);
       const record = readPrivate(root, 'claim-' + attempt.ordinal + '.json');
-      if (!record || attempt.runId !== runId || readPrivate(root, 'terminal-' + attempt.ordinal + '.json')) fail('CLAIM_CHANGED');
+      if (!record) return fail('CLAIM_CHANGED');
+      if (attempt.runId !== runId || readPrivate(root, 'terminal-' + attempt.ordinal + '.json')) fail('CLAIM_CHANGED');
       const claim = parseClaim(record.value, attempt.ordinal);
       if (claim.runId !== runId || claim.head !== options.head || claim.tree !== options.tree || claim.author !== options.author) fail('CLAIM_CHANGED');
     },

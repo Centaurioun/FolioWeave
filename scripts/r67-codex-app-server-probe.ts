@@ -170,7 +170,6 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
     complete('config');
     const thread = await request('thread','thread/start',{ephemeral:true,cwd:options.cwd ?? process.cwd(),approvalPolicy:'never',sandbox:'read-only'});
     if (!threadShape(thread.thread) || thread.thread.ephemeral !== true ||
-        
         thread.approvalPolicy !== 'never' || !object(thread.sandbox) ||
         thread.sandbox.type !== 'readOnly' || thread.sandbox.networkAccess !== false) failure('result_mismatch');
     const threadId = (thread.thread as RecordValue).id;
