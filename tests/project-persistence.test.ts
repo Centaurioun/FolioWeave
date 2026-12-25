@@ -206,20 +206,144 @@ test('directory fsync failure rolls back memory and fail-stops later manifest wr
   assert.throws(() => repository.createProject({ name: 'Blocked after uncertain durability', publicationTitle: 'Journal' }), /PERSISTENCE_STATE_UNCERTAIN/);
 });
 
-test('rejected DOCX imports remain visible after restart with their original bytes and rejection status', async (t) => {
+test('rejected DOCX imports remain visible after restart with rejection status without persisting .blob or heap buffer', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-rejected-docx-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
   const repository = new ProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Rejected import', publicationTitle: 'Journal' });
+  const blobsBefore = new Set(await readdir(path.join(root, 'source-bytes')));
   const rejectedBytes = Buffer.from('not a DOCX archive');
   await assert.rejects(repository.ingestBuffer(project.projectId, 'broken.docx', rejectedBytes, false));
   const rejected = repository.getWorkspaceSnapshot(project.projectId)!.files.find((file) => file.originalName === 'broken.docx');
   assert.equal(rejected?.status, 'rejected');
+  assert.equal(repository.getFileBuffer(rejected!.fileId), undefined);
+  assert.deepEqual(new Set(await readdir(path.join(root, 'source-bytes'))), blobsBefore);
+
   const reopened = new ProjectRepository(root);
   await reopened.ensureInitialized();
   assert.equal(reopened.getFile(rejected!.fileId)?.status, 'rejected');
-  assert.deepEqual(reopened.getFileBuffer(rejected!.fileId), rejectedBytes);
+  assert.equal(reopened.getFileBuffer(rejected!.fileId), undefined);
+});
+
+test('rejected IDML, forged PNG/JPEG, and unsupported INDD leave no .blob or fileBuffers entry while valid images persist', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-upload-validation-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = new ProjectRepository(root);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Upload validation', publicationTitle: 'Journal' });
+  const blobsBefore = new Set(await readdir(path.join(root, 'source-bytes')));
+
+  // Unsupported .indd / .indt must preserve honest status without writing unused binary blobs
+  const indd = await repository.ingestBuffer(project.projectId, 'native.indd', Buffer.from('binary-indd'), false);
+  assert.equal(indd.file.status, 'unsupported');
+  assert.equal(repository.getFileBuffer(indd.file.fileId), undefined);
+  assert.deepEqual(new Set(await readdir(path.join(root, 'source-bytes'))), blobsBefore);
+
+  // Rejected IDML leaves no .blob and no fileBuffers entry
+  await assert.rejects(repository.ingestBuffer(project.projectId, 'corrupt.idml', Buffer.from('not-an-idml-zip'), false));
+  const rejectedIdml = repository.getWorkspaceSnapshot(project.projectId)!.files.find((f) => f.originalName === 'corrupt.idml');
+  assert.equal(rejectedIdml?.status, 'rejected');
+  assert.equal(repository.getFileBuffer(rejectedIdml!.fileId), undefined);
+  assert.deepEqual(new Set(await readdir(path.join(root, 'source-bytes'))), blobsBefore);
+
+  // Forged PNG and JPEG fail magic-byte validation with no .blob or fileBuffers entry
+  await assert.rejects(
+    repository.ingestBuffer(project.projectId, 'forged.png', Buffer.from('<html><script>alert(1)</script></html>'), false),
+    /GECERSIZ_GORSEL_BASLIGI/,
+  );
+  await assert.rejects(
+    repository.ingestBuffer(project.projectId, 'forged.jpg', Buffer.from('not-a-jpeg'), false),
+    /GECERSIZ_GORSEL_BASLIGI/,
+  );
+  await assert.rejects(
+    repository.ingestBuffer(project.projectId, 'forged.jpeg', Buffer.from([0xff, 0xd8]), false),
+    /GECERSIZ_GORSEL_BASLIGI/,
+  );
+  assert.deepEqual(new Set(await readdir(path.join(root, 'source-bytes'))), blobsBefore);
+
+  // Valid PNG and JPEG headers succeed and persist across restart
+  const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const validJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+  const pngRes = await repository.ingestBuffer(project.projectId, 'cover.png', validPng, false);
+  const jpgRes = await repository.ingestBuffer(project.projectId, 'spread.jpg', validJpeg, false);
+  assert.equal(pngRes.file.status, 'parsed');
+  assert.equal(pngRes.file.mimeType, 'image/png');
+  assert.equal(jpgRes.file.status, 'parsed');
+  assert.equal(jpgRes.file.mimeType, 'image/jpeg');
+
+  const reopened = new ProjectRepository(root);
+  await reopened.ensureInitialized();
+  assert.equal(reopened.getFile(indd.file.fileId)?.status, 'unsupported');
+  assert.equal(reopened.getFileBuffer(indd.file.fileId), undefined);
+  assert.equal(reopened.getFile(rejectedIdml!.fileId)?.status, 'rejected');
+  assert.equal(reopened.getFileBuffer(rejectedIdml!.fileId), undefined);
+  assert.deepEqual(reopened.getFileBuffer(pngRes.file.fileId), validPng);
+  assert.deepEqual(reopened.getFileBuffer(jpgRes.file.fileId), validJpeg);
+});
+
+test('workspace file count and byte quotas block accepted uploads before writing blobs', async (t) => {
+  const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02, 0x03, 0x04]);
+
+  // File count quota (demo seed already populates 5 files; allow 6 total so 1 extra succeeds, 2nd fails)
+  const countRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-quota-count-'));
+  t.after(async () => rm(countRoot, { recursive: true, force: true }));
+  const countRepo = new ProjectRepository(countRoot, undefined, { maxStoredFiles: 6 });
+  await countRepo.ensureInitialized();
+  const countProject = countRepo.createProject({ name: 'Count Quota', publicationTitle: 'Journal' });
+  await countRepo.ingestBuffer(countProject.projectId, 'ok.png', validPng, false);
+  const blobsAtCountLimit = new Set(await readdir(path.join(countRoot, 'source-bytes')));
+  await assert.rejects(
+    countRepo.ingestBuffer(countProject.projectId, 'over-limit.png', validPng, false),
+    /CALISMA_ALANI_DOSYA_LIMITI_ASILDI/,
+  );
+  assert.deepEqual(new Set(await readdir(path.join(countRoot, 'source-bytes'))), blobsAtCountLimit);
+
+  // Byte quota
+  const byteRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-quota-bytes-'));
+  t.after(async () => rm(byteRoot, { recursive: true, force: true }));
+  const byteRepo = new ProjectRepository(byteRoot, undefined, { maxStoredBytes: 256 * 1024 });
+  await byteRepo.ensureInitialized();
+  const byteProject = byteRepo.createProject({ name: 'Byte Quota', publicationTitle: 'Journal' });
+  const blobsBeforeOversized = new Set(await readdir(path.join(byteRoot, 'source-bytes')));
+  const oversizedPng = Buffer.concat([validPng, Buffer.alloc(256 * 1024)]);
+  await assert.rejects(
+    byteRepo.ingestBuffer(byteProject.projectId, 'too-big.png', oversizedPng, false),
+    /CALISMA_ALANI_DEPOLAMA_LIMITI_ASILDI/,
+  );
+  assert.deepEqual(new Set(await readdir(path.join(byteRoot, 'source-bytes'))), blobsBeforeOversized);
+});
+
+test('repeated persist() calls share immutable buffer references without cloning and preserve rollback isolation', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-buffer-sharing-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  let failWrite = false;
+  const repository = new ProjectRepository(root, (stage) => {
+    if (stage === 'manifest-write' && failWrite) throw new Error('injected manifest-write failure');
+  });
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Buffer Sharing', publicationTitle: 'Journal' });
+  const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x10, 0x20]);
+  const ingested = await repository.ingestBuffer(project.projectId, 'asset.png', validPng, false);
+  const firstRef = repository.getFileBuffer(ingested.file.fileId);
+  assert.ok(firstRef);
+
+  // Trigger multiple persist() cycles
+  repository.createProject({ name: 'Second Project', publicationTitle: 'Journal 2' });
+  repository.createProject({ name: 'Third Project', publicationTitle: 'Journal 3' });
+  const afterPersistRef = repository.getFileBuffer(ingested.file.fileId);
+  assert.equal(afterPersistRef, firstRef, 'persist() must not clone immutable upload buffers');
+
+  // Trigger rollback on manifest-write failure: existing buffer reference stays intact and failed blob is cleaned up
+  const blobsBeforeFailure = new Set(await readdir(path.join(root, 'source-bytes')));
+  failWrite = true;
+  await assert.rejects(
+    repository.ingestBuffer(project.projectId, 'rolled-back.png', validPng, false),
+    /injected manifest-write failure/,
+  );
+  failWrite = false;
+  assert.equal(repository.getFileBuffer(ingested.file.fileId), firstRef);
+  assert.deepEqual(new Set(await readdir(path.join(root, 'source-bytes'))), blobsBeforeFailure);
 });
 
 test('V2 composition lifecycle and artifact identities survive restart with job lookup', async (t) => {
