@@ -105,3 +105,33 @@ Two of three claims are consumed. The pinned schema defines `disabled`,
 strictly validated disabled notification in the observed configuration stage;
 all other states, malformed messages and duplicates remain outside the permitted
 lifecycle. Notification identity fields must never be adopted as authority.
+
+## Attempt 3 — failed, closed; budget exhausted
+
+The independently reviewed candidate `7e7e75462d8666c765fa67a6efe4ca31d4951389`
+(tree `3d5abc4afa274eedeed5466b126f27a3e6c05d8c`) passed 70 focused
+tests, 1,328 canonical local tests, typecheck, build and 24 Chromium E2E.
+The targeted critic and separate final verifier passed. Review receipt
+SHA-256: `ef7b214cffe7f3cb1f10994e377f49f8e67e7de54f40d1fcd6ee7709bd6e6ec0`.
+
+The third isolated invocation passed sandbox canaries and initialization.
+At request 2 (`config/read`), the known notification
+`remoteControl/status/changed` failed strict parameter validation before the
+response. The notification was permitted in this lifecycle, but its
+parameters did not meet the narrow validated disabled form. Only the bounded
+diagnostic was retained; the offending field and actual status are unknown.
+No subsequent request or model turn was sent.
+
+Run `9a0ae20f-3fa3-46b3-b109-1c1e05155b10`: both preflight and
+app-server groups recorded closed, exit 0, no signal; read-only signal-0
+checks found both absent. Journal SHA-256
+`730a420136f9262dbd154768cf07229f22feae7e1509dcaaedb9c5dcd5503e6a`;
+terminal SHA-256 `1caaeb324f944247c07e0361e63591e44fca74da47870eb392d3ea1f9cf4a02b`;
+sanitized stdout SHA-256
+`722da342995c17e9c28d1dcea6e6c053f1c9d019068d692b94a1587be79677c4`.
+
+Disposition: `FW_MCP_CLIENT_03_INTEROPERABILITY_UNRESOLVED`. Three of three
+R67 claims are consumed. No further invocation or refund is authorized by
+R67. The failure remains closed and fail-closed; static schema compatibility
+does not establish live interoperability. No native or production dispatch
+occurred. A subsequent ruling must define any new scope.
