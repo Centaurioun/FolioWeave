@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createProbeReceipt, runOwnedProbeProtocol } from '../scripts/r66-codex-app-server-probe.ts';
+import { createProbeReceipt, runOwnedProbeProtocol, runProbeProtocol } from '../scripts/r66-codex-app-server-probe.ts';
 import { ProbeFailure, type ProbeStage } from '../scripts/r66-codex-probe-diagnostics.ts';
 
 const fixture = {projectId:'project-1',jobId:'job-1',forbiddenProjectId:'project-2'};
@@ -60,6 +60,8 @@ test('successful synthetic run exposes only bounded facts', async () => {
   assert.equal(result.forbiddenVerified,true);
   assert.equal(receipt.cleanup,'closed');
   assert.equal(receipt.stage,'shutdown');
+  assert.equal(receipt.lastCompletedStage,'shutdown');
+  assert.equal(receipt.responseReceived,false);
   assert.doesNotMatch(JSON.stringify({result,receipt}),/CANARY_SECRET|project-1|job-1|thread-1|bridge|\/Users/);
 });
 
@@ -84,6 +86,8 @@ for (const stage of stages) {
         return true;
       });
       assert.equal(receipt.cleanup,'closed');
+      assert.equal(receipt.lastCompletedStage, stages.indexOf(stage) === 0 ? 'process_start' : stages[stages.indexOf(stage)-1]);
+      assert.equal(receipt.responseReceived, fault === 'rpc' || fault === 'shape');
     });
   }
 }
@@ -104,6 +108,8 @@ test('uncertain shutdown does not replace primary failure', async () => {
       e instanceof ProbeFailure && e.stage === 'config' && e.code === 'rpc_error');
     assert.equal(receipt.cleanup,'not_quiescent');
     assert.equal(receipt.stage,'config');
+    assert.equal(receipt.lastCompletedStage,'initialize');
+    assert.equal(receipt.responseReceived,true);
     assert.doesNotMatch(JSON.stringify(receipt), /CANARY_SECRET|Users|project-1/);
   } finally {
     // This test owns the synthetic child and can terminate it directly.
@@ -112,6 +118,49 @@ test('uncertain shutdown does not replace primary failure', async () => {
       const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
       child.kill('SIGKILL');
       await closed;
+    }
+  }
+});
+
+test('unowned protocol never signals a surviving synthetic process', async () => {
+  const child = mock('initialize','rpc',true);
+  const receipt = createProbeReceipt();
+  try {
+    await assert.rejects(runProbeProtocol(child,options,false,receipt), (e: unknown) =>
+      e instanceof ProbeFailure && e.code === 'rpc_error');
+    assert.equal(receipt.cleanup,'unobserved');
+    assert.equal(child.signalCode,null);
+    assert.equal(child.exitCode,null);
+    assert.doesNotThrow(() => process.kill(child.pid!,0));
+  } finally {
+    // Only the test owns this synthetic process.
+    if (child.exitCode === null && child.signalCode === null) {
+      child.ref();
+      const exit = new Promise<void>(resolve => child.once('exit', () => resolve()));
+      child.kill('SIGKILL');
+      await exit;
+    }
+  }
+});
+test('successful protocol with a surviving group reports shutdown uncertainty', async () => {
+  const child = mock('','',true);
+  const receipt = createProbeReceipt();
+  try {
+    await assert.rejects(runOwnedProbeProtocol(child,options,receipt), (e: unknown) =>
+      e instanceof ProbeFailure && e.stage === 'shutdown' && e.code === 'not_quiescent');
+    assert.equal(receipt.cleanup,'not_quiescent');
+    assert.equal(receipt.lastCompletedStage,'denial');
+    assert.equal(receipt.stage,'shutdown');
+    assert.equal(receipt.responseReceived,false);
+    assert.equal(child.signalCode,null);
+    assert.doesNotThrow(() => process.kill(child.pid!,0));
+  } finally {
+    // Only the test owns this synthetic process.
+    if (child.exitCode === null && child.signalCode === null) {
+      child.ref();
+      const exit = new Promise<void>(resolve => child.once('exit', () => resolve()));
+      child.kill('SIGKILL');
+      await exit;
     }
   }
 });

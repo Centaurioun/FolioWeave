@@ -66,6 +66,8 @@ const shape = (v: unknown): Shape => v === null ? 'null' : Array.isArray(v) ? 'a
 export interface ProbeReceipt {
   runId: string;
   stage: ProbeStage;
+  lastCompletedStage: ProbeStage | null;
+  responseReceived: boolean;
   requestId: number | null;
   method: ProbeMethod | null;
   elapsedMs: number;
@@ -76,7 +78,7 @@ export interface ProbeReceipt {
   signal: 'SIGKILL' | 'SIGTERM' | 'SIGINT' | 'other' | null;
 }
 export function createProbeReceipt(): ProbeReceipt {
-  return { runId:randomUUID(), stage:'preflight', requestId:null, method:null, elapsedMs:0,
+  return { runId:randomUUID(), stage:'preflight', lastCompletedStage:null, responseReceived:false, requestId:null, method:null, elapsedMs:0,
     responseShape:'unread', sandbox:'not_run', cleanup:'pending', exitCode:null, signal:null };
 }
 export function observeProbeExit(receipt: ProbeReceipt, child: ChildProcessWithoutNullStreams) {
@@ -94,12 +96,13 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
   const elapsed = () => Math.min(60_000, Math.max(0, Math.round(performance.now() - stageStarted)));
   function enter(next: ProbeStage) {
     stage = next; stageStarted = performance.now(); requestId = null;
-    Object.assign(receipt, {stage, method:stageMethod[stage] ?? null, requestId:null, elapsedMs:0, responseShape:'unread'});
+    Object.assign(receipt, {stage, method:stageMethod[stage] ?? null, requestId:null, elapsedMs:0, responseShape:'unread', responseReceived:false});
   }
   function failure(code: ProbeCode): never {
     receipt.elapsedMs = elapsed();
     throw new ProbeFailure(stage, code, requestId, receipt.elapsedMs);
   }
+  const complete = (completed: ProbeStage) => { receipt.lastCompletedStage = completed; };
   enter('process_start');
   child.stderr.resume();
   child.stdin.on('error', () => {});
@@ -111,6 +114,7 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
     const fixture = FixtureSchema.safeParse(options.fixture);
     if (!fixture.success) failure('preflight_failed');
     const { projectId, jobId, forbiddenProjectId } = fixture.data;
+    complete('process_start');
     let pending = Buffer.alloc(0);
     const lines = (async function* () {
       try {
@@ -171,6 +175,7 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
             continue;
           }
           if (message.id !== requestId) failure('id_mismatch');
+          receipt.responseReceived = true;
           if (message.error !== undefined) failure('rpc_error');
           if (!object(message.result)) failure('result_mismatch');
           receipt.elapsedMs = elapsed();
@@ -184,6 +189,7 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
     const init = await request('initialize', 'initialize', {clientInfo:{name:'folioweave_r66_probe',version:'1.0.0'}});
     if (init.serverInfo !== undefined && (!object(init.serverInfo) || typeof init.serverInfo.version !== 'string')) failure('version_mismatch');
     send({method:'initialized',params:{}});
+    complete('initialize');
     const config = await request('config','config/read',{includeLayers:false,excludeOrigins:true});
     if (!object(config.config) || !object(config.config.mcp_servers)) failure('config_mismatch');
     const servers = (config.config as RecordValue).mcp_servers as RecordValue;
@@ -194,9 +200,11 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
         (entry.env != null && (!object(entry.env) || Object.keys(entry.env).length !== 0)) ||
         entry.url != null || entry.bearer_token_env_var != null || entry.http_headers != null ||
         entry.env_http_headers != null || (options.expectedArgs && JSON.stringify(entry.args) !== JSON.stringify(options.expectedArgs))) failure('config_mismatch');
+    complete('config');
     const thread = await request('thread','thread/start',{ephemeral:true,cwd:options.cwd ?? process.cwd(),approvalPolicy:'never',sandbox:'read-only'});
     if (!object(thread.thread) || typeof thread.thread.id !== 'string' || thread.thread.ephemeral !== true) failure('result_mismatch');
     const threadId = (thread.thread as RecordValue).id;
+    complete('thread');
     const status = await request('discovery','mcpServerStatus/list',{threadId,serverName:options.serverName,detail:'toolsAndAuthOnly',limit:10});
     if (!Array.isArray(status.data) || status.data.length !== 1 || status.nextCursor != null) failure('result_mismatch');
     const server: unknown = (status.data as unknown[])[0];
@@ -204,6 +212,7 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
     if (!object(server) || server.name !== options.serverName || !object(server.tools) ||
         Object.keys(server.tools).length !== allowedTools.length ||
         !allowedTools.every(name => object((server.tools as RecordValue)[name])) || server.toolsError != null) failure('result_mismatch');
+    complete('discovery');
     async function call(stage: ProbeStage, tool: string, args: RecordValue) {
       return request(stage,'mcpServer/tool/call',{threadId,server:options.serverName,tool,arguments:args});
     }
@@ -214,28 +223,34 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
     const result = await call('status','system_status',{});
     const domain = domainResult(result);
     if (result.isError === true || domain.status !== 'OK' || domain.kind !== 'system_status' || !object(domain.data) || domain.data.readOnly !== true) failure('result_mismatch');
+    complete('status');
     const projects = await call('projects','list_projects',{});
     const list = domainResult(projects);
     if (projects.isError === true || list.status !== 'OK' || list.kind !== 'list_projects' ||
         !Array.isArray(list.data) || !list.data.some(p => object(p) && p.projectId === projectId)) failure('result_mismatch');
+    complete('projects');
     const overview = await call('overview','get_project_overview',{projectId});
     const project = domainResult(overview);
     if (overview.isError === true || project.status !== 'OK' || project.kind !== 'get_project_overview' ||
         !object(project.data) || project.data.projectId !== projectId) failure('result_mismatch');
+    complete('overview');
     const jobResponse = await call('job','get_job_status',{jobId});
     const job = domainResult(jobResponse);
     if (jobResponse.isError === true || job.status !== 'OK' || job.kind !== 'get_job_status' ||
         !object(job.data) || job.data.jobId !== jobId) failure('result_mismatch');
+    complete('job');
     const denied = await call('denial','get_project_overview',{projectId:forbiddenProjectId});
     const forbidden = domainResult(denied);
     if (denied.isError !== true || forbidden.status !== 'ERROR' || !object(forbidden.error) || forbidden.error.code !== 'FORBIDDEN') failure('result_mismatch');
+    complete('denial');
     return {configurationMatched:true,discovery:true,readOnlyStatus:true,projectsVerified:true,projectVerified:true,jobVerified:true,forbiddenVerified:true};
   } finally {
     clearTimeout(timer);
     if (owned) { child.stdin.end(); child.stdout.resume(); }
     else {
+      // An unowned process must never be signalled. Release only local pipes.
       child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
-      child.kill('SIGKILL');
+      child.unref();
       receipt.cleanup = 'unobserved';
     }
     observeProbeExit(receipt, child);
@@ -315,7 +330,7 @@ async function withOwnedGroup<T>(child: ChildProcessWithoutNullStreams, work: ()
   catch (error) { primary = error; throw error; }
   finally {
     if (receipt && !primary) {
-      Object.assign(receipt, {stage:'shutdown', method:null, requestId:null, elapsedMs:0, responseShape:'unread'});
+      Object.assign(receipt, {stage:'shutdown', method:null, requestId:null, elapsedMs:0, responseShape:'unread', responseReceived:false});
     }
     const shutdownStarted = performance.now();
     if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end();
@@ -338,7 +353,7 @@ async function withOwnedGroup<T>(child: ChildProcessWithoutNullStreams, work: ()
       child.stderr.destroy();
       if (receipt) receipt.cleanup = 'not_quiescent';
       if (!primary) throw new ProbeFailure('shutdown', 'not_quiescent', null, 2000);
-    } else if (receipt) receipt.cleanup = 'closed';
+    } else if (receipt) { receipt.cleanup = 'closed'; if (!primary) receipt.lastCompletedStage = 'shutdown'; }
     if (receipt) {
       if (!primary) receipt.elapsedMs = Math.min(60_000, Math.round(performance.now() - shutdownStarted));
       observeProbeExit(receipt, child);
@@ -522,7 +537,7 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   if (!socketStat.isSocket() || socketStat.uid !== process.getuid?.()) throw new Error('INVALID_SYNTHETIC_SOCKET');
   try {
     await runSandboxPreflight(root, socketPath, home);
-    if (options.receipt) options.receipt.sandbox = 'passed';
+    if (options.receipt) { options.receipt.sandbox = 'passed'; options.receipt.lastCompletedStage = 'preflight'; }
   } catch (error) {
     if (options.receipt) options.receipt.sandbox = error instanceof ProbeFailure && error.code === 'not_quiescent' ? 'not_quiescent' : 'failed';
     throw error instanceof ProbeFailure ? error : new ProbeFailure('preflight','preflight_failed',null,0);

@@ -19,6 +19,7 @@ export const ProbeElapsedSchema = z.number().int().min(0).max(60_000);
 export const ProbeRequestIdSchema = z.number().int().min(1).max(9).nullable();
 export const ProbeReceiptSchema = z.object({
   runId:z.string().uuid(), stage:ProbeStageSchema, method:ProbeMethodSchema.nullable(),
+  lastCompletedStage:ProbeStageSchema.nullable(), responseReceived:z.boolean(),
   requestId:ProbeRequestIdSchema, elapsedMs:ProbeElapsedSchema, responseShape:ProbeShapeSchema,
   cleanup:ProbeCleanupSchema, sandbox:ProbeSandboxSchema,
   exitCode:z.number().int().min(0).max(255).nullable(), signal:ProbeSignalSchema,
