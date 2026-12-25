@@ -13,7 +13,17 @@ type Pending = {
   cleanup(): void;
 };
 
-/** One reader for the entire process lifetime. Only the probe's lifecycle events
+/**
+ * Protocol evidence for the pinned Codex binary
+ * f1216cc853fff4bb8a82febef6aa2b6f5569741df1d35fd69c778127b9e1e268:
+ * generated ts/ServerNotification.ts identifies thread/started and
+ * thread/status/changed. ts/v2/ThreadStartedNotification.ts carries Thread,
+ * ts/v2/ThreadStatusChangedNotification.ts carries threadId and status, and
+ * ts/v2/ThreadStatus.ts defines idle, active, notLoaded and systemError.
+ * The generated types do not specify event ordering. The restrictions below
+ * are the probe's conservative policy for an ephemeral read-only thread.
+ *
+ * One reader for the entire process lifetime. Only the probe's lifecycle events
  * are accepted. Peer strings and payloads never enter errors or diagnostics. */
 export function createMessageRouter(input: Readable, send: (message: ObjectValue) => void) {
   let pending: Pending | null = null;
@@ -25,6 +35,7 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
   let notifications = 0;
   let threadId: string | null = null;
   let startedSeen = false;
+  let idleSeen = false;
   let ended = false;
   let closing = false;
   let finishResolve: (() => void) | undefined;
@@ -53,8 +64,11 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
       if (!object(message.params)) { fail('invalid_frame'); return; }
       if (message.method === 'thread/started') {
         const thread = message.params.thread;
+        // ThreadStartedNotification wraps Thread in the pinned schema. The
+        // probe permits it once, only while thread/start is outstanding.
+        // A late start is ambiguous and cannot establish lifecycle ordering.
         const starting = pending?.stage === 'thread';
-        if (startedSeen || (!starting && !threadId) || !object(thread) ||
+        if (startedSeen || !starting || !object(thread) ||
             !nonempty(thread.id) || !nonempty(thread.sessionId) || thread.ephemeral !== true ||
             !nonempty(thread.cwd) || !Array.isArray(thread.turns) || thread.turns.length !== 0 ||
             (threadId !== null && threadId !== thread.id)) {
@@ -63,15 +77,19 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
         startedSeen = true; threadId = thread.id; return;
       }
       if (message.method === 'thread/status/changed') {
+        // ThreadStatusChangedNotification has threadId and ThreadStatus.
+        // This probe never starts a turn or requests approval/user input.
+        // Permit one idle transition for the established thread only during
+        // the thread stage or a subsequent read operation. The schema also
+        // defines active, notLoaded and systemError, which are outside this
+        // probe's lifecycle policy.
+        const allowedStage = ['thread','discovery','status','projects','overview','job','denial'].includes(stage);
         const status = message.params.status;
-        const validStatus = object(status) && (
-          status.type === 'notLoaded' || status.type === 'idle' || status.type === 'systemError' ||
-          (status.type === 'active' && Array.isArray(status.activeFlags) &&
-            status.activeFlags.every(flag => flag === 'waitingOnApproval' || flag === 'waitingOnUserInput'))
-        );
-        if (!threadId || message.params.threadId !== threadId || !validStatus) {
+        if (!allowedStage || closing || idleSeen || !threadId || message.params.threadId !== threadId ||
+            !object(status) || status.type !== 'idle') {
           fail('unexpected_notification'); return;
         }
+        idleSeen = true;
         return;
       }
       fail('unexpected_notification'); return;

@@ -52,7 +52,7 @@ test('accepts a matching lifecycle status after thread response and rejects malf
   const response = router.request('thread','thread/start',{},1000);
   emit({id:1,result:{thread:{id:'t'}}});
   await response;
-  emit({method:'thread/status/changed',params:{threadId:'t',status:{type:'active',activeFlags:['waitingOnApproval']}}});
+  emit({method:'thread/status/changed',params:{threadId:'t',status:{type:'idle'}}});
   router.assertHealthy();
   emit({method:'thread/status/changed',params:{threadId:'t',status:{type:'active',activeFlags:['secret']}}});
   assert.throws(() => router.assertHealthy(), (error: any) => error.code === 'unexpected_notification');
@@ -89,4 +89,50 @@ test('accepts clean EOF only during shutdown', async () => {
   const finished = next.router.finish(1000);
   next.input.end();
   await finished;
+});
+test('rejects a first thread/started notification after thread/start completed', async () => {
+  const {router,emit} = setup();
+  const thread = router.request('thread','thread/start',{},1000);
+  emit({id:1,result:{thread:{id:'t'}}});
+  await thread;
+  emit({method:'thread/started',params:{thread:{id:'t',sessionId:'s',ephemeral:true,cwd:'/tmp',turns:[]}}});
+  assert.throws(() => router.assertHealthy(), (error: any) => error.code === 'result_mismatch');
+});
+test('rejects unsafe thread statuses and repeated idle notifications', async () => {
+  for (const status of [
+    {type:'systemError'}, {type:'notLoaded'},
+    {type:'active',activeFlags:['waitingOnApproval']},
+    {type:'active',activeFlags:['waitingOnUserInput']},
+    {type:'active',activeFlags:[]},
+  ]) {
+    const {router,emit} = setup();
+    const thread = router.request('thread','thread/start',{},1000);
+    emit({id:1,result:{thread:{id:'t'}}});
+    await thread;
+    emit({method:'thread/status/changed',params:{threadId:'t',status}});
+    assert.throws(() => router.assertHealthy(), (error: any) => error.code === 'unexpected_notification');
+  }
+  const {router,emit} = setup();
+  const thread = router.request('thread','thread/start',{},1000);
+  emit({id:1,result:{thread:{id:'t'}}});
+  await thread;
+  const idle = {method:'thread/status/changed',params:{threadId:'t',status:{type:'idle'}}};
+  emit(idle);
+  router.assertHealthy();
+  emit(idle);
+  assert.throws(() => router.assertHealthy(), (error: any) => error.code === 'unexpected_notification');
+});
+test('rejects idle before thread identity and during shutdown', async () => {
+  const early = setup();
+  const pending = early.router.request('thread','thread/start',{},1000);
+  early.emit({method:'thread/status/changed',params:{threadId:'t',status:{type:'idle'}}});
+  await assert.rejects(pending, (error: any) => error.code === 'unexpected_notification');
+  const late = setup();
+  const thread = late.router.request('thread','thread/start',{},1000);
+  late.emit({id:1,result:{thread:{id:'t'}}});
+  await thread;
+  const finished = late.router.finish(1000);
+  late.emit({method:'thread/status/changed',params:{threadId:'t',status:{type:'idle'}}});
+  await assert.rejects(finished, (error: any) => error.code === 'unexpected_notification');
+  late.input.end();
 });
