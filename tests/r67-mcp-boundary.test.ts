@@ -210,6 +210,14 @@ test('SDK cancellation aborts the pending query and suppresses its late reply', 
   let started!: () => void, aborted!: () => void;
   const start = new Promise<void>(resolve => { started = resolve; });
   const abort = new Promise<void>(resolve => { aborted = resolve; });
+  async function within(work: Promise<void>, label: string) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([work, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(label + ' timed out')), 1_000);
+      })]);
+    } finally { if (timer) clearTimeout(timer); }
+  }
   let calls = 0;
   const server = createReadOnlyMcpServer({ query: async (_request, signal) => {
     calls++;
@@ -237,9 +245,9 @@ test('SDK cancellation aborts the pending query and suppresses its late reply', 
     await waitFor(1);
     await client.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
     await client.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'system_status', arguments: {} } });
-    await start;
+    await within(start, 'Query start');
     await client.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2, reason: 'test' } });
-    await abort;
+    await within(abort, 'Query abort');
     await client.send({ jsonrpc: '2.0', id: 3, method: 'ping' });
     await waitFor(3);
     assert.equal(calls, 1);
