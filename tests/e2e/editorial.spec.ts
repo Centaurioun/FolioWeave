@@ -510,3 +510,52 @@ test('announces upload errors and passes axe checks on empty and comparison stat
   await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({ name: 'synthetic-invalid.idml', mimeType: 'application/octet-stream', buffer: Buffer.from('synthetic invalid archive') });
   await expect(page.getByRole('alert')).toContainText('Dosya Reddedildi');
 });
+
+test('persists archive file selection into layout workspace and resets cleanly across project switches', async ({ page }) => {
+  await openSyntheticProject(page);
+
+  // Select the second PDF in Dergi Arşivi and verify it persists into Mizanpaj Çalışma Alanı
+  await openSection(page, /Dergi Arşivi/);
+  await page.getByRole('button', { name: /G2-synthetic-proof-alternate\.pdf/ }).click();
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  await page.getByRole('button', { name: /Kaynak PDF Provası/ }).click();
+
+  const pdfSelect = page.getByLabel('Kaynak PDF dosyası seçin');
+  await expect(pdfSelect).toBeVisible();
+  const alternatePdfValue = await pdfSelect.inputValue();
+  expect(alternatePdfValue).toBeTruthy();
+  await expect(pdfSelect.locator(`option[value="${alternatePdfValue}"]`)).toHaveText('G2-synthetic-proof-alternate.pdf');
+  await expect(page.locator('object[aria-label="Kaynak PDF Provası Görüntüleyici"]')).toHaveAttribute(
+    'data',
+    `/api/files/${encodeURIComponent(alternatePdfValue)}/download?inline=1`
+  );
+  await expect(page.locator('object[aria-label="Kaynak PDF Provası Görüntüleyici"] a')).toContainText(
+    'G2-synthetic-proof-alternate.pdf'
+  );
+
+  // Switch to a single-IDML, zero-PDF project while staying on Mizanpaj Çalışma Alanı
+  await page.getByLabel(projectSelect).selectOption({ label: '[G2 SYNTHETIC TEST] Legacy and ambiguous geometry' });
+  await expect(page.getByText('Henüz yüklenmiş bir kaynak PDF provası yok.')).toBeVisible();
+  await expect(page.locator('object[aria-label="Kaynak PDF Provası Görüntüleyici"]')).toHaveCount(0);
+
+  // Verify the new project's single IDML file renders spreads and stories without blanking
+  await page.getByRole('button', { name: 'Yaklaşık Yapısal IDML Önizlemesi' }).click();
+  const idmlSelect = page.locator('#workspace-idml-select');
+  await expect(idmlSelect).toHaveValue(/.+/);
+  await expect(idmlSelect.locator('option')).toHaveCount(1);
+  await expect(idmlSelect.locator('option').first()).toContainText('G2-synthetic-legacy-layout.idml');
+  await expect(page.locator('#structural-spread-canvas')).toBeVisible();
+  await expect(page.getByText(/Formalar \(Spreads: [1-9]/)).toBeVisible();
+  await expect(page.getByText(/Arşivdeki Öyküler \([1-9]/)).toBeVisible();
+
+  // Switch back to the first synthetic project and confirm spreads, stories, and PDF proof recover
+  await page.getByLabel(projectSelect).selectOption({ label: syntheticProject });
+  await expect(idmlSelect.locator('option').first()).toContainText('G2-synthetic-layout.idml');
+  await expect(page.locator('#structural-spread-canvas')).toBeVisible();
+  await expect(page.getByRole('button', { name: /Story Self="u310"/ })).toBeVisible();
+  await page.getByRole('button', { name: /Kaynak PDF Provası \(2\)/ }).click();
+  await expect(page.getByLabel('Kaynak PDF dosyası seçin')).toBeVisible();
+  await expect(page.locator('object[aria-label="Kaynak PDF Provası Görüntüleyici"] a')).toContainText(
+    'G2-synthetic-proof.pdf'
+  );
+});
