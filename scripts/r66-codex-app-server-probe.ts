@@ -150,6 +150,11 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
       child.stdin.write(JSON.stringify(message) + '\n');
     };
     let id = 0;
+    let notifiedThreadId: string | null = null;
+    const nonempty = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
+    const threadShape = (v: unknown): v is RecordValue => object(v) && nonempty(v.id) &&
+      nonempty(v.sessionId) && typeof v.ephemeral === 'boolean' && nonempty(v.cwd) &&
+      Array.isArray(v.turns) && v.turns.length === 0;
     async function request(nextStage: ProbeStage, method: string, params: RecordValue): Promise<RecordValue> {
       enter(nextStage);
       requestId = ++id;
@@ -171,7 +176,9 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
           if (message.method !== undefined) {
             if (message.id !== undefined) failure('unexpected_request');
             if (++notifications > 8) failure('notification_limit');
-            if (nextStage !== 'thread' || message.method !== 'thread/started') failure('unexpected_notification');
+            if (nextStage !== 'thread' || message.method !== 'thread/started' || notifiedThreadId !== null) failure('unexpected_notification');
+            if (!object(message.params) || !threadShape(message.params.thread)) failure('result_mismatch');
+            notifiedThreadId = message.params.thread.id as string;
             continue;
           }
           if (message.id !== requestId) failure('id_mismatch');
@@ -187,7 +194,9 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
       } finally { clearTimeout(timer); }
     }
     const init = await request('initialize', 'initialize', {clientInfo:{name:'folioweave_r66_probe',version:'1.0.0'}});
-    if (init.serverInfo !== undefined && (!object(init.serverInfo) || typeof init.serverInfo.version !== 'string')) failure('version_mismatch');
+    // InitializeResponse has no protocol version field in the pinned schema.
+    if (!nonempty(init.userAgent) || !nonempty(init.codexHome) || !path.isAbsolute(init.codexHome) ||
+        !nonempty(init.platformFamily) || !nonempty(init.platformOs)) failure('version_mismatch');
     send({method:'initialized',params:{}});
     complete('initialize');
     const config = await request('config','config/read',{includeLayers:false,excludeOrigins:true});
@@ -202,7 +211,10 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
         entry.env_http_headers != null || (options.expectedArgs && JSON.stringify(entry.args) !== JSON.stringify(options.expectedArgs))) failure('config_mismatch');
     complete('config');
     const thread = await request('thread','thread/start',{ephemeral:true,cwd:options.cwd ?? process.cwd(),approvalPolicy:'never',sandbox:'read-only'});
-    if (!object(thread.thread) || typeof thread.thread.id !== 'string' || thread.thread.ephemeral !== true) failure('result_mismatch');
+    if (!threadShape(thread.thread) || thread.thread.ephemeral !== true ||
+        (notifiedThreadId !== null && notifiedThreadId !== thread.thread.id) ||
+        thread.approvalPolicy !== 'never' || !object(thread.sandbox) ||
+        thread.sandbox.type !== 'readOnly' || thread.sandbox.networkAccess !== false) failure('result_mismatch');
     const threadId = (thread.thread as RecordValue).id;
     complete('thread');
     const status = await request('discovery','mcpServerStatus/list',{threadId,serverName:options.serverName,detail:'toolsAndAuthOnly',limit:10});
