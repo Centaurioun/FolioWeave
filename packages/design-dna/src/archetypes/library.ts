@@ -4,10 +4,20 @@ import {
   ArchetypeLibrarySchema,
   EditorialContentRole,
   ProvenanceRichLayoutArchetype,
+  ProvenanceRichLayoutArchetypeSchema,
   SynthesizedDesignRule,
+  SynthesizedDesignRuleSchema,
 } from '../../../contracts/src/index.ts';
 import { DETERMINISTIC_EXTRACTION_TIMESTAMP } from '../canonical.ts';
-import { filterByDesignEraStrict } from '../eras/barrier.ts';
+import { assertNoCrossEraContamination, filterByDesignEraStrict } from '../eras/barrier.ts';
+
+export interface DesignDnaReviewTransitionInput {
+  decision: 'approved' | 'rejected';
+  actorId: string;
+  reason: string;
+  reviewedAt?: string;
+  expectedEraId?: string;
+}
 
 export class ArchetypeLibraryStore {
   private libraryId: string;
@@ -42,6 +52,91 @@ export class ArchetypeLibraryStore {
 
   getArchetype(archetypeId: string): ProvenanceRichLayoutArchetype | undefined {
     return this.archetypesMap.get(archetypeId);
+  }
+
+  getRule(ruleId: string): SynthesizedDesignRule | undefined {
+    return this.rulesMap.get(ruleId);
+  }
+
+  reviewArchetype(
+    archetypeId: string,
+    input: DesignDnaReviewTransitionInput
+  ): ProvenanceRichLayoutArchetype {
+    const existing = this.archetypesMap.get(archetypeId);
+    if (!existing) {
+      throw new Error(`DESIGN_DNA_ARCHETYPE_NOT_FOUND: "${archetypeId}" arketipi bulunamadı.`);
+    }
+    const actorId = input.actorId.trim();
+    const reason = input.reason.trim();
+    if (!actorId) {
+      throw new Error('DESIGN_DNA_REVIEW_ACTOR_REQUIRED: İncelemeyi yapan kişi (actorId) zorunludur.');
+    }
+    if (!reason) {
+      throw new Error('DESIGN_DNA_REVIEW_REASON_REQUIRED: İnceleme gerekçesi (reason) zorunludur.');
+    }
+    if (input.expectedEraId !== undefined) {
+      assertNoCrossEraContamination(input.expectedEraId, existing);
+    }
+    if (existing.status === 'sample-only' || existing.provenance.reviewLifecycleStatus === 'sample') {
+      throw new Error(
+        `DESIGN_DNA_SAMPLE_IMMUTABLE: "${archetypeId}" örnek veri arketipi onaylanamaz veya değiştirilemez.`
+      );
+    }
+
+    const updated = ProvenanceRichLayoutArchetypeSchema.parse({
+      ...existing,
+      status: input.decision,
+      provenance: {
+        ...existing.provenance,
+        reviewLifecycleStatus: input.decision,
+        reviewedBy: actorId,
+        reviewNote: reason,
+      },
+    });
+    this.archetypesMap.set(archetypeId, updated);
+    this.updatedAt = input.reviewedAt ?? new Date().toISOString();
+    return updated;
+  }
+
+  reviewRule(
+    ruleId: string,
+    input: DesignDnaReviewTransitionInput
+  ): SynthesizedDesignRule {
+    const existing = this.rulesMap.get(ruleId);
+    if (!existing) {
+      throw new Error(`DESIGN_DNA_RULE_NOT_FOUND: "${ruleId}" kuralı bulunamadı.`);
+    }
+    const actorId = input.actorId.trim();
+    const reason = input.reason.trim();
+    if (!actorId) {
+      throw new Error('DESIGN_DNA_REVIEW_ACTOR_REQUIRED: İncelemeyi yapan kişi (actorId) zorunludur.');
+    }
+    if (!reason) {
+      throw new Error('DESIGN_DNA_REVIEW_REASON_REQUIRED: İnceleme gerekçesi (reason) zorunludur.');
+    }
+    if (input.expectedEraId !== undefined) {
+      assertNoCrossEraContamination(input.expectedEraId, existing);
+    }
+    if (existing.status === 'sample-only' || existing.provenance.reviewLifecycleStatus === 'sample') {
+      throw new Error(
+        `DESIGN_DNA_SAMPLE_IMMUTABLE: "${ruleId}" örnek veri kuralı onaylanamaz veya değiştirilemez.`
+      );
+    }
+
+    const updated = SynthesizedDesignRuleSchema.parse({
+      ...existing,
+      status: input.decision,
+      confidenceAvailability: existing.confidenceAvailability ?? 'uncalibrated',
+      provenance: {
+        ...existing.provenance,
+        reviewLifecycleStatus: input.decision,
+        reviewedBy: actorId,
+        reviewNote: reason,
+      },
+    });
+    this.rulesMap.set(ruleId, updated);
+    this.updatedAt = input.reviewedAt ?? new Date().toISOString();
+    return updated;
   }
 
   getAllArchetypes(): ProvenanceRichLayoutArchetype[] {

@@ -648,6 +648,122 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const loadJobHistory = async (projectId: string) =>
     (await apiClient.listRenderJobs(projectId)).jobs;
 
+  const handleExtractDesignDna = async (options?: { eraId?: string; eraLabel?: string }) => {
+    if (!selectedProjectId) return;
+    setIsBusy(true);
+    setStatusBanner(null);
+    try {
+      const res = await apiClient.extractDesignDna(selectedProjectId, options ?? {});
+      await refreshWorkspace(selectedProjectId);
+      setStatusBanner({
+        type: 'success',
+        text: `Tasarım DNA'sı çıkarıldı (${res.designDna.rules.length} kural · ${res.designDna.archetypes.length} arketip · dönem: ${res.designDna.activeEraId}).`,
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: (err as Error).message,
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleReviewDesignDnaRule = async (
+    ruleId: string,
+    payload: {
+      decision: 'approved' | 'rejected';
+      actorId: string;
+      reason: string;
+      expectedEraId?: string;
+    }
+  ) => {
+    if (!selectedProjectId) return;
+    setIsBusy(true);
+    setStatusBanner(null);
+    try {
+      await apiClient.reviewDesignDnaRule(selectedProjectId, ruleId, payload);
+      await refreshWorkspace(selectedProjectId);
+      setStatusBanner({
+        type: 'success',
+        text:
+          payload.decision === 'approved'
+            ? `Tasarım kuralı (${ruleId}) onaylandı.`
+            : `Tasarım kuralı (${ruleId}) reddedildi.`,
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: (err as Error).message,
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleReviewDesignDnaArchetype = async (
+    archetypeId: string,
+    payload: {
+      decision: 'approved' | 'rejected';
+      actorId: string;
+      reason: string;
+      expectedEraId?: string;
+    }
+  ) => {
+    if (!selectedProjectId) return;
+    setIsBusy(true);
+    setStatusBanner(null);
+    try {
+      await apiClient.reviewDesignDnaArchetype(selectedProjectId, archetypeId, payload);
+      await refreshWorkspace(selectedProjectId);
+      setStatusBanner({
+        type: 'success',
+        text:
+          payload.decision === 'approved'
+            ? `Mizanpaj arketipi (${archetypeId}) onaylandı.`
+            : `Mizanpaj arketipi (${archetypeId}) reddedildi.`,
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: (err as Error).message,
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleRecordDesignDnaOverride = async (payload: {
+    articleId?: string;
+    targetDesignEraId: string;
+    selectedDesignEraId: string;
+    selectedArchetypeId: string;
+    actorId: string;
+    reason: string;
+    overrideKind?: 're-rank-selection' | 'manual-replacement' | 'reject-recommendation';
+  }) => {
+    if (!selectedProjectId) return;
+    setIsBusy(true);
+    setStatusBanner(null);
+    try {
+      const res = await apiClient.recordDesignDnaOverride(selectedProjectId, payload);
+      await refreshWorkspace(selectedProjectId);
+      setStatusBanner({
+        type: 'success',
+        text: `Editoryal değişiklik kaydı oluşturuldu (#${res.trace.auditSha256.slice(0, 10)} · zincir: ${res.chainVerification.valid ? 'doğrulandı' : 'hatalı'}).`,
+      });
+      return res;
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: (err as Error).message,
+      });
+      throw err;
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
   return {
     activeNav,
     hasUnsavedIssuePlanChanges,
@@ -689,5 +805,9 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,
+    handleExtractDesignDna,
+    handleReviewDesignDnaRule,
+    handleReviewDesignDnaArchetype,
+    handleRecordDesignDnaOverride,
   };
 }

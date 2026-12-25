@@ -1,5 +1,6 @@
 import {
   AIArticleProposal,
+  DesignEra,
   DesignProfile,
   EditOperation,
   IdmlInspectionReport,
@@ -10,12 +11,54 @@ import {
   IssueCompositionRequest,
   LayoutArchetype,
   ProjectRecord,
+  ProvenanceRichLayoutArchetype,
   StoryContinuationPlanningResult,
   StoryFlowAnalysis,
   StructuredArticle,
+  StyleDriftReport,
+  SynthesizedDesignRule,
   UploadedFileRecord,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
+
+export interface EditorialOverrideTraceDto {
+  schemaVersion: string;
+  traceId: string;
+  requestId: string;
+  targetDesignEraId: string;
+  selectedDesignEraId: string;
+  selectedArchetypeId: string;
+  overrideKind: 're-rank-selection' | 'manual-replacement' | 'reject-recommendation';
+  actorId: string;
+  reason: string;
+  recordedAt: string;
+  mutatesHistoricalVectors: false;
+  originalRecommendation: {
+    requestId: string;
+    targetDesignEraId: string;
+    topArchetypeId: string;
+    topRank: number;
+    topOverallScore: number;
+    topConfidence: number;
+    rankedArchetypeIds: string[];
+  };
+  previousAuditSha256: string | null;
+  auditSha256: string;
+}
+
+export interface ProjectDesignDnaSummaryDto {
+  activeEraId: string;
+  eras: DesignEra[];
+  driftReports: StyleDriftReport[];
+  archetypes: ProvenanceRichLayoutArchetype[];
+  rules: SynthesizedDesignRule[];
+  overrideTraces: EditorialOverrideTraceDto[];
+  chainVerification: { valid: true; count: number } | { valid: false; error: string };
+  lastExtractedAt: string | null;
+  calibratedNativeMeasurement: false;
+  confidenceAvailability: 'uncalibrated';
+  offlineProvenanceVerified: boolean;
+}
 
 export interface HealthResponse {
   status: string;
@@ -46,6 +89,7 @@ export interface WorkspaceSnapshot {
   issueCompositions: IssueCompositionRecord[];
   designProfile: DesignProfile;
   archetypes: LayoutArchetype[];
+  designDna?: ProjectDesignDnaSummaryDto;
 }
 
 export interface GeneratedArtifactRecord {
@@ -329,5 +373,111 @@ export const api = {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...payload, confirmed: true, disclosureVersion: disclosure.disclosureVersion }),
     }).then((r) => handleJson<{ grant: string; expiresInMs: number }>(r));
+  },
+
+  extractDesignDna(
+    projectId: string,
+    payload: { eraId?: string; eraLabel?: string } = {}
+  ): Promise<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }> {
+    return fetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      cache: 'no-store',
+    }).then((r) =>
+      handleJson<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }>(r)
+    );
+  },
+
+  reviewDesignDnaRule(
+    projectId: string,
+    ruleId: string,
+    payload: {
+      decision: 'approved' | 'rejected';
+      actorId: string;
+      reason: string;
+      expectedEraId?: string;
+    }
+  ): Promise<{
+    rule: SynthesizedDesignRule;
+    designProfile: DesignProfile;
+    designDna: ProjectDesignDnaSummaryDto;
+  }> {
+    return fetch(
+      `/api/projects/${encodeURIComponent(projectId)}/design-dna/rules/${encodeURIComponent(ruleId)}/review`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        cache: 'no-store',
+      }
+    ).then((r) =>
+      handleJson<{
+        rule: SynthesizedDesignRule;
+        designProfile: DesignProfile;
+        designDna: ProjectDesignDnaSummaryDto;
+      }>(r)
+    );
+  },
+
+  reviewDesignDnaArchetype(
+    projectId: string,
+    archetypeId: string,
+    payload: {
+      decision: 'approved' | 'rejected';
+      actorId: string;
+      reason: string;
+      expectedEraId?: string;
+    }
+  ): Promise<{
+    archetype: ProvenanceRichLayoutArchetype;
+    designProfile: DesignProfile;
+    designDna: ProjectDesignDnaSummaryDto;
+  }> {
+    return fetch(
+      `/api/projects/${encodeURIComponent(projectId)}/design-dna/archetypes/${encodeURIComponent(archetypeId)}/review`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        cache: 'no-store',
+      }
+    ).then((r) =>
+      handleJson<{
+        archetype: ProvenanceRichLayoutArchetype;
+        designProfile: DesignProfile;
+        designDna: ProjectDesignDnaSummaryDto;
+      }>(r)
+    );
+  },
+
+  recordDesignDnaOverride(
+    projectId: string,
+    payload: {
+      articleId?: string;
+      targetDesignEraId: string;
+      selectedDesignEraId: string;
+      selectedArchetypeId: string;
+      actorId: string;
+      reason: string;
+      overrideKind?: 're-rank-selection' | 'manual-replacement' | 'reject-recommendation';
+    }
+  ): Promise<{
+    trace: EditorialOverrideTraceDto;
+    chainVerification: { valid: true; count: number } | { valid: false; error: string };
+    designDna: ProjectDesignDnaSummaryDto;
+  }> {
+    return fetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/overrides`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      cache: 'no-store',
+    }).then((r) =>
+      handleJson<{
+        trace: EditorialOverrideTraceDto;
+        chainVerification: { valid: true; count: number } | { valid: false; error: string };
+        designDna: ProjectDesignDnaSummaryDto;
+      }>(r)
+    );
   },
 };

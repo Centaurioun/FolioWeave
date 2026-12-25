@@ -124,6 +124,28 @@ const IssuePlanPatchRequestSchema = z.object({
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
 }).strict();
 
+const DesignDnaExtractRequestSchema = z.object({
+  eraId: z.string().trim().min(1).max(80).optional(),
+  eraLabel: z.string().trim().min(1).max(120).optional(),
+}).strict();
+
+const DesignDnaReviewRequestSchema = z.object({
+  decision: z.enum(['approved', 'rejected']),
+  actorId: z.string().trim().min(1).max(120),
+  reason: z.string().trim().min(1).max(500),
+  expectedEraId: z.string().trim().min(1).max(80).optional(),
+}).strict();
+
+const DesignDnaOverrideRequestSchema = z.object({
+  articleId: z.string().trim().min(1).max(120).optional(),
+  targetDesignEraId: z.string().trim().min(1).max(80),
+  selectedDesignEraId: z.string().trim().min(1).max(80),
+  selectedArchetypeId: z.string().trim().min(1).max(160),
+  actorId: z.string().trim().min(1).max(120),
+  reason: z.string().trim().min(1).max(500),
+  overrideKind: z.enum(['re-rank-selection', 'manual-replacement', 'reject-recommendation']).optional(),
+}).strict();
+
 export interface AppServerOptions {
   approvalStore?: LocalApprovalStore;
   claimJournal?: ApprovalClaimJournal;
@@ -831,6 +853,122 @@ export async function createAppServer(options: AppServerOptions = {}) {
     } catch (error) {
       if (error instanceof StoryFlowServiceError) return res.status(error.status).json({ error: error.code });
       return res.status(422).json({ error: 'STORY_FLOW_CONTINUATION_FAILED' });
+    }
+  });
+
+  // Design DNA extraction, review lifecycle, era-drift, and editorial override trace endpoints
+  app.get('/api/projects/:projectId/design-dna', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
+    if (!snap) {
+      return res.status(404).json({ error: 'Proje bulunamadı.' });
+    }
+    const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
+      ? req.query.eraId.trim()
+      : undefined;
+    const designDna = repository.getDesignDnaSummary(req.params.projectId, eraId);
+    return res.json({
+      designProfile: snap.designProfile,
+      designDna,
+    });
+  });
+
+  app.post('/api/projects/:projectId/design-dna/extract', (req, res) => {
+    if (!isSafeLocalMutationRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaExtractRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.extractDesignDna(req.params.projectId, parsed.data);
+      return res.json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      const status = message.startsWith('PROJE_BULUNAMADI') ? 404 : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/rules/:ruleId/review', (req, res) => {
+    if (!isSafeLocalMutationRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaReviewRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.reviewDesignDnaRule(req.params.projectId, req.params.ruleId, parsed.data);
+      return res.json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      const status =
+        message.startsWith('PROJE_BULUNAMADI') || message.startsWith('DESIGN_DNA_RULE_NOT_FOUND')
+          ? 404
+          : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/archetypes/:archetypeId/review', (req, res) => {
+    if (!isSafeLocalMutationRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaReviewRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.reviewDesignDnaArchetype(
+        req.params.projectId,
+        req.params.archetypeId,
+        parsed.data
+      );
+      return res.json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      const status =
+        message.startsWith('PROJE_BULUNAMADI') || message.startsWith('DESIGN_DNA_ARCHETYPE_NOT_FOUND')
+          ? 404
+          : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/overrides', (req, res) => {
+    if (!isSafeLocalMutationRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaOverrideRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.recordDesignDnaOverride(req.params.projectId, parsed.data);
+      return res.status(201).json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      const status =
+        message.startsWith('PROJE_BULUNAMADI') ||
+        message.startsWith('MAKALE_BULUNAMADI') ||
+        message.startsWith('DESIGN_DNA_ARCHETYPE_NOT_FOUND')
+          ? 404
+          : 422;
+      return res.status(status).json({ error: message });
     }
   });
 
