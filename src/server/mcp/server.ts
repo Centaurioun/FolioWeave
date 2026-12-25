@@ -18,7 +18,11 @@ const OverviewOutput = z.object({
   counts: z.object({ idmlReports: z.number(), articles: z.number(), compositions: z.number() }).strict(),
 }).strict();
 
-/** Create a read-only MCP facade over the existing project repository. */
+/**
+ * @deprecated Retired from production entrypoints. All live MCP traffic must
+ * route through the host-bound IPC stack (`listenReadIpc`, `read-host.ts`,
+ * `createReadOnlyMcpServer` in `read-adapter.ts`).
+ */
 export function createFolioWeaveMcpServer(repository: ProjectRepository): McpServer {
   const server = new McpServer({ name: 'folioweave-services', version: '1.0.0' });
 

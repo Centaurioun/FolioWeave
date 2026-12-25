@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { READ_SCHEMA_VERSION, ReadResultSchema } from '../src/server/mcp/read-contract.ts';
+import { startHostReadIpcServer } from '../src/server/mcp/read-ipc-host.ts';
 import {
   formatPreflightError,
   McpPreflightError,
@@ -18,8 +19,9 @@ import {
   type McpStdioErrorPayload,
 } from '../src/server/mcp/stdio.ts';
 
-function makeTempDir(t: { after: (fn: () => void) => void }, prefix = 'folioweave-mcp-preflight-'): string {
+function makeTempDir(t: { after: (fn: () => void) => void }, prefix = 'fw-mcp-pre-'): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+  chmodSync(dir, 0o700);
   t.after(() => {
     rmSync(dir, { recursive: true, force: true });
   });
@@ -29,7 +31,7 @@ function makeTempDir(t: { after: (fn: () => void) => void }, prefix = 'folioweav
 function runStdioSubprocess(env: Record<string, string | undefined>) {
   const childEnv: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (key === 'FOLIOWEAVE_DATA_DIR' || key === 'NODE_TEST_CONTEXT') continue;
+    if (key === 'FOLIOWEAVE_DATA_DIR' || key === 'FW_READ_IPC_CONFIG' || key === 'NODE_TEST_CONTEXT') continue;
     if (value !== undefined) childEnv[key] = value;
   }
   for (const [key, value] of Object.entries(env)) {
@@ -51,17 +53,18 @@ function parseStderrError(stderr: string): McpStdioErrorPayload {
   return JSON.parse(lines[lines.length - 1]!) as McpStdioErrorPayload;
 }
 
-test('preflightMcpDataDir accepts a valid existing temp directory without mutating it', (t) => {
+test('preflightMcpDataDir accepts a valid existing 0700 temp directory without mutating it', (t) => {
   const dataDir = makeTempDir(t);
   const result = preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: dataDir } });
   assert.equal(result.source, 'env');
   assert.equal(result.dataDir, dataDir);
-  assert.equal(result.projectsRoot, path.join(result.canonicalDataDir, 'projects-v1'));
-  assert.equal(existsSync(result.projectsRoot), false);
+  assert.equal(result.ipcDir, path.join(result.canonicalDataDir, 'mcp-ipc'));
+  assert.equal(existsSync(result.ipcDir), false);
+  assert.deepEqual(readdirSync(dataDir), []);
 });
 
 test('preflightMcpDataDir supports default HOME fallback when initialized and fails closed when missing', (t) => {
-  const homeDir = makeTempDir(t, 'folioweave-mcp-home-');
+  const homeDir = makeTempDir(t, 'fw-mcp-home-');
   const expectedDefault = path.join(homeDir, '.local', 'share', 'folioweave');
 
   assert.throws(
@@ -71,10 +74,11 @@ test('preflightMcpDataDir supports default HOME fallback when initialized and fa
   assert.equal(existsSync(path.join(homeDir, '.local')), false);
 
   mkdirSync(expectedDefault, { recursive: true, mode: 0o700 });
+  chmodSync(expectedDefault, 0o700);
   const result = preflightMcpDataDir({ env: { HOME: homeDir } });
   assert.equal(result.source, 'default');
   assert.equal(result.dataDir, expectedDefault);
-  assert.equal(result.projectsRoot, path.join(result.canonicalDataDir, 'projects-v1'));
+  assert.equal(result.ipcDir, path.join(result.canonicalDataDir, 'mcp-ipc'));
 });
 
 test('preflightMcpDataDir rejects empty, whitespace, control-character, backslash, and traversal paths', (t) => {
@@ -143,9 +147,9 @@ test('preflightMcpDataDir rejects a regular file as data dir or parent component
   );
 });
 
-test('preflightMcpDataDir rejects symlink data dir, symlink parent escape, and symlinked internal store entries', (t) => {
+test('preflightMcpDataDir rejects symlink data dir and symlink parent escape', (t) => {
   const base = makeTempDir(t);
-  const outsideTarget = makeTempDir(t, 'folioweave-mcp-outside-');
+  const outsideTarget = makeTempDir(t, 'fw-mcp-out-');
   const nestedReal = path.join(outsideTarget, 'nested');
   mkdirSync(nestedReal, { mode: 0o700 });
 
@@ -160,140 +164,91 @@ test('preflightMcpDataDir rejects symlink data dir, symlink parent escape, and s
     () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: path.join(symlinkLeaf, 'nested') } }),
     (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_SYMLINK',
   );
-
-  const dataWithSymlinkStore = path.join(base, 'with-symlink-store');
-  mkdirSync(dataWithSymlinkStore, { mode: 0o700 });
-  symlinkSync(outsideTarget, path.join(dataWithSymlinkStore, 'projects-v1'));
-  assert.throws(
-    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: dataWithSymlinkStore } }),
-    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_SYMLINK',
-  );
-
-  const dataWithSymlinkManifest = path.join(base, 'with-symlink-manifest');
-  mkdirSync(path.join(dataWithSymlinkManifest, 'projects-v1'), { recursive: true, mode: 0o700 });
-  const dummyManifest = path.join(outsideTarget, 'outside-manifest.json');
-  writeFileSync(dummyManifest, '{}', 'utf8');
-  symlinkSync(dummyManifest, path.join(dataWithSymlinkManifest, 'projects-v1', 'workspace-v1.json'));
-  assert.throws(
-    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: dataWithSymlinkManifest } }),
-    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_SYMLINK',
-  );
 });
 
-test('preflightMcpDataDir rejects unwritable data dir and unwritable projects-v1 store', (t) => {
+test('preflightMcpDataDir rejects group-readable (0750), world-readable (0755), and 0555 directories', (t) => {
   const base = makeTempDir(t);
-  const readOnlyDir = path.join(base, 'readonly-root');
-  mkdirSync(readOnlyDir, { mode: 0o700 });
-  chmodSync(readOnlyDir, 0o555);
-  t.after(() => {
-    try { chmodSync(readOnlyDir, 0o700); } catch { /* ignore cleanup error */ }
-  });
-
-  assert.throws(
-    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: readOnlyDir } }),
-    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_WRITABLE',
-  );
-
-  const writableRoot = path.join(base, 'writable-root');
-  const readOnlyStore = path.join(writableRoot, 'projects-v1');
-  mkdirSync(readOnlyStore, { recursive: true, mode: 0o700 });
-  chmodSync(readOnlyStore, 0o555);
-  t.after(() => {
-    try { chmodSync(readOnlyStore, 0o700); } catch { /* ignore cleanup error */ }
-  });
-
-  assert.throws(
-    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: writableRoot } }),
-    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_WRITABLE',
-  );
+  for (const mode of [0o750, 0o755, 0o555]) {
+    const dir = path.join(base, `dir-${mode.toString(8)}`);
+    mkdirSync(dir, { mode: 0o700 });
+    chmodSync(dir, mode);
+    t.after(() => {
+      try { chmodSync(dir, 0o700); } catch { /* ignore cleanup error */ }
+    });
+    assert.throws(
+      () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: dir } }),
+      (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_PERMISSIONS_INVALID',
+      `Expected DATA_DIR_PERMISSIONS_INVALID for mode ${mode.toString(8)}`,
+    );
+  }
 });
 
-test('startStdioMcpServer never binds transport on preflight failure and serves read-only tools under valid preflight', async (t) => {
+test('formatPreflightError redacts raw error.message and filesystem paths', () => {
+  const secretPath = '/Users/private-editor/unpublished-magazine/secret-workspace';
+  const preflightFormatted = formatPreflightError(
+    new McpPreflightError('DATA_DIR_SYMLINK', `Symlink blocked at ${secretPath}`, 'env'),
+  );
+  assert.equal(preflightFormatted.error, 'MCP_STDIO_PREFLIGHT_FAILED');
+  assert.equal(preflightFormatted.code, 'DATA_DIR_SYMLINK');
+  assert.equal(preflightFormatted.domainCode, 'UNAVAILABLE');
+  assert.equal(preflightFormatted.message.includes(secretPath), false);
+  assert.equal(preflightFormatted.message.includes('Symlink blocked'), false);
+
+  const rawFormatted = formatPreflightError(new Error(`EACCES: open ${secretPath}/workspace-v1.json`));
+  assert.equal(rawFormatted.error, 'MCP_STDIO_PREFLIGHT_FAILED');
+  assert.equal(rawFormatted.code, 'UNAVAILABLE');
+  assert.equal(rawFormatted.domainCode, 'UNAVAILABLE');
+  assert.equal(rawFormatted.message.includes(secretPath), false);
+  assert.equal(rawFormatted.message.includes('EACCES'), false);
+});
+
+test('startStdioMcpServer fails closed on missing or empty directories without creating files', async (t) => {
   const base = makeTempDir(t);
-  let transportCreated = false;
+  const missing = path.join(base, 'does-not-exist');
   await assert.rejects(
-    () => startStdioMcpServer({
-      env: { FOLIOWEAVE_DATA_DIR: path.join(base, 'does-not-exist') },
-      createTransport: () => {
-        transportCreated = true;
-        return InMemoryTransport.createLinkedPair()[1];
-      },
-    }),
+    () => startStdioMcpServer({ env: { FOLIOWEAVE_DATA_DIR: missing } }),
     (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_FOUND',
   );
-  assert.equal(transportCreated, false);
+  assert.equal(existsSync(missing), false);
 
-  const validDir = makeTempDir(t, 'folioweave-mcp-valid-');
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  const started = await startStdioMcpServer({
-    env: { FOLIOWEAVE_DATA_DIR: validDir },
-    transport: serverTransport,
-  });
-  const client = new Client({ name: 'preflight-inmemory-client', version: '1.0.0' });
-  await client.connect(clientTransport);
-  t.after(async () => {
-    await client.close();
-    await started.server.close();
-  });
-
-  const tools = (await client.listTools()).tools.map((tool) => tool.name).sort();
-  assert.deepEqual(tools, ['get_project_overview', 'list_projects']);
-
-  const listed = await client.callTool({ name: 'list_projects', arguments: {} });
-  assert.equal(listed.isError, undefined);
-  const projects = JSON.parse((listed.content as Array<{ text: string }>)[0]!.text) as Array<{ projectId: string }>;
-  assert.ok(projects.length >= 1);
-
-  const overview = await client.callTool({
-    name: 'get_project_overview',
-    arguments: { projectId: projects[0]!.projectId },
-  });
-  assert.equal(overview.isError, undefined);
-  const overviewText = (overview.content as Array<{ text: string }>)[0]!.text;
-  assert.equal(overviewText.includes('segments'), false);
-
-  const formatted = formatPreflightError(new McpPreflightError('DATA_DIR_SYMLINK', 'Symlink blocked', 'env'));
-  assert.deepEqual(formatted, {
-    error: 'MCP_STDIO_PREFLIGHT_FAILED',
-    code: 'DATA_DIR_SYMLINK',
-    message: 'Symlink blocked',
-    envVar: 'FOLIOWEAVE_DATA_DIR',
-    source: 'env',
-  });
+  const emptyDir = makeTempDir(t, 'fw-mcp-empty-');
+  await assert.rejects(
+    () => startStdioMcpServer({ env: { FOLIOWEAVE_DATA_DIR: emptyDir } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'UNAVAILABLE',
+  );
+  assert.deepEqual(readdirSync(emptyDir), []);
+  assert.equal(existsSync(path.join(emptyDir, 'projects-v1', 'workspace-v1.json')), false);
 });
 
-test('stdio subprocess fails closed with structured stderr and zero stdout before transport binding on invalid FOLIOWEAVE_DATA_DIR', (t) => {
+test('stdio subprocess fails closed with redacted structured stderr and zero stdout on invalid inputs or absent host', (t) => {
   const base = makeTempDir(t);
   const fileTarget = path.join(base, 'file-target');
   writeFileSync(fileTarget, 'not-a-directory', 'utf8');
 
-  const outsideDir = makeTempDir(t, 'folioweave-mcp-sub-outside-');
+  const outsideDir = makeTempDir(t, 'fw-mcp-subout-');
   const symlinkEscape = path.join(base, 'symlink-escape');
   symlinkSync(outsideDir, symlinkEscape);
 
-  const readOnlyDir = path.join(base, 'readonly-dir');
-  mkdirSync(readOnlyDir, { mode: 0o700 });
-  chmodSync(readOnlyDir, 0o555);
-  t.after(() => {
-    try { chmodSync(readOnlyDir, 0o700); } catch { /* ignore cleanup error */ }
-  });
+  const groupReadableDir = path.join(base, 'group-readable-dir');
+  mkdirSync(groupReadableDir, { mode: 0o700 });
+  chmodSync(groupReadableDir, 0o750);
+
+  const emptyDir = path.join(base, 'empty-dir');
+  mkdirSync(emptyDir, { mode: 0o700 });
+  chmodSync(emptyDir, 0o700);
 
   const missingParent = path.join(base, 'missing-parent', 'data');
 
-  const corruptRoot = path.join(base, 'corrupt-workspace');
-  mkdirSync(path.join(corruptRoot, 'projects-v1'), { recursive: true, mode: 0o700 });
-  writeFileSync(path.join(corruptRoot, 'projects-v1', 'workspace-v1.json'), '{not-valid-json', { mode: 0o600 });
-
-  const cases: Array<{ name: string; dataDir: string | undefined; expectedCode: string }> = [
-    { name: 'unset FOLIOWEAVE_DATA_DIR with uninitialized HOME', dataDir: undefined, expectedCode: 'DATA_DIR_NOT_FOUND' },
-    { name: 'empty string', dataDir: '', expectedCode: 'DATA_DIR_MALFORMED' },
-    { name: 'relative path', dataDir: 'relative/data-dir', expectedCode: 'DATA_DIR_NOT_ABSOLUTE' },
-    { name: 'traversal path', dataDir: `${base}/../escape`, expectedCode: 'DATA_DIR_MALFORMED' },
-    { name: 'missing parent', dataDir: missingParent, expectedCode: 'DATA_DIR_NOT_FOUND' },
-    { name: 'file instead of directory', dataDir: fileTarget, expectedCode: 'DATA_DIR_NOT_DIRECTORY' },
-    { name: 'symlink escape', dataDir: symlinkEscape, expectedCode: 'DATA_DIR_SYMLINK' },
-    { name: 'unwritable directory', dataDir: readOnlyDir, expectedCode: 'DATA_DIR_NOT_WRITABLE' },
-    { name: 'corrupt workspace manifest', dataDir: corruptRoot, expectedCode: 'MCP_INIT_FAILED' },
+  const cases: Array<{ name: string; dataDir: string | undefined; expectedCode: string; expectedDomain: 'UNAVAILABLE' | 'UNAUTHENTICATED' }> = [
+    { name: 'unset FOLIOWEAVE_DATA_DIR with uninitialized HOME', dataDir: undefined, expectedCode: 'DATA_DIR_NOT_FOUND', expectedDomain: 'UNAVAILABLE' },
+    { name: 'empty string', dataDir: '', expectedCode: 'DATA_DIR_MALFORMED', expectedDomain: 'UNAVAILABLE' },
+    { name: 'relative path', dataDir: 'relative/data-dir', expectedCode: 'DATA_DIR_NOT_ABSOLUTE', expectedDomain: 'UNAVAILABLE' },
+    { name: 'traversal path', dataDir: `${base}/../escape`, expectedCode: 'DATA_DIR_MALFORMED', expectedDomain: 'UNAVAILABLE' },
+    { name: 'missing parent', dataDir: missingParent, expectedCode: 'DATA_DIR_NOT_FOUND', expectedDomain: 'UNAVAILABLE' },
+    { name: 'file instead of directory', dataDir: fileTarget, expectedCode: 'DATA_DIR_NOT_DIRECTORY', expectedDomain: 'UNAVAILABLE' },
+    { name: 'symlink escape', dataDir: symlinkEscape, expectedCode: 'DATA_DIR_SYMLINK', expectedDomain: 'UNAVAILABLE' },
+    { name: 'group-readable directory', dataDir: groupReadableDir, expectedCode: 'DATA_DIR_PERMISSIONS_INVALID', expectedDomain: 'UNAVAILABLE' },
+    { name: 'empty directory without live host', dataDir: emptyDir, expectedCode: 'UNAVAILABLE', expectedDomain: 'UNAVAILABLE' },
   ];
 
   for (const testCase of cases) {
@@ -307,13 +262,16 @@ test('stdio subprocess fails closed with structured stderr and zero stdout befor
     assert.equal(parsed.error, 'MCP_STDIO_PREFLIGHT_FAILED');
     assert.equal(parsed.envVar, 'FOLIOWEAVE_DATA_DIR');
     assert.equal(parsed.code, testCase.expectedCode, `${testCase.name} expected ${testCase.expectedCode}`);
+    assert.equal(parsed.domainCode, testCase.expectedDomain);
+    assert.equal(result.stderr.includes(base), false, `${testCase.name} must not leak filesystem paths`);
   }
 
   assert.equal(existsSync(path.join(base, 'missing-parent')), false);
+  assert.deepEqual(readdirSync(emptyDir), []);
 });
 
-test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWEAVE_DATA_DIR without mutating persisted state', async (t) => {
-  const dataDir = makeTempDir(t, 'folioweave-mcp-e2e-');
+test('stdio subprocess connects over authenticated host IPC and returns bounded read-only projections without mutating persisted state', async (t) => {
+  const dataDir = makeTempDir(t, 'fw-mcp-e2e-');
   const projectsRoot = path.join(dataDir, 'projects-v1');
   const repo = new ProjectRepository(projectsRoot);
   await repo.ensureInitialized();
@@ -327,9 +285,14 @@ test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWE
   const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
   const manifestBeforeHash = crypto.createHash('sha256').update(readFileSync(manifestPath)).digest('hex');
 
+  const host = await startHostReadIpcServer({ dataRoot: dataDir, repository: repo });
+  t.after(async () => {
+    await host.close();
+  });
+
   const childEnv: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (key === 'NODE_TEST_CONTEXT' || value === undefined) continue;
+    if (key === 'NODE_TEST_CONTEXT' || key === 'FW_READ_IPC_CONFIG' || value === undefined) continue;
     childEnv[key] = value;
   }
   childEnv.FOLIOWEAVE_DATA_DIR = dataDir;
@@ -346,14 +309,28 @@ test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWE
   await client.connect(transport);
   try {
     const tools = (await client.listTools()).tools.map((tool) => tool.name).sort();
-    assert.deepEqual(tools, ['get_project_overview', 'list_projects']);
+    assert.deepEqual(tools, ['get_job_status', 'get_project_overview', 'list_projects', 'system_status']);
+
+    const statusResponse = await client.callTool({ name: 'system_status', arguments: {} });
+    assert.equal(statusResponse.isError, undefined);
+    const statusParsed = ReadResultSchema.parse(JSON.parse((statusResponse.content as Array<{ text: string }>)[0]!.text));
+    assert.equal(statusParsed.status, 'OK');
+    assert.equal(statusParsed.schemaVersion, READ_SCHEMA_VERSION);
+    if (statusParsed.status === 'OK' && statusParsed.kind === 'system_status') {
+      assert.equal(statusParsed.data.readOnly, true);
+    }
 
     const listResponse = await client.callTool({ name: 'list_projects', arguments: {} });
     assert.equal(listResponse.isError, undefined);
-    const listedProjects = JSON.parse((listResponse.content as Array<{ text: string }>)[0]!.text) as Array<{ projectId: string; name: string }>;
-    const matched = listedProjects.find((item) => item.projectId === project.projectId);
-    assert.ok(matched);
-    assert.equal(matched.name, 'Preflight Read-Only Project');
+    const listParsed = ReadResultSchema.parse(JSON.parse((listResponse.content as Array<{ text: string }>)[0]!.text));
+    assert.equal(listParsed.status, 'OK');
+    assert.equal(listParsed.kind, 'list_projects');
+    if (listParsed.status === 'OK' && listParsed.kind === 'list_projects') {
+      const matched = listParsed.data.find((item) => item.projectId === project.projectId);
+      assert.ok(matched);
+      assert.equal(matched.name, 'Preflight Read-Only Project');
+      assert.equal(matched.fileCount, 1);
+    }
 
     const overviewResponse = await client.callTool({
       name: 'get_project_overview',
@@ -361,15 +338,12 @@ test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWE
     });
     assert.equal(overviewResponse.isError, undefined);
     const overviewRaw = (overviewResponse.content as Array<{ text: string }>)[0]!.text;
-    const overview = JSON.parse(overviewRaw) as {
-      project: { projectId: string };
-      files: Array<{ kind: string }>;
-      counts: { articles: number };
-    };
-    assert.equal(overview.project.projectId, project.projectId);
-    assert.equal(overview.files.length, 1);
-    assert.equal(overview.files[0]!.kind, 'docx');
-    assert.equal(overview.counts.articles, 1);
+    const overviewParsed = ReadResultSchema.parse(JSON.parse(overviewRaw));
+    assert.equal(overviewParsed.status, 'OK');
+    if (overviewParsed.status === 'OK' && overviewParsed.kind === 'get_project_overview') {
+      assert.equal(overviewParsed.data.projectId, project.projectId);
+      assert.equal(overviewParsed.data.fileCount, 1);
+    }
     assert.equal(overviewRaw.includes('segments'), false);
     assert.equal(overviewRaw.includes('synthetic-article.docx'), false);
 

@@ -17,7 +17,7 @@ This index catalogs **active engineering contracts and operational specification
 | Document | Role | Scope |
 |---|---|---|
 | [docs/security/local-data-protection.md](security/local-data-protection.md) | Local backup, restore & AI privacy policy | Cold data-root lease, durable store policy (`projects-v1`, `artifacts-v1`, `native-jobs-v1`), volume encryption policy, and conditional minimized Gemini disclosure. |
-| [docs/security/mcp-services.md](security/mcp-services.md) | Read-only STDIO MCP trust boundary | Scope and fail-closed caps (`100` projects / `200` files / `100` plans) for `bun run mcp:stdio` (`list_projects`, `get_project_overview`). |
+| [docs/security/mcp-services.md](security/mcp-services.md) | Host-bound read-only STDIO MCP trust boundary | Host-bound Unix IPC bridge (`bun run mcp:stdio`), `32_768`-byte response cap, `0700`/`0600` permission checks, and read-only tools (`system_status`, `list_projects`, `get_project_overview`, `get_job_status`). |
 
 ### Active Workflows & Package Designs
 | Document | Role | Scope |

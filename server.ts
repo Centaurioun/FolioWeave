@@ -88,6 +88,7 @@ import { materializeExecutionInput } from './src/server/execution-input-material
 import { createExecutionDispatchFence } from './src/server/execution-dispatch-fence.ts';
 import { createCoordinatedRecoveryReceipts } from './src/server/coordinated-recovery-verifier.ts';
 import { validateOverflowLayoutBinding } from './packages/idml-core/src/composer/multi-frame.ts';
+import { startHostReadIpcServer, type HostReadIpcHandle } from './src/server/mcp/read-ipc-host.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -2325,8 +2326,12 @@ async function startServer() {
   const approvalKey = await loadNativeApprovalKey({ dataRoot });
   if (approvalKey) process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
+  let readIpcHost: HostReadIpcHandle | undefined;
   try {
-    const app = await createAppServer({ dataRoot });
+    const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+    const jobStore = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+    const app = await createAppServer({ dataRoot, projectRepository: repository, jobStore });
+    readIpcHost = await startHostReadIpcServer({ dataRoot, repository, jobStore });
     const port = Number(process.env.PORT) || 3000;
 
     if (process.env.NODE_ENV !== 'production') {
@@ -2346,20 +2351,34 @@ async function startServer() {
     const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
+    let closeHostPromise: Promise<void> | undefined;
+    const closeHostResources = () => {
+      return closeHostPromise ??= (async () => {
+        try {
+          await readIpcHost?.close();
+        } finally {
+          lease.releaseSync();
+        }
+      })();
+    };
     const shutdown = (signal: NodeJS.Signals) => {
       listener.close(() => {
-        lease.releaseSync();
-        process.removeListener(signal, handleSignal);
-        process.kill(process.pid, signal);
+        void closeHostResources().finally(() => {
+          process.removeListener(signal, handleSignal);
+          process.kill(process.pid, signal);
+        });
       });
     };
     const handleSignal = () => shutdown('SIGTERM');
     const handleInterrupt = () => shutdown('SIGINT');
     process.once('SIGTERM', handleSignal);
     process.once('SIGINT', handleInterrupt);
-    listener.once('close', lease.releaseSync);
+    listener.once('close', () => {
+      void closeHostResources().catch(() => {});
+    });
     process.once('exit', lease.releaseSync);
   } catch (error) {
+    await readIpcHost?.close().catch(() => {});
     lease.releaseSync();
     throw error;
   }
