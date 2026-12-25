@@ -4,6 +4,7 @@ import type { StructuredArticle } from '../packages/contracts/src/index.ts';
 import { buildDocxFidelityLedger } from '../packages/docx-core/src/fidelity.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
+import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import JSZip from 'jszip';
 import crypto from 'node:crypto';
 
@@ -177,4 +178,55 @@ test('repeated parsing is deterministic and formatting-only changes keep source-
   assert.match(changedDeletion.blocks[8].text, /başka silinmiş üstbilgi/);
   assert.equal(changedDeletion.fingerprints.sourceTextSha256, first.fingerprints.sourceTextSha256);
   assert.notEqual(changedDeletion.fingerprints.representationSha256, first.fingerprints.representationSha256);
+});
+
+test('parseDocxBuffer infers roles accurately for accented Turkish styles and uppercase English styles', async () => {
+  const zip = new JSZip();
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+  );
+  zip.file(
+    '_rels/.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`
+  );
+  zip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Başlık"/></w:pPr><w:r><w:t>Türkçe Ana Başlık</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Alt Başlık"/></w:pPr><w:r><w:t>Kısa spot açıklaması</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="İmza"/></w:pPr><w:r><w:t>İrem Kaya</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Ara Başlık"/></w:pPr><w:r><w:t>Bölüm Başlığı</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Alıntı"/></w:pPr><w:r><w:t>Öne çıkan alıntı cümlesi.</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Resim Altı"/></w:pPr><w:r><w:t>Şekil 1: Görsel açıklaması.</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Gövde Metni"/></w:pPr><w:r><w:t>Normal gövde paragrafı metni burada yer alır.</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+  );
+  const buffer = await zip.generateAsync({ type: 'nodebuffer' });
+  const article = await parseDocxBuffer(buffer, {
+    articleId: 'tr-docx-roles',
+    sourceFileId: 'tr-docx-file',
+    fileName: 'tr-docx-roles.docx',
+    isSampleData: true,
+  });
+
+  const roleByStyle = new Map(article.segments.map((seg) => [seg.styleName, seg.role]));
+  assert.equal(roleByStyle.get('Başlık'), 'headline');
+  assert.equal(roleByStyle.get('Alt Başlık'), 'subtitle');
+  assert.equal(roleByStyle.get('İmza'), 'byline');
+  assert.equal(roleByStyle.get('Ara Başlık'), 'heading');
+  assert.equal(roleByStyle.get('Alıntı'), 'pullQuote');
+  assert.equal(roleByStyle.get('Resim Altı'), 'caption');
+  assert.equal(roleByStyle.get('Gövde Metni'), 'body');
 });
