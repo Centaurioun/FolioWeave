@@ -9,7 +9,7 @@ const MAX_NOTIFICATIONS = 32;
 const MAX_FRAME_FRAGMENTS = 4096;
 const MAX_TOTAL_BYTES = 8 * MAX_FRAME;
 type Pending = {
-  stage: ProbeStage; id: number; started: number;
+  stage: ProbeStage; id: number; started: number; timeoutMs: number;
   resolve(value: ObjectValue): void; reject(error: ProbeFailure): void;
   cleanup(): void;
 };
@@ -58,6 +58,9 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
   };
   function receive(message: unknown) {
     if (failure) return;
+    // Timers can run late when the event loop is blocked. A response that
+    // arrives after its monotonic deadline must never win that race.
+    if (pending && performance.now() - pending.started >= pending.timeoutMs) { fail('timeout'); return; }
     if (!object(message)) { fail('invalid_frame'); return; }
     // A method with an id is a server request, even when the id matches ours.
     if ('method' in message) {
@@ -178,7 +181,7 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => fail('timeout'), timeoutMs);
         const abort = () => fail('cancelled');
-        pending = {stage:next,id,started:performance.now(),resolve,reject,
+        pending = {stage:next,id,started:performance.now(),timeoutMs,resolve,reject,
           cleanup() { clearTimeout(timer); signal?.removeEventListener('abort',abort); }};
         signal?.addEventListener('abort',abort,{once:true});
         try { send({id,method,params}); } catch { fail('process_error'); }

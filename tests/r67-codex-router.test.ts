@@ -15,6 +15,16 @@ function setup() {
   const emit = (value: unknown) => input.write(JSON.stringify(value) + '\n');
   return {input, sent, router, emit};
 }
+test('rejects a response after the monotonic deadline even before the timer runs', async t => {
+  const start = performance.now();
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => start + elapsed);
+  const {router, emit} = setup();
+  const pending = router.request('initialize', 'initialize', {}, 1000);
+  elapsed = 1001;
+  emit({id:1,result:{ok:true}});
+  await assert.rejects(pending, (error: any) => error.code === 'timeout');
+});
 test('routes an interleaved thread notification before its response', async () => {
   const {router, emit} = setup();
   const response = router.request('thread', 'thread/start', {}, 1000);
