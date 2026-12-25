@@ -6,6 +6,7 @@ import {
   ArchetypeRetrievalRequest,
   ArchetypeRetrievalResult,
   ArchetypeRetrievalResultSchema,
+  ArchetypeSlot,
   DesignEra,
   DesignEraSchema,
   DesignProfile,
@@ -138,11 +139,52 @@ function mapSynthesizedRuleToProfileRule(rule: SynthesizedDesignRule): DesignRul
   };
 }
 
+const DESIGN_DNA_SLOT_TO_EXPECTED_SLOT: Record<ArchetypeSlot['role'], string> = {
+  headline: 'headline',
+  subtitle: 'subtitle',
+  byline: 'byline',
+  'lead-paragraph': 'lead',
+  'body-flow': 'body',
+  pullquote: 'pullQuote',
+  'author-bio': 'byline',
+  'footnote-zone': 'footnote',
+  'hero-image': 'image',
+  'secondary-image': 'image',
+  'author-portrait': 'image',
+  thumbnail: 'image',
+  caption: 'caption',
+  'table-zone': 'table',
+};
+
+function normalizeSlotName(value: string): string {
+  return value.toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
+}
+
 function mapRichArchetypeToProfileArchetype(arch: ProvenanceRichLayoutArchetype): LayoutArchetype {
-  const expectedSlots =
-    arch.slots.length > 0
-      ? uniqueSorted(arch.slots.map((slot) => slot.role))
-      : ['body-flow'];
+  const slotSet = new Set<string>();
+  for (const slot of arch.slots) {
+    slotSet.add(DESIGN_DNA_SLOT_TO_EXPECTED_SLOT[slot.role]);
+  }
+  for (const styleName of arch.typography.appliedParagraphStyles) {
+    const normalized = normalizeSlotName(styleName);
+    if (/headline|title|başlık|baslik/.test(normalized)) slotSet.add('headline');
+    else if (/subtitle|dek|spot|altbaşlık|altbaslik/.test(normalized)) slotSet.add('subtitle');
+    else if (/byline|author|yazar/.test(normalized)) slotSet.add('byline');
+    else if (/quote|alıntı|alinti/.test(normalized)) slotSet.add('pullQuote');
+    else if (/caption|altyazı|altyazi/.test(normalized)) slotSet.add('caption');
+    else if (/heading|arabaşlık|arabaslik/.test(normalized)) slotSet.add('heading');
+    else if (/body|text|metin|gövde|govde/.test(normalized)) slotSet.add('body');
+  }
+  const hasTextSlot = Array.from(slotSet).some((slot) => slot !== 'image');
+  if (
+    !hasTextSlot &&
+    (arch.typography.appliedParagraphStyles.length > 0 ||
+      Boolean(arch.typography.bodyFontFamily) ||
+      arch.metrics.wordCapacityEstimate !== undefined)
+  ) {
+    slotSet.add('body');
+  }
+  const expectedSlots = slotSet.size > 0 ? uniqueSorted(slotSet) : ['body'];
 
   const hardConstraints: string[] = [];
   if (arch.hardConstraints.minWords !== undefined && arch.hardConstraints.maxWords !== undefined) {

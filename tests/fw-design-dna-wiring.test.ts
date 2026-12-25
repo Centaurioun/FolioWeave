@@ -26,6 +26,8 @@ import {
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { SCHEMA_VERSION } from '../packages/contracts/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { StoryFlowReviewService } from '../src/server/story-flow-service.ts';
+import { estimateHeuristicPageRange, recommendArchetypes } from '../packages/issue-planner/src/index.ts';
 import { createAppServer } from '../server.ts';
 
 test('1. ArchetypeLibraryStore review transitions admit approved archetypes in evaluateHardConstraints and enforce era isolation', async () => {
@@ -442,6 +444,100 @@ test('3. End-to-end server Design DNA extraction, review persistence, era isolat
     } finally {
       server.close();
     }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('4. Extracted Design DNA archetypes expose canonical expectedSlots compatible with recommendArchetypes and Story Flow continuation', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-storyflow-'));
+  try {
+    const repo = new ProjectRepository(path.join(tmpDir, 'projects-v1'));
+    await repo.ensureInitialized();
+    const project = repo.createProject({
+      name: 'Story Flow Compatibility Project',
+      publicationTitle: 'FolioWeave Compatibility',
+    });
+
+    const idmlIngest = await repo.ingestBuffer(
+      project.projectId,
+      'two-stories-with-orphan.idml',
+      await buildSyntheticIdmlBuffer('two-stories-with-orphan'),
+      false
+    );
+    await repo.ingestBuffer(
+      project.projectId,
+      'simple-article.docx',
+      await buildSyntheticDocxBuffer('simple-article'),
+      false
+    );
+
+    const snapshot = repo.getWorkspaceSnapshot(project.projectId);
+    assert.ok(snapshot);
+    assert.ok(snapshot.archetypes.length >= 1);
+    assert.ok(snapshot.articles.length >= 1);
+
+    const article = snapshot.articles[0]!;
+    const archetype = snapshot.archetypes[0]!;
+    assert.ok(
+      archetype.expectedSlots.some((slot) =>
+        ['headline', 'subtitle', 'body', 'byline', 'pullQuote', 'lead', 'heading'].includes(slot)
+      ),
+      `Expected canonical text slot in ${JSON.stringify(archetype.expectedSlots)}`
+    );
+
+    const recs = recommendArchetypes(article, snapshot.archetypes, 3);
+    assert.ok(recs.length > 0 && recs[0]!.score > 0);
+    assert.equal(recs[0]!.archetypeId, archetype.archetypeId);
+
+    const initialPlan = snapshot.issuePlans[0]!;
+    repo.saveIssuePlan({
+      ...initialPlan,
+      version: initialPlan.version + 1,
+      articles: [
+        {
+          articleId: article.articleId,
+          position: 1,
+          sectionLabel: 'Deneme & İnceleme',
+          archetypeCandidates: [archetype.archetypeId],
+          estimatedPages: estimateHeuristicPageRange(article, archetype),
+          targetIssueFileId: idmlIngest.file.fileId,
+          targetStoryId: 'u310',
+          bindingStatus: 'confirmed',
+          locked: false,
+          reviewRequired: true,
+        },
+      ],
+    });
+
+    const savedPlan = repo.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+    const storyFlow = new StoryFlowReviewService(repo);
+    const analysis = await storyFlow.analyze(project.projectId, {
+      planId: savedPlan.planId,
+      articleId: article.articleId,
+      idmlFileId: idmlIngest.file.fileId,
+      storyId: 'u310',
+      expectedPlanVersion: savedPlan.version,
+      expectedIdmlSha256: idmlIngest.file.sha256,
+      expectedArticleSha256: article.sourceSha256,
+    });
+    const continuation = await storyFlow.continuation(project.projectId, {
+      planId: savedPlan.planId,
+      articleId: article.articleId,
+      idmlFileId: idmlIngest.file.fileId,
+      storyId: 'u310',
+      expectedPlanVersion: savedPlan.version,
+      expectedIdmlSha256: idmlIngest.file.sha256,
+      expectedArticleSha256: article.sourceSha256,
+      expectedPlanDigest: analysis.planDigest,
+    });
+
+    assert.equal(continuation.result.status, 'proposed');
+    assert.ok(
+      continuation.result.diagnostics.every((d) => d.code !== 'whole-issue-schedule-mismatch'),
+      `Unexpected mismatch diagnostics: ${JSON.stringify(continuation.result.diagnostics)}`
+    );
+    assert.ok(continuation.result.alternatives.length >= 2);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
