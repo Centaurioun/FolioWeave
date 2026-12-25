@@ -25,3 +25,12 @@ Synthetic tests cover malformed input, frame limits, discovery, correlation,
 cancellation, concurrency and error containment. Existing host and local IPC
 regressions and TypeScript checking were also run. No native application,
 external provider or production credential was exercised.
+
+## Trust and scope
+
+The SDK and the registered static tool discovery metadata are trusted code.
+The boundary projects discovery fields but does not independently canonicalize
+nested JSON Schema metadata or claim containment of a malicious SDK. Tool
+results are independently projected from the strict domain schema. RPC IDs
+are echoed for correlation, subject to their byte bound. The read service
+remains responsible for authorization and live grant checks.

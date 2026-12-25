@@ -205,3 +205,45 @@ test('non-tool responses cannot carry outer extensions or ping data', async () =
   assert.deepEqual(sent[0], { jsonrpc: '2.0', id: 7, result: {} });
   await boundary.close();
 });
+
+test('SDK cancellation aborts the pending query and suppresses its late reply', async () => {
+  let started!: () => void, aborted!: () => void;
+  const start = new Promise<void>(resolve => { started = resolve; });
+  const abort = new Promise<void>(resolve => { aborted = resolve; });
+  let calls = 0;
+  const server = createReadOnlyMcpServer({ query: async (_request, signal) => {
+    calls++;
+    started();
+    await new Promise<void>(resolve => {
+      if (signal?.aborted) { aborted(); resolve(); }
+      else signal?.addEventListener('abort', () => { aborted(); resolve(); }, { once: true });
+    });
+    throw new Error('PRIVATE_SENTINEL');
+  } });
+  const [client, raw] = InMemoryTransport.createLinkedPair();
+  const replies: JSONRPCMessage[] = [];
+  client.onmessage = m => replies.push(m);
+  await server.connect(createReadBoundaryTransport(raw));
+  await client.start();
+  async function waitFor(id: number) {
+    for (let i = 0; i < 100 && !replies.some(m => 'id' in m && m.id === id); i++)
+      await new Promise(r => setTimeout(r, 2));
+    assert.ok(replies.some(m => 'id' in m && m.id === id));
+  }
+  try {
+    await client.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+      protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' },
+    } });
+    await waitFor(1);
+    await client.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    await client.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'system_status', arguments: {} } });
+    await start;
+    await client.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2, reason: 'test' } });
+    await abort;
+    await client.send({ jsonrpc: '2.0', id: 3, method: 'ping' });
+    await waitFor(3);
+    assert.equal(calls, 1);
+    assert.equal(replies.some(m => 'id' in m && m.id === 2), false);
+    assert.equal(JSON.stringify(replies).includes('PRIVATE_SENTINEL'), false);
+  } finally { await client.close(); await server.close(); }
+});
