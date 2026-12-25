@@ -59,6 +59,7 @@ export interface ProbeProtocolOptions {
   cwd?: string;
   expectedArgs?: string[];
   stageTimeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 type Shape = 'object' | 'array' | 'null' | 'scalar' | 'unread';
@@ -165,11 +166,19 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
         timer = setTimeout(() => reject(new ProbeFailure(stage, 'timeout', requestId, elapsed())),
           Math.min(remaining, options.stageTimeoutMs ?? options.timeoutMs));
       });
+      let onAbort: (() => void) | undefined;
+      const cancelled = new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(new ProbeFailure(stage, 'cancelled', requestId, elapsed()));
+        options.signal?.addEventListener('abort', onAbort, {once:true});
+      });
       let notifications = 0;
       try {
+        // Never send a request after cancellation, including an already-aborted signal.
+        if (options.signal?.aborted) failure('cancelled');
         send({id:requestId, method, params});
         while (true) {
-          const next = await Promise.race([lines.next(), deadline]);
+          const next = await Promise.race([lines.next(), deadline, cancelled]);
+          if (options.signal?.aborted) failure('cancelled');
           if (next.done) failure('eof');
           const message = next.value as RecordValue;
           receipt.responseShape = shape(message.result);
@@ -190,8 +199,11 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
         }
       } catch (error) {
         if (error instanceof ProbeFailure) { receipt.elapsedMs = error.elapsedMs; throw error; }
-        failure('process_error');
-      } finally { clearTimeout(timer); }
+        return failure('process_error');
+      } finally {
+        clearTimeout(timer);
+        if (onAbort) options.signal?.removeEventListener('abort', onAbort);
+      }
     }
     const init = await request('initialize', 'initialize', {clientInfo:{name:'folioweave_r66_probe',version:'1.0.0'}});
     // InitializeResponse has no protocol version field in the pinned schema.

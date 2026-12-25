@@ -18,6 +18,7 @@ function mock(stage = '', fault = '', stuck = false) {
     const reply = (id,result) => process.stdout.write(JSON.stringify({id,result,secret})+'\\n');
     rl.on('line', line => {
       const m = JSON.parse(line);
+      if (process.env.FAULT === 'abort-late') process.stderr.write('REQUEST');
       if (m.method === 'initialized') return;
       let stage = ({initialize:'initialize','config/read':'config','thread/start':'thread','mcpServerStatus/list':'discovery'})[m.method];
       if (m.method === 'mcpServer/tool/call') {
@@ -37,6 +38,7 @@ function mock(stage = '', fault = '', stuck = false) {
           case 'partial': process.stdout.write('{"id":'); return process.stdout.end();
           case 'duplicate': reply(m.id,{userAgent:'codex',codexHome:'/synthetic/home',platformFamily:'unix',platformOs:'macos'}); return reply(m.id,{secret});
           case 'late': return setTimeout(() => reply(m.id,{secret}),1200);
+          case 'abort-late': process.stderr.write('READY'); return setTimeout(() => reply(m.id,{secret}),80);
           case 'bad-notification': return process.stdout.write(JSON.stringify({method:'thread/started',params:{thread:{id:secret}}})+'\\n');
           case 'mismatched-notification': process.stdout.write(JSON.stringify({method:'thread/started',params:{thread:{...thread,id:'other'}}})+'\\n'); return reply(m.id,{thread,approvalPolicy:'never',sandbox:{type:'readOnly',networkAccess:false}});
           case 'bad-policy': return reply(m.id,{thread,approvalPolicy:'on-request',sandbox:{type:'readOnly',networkAccess:false}});
@@ -195,3 +197,30 @@ for (const [fault,code] of [
       e instanceof ProbeFailure && e.stage === 'thread' && e.code === code);
   });
 }
+
+test('cancellation aborts the in-flight request and ignores its late response without retry', async () => {
+  const child = mock('initialize','abort-late');
+  const controller = new AbortController();
+  const receipt = createProbeReceipt();
+  let stderr = '';
+  child.stderr.on('data', chunk => {
+    stderr += String(chunk);
+    if (stderr.includes('READY')) controller.abort('CANARY_SECRET');
+  });
+  await assert.rejects(runOwnedProbeProtocol(child,{...options,signal:controller.signal},receipt), (e: unknown) =>
+    e instanceof ProbeFailure && e.stage === 'initialize' && e.code === 'cancelled');
+  assert.equal(receipt.cleanup,'closed');
+  assert.equal(receipt.responseReceived,false);
+  assert.equal(receipt.lastCompletedStage,'process_start');
+  assert.equal(stderr.split('REQUEST').length - 1,1);
+  assert.doesNotMatch(JSON.stringify(receipt),/CANARY_SECRET/);
+});
+test('already cancelled requests are never sent', async () => {
+  const child = mock('initialize','abort-late');
+  const controller = new AbortController();
+  controller.abort();
+  const receipt = createProbeReceipt();
+  await assert.rejects(runOwnedProbeProtocol(child,{...options,signal:controller.signal},receipt), (e: unknown) =>
+    e instanceof ProbeFailure && e.code === 'cancelled');
+  assert.equal(receipt.cleanup,'closed');
+});

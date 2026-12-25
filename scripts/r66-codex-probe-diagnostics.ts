@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 export const ProbeStageSchema = z.enum(['preflight','process_start','initialize','config','thread','discovery','status','projects','overview','job','denial','shutdown']);
 export type ProbeStage = z.infer<typeof ProbeStageSchema>;
-export const ProbeCodeSchema = z.enum(['timeout','eof','frame_limit','invalid_utf8','invalid_json','invalid_frame','id_mismatch','rpc_error','unexpected_notification','unexpected_request','notification_limit','version_mismatch','config_mismatch','result_mismatch','process_error','preflight_failed','not_quiescent']);
+export const ProbeCodeSchema = z.enum(['timeout','cancelled','eof','frame_limit','invalid_utf8','invalid_json','invalid_frame','id_mismatch','rpc_error','unexpected_notification','unexpected_request','notification_limit','version_mismatch','config_mismatch','result_mismatch','process_error','preflight_failed','not_quiescent']);
 export type ProbeCode = z.infer<typeof ProbeCodeSchema>;
 export const ProbeMethodSchema = z.enum(['initialize','config/read','thread/start','mcpServerStatus/list','mcpServer/tool/call']);
 export type ProbeMethod = z.infer<typeof ProbeMethodSchema>;
