@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createR67ReservationForTest } from '../scripts/r67-attempt-reservation.ts';
+import { createR67IssuerForTest, createR67ReservationForTest } from '../scripts/r67-attempt-reservation.ts';
 
 function fixture() {
   const base = realpathSync(mkdtempSync(path.join(tmpdir(), 'r67-test-')));
@@ -142,5 +142,25 @@ test('separate processes cannot claim the same campaign concurrently', async () 
     });
     const codes = await Promise.all([launch(), launch(), launch()]);
     assert.equal(codes.filter(code => code === 0).length, 1);
+  } finally { f.close(); }
+});
+
+test('launch capability is issuer-bound, journal-bound, and single use', () => {
+  const f = fixture();
+  try {
+    const issuer = createR67IssuerForTest(f.root);
+    const other = createR67IssuerForTest(f.root);
+    const attempt = issuer.claim(f.options);
+    assert.throws(() => other.consume(attempt, attempt.runId), /INVALID_CAPABILITY/);
+    assert.throws(() => issuer.consume({ ...attempt }, attempt.runId), /INVALID_CAPABILITY/);
+    issuer.consume(attempt, attempt.runId);
+    assert.throws(() => issuer.consume(attempt, attempt.runId), /INVALID_CAPABILITY/);
+    attempt.finish({ outcome: 'failed', code: 'PREFLIGHT_FAILED' });
+    const next = f.commit('corrected');
+    const prior = createHash('sha256').update(readFileSync(path.join(f.root, 'terminal-1.json'))).digest('hex');
+    review(f.root, 2, next, prior);
+    const second = issuer.claim(next);
+    assert.throws(() => issuer.consume(second, 'wrong-run'), /CLAIM_CHANGED/);
+    assert.throws(() => issuer.consume(second, second.runId), /INVALID_CAPABILITY/);
   } finally { f.close(); }
 });

@@ -65,7 +65,7 @@ async function qualify() {
         resolveSession: id => id === 'session-1' ? { secret, readCredential } : null });
       try {
         terminal = { outcome: 'uncertain', code: 'UNKNOWN_OUTCOME' };
-        result = await runIsolatedCodexProbe({ authorization: 'R67_SYNTHETIC_ONLY', root, bridgeSha256, receipt, journal,
+        result = await runIsolatedCodexProbe({ authorization: 'R67_SYNTHETIC_ONLY', attempt: claim, root, bridgeSha256, receipt, journal,
           ipcConfig: { socketPath, binding, sessionId: 'session-1', secret },
           fixture: { projectId: 'project-1', jobId: 'job-1', forbiddenProjectId: 'project-2' } });
         terminal = { outcome: 'passed', code: 'PASS' };

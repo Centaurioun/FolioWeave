@@ -229,11 +229,40 @@ function claimAtRoot(root: string, options: R67ClaimOptions) {
   });
 }
 
+function createIssuer(root: string) {
+  const issued = new WeakMap<object, R67ClaimOptions>();
+  return {
+    claim(options: R67ClaimOptions) {
+      const copy = Object.freeze({ ...options });
+      const attempt = claimAtRoot(root, copy);
+      issued.set(attempt, copy);
+      return attempt;
+    },
+    consume(attempt: ReturnType<typeof claimAtRoot>, runId: string) {
+      const options = issued.get(attempt);
+      if (!options) return fail('INVALID_CAPABILITY');
+      issued.delete(attempt);
+      verifyRepo(options, root);
+      const record = readPrivate(root, 'claim-' + attempt.ordinal + '.json');
+      if (!record || attempt.runId !== runId || readPrivate(root, 'terminal-' + attempt.ordinal + '.json')) fail('CLAIM_CHANGED');
+      const claim = parseClaim(record.value, attempt.ordinal);
+      if (claim.runId !== runId || claim.head !== options.head || claim.tree !== options.tree || claim.author !== options.author) fail('CLAIM_CHANGED');
+    },
+  };
+}
 // The campaign location is fixed for the OS account and survives checkout/temp cleanup.
-export function claimR67Attempt(options: R67ClaimOptions) {
-  const home = userInfo().homedir;
-  checkDir(home, false);
-  return claimAtRoot(path.join(home, '.folioweave-r67-campaign'), options);
+let productionIssuer: ReturnType<typeof createIssuer> | undefined;
+function issuer() {
+  if (!productionIssuer) {
+    const home = userInfo().homedir;
+    checkDir(home, false);
+    productionIssuer = createIssuer(path.join(home, '.folioweave-r67-campaign'));
+  }
+  return productionIssuer;
+}
+export function claimR67Attempt(options: R67ClaimOptions) { return issuer().claim(options); }
+export function consumeR67Attempt(attempt: ReturnType<typeof claimR67Attempt>, runId: string) {
+  issuer().consume(attempt, runId);
 }
 
 // Synthetic tests only. Restrict the injectable root to a fresh named temp fixture.
@@ -242,4 +271,8 @@ export function createR67ReservationForTest(root: string) {
   if (!path.isAbsolute(root) || path.dirname(path.dirname(root)) !== temp ||
       !path.basename(path.dirname(root)).startsWith('r67-test-') || path.basename(root) !== 'campaign') fail('INVALID_TEST_ROOT');
   return (options: R67ClaimOptions) => claimAtRoot(root, options);
+}
+export function createR67IssuerForTest(root: string) {
+  createR67ReservationForTest(root);
+  return createIssuer(root);
 }
