@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, statSync, rmSync, realpathSync, w
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { createProbeReceipt, runOwnedProbeProtocol, runProbeProtocol, spawnSyntheticProbeGate } from '../scripts/r66-codex-app-server-probe.ts';
+import { createProbeReceipt, runOwnedProbeProtocol, runProbeProtocol, spawnSyntheticProbeGate, isSupportedProbeGate } from '../scripts/r66-codex-app-server-probe.ts';
 import { createProbeJournal, ProbeFailure, type ProbeStage } from '../scripts/r66-codex-probe-diagnostics.ts';
 
 const fixture = {projectId:'project-1',jobId:'job-1',forbiddenProjectId:'project-2'};
@@ -240,6 +240,8 @@ for (const fault of ['exit-nonzero','exit-signal']) {
       e instanceof ProbeFailure && e.stage === 'shutdown' && e.code === 'process_error');
     assert.equal(receipt.cleanup,'closed');
     assert.equal(receipt.lastCompletedStage,'denial');
+    assert.equal(receipt.exitCode, fault === 'exit-nonzero' ? 7 : null);
+    assert.equal(receipt.signal, fault === 'exit-signal' ? 'SIGTERM' : null);
   });
 }
 test('private journal retains identity and location on an uncertain group', async () => {
@@ -319,7 +321,7 @@ test('journal persistence failure preserves a live child without signalling it',
   }
 });
 
-test('gate exits without executing target when post-spawn persistence fails', async () => {
+test('gate exits without executing target when post-spawn persistence fails', {skip: !isSupportedProbeGate() && 'requires pinned macOS shell'}, async () => {
   const runId = randomUUID();
   const parent = mkdtempSync(path.join(realpathSync(tmpdir()),'fw-r66-test-'));
   const root = path.join(parent,'fw-r66-codex-' + runId);

@@ -333,10 +333,16 @@ export function formatSandboxProfile(root: string, socketPath: string, home: str
 const GATE_SHELL_SHA256 = '84ca7f9b83021621e16059a1c7850df72a462d879e8239d566236ca6ddd00953';
 const GATE_SCRIPT = 'IFS= read -r token <&3 || exit 125; [ "$token" = "R66_RELEASE" ] || exit 125; exec "$@"';
 interface LaunchGate { stream: Writable }
+export function isSupportedProbeGate(): boolean {
+  if (process.platform !== 'darwin') return false;
+  try {
+    const shell = lstatSync('/bin/sh');
+    return realpathSync('/bin/sh') === '/bin/sh' && shell.isFile() && shell.uid === 0 &&
+      (shell.mode & 0o022) === 0 && createHash('sha256').update(readFileSync('/bin/sh')).digest('hex') === GATE_SHELL_SHA256;
+  } catch { return false; }
+}
 function spawnGated(args: string[], options: {cwd:string; env:NodeJS.ProcessEnv}) {
-  const shell = lstatSync('/bin/sh');
-  if (realpathSync('/bin/sh') !== '/bin/sh' || !shell.isFile() || shell.uid !== 0 || (shell.mode & 0o022) !== 0 ||
-      createHash('sha256').update(readFileSync('/bin/sh')).digest('hex') !== GATE_SHELL_SHA256) {
+  if (!isSupportedProbeGate()) {
     throw new ProbeFailure('process_start','process_error',null,0);
   }
   const child = spawn('/bin/sh',['-c',GATE_SCRIPT,'r66-gate',...args], {
@@ -424,6 +430,7 @@ async function withOwnedGroup<T>(child: ChildProcessWithoutNullStreams, work: ()
     let absent = false;
     try { process.kill(-pid, 0); }
     catch (error) { absent = (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+    if (receipt) observeProbeExit(receipt, child);
     const uncertain = !didClose || !absent;
     let journalFailed = false;
     if (journal && journalIndex !== undefined) {
