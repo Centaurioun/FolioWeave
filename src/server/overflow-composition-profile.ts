@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
-import { buildDocxContentLedger } from '../../packages/docx-core/src/content-ledger.ts';
+import { buildDocxContentLedger, projectDocxLedgerParagraphs } from '../../packages/docx-core/src/index.ts';
 import {
   composeMultiFrameIdmlFromOverflowLayout,
   extractStoryParagraphsFromXml,
 } from '../../packages/idml-core/src/composer/multi-frame.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
-import { analyzeStoryFlows, DEFAULT_TURKISH_TYPOGRAPHY_LOCK, solveOverflowLayout, type EditorialFlowBlock } from '../../packages/story-flow/src/index.ts';
+import { analyzeStoryFlows, DEFAULT_TURKISH_TYPOGRAPHY_LOCK, solveOverflowLayout } from '../../packages/story-flow/src/index.ts';
 import { canonicalizeIssueCompositionProposal, type CompositionProfileRef, type IssueCompositionRequest } from '../../packages/contracts/src/index.ts';
 import type { StructuredArticle } from '../../packages/contracts/src/index.ts';
 import JSZip from 'jszip';
@@ -60,24 +60,6 @@ export function resolveOverflowSafeProfile(reference: CompositionProfileRef): ty
     throw new CompositionRefusalError('COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED');
   }
   return OVERFLOW_SAFE_V1_PROFILE_CONTENT;
-}
-
-function mapLedgerBlock(block: Awaited<ReturnType<typeof buildDocxContentLedger>>['blocks'][number]): EditorialFlowBlock {
-  const style = (block.styleName ?? '').toLowerCase();
-  let role: EditorialFlowBlock['role'] = 'body';
-  let headingLevel: number | null = null;
-  if (block.kind !== 'paragraph' || block.classification === 'unsupported') role = 'unsupported';
-  else if (style === 'title' || style === 'baslik' || style === 'headline') { role = 'headline'; headingLevel = 1; }
-  else if (style === 'subtitle' || style === 'altbaslik' || style === 'deck') { role = 'subtitle'; headingLevel = 2; }
-  else if (style.includes('byline') || style.includes('author') || style.includes('yazar')) role = 'byline';
-  else if (style.includes('lead') || style.includes('spot')) role = 'lead';
-  else if (style.includes('quote') || style.includes('alinti') || style.includes('pullquote')) role = 'pullQuote';
-  else {
-    const match = style.match(/heading\s*([1-6])/i) || style.match(/^h([1-6])$/i);
-    if (match) { role = 'heading'; headingLevel = Number(match[1]); }
-  }
-  return { sourceBlockId: block.id, orderIndex: block.sourceOrder, role, text: block.text,
-    styleName: block.styleName ?? null, headingLevel };
 }
 
 export interface OverflowSafeCompositionResult {
@@ -136,12 +118,22 @@ export async function composeOverflowSafeV1(input: {
   const ledger = await buildDocxContentLedger(sourceDocxBytes, {
     articleId: article.articleId, sourceFileId: article.sourceFileId, fileName: 'composition-source.docx',
   });
-  if (ledger.accounting.unsupportedConstructCount > 0) throw new CompositionRefusalError('OVERFLOW_UNSUPPORTED_DOCX_CONTENT');
-  const blocks = ledger.blocks.map(mapLedgerBlock);
-  if (blocks.length !== item.blocks.length || blocks.some((block, index) =>
-    `block-${index + 1}` !== item.blocks[index]?.sourceBlockId || block.orderIndex !== item.blocks[index]?.orderIndex || block.role !== item.blocks[index]?.role)) {
+  if (ledger.accounting.unsupportedConstructCount > 0 || ledger.blocks.some((block) => block.kind !== 'paragraph')) {
+    throw new CompositionRefusalError('OVERFLOW_UNSUPPORTED_DOCX_CONTENT');
+  }
+  const projection = projectDocxLedgerParagraphs(ledger.blocks);
+  if (
+    projection.blocks.length !== item.blocks.length ||
+    projection.blocks.some(
+      (projected, index) =>
+        projected.segmentBlockId !== item.blocks[index]?.sourceBlockId ||
+        projected.orderIndex !== item.blocks[index]?.orderIndex ||
+        projected.role !== item.blocks[index]?.role
+    )
+  ) {
     throw new CompositionRefusalError('OVERFLOW_SOURCE_BLOCK_BINDING_MISMATCH');
   }
+  const blocks = projection.flowBlocks;
 
   const report = await inspectIdmlBuffer(sourceIdmlBytes, { fileId: request.idmlSourceFileId, fileName: 'composition-source.idml' });
   if (report.sha256 !== request.idmlSourceSha256) throw new CompositionRefusalError('OVERFLOW_SOURCE_IDML_HASH_MISMATCH');

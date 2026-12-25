@@ -5,6 +5,7 @@ import {
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
+import { hasLedgerBlockContent } from './paragraph-projection.ts';
 
 export interface ContentLedgerOptions {
   articleId?: string;
@@ -141,7 +142,7 @@ export interface DocxContentLedger {
   blocks: ContentLedgerBlock[];
   notes: ContentLedgerNote[];
   unsupportedConstructs: Array<{ sourcePath: string; construct: string; disposition: 'review-required' | 'unsupported'; evidenceText: string | null }>;
-  accounting: { blockCount: number; runCount: number; topLevelRunCount: number; tableRunCount: number; noteRunCount: number; hyperlinkCount: number; noteReferenceCount: number; mediaReferenceCount: number; revisionCount: number; unsupportedConstructCount: number; reviewRequiredBlocks: number; unsupportedBlocks: number };
+  accounting: { blockCount: number; emptyParagraphCount?: number; runCount: number; topLevelRunCount: number; tableRunCount: number; noteRunCount: number; hyperlinkCount: number; noteReferenceCount: number; mediaReferenceCount: number; revisionCount: number; unsupportedConstructCount: number; reviewRequiredBlocks: number; unsupportedBlocks: number };
 }
 
 const parser = new XMLParser({
@@ -575,6 +576,7 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
     blocks, notes, unsupportedConstructs: unsupported,
     accounting: {
       blockCount: blocks.length,
+      emptyParagraphCount: blocks.filter((block) => block.kind === 'paragraph' && !hasLedgerBlockContent(block)).length,
       runCount: blocks.reduce((sum, block) => sum + block.runs.length + (block.table ? tableParagraphs(block.table).reduce((count, paragraph) => count + paragraph.runs.length, 0) : 0), 0) + notes.reduce((sum, note) => sum + note.runs.length, 0),
       topLevelRunCount: blocks.reduce((sum, block) => sum + block.runs.length, 0),
       tableRunCount: blocks.reduce((sum, block) => sum + (block.table ? tableParagraphs(block.table).reduce((count, paragraph) => count + paragraph.runs.length, 0) : 0), 0),
