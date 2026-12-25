@@ -14,6 +14,7 @@ import {
 } from '../../packages/contracts/src/index.ts';
 import { evaluateIdmlInddLineage, idmlInddLineageApprovalScopeDigest, idmlInddLineageScopeDigest } from '../../packages/native-bridge/src/idml-indd-lineage.ts';
 import type { LocalApprovalStore } from './approval-store.ts';
+import type { UnifiedSqliteLedger } from './sqlite-ledger.ts';
 
 const ZERO_DIGEST = '0'.repeat(64);
 const DiskEventSchema = NativeJobEventSchema.extend({ job: NativeJobRecordSchema }).strict();
@@ -52,6 +53,7 @@ export interface NativeJobStoreOptions {
   now?: () => number;
   snapshotEvery?: number;
   fault?: (point: string) => void | Promise<void>;
+  ledger?: UnifiedSqliteLedger;
 }
 
 export class IdempotencyConflictError extends Error {
@@ -66,6 +68,7 @@ export class IdempotencyConflictError extends Error {
 export class NativeJobStore {
   private readonly root: string;
   private readonly options: Required<Pick<NativeJobStoreOptions, 'now' | 'snapshotEvery'>> & NativeJobStoreOptions;
+  private readonly ledger?: UnifiedSqliteLedger;
   private readonly jobs = new Map<string, NativeJobRecord>();
   private readonly idempotency = new Map<string, string>();
   private diagnostics: string[] = [];
@@ -79,11 +82,19 @@ export class NativeJobStore {
     if (!path.isAbsolute(rootDir)) throw new Error('Native job store root must be absolute');
     this.root = path.resolve(rootDir);
     this.options = { now: options.now ?? Date.now, snapshotEvery: options.snapshotEvery ?? 32, ...options };
+    this.ledger = options.ledger;
     if (!Number.isSafeInteger(this.options.snapshotEvery) || this.options.snapshotEvery < 1) throw new Error('snapshotEvery must be a positive integer');
   }
 
+  getLedger(): UnifiedSqliteLedger | undefined { return this.ledger; }
+
   async load(): Promise<void> {
     if (this.loaded) return;
+    if (this.ledger) {
+      if (this.ledger.isPoisoned()) throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
+      this.loaded = true;
+      return;
+    }
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     const rootStat = await lstat(this.root);
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (rootStat.mode & 0o077) !== 0) {
@@ -150,6 +161,30 @@ export class NativeJobStore {
   }
 
   async create(input: Omit<NativeJobRecord, 'schemaVersion' | 'jobId' | 'state' | 'jobVersion' | 'createdAt' | 'updatedAt' | 'idmlInddLineage'>): Promise<NativeJobRecord> {
+    if (this.ledger) {
+      return this.serialized(async () => {
+        this.assertWritable();
+        const existing = this.ledger!.findJobByIdempotency(input.projectId, input.idempotencyKey);
+        if (existing) {
+          if (existing.requestDigest !== input.requestDigest) throw new IdempotencyConflictError();
+          return structuredClone(existing);
+        }
+        const now = new Date(this.options.now()).toISOString();
+        const job = NativeJobRecordSchema.parse({ ...input, schemaVersion: 1, jobId: randomUUID(), state: 'queued', jobVersion: 1, createdAt: now, updatedAt: now });
+        await this.options.fault?.('job-create-before-append');
+        const committed = this.ledger!.transaction(() => {
+          const raced = this.ledger!.findJobByIdempotency(input.projectId, input.idempotencyKey);
+          if (raced) {
+            if (raced.requestDigest !== input.requestDigest) throw new IdempotencyConflictError();
+            return raced;
+          }
+          this.ledger!.appendJobEventInTx('job-created', job);
+          return job;
+        });
+        await this.options.fault?.('job-create-after-append');
+        return structuredClone(committed);
+      });
+    }
     return this.serialized(async () => {
       this.assertWritable();
       const key = idempotencyKey(input.projectId, input.idempotencyKey);
@@ -172,17 +207,46 @@ export class NativeJobStore {
 
   async get(jobId: string): Promise<NativeJobRecord | null> {
     this.assertLoaded();
+    if (this.ledger) {
+      const job = this.ledger.getJob(jobId);
+      return job ? structuredClone(job) : null;
+    }
     const job = this.jobs.get(jobId);
     return job ? structuredClone(job) : null;
   }
 
   async findIdempotent(projectId: string, key: string): Promise<NativeJobRecord | null> {
     this.assertLoaded();
+    if (this.ledger) {
+      const job = this.ledger.findJobByIdempotency(projectId, key);
+      return job ? structuredClone(job) : null;
+    }
     const jobId = this.idempotency.get(idempotencyKey(projectId, key));
     return jobId ? this.get(jobId) : null;
   }
 
   async transition(jobId: string, state: NativeJobState, details: { resultArtifactIds?: string[]; failureCode?: string } = {}): Promise<NativeJobRecord> {
+    if (this.ledger) {
+      return this.serialized(async () => {
+        this.assertWritable();
+        const current = this.ledger!.getJob(jobId);
+        if (!current) throw new Error(`Unknown native job: ${jobId}`);
+        if (!isAllowedNativeJobTransition(current.state, state)) throw new Error(`Illegal native job transition: ${current.state} -> ${state}`);
+        const updated = NativeJobRecordSchema.parse({ ...current, ...details, state, jobVersion: current.jobVersion + 1, updatedAt: new Date(this.options.now()).toISOString() });
+        await this.options.fault?.(`job-transition-${state}-before-append`);
+        this.ledger!.transaction(() => {
+          const fresh = this.ledger!.getJob(jobId);
+          if (!fresh) throw new Error(`Unknown native job: ${jobId}`);
+          if (!isAllowedNativeJobTransition(fresh.state, state)) throw new Error(`Illegal native job transition: ${fresh.state} -> ${state}`);
+          const next = fresh.jobVersion === current.jobVersion
+            ? updated
+            : NativeJobRecordSchema.parse({ ...fresh, ...details, state, jobVersion: fresh.jobVersion + 1, updatedAt: new Date(this.options.now()).toISOString() });
+          this.ledger!.appendJobEventInTx(state === 'unknown-outcome' || state === 'reconciliation-required' ? 'job-recovered' : 'job-transitioned', next);
+        });
+        await this.options.fault?.(`job-transition-${state}-after-append`);
+        return structuredClone(this.ledger!.getJob(jobId)!);
+      });
+    }
     return this.serialized(async () => {
       this.assertWritable();
       const current = this.jobs.get(jobId);
@@ -200,13 +264,17 @@ export class NativeJobStore {
   async recordWorkerLifecycle(jobId: string, session: NonNullable<NativeJobRecord['workerSession']>): Promise<NativeJobRecord> {
     return this.serialized(async () => {
       this.assertWritable();
-      const current = this.jobs.get(jobId);
+      const current = this.ledger ? this.ledger.getJob(jobId) : this.jobs.get(jobId);
       if (!current || (current.state !== 'running' && current.state !== 'unknown-outcome' && current.state !== 'reconciliation-required')) throw new Error('Worker lifecycle requires an active native job');
       if (session.hostContacted !== false) throw new Error('Synthetic lifecycle cannot claim native host contact');
       const prior = current.workerSession;
       if (!isValidWorkerSessionUpdate(prior, session)) throw new Error('Worker session identity, evidence or phase transition is invalid');
       const updated = NativeJobRecordSchema.parse({ ...current, workerSession: session, jobVersion: current.jobVersion + 1, updatedAt: session.updatedAt });
-      await this.append('worker-lifecycle', updated);
+      if (this.ledger) {
+        this.ledger.transaction(() => { this.ledger!.appendJobEventInTx('worker-lifecycle', updated); });
+      } else {
+        await this.append('worker-lifecycle', updated);
+      }
       return structuredClone(updated);
     });
   }
@@ -214,12 +282,16 @@ export class NativeJobStore {
   async recordHostChannelLifecycle(jobId: string, session: NonNullable<NativeJobRecord['hostChannelSession']>): Promise<NativeJobRecord> {
     return this.serialized(async () => {
       this.assertWritable();
-      const current = this.jobs.get(jobId);
+      const current = this.ledger ? this.ledger.getJob(jobId) : this.jobs.get(jobId);
       if (!current || current.state !== 'succeeded') throw new Error('Host channel lifecycle requires a successfully completed readiness job');
       const prior = current.hostChannelSession;
       if (!isValidHostChannelSessionUpdate(prior, session)) throw new Error('Host channel session identity, evidence or phase transition is invalid');
       const updated = NativeJobRecordSchema.parse({ ...current, hostChannelSession: session, jobVersion: current.jobVersion + 1, updatedAt: session.updatedAt });
-      await this.append('host-channel-session', updated);
+      if (this.ledger) {
+        this.ledger.transaction(() => { this.ledger!.appendJobEventInTx('host-channel-session', updated); });
+      } else {
+        await this.append('host-channel-session', updated);
+      }
       return structuredClone(updated);
     });
   }
@@ -232,7 +304,7 @@ export class NativeJobStore {
   ): Promise<NativeJobRecord> {
     return this.serialized(async () => {
       this.assertWritable();
-      const current = this.jobs.get(jobId);
+      const current = this.ledger ? this.ledger.getJob(jobId) : this.jobs.get(jobId);
       if (!current || current.state !== 'succeeded') throw new Error('IDML-to-INDD lineage requires a succeeded native job');
       if (current.idmlInddLineage) throw new Error('IDML-to-INDD lineage is already attached and immutable');
       const lineage = IdmlInddLineageRecordSchema.parse(lineageInput);
@@ -273,20 +345,26 @@ export class NativeJobStore {
         ...current, idmlInddLineage: lineage, jobVersion: current.jobVersion + 1,
         updatedAt: new Date(this.options.now()).toISOString(),
       });
-      await this.append('idml-indd-lineage', updated);
+      if (this.ledger) {
+        this.ledger.transaction(() => { this.ledger!.appendJobEventInTx('idml-indd-lineage', updated); });
+      } else {
+        await this.append('idml-indd-lineage', updated);
+      }
       return structuredClone(updated);
     });
   }
 
   async list(): Promise<NativeJobRecord[]> {
     this.assertLoaded();
+    if (this.ledger) return this.ledger.listJobs().map((job) => structuredClone(job));
     return [...this.jobs.values()].map((job) => structuredClone(job));
   }
 
   async recover(): Promise<NativeJobRecord[]> {
     this.assertWritable();
+    const allJobs = this.ledger ? this.ledger.listJobs() : [...this.jobs.values()];
     const recovered: NativeJobRecord[] = [];
-    for (const job of [...this.jobs.values()]) {
+    for (const job of allJobs) {
       const session = job.hostChannelSession;
       if (!session || !['pairing-active', 'request-dispatched', 'unknown-outcome'].includes(session.phase)) continue;
       const updatedAt = new Date(this.options.now()).toISOString();
@@ -299,7 +377,8 @@ export class NativeJobStore {
         recovered.push(await this.recordHostChannelLifecycle(job.jobId, { ...session, phase: 'reconciliation-required', updatedAt }));
       }
     }
-    const active = [...this.jobs.values()].filter((job) => job.state === 'running' || job.state === 'unknown-outcome');
+    const refreshedJobs = this.ledger ? this.ledger.listJobs() : [...this.jobs.values()];
+    const active = refreshedJobs.filter((job) => job.state === 'running' || job.state === 'unknown-outcome');
     for (const job of active) {
       if (job.workerSession && job.workerSession.phase !== 'reconciliation-required') {
         const session = { ...job.workerSession, phase: 'reconciliation-required' as const, updatedAt: new Date(this.options.now()).toISOString() };
@@ -313,11 +392,16 @@ export class NativeJobStore {
 
   getRecoveryDiagnostics(): readonly string[] { return Object.freeze([...this.diagnostics]); }
 
-  isPoisoned(): boolean { return this.poisoned; }
+  isPoisoned(): boolean { return this.poisoned || Boolean(this.ledger?.isPoisoned()); }
 
   getRoot(): string { return this.root; }
 
   async reload(): Promise<void> {
+    if (this.ledger) {
+      if (this.isPoisoned()) throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
+      this.loaded = true;
+      return;
+    }
     const work = async () => {
       if (this.poisoned) throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
       const staging = new NativeJobStore(this.root, this.options);
@@ -508,7 +592,7 @@ export class NativeJobStore {
     return result;
   }
   private assertLoaded(): void { if (!this.loaded) throw new Error('Native job store must be loaded before use'); }
-  private assertWritable(): void { this.assertLoaded(); if (this.poisoned) throw new Error('Native job store writer is poisoned; reload and reconcile before writing'); }
+  private assertWritable(): void { this.assertLoaded(); if (this.isPoisoned()) throw new Error('Native job store writer is poisoned; reload and reconcile before writing'); }
   private corrupt(message: string): Error { this.diagnostics.push(`Journal corruption: ${message}`); return new Error(`Native job journal ${message}; writes are blocked`); }
 }
 

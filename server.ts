@@ -64,6 +64,7 @@ import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore } from './src/server/artifact-store.ts';
 import { acquireLocalDataLease } from './src/server/local-backup.ts';
 import { IdempotencyConflictError, NativeJobStore } from './src/server/native-job-store.ts';
+import { importLegacyLedgersIntoSqlite, LEDGER_FILENAME, UnifiedSqliteLedger } from './src/server/sqlite-ledger.ts';
 import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
 import { TrustedNativeCatalog } from './src/server/trusted-native-catalog.ts';
@@ -287,21 +288,36 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
   const approvalHmacKey = await loadNativeApprovalKey({ envKey: options.approvalHmacKey, dataRoot });
   await repository.ensureInitialized();
+  const approvalStorePath = getDefaultApprovalStorePath(dataRoot);
+  const useUnifiedLedger = !options.jobStore && !options.approvalStore && !options.claimJournal;
+  let sharedLedger: UnifiedSqliteLedger | undefined;
+  if (useUnifiedLedger) {
+    sharedLedger = new UnifiedSqliteLedger(path.join(dataRoot, 'native-jobs-v1', LEDGER_FILENAME));
+    await importLegacyLedgersIntoSqlite({
+      ledger: sharedLedger,
+      jobsRoot: path.join(dataRoot, 'native-jobs-v1'),
+      claimsRoot: path.join(dataRoot, 'approval-claims-v1'),
+      approvalStorePath,
+    });
+  }
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...(options.now ? { now: options.now } : {}),
+    ...(sharedLedger ? { ledger: sharedLedger } : {}),
   });
   const artifactStore = options.artifactStore ?? new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'), {
     jobStateLookup: async (jobId) => (await jobStore.get(jobId))?.state ?? null,
   });
   await Promise.all([artifactStore.load(), jobStore.load()]);
   await jobStore.recover();
-  const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(dataRoot), {
+  const approvalStore = options.approvalStore ?? new LocalApprovalStore(approvalStorePath, {
     now: options.now,
+    ...(sharedLedger ? { ledger: sharedLedger } : {}),
   });
   await approvalStore.load();
   const claimJournal = options.claimJournal ?? new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
     ...(options.now ? { now: options.now } : {}),
     approvalStorePath: approvalStore.getStoragePath(),
+    ...(sharedLedger ? { ledger: sharedLedger } : {}),
   });
   await claimJournal.load();
   await claimJournal.reconcileApprovalClaims({ approvalStore, jobStore });

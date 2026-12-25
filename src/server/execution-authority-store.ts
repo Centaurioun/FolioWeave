@@ -1,4 +1,4 @@
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -111,8 +111,17 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
   let closed = false;
   let poisoned = false;
   const now = () => timestamp((options.now ?? Date.now)());
-  const get = (sql: string, ...args: (string | number | null)[]) => db.prepare(sql).get(...args) as Row | undefined;
-  const run = (sql: string, ...args: (string | number | null)[]) => db.prepare(sql).run(...args);
+  const stmtCache = new Map<string, StatementSync>();
+  const stmt = (sql: string): StatementSync => {
+    let cached = stmtCache.get(sql);
+    if (!cached) {
+      cached = db.prepare(sql);
+      stmtCache.set(sql, cached);
+    }
+    return cached;
+  };
+  const get = (sql: string, ...args: (string | number | null)[]) => stmt(sql).get(...args) as Row | undefined;
+  const run = (sql: string, ...args: (string | number | null)[]) => stmt(sql).run(...args);
   const identity = [root, String(rootStat.dev), String(rootStat.ino), String(dbStat.dev), String(dbStat.ino)];
   function verifyIdentity() {
     const r = privateDirectory(root), d = privateDatabase(path);
@@ -144,13 +153,22 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
 
   function transaction<T>(fn: () => T): T {
     if (closed || poisoned) fail('CLOSED_OR_UNCERTAIN');
-    verifyIdentity();
     db.exec('BEGIN IMMEDIATE');
     let result: T;
     try { verifyIdentity(); result = fn(); }
     catch (e) { try { db.exec('ROLLBACK'); } catch { poisoned = true; } throw e; }
     try { db.exec('COMMIT'); }
     catch (e) { poisoned = true; try { db.exec('ROLLBACK'); } catch {} throw e; }
+    return result;
+  }
+  function readTransaction<T>(fn: () => T): T {
+    if (closed || poisoned) fail('CLOSED_OR_UNCERTAIN');
+    db.exec('BEGIN DEFERRED');
+    let result: T;
+    try { verifyIdentity(); result = fn(); }
+    catch (e) { try { db.exec('ROLLBACK'); } catch { poisoned = true; } throw e; }
+    try { db.exec('COMMIT'); }
+    catch (e) { try { db.exec('ROLLBACK'); } catch { poisoned = true; } throw e; }
     return result;
   }
   function audit(event: string, runId: string, detail: object, at: number) {
@@ -367,7 +385,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
     getRecoveryBinding(input: { runId: string; actorId: string; reservationId: string }) {
       keys(input, ['runId', 'actorId', 'reservationId']);
       const runId = id(input.runId), actorId = id(input.actorId), reservationId = id(input.reservationId);
-      return transaction(() => recoverySnapshot(runId, actorId, reservationId).binding);
+      return readTransaction(() => recoverySnapshot(runId, actorId, reservationId).binding);
     },
     // The verifier is installed by the server at open time. Requests cannot
     // supply a proof or choose the verifier or lock path.
@@ -508,7 +526,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
       });
     },
     getRun(runId: string, actorId: string) {
-      return transaction(() => {
+      return readTransaction(() => {
         const row = owned(runId, actorId);
         return { runId: String(row.run_id), actorId: String(row.actor_id), scope: JSON.parse(String(row.scope_json)) as unknown,
           scopeDigest: String(row.scope_digest), state: String(row.state) as RunState,
@@ -517,9 +535,9 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
     },
     /** Discover durable identities after a lost execute response. The owner
      * can inspect the latest admission and reservation without guessing IDs.
-     * This projection is read in the same transaction as the run state. */
+     * This projection is read in the same snapshot transaction as the run state. */
     getRunStatus(runId: string, actorId: string) {
-      return transaction(() => {
+      return readTransaction(() => {
         const row = owned(runId, actorId);
         const a = get('SELECT admission_id,job_id,state FROM admissions WHERE run_id=? ORDER BY rowid DESC LIMIT 1', runId);
         const r = a ? get('SELECT reservation_id,state FROM reservations WHERE admission_id=?', a.admission_id) : undefined;
@@ -534,7 +552,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
       });
     },
     getAdmission(runId: string, actorId: string, admissionId: string) {
-      return transaction(() => {
+      return readTransaction(() => {
         owned(runId, actorId);
         const a = admission(runId, admissionId);
         const p = get('SELECT * FROM approvals WHERE approval_id=?', a.approval_id!) ?? fail('INVALID_APPROVAL');
@@ -542,6 +560,6 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
           requestDigest: String(a.request_digest), issuedAt: Number(p.issued_at), expiresAt: Number(p.expires_at), state: String(a.state) };
       });
     },
-    close() { if (!closed) { db.close(); closed = true; } }
+    close() { if (!closed) { stmtCache.clear(); db.close(); closed = true; } }
   };
 }

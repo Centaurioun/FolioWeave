@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readFile, rename, rm, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import type { UnifiedSqliteLedger } from './sqlite-ledger.ts';
 
 export interface ApprovalScope {
   projectId: string;
@@ -221,6 +222,7 @@ export class LocalApprovalStore {
   private readonly afterRenameHook?: AfterRenameHook;
   private readonly lockPath: string;
   private readonly lockTimeoutMs: number;
+  private readonly ledger?: UnifiedSqliteLedger;
 
   constructor(
     private readonly storagePath: string,
@@ -230,6 +232,7 @@ export class LocalApprovalStore {
       afterRenameHook?: AfterRenameHook;
       lockPath?: string;
       lockTimeoutMs?: number;
+      ledger?: UnifiedSqliteLedger;
     } = {}
   ) {
     if (!path.isAbsolute(storagePath)) throw new Error('APPROVAL_STORE_PATH_MUST_BE_ABSOLUTE');
@@ -238,18 +241,27 @@ export class LocalApprovalStore {
     this.afterRenameHook = options.afterRenameHook;
     this.lockPath = options.lockPath ? path.resolve(options.lockPath) : `${this.storagePath}.writer-lock`;
     this.lockTimeoutMs = options.lockTimeoutMs ?? 3000;
+    this.ledger = options.ledger;
   }
 
   getStoragePath(): string {
     return this.storagePath;
   }
 
+  getLedger(): UnifiedSqliteLedger | undefined {
+    return this.ledger;
+  }
+
   isPoisoned(): boolean {
-    return this.poisoned;
+    return this.poisoned || Boolean(this.ledger?.isPoisoned());
   }
 
   async load(): Promise<ApprovalRecord[]> {
-    if (this.poisoned) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
+    if (this.isPoisoned()) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
+    if (this.ledger) {
+      this.loaded = true;
+      return this.ledger.listApprovals().map(cloneRecord);
+    }
     if (this.loaded) return this.records.map(cloneRecord);
     if (!this.loadPromise) this.loadPromise = this.readStore();
     const rows = await this.loadPromise;
@@ -259,6 +271,11 @@ export class LocalApprovalStore {
   }
 
   async reload(): Promise<ApprovalRecord[]> {
+    if (this.ledger) {
+      if (this.isPoisoned()) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
+      this.loaded = true;
+      return this.ledger.listApprovals().map(cloneRecord);
+    }
     return this.serialized(async () => {
       if (this.poisoned) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
       this.records = await this.readStore();
@@ -268,6 +285,28 @@ export class LocalApprovalStore {
   }
 
   async create(scopeInput: ApprovalScope, actorId: string, expiresAt: string): Promise<ApprovalRecord> {
+    if (this.ledger) {
+      if (this.isPoisoned()) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
+      const scope = validateScope(scopeInput);
+      requireNonEmpty(actorId, 'actor_id');
+      requireTimestamp(expiresAt, 'expires_at');
+      const createdAt = new Date(this.now()).toISOString();
+      if (Date.parse(expiresAt) <= Date.parse(createdAt)) throw new Error('INVALID_APPROVAL_EXPIRY');
+      const record: ApprovalRecord = {
+        approvalId: crypto.randomUUID(),
+        scope,
+        actorId: actorId.trim(),
+        createdAt,
+        expiresAt: new Date(expiresAt).toISOString(),
+        revokedAt: null,
+        consumedAt: null,
+      };
+      this.ledger.transaction(() => {
+        this.ledger!.insertApproval(record);
+      });
+      this.loaded = true;
+      return cloneRecord(record);
+    }
     return this.serialized(async () => {
       return this.withWriterLock(async () => {
         const scope = validateScope(scopeInput);
@@ -291,6 +330,11 @@ export class LocalApprovalStore {
   }
 
   async get(approvalId: string): Promise<ApprovalRecord | null> {
+    if (this.ledger) {
+      if (this.isPoisoned()) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
+      const record = this.ledger.getApproval(approvalId);
+      return record ? cloneRecord(record) : null;
+    }
     return this.serialized(async () => {
       const record = this.records.find((row) => row.approvalId === approvalId);
       return record ? cloneRecord(record) : null;
@@ -298,6 +342,23 @@ export class LocalApprovalStore {
   }
 
   async revoke(approvalId: string, actorId: string): Promise<ApprovalRecord> {
+    if (this.ledger) {
+      if (this.isPoisoned()) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
+      requireNonEmpty(actorId, 'actor_id');
+      requireNonEmpty(approvalId, 'approval_id');
+      return this.ledger.transaction(() => {
+        const record = this.ledger!.getApproval(approvalId);
+        if (!record) throw new Error('APPROVAL_NOT_FOUND');
+        if (record.actorId !== actorId) throw new Error('APPROVAL_ACTOR_MISMATCH');
+        if (record.revokedAt) throw new Error('APPROVAL_ALREADY_REVOKED');
+        if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
+        const revokedAt = new Date(this.now()).toISOString();
+        if (!this.ledger!.markApprovalRevoked(approvalId, revokedAt)) {
+          throw new Error('APPROVAL_ALREADY_REVOKED');
+        }
+        return cloneRecord({ ...record, revokedAt });
+      });
+    }
     return this.serialized(async () => {
       return this.withWriterLock(async () => {
         requireNonEmpty(actorId, 'actor_id');
@@ -315,6 +376,21 @@ export class LocalApprovalStore {
   }
 
   async verify(approvalId: string, expectedScope: ApprovalScope, actorId: string): Promise<boolean> {
+    if (this.ledger) {
+      if (this.isPoisoned()) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
+      let scope: ApprovalScope;
+      try {
+        scope = validateScope(expectedScope);
+      } catch {
+        return false;
+      }
+      if (typeof actorId !== 'string' || !actorId.trim()) return false;
+      const record = this.ledger.getApproval(approvalId);
+      if (!record || record.actorId !== actorId || !sameScope(record.scope, scope)) return false;
+      if (Date.parse(record.expiresAt) <= this.now()) return false;
+      if (record.revokedAt || record.consumedAt) return false;
+      return true;
+    }
     return this.serialized(async () => {
       let scope: ApprovalScope;
       try {
@@ -333,6 +409,25 @@ export class LocalApprovalStore {
 
   /** Confirms lineage claims against the persisted, already-consumed approval event. */
   async verifyConsumedLineageApproval(expected: ConsumedLineageApprovalExpectation): Promise<boolean> {
+    if (this.ledger) {
+      if (this.isPoisoned()) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
+      if (!expected || typeof expected !== 'object' || !expected.scope || typeof expected.scope !== 'object' ||
+          !Object.hasOwn(expected.scope, LINEAGE_SCOPE_KEY)) return false;
+      let expectedScope: ApprovalScope;
+      try { expectedScope = validateScope(expected.scope); } catch { return false; }
+      for (const value of [expected.approvalId, expected.actorId]) {
+        if (typeof value !== 'string' || !value.trim()) return false;
+      }
+      for (const value of [expected.approvedAt, expected.expiresAt, expected.consumedAt]) {
+        if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) return false;
+      }
+      const record = this.ledger.getApproval(expected.approvalId);
+      if (!record || record.actorId !== expected.actorId || record.revokedAt !== null || !record.consumedAt ||
+          record.createdAt !== expected.approvedAt || record.expiresAt !== expected.expiresAt || record.consumedAt !== expected.consumedAt) return false;
+      const consumedAt = Date.parse(record.consumedAt);
+      if (consumedAt < Date.parse(record.createdAt) || consumedAt >= Date.parse(record.expiresAt) || consumedAt > this.now()) return false;
+      return sameScope(record.scope, expectedScope);
+    }
     return this.serialized(async () => {
       if (!expected || typeof expected !== 'object' || !expected.scope || typeof expected.scope !== 'object' ||
           !Object.hasOwn(expected.scope, LINEAGE_SCOPE_KEY)) return false;
@@ -354,6 +449,26 @@ export class LocalApprovalStore {
   }
 
   async consume(approvalId: string, expectedScope: ApprovalScope, actorId: string): Promise<ApprovalRecord> {
+    if (this.ledger) {
+      if (this.isPoisoned()) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
+      const scope = validateScope(expectedScope);
+      requireNonEmpty(actorId, 'actor_id');
+      requireNonEmpty(approvalId, 'approval_id');
+      return this.ledger.transaction(() => {
+        const record = this.ledger!.getApproval(approvalId);
+        if (!record) throw new Error('APPROVAL_NOT_FOUND');
+        if (record.actorId !== actorId) throw new Error('APPROVAL_ACTOR_MISMATCH');
+        if (!sameScope(record.scope, scope)) throw new Error('APPROVAL_SCOPE_MISMATCH');
+        if (Date.parse(record.expiresAt) <= this.now()) throw new Error('APPROVAL_EXPIRED');
+        if (record.revokedAt) throw new Error('APPROVAL_REVOKED');
+        if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
+        const consumedAt = new Date(this.now()).toISOString();
+        if (!this.ledger!.markApprovalConsumed(approvalId, consumedAt)) {
+          throw new Error('APPROVAL_ALREADY_CONSUMED');
+        }
+        return cloneRecord({ ...record, consumedAt });
+      });
+    }
     return this.serialized(async () => {
       return this.withWriterLock(async () => {
         const scope = validateScope(expectedScope);

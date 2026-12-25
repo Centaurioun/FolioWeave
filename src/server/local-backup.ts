@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { ProjectRepository } from './repository.ts';
 import { LocalArtifactStore } from './artifact-store.ts';
 import { NativeJobStore } from './native-job-store.ts';
+import { LEDGER_FILENAME, UnifiedSqliteLedger } from './sqlite-ledger.ts';
 import { NativeArtifactMetadataSchema, type NativeArtifactMetadata } from '../../packages/contracts/src/index.ts';
 
 const BACKUP_MANIFEST = 'backup-manifest-v1.json';
@@ -428,6 +429,11 @@ export async function createApplicationBackup(dataRoot: string, destination: str
   if (await exists(target)) throw new Error('Application backup destination already exists');
   const lease = await acquireLocalDataLease(source);
   try {
+    const sourceLedgerPath = join(source, 'native-jobs-v1', LEDGER_FILENAME);
+    if (await exists(sourceLedgerPath)) {
+      const ledger = new UnifiedSqliteLedger(sourceLedgerPath);
+      ledger.checkpointAndClose();
+    }
     await mkdir(target, { mode: 0o700 });
     await chmod(target, 0o700);
     const payload = join(target, 'payload');
@@ -566,6 +572,9 @@ async function collectApplicationStore(source: string, destination: string, stor
     await writePrivateFile(destinationPath, bytes);
   };
   for (const name of (await readdir(source)).sort()) {
+    if (storeRoot === 'native-jobs-v1' && (name === `${LEDGER_FILENAME}-wal` || name === `${LEDGER_FILENAME}-shm`)) {
+      continue;
+    }
     validateApplicationPath(`${storeRoot}/${name}`);
     await visit(join(source, name), name);
   }
@@ -635,25 +644,40 @@ async function normalizeAndValidateApplicationPayload(payload: string): Promise<
     if (names.length !== expected.size || names.some(name => !expected.has(name))) throw new Error('Artifact backup contains missing or untracked object files');
   }
 
-  const jobStore = new NativeJobStore(join(payload, 'native-jobs-v1'));
-  await jobStore.load();
-  await jobStore.recover();
-  const jobs = await jobStore.list();
-  const jobsById = new Map(jobs.map(job => [job.jobId, job]));
-  for (const artifact of artifacts) {
-    if (artifact.jobId && !jobsById.has(artifact.jobId)) throw new Error(`Artifact backup refers to a missing native job: ${artifact.artifactId}`);
-  }
-  for (const job of jobs) {
-    if (!projectIds.has(job.projectId)) throw new Error(`Native job backup has a project outside the workspace: ${job.jobId}`);
-    const sourceArtifact = sourceArtifacts.get(job.sourceArtifactId);
-    if (!sourceArtifact || sourceArtifact.sha256 !== job.sourceSha256 || sourceArtifact.projectId !== job.projectId) throw new Error(`Native job backup has a missing source artifact: ${job.jobId}`);
-    for (const artifactId of job.resultArtifactIds ?? []) {
-      const result = artifacts.find(item => item.artifactId === artifactId);
-      if (!result || result.projectId !== job.projectId || result.jobId !== job.jobId) throw new Error(`Native job result artifact lineage is inconsistent: ${job.jobId}`);
+  const payloadLedgerPath = join(payload, 'native-jobs-v1', LEDGER_FILENAME);
+  const hasSqliteLedger = await exists(payloadLedgerPath);
+  const ledger = hasSqliteLedger ? new UnifiedSqliteLedger(payloadLedgerPath) : undefined;
+  try {
+    if (ledger) {
+      ledger.verifyIntegrity();
+      // Approvals are excluded from application backups (`excluded-reauthorize`).
+      ledger.clearApprovalsForBackup();
     }
-    if (job.state === 'queued') await jobStore.transition(job.jobId, 'failed', { failureCode: 'restore_requires_new_operation' });
-    const normalized = await jobStore.get(job.jobId);
-    if (normalized?.state === 'running' || normalized?.state === 'unknown-outcome') throw new Error('Native job backup contains unresolved work after recovery');
+    const jobStore = new NativeJobStore(join(payload, 'native-jobs-v1'), ledger ? { ledger } : {});
+    await jobStore.load();
+    await jobStore.recover();
+    const jobs = await jobStore.list();
+    const jobsById = new Map(jobs.map(job => [job.jobId, job]));
+    for (const artifact of artifacts) {
+      if (artifact.jobId && !jobsById.has(artifact.jobId)) throw new Error(`Artifact backup refers to a missing native job: ${artifact.artifactId}`);
+    }
+    for (const job of jobs) {
+      if (!projectIds.has(job.projectId)) throw new Error(`Native job backup has a project outside the workspace: ${job.jobId}`);
+      const sourceArtifact = sourceArtifacts.get(job.sourceArtifactId);
+      if (!sourceArtifact || sourceArtifact.sha256 !== job.sourceSha256 || sourceArtifact.projectId !== job.projectId) throw new Error(`Native job backup has a missing source artifact: ${job.jobId}`);
+      for (const artifactId of job.resultArtifactIds ?? []) {
+        const result = artifacts.find(item => item.artifactId === artifactId);
+        if (!result || result.projectId !== job.projectId || result.jobId !== job.jobId) throw new Error(`Native job result artifact lineage is inconsistent: ${job.jobId}`);
+      }
+      if (job.state === 'queued') await jobStore.transition(job.jobId, 'failed', { failureCode: 'restore_requires_new_operation' });
+      const normalized = await jobStore.get(job.jobId);
+      if (normalized?.state === 'running' || normalized?.state === 'unknown-outcome') throw new Error('Native job backup contains unresolved work after recovery');
+    }
+    if (ledger) {
+      ledger.verifyIntegrity();
+    }
+  } finally {
+    ledger?.checkpointAndClose();
   }
 }
 
@@ -699,7 +723,7 @@ function validateApplicationFilePath(value: string): void {
     if (parts.length === 3 && parts[0] === 'objects' && ['source', 'derivative', 'report'].includes(parts[1]!) && /^art_[a-f0-9-]{36}\.blob$/.test(parts[2]!)) return;
   }
   if (store === 'native-jobs-v1') {
-    if (parts.length === 1 && ['jobs.snapshot', 'jobs.journal'].includes(parts[0]!)) return;
+    if (parts.length === 1 && ['jobs.snapshot', 'jobs.journal', LEDGER_FILENAME].includes(parts[0]!)) return;
     if (parts.length === 1 && /^jobs\.recovery-tail\.[a-f0-9-]{36}$/.test(parts[0]!)) return;
   }
   throw new Error('Application backup contains an unsupported store path');
