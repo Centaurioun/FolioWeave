@@ -165,3 +165,37 @@ export function createProbeJournal(root: string, runId: string): ProbeJournal {
     },
   };
 }
+
+/** Validate both the public socket name and the IPC listener's temporary
+ * 16-hex-character bind name before any filesystem setup. */
+export function validateProbeSocketPaths(root: string, socketPath: string) {
+  if (!path.isAbsolute(root) || path.normalize(root) !== root || !path.isAbsolute(socketPath) ||
+      path.normalize(socketPath) !== socketPath || path.dirname(socketPath) !== root ||
+      /[\x00-\x1f]/.test(root + socketPath) || Buffer.byteLength(socketPath,'utf8') > 100 ||
+      Buffer.byteLength(path.join(root, '.' + '0'.repeat(16)),'utf8') > 100) {
+    throw new ProbeFailure('preflight','preflight_failed',null,0);
+  }
+}
+/** Only the canonical root-owned sticky macOS temporary directory is accepted. */
+export function validateProbeTempParent(parent: string) {
+  try {
+    const stat = lstatSync(parent);
+    if (process.platform !== 'darwin' || parent !== '/private/tmp' || realpathSync(parent) !== parent ||
+        !stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== 0 ||
+        (stat.mode & 0o7777) !== 0o1777) throw new Error();
+  } catch { throw new ProbeFailure('preflight','preflight_failed',null,0); }
+}
+export function createProbeRoot(runId: string): string {
+  const id = z.string().uuid().parse(runId);
+  const parent = '/private/tmp';
+  validateProbeTempParent(parent);
+  const root = path.join(parent, 'fw-r66-codex-' + id);
+  validateProbeSocketPaths(root, path.join(root,'read.sock'));
+  mkdirSync(root,{mode:0o700});
+  const stat = lstatSync(root);
+  if (realpathSync(root) !== root || !stat.isDirectory() || stat.isSymbolicLink() ||
+      stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) {
+    throw new ProbeFailure('preflight','preflight_failed',null,0);
+  }
+  return root;
+}

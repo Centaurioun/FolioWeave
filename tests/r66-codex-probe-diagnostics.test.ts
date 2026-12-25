@@ -24,3 +24,36 @@ test('strict DTO rejects arbitrary fields, identifiers, methods and unbounded va
   assert.equal(ProbeFailureSchema.safeParse({...failure, message:'CANARY_SECRET'}).success,false);
   assert.equal(ProbeFailureSchema.safeParse({...failure, method:'thread/start'}).success,false);
 });
+
+
+import { validateProbeSocketPaths, validateProbeTempParent, createProbeRoot } from '../scripts/r66-codex-probe-diagnostics.ts';
+import { randomUUID } from 'node:crypto';
+import { rmSync } from 'node:fs';
+import path from 'node:path';
+
+test('socket validation checks UTF-8 bytes for both socket and bind names', () => {
+  const root = '/private/tmp/fw-r66-codex-' + randomUUID();
+  assert.doesNotThrow(() => validateProbeSocketPaths(root,path.join(root,'read.sock')));
+  const longRoot = '/private/tmp/' + 'a'.repeat(72);
+  assert.ok(Buffer.byteLength(path.join(longRoot,'x')) <= 100);
+  assert.throws(() => validateProbeSocketPaths(longRoot,path.join(longRoot,'x')), /R66_PROBE_FAILED/);
+  const unicodeRoot = '/private/tmp/' + 'é'.repeat(40);
+  assert.throws(() => validateProbeSocketPaths(unicodeRoot,path.join(unicodeRoot,'x')), /R66_PROBE_FAILED/);
+  assert.throws(() => validateProbeSocketPaths(root,root + '/../../outside'), /R66_PROBE_FAILED/);
+  assert.throws(() => validateProbeSocketPaths(root,root + '/bad\0socket'), /R66_PROBE_FAILED/);
+});
+test('temporary parent must be canonical, root-owned and sticky', () => {
+  assert.throws(() => validateProbeTempParent('/tmp'), /R66_PROBE_FAILED/);
+  assert.throws(() => validateProbeTempParent('/private/tmp/..'), /R66_PROBE_FAILED/);
+  if (process.platform === 'darwin') assert.doesNotThrow(() => validateProbeTempParent('/private/tmp'));
+  else assert.throws(() => validateProbeTempParent('/private/tmp'), /R66_PROBE_FAILED/);
+});
+test('exclusive private root uses the short canonical parent', {skip:process.platform !== 'darwin'}, () => {
+  const id = randomUUID();
+  const root = createProbeRoot(id);
+  try {
+    assert.equal(root,'/private/tmp/fw-r66-codex-' + id);
+    assert.throws(() => createProbeRoot(id));
+    assert.doesNotThrow(() => validateProbeSocketPaths(root,path.join(root,'read.sock')));
+  } finally { rmSync(root,{recursive:true,force:true}); }
+});

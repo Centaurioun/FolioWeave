@@ -6,7 +6,7 @@ import { createServer, type Server } from 'node:net';
 import { ReadIpcClientConfigSchema } from '../src/server/mcp/read-ipc-contract.ts';
 import { ReadId } from '../src/server/mcp/read-contract.ts';
 import { z } from 'zod';
-import { ProbeFailure, stageMethod, ProbeReceiptSchema, type ProbeJournal, type ProbeMethod, type ProbeStage, type ProbeCode } from './r66-codex-probe-diagnostics.ts';
+import { ProbeFailure, stageMethod, ProbeReceiptSchema, validateProbeSocketPaths, validateProbeTempParent, type ProbeJournal, type ProbeMethod, type ProbeStage, type ProbeCode } from './r66-codex-probe-diagnostics.ts';
 import { tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
 import type { Writable } from 'node:stream';
@@ -471,6 +471,8 @@ async function fileSha256(file: string): Promise<string> {
 /** No bypass is available. Exercise the actual policy using synthetic data only. */
 export async function runSandboxPreflight(root: string, socketPath: string, home: string, journal: ProbeJournal) {
   if (journal.root !== root) throw new ProbeFailure('preflight','preflight_failed',null,0);
+  validateProbeSocketPaths(root, socketPath);
+  validateProbeTempParent(path.dirname(root));
   const parent = await realpath(path.dirname(root));
   const temporary = await realpath(tmpdir());
   const rootStat = await lstat(root);
@@ -595,6 +597,8 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   if (!parsed.success) throw new Error('INVALID_ISOLATED_INPUT');
   const ipcConfig = parsed.data;
   const { socketPath } = ipcConfig;
+  validateProbeSocketPaths(root, socketPath);
+  validateProbeTempParent(path.dirname(root));
   if (![root, socketPath].every(p => typeof p === 'string' && path.isAbsolute(p) && !/[\x00-\x1f]/.test(p)) ||
       typeof bridgeSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(bridgeSha256)) throw new Error('INVALID_ISOLATED_INPUT');
   if (await realpath(CODEX_BINARY) !== CODEX_BINARY || !(await lstat(CODEX_BINARY)).isFile()) {
