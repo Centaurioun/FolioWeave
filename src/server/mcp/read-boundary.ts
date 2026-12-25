@@ -193,6 +193,14 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
         if (!matches || !Array.isArray(content) || content.length !== 1 || content[0]?.type !== 'text' ||
           content[0].text !== JSON.stringify(projection) || !!result?.isError !== (projection?.status === 'ERROR')) {
           response = errorReply(id, -32603);
+        } else {
+          // Only the parsed domain projection crosses the boundary. Never
+          // forward SDK envelope, content or structuredContent extensions.
+          response = { jsonrpc: '2.0', id, result: {
+            content: [{ type: 'text', text: JSON.stringify(projection) }],
+            structuredContent: { result: projection },
+            ...(projection?.status === 'ERROR' ? { isError: true } : {}),
+          } };
         }
       } else if ('error' in value) {
         const code = [-32601, -32602].includes(value.error.code) ? value.error.code : -32603;

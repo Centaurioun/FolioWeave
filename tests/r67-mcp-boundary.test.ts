@@ -101,6 +101,7 @@ test('bounded stdio and host wrapper preserve discovery and valid calls', async 
   } finally { await server.close(); input.destroy(); output.destroy(); }
 });
 
+import { ReadResultSchema } from '../src/server/mcp/read-contract.ts';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 
 test('bounded correlation, cancellation, concurrency and error containment', async () => {
@@ -160,4 +161,30 @@ test('uninitialized calls, spoofed notifications and unknown tools never reach q
     await new Promise(r => setImmediate(r));
     assert.equal(calls, 0);
   } finally { await client.close(); await server.close(); }
+});
+
+test('successful tool replies discard all non-contract envelope fields', async () => {
+  const sent: JSONRPCMessage[] = [];
+  const raw: Transport = { async start() {}, async close() {}, async send(m) { sent.push(m); } };
+  const boundary = createReadBoundaryTransport(raw);
+  await boundary.start();
+  raw.onmessage?.({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+    protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' },
+  } });
+  await boundary.send({ jsonrpc: '2.0', id: 1, result: {} });
+  raw.onmessage?.({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  raw.onmessage?.({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'system_status', arguments: {} } });
+  const projection = ReadResultSchema.parse({ schemaVersion: '1.0.0', observedAt: '2026-12-24T00:00:00.000Z',
+    status: 'OK', kind: 'system_status', workspaceId: 'w', revision: 'r', data: { readOnly: true } });
+  const response = { jsonrpc: '2.0', id: 2, extra: 'PRIVATE_SENTINEL', result: {
+    extra: 'PRIVATE_SENTINEL', structuredContent: { result: projection, extra: 'PRIVATE_SENTINEL' },
+    content: [{ type: 'text', text: JSON.stringify(projection), extra: 'PRIVATE_SENTINEL' }],
+  } };
+  await boundary.send(response as JSONRPCMessage);
+  const last = sent.at(-1)!;
+  assert.equal(JSON.stringify(last).includes('PRIVATE_SENTINEL'), false);
+  assert.deepEqual(last, { jsonrpc: '2.0', id: 2, result: {
+    structuredContent: { result: projection }, content: [{ type: 'text', text: JSON.stringify(projection) }],
+  } });
+  await boundary.close();
 });
