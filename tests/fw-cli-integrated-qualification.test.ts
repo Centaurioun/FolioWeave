@@ -38,6 +38,8 @@ import {
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
 
+let activeTestLockFilePath: string | undefined;
+
 // Validation-only cases receive a runner that fails closed if reached.
 const executeNativePublishingPipeline = (request: Parameters<typeof syntheticPipeline>[0]) =>
   syntheticPipeline({
@@ -45,6 +47,9 @@ const executeNativePublishingPipeline = (request: Parameters<typeof syntheticPip
     options: {
       ...request.options,
       runner: request.options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+      ...(activeTestLockFilePath
+        ? { durableLockOptions: { ...request.options?.durableLockOptions, lockFilePath: request.options?.durableLockOptions?.lockFilePath ?? activeTestLockFilePath } }
+        : {}),
     },
   });
 
@@ -52,6 +57,7 @@ const runNativePublishingCli = (args: string[], options?: Parameters<typeof synt
   syntheticCli(args, {
     ...options,
     runner: options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+    ...(activeTestLockFilePath && !options?.lockFilePath ? { lockFilePath: activeTestLockFilePath } : {}),
   });
 
 const PAIRING_SECRET = 'cli-qual-synthetic-pairing-secret-0123456789abcdef';
@@ -125,10 +131,11 @@ async function setupCliQualificationHarness(t: test.TestContext) {
   const dataRoot = path.join(root, 'server-data');
   const workspaceRoot = path.join(root, 'workspace');
   const host = createMockExtendScriptHost();
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(root, 'machine.lock');
+  activeTestLockFilePath = path.join(root, 'machine.lock');
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = APPROVAL_KEY;
 
   t.after(async () => {
+    activeTestLockFilePath = undefined;
     host.cleanup();
     await rm(root, { recursive: true, force: true }).catch(() => undefined);
   });

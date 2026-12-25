@@ -710,8 +710,16 @@ async function rollbackCreatedClaims(
   }
 }
 
-async function claimDurableNativeInvocation(jobId: string, operationId: string, requestDigest: string, coordinated = false): Promise<void> {
-  const lockDirectoryPath = path.dirname(coordinated ? COORDINATED_HOST_LOCK_PATH : resolveMachineWideLockFilePath());
+async function claimDurableNativeInvocation(
+  jobId: string,
+  operationId: string,
+  requestDigest: string,
+  coordinated = false,
+  lockFilePath?: string,
+): Promise<void> {
+  const lockDirectoryPath = path.dirname(
+    coordinated ? COORDINATED_HOST_LOCK_PATH : (lockFilePath ?? resolveMachineWideLockFilePath()),
+  );
   await assertNoSymlinkAncestors(lockDirectoryPath, 'NATIVE_JOB_CLAIM_STORE_UNSAFE');
   await mkdir(lockDirectoryPath, { recursive: true, mode: 0o700 });
   await assertPrivateNonSymlinkDirectory(lockDirectoryPath, 'NATIVE_JOB_CLAIM_STORE_UNSAFE');
@@ -1377,7 +1385,15 @@ async function executeNativePublishingPipelineInternal(
   }), 'utf8').digest('hex');
   // Coordinated executions are uniquely claimed by the transactional authority.
   // Legacy filesystem claims would strand an operation if retirement wins before intent.
-  if (!commitDispatchIntent) await claimDurableNativeInvocation(request.jobId, request.approval.operationId, invocationDigest);
+  if (!commitDispatchIntent) {
+    await claimDurableNativeInvocation(
+      request.jobId,
+      request.approval.operationId,
+      invocationDigest,
+      false,
+      request.options?.durableLockOptions?.lockFilePath,
+    );
+  }
   await recoveryStore.recordTransition(request.jobId, 'PENDING', {
     runId,
     runDir,
@@ -2190,7 +2206,9 @@ async function executeNativePublishingPipelineInternal(
     {
       ...request.options?.durableLockOptions,
       workspaceRoot,
-      lockFilePath: commitDispatchIntent ? COORDINATED_HOST_LOCK_PATH : resolveMachineWideLockFilePath(),
+      lockFilePath: commitDispatchIntent
+        ? COORDINATED_HOST_LOCK_PATH
+        : (request.options?.durableLockOptions?.lockFilePath ?? resolveMachineWideLockFilePath()),
     },
     reservedLockId,
   );

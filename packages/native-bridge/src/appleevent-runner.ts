@@ -15,7 +15,11 @@ import {
   type NativeInspectionExtension,
 } from '../../renderer-contracts/src/native-inspection.ts';
 import { normalizeNativeInspectorReport } from '../../renderer-contracts/src/native-inspector-report-normalizer.ts';
-import type { DurableHostLockHandle } from './durable-host-lock.ts';
+import {
+  COORDINATED_HOST_LOCK_PATH,
+  withDurableHostLock,
+  type DurableHostLockHandle,
+} from './durable-host-lock.ts';
 import { resolveNativeTarget, type TrustedTargetEvidence } from './target-resolver.ts';
 
 const PACKAGE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -780,6 +784,7 @@ export interface GoalATask02ExperimentOptions {
   readonly hostRuntimeJsxPath?: string;
   readonly runner?: AppleEventScriptRunner;
   readonly runId?: string;
+  readonly lockFilePath?: string;
 }
 
 export interface GoalATask02ExperimentResult {
@@ -877,7 +882,11 @@ export async function executeGoalATask02NativeExperiment(
   const hostRuntimeJsxPath = path.resolve(options?.hostRuntimeJsxPath ?? DEFAULT_HOST_RUNTIME_JSX_PATH);
   const sourceGeneratorBefore = await verifyAndHashRegularFile(hostRuntimeJsxPath);
   const runner = options?.runner ?? createOsascriptAppleEventRunner({ hostRuntimeJsxPath: sourceGeneratorBefore.canonicalPath });
+  const lockFilePath = options?.lockFilePath ?? COORDINATED_HOST_LOCK_PATH;
 
+  return withDurableHostLock(
+    `goal-a-task-02-${runId}`,
+    async (lock) => {
   // 1. Non-destructive host preflight
   const preflightDispatch = await runner({
     runDir: outputDir,
@@ -904,6 +913,11 @@ export async function executeGoalATask02NativeExperiment(
   }
 
   // 2. Create and save disposable synthetic INDD fixture
+  await lock.transitionState('dispatched', {
+    runId,
+    step: '02-create-fixture',
+    operation: 'create-synthetic-fixture',
+  });
   const savedInddPath = path.join(outputDir, `folio-weave-goal-a-task-02-${runId}.indd`);
   const createDispatch = await runner({
     runDir: outputDir,
@@ -1125,6 +1139,11 @@ export async function executeGoalATask02NativeExperiment(
   if (!closeDispatch.parsedResult.ok || closeDispatch.parsedResult.remainingDocumentCount !== 0) {
     throw new Error(`Synthetic fixture close did not restore zero-document state: ${JSON.stringify(closeDispatch.parsedResult)}`);
   }
+  await lock.transitionState('response-received', {
+    runId,
+    step: '04-close-fixture',
+    status: 'complete',
+  });
 
   // 8. Validate raw report through FolioWeave Normalizer & A4 Contracts
   const rawPanelReport = inspectDispatch.parsedResult.panelReport as Record<string, any>;
@@ -1222,4 +1241,7 @@ export async function executeGoalATask02NativeExperiment(
 
   await writePrivateFileExclusive(evidenceReportPath, `${JSON.stringify(resultSummary, null, 2)}\n`);
   return resultSummary;
+    },
+    { workspaceRoot, lockFilePath },
+  );
 }

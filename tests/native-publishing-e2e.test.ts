@@ -22,6 +22,8 @@ import { runSyntheticNativePublishingCli as syntheticCli } from '../tools/native
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
 
+let activeTestLockFilePath: string | undefined;
+
 // Validation-only cases receive a runner that fails closed if reached.
 const executeNativePublishingPipeline = (request: Parameters<typeof syntheticPipeline>[0]) =>
   syntheticPipeline({
@@ -29,6 +31,9 @@ const executeNativePublishingPipeline = (request: Parameters<typeof syntheticPip
     options: {
       ...request.options,
       runner: request.options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+      ...(activeTestLockFilePath
+        ? { durableLockOptions: { ...request.options?.durableLockOptions, lockFilePath: activeTestLockFilePath } }
+        : {}),
     },
   });
 
@@ -36,6 +41,7 @@ const runNativePublishingCli = (args: string[], options?: Parameters<typeof synt
   syntheticCli(args, {
     ...options,
     runner: options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+    ...(activeTestLockFilePath ? { lockFilePath: activeTestLockFilePath } : {}),
   });
 
 const approvalKey = 'synthetic-test-only-approval-key';
@@ -196,7 +202,7 @@ test('R01: un-admitted HMAC-only approval and mismatched admission claims are re
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-r01-')));
   const sourceDocxPath = path.join(tempDir, 'article.docx');
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine.lock');
+  activeTestLockFilePath = path.join(tempDir, 'machine.lock');
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -265,7 +271,7 @@ test('R02: tampered approval fields and signature mutations are all rejected', a
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-r02-')));
   const sourceDocxPath = path.join(tempDir, 'article.docx');
   const templatePath = path.join(tempDir, 'template.indd');
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine.lock');
+  activeTestLockFilePath = path.join(tempDir, 'machine.lock');
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -387,7 +393,7 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline (wit
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
@@ -577,7 +583,7 @@ test('R06: failed reopen-indd-derivative records UNKNOWN_RECOVERY_BARRIER', asyn
   await mkdir(lockDir, { mode: 0o700 });
   const lockPath = path.join(lockDir, 'machine.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockPath;
+  activeTestLockFilePath = lockPath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -635,7 +641,7 @@ test('Native Publishing Engine: ambiguous fixture creation records a barrier and
   await mkdir(lockDir, { mode: 0o700 });
   const lockPath = path.join(lockDir, 'machine.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockPath;
+  activeTestLockFilePath = lockPath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   try {
     const docxBuf = await buildSyntheticDocxBuffer('simple-article');
@@ -688,7 +694,7 @@ test('Native Publishing Engine: a shared job ID is claimed by only one worktree'
   await mkdir(lockDir, { mode: 0o700 });
   const sourceDocxPath = path.join(tempDir, 'article.docx');
   const worktreeRoots = [path.join(tempDir, 'worktree-a'), path.join(tempDir, 'worktree-b')];
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine.lock');
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   try {
     await Promise.all(worktreeRoots.map((root) => mkdir(root, { recursive: true })));
@@ -746,7 +752,7 @@ test('Native Publishing Engine: interrupted target cleanup records a barrier and
   await mkdir(lockDir, { mode: 0o700 });
   const lockPath = path.join(lockDir, 'machine.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockPath;
+  activeTestLockFilePath = lockPath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   try {
     const docxBuf = await buildSyntheticDocxBuffer('simple-article');
@@ -798,7 +804,7 @@ test('Native Publishing Engine E2E: refuses execution if host has open user docu
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
@@ -866,7 +872,7 @@ test('Native Publishing Engine E2E: refuses execution if host is in modal state'
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
@@ -932,7 +938,7 @@ test('Native Publishing Engine E2E: refuses dispatch when modal observation beco
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   const operations: string[] = [];
@@ -1010,7 +1016,7 @@ for (const failingGate of [1, 2]) test(`Native Publishing Engine E2E: retains th
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   const operations: string[] = [];
@@ -1113,7 +1119,7 @@ test('Native Publishing Engine E2E: rejects orphan story (uc29) fail-closed', as
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
@@ -1179,7 +1185,7 @@ test('Native Publishing Engine CLI: runNativePublishingCli requires admission cl
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-cli-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
@@ -1267,7 +1273,7 @@ test('Native Publishing Engine: protects templateInddPath in sourceFilesToProtec
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-tmpl-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
   const templatePath = path.join(tempDir, 'template.indd');
 
@@ -1349,7 +1355,7 @@ test('R04: claim store rejects arbitrary symlink ancestors while allowing macOS 
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-r04-sym-')));
   const sourceDocxPath = path.join(tempDir, 'article.docx');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  const prevLockPath = activeTestLockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -1370,7 +1376,7 @@ test('R04: claim store rejects arbitrary symlink ancestors while allowing macOS 
     await mkdir(realLockDir, { mode: 0o700 });
     const symlinkLockDir = path.join(tempDir, 'symlink-locks');
     await symlink(realLockDir, symlinkLockDir);
-    process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(symlinkLockDir, 'machine.lock');
+    activeTestLockFilePath = path.join(symlinkLockDir, 'machine.lock');
 
     const badRunId = 'r04-bad-symlink';
     const badOutputDir = publishingOutputDir(tempDir, badRunId);
@@ -1398,7 +1404,7 @@ test('R04: claim store rejects arbitrary symlink ancestors while allowing macOS 
     // 2. On macOS, /var/... path (passing through root-owned /var -> /private/var) must be accepted
     if (process.platform === 'darwin' && realLockDir.startsWith('/private/var/')) {
       const varAliasedLockDir = realLockDir.slice('/private'.length);
-      process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(varAliasedLockDir, 'machine.lock');
+      activeTestLockFilePath = path.join(varAliasedLockDir, 'machine.lock');
       const okRunId = 'r04-darwin-var-ok';
       const okOutputDir = publishingOutputDir(tempDir, okRunId);
       const okClaim = makeAdmissionClaim({
@@ -1424,11 +1430,7 @@ test('R04: claim store rejects arbitrary symlink ancestors while allowing macOS 
       assert.equal(receipt.ok, true);
     }
   } finally {
-    if (prevLockPath === undefined) {
-      delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    } else {
-      process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
-    }
+    activeTestLockFilePath = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }

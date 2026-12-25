@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -12,6 +12,11 @@ import {
   type AppleEventDispatchInput,
   type AppleEventDispatchOutput,
 } from '../packages/native-bridge/src/appleevent-runner.ts';
+import {
+  acquireDurableHostLock,
+  HostLockConflictError,
+  type HostLockPayload,
+} from '../packages/native-bridge/src/durable-host-lock.ts';
 
 const jsxSource = readFileSync(DEFAULT_HOST_RUNTIME_JSX_PATH, 'utf8');
 
@@ -271,11 +276,14 @@ test('executeGoalATask02NativeExperiment completes end-to-end against the Extend
   const host = createMockExtendScriptHost();
   const runId = `test-vm-${Date.now().toString(16)}`;
   const outputDir = path.join(process.cwd(), '.local', 'artifacts', 'goal-a', 'task-02', runId);
+  const lockDir = mkdtempSync(path.join(tmpdir(), 'fw-a02-lock-'));
+  const lockFilePath = path.join(lockDir, 'experiment.lock');
   try {
     const result = await executeGoalATask02NativeExperiment({
       runId,
       outputDir,
       runner: host.runDispatch,
+      lockFilePath,
     });
 
     assert.equal(result.ok, true);
@@ -298,21 +306,27 @@ test('executeGoalATask02NativeExperiment completes end-to-end against the Extend
       false,
       'normalized envelope must never leak story prose',
     );
+    const lockAfter = await readFile(lockFilePath, 'utf8').catch(() => null);
+    assert.equal(lockAfter, null, 'host lock must be released after confirmed completion');
   } finally {
     host.cleanup();
     await rm(outputDir, { recursive: true, force: true });
+    rmSync(lockDir, { recursive: true, force: true });
   }
 });
 
 test('executeGoalATask02NativeExperiment refuses fail-closed when preflight detects an open user document or modal state', async () => {
+  const lockDir = mkdtempSync(path.join(tmpdir(), 'fw-a02-lock-preflight-'));
+  const lockFilePath = path.join(lockDir, 'experiment.lock');
   const hostWithDoc = createMockExtendScriptHost([{ id: 9, saved: true, modified: false }]);
   const runId1 = `test-open-doc-${Date.now().toString(16)}`;
   const outputDir1 = path.join(process.cwd(), '.local', 'artifacts', 'goal-a', 'task-02', runId1);
   try {
     await assert.rejects(
-      () => executeGoalATask02NativeExperiment({ runId: runId1, outputDir: outputDir1, runner: hostWithDoc.runDispatch }),
+      () => executeGoalATask02NativeExperiment({ runId: runId1, outputDir: outputDir1, runner: hostWithDoc.runDispatch, lockFilePath }),
       /zero open documents required/,
     );
+    assert.equal(await readFile(lockFilePath, 'utf8').catch(() => null), null, 'reserved lock must be released when preflight refuses');
   } finally {
     hostWithDoc.cleanup();
     await rm(outputDir1, { recursive: true, force: true });
@@ -323,25 +337,127 @@ test('executeGoalATask02NativeExperiment refuses fail-closed when preflight dete
   const outputDir2 = path.join(process.cwd(), '.local', 'artifacts', 'goal-a', 'task-02', runId2);
   try {
     await assert.rejects(
-      () => executeGoalATask02NativeExperiment({ runId: runId2, outputDir: outputDir2, runner: hostModal.runDispatch }),
+      () => executeGoalATask02NativeExperiment({ runId: runId2, outputDir: outputDir2, runner: hostModal.runDispatch, lockFilePath }),
       /modal state/,
     );
+    assert.equal(await readFile(lockFilePath, 'utf8').catch(() => null), null, 'reserved lock must be released when modal preflight refuses');
   } finally {
     hostModal.cleanup();
     await rm(outputDir2, { recursive: true, force: true });
+    rmSync(lockDir, { recursive: true, force: true });
   }
 });
 
 test('executeGoalATask02NativeExperiment refuses output directories outside .local/artifacts/goal-a/task-02/', async () => {
   const host = createMockExtendScriptHost();
   const outsideDir = path.join(tmpdir(), `fw-outside-${Date.now()}`);
+  const lockDir = mkdtempSync(path.join(tmpdir(), 'fw-a02-lock-outside-'));
   try {
     await assert.rejects(
-      () => executeGoalATask02NativeExperiment({ outputDir: outsideDir, runner: host.runDispatch }),
+      () => executeGoalATask02NativeExperiment({
+        outputDir: outsideDir,
+        runner: host.runDispatch,
+        lockFilePath: path.join(lockDir, 'experiment.lock'),
+      }),
       /must be inside/,
     );
   } finally {
     host.cleanup();
     await rm(outsideDir, { recursive: true, force: true });
+    rmSync(lockDir, { recursive: true, force: true });
+  }
+});
+
+test('executeGoalATask02NativeExperiment rejects with HostLockConflictError before invoking runner when host lock is held', async () => {
+  const lockDir = mkdtempSync(path.join(tmpdir(), 'fw-a02-lock-conflict-'));
+  const lockFilePath = path.join(lockDir, 'experiment.lock');
+  const runId = `test-lock-conflict-${Date.now().toString(16)}`;
+  const outputDir = path.join(process.cwd(), '.local', 'artifacts', 'goal-a', 'task-02', runId);
+  const invokedOperations: string[] = [];
+
+  const activeLock = await acquireDurableHostLock('active-publishing-job', {
+    lockFilePath,
+    heartbeatIntervalMs: 0,
+  });
+  try {
+    await assert.rejects(
+      () => executeGoalATask02NativeExperiment({
+        runId,
+        outputDir,
+        lockFilePath,
+        runner: async (input) => {
+          invokedOperations.push(String(input.params.operation));
+          throw new Error('runner must not execute when host lock is held');
+        },
+      }),
+      HostLockConflictError,
+    );
+    assert.deepEqual(invokedOperations, [], 'zero AppleEvents may be dispatched while host lock is held');
+  } finally {
+    await activeLock.release();
+    await rm(outputDir, { recursive: true, force: true });
+    rmSync(lockDir, { recursive: true, force: true });
+  }
+});
+
+test('executeGoalATask02NativeExperiment leaves host lock in reconciliation-required if create-synthetic-fixture throws', async () => {
+  const host = createMockExtendScriptHost();
+  const lockDir = mkdtempSync(path.join(tmpdir(), 'fw-a02-lock-barrier-'));
+  const lockFilePath = path.join(lockDir, 'experiment.lock');
+  const runId = `test-create-throws-${Date.now().toString(16)}`;
+  const outputDir = path.join(process.cwd(), '.local', 'artifacts', 'goal-a', 'task-02', runId);
+  const observedLockStates: Record<string, string> = {};
+
+  try {
+    await assert.rejects(
+      () => executeGoalATask02NativeExperiment({
+        runId,
+        outputDir,
+        lockFilePath,
+        runner: async (input) => {
+          const op = String(input.params.operation);
+          const currentLock = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+          observedLockStates[op] = currentLock.state;
+          if (op === 'create-synthetic-fixture') {
+            throw new Error('synthetic AppleEvent timeout during create-synthetic-fixture');
+          }
+          return host.runDispatch(input);
+        },
+      }),
+      /synthetic AppleEvent timeout during create-synthetic-fixture/,
+    );
+
+    assert.equal(observedLockStates['preflight-host'], 'reserved');
+    assert.equal(observedLockStates['create-synthetic-fixture'], 'dispatched');
+
+    const retainedLock = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(retainedLock.state, 'reconciliation-required');
+    assert.equal(retainedLock.jobId, `goal-a-task-02-${runId}`);
+
+    // Subsequent experiment run must fail closed against the retained recovery barrier
+    const runId2 = `test-after-barrier-${Date.now().toString(16)}`;
+    const outputDir2 = path.join(process.cwd(), '.local', 'artifacts', 'goal-a', 'task-02', runId2);
+    let secondRunnerCalls = 0;
+    try {
+      await assert.rejects(
+        () => executeGoalATask02NativeExperiment({
+          runId: runId2,
+          outputDir: outputDir2,
+          lockFilePath,
+          runner: async () => {
+            secondRunnerCalls += 1;
+            throw new Error('runner must not run while recovery barrier is active');
+          },
+        }),
+        HostLockConflictError,
+      );
+      assert.equal(secondRunnerCalls, 0);
+    } finally {
+      await rm(outputDir2, { recursive: true, force: true });
+    }
+  } finally {
+    host.cleanup();
+    await rm(outputDir, { recursive: true, force: true });
+    rmSync(lockDir, { recursive: true, force: true });
   }
 });

@@ -226,6 +226,7 @@ export interface RunNativePublishingCliOptions {
   readonly verifyReopen?: boolean;
   readonly hostIdentity?: string;
   readonly allowedHostIdentities?: readonly string[];
+  readonly lockFilePath?: string;
 }
 
 export async function runNativePublishingCli(
@@ -387,6 +388,7 @@ export async function runSyntheticNativePublishingCli(
       durableLockOptions: {
         hostIdentity: effectiveHostIdentity,
         allowedHostIdentities: effectiveAllowedHostIdentities,
+        ...(options?.lockFilePath ? { lockFilePath: options.lockFilePath } : {}),
       },
     },
   });
