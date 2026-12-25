@@ -11,9 +11,13 @@ import {
   IssueCompositionRecordSchema,
   IssueCompositionRecordV2Schema,
   LegacyIssueCompositionRecordSchema,
+  ISSUE_TITLE_MAX_LENGTH,
   LayoutArchetype,
+  normalizeBoundedDisplayText,
+  PROJECT_NAME_MAX_LENGTH,
   ProjectRecord,
   ProjectRecordSchema,
+  PUBLICATION_TITLE_MAX_LENGTH,
   SCHEMA_VERSION,
   StructuredArticle,
   StructuredArticleSchema,
@@ -329,12 +333,26 @@ export class ProjectRepository {
     publicationTitle: string;
     issnOrCode?: string;
   }): ProjectRecord {
+    const trimmedName = typeof input.name === 'string' ? input.name.trim() : '';
+    if (!trimmedName) {
+      throw new Error('Proje adı (name) zorunludur.');
+    }
+    if (trimmedName.length > PROJECT_NAME_MAX_LENGTH) {
+      throw new Error(`Proje adı (name) en fazla ${PROJECT_NAME_MAX_LENGTH} karakter olabilir.`);
+    }
+    const trimmedPublicationTitle = typeof input.publicationTitle === 'string' ? input.publicationTitle.trim() : '';
+    if (!trimmedPublicationTitle) {
+      throw new Error('Yayın/dergi adı (publicationTitle) zorunludur.');
+    }
+    if (trimmedPublicationTitle.length > PUBLICATION_TITLE_MAX_LENGTH) {
+      throw new Error(`Yayın/dergi adı (publicationTitle) en fazla ${PUBLICATION_TITLE_MAX_LENGTH} karakter olabilir.`);
+    }
     const projectId = `proj-${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
     const record: ProjectRecord = {
       projectId,
-      name: input.name.trim(),
-      publicationTitle: input.publicationTitle.trim(),
+      name: trimmedName,
+      publicationTitle: trimmedPublicationTitle,
       issnOrCode: input.issnOrCode?.trim() || undefined,
       createdAt: now,
       isSampleData: false,
@@ -367,7 +385,7 @@ export class ProjectRepository {
       planId: `plan-${projectId}-01`,
       projectId,
       publicationId: `pub-${projectId}`,
-      issueTitle: `${record.publicationTitle} — Yeni Sayı Taslağı`,
+      issueTitle: normalizeBoundedDisplayText(`${record.publicationTitle} — Yeni Sayı Taslağı`, ISSUE_TITLE_MAX_LENGTH),
       issueNumber: '1',
       version: 1,
       updatedAt: now,

@@ -2,6 +2,27 @@ import { z } from 'zod';
 
 export const SCHEMA_VERSION = '1.0.0' as const;
 
+export const PROJECT_NAME_MAX_LENGTH = 256;
+export const PUBLICATION_TITLE_MAX_LENGTH = 512;
+export const ISSUE_TITLE_MAX_LENGTH = 512;
+export const ISSUE_NUMBER_MAX_LENGTH = 32;
+
+/**
+ * Trim oversized legacy display metadata to a schema bound without splitting
+ * UTF-16 surrogate pairs at the boundary.
+ */
+export function normalizeBoundedDisplayText(value: string, maxLength: number): string {
+  if (typeof value !== 'string' || maxLength <= 0 || value.length <= maxLength) {
+    return maxLength <= 0 && typeof value === 'string' ? '' : value;
+  }
+  let end = maxLength;
+  const lastCodeUnit = value.charCodeAt(end - 1);
+  if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
 // ---------------------------------------------------------------------------
 // 1. ARCHETYPE & DESIGN PROFILE CONTRACTS (Section 2 & 6.1)
 // ---------------------------------------------------------------------------

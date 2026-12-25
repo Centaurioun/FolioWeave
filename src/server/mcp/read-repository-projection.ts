@@ -1,4 +1,9 @@
 import { createHash } from 'node:crypto';
+import {
+  normalizeBoundedDisplayText,
+  PROJECT_NAME_MAX_LENGTH,
+  PUBLICATION_TITLE_MAX_LENGTH,
+} from '../../../packages/contracts/src/index.ts';
 import type { ProjectRepository } from '../repository.ts';
 import {
   READ_MAX_PROJECTS, ReadBindingSchema, ReadIdentitySchema, ReadRequestSchema, JobProjectionSchema, ProjectProjectionSchema,
@@ -36,7 +41,11 @@ export function createRepositoryReadSnapshotSource(options: {
         const summary = options.repository.getProjectMetadataSummary(projectId);
         if (!summary) continue;
         if (summary.projectId !== projectId) throw new Error('Project projection identity mismatch');
-        projects.push(ProjectProjectionSchema.parse(summary));
+        projects.push(ProjectProjectionSchema.parse({
+          ...summary,
+          name: normalizeBoundedDisplayText(summary.name, PROJECT_NAME_MAX_LENGTH),
+          publicationTitle: normalizeBoundedDisplayText(summary.publicationTitle, PUBLICATION_TITLE_MAX_LENGTH),
+        }));
         // Preserve one overflow item so the service returns RESULT_TOO_LARGE.
         if (projects.length > READ_MAX_PROJECTS) break;
       }

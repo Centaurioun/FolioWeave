@@ -20,11 +20,15 @@ import {
   canonicalizeIssueCompositionProposal,
   EditOperation,
   EditOperationSchema,
+  ISSUE_NUMBER_MAX_LENGTH,
+  ISSUE_TITLE_MAX_LENGTH,
   IssuePlanArticleItemSchema,
   IssueSectionConstraintSchema,
   IssueCompositionRequestSchema,
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
+  PROJECT_NAME_MAX_LENGTH,
+  PUBLICATION_TITLE_MAX_LENGTH,
   SCHEMA_VERSION,
   validateStoryTarget,
   VersionedIssuePlan,
@@ -104,8 +108,8 @@ const IssuePlanCreateRequestSchema = z.object({
   projectId: z.string().min(1),
   planId: z.string().optional(),
   publicationId: z.string().optional(),
-  issueTitle: z.string().optional(),
-  issueNumber: z.string().optional(),
+  issueTitle: z.string().max(ISSUE_TITLE_MAX_LENGTH).optional(),
+  issueNumber: z.string().max(ISSUE_NUMBER_MAX_LENGTH).optional(),
   targetPageBudget: z.number().int().positive().optional(),
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
@@ -115,8 +119,8 @@ const IssuePlanCreateRequestSchema = z.object({
 
 const IssuePlanPatchRequestSchema = z.object({
   expectedVersion: z.number().int().positive(),
-  issueTitle: z.string().optional(),
-  issueNumber: z.string().optional(),
+  issueTitle: z.string().max(ISSUE_TITLE_MAX_LENGTH).optional(),
+  issueNumber: z.string().max(ISSUE_NUMBER_MAX_LENGTH).optional(),
   targetPageBudget: z.number().int().positive().optional(),
   status: VersionedIssuePlanSchema.shape.status.optional(),
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
@@ -776,15 +780,23 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.post('/api/projects', (req, res) => {
     try {
       const { name, publicationTitle, issnOrCode } = req.body ?? {};
-      if (!name || typeof name !== 'string' || !name.trim()) {
+      const trimmedName = typeof name === 'string' ? name.trim() : '';
+      if (!trimmedName) {
         return res.status(400).json({ error: 'Proje adı (name) zorunludur.' });
       }
-      if (!publicationTitle || typeof publicationTitle !== 'string' || !publicationTitle.trim()) {
+      if (trimmedName.length > PROJECT_NAME_MAX_LENGTH) {
+        return res.status(400).json({ error: `Proje adı (name) en fazla ${PROJECT_NAME_MAX_LENGTH} karakter olabilir.` });
+      }
+      const trimmedPublicationTitle = typeof publicationTitle === 'string' ? publicationTitle.trim() : '';
+      if (!trimmedPublicationTitle) {
         return res.status(400).json({ error: 'Yayın/dergi adı (publicationTitle) zorunludur.' });
       }
+      if (trimmedPublicationTitle.length > PUBLICATION_TITLE_MAX_LENGTH) {
+        return res.status(400).json({ error: `Yayın/dergi adı (publicationTitle) en fazla ${PUBLICATION_TITLE_MAX_LENGTH} karakter olabilir.` });
+      }
       const created = repository.createProject({
-        name,
-        publicationTitle,
+        name: trimmedName,
+        publicationTitle: trimmedPublicationTitle,
         issnOrCode,
       });
       return res.status(201).json({ project: created });

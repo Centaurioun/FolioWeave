@@ -1,11 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, lstatSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync, chmodSync, lstatSync, rmSync, existsSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  ISSUE_NUMBER_MAX_LENGTH,
+  ISSUE_TITLE_MAX_LENGTH,
+  PROJECT_NAME_MAX_LENGTH,
+  PUBLICATION_TITLE_MAX_LENGTH,
+} from '../packages/contracts/src/index.ts';
+import { createAppServer } from '../server.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createRepositoryReadSnapshotSource } from '../src/server/mcp/read-repository-projection.ts';
+import { createReadQueryService } from '../src/server/mcp/read-service.ts';
 import { READ_SCHEMA_VERSION, type ReadBinding, type ReadIdentity } from '../src/server/mcp/read-contract.ts';
 
 const binding: ReadBinding = {
@@ -128,5 +137,166 @@ test('each request reads only its needed metadata and never opens editorial snap
     assert.deepEqual(metadataReads, []);
     assert.deepEqual(jobReads, ['job-1']);
     assert.deepEqual(tree(temp), before);
+  } finally { rmSync(temp, { recursive: true, force: true }); }
+});
+
+test('write paths enforce shared metadata bounds on createProject and HTTP project/plan endpoints', async () => {
+  const temp = mkdtempSync(path.join(os.tmpdir(), 'fw-r64-bounds-'));
+  try {
+    const repository = new ProjectRepository(path.join(temp, 'projects'));
+    await repository.ensureInitialized();
+
+    assert.throws(
+      () => repository.createProject({ name: 'a'.repeat(PROJECT_NAME_MAX_LENGTH + 1), publicationTitle: 'Valid Pub' }),
+      /256/,
+    );
+    assert.throws(
+      () => repository.createProject({ name: 'Valid Name', publicationTitle: 'b'.repeat(PUBLICATION_TITLE_MAX_LENGTH + 1) }),
+      /512/,
+    );
+
+    const exactProject = repository.createProject({
+      name: 'İ'.repeat(PROJECT_NAME_MAX_LENGTH),
+      publicationTitle: 'Ş'.repeat(PUBLICATION_TITLE_MAX_LENGTH),
+    });
+    assert.equal(exactProject.name.length, PROJECT_NAME_MAX_LENGTH);
+    assert.equal(exactProject.publicationTitle.length, PUBLICATION_TITLE_MAX_LENGTH);
+    const exactSnap = repository.getWorkspaceSnapshot(exactProject.projectId);
+    assert.ok(exactSnap);
+    assert.ok(exactSnap.issuePlans[0]!.issueTitle.length <= ISSUE_TITLE_MAX_LENGTH);
+
+    const app = await createAppServer({ projectRepository: repository, dataRoot: temp });
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const base = `http://127.0.0.1:${port}`;
+
+      const badNameRes = await fetch(`${base}/api/projects`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'x'.repeat(PROJECT_NAME_MAX_LENGTH + 1), publicationTitle: 'Valid' }),
+      });
+      assert.equal(badNameRes.status, 400);
+
+      const badPubRes = await fetch(`${base}/api/projects`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Valid', publicationTitle: 'y'.repeat(PUBLICATION_TITLE_MAX_LENGTH + 1) }),
+      });
+      assert.equal(badPubRes.status, 400);
+
+      const okProjectRes = await fetch(`${base}/api/projects`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: 'n'.repeat(PROJECT_NAME_MAX_LENGTH),
+          publicationTitle: 'p'.repeat(PUBLICATION_TITLE_MAX_LENGTH),
+        }),
+      });
+      assert.equal(okProjectRes.status, 201);
+      const createdBody = (await okProjectRes.json()) as { project: { projectId: string } };
+      const projectId = createdBody.project.projectId;
+
+      const badPlanTitleRes = await fetch(`${base}/api/issue-plans`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ projectId, issueTitle: 't'.repeat(ISSUE_TITLE_MAX_LENGTH + 1), issueNumber: '2' }),
+      });
+      assert.equal(badPlanTitleRes.status, 400);
+
+      const badPlanNumRes = await fetch(`${base}/api/issue-plans`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ projectId, issueTitle: 'Valid Issue', issueNumber: '1'.repeat(ISSUE_NUMBER_MAX_LENGTH + 1) }),
+      });
+      assert.equal(badPlanNumRes.status, 400);
+
+      const okPlanRes = await fetch(`${base}/api/issue-plans`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          projectId,
+          issueTitle: 't'.repeat(ISSUE_TITLE_MAX_LENGTH),
+          issueNumber: '9'.repeat(ISSUE_NUMBER_MAX_LENGTH),
+        }),
+      });
+      assert.equal(okPlanRes.status, 201);
+      const planBody = (await okPlanRes.json()) as { plan: { planId: string; version: number } };
+
+      const badPatchTitleRes = await fetch(`${base}/api/issue-plans/${planBody.plan.planId}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ expectedVersion: planBody.plan.version, issueTitle: 'u'.repeat(ISSUE_TITLE_MAX_LENGTH + 1) }),
+      });
+      assert.equal(badPatchTitleRes.status, 400);
+
+      const badPatchNumRes = await fetch(`${base}/api/issue-plans/${planBody.plan.planId}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ expectedVersion: planBody.plan.version, issueNumber: '8'.repeat(ISSUE_NUMBER_MAX_LENGTH + 1) }),
+      });
+      assert.equal(badPatchNumRes.status, 400);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    }
+  } finally { rmSync(temp, { recursive: true, force: true }); }
+});
+
+test('list_projects and get_project_overview stay available for legacy persisted projects with oversized labels', async () => {
+  const temp = mkdtempSync(path.join(os.tmpdir(), 'fw-r64-legacy-'));
+  try {
+    const projectsRoot = path.join(temp, 'projects');
+    const seedRepo = new ProjectRepository(projectsRoot);
+    await seedRepo.ensureInitialized();
+    const created = seedRepo.createProject({ name: 'Seed Name', publicationTitle: 'Seed Pub' });
+
+    // Simulate a pre-existing legacy workspace manifest with oversized labels and surrogate pairs at the boundary.
+    const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      projects: Array<{ projectId: string; name: string; publicationTitle: string }>;
+    };
+    const legacyProject = manifest.projects.find((p) => p.projectId === created.projectId)!;
+    legacyProject.name = `a${'😀'.repeat(150)}`;
+    legacyProject.publicationTitle = `b${'😀'.repeat(280)}`;
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+    chmodSync(manifestPath, 0o600);
+
+    const reloaded = new ProjectRepository(projectsRoot);
+    await reloaded.ensureInitialized();
+    const before = tree(temp);
+    const source = createRepositoryReadSnapshotSource({ repository: reloaded, binding });
+    const actor = identity([created.projectId]);
+    const service = createReadQueryService({
+      binding,
+      channel: { resolveIdentity: async () => structuredClone(actor) },
+      source,
+      now: () => new Date('2026-12-24T00:00:00.000Z'),
+    });
+
+    const listResult = await service.query({ kind: 'list_projects' });
+    assert.equal(listResult.status, 'OK');
+    if (listResult.status === 'OK' && listResult.kind === 'list_projects') {
+      assert.equal(listResult.data.length, 1);
+      assert.equal(listResult.data[0]!.projectId, created.projectId);
+      assert.ok(listResult.data[0]!.name.length <= PROJECT_NAME_MAX_LENGTH);
+      assert.equal(Buffer.from(listResult.data[0]!.name, 'utf8').toString('utf8'), listResult.data[0]!.name);
+      assert.ok(listResult.data[0]!.publicationTitle.length <= PUBLICATION_TITLE_MAX_LENGTH);
+      assert.equal(Buffer.from(listResult.data[0]!.publicationTitle, 'utf8').toString('utf8'), listResult.data[0]!.publicationTitle);
+    }
+
+    const overviewResult = await service.query({ kind: 'get_project_overview', projectId: created.projectId });
+    assert.equal(overviewResult.status, 'OK');
+    if (overviewResult.status === 'OK' && overviewResult.kind === 'get_project_overview') {
+      assert.equal(overviewResult.data.projectId, created.projectId);
+      assert.ok(overviewResult.data.name.length <= PROJECT_NAME_MAX_LENGTH);
+      assert.equal(Buffer.from(overviewResult.data.name, 'utf8').toString('utf8'), overviewResult.data.name);
+      assert.ok(overviewResult.data.publicationTitle.length <= PUBLICATION_TITLE_MAX_LENGTH);
+      assert.equal(Buffer.from(overviewResult.data.publicationTitle, 'utf8').toString('utf8'), overviewResult.data.publicationTitle);
+    }
+
+    assert.deepEqual(tree(temp), before);
+    await service.close();
   } finally { rmSync(temp, { recursive: true, force: true }); }
 });
