@@ -23,6 +23,7 @@ This index catalogs **active engineering contracts and operational specification
 | Document | Role | Scope |
 |---|---|---|
 | [docs/workflows/local-research-workspace.md](workflows/local-research-workspace.md) | Stage 0 local research workspace playbook | Git ignore rules, `.local/` topology, and stage boundaries for external research inputs. |
+| [docs/workflows/story-structural-qc-limitation.md](workflows/story-structural-qc-limitation.md) | Story structural QC operator limitation | Status-quo `ParagraphStyleRange`-only structural QC behavior (`QC_UNSUPPORTED_STORY_STRUCTURE` -> `reconciliation-required` / HTTP 422) on standard Adobe InDesign IDML exports. |
 | [docs/designs/package2-story-flow.md](designs/package2-story-flow.md) | Story Flow package design | Design boundary for `packages/story-flow` read-only graph analysis and hypothetical continuation planning. |
 
 ### Active Orchestration & Frozen Contract Ledger (`docs/orchestration/`)
