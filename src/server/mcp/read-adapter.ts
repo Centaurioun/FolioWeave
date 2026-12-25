@@ -1,8 +1,8 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
-  READ_MAX_BYTES, READ_SCHEMA_VERSION, ReadId, ReadRequestSchema, ReadResultSchema,
-  type ReadQueryClient, type ReadRequest, type ReadResult,
+  READ_MAX_BYTES, READ_SCHEMA_VERSION, ReadFailureSchema, ReadId, ReadRequestSchema, ReadResultSchema, ReadSuccessSchema,
+  type ReadKind, type ReadQueryClient, type ReadRequest, type ReadResult,
 } from './read-contract.ts';
 
 /** A transport facade over a trusted query client. Identity never comes from tool arguments. */
@@ -51,20 +51,26 @@ export function createReadOnlyMcpServer(client: ReadQueryClient): McpServer {
   }
 
   const empty = z.object({}).strict();
-  const outputSchema = z.object({ result: ReadResultSchema }).strict();
+  // Advertise only this tool's success shape. Failures share the strict
+  // domain schema; runtime validation above still uses ReadResultSchema.
+  function outputSchema(kind: ReadKind) {
+    const success = ReadSuccessSchema.options.find(option => option.shape.kind.value === kind);
+    if (!success) throw new Error('Missing read success schema');
+    return z.object({ result: z.union([success, ReadFailureSchema]) }).strict();
+  }
   server.registerTool('system_status', {
-    title: 'System status', description: 'Return read-only service status.', inputSchema: empty, outputSchema,
+    title: 'System status', description: 'Return read-only service status.', inputSchema: empty, outputSchema: outputSchema('system_status'),
   }, async (_args, extra) => query({ kind: 'system_status' }, extra.signal));
   server.registerTool('list_projects', {
-    title: 'List projects', description: 'Return bounded project metadata visible to the current actor.', inputSchema: empty, outputSchema,
+    title: 'List projects', description: 'Return bounded project metadata visible to the current actor.', inputSchema: empty, outputSchema: outputSchema('list_projects'),
   }, async (_args, extra) => query({ kind: 'list_projects' }, extra.signal));
   server.registerTool('get_project_overview', {
     title: 'Project overview', description: 'Return bounded structural project metadata.',
-    inputSchema: z.object({ projectId: ReadId }).strict(), outputSchema,
+    inputSchema: z.object({ projectId: ReadId }).strict(), outputSchema: outputSchema('get_project_overview'),
   }, async ({ projectId }, extra) => query({ kind: 'get_project_overview', projectId }, extra.signal));
   server.registerTool('get_job_status', {
     title: 'Job status', description: 'Return the authoritative state of a visible job.',
-    inputSchema: z.object({ jobId: ReadId }).strict(), outputSchema,
+    inputSchema: z.object({ jobId: ReadId }).strict(), outputSchema: outputSchema('get_job_status'),
   }, async ({ jobId }, extra) => query({ kind: 'get_job_status', jobId }, extra.signal));
   return server;
 }
