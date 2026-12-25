@@ -1,18 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, unlinkSync, writeSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { ProjectRepository } from './repository.ts';
+import { ProjectRepository, WORKSPACE_DB_FILENAME } from './repository.ts';
 import { LocalArtifactStore } from './artifact-store.ts';
 import { NativeJobStore } from './native-job-store.ts';
 import { NativeArtifactMetadataSchema, type NativeArtifactMetadata } from '../../packages/contracts/src/index.ts';
 
 const BACKUP_MANIFEST = 'backup-manifest-v1.json';
 const WORKSPACE = 'workspace-v1.json';
+const WORKSPACE_DB = WORKSPACE_DB_FILENAME;
 const SOURCES = 'source-bytes';
+const EMBEDDED_ARTIFACTS = 'artifacts-v1';
 const SOURCE_ID = /^file-[a-f0-9]{8}$/;
 const HASH = /^[a-f0-9]{64}$/;
 const DEFAULT_MAX_BYTES = 1024 * 1024 * 1024;
@@ -259,35 +262,58 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
   if (isWithin(source, target) || isWithin(target, source)) throw new Error('Backup destination must be outside the source workspace');
   if (await exists(target)) throw new Error('Backup destination already exists');
 
-  let workspaceBytes: Buffer;
-  try { workspaceBytes = await readPrivateFile(join(source, WORKSPACE), MAX_MANIFEST_BYTES, 'workspace manifest'); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('Workspace manifest is missing; refusing to create a backup from an uninitialized store');
-    throw error;
-  }
-  const workspace = parseWorkspace(workspaceBytes);
-  // The repository loader validates manifest schema, source identities and original hashes.
-  // Read the existing manifest first so a backup request never seeds an empty store.
-  await new ProjectRepository(source).ensureInitialized();
-  const expectedIds = new Set<string>();
-  for (const file of workspace.files) {
-    if (!SOURCE_ID.test(file.fileId) || expectedIds.has(file.fileId)) throw new Error('Workspace contains an invalid or duplicate source identity');
-    expectedIds.add(file.fileId);
-  }
-  const sourceDir = join(source, SOURCES);
-  await requirePrivateDirectory(sourceDir, 'source bytes directory');
-  const entries = await readdir(sourceDir);
-  if (entries.length !== expectedIds.size || entries.some(name => !SOURCE_ID.test(name.slice(0, -5)) || !name.endsWith('.blob') || !expectedIds.has(name.slice(0, -5)))) {
-    throw new Error('Source bytes directory is incomplete or contains untracked entries');
-  }
-
+  const dbPath = join(source, WORKSPACE_DB);
+  const hasSqlite = await exists(dbPath);
   const files: Array<{ path: string; bytes: Buffer; sha256: string }> = [];
-  files.push({ path: WORKSPACE, bytes: workspaceBytes, sha256: digest(workspaceBytes) });
-  for (const id of [...expectedIds].sort()) {
-    const bytes = await readPrivateFile(join(sourceDir, `${id}.blob`), maxBytes, `source ${id}`);
-    const metadata = workspace.files.find((item) => item.fileId === id)!;
-    if (bytes.length !== metadata.sizeBytes || digest(bytes) !== metadata.sha256) throw new Error(`Source integrity check failed: ${id}`);
-    files.push({ path: `${SOURCES}/${id}.blob`, bytes, sha256: digest(bytes) });
+
+  if (hasSqlite) {
+    await checkpointProjectSqlite(source);
+    const repo = new ProjectRepository(source);
+    try {
+      await repo.ensureInitialized();
+      await repo.verifyAllSourceIntegrity();
+    } finally {
+      repo.close();
+    }
+    const dbBytes = await readPrivateFile(dbPath, maxBytes, 'workspace database');
+    files.push({ path: WORKSPACE_DB, bytes: dbBytes, sha256: digest(dbBytes) });
+    const embeddedArtifactsDir = join(source, EMBEDDED_ARTIFACTS);
+    if (await exists(embeddedArtifactsDir)) {
+      await requirePrivateDirectory(embeddedArtifactsDir, 'workspace artifacts directory');
+      const store = new LocalArtifactStore(embeddedArtifactsDir);
+      await store.load();
+      const audit = await store.audit();
+      if (audit.missingArtifactIds.length || audit.corruptArtifactIds.length || audit.orphanFileIds.length) {
+        throw new Error('Workspace artifact store failed integrity or orphan checks');
+      }
+      await collectEmbeddedArtifactFiles(embeddedArtifactsDir, EMBEDDED_ARTIFACTS, files, maxBytes, maxFiles);
+    }
+  } else {
+    let workspaceBytes: Buffer;
+    try { workspaceBytes = await readPrivateFile(join(source, WORKSPACE), MAX_MANIFEST_BYTES, 'workspace manifest'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('Workspace manifest is missing; refusing to create a backup from an uninitialized store');
+      throw error;
+    }
+    const workspace = parseWorkspace(workspaceBytes);
+    const expectedIds = new Set<string>();
+    for (const file of workspace.files) {
+      if (!SOURCE_ID.test(file.fileId) || expectedIds.has(file.fileId)) throw new Error('Workspace contains an invalid or duplicate source identity');
+      expectedIds.add(file.fileId);
+    }
+    const sourceDir = join(source, SOURCES);
+    await requirePrivateDirectory(sourceDir, 'source bytes directory');
+    const entries = await readdir(sourceDir);
+    if (entries.length !== expectedIds.size || entries.some(name => !SOURCE_ID.test(name.slice(0, -5)) || !name.endsWith('.blob') || !expectedIds.has(name.slice(0, -5)))) {
+      throw new Error('Source bytes directory is incomplete or contains untracked entries');
+    }
+    files.push({ path: WORKSPACE, bytes: workspaceBytes, sha256: digest(workspaceBytes) });
+    for (const id of [...expectedIds].sort()) {
+      const bytes = await readPrivateFile(join(sourceDir, `${id}.blob`), maxBytes, `source ${id}`);
+      const metadata = workspace.files.find((item) => item.fileId === id)!;
+      if (bytes.length !== metadata.sizeBytes || digest(bytes) !== metadata.sha256) throw new Error(`Source integrity check failed: ${id}`);
+      files.push({ path: `${SOURCES}/${id}.blob`, bytes, sha256: digest(bytes) });
+    }
   }
   const totalBytes = files.reduce((sum, file) => sum + file.bytes.length, 0);
   if (files.length > maxFiles || totalBytes > maxBytes) throw new Error('Backup exceeds configured file or byte limit');
@@ -299,13 +325,15 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
   try {
     const canonicalTarget = await realpath(target);
     if (isWithin(source, canonicalTarget)) throw new Error('Unsafe backup destination');
-    await mkdir(join(target, SOURCES), { mode: 0o700 });
+    if (!hasSqlite) {
+      await mkdir(join(target, SOURCES), { mode: 0o700 });
+    }
     for (const item of files) {
-      const filePath = item.path === WORKSPACE ? join(target, WORKSPACE) : join(target, SOURCES, item.path.slice(SOURCES.length + 1));
+      const filePath = join(target, ...item.path.split('/'));
+      await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
       await writePrivateFile(filePath, item.bytes);
     }
-    await syncDirectory(join(target, SOURCES));
-    await syncDirectory(target);
+    await syncTreeDirectories(target);
     const manifest = BackupManifestSchema.parse({
       schemaVersion: 1,
       format: 'folioweave-local-backup-v1',
@@ -351,7 +379,6 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
   catch { throw new Error('Backup manifest is invalid or incomplete'); }
   if (manifest.fileCount !== manifest.files.length || manifest.totalBytes > maxBytes || manifest.fileCount > maxFiles) throw new Error('Backup exceeds configured limits or is incomplete');
   const rootEntries = (await readdir(backup)).sort();
-  if (rootEntries.join('\0') !== [BACKUP_MANIFEST, SOURCES, WORKSPACE].sort().join('\0')) throw new Error('Backup root is incomplete or contains unexpected files');
   const seen = new Set<string>();
   let measuredBytes = 0;
   for (const file of manifest.files) {
@@ -360,35 +387,74 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
     seen.add(file.path);
     measuredBytes += file.sizeBytes;
   }
-  if (!seen.has(WORKSPACE) || manifest.totalBytes !== measuredBytes || measuredBytes > maxBytes) throw new Error('Backup manifest is incomplete or has inconsistent size metadata');
-  const workspaceEntry = manifest.files.find(file => file.path === WORKSPACE);
-  const workspaceBytes = await readPrivateFile(join(backup, WORKSPACE), MAX_MANIFEST_BYTES, 'backup workspace manifest');
-  if (workspaceEntry?.sizeBytes !== workspaceBytes.length || workspaceEntry.sha256 !== digest(workspaceBytes)) throw new Error('Backup workspace manifest integrity check failed');
-  const workspace = parseWorkspace(workspaceBytes);
-  const expectedSourcePaths = new Set(workspace.files.map(file => `${SOURCES}/${file.fileId}.blob`));
-  const manifestSourcePaths = new Set(manifest.files.filter(file => file.path.startsWith(`${SOURCES}/`)).map(file => file.path));
-  if (expectedSourcePaths.size !== manifestSourcePaths.size || [...expectedSourcePaths].some(name => !manifestSourcePaths.has(name)) || manifest.files.length !== expectedSourcePaths.size + 1) {
-    throw new Error('Backup is incomplete or contains unexpected files');
+  const isSqliteBackup = seen.has(WORKSPACE_DB);
+  const isLegacyBackup = seen.has(WORKSPACE);
+  if ((isSqliteBackup === isLegacyBackup) || manifest.totalBytes !== measuredBytes || measuredBytes > maxBytes) {
+    throw new Error('Backup manifest is incomplete or has inconsistent size metadata');
   }
-  const backupSourceDir = join(backup, SOURCES);
-  await requirePrivateDirectory(backupSourceDir, 'backup source directory');
-  const directoryEntries = await readdir(backupSourceDir);
-  if (directoryEntries.length !== expectedSourcePaths.size || directoryEntries.some(name => !expectedSourcePaths.has(`${SOURCES}/${name}`))) throw new Error('Backup source directory is incomplete or contains unexpected files');
+
+  if (isSqliteBackup) {
+    const hasEmbeddedArtifacts = manifest.files.some(file => file.path.startsWith(`${EMBEDDED_ARTIFACTS}/`));
+    const expectedRoots = hasEmbeddedArtifacts
+      ? [BACKUP_MANIFEST, EMBEDDED_ARTIFACTS, WORKSPACE_DB].sort()
+      : [BACKUP_MANIFEST, WORKSPACE_DB].sort();
+    if (rootEntries.join('\0') !== expectedRoots.join('\0')) {
+      throw new Error('Backup root is incomplete or contains unexpected files');
+    }
+    if (hasEmbeddedArtifacts) {
+      const actualArtifactFiles: Array<{ path: string; bytes: Buffer; sha256: string }> = [];
+      await collectEmbeddedArtifactFiles(join(backup, EMBEDDED_ARTIFACTS), EMBEDDED_ARTIFACTS, actualArtifactFiles, maxBytes, maxFiles);
+      const manifestArtifactPaths = new Set(manifest.files.filter(file => file.path.startsWith(`${EMBEDDED_ARTIFACTS}/`)).map(file => file.path));
+      if (actualArtifactFiles.length !== manifestArtifactPaths.size || actualArtifactFiles.some(file => !manifestArtifactPaths.has(file.path))) {
+        throw new Error('Backup artifact directory is incomplete or contains unexpected files');
+      }
+    }
+  } else {
+    if (rootEntries.join('\0') !== [BACKUP_MANIFEST, SOURCES, WORKSPACE].sort().join('\0')) {
+      throw new Error('Backup root is incomplete or contains unexpected files');
+    }
+    const workspaceEntry = manifest.files.find(file => file.path === WORKSPACE);
+    const workspaceBytes = await readPrivateFile(join(backup, WORKSPACE), MAX_MANIFEST_BYTES, 'backup workspace manifest');
+    if (workspaceEntry?.sizeBytes !== workspaceBytes.length || workspaceEntry.sha256 !== digest(workspaceBytes)) {
+      throw new Error('Backup workspace manifest integrity check failed');
+    }
+    const workspace = parseWorkspace(workspaceBytes);
+    const expectedSourcePaths = new Set(workspace.files.map(file => `${SOURCES}/${file.fileId}.blob`));
+    const manifestSourcePaths = new Set(manifest.files.filter(file => file.path.startsWith(`${SOURCES}/`)).map(file => file.path));
+    if (expectedSourcePaths.size !== manifestSourcePaths.size || [...expectedSourcePaths].some(name => !manifestSourcePaths.has(name)) || manifest.files.length !== expectedSourcePaths.size + 1) {
+      throw new Error('Backup is incomplete or contains unexpected files');
+    }
+    const backupSourceDir = join(backup, SOURCES);
+    await requirePrivateDirectory(backupSourceDir, 'backup source directory');
+    const directoryEntries = await readdir(backupSourceDir);
+    if (directoryEntries.length !== expectedSourcePaths.size || directoryEntries.some(name => !expectedSourcePaths.has(`${SOURCES}/${name}`))) {
+      throw new Error('Backup source directory is incomplete or contains unexpected files');
+    }
+  }
 
   const staged = join(parent, `.${target.split(sep).at(-1)}.restore-${randomUUID()}`);
   await mkdir(staged, { mode: 0o700 });
   try {
-    await mkdir(join(staged, SOURCES), { mode: 0o700 });
+    if (!isSqliteBackup) {
+      await mkdir(join(staged, SOURCES), { mode: 0o700 });
+    }
     for (const item of manifest.files) {
-      const sourcePath = item.path === WORKSPACE ? join(backup, WORKSPACE) : join(backup, SOURCES, item.path.slice(SOURCES.length + 1));
+      const sourcePath = join(backup, ...item.path.split('/'));
       const bytes = await readPrivateFile(sourcePath, maxBytes, `backup payload ${item.path}`);
       if (bytes.length !== item.sizeBytes || digest(bytes) !== item.sha256) throw new Error(`Backup payload integrity check failed: ${item.path}`);
-      const destinationPath = item.path === WORKSPACE ? join(staged, WORKSPACE) : join(staged, SOURCES, item.path.slice(SOURCES.length + 1));
+      const destinationPath = join(staged, ...item.path.split('/'));
+      await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });
       await writePrivateFile(destinationPath, bytes);
     }
-    await syncDirectory(join(staged, SOURCES));
-    await syncDirectory(staged);
-    await new ProjectRepository(staged).ensureInitialized();
+    await syncTreeDirectories(staged);
+    const stagedRepo = new ProjectRepository(staged);
+    try {
+      await stagedRepo.ensureInitialized();
+      await stagedRepo.verifyAllSourceIntegrity();
+    } finally {
+      stagedRepo.close();
+    }
+    await syncTreeDirectories(staged);
     const finalParent = await realpath(parent);
     if (finalParent !== parent || await exists(target)) throw new Error('Restore destination changed or already exists');
     const reservation = await reserveNewDirectory(target);
@@ -437,6 +503,9 @@ export async function createApplicationBackup(dataRoot: string, destination: str
       const from = join(source, storeRoot);
       const to = join(payload, storeRoot);
       await requirePrivateDirectory(from, `${storeRoot} store`);
+      if (storeRoot === 'projects-v1') {
+        await checkpointProjectSqlite(from);
+      }
       await collectApplicationStore(from, to, storeRoot, files, maxBytes, maxFiles);
     }
     if (files.length === 0) throw new Error('Application backup has no durable payload');
@@ -566,6 +635,16 @@ async function collectApplicationStore(source: string, destination: string, stor
     await writePrivateFile(destinationPath, bytes);
   };
   for (const name of (await readdir(source)).sort()) {
+    if (storeRoot === 'projects-v1' && (name === `${WORKSPACE_DB}-wal` || name === `${WORKSPACE_DB}-shm`)) {
+      const sidecarStat = await lstat(join(source, name));
+      if (!sidecarStat.isFile() || sidecarStat.isSymbolicLink()) {
+        throw new Error(`Unsafe ${storeRoot} SQLite sidecar: ${name}`);
+      }
+      if (name === `${WORKSPACE_DB}-wal` && sidecarStat.size > 0) {
+        throw new Error('Workspace SQLite WAL has uncheckpointed frames; close active writers before backup');
+      }
+      continue;
+    }
     validateApplicationPath(`${storeRoot}/${name}`);
     await visit(join(source, name), name);
   }
@@ -592,15 +671,6 @@ async function enumerateApplicationPayload(payload: string, maxBytes: number, ma
 
 async function normalizeAndValidateApplicationPayload(payload: string): Promise<void> {
   for (const root of APP_STORE_ROOTS) await requirePrivateDirectory(join(payload, root), `restored ${root} store`);
-  const projectRoot = join(payload, 'projects-v1');
-  const workspaceBytes = await readPrivateFile(join(projectRoot, WORKSPACE), MAX_MANIFEST_BYTES, 'workspace manifest');
-  const workspace = parseWorkspace(workspaceBytes);
-  const expectedProjectFiles = new Set(workspace.files.map(file => `${file.fileId}.blob`));
-  const projectBlobs = await readdir(join(projectRoot, SOURCES));
-  if (projectBlobs.length !== expectedProjectFiles.size || projectBlobs.some(name => !expectedProjectFiles.has(name))) throw new Error('Project backup is incomplete or contains untracked source bytes');
-  const repository = new ProjectRepository(projectRoot);
-  await repository.ensureInitialized();
-  const projectIds = new Set(repository.listProjects().map(project => project.projectId));
 
   const artifactRoot = join(payload, 'artifacts-v1');
   const artifactManifestPath = join(artifactRoot, 'artifact-manifest-v1.json');
@@ -622,6 +692,39 @@ async function normalizeAndValidateApplicationPayload(payload: string): Promise<
   const artifacts = await artifactStore.list();
   const audit = await artifactStore.audit();
   if (audit.missingArtifactIds.length || audit.corruptArtifactIds.length || audit.orphanFileIds.length) throw new Error('Artifact backup failed integrity or orphan checks');
+
+  const projectRoot = join(payload, 'projects-v1');
+  const hasSqlite = await exists(join(projectRoot, WORKSPACE_DB));
+  if (hasSqlite) {
+    await checkpointProjectSqlite(projectRoot);
+    const embeddedArtifactsRoot = join(projectRoot, EMBEDDED_ARTIFACTS);
+    if (await exists(embeddedArtifactsRoot)) {
+      const embeddedStore = new LocalArtifactStore(embeddedArtifactsRoot);
+      await embeddedStore.load();
+      const embeddedAudit = await embeddedStore.audit();
+      if (embeddedAudit.missingArtifactIds.length || embeddedAudit.corruptArtifactIds.length || embeddedAudit.orphanFileIds.length) {
+        throw new Error('Project backup artifact store failed integrity or orphan checks');
+      }
+    }
+  } else {
+    const workspaceBytes = await readPrivateFile(join(projectRoot, WORKSPACE), MAX_MANIFEST_BYTES, 'workspace manifest');
+    const workspace = parseWorkspace(workspaceBytes);
+    const expectedProjectFiles = new Set(workspace.files.map(file => `${file.fileId}.blob`));
+    const projectBlobs = await readdir(join(projectRoot, SOURCES));
+    if (projectBlobs.length !== expectedProjectFiles.size || projectBlobs.some(name => !expectedProjectFiles.has(name))) {
+      throw new Error('Project backup is incomplete or contains untracked source bytes');
+    }
+  }
+  const repository = new ProjectRepository(projectRoot, { artifactStore });
+  let projectIds: Set<string>;
+  try {
+    await repository.ensureInitialized();
+    await repository.verifyAllSourceIntegrity();
+    projectIds = new Set(repository.listProjects().map(project => project.projectId));
+  } finally {
+    repository.close();
+  }
+
   const sourceArtifacts = new Map(artifacts.filter(item => item.kind === 'source').map(item => [item.artifactId, item]));
   for (const artifact of artifacts) {
     if (!projectIds.has(artifact.projectId)) throw new Error(`Artifact backup has a project reference outside the workspace: ${artifact.artifactId}`);
@@ -691,8 +794,10 @@ function validateApplicationFilePath(value: string): void {
   if (typeof value !== 'string' || value.includes('\\') || value.includes('\0') || value.startsWith('/') || value.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('Application backup contains an unsafe path');
   const [store, ...parts] = value.split('/');
   if (store === 'projects-v1') {
-    if (parts.length === 1 && parts[0] === WORKSPACE) return;
+    if (parts.length === 1 && (parts[0] === WORKSPACE || parts[0] === WORKSPACE_DB)) return;
     if (parts.length === 2 && parts[0] === SOURCES && SOURCE_ID.test(parts[1]!.slice(0, -5)) && parts[1]!.endsWith('.blob')) return;
+    if (parts.length === 2 && parts[0] === EMBEDDED_ARTIFACTS && parts[1] === 'artifact-manifest-v1.json') return;
+    if (parts.length === 4 && parts[0] === EMBEDDED_ARTIFACTS && parts[1] === 'objects' && ['source', 'derivative', 'report'].includes(parts[2]!) && /^art_[a-f0-9-]{36}\.blob$/.test(parts[3]!)) return;
   }
   if (store === 'artifacts-v1') {
     if (parts.length === 1 && parts[0] === 'artifact-manifest-v1.json') return;
@@ -709,7 +814,9 @@ function validateApplicationPath(value: string): void {
   if (typeof value !== 'string' || value.includes('\\') || value.includes('\0') || value.startsWith('/') || value.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('Application backup contains an unsafe path');
   const [store, ...parts] = value.split('/');
   if (APP_STORE_ROOTS.includes(store as typeof APP_STORE_ROOTS[number]) && parts.length === 0) return;
-  if (store === 'projects-v1' && parts.length === 1 && parts[0] === SOURCES) return;
+  if (store === 'projects-v1' && parts.length === 1 && (parts[0] === SOURCES || parts[0] === EMBEDDED_ARTIFACTS)) return;
+  if (store === 'projects-v1' && parts.length === 2 && parts[0] === EMBEDDED_ARTIFACTS && parts[1] === 'objects') return;
+  if (store === 'projects-v1' && parts.length === 3 && parts[0] === EMBEDDED_ARTIFACTS && parts[1] === 'objects' && ['source', 'derivative', 'report'].includes(parts[2]!)) return;
   if (store === 'artifacts-v1' && parts.length === 1 && parts[0] === 'objects') return;
   if (store === 'artifacts-v1' && parts.length === 2 && parts[0] === 'objects' && ['source', 'derivative', 'report'].includes(parts[1]!)) return;
   validateApplicationFilePath(value);
@@ -729,10 +836,62 @@ function parseWorkspace(bytes: Buffer): { files: Array<{ fileId: string; sizeByt
 }
 
 function validateBackupPath(value: string): void {
-  if (value === WORKSPACE) return;
-  if (!value.startsWith(`${SOURCES}/`) || value.includes('\\') || value.includes('\0') || value.split('/').some(part => !part || part === '.' || part === '..') || !SOURCE_ID.test(value.slice(SOURCES.length + 1, -5)) || !value.endsWith('.blob')) {
+  if (value === WORKSPACE || value === WORKSPACE_DB) return;
+  if (typeof value !== 'string' || value.includes('\\') || value.includes('\0') || value.startsWith('/') || value.split('/').some(part => !part || part === '.' || part === '..')) {
     throw new Error('Backup manifest contains an unsafe path');
   }
+  const parts = value.split('/');
+  if (parts.length === 2 && parts[0] === SOURCES && SOURCE_ID.test(parts[1]!.slice(0, -5)) && parts[1]!.endsWith('.blob')) return;
+  if (parts.length === 2 && parts[0] === EMBEDDED_ARTIFACTS && parts[1] === 'artifact-manifest-v1.json') return;
+  if (parts.length === 4 && parts[0] === EMBEDDED_ARTIFACTS && parts[1] === 'objects' && ['source', 'derivative', 'report'].includes(parts[2]!) && /^art_[a-f0-9-]{36}\.blob$/.test(parts[3]!)) return;
+  throw new Error('Backup manifest contains an unsafe path');
+}
+
+async function checkpointProjectSqlite(projectRoot: string): Promise<void> {
+  const dbPath = join(projectRoot, WORKSPACE_DB);
+  if (!(await exists(dbPath))) return;
+  const stat = await lstat(dbPath);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0 || !ownedByCurrentUser(stat.uid)) {
+    throw new Error('Unsafe workspace database for backup');
+  }
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA wal_checkpoint(TRUNCATE);');
+  } finally {
+    db.close();
+  }
+  await chmod(dbPath, 0o600);
+}
+
+async function collectEmbeddedArtifactFiles(
+  artifactRoot: string,
+  prefix: string,
+  output: Array<{ path: string; bytes: Buffer; sha256: string }>,
+  maxBytes: number,
+  maxFiles: number,
+): Promise<void> {
+  const visit = async (current: string, relativePath: string): Promise<void> => {
+    const metadata = await lstat(current);
+    if (metadata.isSymbolicLink() || !ownedByCurrentUser(metadata.uid) || (metadata.mode & 0o077) !== 0) {
+      throw new Error(`Unsafe ${prefix} backup path`);
+    }
+    if (metadata.isDirectory()) {
+      for (const name of (await readdir(current)).sort()) {
+        await visit(join(current, name), `${relativePath}/${name}`);
+      }
+      return;
+    }
+    if (!metadata.isFile() || metadata.nlink !== 1) {
+      throw new Error(`Backup payload must be a single-link regular file: ${relativePath}`);
+    }
+    validateBackupPath(relativePath);
+    const bytes = await readPrivateFile(current, maxBytes, relativePath);
+    output.push({ path: relativePath, bytes, sha256: digest(bytes) });
+    if (output.length > maxFiles || output.reduce((sum, item) => sum + item.bytes.length, 0) > maxBytes) {
+      throw new Error('Backup exceeds configured file or byte limit');
+    }
+  };
+  await visit(artifactRoot, prefix);
 }
 
 function checkedLimit(value: number, ceiling: number, label: string): number {

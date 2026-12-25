@@ -23,29 +23,33 @@ test('local backup restores validated workspace and exact source bytes with priv
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic issue', publicationTitle: 'Test Journal' });
   const input = await repository.ingestBuffer(project.projectId, 'article.docx', source, false);
+  const artifactId = repository.getFileArtifactId(input.file.fileId)!;
+  repository.close();
 
   const result = await createLocalBackup(sourceRoot, backupPath);
-  assert.equal(result.fileCount, 7);
-  const workspaceBytes = await readFile(path.join(sourceRoot, 'workspace-v1.json'));
-  const sourceEntries = await readdir(path.join(sourceRoot, 'source-bytes'));
-  const sourceSizes = await Promise.all(sourceEntries.map(async name => (await readFile(path.join(sourceRoot, 'source-bytes', name))).length));
-  assert.equal(result.totalBytes, workspaceBytes.length + sourceSizes.reduce((sum, size) => sum + size, 0));
+  assert.equal(result.fileCount, 8);
+  const workspaceBytes = await readFile(path.join(sourceRoot, 'workspace-v1.sqlite'));
+  const artifactManifestBytes = await readFile(path.join(sourceRoot, 'artifacts-v1', 'artifact-manifest-v1.json'));
+  const sourceEntries = await readdir(path.join(sourceRoot, 'artifacts-v1', 'objects', 'source'));
+  const sourceSizes = await Promise.all(sourceEntries.map(async name => (await readFile(path.join(sourceRoot, 'artifacts-v1', 'objects', 'source', name))).length));
+  assert.equal(result.totalBytes, workspaceBytes.length + artifactManifestBytes.length + sourceSizes.reduce((sum, size) => sum + size, 0));
   assert.equal((await lstat(backupPath)).mode & 0o777, 0o700);
   assert.equal((await lstat(path.join(backupPath, 'backup-manifest-v1.json'))).mode & 0o777, 0o600);
-  assert.equal((await lstat(path.join(backupPath, 'source-bytes'))).mode & 0o777, 0o700);
-  assert.equal((await lstat(path.join(backupPath, 'source-bytes', `${input.file.fileId}.blob`))).mode & 0o777, 0o600);
+  assert.equal((await lstat(path.join(backupPath, 'artifacts-v1'))).mode & 0o777, 0o700);
+  assert.equal((await lstat(path.join(backupPath, 'artifacts-v1', 'objects', 'source', `${artifactId}.blob`))).mode & 0o777, 0o600);
 
   const restored = await restoreLocalBackup(backupPath, restoreRoot);
-  assert.equal(restored.fileCount, 7);
+  assert.equal(restored.fileCount, 8);
   const reopened = new ProjectRepository(restoreRoot);
   await reopened.ensureInitialized();
   assert.equal((await lstat(restoreRoot)).mode & 0o777, 0o700);
-  assert.equal((await lstat(path.join(restoreRoot, 'source-bytes'))).mode & 0o777, 0o700);
-  assert.equal((await lstat(path.join(restoreRoot, 'workspace-v1.json'))).mode & 0o777, 0o600);
-  assert.equal((await lstat(path.join(restoreRoot, 'source-bytes', `${input.file.fileId}.blob`))).mode & 0o777, 0o600);
+  assert.equal((await lstat(path.join(restoreRoot, 'artifacts-v1'))).mode & 0o777, 0o700);
+  assert.equal((await lstat(path.join(restoreRoot, 'workspace-v1.sqlite'))).mode & 0o777, 0o600);
+  assert.equal((await lstat(path.join(restoreRoot, 'artifacts-v1', 'objects', 'source', `${artifactId}.blob`))).mode & 0o777, 0o600);
   assert.deepEqual(reopened.getFileBuffer(input.file.fileId), source);
   assert.equal(reopened.getFile(input.file.fileId)?.sha256, crypto.createHash('sha256').update(source).digest('hex'));
   assert.equal(reopened.getWorkspaceSnapshot(project.projectId)?.project.name, 'Synthetic issue');
+  reopened.close();
 });
 
 test('backup refuses to overwrite an existing destination and restore refuses nonempty destinations', async (t) => {
@@ -86,14 +90,16 @@ test('restore rejects incomplete and corrupt backups before publishing a destina
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic', publicationTitle: 'Journal' });
   const input = await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  const artifactId = repository.getFileArtifactId(input.file.fileId)!;
+  repository.close();
   await createLocalBackup(sourceRoot, backupPath);
-  await rm(path.join(backupPath, 'source-bytes', `${input.file.fileId}.blob`));
+  await rm(path.join(backupPath, 'artifacts-v1', 'objects', 'source', `${artifactId}.blob`));
   await assert.rejects(restoreLocalBackup(backupPath, missingRestore), /missing|incomplete|integrity/i);
   await assert.rejects(lstat(missingRestore));
 
   await createLocalBackup(sourceRoot, path.join(root, 'backup-good'));
   const goodBackup = path.join(root, 'backup-good');
-  await writeFile(path.join(goodBackup, 'source-bytes', `${input.file.fileId}.blob`), 'tampered');
+  await writeFile(path.join(goodBackup, 'artifacts-v1', 'objects', 'source', `${artifactId}.blob`), 'tampered');
   await assert.rejects(restoreLocalBackup(goodBackup, corruptRestore), /digest|integrity|hash/i);
   await assert.rejects(lstat(corruptRestore));
 });
@@ -103,14 +109,15 @@ test('restore refuses symlinked backup payloads and symlinked destination roots'
   t.after(async () => rm(root, { recursive: true, force: true }));
   const repository = new ProjectRepository(path.join(root, 'source'));
   await repository.ensureInitialized();
+  repository.close();
   const backupPath = path.join(root, 'backup');
   await createLocalBackup(path.join(root, 'source'), backupPath);
   const outside = path.join(root, 'outside');
   await mkdir(outside);
-  const payload = path.join(backupPath, 'workspace-v1.json');
+  const payload = path.join(backupPath, 'workspace-v1.sqlite');
   const saved = await readFile(payload);
   await rm(payload);
-  await symlink(path.join(outside, 'workspace-v1.json'), payload);
+  await symlink(path.join(outside, 'workspace-v1.sqlite'), payload);
   await assert.rejects(restoreLocalBackup(backupPath, path.join(root, 'symlink-payload-restore')), /symlink|unsafe/i);
   await rm(payload);
   await writeFile(payload, saved, { mode: 0o600 });

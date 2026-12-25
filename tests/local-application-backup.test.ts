@@ -168,7 +168,7 @@ test('application backup includes durable content and restores uncertain jobs on
   await assert.rejects(lstat(path.join(target, 'native-materializations')));
   assert.equal((await lstat(target)).mode & 0o777, 0o700);
   assert.equal((await lstat(path.join(target, 'application-restore-state-v1.json'))).mode & 0o777, 0o600);
-  const restoredWorkspaceMode = await lstat(path.join(target, 'projects-v1', 'workspace-v1.json'));
+  const restoredWorkspaceMode = await lstat(path.join(target, 'projects-v1', 'workspace-v1.sqlite'));
   assert.equal(restoredWorkspaceMode.mode & 0o777, 0o600);
   await assert.rejects(restoreApplicationBackup(bundle, target), /exist/i);
 });
@@ -205,7 +205,7 @@ test('application restore rejects corruption, incomplete manifests, traversal an
   await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
   await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
   await createApplicationBackup(dataRoot, bundle);
-  const payloadFile = path.join(bundle, 'payload', 'projects-v1', 'workspace-v1.json');
+  const payloadFile = path.join(bundle, 'payload', 'projects-v1', 'workspace-v1.sqlite');
   const original = await readFile(payloadFile);
   const manifestPath = path.join(bundle, 'application-backup-manifest-v1.json');
   const originalManifest = await readFile(manifestPath);

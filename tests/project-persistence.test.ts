@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, readFile, writeFile, readdir } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -54,10 +55,10 @@ test('persisted section constraints and article section identities survive manif
   } as typeof plan;
   first.saveIssuePlan(withSections);
 
-  const manifest = JSON.parse(await readFile(path.join(root, 'workspace-v1.json'), 'utf8')) as {
-    issuePlans: Array<[string, { sectionConstraints?: unknown[]; articles: Array<{ sectionId?: string }> }]>;
-  };
-  const stored = manifest.issuePlans.find(([id]) => id === plan.planId)?.[1];
+  const db = new DatabaseSync(path.join(root, 'workspace-v1.sqlite'));
+  const row = db.prepare('SELECT plan_json FROM issue_plans WHERE plan_id = ?').get(plan.planId) as { plan_json: string } | undefined;
+  db.close();
+  const stored = row ? (JSON.parse(row.plan_json) as { sectionConstraints?: unknown[]; articles: Array<{ sectionId?: string }> }) : undefined;
   assert.equal(stored?.sectionConstraints?.length, 2);
   assert.equal(stored?.articles[0]?.sectionId, 'section-architecture');
 
@@ -77,24 +78,29 @@ test('repository refuses a persisted source whose bytes no longer match its reco
   const project = first.createProject({ name: 'Integrity', publicationTitle: 'Journal' });
   const bytes = await buildSyntheticDocxBuffer('simple-article');
   const result = await first.ingestBuffer(project.projectId, 'story.docx', bytes, false);
-  const { writeFile } = await import('node:fs/promises');
-  await writeFile(path.join(root, 'source-bytes', `${result.file.fileId}.blob`), Buffer.from('tampered'));
+  const artifactId = first.getFileArtifactId(result.file.fileId)!;
+  first.close();
+  await writeFile(path.join(root, 'artifacts-v1', 'objects', 'source', `${artifactId}.blob`), Buffer.from('tampered'));
   const reopened = new ProjectRepository(root);
-  await assert.rejects(reopened.ensureInitialized(), /integrity check failed/i);
+  await reopened.ensureInitialized();
+  assert.throws(() => reopened.getFileBuffer(result.file.fileId), /integrity check failed/i);
+  await assert.rejects(reopened.verifyAllSourceIntegrity(), /integrity check failed/i);
+  reopened.close();
 });
 
-test('repository refuses traversal identities in its persisted manifest before opening source paths', async (t) => {
+test('repository refuses traversal identities in its persisted database before opening source paths', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-path-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
   const first = new ProjectRepository(root);
   await first.ensureInitialized();
   const project = first.createProject({ name: 'Path validation', publicationTitle: 'Journal' });
   const bytes = await buildSyntheticDocxBuffer('simple-article');
-  await first.ingestBuffer(project.projectId, 'article.docx', bytes, false);
-  const manifestPath = path.join(root, 'workspace-v1.json');
-  const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as { files: Array<{ fileId: string }> };
-  manifest.files[0]!.fileId = '../../outside';
-  await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+  const ingested = await first.ingestBuffer(project.projectId, 'article.docx', bytes, false);
+  first.close();
+  const db = new DatabaseSync(path.join(root, 'workspace-v1.sqlite'));
+  db.exec('PRAGMA foreign_keys = OFF;');
+  db.prepare('UPDATE files SET file_id = ? WHERE file_id = ?').run('../../outside', ingested.file.fileId);
+  db.close();
   const reopened = new ProjectRepository(root);
   await assert.rejects(reopened.ensureInitialized(), /file identity|source file/i);
   await assert.rejects(readFile(path.join(root, 'outside.blob')));
@@ -109,9 +115,10 @@ test('repository preserves the explicit unsupported native INDD status and refus
   const indd = await repository.ingestBuffer(project.projectId, 'layout.indd', Buffer.from('binary'), false);
   assert.equal(indd.file.status, 'unsupported');
   assert.match(indd.file.statusMessage ?? '', /\.idml/);
-  const blobCountBeforeInvalidPdf = (await readdir(path.join(root, 'source-bytes'))).length;
+  const sourceBlobsDir = path.join(root, 'artifacts-v1', 'objects', 'source');
+  const blobCountBeforeInvalidPdf = (await readdir(sourceBlobsDir)).length;
   await assert.rejects(repository.ingestBuffer(project.projectId, 'bad.pdf', Buffer.from('not pdf'), false), /PDF/);
-  assert.equal((await readdir(path.join(root, 'source-bytes'))).length, blobCountBeforeInvalidPdf);
+  assert.equal((await readdir(sourceBlobsDir)).length, blobCountBeforeInvalidPdf);
 });
 
 test('repository does not allow one project to overwrite another project issue plan', async (t) => {

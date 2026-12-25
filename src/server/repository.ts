@@ -1,7 +1,24 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { constants as fsConstants, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, lstatSync, fstatSync, fsyncSync, chmodSync, existsSync, unlinkSync } from 'node:fs';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import {
+  constants as fsConstants,
+  chmodSync,
+  closeSync,
+  existsSync,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  readSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+} from 'node:fs';
 import {
   DesignProfile,
   DesignProfileSchema,
@@ -12,6 +29,7 @@ import {
   IssueCompositionRecordV2Schema,
   LegacyIssueCompositionRecordSchema,
   LayoutArchetype,
+  NativeArtifactMetadata,
   ProjectRecord,
   ProjectRecordSchema,
   SCHEMA_VERSION,
@@ -32,6 +50,7 @@ import {
   getSampleArchetypes,
   getSampleDesignProfile,
 } from '../../packages/fixtures/src/index.ts';
+import { LocalArtifactStore } from './artifact-store.ts';
 
 export interface ProjectWorkspaceSnapshot {
   project: ProjectRecord;
@@ -49,7 +68,7 @@ export function sanitizeFilename(rawName: string): string {
   return base.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
 }
 
-interface PersistedWorkspace {
+interface LegacyPersistedWorkspace {
   schemaVersion: 1;
   projects: ProjectRecord[];
   files: UploadedFileRecord[];
@@ -60,36 +79,220 @@ interface PersistedWorkspace {
   issueCompositions: Array<[string, IssueCompositionRecord]>;
 }
 
+export type RepositoryFaultStage = 'manifest-write' | 'manifest-rename' | 'manifest-directory-fsync';
+
+export interface ProjectRepositoryOptions {
+  fault?: (stage: RepositoryFaultStage) => void;
+  artifactStore?: LocalArtifactStore;
+}
+
+export const WORKSPACE_DB_FILENAME = 'workspace-v1.sqlite';
+const LEGACY_MANIFEST_FILENAME = 'workspace-v1.json';
+const LEGACY_SOURCES_DIR = 'source-bytes';
 const SOURCE_FILE_ID = /^file-[a-f0-9]{8}$/;
+const SAFE_ARTIFACT_ID = /^art_[a-f0-9-]{36}$/;
+const SHA256_HEX = /^[a-f0-9]{64}$/;
 const MAX_WORKSPACE_MANIFEST_BYTES = 64 * 1024 * 1024;
+const WORKSPACE_SCHEMA_VERSION = '1';
+
+const WORKSPACE_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS projects (
+  project_id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  record_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS files (
+  file_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  artifact_id TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  record_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_files_project_id ON files(project_id);
+CREATE TABLE IF NOT EXISTS idml_reports (
+  file_id TEXT PRIMARY KEY REFERENCES files(file_id),
+  sha256 TEXT NOT NULL,
+  report_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS articles (
+  article_id TEXT PRIMARY KEY,
+  source_file_id TEXT NOT NULL REFERENCES files(file_id),
+  source_sha256 TEXT NOT NULL,
+  article_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_articles_source_file_id ON articles(source_file_id);
+CREATE TABLE IF NOT EXISTS issue_plans (
+  plan_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  version INTEGER NOT NULL,
+  plan_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_issue_plans_project_id ON issue_plans(project_id);
+CREATE TABLE IF NOT EXISTS design_profiles (
+  project_id TEXT PRIMARY KEY REFERENCES projects(project_id),
+  profile_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS issue_compositions (
+  composition_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  job_id TEXT NOT NULL UNIQUE,
+  request_digest TEXT NOT NULL,
+  record_json TEXT NOT NULL,
+  UNIQUE(project_id, request_digest)
+);
+CREATE INDEX IF NOT EXISTS idx_issue_compositions_project_id ON issue_compositions(project_id);
+`;
+
+interface PreparedStatements {
+  listProjects: StatementSync;
+  getProject: StatementSync;
+  insertProject: StatementSync;
+  listFilesByProject: StatementSync;
+  getFile: StatementSync;
+  countFilesByProject: StatementSync;
+  insertFile: StatementSync;
+  getIdmlReport: StatementSync;
+  listIdmlReportsByProject: StatementSync;
+  insertIdmlReport: StatementSync;
+  getArticle: StatementSync;
+  getArticleByFileId: StatementSync;
+  listArticlesByProject: StatementSync;
+  insertArticle: StatementSync;
+  getIssuePlan: StatementSync;
+  listIssuePlansByProject: StatementSync;
+  countIssuePlansByProject: StatementSync;
+  upsertIssuePlan: StatementSync;
+  getDesignProfile: StatementSync;
+  upsertDesignProfile: StatementSync;
+  getIssueComposition: StatementSync;
+  listIssueCompositionsByProject: StatementSync;
+  findCompositionByRequestDigest: StatementSync;
+  findCompositionByJobId: StatementSync;
+  upsertIssueComposition: StatementSync;
+  listAllFiles: StatementSync;
+}
+
+type DbRow = Record<string, string | number | null>;
+
+function ensurePrivateMode(filePath: string): void {
+  try {
+    const stat = lstatSync(filePath);
+    if (stat.isFile() && !stat.isSymbolicLink() && (stat.mode & 0o077) !== 0) {
+      chmodSync(filePath, 0o600);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+function validatePrivateDatabaseFile(dbPath: string): void {
+  const stat = lstatSync(dbPath);
+  if (
+    !stat.isFile() ||
+    stat.isSymbolicLink() ||
+    stat.nlink !== 1 ||
+    (stat.mode & 0o077) !== 0 ||
+    (typeof process.getuid === 'function' && stat.uid !== process.getuid())
+  ) {
+    throw new Error('Unsafe persisted project database');
+  }
+}
+
+function fsyncDirectorySync(dirPath: string): void {
+  const dirFd = openSync(dirPath, fsConstants.O_RDONLY);
+  try {
+    fsyncSync(dirFd);
+  } finally {
+    closeSync(dirFd);
+  }
+}
+
+function sniffPdfHeaderFromFile(filePath: string): boolean {
+  const stat = lstatSync(filePath);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0) {
+    throw new Error('Unsafe source upload file');
+  }
+  const fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    const header = Buffer.alloc(5);
+    const bytesRead = readSync(fd, header, 0, 5, 0);
+    return bytesRead === 5 && header.toString('ascii') === '%PDF-';
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readPrivateSourceFileSync(filePath: string): Buffer {
+  const before = lstatSync(filePath);
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
+    throw new Error('Unsafe source upload file');
+  }
+  const fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    const after = fstatSync(fd);
+    if (!after.isFile() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino) {
+      throw new Error('Source upload file changed during read');
+    }
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 export class ProjectRepository {
-  private projects = new Map<string, ProjectRecord>();
-  private files = new Map<string, UploadedFileRecord>();
-  private fileBuffers = new Map<string, Buffer>();
-  private idmlReports = new Map<string, IdmlInspectionReport>();
-  private articles = new Map<string, StructuredArticle>();
-  private issuePlans = new Map<string, VersionedIssuePlan>();
-  private designProfiles = new Map<string, DesignProfile>();
-  private issueCompositions = new Map<string, IssueCompositionRecord>();
-  private committedWorkspace: PersistedWorkspace | null = null;
-  private committedFileBuffers = new Map<string, Buffer>();
+  private db: DatabaseSync | null = null;
+  private stmts: PreparedStatements | null = null;
+  private primaryArtifactStore: LocalArtifactStore | null = null;
+  private fallbackArtifactStore: LocalArtifactStore | null = null;
   private persistenceUncertain = false;
+  private uncertainHiddenProjectIds = new Set<string>();
+  private uncertainCompositionOverrides = new Map<string, IssueCompositionRecord | undefined>();
   private initialized = false;
   private initializing = false;
   private initializationPromise: Promise<void> | null = null;
   private dataRoot: string;
+  private readonly fault?: (stage: RepositoryFaultStage) => void;
 
   constructor(
     dataRoot = path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1'),
-    private readonly fault?: (stage: 'manifest-write' | 'manifest-rename' | 'manifest-directory-fsync') => void,
+    faultOrOptions?: ((stage: RepositoryFaultStage) => void) | ProjectRepositoryOptions,
   ) {
     if (!path.isAbsolute(dataRoot)) throw new Error('Project data root must be absolute');
     this.dataRoot = path.resolve(dataRoot);
+    if (typeof faultOrOptions === 'function') {
+      this.fault = faultOrOptions;
+    } else if (faultOrOptions) {
+      this.fault = faultOrOptions.fault;
+      if (faultOrOptions.artifactStore) {
+        this.primaryArtifactStore = faultOrOptions.artifactStore;
+      }
+    }
   }
 
   get isInitialized(): boolean {
     return this.initialized;
+  }
+
+  getDataRoot(): string {
+    return this.dataRoot;
+  }
+
+  getDatabasePath(): string {
+    return path.join(this.dataRoot, WORKSPACE_DB_FILENAME);
+  }
+
+  attachArtifactStore(store: LocalArtifactStore): void {
+    if (this.primaryArtifactStore === store) return;
+    if (this.initialized && this.primaryArtifactStore && !this.fallbackArtifactStore) {
+      this.fallbackArtifactStore = this.primaryArtifactStore;
+    }
+    this.primaryArtifactStore = store;
   }
 
   configureDataRoot(root: string): void {
@@ -107,106 +310,476 @@ export class ProjectRepository {
     this.initializing = true;
     this.initializationPromise = this.initializeWorkspace().finally(() => {
       this.initializing = false;
+      if (!this.initialized) {
+        this.initializationPromise = null;
+      }
     });
     return this.initializationPromise;
+  }
+
+  checkpoint(): void {
+    if (!this.db) return;
+    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    const dbPath = this.getDatabasePath();
+    ensurePrivateMode(dbPath);
+    ensurePrivateMode(`${dbPath}-wal`);
+    ensurePrivateMode(`${dbPath}-shm`);
+  }
+
+  close(): void {
+    if (!this.db) return;
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // Best-effort checkpoint during close.
+    }
+    this.db.close();
+    this.db = null;
+    this.stmts = null;
+    this.initialized = false;
+    this.initializationPromise = null;
+  }
+
+  private async ensureArtifactStoreLoaded(): Promise<LocalArtifactStore> {
+    if (!this.primaryArtifactStore) {
+      this.primaryArtifactStore = new LocalArtifactStore(path.join(this.dataRoot, 'artifacts-v1'));
+    }
+    if (!this.primaryArtifactStore.isLoaded) {
+      await this.primaryArtifactStore.load();
+    }
+    if (this.fallbackArtifactStore && !this.fallbackArtifactStore.isLoaded) {
+      await this.fallbackArtifactStore.load();
+    }
+    return this.primaryArtifactStore;
+  }
+
+  private async ensureExistingArtifactStoreIfPresent(): Promise<void> {
+    if (this.primaryArtifactStore && !this.primaryArtifactStore.isLoaded) {
+      await this.primaryArtifactStore.load();
+    }
+    const embeddedRoot = path.join(this.dataRoot, 'artifacts-v1');
+    if (existsSync(embeddedRoot)) {
+      if (!this.primaryArtifactStore) {
+        this.primaryArtifactStore = new LocalArtifactStore(embeddedRoot);
+        await this.primaryArtifactStore.load();
+      } else if (this.primaryArtifactStore.getRoot() !== embeddedRoot && !this.fallbackArtifactStore) {
+        this.fallbackArtifactStore = new LocalArtifactStore(embeddedRoot);
+        await this.fallbackArtifactStore.load();
+      }
+    }
+  }
+
+  private resolveArtifactStoreForId(artifactId: string): LocalArtifactStore | null {
+    if (this.primaryArtifactStore?.isLoaded && this.primaryArtifactStore.getSync(artifactId)) {
+      return this.primaryArtifactStore;
+    }
+    if (this.fallbackArtifactStore?.isLoaded && this.fallbackArtifactStore.getSync(artifactId)) {
+      return this.fallbackArtifactStore;
+    }
+    return this.primaryArtifactStore ?? this.fallbackArtifactStore;
   }
 
   private async initializeWorkspace(): Promise<void> {
     if (this.initialized) return;
     mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
     const rootStat = lstatSync(this.dataRoot);
-    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+      throw new Error('Unsafe project persistence root');
+    }
     if ((rootStat.mode & 0o077) !== 0) chmodSync(this.dataRoot, 0o700);
-    const blobsDir = path.join(this.dataRoot, 'source-bytes');
-    mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
-    const blobStat = lstatSync(blobsDir);
-    if (!blobStat.isDirectory() || blobStat.isSymbolicLink()) throw new Error('Unsafe project source storage directory');
-    if ((blobStat.mode & 0o077) !== 0) chmodSync(blobsDir, 0o700);
-    const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
+
+    const dbPath = this.getDatabasePath();
+    const legacyManifestPath = path.join(this.dataRoot, LEGACY_MANIFEST_FILENAME);
+
+    let dbExists = false;
     try {
-      const manifestStat = lstatSync(manifestPath);
-      if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1 || (manifestStat.mode & 0o077) !== 0) {
-        throw new Error('Unsafe persisted project manifest');
-      }
-      if (manifestStat.size > MAX_WORKSPACE_MANIFEST_BYTES) throw new Error('Persisted project manifest exceeds the supported size limit');
-      const manifestFd = openSync(manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-      let manifestBytes: string;
-      try { manifestBytes = readFileSync(manifestFd, 'utf8'); } finally { closeSync(manifestFd); }
-      const raw = JSON.parse(manifestBytes) as Partial<PersistedWorkspace>;
-      if (raw.schemaVersion !== 1 || !Array.isArray(raw.projects) || !Array.isArray(raw.files) ||
-          !Array.isArray(raw.idmlReports) || !Array.isArray(raw.articles) || !Array.isArray(raw.issuePlans) || !Array.isArray(raw.designProfiles)) {
-        throw new Error('Invalid project workspace manifest');
-      }
-      const parsed: PersistedWorkspace = {
-        schemaVersion: 1,
-        projects: raw.projects.map((value) => ProjectRecordSchema.parse(value)),
-        files: raw.files.map((value) => UploadedFileRecordSchema.parse(value)),
-        idmlReports: raw.idmlReports.map(([id, value]) => [id, IdmlInspectionReportSchema.parse(value)]),
-        articles: raw.articles.map(([id, value]) => [id, StructuredArticleSchema.parse(value)]),
-        issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
-        designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
-        issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
-      };
-      const projectIds = new Set(parsed.projects.map((project) => project.projectId));
-      const filesById = new Map<string, UploadedFileRecord>();
-      if (projectIds.size !== parsed.projects.length) throw new Error('Persisted project manifest contains duplicate project IDs');
-      for (const project of parsed.projects) this.projects.set(project.projectId, project);
-      for (const file of parsed.files) {
-        if (!SOURCE_FILE_ID.test(file.fileId) || !projectIds.has(file.projectId) || filesById.has(file.fileId)) {
-          throw new Error('Persisted source file identity or project reference is invalid');
-        }
-        filesById.set(file.fileId, file);
-        this.files.set(file.fileId, file);
-        const blobPath = path.join(blobsDir, `${file.fileId}.blob`);
-        const blobFd = openSync(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-        let bytes: Buffer;
-        try {
-          const st = fstatSync(blobFd);
-          if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) throw new Error('Unsafe persisted source file');
-          bytes = readFileSync(blobFd);
-        } finally { closeSync(blobFd); }
-        if (bytes.length !== file.sizeBytes || crypto.createHash('sha256').update(bytes).digest('hex') !== file.sha256) {
-          throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
-        }
-        this.fileBuffers.set(file.fileId, bytes);
-      }
-      for (const [id, value] of parsed.idmlReports) {
-        const source = filesById.get(id);
-        if (id !== value.fileId || source?.kind !== 'idml' || source.sha256 !== value.sha256) throw new Error('Persisted IDML report reference is invalid');
-        this.idmlReports.set(id, value);
-      }
-      for (const [id, value] of parsed.articles) {
-        const source = filesById.get(value.sourceFileId);
-        if (id !== value.articleId || source?.kind !== 'docx' || source.sha256 !== value.sourceSha256) throw new Error('Persisted DOCX article reference is invalid');
-        this.articles.set(id, value);
-      }
-      for (const [id, value] of parsed.issuePlans) {
-        if (id !== value.planId || !projectIds.has(value.projectId)) throw new Error('Persisted issue plan reference is invalid');
-        for (const item of value.articles) {
-          const article = this.articles.get(item.articleId);
-          if (!article || filesById.get(article.sourceFileId)?.projectId !== value.projectId) throw new Error('Persisted issue plan contains a foreign or missing article');
-          if (item.targetIssueFileId && filesById.get(item.targetIssueFileId)?.projectId !== value.projectId) throw new Error('Persisted issue plan contains a foreign layout target');
-        }
-        this.issuePlans.set(id, value);
-      }
-      for (const [id, value] of parsed.designProfiles) {
-        if (!projectIds.has(id) || value.profileId.length === 0) throw new Error('Persisted design profile reference is invalid');
-        this.designProfiles.set(id, value);
-      }
-      for (const [id, value] of parsed.issueCompositions) {
-        if (id !== value.compositionId || !projectIds.has(value.projectId)) throw new Error('Persisted composition reference is invalid');
-        this.issueCompositions.set(id, value);
-      }
-      this.initialized = true;
-      this.rememberCommittedWorkspace(parsed);
-      return;
+      validatePrivateDatabaseFile(dbPath);
+      dbExists = true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || existsSync(manifestPath)) throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
 
+    if (dbExists) {
+      await this.ensureExistingArtifactStoreIfPresent();
+      this.openExistingDatabase(dbPath);
+      this.initialized = true;
+      return;
+    }
+
+    let legacyExists = false;
+    try {
+      lstatSync(legacyManifestPath);
+      legacyExists = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+
+    if (legacyExists) {
+      await this.migrateLegacyWorkspace(legacyManifestPath, dbPath);
+      this.openExistingDatabase(dbPath);
+      this.initialized = true;
+      return;
+    }
+
+    await this.ensureArtifactStoreLoaded();
+    this.createFreshDatabase(dbPath);
+    await this.seedDemoWorkspace();
+    this.initialized = true;
+  }
+
+  private openExistingDatabase(dbPath: string): void {
+    validatePrivateDatabaseFile(dbPath);
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;');
+      const modeRow = db.prepare('PRAGMA journal_mode').get() as DbRow | undefined;
+      if (String(modeRow?.journal_mode ?? '').toLowerCase() !== 'wal') {
+        db.exec('PRAGMA journal_mode = WAL;');
+        ensurePrivateMode(dbPath);
+        ensurePrivateMode(`${dbPath}-wal`);
+        ensurePrivateMode(`${dbPath}-shm`);
+      }
+      const versionRow = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as DbRow | undefined;
+      if (!versionRow || String(versionRow.value) !== WORKSPACE_SCHEMA_VERSION) {
+        throw new Error('Invalid project workspace database schema version');
+      }
+      this.db = db;
+      this.stmts = this.prepareStatements(db);
+      this.validatePersistedMetadataOnStartup();
+    } catch (error) {
+      try { db.close(); } catch { /* ignore close error */ }
+      this.db = null;
+      this.stmts = null;
+      throw error;
+    }
+  }
+
+  private createFreshDatabase(dbPath: string): void {
+    const fd = openSync(
+      dbPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    closeSync(fd);
+    chmodSync(dbPath, 0o600);
+
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA journal_mode = WAL;');
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        db.exec(WORKSPACE_SCHEMA_SQL);
+        db.prepare("INSERT INTO meta(key, value) VALUES ('schema_version', ?)").run(WORKSPACE_SCHEMA_VERSION);
+        db.exec('COMMIT;');
+      } catch (error) {
+        try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
+        throw error;
+      }
+      ensurePrivateMode(dbPath);
+      ensurePrivateMode(`${dbPath}-wal`);
+      ensurePrivateMode(`${dbPath}-shm`);
+      fsyncDirectorySync(this.dataRoot);
+      this.db = db;
+      this.stmts = this.prepareStatements(db);
+    } catch (error) {
+      try { db.close(); } catch { /* ignore */ }
+      try { if (existsSync(dbPath)) unlinkSync(dbPath); } catch { /* ignore */ }
+      this.db = null;
+      this.stmts = null;
+      throw error;
+    }
+  }
+
+  private validatePersistedMetadataOnStartup(): void {
+    const stmts = this.requireStatements();
+    const projectRows = stmts.listProjects.all() as DbRow[];
+    const projectIds = new Set<string>();
+    for (const row of projectRows) {
+      const project = ProjectRecordSchema.parse(JSON.parse(String(row.record_json)));
+      if (project.projectId !== String(row.project_id)) {
+        throw new Error('Persisted project identity mismatch');
+      }
+      projectIds.add(project.projectId);
+    }
+
+    const fileRows = stmts.listAllFiles.all() as DbRow[];
+    for (const row of fileRows) {
+      const fileId = String(row.file_id);
+      const projectId = String(row.project_id);
+      const artifactId = String(row.artifact_id);
+      const sha256 = String(row.sha256);
+      const sizeBytes = Number(row.size_bytes);
+      if (
+        !SOURCE_FILE_ID.test(fileId) ||
+        !projectIds.has(projectId) ||
+        !SAFE_ARTIFACT_ID.test(artifactId) ||
+        !SHA256_HEX.test(sha256) ||
+        !Number.isSafeInteger(sizeBytes) ||
+        sizeBytes < 0
+      ) {
+        throw new Error('Persisted source file identity or project reference is invalid');
+      }
+      const parsed = UploadedFileRecordSchema.parse(JSON.parse(String(row.record_json)));
+      if (
+        parsed.fileId !== fileId ||
+        parsed.projectId !== projectId ||
+        parsed.sha256 !== sha256 ||
+        parsed.sizeBytes !== sizeBytes
+      ) {
+        throw new Error('Persisted source file metadata mismatch');
+      }
+    }
+  }
+
+  private async migrateLegacyWorkspace(legacyManifestPath: string, dbPath: string): Promise<void> {
+    const manifestStat = lstatSync(legacyManifestPath);
+    if (
+      !manifestStat.isFile() ||
+      manifestStat.isSymbolicLink() ||
+      manifestStat.nlink !== 1 ||
+      (manifestStat.mode & 0o077) !== 0
+    ) {
+      throw new Error('Unsafe persisted project manifest');
+    }
+    if (manifestStat.size > MAX_WORKSPACE_MANIFEST_BYTES) {
+      throw new Error('Persisted project manifest exceeds the supported size limit');
+    }
+    const manifestFd = openSync(legacyManifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    let manifestBytes: string;
+    try {
+      manifestBytes = readFileSync(manifestFd, 'utf8');
+    } finally {
+      closeSync(manifestFd);
+    }
+    const raw = JSON.parse(manifestBytes) as Partial<LegacyPersistedWorkspace>;
+    if (
+      raw.schemaVersion !== 1 ||
+      !Array.isArray(raw.projects) ||
+      !Array.isArray(raw.files) ||
+      !Array.isArray(raw.idmlReports) ||
+      !Array.isArray(raw.articles) ||
+      !Array.isArray(raw.issuePlans) ||
+      !Array.isArray(raw.designProfiles)
+    ) {
+      throw new Error('Invalid project workspace manifest');
+    }
+
+    const parsed: LegacyPersistedWorkspace = {
+      schemaVersion: 1,
+      projects: raw.projects.map((value) => ProjectRecordSchema.parse(value)),
+      files: raw.files.map((value) => UploadedFileRecordSchema.parse(value)),
+      idmlReports: raw.idmlReports.map(([id, value]) => [id, IdmlInspectionReportSchema.parse(value)]),
+      articles: raw.articles.map(([id, value]) => [id, StructuredArticleSchema.parse(value)]),
+      issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
+      designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
+      issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
+    };
+
+    const projectIds = new Set(parsed.projects.map((project) => project.projectId));
+    if (projectIds.size !== parsed.projects.length) {
+      throw new Error('Persisted project manifest contains duplicate project IDs');
+    }
+
+    const filesById = new Map<string, UploadedFileRecord>();
+    for (const file of parsed.files) {
+      if (!SOURCE_FILE_ID.test(file.fileId) || !projectIds.has(file.projectId) || filesById.has(file.fileId)) {
+        throw new Error('Persisted source file identity or project reference is invalid');
+      }
+      filesById.set(file.fileId, file);
+    }
+
+    const articlesById = new Map<string, StructuredArticle>();
+    for (const [id, value] of parsed.idmlReports) {
+      const source = filesById.get(id);
+      if (id !== value.fileId || source?.kind !== 'idml' || source.sha256 !== value.sha256) {
+        throw new Error('Persisted IDML report reference is invalid');
+      }
+    }
+    for (const [id, value] of parsed.articles) {
+      const source = filesById.get(value.sourceFileId);
+      if (id !== value.articleId || source?.kind !== 'docx' || source.sha256 !== value.sourceSha256) {
+        throw new Error('Persisted DOCX article reference is invalid');
+      }
+      articlesById.set(id, value);
+    }
+    for (const [id, value] of parsed.issuePlans) {
+      if (id !== value.planId || !projectIds.has(value.projectId)) {
+        throw new Error('Persisted issue plan reference is invalid');
+      }
+      for (const item of value.articles) {
+        const article = articlesById.get(item.articleId);
+        if (!article || filesById.get(article.sourceFileId)?.projectId !== value.projectId) {
+          throw new Error('Persisted issue plan contains a foreign or missing article');
+        }
+        if (item.targetIssueFileId && filesById.get(item.targetIssueFileId)?.projectId !== value.projectId) {
+          throw new Error('Persisted issue plan contains a foreign layout target');
+        }
+      }
+    }
+    for (const [id, value] of parsed.designProfiles) {
+      if (!projectIds.has(id) || value.profileId.length === 0) {
+        throw new Error('Persisted design profile reference is invalid');
+      }
+    }
+    for (const [id, value] of parsed.issueCompositions) {
+      if (id !== value.compositionId || !projectIds.has(value.projectId)) {
+        throw new Error('Persisted composition reference is invalid');
+      }
+    }
+
+    const blobsDir = path.join(this.dataRoot, LEGACY_SOURCES_DIR);
+    if (parsed.files.length > 0) {
+      const blobDirStat = lstatSync(blobsDir);
+      if (!blobDirStat.isDirectory() || blobDirStat.isSymbolicLink() || (blobDirStat.mode & 0o077) !== 0) {
+        throw new Error('Unsafe project source storage directory');
+      }
+    }
+
+    const artifactStore = await this.ensureArtifactStoreLoaded();
+    const artifactIdsByFileId = new Map<string, string>();
+    for (const file of parsed.files) {
+      const blobPath = path.join(blobsDir, `${file.fileId}.blob`);
+      const blobStat = lstatSync(blobPath);
+      if (!blobStat.isFile() || blobStat.isSymbolicLink() || blobStat.nlink !== 1 || (blobStat.mode & 0o077) !== 0) {
+        throw new Error('Unsafe persisted source file');
+      }
+      // Verify legacy blob integrity before publishing.
+      const blobFd = openSync(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      let actualSha256: string;
+      let actualSize = 0;
+      try {
+        const opened = fstatSync(blobFd);
+        if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== blobStat.dev || opened.ino !== blobStat.ino) {
+          throw new Error('Unsafe persisted source file');
+        }
+        const hasher = crypto.createHash('sha256');
+        const chunk = Buffer.allocUnsafe(64 * 1024);
+        while (true) {
+          const bytesRead = readSync(blobFd, chunk, 0, chunk.length, null);
+          if (bytesRead === 0) break;
+          hasher.update(chunk.subarray(0, bytesRead));
+          actualSize += bytesRead;
+        }
+        actualSha256 = hasher.digest('hex');
+      } finally {
+        closeSync(blobFd);
+      }
+      if (actualSize !== file.sizeBytes || actualSha256 !== file.sha256) {
+        throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
+      }
+      let artifact = artifactStore.findSourceBySha256Sync(file.projectId, file.sha256);
+      if (!artifact) {
+        artifact = await artifactStore.putSource({ projectId: file.projectId, sourceFilePath: blobPath });
+      }
+      if (artifact.sha256 !== file.sha256 || artifact.sizeBytes !== file.sizeBytes) {
+        throw new Error(`Migrated source artifact integrity check failed: ${file.fileId}`);
+      }
+      artifactIdsByFileId.set(file.fileId, artifact.artifactId);
+    }
+
+    const tempDbPath = path.join(this.dataRoot, `.workspace-migrate-${crypto.randomUUID()}.sqlite`);
+    const tempFd = openSync(
+      tempDbPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    closeSync(tempFd);
+    chmodSync(tempDbPath, 0o600);
+
+    let tempDb: DatabaseSync | null = null;
+    try {
+      tempDb = new DatabaseSync(tempDbPath);
+      tempDb.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA journal_mode = WAL;');
+      tempDb.exec('BEGIN IMMEDIATE;');
+      try {
+        tempDb.exec(WORKSPACE_SCHEMA_SQL);
+        tempDb.prepare("INSERT INTO meta(key, value) VALUES ('schema_version', ?)").run(WORKSPACE_SCHEMA_VERSION);
+        const insertProject = tempDb.prepare('INSERT INTO projects(project_id, created_at, record_json) VALUES (?, ?, ?)');
+        for (const project of parsed.projects) {
+          insertProject.run(project.projectId, project.createdAt, JSON.stringify(project));
+        }
+        const insertFile = tempDb.prepare(
+          'INSERT INTO files(file_id, project_id, artifact_id, sha256, size_bytes, kind, record_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        );
+        for (const file of parsed.files) {
+          insertFile.run(
+            file.fileId,
+            file.projectId,
+            artifactIdsByFileId.get(file.fileId)!,
+            file.sha256,
+            file.sizeBytes,
+            file.kind,
+            JSON.stringify(file),
+          );
+        }
+        const insertReport = tempDb.prepare('INSERT INTO idml_reports(file_id, sha256, report_json) VALUES (?, ?, ?)');
+        for (const [id, report] of parsed.idmlReports) {
+          insertReport.run(id, report.sha256, JSON.stringify(report));
+        }
+        const insertArticle = tempDb.prepare(
+          'INSERT INTO articles(article_id, source_file_id, source_sha256, article_json) VALUES (?, ?, ?, ?)',
+        );
+        for (const [id, article] of parsed.articles) {
+          insertArticle.run(id, article.sourceFileId, article.sourceSha256, JSON.stringify(article));
+        }
+        const insertPlan = tempDb.prepare(
+          'INSERT INTO issue_plans(plan_id, project_id, version, plan_json) VALUES (?, ?, ?, ?)',
+        );
+        for (const [id, plan] of parsed.issuePlans) {
+          insertPlan.run(id, plan.projectId, plan.version, JSON.stringify(plan));
+        }
+        const insertProfile = tempDb.prepare('INSERT INTO design_profiles(project_id, profile_json) VALUES (?, ?)');
+        for (const [id, profile] of parsed.designProfiles) {
+          insertProfile.run(id, JSON.stringify(profile));
+        }
+        const insertComposition = tempDb.prepare(
+          'INSERT INTO issue_compositions(composition_id, project_id, job_id, request_digest, record_json) VALUES (?, ?, ?, ?, ?)',
+        );
+        for (const [id, composition] of parsed.issueCompositions) {
+          insertComposition.run(id, composition.projectId, composition.jobId, composition.requestDigest, JSON.stringify(composition));
+        }
+        tempDb.exec('COMMIT;');
+      } catch (error) {
+        try { tempDb.exec('ROLLBACK;'); } catch { /* ignore */ }
+        throw error;
+      }
+      tempDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      tempDb.close();
+      tempDb = null;
+
+      try { if (existsSync(`${tempDbPath}-wal`)) unlinkSync(`${tempDbPath}-wal`); } catch { /* ignore */ }
+      try { if (existsSync(`${tempDbPath}-shm`)) unlinkSync(`${tempDbPath}-shm`); } catch { /* ignore */ }
+      chmodSync(tempDbPath, 0o600);
+      renameSync(tempDbPath, dbPath);
+      fsyncDirectorySync(this.dataRoot);
+    } catch (error) {
+      if (tempDb) {
+        try { tempDb.close(); } catch { /* ignore */ }
+      }
+      try { if (existsSync(tempDbPath)) unlinkSync(tempDbPath); } catch { /* ignore */ }
+      try { if (existsSync(`${tempDbPath}-wal`)) unlinkSync(`${tempDbPath}-wal`); } catch { /* ignore */ }
+      try { if (existsSync(`${tempDbPath}-shm`)) unlinkSync(`${tempDbPath}-shm`); } catch { /* ignore */ }
+      throw error;
+    }
+
+    // Legacy cleanup happens only after the migrated SQLite DB is durably published.
+    try { unlinkSync(legacyManifestPath); } catch { /* best-effort */ }
+    if (existsSync(blobsDir)) {
+      try {
+        for (const name of readdirSync(blobsDir)) {
+          if (name.endsWith('.blob')) {
+            unlinkSync(path.join(blobsDir, name));
+          }
+        }
+        rmSync(blobsDir, { recursive: true, force: true });
+      } catch { /* best-effort */ }
+    }
+    fsyncDirectorySync(this.dataRoot);
+  }
+
+  private async seedDemoWorkspace(): Promise<void> {
     const demoProjectId = 'project-demo-mizan';
     const now = new Date().toISOString();
-
     const demoProject: ProjectRecord = {
       projectId: demoProjectId,
       name: 'Mizan & Bellek — Sayı 49 Hazırlık (ÖRNEK VERİ)',
@@ -215,46 +788,31 @@ export class ProjectRepository {
       createdAt: now,
       isSampleData: true,
     };
-    this.projects.set(demoProjectId, demoProject);
-    this.designProfiles.set(demoProjectId, getSampleDesignProfile());
+    const sampleProfile = getSampleDesignProfile();
+    this.runWriteTransaction(() => {
+      const stmts = this.requireStatements();
+      stmts.insertProject.run(demoProject.projectId, demoProject.createdAt, JSON.stringify(demoProject));
+      stmts.upsertDesignProfile.run(demoProject.projectId, JSON.stringify(sampleProfile));
+    });
 
-    // 1. Seed real parsed synthetic IDML #1 (two-stories-with-orphan)
     const idmlBuf1 = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
-    await this.ingestBuffer(demoProjectId, 'sayi48_forma02_yetim_oykulu.idml', idmlBuf1, true);
+    const resIdml1 = await this.ingestBuffer(demoProjectId, 'sayi48_forma02_yetim_oykulu.idml', idmlBuf1, true);
 
-    // 2. Seed real parsed synthetic IDML #2 (threaded-story)
     const idmlBuf2 = await buildSyntheticIdmlBuffer('threaded-story');
     await this.ingestBuffer(demoProjectId, 'sayi47_forma03_zincirli_akis.idml', idmlBuf2, true);
 
-    // 3. Seed real parsed synthetic DOCX #1 (simple-article)
     const docxBuf1 = await buildSyntheticDocxBuffer('simple-article');
-    const resDocx1 = await this.ingestBuffer(
-      demoProjectId,
-       'makale01_anadolu_brutalizm.docx',
-      docxBuf1,
-      true
-    );
+    const resDocx1 = await this.ingestBuffer(demoProjectId, 'makale01_anadolu_brutalizm.docx', docxBuf1, true);
 
-    // 4. Seed real parsed synthetic DOCX #2 (complex-article)
     const docxBuf2 = await buildSyntheticDocxBuffer('complex-article');
-    const resDocx2 = await this.ingestBuffer(
-      demoProjectId,
-      'makale02_kursun_hurufat_soylesi.docx',
-      docxBuf2,
-      true
-    );
+    const resDocx2 = await this.ingestBuffer(demoProjectId, 'makale02_kursun_hurufat_soylesi.docx', docxBuf2, true);
 
-    // 5. Seed real sample source proof PDF
     const pdfBuf = buildSampleSourceProofPdfBuffer();
     await this.ingestBuffer(demoProjectId, 'sayi48_s24_25_kaynak_prova.pdf', pdfBuf, true);
 
-    // 6. Seed initial sample Issue Plan
     const archetypes = getSampleArchetypes();
     const art1 = resDocx1.article!;
     const art2 = resDocx2.article!;
-    const idmlFile1 = Array.from(this.files.values()).find(
-      (f) => f.projectId === demoProjectId && f.originalName.includes('yetim_oykulu')
-    );
 
     const demoPlan: VersionedIssuePlan = {
       schemaVersion: SCHEMA_VERSION,
@@ -274,7 +832,7 @@ export class ProjectRepository {
           sectionLabel: 'Mimari Dosya',
           archetypeCandidates: ['sample-essay-two-col'],
           estimatedPages: estimateHeuristicPageRange(art1, archetypes[1]),
-          targetIssueFileId: idmlFile1?.fileId ?? null,
+          targetIssueFileId: resIdml1.file.fileId,
           targetStoryId: 'u320',
           bindingStatus: 'inferred',
           locked: false,
@@ -287,7 +845,7 @@ export class ProjectRepository {
           sectionLabel: 'Matbaa Tarihi Söyleşisi',
           archetypeCandidates: ['sample-interview-opener', 'sample-dossier-table-spread'],
           estimatedPages: estimateHeuristicPageRange(art2, archetypes[0]),
-          targetIssueFileId: idmlFile1?.fileId ?? null,
+          targetIssueFileId: resIdml1.file.fileId,
           targetStoryId: 'u310',
           bindingStatus: 'inferred',
           locked: false,
@@ -300,27 +858,172 @@ export class ProjectRepository {
       isSampleData: true,
     };
 
-    this.issuePlans.set(demoPlan.planId, demoPlan);
+    this.runWriteTransaction(() => {
+      this.requireStatements().upsertIssuePlan.run(
+        demoPlan.planId,
+        demoPlan.projectId,
+        demoPlan.version,
+        JSON.stringify(demoPlan),
+      );
+    });
+  }
+
+  private prepareStatements(db: DatabaseSync): PreparedStatements {
+    return {
+      listProjects: db.prepare('SELECT project_id, record_json FROM projects ORDER BY rowid ASC'),
+      getProject: db.prepare('SELECT record_json FROM projects WHERE project_id = ?'),
+      insertProject: db.prepare('INSERT INTO projects(project_id, created_at, record_json) VALUES (?, ?, ?)'),
+      listFilesByProject: db.prepare('SELECT record_json FROM files WHERE project_id = ? ORDER BY rowid ASC'),
+      getFile: db.prepare('SELECT file_id, project_id, artifact_id, sha256, size_bytes, kind, record_json FROM files WHERE file_id = ?'),
+      countFilesByProject: db.prepare('SELECT COUNT(*) AS count FROM files WHERE project_id = ?'),
+      insertFile: db.prepare(
+        'INSERT INTO files(file_id, project_id, artifact_id, sha256, size_bytes, kind, record_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ),
+      getIdmlReport: db.prepare('SELECT report_json FROM idml_reports WHERE file_id = ?'),
+      listIdmlReportsByProject: db.prepare(
+        'SELECT r.file_id, r.report_json FROM idml_reports r INNER JOIN files f ON r.file_id = f.file_id WHERE f.project_id = ?',
+      ),
+      insertIdmlReport: db.prepare('INSERT INTO idml_reports(file_id, sha256, report_json) VALUES (?, ?, ?)'),
+      getArticle: db.prepare('SELECT article_json FROM articles WHERE article_id = ?'),
+      getArticleByFileId: db.prepare('SELECT article_json FROM articles WHERE source_file_id = ? LIMIT 1'),
+      listArticlesByProject: db.prepare(
+        'SELECT a.article_json FROM articles a INNER JOIN files f ON a.source_file_id = f.file_id WHERE f.project_id = ? ORDER BY a.rowid ASC',
+      ),
+      insertArticle: db.prepare(
+        'INSERT INTO articles(article_id, source_file_id, source_sha256, article_json) VALUES (?, ?, ?, ?)',
+      ),
+      getIssuePlan: db.prepare('SELECT plan_json FROM issue_plans WHERE plan_id = ?'),
+      listIssuePlansByProject: db.prepare('SELECT plan_json FROM issue_plans WHERE project_id = ? ORDER BY rowid ASC'),
+      countIssuePlansByProject: db.prepare('SELECT COUNT(*) AS count FROM issue_plans WHERE project_id = ?'),
+      upsertIssuePlan: db.prepare(
+        `INSERT INTO issue_plans(plan_id, project_id, version, plan_json) VALUES (?, ?, ?, ?)
+         ON CONFLICT(plan_id) DO UPDATE SET project_id = excluded.project_id, version = excluded.version, plan_json = excluded.plan_json`,
+      ),
+      getDesignProfile: db.prepare('SELECT profile_json FROM design_profiles WHERE project_id = ?'),
+      upsertDesignProfile: db.prepare(
+        `INSERT INTO design_profiles(project_id, profile_json) VALUES (?, ?)
+         ON CONFLICT(project_id) DO UPDATE SET profile_json = excluded.profile_json`,
+      ),
+      getIssueComposition: db.prepare('SELECT record_json FROM issue_compositions WHERE composition_id = ?'),
+      listIssueCompositionsByProject: db.prepare(
+        'SELECT record_json FROM issue_compositions WHERE project_id = ? ORDER BY rowid ASC',
+      ),
+      findCompositionByRequestDigest: db.prepare(
+        'SELECT record_json FROM issue_compositions WHERE project_id = ? AND request_digest = ? LIMIT 1',
+      ),
+      findCompositionByJobId: db.prepare('SELECT record_json FROM issue_compositions WHERE job_id = ? LIMIT 1'),
+      upsertIssueComposition: db.prepare(
+        `INSERT INTO issue_compositions(composition_id, project_id, job_id, request_digest, record_json) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(composition_id) DO UPDATE SET record_json = excluded.record_json`,
+      ),
+      listAllFiles: db.prepare('SELECT file_id, project_id, artifact_id, sha256, size_bytes, kind, record_json FROM files ORDER BY rowid ASC'),
+    };
+  }
+
+  private requireStatements(): PreparedStatements {
+    if (!this.db || !this.stmts) {
+      throw new Error('Project repository is not initialized');
+    }
+    return this.stmts;
+  }
+
+  private ensureDatabaseOpenForWrite(): void {
+    if (this.db && this.stmts) return;
+    mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
+    const rootStat = lstatSync(this.dataRoot);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+      throw new Error('Unsafe project persistence root');
+    }
+    if ((rootStat.mode & 0o077) !== 0) chmodSync(this.dataRoot, 0o700);
+    const dbPath = this.getDatabasePath();
+    const legacyManifestPath = path.join(this.dataRoot, LEGACY_MANIFEST_FILENAME);
+    let dbExists = false;
+    try {
+      validatePrivateDatabaseFile(dbPath);
+      dbExists = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (dbExists) {
+      this.openExistingDatabase(dbPath);
+    } else if (existsSync(legacyManifestPath)) {
+      throw new Error('Legacy workspace requires async ensureInitialized() before writing');
+    } else {
+      this.createFreshDatabase(dbPath);
+    }
     this.initialized = true;
-    this.persist();
+  }
+
+  private runWriteTransaction<T>(fn: () => T, onPostCommitUncertain?: () => void): T {
+    if (!this.db) {
+      this.ensureDatabaseOpenForWrite();
+    }
+    if (!this.db) throw new Error('Project repository is not initialized');
+    if (this.persistenceUncertain) {
+      throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
+    }
+    const db = this.db;
+    db.exec('BEGIN IMMEDIATE;');
+    let committed = false;
+    try {
+      this.fault?.('manifest-write');
+      const result = fn();
+      this.fault?.('manifest-rename');
+      db.exec('COMMIT;');
+      committed = true;
+      try {
+        this.fault?.('manifest-directory-fsync');
+      } catch (error) {
+        this.persistenceUncertain = true;
+        onPostCommitUncertain?.();
+        throw error;
+      }
+      const dbPath = this.getDatabasePath();
+      ensurePrivateMode(dbPath);
+      ensurePrivateMode(`${dbPath}-wal`);
+      ensurePrivateMode(`${dbPath}-shm`);
+      // Advance SQLite WAL-index read mark as part of the write so subsequent
+      // read-only projections never mutate the -shm file on disk.
+      this.stmts?.listProjects.get();
+      return result;
+    } catch (error) {
+      if (!committed) {
+        try {
+          db.exec('ROLLBACK;');
+        } catch {
+          this.persistenceUncertain = true;
+        }
+      }
+      throw error;
+    }
   }
 
   listProjects(): ProjectRecord[] {
-    return Array.from(this.projects.values());
+    if (!this.db || !this.stmts) return [];
+    const rows = this.stmts.listProjects.all() as DbRow[];
+    const projects = rows.map((row) => JSON.parse(String(row.record_json)) as ProjectRecord);
+    if (this.uncertainHiddenProjectIds.size > 0) {
+      return projects.filter((p) => !this.uncertainHiddenProjectIds.has(p.projectId));
+    }
+    return projects;
   }
 
   /** Read only the metadata needed by scoped query clients from an initialized owner. */
   getProjectMetadataSummary(projectId: string) {
-    if (!this.initialized) return null;
-    const project = this.projects.get(projectId);
-    if (!project) return null;
-    let fileCount = 0;
-    let issuePlanCount = 0;
-    for (const file of this.files.values()) if (file.projectId === projectId) fileCount++;
-    for (const plan of this.issuePlans.values()) if (plan.projectId === projectId) issuePlanCount++;
+    if (!this.initialized || !this.stmts) return null;
+    const projectRow = this.stmts.getProject.get(projectId) as DbRow | undefined;
+    if (!projectRow) return null;
+    const project = JSON.parse(String(projectRow.record_json)) as ProjectRecord;
+    const fileCount = Number((this.stmts.countFilesByProject.get(projectId) as DbRow | undefined)?.count ?? 0);
+    const issuePlanCount = Number((this.stmts.countIssuePlansByProject.get(projectId) as DbRow | undefined)?.count ?? 0);
     return {
-      projectId: project.projectId, name: project.name, publicationTitle: project.publicationTitle,
-      createdAt: project.createdAt, isSampleData: project.isSampleData, fileCount, issuePlanCount,
+      projectId: project.projectId,
+      name: project.name,
+      publicationTitle: project.publicationTitle,
+      createdAt: project.createdAt,
+      isSampleData: project.isSampleData,
+      fileCount,
+      issuePlanCount,
     };
   }
 
@@ -339,9 +1042,7 @@ export class ProjectRepository {
       createdAt: now,
       isSampleData: false,
     };
-    this.projects.set(projectId, record);
 
-    // Initialize genuinely empty design profile for clean user projects (zero sample-data contamination)
     const emptyCleanProfile: DesignProfile = {
       schemaVersion: SCHEMA_VERSION,
       profileId: `profile-${projectId}`,
@@ -360,7 +1061,6 @@ export class ProjectRepository {
       archetypes: [],
       isSampleData: false,
     };
-    this.designProfiles.set(projectId, emptyCleanProfile);
 
     const initialPlan: VersionedIssuePlan = {
       schemaVersion: SCHEMA_VERSION,
@@ -378,36 +1078,47 @@ export class ProjectRepository {
       nativeLayoutVerified: false,
       isSampleData: false,
     };
-    this.issuePlans.set(initialPlan.planId, initialPlan);
 
-    this.persist();
+    this.runWriteTransaction(
+      () => {
+        const stmts = this.requireStatements();
+        stmts.insertProject.run(record.projectId, record.createdAt, JSON.stringify(record));
+        stmts.upsertDesignProfile.run(record.projectId, JSON.stringify(emptyCleanProfile));
+        stmts.upsertIssuePlan.run(initialPlan.planId, initialPlan.projectId, initialPlan.version, JSON.stringify(initialPlan));
+      },
+      () => {
+        this.uncertainHiddenProjectIds.add(record.projectId);
+      },
+    );
 
     return record;
   }
 
   getWorkspaceSnapshot(projectId: string): ProjectWorkspaceSnapshot | null {
-    const project = this.projects.get(projectId);
-    if (!project) return null;
+    if (!this.stmts) return null;
+    const projectRow = this.stmts.getProject.get(projectId) as DbRow | undefined;
+    if (!projectRow) return null;
+    const project = JSON.parse(String(projectRow.record_json)) as ProjectRecord;
 
-    const files = Array.from(this.files.values()).filter((f) => f.projectId === projectId);
-    const idmlReports: Record<string, IdmlInspectionReport> = {};
-    for (const f of files) {
-      const rep = this.idmlReports.get(f.fileId);
-      if (rep) idmlReports[f.fileId] = rep;
-    }
-
-    const fileIds = new Set(files.map((f) => f.fileId));
-    const articles = Array.from(this.articles.values()).filter((a) =>
-      fileIds.has(a.sourceFileId)
+    const files = (this.stmts.listFilesByProject.all(projectId) as DbRow[]).map(
+      (row) => JSON.parse(String(row.record_json)) as UploadedFileRecord,
     );
-    const issuePlans = Array.from(this.issuePlans.values()).filter(
-      (p) => p.projectId === projectId
+    const idmlReports: Record<string, IdmlInspectionReport> = {};
+    for (const row of this.stmts.listIdmlReportsByProject.all(projectId) as DbRow[]) {
+      idmlReports[String(row.file_id)] = JSON.parse(String(row.report_json)) as IdmlInspectionReport;
+    }
+    const articles = (this.stmts.listArticlesByProject.all(projectId) as DbRow[]).map(
+      (row) => JSON.parse(String(row.article_json)) as StructuredArticle,
+    );
+    const issuePlans = (this.stmts.listIssuePlansByProject.all(projectId) as DbRow[]).map(
+      (row) => JSON.parse(String(row.plan_json)) as VersionedIssuePlan,
     );
     const issueCompositions = this.listIssueCompositions(projectId);
-    const designProfile = this.designProfiles.get(projectId);
-    if (!designProfile) {
+    const profileRow = this.stmts.getDesignProfile.get(projectId) as DbRow | undefined;
+    if (!profileRow) {
       throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
     }
+    const designProfile = JSON.parse(String(profileRow.profile_json)) as DesignProfile;
 
     const derivedArchetypes = Object.values(idmlReports).flatMap((report) => deriveArchetypesFromIdml(report));
     const workspaceDesignProfile: DesignProfile = {
@@ -427,44 +1138,87 @@ export class ProjectRepository {
     };
   }
 
-  async ingestBuffer(
+  async ingestPublishedSource(
     projectId: string,
     originalName: string,
-    buffer: Buffer,
-    isSampleData: boolean
+    artifact: NativeArtifactMetadata,
+    isSampleData: boolean,
+    source?: { bytes?: Buffer; sourceFilePath?: string },
   ): Promise<{
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
   }> {
     if (!this.initialized && !this.initializing) await this.ensureInitialized();
-    if (!this.projects.has(projectId)) {
+    const stmts = this.requireStatements();
+    if (!stmts.getProject.get(projectId)) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
+    }
+    if (artifact.kind !== 'source' || artifact.projectId !== projectId || !SAFE_ARTIFACT_ID.test(artifact.artifactId)) {
+      throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
     }
 
     const sanitizedName = sanitizeFilename(originalName);
     const lower = sanitizedName.toLowerCase();
     if (!/\.(idml|zip|docx|pdf|png|jpe?g|indt|indd)$/.test(lower)) {
       throw new Error(
-        `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg, .indd.`
+        `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg, .indd.`,
       );
     }
-    if (lower.endsWith('.pdf') && buffer.slice(0, 5).toString('ascii') !== '%PDF-') {
-      throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
+
+    const resolveBytesForParsing = async (): Promise<Buffer> => {
+      if (source?.bytes) return source.bytes;
+      if (source?.sourceFilePath) return readPrivateSourceFileSync(source.sourceFilePath);
+      const store = this.resolveArtifactStoreForId(artifact.artifactId);
+      if (!store) throw new Error('Artifact store is unavailable');
+      return store.read(artifact.artifactId);
+    };
+
+    if (lower.endsWith('.pdf')) {
+      const hasValidPdfHeader = source?.bytes
+        ? source.bytes.subarray(0, 5).toString('ascii') === '%PDF-'
+        : source?.sourceFilePath
+          ? sniffPdfHeaderFromFile(source.sourceFilePath)
+          : (await resolveBytesForParsing()).subarray(0, 5).toString('ascii') === '%PDF-';
+      if (!hasValidPdfHeader) {
+        throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
+      }
     }
-    const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+
     const fileId = `file-${crypto.randomUUID().slice(0, 8)}`;
     const uploadedAt = new Date().toISOString();
+    const sha256 = artifact.sha256;
+    const sizeBytes = artifact.sizeBytes;
 
-    // Persist the original bytes under a generated immutable name before recording metadata.
-    const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
-    const fd = openSync(blobPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
-    try { writeFileSync(fd, buffer); fsyncSync(fd); } finally { closeSync(fd); }
-    const blobsDirectoryFd = openSync(path.dirname(blobPath), fsConstants.O_RDONLY);
-    try { fsyncSync(blobsDirectoryFd); } finally { closeSync(blobsDirectoryFd); }
-    this.fileBuffers.set(fileId, Buffer.from(buffer));
+    const persistFile = (
+      record: UploadedFileRecord,
+      extras?: { idmlReport?: IdmlInspectionReport; article?: StructuredArticle },
+    ) => {
+      this.runWriteTransaction(() => {
+        const s = this.requireStatements();
+        s.insertFile.run(
+          record.fileId,
+          record.projectId,
+          artifact.artifactId,
+          record.sha256,
+          record.sizeBytes,
+          record.kind,
+          JSON.stringify(record),
+        );
+        if (extras?.idmlReport) {
+          s.insertIdmlReport.run(record.fileId, extras.idmlReport.sha256, JSON.stringify(extras.idmlReport));
+        }
+        if (extras?.article) {
+          s.insertArticle.run(
+            extras.article.articleId,
+            extras.article.sourceFileId,
+            extras.article.sourceSha256,
+            JSON.stringify(extras.article),
+          );
+        }
+      });
+    };
 
-    // Reject native binary .indd / .indt with honest message (Rule 6)
     if (lower.endsWith('.indd') || lower.endsWith('.indt')) {
       const record: UploadedFileRecord = {
         fileId,
@@ -473,7 +1227,7 @@ export class ProjectRepository {
         sanitizedName,
         kind: 'unsupported',
         mimeType: 'application/x-indesign',
-        sizeBytes: buffer.byteLength,
+        sizeBytes,
         sha256,
         uploadedAt,
         status: 'unsupported',
@@ -482,13 +1236,13 @@ export class ProjectRepository {
           'Doğrudan .indd/.indt ikili (binary) dosyaları tarayıcıda ayrıştırılamaz. Lütfen InDesign üzerinden .idml olarak dışa aktarın veya Faz D yerel InDesign UXP adaptörünü bekleyin.',
         isSampleData,
       };
-      this.files.set(fileId, record);
-      this.persist();
+      persistFile(record);
       return { file: record };
     }
 
     if (lower.endsWith('.idml') || lower.endsWith('.zip')) {
       try {
+        const buffer = await resolveBytesForParsing();
         const report = await inspectIdmlBuffer(buffer, {
           fileId,
           fileName: sanitizedName,
@@ -501,7 +1255,7 @@ export class ProjectRepository {
           sanitizedName,
           kind: 'idml',
           mimeType: 'application/vnd.adobe.indesign-idml-package',
-          sizeBytes: buffer.byteLength,
+          sizeBytes,
           sha256,
           uploadedAt,
           status: report.status,
@@ -512,9 +1266,7 @@ export class ProjectRepository {
               : 'IDML yapısal olarak eksiksiz ayrıştırıldı.',
           isSampleData,
         };
-        this.files.set(fileId, record);
-        this.idmlReports.set(fileId, report);
-        this.persist();
+        persistFile(record, { idmlReport: report });
         return { file: record, idmlReport: report };
       } catch (err) {
         const record: UploadedFileRecord = {
@@ -524,7 +1276,7 @@ export class ProjectRepository {
           sanitizedName,
           kind: 'idml',
           mimeType: 'application/octet-stream',
-          sizeBytes: buffer.byteLength,
+          sizeBytes,
           sha256,
           uploadedAt,
           status: 'rejected',
@@ -532,14 +1284,14 @@ export class ProjectRepository {
           statusMessage: (err as Error).message,
           isSampleData,
         };
-        this.files.set(fileId, record);
-        this.persist();
+        persistFile(record);
         throw err;
       }
     }
 
     if (lower.endsWith('.docx')) {
       try {
+        const buffer = await resolveBytesForParsing();
         const articleId = `art-${crypto.randomUUID().slice(0, 8)}`;
         const article = await parseDocxBuffer(buffer, {
           articleId,
@@ -553,22 +1305,16 @@ export class ProjectRepository {
           originalName,
           sanitizedName,
           kind: 'docx',
-          mimeType:
-            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-          sizeBytes: buffer.byteLength,
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          sizeBytes,
           sha256,
           uploadedAt,
-          status:
-            article.lossAccounting.unsupportedBlocks > 0
-              ? 'partially-parsed'
-              : 'parsed',
+          status: article.lossAccounting.unsupportedBlocks > 0 ? 'partially-parsed' : 'parsed',
           proofKind: 'none',
           statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
           isSampleData,
         };
-        this.files.set(fileId, record);
-        this.articles.set(articleId, article);
-        this.persist();
+        persistFile(record, { article });
         return { file: record, article };
       } catch (err) {
         const record: UploadedFileRecord = {
@@ -578,7 +1324,7 @@ export class ProjectRepository {
           sanitizedName,
           kind: 'docx',
           mimeType: 'application/octet-stream',
-          sizeBytes: buffer.byteLength,
+          sizeBytes,
           sha256,
           uploadedAt,
           status: 'rejected',
@@ -586,20 +1332,12 @@ export class ProjectRepository {
           statusMessage: (err as Error).message,
           isSampleData,
         };
-        this.files.set(fileId, record);
-        this.persist();
+        persistFile(record);
         throw err;
       }
     }
 
     if (lower.endsWith('.pdf')) {
-      // Sniff %PDF- header
-      const header = buffer.slice(0, 5).toString('ascii');
-      if (header !== '%PDF-') {
-        throw new Error(
-          'GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.'
-        );
-      }
       const record: UploadedFileRecord = {
         fileId,
         projectId,
@@ -607,7 +1345,7 @@ export class ProjectRepository {
         sanitizedName,
         kind: 'pdf',
         mimeType: 'application/pdf',
-        sizeBytes: buffer.byteLength,
+        sizeBytes,
         sha256,
         uploadedAt,
         status: 'parsed',
@@ -615,8 +1353,7 @@ export class ProjectRepository {
         statusMessage: 'Kullanıcı tarafından sağlanan kaynak PDF provası (Source Proof).',
         isSampleData,
       };
-      this.files.set(fileId, record);
-      this.persist();
+      persistFile(record);
       return { file: record };
     }
 
@@ -629,7 +1366,7 @@ export class ProjectRepository {
         sanitizedName,
         kind: 'image',
         mimeType,
-        sizeBytes: buffer.byteLength,
+        sizeBytes,
         sha256,
         uploadedAt,
         status: 'parsed',
@@ -637,130 +1374,317 @@ export class ProjectRepository {
         statusMessage: 'Görsel varlığı kaynak bütünlüğü korunarak kaydedildi.',
         isSampleData,
       };
-      this.files.set(fileId, record);
-      this.persist();
+      persistFile(record);
       return { file: record };
     }
 
     throw new Error(
-      `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg.`
+      `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg.`,
     );
   }
 
+  async ingestBuffer(
+    projectId: string,
+    originalName: string,
+    buffer: Buffer,
+    isSampleData: boolean,
+  ): Promise<{
+    file: UploadedFileRecord;
+    idmlReport?: IdmlInspectionReport;
+    article?: StructuredArticle;
+  }> {
+    if (!this.initialized && !this.initializing) await this.ensureInitialized();
+    const stmts = this.requireStatements();
+    if (!stmts.getProject.get(projectId)) {
+      throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
+    }
+
+    const sanitizedName = sanitizeFilename(originalName);
+    const lower = sanitizedName.toLowerCase();
+    if (!/\.(idml|zip|docx|pdf|png|jpe?g|indt|indd)$/.test(lower)) {
+      throw new Error(
+        `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg, .indd.`,
+      );
+    }
+    if (lower.endsWith('.pdf') && buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+      throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
+    }
+
+    const artifactStore = await this.ensureArtifactStoreLoaded();
+    const artifact = await artifactStore.putSource({ projectId, bytes: buffer });
+    return this.ingestPublishedSource(projectId, originalName, artifact, isSampleData, { bytes: buffer });
+  }
+
   getFile(fileId: string): UploadedFileRecord | undefined {
-    return this.files.get(fileId);
+    if (!this.stmts) return undefined;
+    const row = this.stmts.getFile.get(fileId) as DbRow | undefined;
+    return row ? (JSON.parse(String(row.record_json)) as UploadedFileRecord) : undefined;
+  }
+
+  getFileArtifactId(fileId: string): string | undefined {
+    if (!this.stmts) return undefined;
+    const row = this.stmts.getFile.get(fileId) as DbRow | undefined;
+    return row ? String(row.artifact_id) : undefined;
   }
 
   getFileBuffer(fileId: string): Buffer | undefined {
-    return this.fileBuffers.get(fileId);
+    if (!this.stmts) return undefined;
+    const row = this.stmts.getFile.get(fileId) as DbRow | undefined;
+    if (!row) return undefined;
+    const artifactId = String(row.artifact_id);
+    const expectedSha256 = String(row.sha256);
+    const expectedSize = Number(row.size_bytes);
+    const store = this.resolveArtifactStoreForId(artifactId);
+    if (!store || !store.isLoaded) return undefined;
+    const bytes = store.readSync(artifactId, expectedSha256);
+    if (bytes.length !== expectedSize) {
+      throw new Error(`Persisted source integrity check failed: ${fileId}`);
+    }
+    return bytes;
+  }
+
+  async readFileBuffer(fileId: string): Promise<Buffer | undefined> {
+    if (!this.stmts) return undefined;
+    const row = this.stmts.getFile.get(fileId) as DbRow | undefined;
+    if (!row) return undefined;
+    const artifactId = String(row.artifact_id);
+    const expectedSha256 = String(row.sha256);
+    const expectedSize = Number(row.size_bytes);
+    const store = this.resolveArtifactStoreForId(artifactId);
+    if (!store) return undefined;
+    if (!store.isLoaded) await store.load();
+    const metadata = await store.get(artifactId);
+    if (!metadata || metadata.sha256 !== expectedSha256 || metadata.sizeBytes !== expectedSize) {
+      throw new Error(`Persisted source integrity check failed: ${fileId}`);
+    }
+    const bytes = await store.read(artifactId);
+    if (bytes.length !== expectedSize) {
+      throw new Error(`Persisted source integrity check failed: ${fileId}`);
+    }
+    return bytes;
+  }
+
+  async verifyAllSourceIntegrity(): Promise<void> {
+    const stmts = this.requireStatements();
+    const rows = stmts.listAllFiles.all() as DbRow[];
+    for (const row of rows) {
+      const fileId = String(row.file_id);
+      const artifactId = String(row.artifact_id);
+      const expectedSha256 = String(row.sha256);
+      const expectedSize = Number(row.size_bytes);
+      const store = this.resolveArtifactStoreForId(artifactId);
+      if (!store) {
+        throw new Error(`Persisted source artifact store missing: ${fileId}`);
+      }
+      if (!store.isLoaded) await store.load();
+      const metadata = await store.get(artifactId);
+      if (!metadata || metadata.sha256 !== expectedSha256 || metadata.sizeBytes !== expectedSize) {
+        throw new Error(`Persisted source integrity check failed: ${fileId}`);
+      }
+      const bytes = await store.read(artifactId);
+      if (bytes.length !== expectedSize || crypto.createHash('sha256').update(bytes).digest('hex') !== expectedSha256) {
+        throw new Error(`Persisted source integrity check failed: ${fileId}`);
+      }
+    }
   }
 
   getIdmlReport(fileId: string): IdmlInspectionReport | undefined {
-    return this.idmlReports.get(fileId);
+    if (!this.stmts) return undefined;
+    const row = this.stmts.getIdmlReport.get(fileId) as DbRow | undefined;
+    return row ? (JSON.parse(String(row.report_json)) as IdmlInspectionReport) : undefined;
   }
 
   getArticleByFileId(fileId: string): StructuredArticle | undefined {
-    return Array.from(this.articles.values()).find((a) => a.sourceFileId === fileId);
+    if (!this.stmts) return undefined;
+    const row = this.stmts.getArticleByFileId.get(fileId) as DbRow | undefined;
+    return row ? (JSON.parse(String(row.article_json)) as StructuredArticle) : undefined;
   }
 
   getArticle(articleId: string): StructuredArticle | undefined {
-    return this.articles.get(articleId);
+    if (!this.stmts) return undefined;
+    const row = this.stmts.getArticle.get(articleId) as DbRow | undefined;
+    return row ? (JSON.parse(String(row.article_json)) as StructuredArticle) : undefined;
   }
 
   getIssuePlan(planId: string): VersionedIssuePlan | undefined {
-    return this.issuePlans.get(planId);
+    if (!this.stmts) return undefined;
+    const row = this.stmts.getIssuePlan.get(planId) as DbRow | undefined;
+    return row ? (JSON.parse(String(row.plan_json)) as VersionedIssuePlan) : undefined;
   }
 
   getIssueComposition(compositionId: string): IssueCompositionRecord | undefined {
-    return this.issueCompositions.get(compositionId);
+    if (this.uncertainCompositionOverrides.has(compositionId)) {
+      return this.uncertainCompositionOverrides.get(compositionId);
+    }
+    if (!this.stmts) return undefined;
+    const row = this.stmts.getIssueComposition.get(compositionId) as DbRow | undefined;
+    return row ? (JSON.parse(String(row.record_json)) as IssueCompositionRecord) : undefined;
   }
 
   listIssueCompositions(projectId: string): IssueCompositionRecord[] {
-    return [...this.issueCompositions.values()].filter((record) => record.projectId === projectId);
+    if (!this.stmts) return [];
+    const rows = this.stmts.listIssueCompositionsByProject.all(projectId) as DbRow[];
+    const list = rows.map((row) => JSON.parse(String(row.record_json)) as IssueCompositionRecord);
+    if (this.uncertainCompositionOverrides.size === 0) return list;
+    return list
+      .map((item) => (this.uncertainCompositionOverrides.has(item.compositionId) ? this.uncertainCompositionOverrides.get(item.compositionId) : item))
+      .filter((item): item is IssueCompositionRecord => item !== undefined);
   }
 
   findCompositionByRequestDigest(projectId: string, requestDigest: string): IssueCompositionRecord | undefined {
-    return [...this.issueCompositions.values()].find((record) => record.projectId === projectId && record.requestDigest === requestDigest);
+    if (!this.stmts) return undefined;
+    const row = this.stmts.findCompositionByRequestDigest.get(projectId, requestDigest) as DbRow | undefined;
+    if (!row) return undefined;
+    const record = JSON.parse(String(row.record_json)) as IssueCompositionRecord;
+    if (this.uncertainCompositionOverrides.has(record.compositionId)) {
+      return this.uncertainCompositionOverrides.get(record.compositionId);
+    }
+    return record;
   }
 
   findCompositionByJobId(jobId: string): IssueCompositionRecord | undefined {
-    return [...this.issueCompositions.values()].find((record) => record.jobId === jobId);
+    if (!this.stmts) return undefined;
+    const row = this.stmts.findCompositionByJobId.get(jobId) as DbRow | undefined;
+    if (!row) return undefined;
+    const record = JSON.parse(String(row.record_json)) as IssueCompositionRecord;
+    if (this.uncertainCompositionOverrides.has(record.compositionId)) {
+      return this.uncertainCompositionOverrides.get(record.compositionId);
+    }
+    return record;
   }
 
   saveIssueComposition(record: IssueCompositionRecord): void {
     const parsed = IssueCompositionRecordSchema.parse(record);
-    const project = this.projects.get(parsed.projectId);
+    const projectRow = this.requireStatements().getProject.get(parsed.projectId) as DbRow | undefined;
+    const project = projectRow ? (JSON.parse(String(projectRow.record_json)) as ProjectRecord) : undefined;
     if (!project || project.isSampleData) throw new Error('COMPOSITION_PROJECT_NOT_WRITABLE');
     const v2 = IssueCompositionRecordV2Schema.safeParse(parsed);
     if (v2.success) {
       const value = v2.data;
-      const sourceLayout = this.files.get(value.idmlSourceFileId);
-      const plan = this.issuePlans.get(value.planId);
-      if (sourceLayout?.projectId !== value.projectId || sourceLayout.kind !== 'idml' || sourceLayout.sha256 !== value.idmlSourceSha256 ||
-          plan?.projectId !== value.projectId || plan.version !== value.planVersion) throw new Error('COMPOSITION_SOURCE_OR_PLAN_IDENTITY_MISMATCH');
+      const sourceLayout = this.getFile(value.idmlSourceFileId);
+      const plan = this.getIssuePlan(value.planId);
+      if (
+        sourceLayout?.projectId !== value.projectId ||
+        sourceLayout.kind !== 'idml' ||
+        sourceLayout.sha256 !== value.idmlSourceSha256 ||
+        plan?.projectId !== value.projectId ||
+        plan.version !== value.planVersion
+      ) {
+        throw new Error('COMPOSITION_SOURCE_OR_PLAN_IDENTITY_MISMATCH');
+      }
       for (const item of value.articles) {
-        const sourceArticle = this.articles.get(item.articleId);
-        const sourceDocx = this.files.get(item.docxFileId);
-        if (!sourceArticle || sourceArticle.sourceSha256 !== item.docxSha256 || sourceArticle.sourceFileId !== item.docxFileId ||
-            sourceDocx?.projectId !== value.projectId || sourceDocx.kind !== 'docx' || sourceDocx.sha256 !== item.docxSha256) {
+        const sourceArticle = this.getArticle(item.articleId);
+        const sourceDocx = this.getFile(item.docxFileId);
+        if (
+          !sourceArticle ||
+          sourceArticle.sourceSha256 !== item.docxSha256 ||
+          sourceArticle.sourceFileId !== item.docxFileId ||
+          sourceDocx?.projectId !== value.projectId ||
+          sourceDocx.kind !== 'docx' ||
+          sourceDocx.sha256 !== item.docxSha256
+        ) {
           throw new Error('COMPOSITION_SOURCE_IDENTITY_MISMATCH');
         }
       }
     } else {
       const legacy = LegacyIssueCompositionRecordSchema.parse(parsed);
-      const sourceLayout = this.files.get(legacy.sourceIdmlFileId);
-      const sourceArticle = this.articles.get(legacy.articleId);
-      const sourceDocx = this.files.get(legacy.sourceDocxFileId);
-      if (sourceLayout?.projectId !== legacy.projectId || sourceLayout.sha256 !== legacy.sourceIdmlSha256 ||
-          sourceArticle?.sourceSha256 !== legacy.sourceDocxSha256 || sourceArticle.sourceFileId !== legacy.sourceDocxFileId ||
-          sourceDocx?.projectId !== legacy.projectId || sourceDocx.sha256 !== legacy.sourceDocxSha256) throw new Error('COMPOSITION_SOURCE_IDENTITY_MISMATCH');
+      const sourceLayout = this.getFile(legacy.sourceIdmlFileId);
+      const sourceArticle = this.getArticle(legacy.articleId);
+      const sourceDocx = this.getFile(legacy.sourceDocxFileId);
+      if (
+        sourceLayout?.projectId !== legacy.projectId ||
+        sourceLayout.sha256 !== legacy.sourceIdmlSha256 ||
+        sourceArticle?.sourceSha256 !== legacy.sourceDocxSha256 ||
+        sourceArticle.sourceFileId !== legacy.sourceDocxFileId ||
+        sourceDocx?.projectId !== legacy.projectId ||
+        sourceDocx.sha256 !== legacy.sourceDocxSha256
+      ) {
+        throw new Error('COMPOSITION_SOURCE_IDENTITY_MISMATCH');
+      }
     }
-    const existing = this.issueCompositions.get(parsed.compositionId);
-    const byJob = [...this.issueCompositions.values()].find((entry) => entry.jobId === parsed.jobId);
-    const byDigest = [...this.issueCompositions.values()].find((entry) => entry.projectId === parsed.projectId && entry.requestDigest === parsed.requestDigest);
-    if ((existing && (existing.requestDigest !== parsed.requestDigest || existing.jobId !== parsed.jobId)) ||
-        (byJob && byJob.compositionId !== parsed.compositionId) ||
-        (byDigest && (byDigest.jobId !== parsed.jobId || byDigest.compositionId !== parsed.compositionId))) {
+
+    const existing = this.getIssueComposition(parsed.compositionId);
+    const byJob = this.findCompositionByJobId(parsed.jobId);
+    const byDigest = this.findCompositionByRequestDigest(parsed.projectId, parsed.requestDigest);
+    if (
+      (existing && (existing.requestDigest !== parsed.requestDigest || existing.jobId !== parsed.jobId)) ||
+      (byJob && byJob.compositionId !== parsed.compositionId) ||
+      (byDigest && (byDigest.jobId !== parsed.jobId || byDigest.compositionId !== parsed.compositionId))
+    ) {
       throw new Error('COMPOSITION_IDEMPOTENCY_RECORD_CONFLICT');
     }
+
     const existingV2 = existing ? IssueCompositionRecordV2Schema.safeParse(existing) : undefined;
     if (existing && existingV2?.success && v2.success) {
-      if (!sameCompositionIdentity(existingV2.data, v2.data) || !canAdvanceComposition(existingV2.data.lifecycleStatus, v2.data.lifecycleStatus)) {
+      if (
+        !sameCompositionIdentity(existingV2.data, v2.data) ||
+        !canAdvanceComposition(existingV2.data.lifecycleStatus, v2.data.lifecycleStatus)
+      ) {
         throw new Error('COMPOSITION_LIFECYCLE_TRANSITION_INVALID');
       }
-      if ((existingV2.data.producerBinding && JSON.stringify(existingV2.data.producerBinding) !== JSON.stringify(v2.data.producerBinding)) ||
-          (existingV2.data.refusalCode && existingV2.data.refusalCode !== v2.data.refusalCode)) {
+      if (
+        (existingV2.data.producerBinding && JSON.stringify(existingV2.data.producerBinding) !== JSON.stringify(v2.data.producerBinding)) ||
+        (existingV2.data.refusalCode && existingV2.data.refusalCode !== v2.data.refusalCode)
+      ) {
         throw new Error('COMPOSITION_PRODUCER_OR_REFUSAL_BINDING_IMMUTABLE');
       }
-      if ((existingV2.data.derivativeArtifactId && existingV2.data.derivativeArtifactId !== v2.data.derivativeArtifactId) ||
-          (existingV2.data.qcArtifactId && existingV2.data.qcArtifactId !== v2.data.qcArtifactId) ||
-          (existingV2.data.derivativeSha256 && existingV2.data.derivativeSha256 !== v2.data.derivativeSha256)) {
+      if (
+        (existingV2.data.derivativeArtifactId && existingV2.data.derivativeArtifactId !== v2.data.derivativeArtifactId) ||
+        (existingV2.data.qcArtifactId && existingV2.data.qcArtifactId !== v2.data.qcArtifactId) ||
+        (existingV2.data.derivativeSha256 && existingV2.data.derivativeSha256 !== v2.data.derivativeSha256)
+      ) {
         throw new Error('COMPOSITION_ARTIFACT_IDENTITY_CHANGED');
       }
     } else if (existing && !v2.success) {
-      if (JSON.stringify(existing) !== JSON.stringify(parsed)) throw new Error('LEGACY_COMPOSITION_RECORD_IMMUTABLE');
+      if (JSON.stringify(existing) !== JSON.stringify(parsed)) {
+        throw new Error('LEGACY_COMPOSITION_RECORD_IMMUTABLE');
+      }
       return;
     }
-    this.issueCompositions.set(parsed.compositionId, parsed);
-    this.persist();
+
+    this.runWriteTransaction(
+      () => {
+        this.requireStatements().upsertIssueComposition.run(
+          parsed.compositionId,
+          parsed.projectId,
+          parsed.jobId,
+          parsed.requestDigest,
+          JSON.stringify(parsed),
+        );
+      },
+      () => {
+        this.uncertainCompositionOverrides.set(parsed.compositionId, existing);
+      },
+    );
   }
 
   saveIssuePlan(plan: VersionedIssuePlan): void {
-    // Validate the persisted contract before mutating repository state. In particular,
-    // section identity and membership must survive both the in-memory and manifest paths.
     const parsed = VersionedIssuePlanSchema.parse(plan);
-    const existing = this.issuePlans.get(parsed.planId);
-    if (existing && existing.projectId !== parsed.projectId) throw new Error('SAYI_PLANI_PROJE_KIMLIGI_DEGISIMI_REDDEDILDI');
-    if (existing && parsed.version !== existing.version + 1) throw new Error('SAYI_PLANI_SURUM_ARTISI_GECERSIZ');
-    if (!existing && parsed.version !== 1) throw new Error('SAYI_PLANI_ILK_SURUMU_GECERSIZ');
+    const existing = this.getIssuePlan(parsed.planId);
+    if (existing && existing.projectId !== parsed.projectId) {
+      throw new Error('SAYI_PLANI_PROJE_KIMLIGI_DEGISIMI_REDDEDILDI');
+    }
+    if (existing && parsed.version !== existing.version + 1) {
+      throw new Error('SAYI_PLANI_SURUM_ARTISI_GECERSIZ');
+    }
+    if (!existing && parsed.version !== 1) {
+      throw new Error('SAYI_PLANI_ILK_SURUMU_GECERSIZ');
+    }
     const sectionIds = new Set((parsed.sectionConstraints ?? []).map((section) => section.sectionId));
     for (const item of parsed.articles) {
       if (item.sectionId !== undefined && !sectionIds.has(item.sectionId)) {
         throw new Error(`SAYI_PLANI_BOLUM_KIMLIGI_BULUNAMADI:${item.sectionId}`);
       }
     }
-    this.issuePlans.set(parsed.planId, parsed);
-    this.persist();
+
+    this.runWriteTransaction(() => {
+      this.requireStatements().upsertIssuePlan.run(
+        parsed.planId,
+        parsed.projectId,
+        parsed.version,
+        JSON.stringify(parsed),
+      );
+    });
   }
 
   getValidationContextForProject(projectId: string) {
@@ -774,67 +1698,6 @@ export class ProjectRepository {
       inspectedIdmlByFileId: new Map(Object.entries(snap.idmlReports)),
     };
   }
-
-  private persist(): void {
-    if (!this.initialized) return;
-    if (this.persistenceUncertain) {
-      this.restoreCommittedWorkspace();
-      throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
-    }
-    const workspace: PersistedWorkspace = {
-      schemaVersion: 1,
-      projects: [...this.projects.values()],
-      files: [...this.files.values()],
-      idmlReports: [...this.idmlReports.entries()],
-      articles: [...this.articles.entries()],
-      issuePlans: [...this.issuePlans.entries()],
-      designProfiles: [...this.designProfiles.entries()],
-      issueCompositions: [...this.issueCompositions.entries()],
-    };
-    const target = path.join(this.dataRoot, 'workspace-v1.json');
-    const temporary = path.join(this.dataRoot, `.workspace-${crypto.randomUUID()}.tmp`);
-    let renamed = false;
-    try {
-      this.fault?.('manifest-write');
-      const fd = openSync(temporary, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
-      try {
-        writeFileSync(fd, JSON.stringify(workspace));
-        fsyncSync(fd);
-      } finally { closeSync(fd); }
-      this.fault?.('manifest-rename');
-      renameSync(temporary, target);
-      renamed = true;
-      const directoryFd = openSync(this.dataRoot, fsConstants.O_RDONLY);
-      try {
-        this.fault?.('manifest-directory-fsync');
-        fsyncSync(directoryFd);
-      } finally { closeSync(directoryFd); }
-      this.rememberCommittedWorkspace(workspace);
-    } catch (error) {
-      try { if (existsSync(temporary)) unlinkSync(temporary); } catch { /* best effort temp cleanup */ }
-      if (renamed) this.persistenceUncertain = true;
-      this.restoreCommittedWorkspace();
-      throw error;
-    }
-  }
-
-  private rememberCommittedWorkspace(workspace: PersistedWorkspace): void {
-    this.committedWorkspace = structuredClone(workspace);
-    this.committedFileBuffers = new Map([...this.fileBuffers.entries()].map(([id, bytes]) => [id, Buffer.from(bytes)]));
-  }
-
-  private restoreCommittedWorkspace(): void {
-    if (!this.committedWorkspace) return;
-    const state = this.committedWorkspace;
-    this.projects = new Map(state.projects.map((value) => [value.projectId, value]));
-    this.files = new Map(state.files.map((value) => [value.fileId, value]));
-    this.fileBuffers = new Map([...this.committedFileBuffers.entries()].map(([id, bytes]) => [id, Buffer.from(bytes)]));
-    this.idmlReports = new Map(state.idmlReports);
-    this.articles = new Map(state.articles);
-    this.issuePlans = new Map(state.issuePlans);
-    this.designProfiles = new Map(state.designProfiles);
-    this.issueCompositions = new Map(state.issueCompositions ?? []);
-  }
 }
 
 const defaultProjectRoot = process.env.FOLIOWEAVE_DATA_DIR
@@ -847,13 +1710,23 @@ export const projectRepository = new ProjectRepository(defaultProjectRoot);
 
 type CompositionV2 = ReturnType<typeof IssueCompositionRecordV2Schema.parse>;
 function sameCompositionIdentity(a: CompositionV2, b: CompositionV2): boolean {
-  return a.compositionId === b.compositionId && a.jobId === b.jobId && a.projectId === b.projectId &&
-    a.planId === b.planId && a.planVersion === b.planVersion && a.idmlSourceFileId === b.idmlSourceFileId &&
-    a.idmlSourceSha256 === b.idmlSourceSha256 && JSON.stringify(a.articles) === JSON.stringify(b.articles) &&
-    a.requestDigest === b.requestDigest;
+  return (
+    a.compositionId === b.compositionId &&
+    a.jobId === b.jobId &&
+    a.projectId === b.projectId &&
+    a.planId === b.planId &&
+    a.planVersion === b.planVersion &&
+    a.idmlSourceFileId === b.idmlSourceFileId &&
+    a.idmlSourceSha256 === b.idmlSourceSha256 &&
+    JSON.stringify(a.articles) === JSON.stringify(b.articles) &&
+    a.requestDigest === b.requestDigest
+  );
 }
 
-function canAdvanceComposition(from: CompositionV2['lifecycleStatus'], to: CompositionV2['lifecycleStatus']): boolean {
+function canAdvanceComposition(
+  from: CompositionV2['lifecycleStatus'],
+  to: CompositionV2['lifecycleStatus'],
+): boolean {
   if (from === to) return true;
   const transitions: Record<CompositionV2['lifecycleStatus'], readonly CompositionV2['lifecycleStatus'][]> = {
     queued: ['running', 'reconciliation-required', 'failed'],

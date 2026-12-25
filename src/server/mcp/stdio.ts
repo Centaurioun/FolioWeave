@@ -255,6 +255,7 @@ export function preflightMcpDataDir(options: PreflightMcpDataDirOptions = {}): V
   if (validateOptionalExistingChildDirectory(projectsRoot, canonicalDataDir, source, 'projects-v1')) {
     validateOptionalExistingChildDirectory(path.join(projectsRoot, 'source-bytes'), projectsRoot, source, 'source-bytes');
     validateOptionalExistingManifest(path.join(projectsRoot, 'workspace-v1.json'), source);
+    validateOptionalExistingManifest(path.join(projectsRoot, 'workspace-v1.sqlite'), source);
   }
 
   return {

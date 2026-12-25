@@ -323,8 +323,9 @@ test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWE
   });
   const docxBuffer = await buildSyntheticDocxBuffer('simple-article');
   await repo.ingestBuffer(project.projectId, 'synthetic-article.docx', docxBuffer, false);
+  repo.close();
 
-  const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
+  const manifestPath = path.join(projectsRoot, 'workspace-v1.sqlite');
   const manifestBeforeHash = crypto.createHash('sha256').update(readFileSync(manifestPath)).digest('hex');
 
   const childEnv: Record<string, string> = {};

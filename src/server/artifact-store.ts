@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
-import { mkdir, open, readFile, readdir, lstat, link, rename, unlink, realpath } from 'node:fs/promises';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
+import { mkdir, open, readdir, lstat, link, rename, unlink, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { NativeArtifactMetadata, NativeArtifactMetadataSchema, type NativeJobState } from '../../packages/contracts/src/index.ts';
@@ -9,7 +9,12 @@ const MANIFEST = 'artifact-manifest-v1.json';
 const ManifestSchema = z.object({ schemaVersion: z.literal(1), artifacts: z.array(NativeArtifactMetadataSchema) }).strict();
 const HASH = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const SAFE_ID = /^art_[a-f0-9-]{36}$/;
+const STREAM_CHUNK_BYTES = 64 * 1024;
 type ValidationStatus = 'unverified' | 'structural';
+
+export type PutSourceInput =
+  | { projectId: string; bytes: Buffer; validationStatus?: ValidationStatus }
+  | { projectId: string; sourceFilePath: string; validationStatus?: ValidationStatus };
 
 export interface LocalArtifactStoreOptions {
   now?: () => number;
@@ -62,7 +67,15 @@ export class LocalArtifactStore {
     this.loaded = true;
   }
 
-  async putSource(input: { projectId: string; bytes: Buffer; validationStatus?: ValidationStatus }): Promise<NativeArtifactMetadata> {
+  getRoot(): string {
+    return this.root;
+  }
+
+  get isLoaded(): boolean {
+    return this.loaded;
+  }
+
+  async putSource(input: PutSourceInput): Promise<NativeArtifactMetadata> {
     return this.serialize(async () => this.put(input, 'source'));
   }
 
@@ -85,10 +98,53 @@ export class LocalArtifactStore {
   }
 
   async get(artifactId: string): Promise<NativeArtifactMetadata | null> {
+    return this.getSync(artifactId);
+  }
+
+  getSync(artifactId: string): NativeArtifactMetadata | null {
     this.requireLoaded();
     if (!SAFE_ID.test(artifactId)) return null;
     const value = this.artifacts.get(artifactId);
     return value ? { ...value } : null;
+  }
+
+  findSourceBySha256Sync(projectId: string, sha256: string): NativeArtifactMetadata | null {
+    this.requireLoaded();
+    for (const value of this.artifacts.values()) {
+      if (value.kind === 'source' && value.projectId === projectId && value.sha256 === sha256) {
+        return { ...value };
+      }
+    }
+    return null;
+  }
+
+  readSync(artifactId: string, expectedSha256?: string): Buffer {
+    this.requireLoaded();
+    const metadata = this.artifacts.get(artifactId);
+    if (!metadata || !SAFE_ID.test(artifactId)) throw new Error('Artifact not found');
+    if (expectedSha256 !== undefined && metadata.sha256 !== expectedSha256) {
+      throw new Error('Artifact integrity check failed');
+    }
+    const objectFilePath = this.objectPath(metadata);
+    const before = lstatSync(objectFilePath);
+    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
+      throw new Error('Unsafe artifact object');
+    }
+    const fd = openSync(objectFilePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    let bytes: Buffer;
+    try {
+      const after = fstatSync(fd);
+      if (!after.isFile() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino) {
+        throw new Error('Artifact object changed during read');
+      }
+      bytes = readFileSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    if (bytes.length !== metadata.sizeBytes || HASH(bytes) !== metadata.sha256) {
+      throw new Error('Artifact integrity check failed');
+    }
+    return bytes;
   }
 
   async read(artifactId: string): Promise<Buffer> {
@@ -151,7 +207,7 @@ export class LocalArtifactStore {
     const missingArtifactIds: string[] = [];
     const corruptArtifactIds: string[] = [];
     for (const metadata of this.artifacts.values()) {
-      try { await this.read(metadata.artifactId); }
+      try { await this.verifyObjectStreaming(metadata); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') missingArtifactIds.push(metadata.artifactId);
         else corruptArtifactIds.push(metadata.artifactId);
@@ -210,9 +266,27 @@ export class LocalArtifactStore {
     });
   }
 
-  private async put(input: { projectId: string; bytes: Buffer; validationStatus?: ValidationStatus; sourceArtifactId?: string; jobId?: string; cleanupEligible?: boolean }, kind: 'source' | 'derivative' | 'report'): Promise<NativeArtifactMetadata> {
+  private async put(
+    input: {
+      projectId: string;
+      bytes?: Buffer;
+      sourceFilePath?: string;
+      validationStatus?: ValidationStatus;
+      sourceArtifactId?: string;
+      jobId?: string;
+      cleanupEligible?: boolean;
+    },
+    kind: 'source' | 'derivative' | 'report',
+  ): Promise<NativeArtifactMetadata> {
     this.requireWritable();
-    if (!input.projectId || input.projectId.length > 128 || !Buffer.isBuffer(input.bytes)) throw new Error('Invalid artifact input');
+    const hasBytes = Buffer.isBuffer(input.bytes);
+    const hasSourceFile = typeof input.sourceFilePath === 'string' && input.sourceFilePath.length > 0;
+    if (!input.projectId || input.projectId.length > 128 || (hasBytes === hasSourceFile)) {
+      throw new Error('Invalid artifact input');
+    }
+    if (hasSourceFile && !isAbsolute(input.sourceFilePath!)) {
+      throw new Error('Artifact source file path must be absolute');
+    }
     if (input.validationStatus !== undefined && input.validationStatus !== 'unverified' && input.validationStatus !== 'structural') {
       throw new Error('Native-app-verified status requires validated native proof evidence');
     }
@@ -220,17 +294,50 @@ export class LocalArtifactStore {
     const folder = join(this.root, 'objects', kind);
     const finalPath = join(folder, `${artifactId}.blob`);
     const tempPath = join(folder, `.tmp-${randomUUID()}`);
-    const originalHash = HASH(input.bytes);
+    let originalHash: string;
+    let writtenBytes = 0;
     try {
+      const hasher = createHash('sha256');
       const file = await open(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
       try {
-        await file.writeFile(input.bytes);
+        if (hasBytes) {
+          const bytes = input.bytes!;
+          for (let offset = 0; offset < bytes.length; offset += STREAM_CHUNK_BYTES) {
+            const chunk = bytes.subarray(offset, Math.min(offset + STREAM_CHUNK_BYTES, bytes.length));
+            hasher.update(chunk);
+            await file.write(chunk, 0, chunk.length);
+            writtenBytes += chunk.length;
+          }
+        } else {
+          const sourcePath = input.sourceFilePath!;
+          const srcBefore = await lstat(sourcePath);
+          if (!srcBefore.isFile() || srcBefore.isSymbolicLink() || srcBefore.nlink !== 1 || (srcBefore.mode & 0o077) !== 0) {
+            throw new Error('Unsafe artifact upload source file');
+          }
+          const srcHandle = await open(sourcePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+          try {
+            const srcAfter = await srcHandle.stat();
+            if (!srcAfter.isFile() || srcAfter.nlink !== 1 || srcBefore.dev !== srcAfter.dev || srcBefore.ino !== srcAfter.ino) {
+              throw new Error('Artifact upload source file changed during read');
+            }
+            const chunkBuf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+            while (true) {
+              const { bytesRead } = await srcHandle.read(chunkBuf, 0, STREAM_CHUNK_BYTES, null);
+              if (bytesRead === 0) break;
+              const slice = chunkBuf.subarray(0, bytesRead);
+              hasher.update(slice);
+              await file.write(slice, 0, bytesRead);
+              writtenBytes += bytesRead;
+            }
+          } finally {
+            await srcHandle.close();
+          }
+        }
+        originalHash = hasher.digest('hex');
         await this.fault('artifact-write');
         await file.sync();
         await this.fault('artifact-sync');
       } finally { await file.close(); }
-      const check = await readFile(tempPath);
-      if (HASH(check) !== originalHash) throw new Error('Artifact changed before publication');
     } catch (error) {
       try { await unlink(tempPath); } catch { /* absent after an earlier failure */ }
       throw error;
@@ -240,16 +347,13 @@ export class LocalArtifactStore {
       await unlink(tempPath);
       await this.syncDirectory(folder);
       await this.fault('artifact-rename');
-      const stat = await lstat(finalPath);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error('Unsafe published artifact');
-      const stored = await readFile(finalPath);
-      if (stored.length !== input.bytes.length || HASH(stored) !== originalHash) throw new Error('Published artifact integrity check failed');
+      const verified = await this.verifyFileStreaming(finalPath, writtenBytes, originalHash);
       const metadata = NativeArtifactMetadataSchema.parse({
         schemaVersion: 1,
         artifactId,
         kind,
         sha256: originalHash,
-        sizeBytes: stored.length,
+        sizeBytes: verified.sizeBytes,
         createdAt: new Date(this.now()).toISOString(),
         projectId: input.projectId,
         ...(input.sourceArtifactId ? { sourceArtifactId: input.sourceArtifactId } : {}),
@@ -267,6 +371,45 @@ export class LocalArtifactStore {
       // A published but unmanifested blob is deliberately retained and reported as orphan.
       try { await unlink(tempPath); } catch { /* temp may already be gone */ }
       throw error;
+    }
+  }
+
+  private async verifyObjectStreaming(metadata: NativeArtifactMetadata): Promise<void> {
+    const objectFilePath = this.objectPath(metadata);
+    await this.verifyFileStreaming(objectFilePath, metadata.sizeBytes, metadata.sha256);
+  }
+
+  private async verifyFileStreaming(
+    filePath: string,
+    expectedSize: number,
+    expectedSha256: string,
+  ): Promise<{ sizeBytes: number; sha256: string }> {
+    const before = await lstat(filePath);
+    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
+      throw new Error('Unsafe published artifact');
+    }
+    const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const after = await handle.stat();
+      if (!after.isFile() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino) {
+        throw new Error('Artifact object changed during verification');
+      }
+      const hasher = createHash('sha256');
+      const chunkBuf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+      let totalBytes = 0;
+      while (true) {
+        const { bytesRead } = await handle.read(chunkBuf, 0, STREAM_CHUNK_BYTES, null);
+        if (bytesRead === 0) break;
+        hasher.update(chunkBuf.subarray(0, bytesRead));
+        totalBytes += bytesRead;
+      }
+      const actualHash = hasher.digest('hex');
+      if (totalBytes !== expectedSize || actualHash !== expectedSha256) {
+        throw new Error('Published artifact integrity check failed');
+      }
+      return { sizeBytes: totalBytes, sha256: actualHash };
+    } finally {
+      await handle.close();
     }
   }
 

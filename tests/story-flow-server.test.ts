@@ -366,7 +366,15 @@ test('Story Flow keeps unrelated articles unconstrained beside persisted section
 
 test('Story Flow analysis rejects stale report identity instead of serving it as current', async (t) => {
   const context = await makeContext(t);
-  context.report.sha256 = 'a'.repeat(64);
+  const { DatabaseSync } = await import('node:sqlite');
+  const staleReport = { ...context.report, sha256: 'a'.repeat(64) };
+  const db = new DatabaseSync(context.repository.getDatabasePath());
+  try {
+    db.prepare('UPDATE idml_reports SET sha256 = ?, report_json = ? WHERE file_id = ?')
+      .run(staleReport.sha256, JSON.stringify(staleReport), context.idml.fileId);
+  } finally {
+    db.close();
+  }
   const response = await postAnalysis(context);
 
   assert.equal(response.status, 409);
