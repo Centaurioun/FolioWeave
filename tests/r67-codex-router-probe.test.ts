@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createProbeReceipt, runOwnedProbeProtocol, runIsolatedCodexProbe, validateR67SyntheticInputs, R67_BRIDGE_SHA256 } from '../scripts/r67-codex-app-server-probe.ts';
-import { ProbeFailure } from '../scripts/r67-codex-probe-diagnostics.ts';
+import { ProbeFailure, type R67Diagnostic } from '../scripts/r67-codex-probe-diagnostics.ts';
 const fixture = {projectId:'project-1',jobId:'job-1',forbiddenProjectId:'project-2'};
 const options = {serverName:'folio',expectedCommand:'bridge',expectedArgs:['shim'],fixture,timeoutMs:5000,stageTimeoutMs:800};
 // The child only speaks a synthetic local protocol. Its secret appears in every
@@ -239,4 +239,17 @@ test('synthetic input policy rejects changed bindings, fixture, socket and bridg
     assert.throws(() => validateR67SyntheticInputs(root,config,scenario,digest),
       (error: unknown) => error instanceof ProbeFailure && error.code === 'preflight_failed');
   }
+});
+test('probe propagates one sanitized refusal through the protocol options', async () => {
+  const records: R67Diagnostic[] = [];
+  const receipt = createProbeReceipt();
+  await assert.rejects(runOwnedProbeProtocol(mock('initialize','notification'),
+    {...options,onDiagnostic:record => records.push(record)},receipt),
+    (error: unknown) => error instanceof ProbeFailure && error.code === 'unexpected_notification');
+  assert.equal(records.length,1);
+  assert.equal(records[0].method,'UNKNOWN');
+  assert.equal(records[0].validation,'unknown_method');
+  assert.equal(records[0].stage,'initialize');
+  assert.doesNotMatch(JSON.stringify(records),/CANARY_SECRET|\/Users\/private/);
+  assert.equal(receipt.cleanup,'closed');
 });

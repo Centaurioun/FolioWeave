@@ -9,7 +9,7 @@ import { ReadIpcClientConfigSchema } from '../src/server/mcp/read-ipc-contract.t
 import { ReadId, READ_SCHEMA_VERSION } from '../src/server/mcp/read-contract.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
-import { consumeProbeJournal, ProbeFailure, stageMethod, ProbeReceiptSchema, validateProbeSocketPaths, validateProbeTempParent, type ProbeJournal, type ProbeMethod, type ProbeStage, type ProbeCode } from './r67-codex-probe-diagnostics.ts';
+import { consumeProbeJournal, ProbeFailure, stageMethod, ProbeReceiptSchema, validateProbeSocketPaths, validateProbeTempParent, type R67Diagnostic, type ProbeJournal, type ProbeMethod, type ProbeStage, type ProbeCode } from './r67-codex-probe-diagnostics.ts';
 import { tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
 import type { Writable } from 'node:stream';
@@ -65,6 +65,7 @@ export interface ProbeProtocolOptions {
   expectedArgs?: string[];
   stageTimeoutMs?: number;
   signal?: AbortSignal;
+  onDiagnostic?: (record: R67Diagnostic) => void;
 }
 
 type Shape = 'object' | 'array' | 'null' | 'scalar' | 'unread';
@@ -125,7 +126,7 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
       if (!child.stdin.writable || child.stdin.destroyed) throw new Error('PIPE_CLOSED');
       child.stdin.write(JSON.stringify(message) + '\n');
     };
-    const router = createMessageRouter(child.stdout, send);
+    const router = createMessageRouter(child.stdout, send, options.onDiagnostic);
     const nonempty = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
     const threadShape = (v: unknown): v is RecordValue => object(v) && nonempty(v.id) &&
       nonempty(v.sessionId) && typeof v.ephemeral === 'boolean' && nonempty(v.cwd) &&
@@ -239,6 +240,7 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
 
 export interface IsolatedProbeOptions {
   authorization: 'R67_SYNTHETIC_ONLY';
+  onDiagnostic?: (record: R67Diagnostic) => void;
   attempt: ReturnType<typeof claimR67Attempt>;
   root: string;
   ipcConfig: unknown;
@@ -644,5 +646,5 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   });
   // On any setup or probe failure, retain the synthetic root and its known
   // codex-home/work/home/tmp entries for the caller to inspect and dispose.
-  return runOwnedProbeProtocol(child, { serverName: SERVER, expectedCommand: bridgeCommand, expectedArgs: bridgeArgs, fixture, cwd, timeoutMs: 45_000, stageTimeoutMs: 15_000 }, options.receipt, options.journal, journalIndex, gate);
+  return runOwnedProbeProtocol(child, { serverName: SERVER, expectedCommand: bridgeCommand, expectedArgs: bridgeArgs, fixture, cwd, timeoutMs: 45_000, stageTimeoutMs: 15_000, onDiagnostic: options.onDiagnostic }, options.receipt, options.journal, journalIndex, gate);
 }

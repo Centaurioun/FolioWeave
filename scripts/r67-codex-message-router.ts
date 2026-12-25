@@ -1,5 +1,5 @@
 import type { Readable } from 'node:stream';
-import { ProbeFailure, type ProbeCode, type ProbeStage } from './r67-codex-probe-diagnostics.ts';
+import { ProbeFailure, R67DiagnosticSchema, classifyR67Method, type R67Diagnostic, type ProbeCode, type ProbeStage } from './r67-codex-probe-diagnostics.ts';
 
 type ObjectValue = Record<string, unknown>;
 const object = (v: unknown): v is ObjectValue => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -26,7 +26,8 @@ type Pending = {
  *
  * One reader for the entire process lifetime. Only the probe's lifecycle events
  * are accepted. Peer strings and payloads never enter errors or diagnostics. */
-export function createMessageRouter(input: Readable, send: (message: ObjectValue) => void) {
+export function createMessageRouter(input: Readable, send: (message: ObjectValue) => void,
+  onDiagnostic?: (record: R67Diagnostic) => void) {
   let pending: Pending | null = null;
   let failure: ProbeFailure | null = null;
   let stage: ProbeStage = 'process_start';
@@ -45,10 +46,51 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
   let closing = false;
   let finishResolve: (() => void) | undefined;
   let finishReject: ((error: ProbeFailure) => void) | undefined;
-  const fail = (code: ProbeCode): ProbeFailure => {
+  type FrameInfo = Pick<R67Diagnostic, 'messageClass'|'method'|'lifecycle'|'parameterShape'|'encodedBytes'|'correlation'|'requestId'>;
+  const emptyFrame = (encodedBytes = 0): FrameInfo => ({
+    messageClass:'invalid', method:'NONE', lifecycle:'none', parameterShape:'missing',
+    encodedBytes, correlation:'none', requestId:null,
+  });
+  let activeFrame: FrameInfo | null = null;
+  function describeFrame(message: unknown, encodedBytes: number): FrameInfo {
+    const info = emptyFrame(encodedBytes);
+    if (!object(message)) return info;
+    const hasMethod = 'method' in message;
+    const hasId = 'id' in message;
+    info.messageClass = hasMethod ? hasId ? 'server_request' : 'notification' : hasId ? 'response' : 'invalid';
+    info.method = hasMethod ? classifyR67Method(message.method) : 'NONE';
+    info.lifecycle = info.method === 'thread/started' ? 'thread_started' :
+      info.method === 'thread/status/changed' ? 'thread_status_changed' : 'none';
+    info.parameterShape = !('params' in message) ? 'missing' : message.params === null ? 'null' :
+      Array.isArray(message.params) ? 'array' : object(message.params) ? 'object' : 'scalar';
+    if (hasId && Number.isSafeInteger(message.id) && (message.id as number) >= 1 && (message.id as number) <= 9) {
+      info.requestId = message.id as number;
+    }
+    if (info.messageClass === 'response') {
+      info.correlation = info.requestId === null ? 'unusable' :
+        pending && pending.id === info.requestId ? 'matched' : 'mismatched';
+    }
+    return info;
+  }
+  const fail = (code: ProbeCode, reason?: R67Diagnostic['validation']): ProbeFailure => {
     if (!failure) {
       const elapsed = pending ? Math.min(60_000, Math.round(performance.now() - pending.started)) : 0;
       failure = new ProbeFailure(pending?.stage ?? stage, code, pending?.id ?? null, elapsed);
+      if (onDiagnostic) {
+        const frame = activeFrame ?? { ...emptyFrame(), messageClass:'none' as const };
+        const validation: R67Diagnostic['validation'] = reason ??
+          (code === 'frame_limit' || code === 'notification_limit' ? 'limit' :
+           code === 'invalid_utf8' || code === 'invalid_json' ? 'invalid_encoding' :
+           code === 'id_mismatch' ? 'identity_mismatch' :
+           code === 'unexpected_notification' && frame.method === 'UNKNOWN' ? 'unknown_method' :
+           code === 'unexpected_notification' || code === 'unexpected_request' ? 'disallowed' :
+           code === 'result_mismatch' ? 'invalid_params' :
+           code === 'invalid_frame' ? 'invalid_envelope' : 'other');
+        // Only bounded values assembled above reach the callback. A failing
+        // observer cannot change the refusal or authorize a frame.
+        const record = R67DiagnosticSchema.parse({stage:pending?.stage ?? stage, category:code, ...frame, validation});
+        try { onDiagnostic(record); } catch { /* diagnostic delivery is best effort */ }
+      }
       if (pending) {
         const p = pending; pending = null; p.cleanup(); p.reject(failure);
       }
@@ -80,7 +122,7 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
             !nonempty(thread.id) || !nonempty(thread.sessionId) || thread.ephemeral !== true ||
             !nonempty(thread.cwd) || !Array.isArray(thread.turns) || thread.turns.length !== 0 ||
             (threadId !== null && threadId !== thread.id)) {
-          fail('result_mismatch'); return;
+          fail('result_mismatch', threadId !== null && object(thread) && thread.id !== threadId ? 'identity_mismatch' : 'invalid_params'); return;
         }
         startedSeen = true; threadId = thread.id; return;
       }
@@ -93,8 +135,10 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
         // probe's lifecycle policy.
         const allowedStage = ['thread','discovery','status','projects','overview','job','denial'].includes(stage);
         const status = message.params.status;
-        if (!allowedStage || closing || idleSeen || !threadId || message.params.threadId !== threadId ||
-            !object(status) || status.type !== 'idle') {
+        if (threadId && message.params.threadId !== threadId) {
+          fail('unexpected_notification', 'identity_mismatch'); return;
+        }
+        if (!allowedStage || closing || idleSeen || !threadId || !object(status) || status.type !== 'idle') {
           fail('unexpected_notification'); return;
         }
         idleSeen = true;
@@ -111,7 +155,7 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
     if (pending.stage === 'thread') {
       const thread = message.result.thread;
       if (!object(thread) || !nonempty(thread.id) || (threadId !== null && thread.id !== threadId)) {
-        fail('result_mismatch'); return;
+        fail('result_mismatch', threadId !== null && object(thread) && thread.id !== threadId ? 'identity_mismatch' : 'invalid_params'); return;
       }
       threadId = thread.id;
     }
@@ -135,6 +179,7 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
       const count = stop - offset;
       const required = frameLength + count;
       if (required > MAX_FRAME || (count > 0 && ++frameFragments > MAX_FRAME_FRAGMENTS)) {
+        activeFrame = emptyFrame(Math.min(required, MAX_FRAME));
         fail('frame_limit'); return;
       }
       if (required > frame.length) {
@@ -147,6 +192,8 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
       bytes.copy(frame, frameLength, offset, stop);
       frameLength = required;
       if (end < 0) break;
+      const encodedBytes = frameLength;
+      activeFrame = emptyFrame(encodedBytes);
       let decoded: string;
       try { decoded = new TextDecoder('utf-8', {fatal:true}).decode(frame.subarray(0, frameLength)); }
       catch { fail('invalid_utf8'); return; }
@@ -154,7 +201,9 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
       frameFragments = 0;
       let parsed: unknown;
       try { parsed = JSON.parse(decoded); } catch { fail('invalid_json'); return; }
+      activeFrame = describeFrame(parsed, encodedBytes);
       receive(parsed);
+      activeFrame = null;
       offset = end + 1;
     }
   });

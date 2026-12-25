@@ -5,7 +5,7 @@ import { mkdtempSync, realpathSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { createProbeJournal, consumeProbeJournal } from '../scripts/r67-codex-probe-diagnostics.ts';
+import { createProbeJournal, consumeProbeJournal, R67DiagnosticSchema, type R67Diagnostic } from '../scripts/r67-codex-probe-diagnostics.ts';
 import { createMessageRouter } from '../scripts/r67-codex-message-router.ts';
 
 function setup() {
@@ -252,4 +252,56 @@ test('journal capability rejects structural copies and can be consumed only once
     consumeProbeJournal(journal,root,runId);
     assert.throws(() => consumeProbeJournal(journal,root,runId), /R67_INVALID_PROBE_JOURNAL/);
   } finally { rmSync(parent,{recursive:true,force:true}); }
+});
+test('first refusal emits a bounded known method diagnostic without peer data', async () => {
+  const input = new PassThrough();
+  const records: R67Diagnostic[] = [];
+  const router = createMessageRouter(input, () => {}, record => records.push(record));
+  const pending = router.request('config','config/read',{},1000);
+  const wire = JSON.stringify({method:'thread/status/changed',params:{threadId:'PRIVATE_CANARY',status:{type:'idle'}}});
+  input.write(wire + '\n');
+  input.write(JSON.stringify({method:'PRIVATE_CANARY',params:'PRIVATE_CANARY'}) + '\n');
+  await assert.rejects(pending);
+  assert.equal(records.length,1);
+  assert.deepEqual(R67DiagnosticSchema.parse(records[0]), {
+    stage:'config',category:'unexpected_notification',messageClass:'notification',method:'thread/status/changed',
+    lifecycle:'thread_status_changed',parameterShape:'object',validation:'disallowed',
+    encodedBytes:Buffer.byteLength(wire),correlation:'none',requestId:null,
+  });
+  assert.doesNotMatch(JSON.stringify(records), /PRIVATE_CANARY/);
+  input.end();
+});
+test('unknown methods, server requests and correlation never retain arbitrary values', async () => {
+  for (const [message,expected] of [
+    [{method:'PRIVATE_CANARY',params:['PRIVATE_CANARY']},{messageClass:'notification',method:'UNKNOWN',parameterShape:'array',validation:'unknown_method'}],
+    [{method:'item/commandExecution/requestApproval',id:3,params:null},{messageClass:'server_request',method:'item/commandExecution/requestApproval',parameterShape:'null',validation:'disallowed'}],
+    [{id:'PRIVATE_CANARY',result:{}},{messageClass:'response',method:'NONE',correlation:'unusable',requestId:null,validation:'identity_mismatch'}],
+    [{id:8,result:{}},{messageClass:'response',method:'NONE',correlation:'mismatched',requestId:8,validation:'identity_mismatch'}],
+  ] as const) {
+    const input = new PassThrough();
+    const records: R67Diagnostic[] = [];
+    const router = createMessageRouter(input, () => {}, record => records.push(record));
+    const pending = router.request('initialize','initialize',{},1000);
+    input.write(JSON.stringify(message) + '\n');
+    await assert.rejects(pending);
+    assert.equal(records.length,1);
+    for (const [key,value] of Object.entries(expected)) assert.equal(records[0][key as keyof R67Diagnostic],value);
+    assert.doesNotMatch(JSON.stringify(records),/PRIVATE_CANARY/);
+    input.end();
+  }
+});
+test('malformed frames report only bounded metadata and observer failures cannot alter refusal', async () => {
+  for (const [wire,category] of [[Buffer.from([0xff,10]),'invalid_utf8'],[Buffer.from('{PRIVATE_CANARY\n'),'invalid_json']] as const) {
+    const input = new PassThrough();
+    const records: R67Diagnostic[] = [];
+    const router = createMessageRouter(input, () => {}, record => { records.push(record); throw new Error('observer'); });
+    const pending = router.request('initialize','initialize',{},1000);
+    input.write(wire);
+    await assert.rejects(pending, (error: any) => error.code === category);
+    assert.equal(records[0].category,category);
+    assert.equal(records[0].messageClass,'invalid');
+    assert.equal(records[0].validation,'invalid_encoding');
+    assert.doesNotMatch(JSON.stringify(records),/PRIVATE_CANARY/);
+    input.end();
+  }
 });
