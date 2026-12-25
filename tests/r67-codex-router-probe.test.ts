@@ -48,6 +48,10 @@ function mock(stage = '', fault = '', stuck = false) {
           case 'abort-late': process.stderr.write('READY'); return setTimeout(() => reply(m.id,{secret}),80);
           case 'bad-notification': return process.stdout.write(JSON.stringify({method:'thread/started',params:{thread:{id:secret}}})+'\\n');
           case 'mismatched-notification': process.stdout.write(JSON.stringify({method:'thread/started',params:{thread:{...thread,id:'other'}}})+'\\n'); return reply(m.id,{thread,approvalPolicy:'never',sandbox:{type:'readOnly',networkAccess:false}});
+          case 'bad-config': return reply(m.id,{config:{mcp_servers:{folio:{command:'untrusted',args:['shim'],env_vars:['FW_READ_IPC_CONFIG']}}}});
+          case 'bad-discovery': return reply(m.id,{data:[{name:'other',tools:{}}]});
+          case 'bad-project': return reply(m.id,{isError:false,structuredContent:{result:{status:'OK',kind:'get_project_overview',data:{projectId:'other'}}}});
+          case 'bad-denial': return reply(m.id,{isError:false,structuredContent:{result:{status:'OK',kind:'get_project_overview',data:{projectId:'project-2'}}}});
           case 'bad-policy': return reply(m.id,{thread,approvalPolicy:'on-request',sandbox:{type:'readOnly',networkAccess:false}});
           case 'bad-sandbox': return reply(m.id,{thread,approvalPolicy:'never',sandbox:{type:'dangerFullAccess'}});
           case 'rpc': return process.stdout.write(JSON.stringify({id:m.id,error:{message:secret}})+'\\n');
@@ -124,4 +128,72 @@ test('abort during shutdown preserves cancellation through cleanup', async () =>
     (error: unknown) => error instanceof ProbeFailure && error.stage === 'shutdown' && error.code === 'cancelled');
   assert.equal(receipt.lastCompletedStage,'denial');
   assert.equal(receipt.cleanup,'closed');
+});
+for (const [stage,fault,code] of [
+  ['config','bad-config','config_mismatch'],
+  ['discovery','bad-discovery','result_mismatch'],
+  ['overview','bad-project','result_mismatch'],
+  ['denial','bad-denial','result_mismatch'],
+] as const) {
+  test('rejects conflicting ' + stage + ' evidence', async () => {
+    const receipt = createProbeReceipt();
+    await assert.rejects(runOwnedProbeProtocol(mock(stage,fault),options,receipt), (error: unknown) => {
+      assert.ok(error instanceof ProbeFailure);
+      assert.equal(error.stage,stage);
+      assert.equal(error.code,code);
+      assert.doesNotMatch(JSON.stringify({error,receipt}),/CANARY_SECRET|\/Users\/private/);
+      return true;
+    });
+    assert.equal(receipt.cleanup,'closed');
+  });
+}
+test('cancelled request cannot be completed by a late response', async () => {
+  const child = mock('initialize','abort-late');
+  const controller = new AbortController();
+  child.stderr.on('data', data => {
+    if (String(data).includes('READY')) controller.abort();
+  });
+  const receipt = createProbeReceipt();
+  await assert.rejects(runOwnedProbeProtocol(child,{...options,signal:controller.signal},receipt),
+    (error: unknown) => error instanceof ProbeFailure && error.stage === 'initialize' && error.code === 'cancelled');
+  assert.equal(receipt.cleanup,'closed');
+  assert.equal(receipt.lastCompletedStage,'process_start');
+});
+test('timed out request cannot be completed by a late response', async () => {
+  const receipt = createProbeReceipt();
+  await assert.rejects(runOwnedProbeProtocol(mock('initialize','late'),{...options,stageTimeoutMs:300},receipt),
+    (error: unknown) => error instanceof ProbeFailure && error.stage === 'initialize' && error.code === 'timeout');
+  assert.equal(receipt.cleanup,'closed');
+  assert.equal(receipt.lastCompletedStage,'process_start');
+});
+for (const fault of ['exit-nonzero','exit-signal']) {
+  test('reports synthetic ' + fault + ' during shutdown', async () => {
+    const receipt = createProbeReceipt();
+    await assert.rejects(runOwnedProbeProtocol(mock('',fault),options,receipt),
+      (error: unknown) => error instanceof ProbeFailure && error.stage === 'shutdown' && error.code === 'process_error');
+    assert.equal(receipt.cleanup,'closed');
+    assert.equal(receipt.lastCompletedStage,'denial');
+    if (fault === 'exit-nonzero') assert.equal(receipt.exitCode,7);
+    else assert.equal(receipt.signal,'SIGTERM');
+  });
+}
+test('uncertain cleanup retains the primary failure without signalling the group', async () => {
+  const child = mock('initialize','rpc',true);
+  const receipt = createProbeReceipt();
+  try {
+    await assert.rejects(runOwnedProbeProtocol(child,options,receipt),
+      (error: unknown) => error instanceof ProbeFailure && error.stage === 'initialize' && error.code === 'rpc_error');
+    assert.equal(receipt.cleanup,'not_quiescent');
+    assert.equal(child.signalCode,null);
+    assert.equal(child.exitCode,null);
+    assert.doesNotMatch(JSON.stringify(receipt),/CANARY_SECRET|\/Users\/private/);
+  } finally {
+    // This test created the synthetic child and owns its cleanup.
+    if (child.exitCode === null && child.signalCode === null) {
+      child.ref();
+      const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+      child.kill('SIGKILL');
+      await closed;
+    }
+  }
 });

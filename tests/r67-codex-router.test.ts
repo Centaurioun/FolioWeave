@@ -202,3 +202,27 @@ test('RPC errors disclose only the fixed failure fields', async () => {
     return true;
   });
 });
+test('rejects every pinned server request without sending an approval or tool response', async () => {
+  for (const method of [
+    'item/commandExecution/requestApproval','item/fileChange/requestApproval',
+    'item/tool/requestUserInput','mcpServer/elicitation/request',
+    'item/permissions/requestApproval','item/tool/call','account/chatgptAuthTokens/refresh',
+    'attestation/generate','applyPatchApproval','execCommandApproval',
+  ]) {
+    const {router,emit,sent} = setup();
+    const pending = router.request('initialize','initialize',{},1000);
+    emit({id:1,method,params:{secret:'PRIVATE_CANARY'}});
+    await assert.rejects(pending, (error: any) =>
+      error.code === 'unexpected_request' && !JSON.stringify(error).includes('PRIVATE_CANARY'));
+    assert.equal(sent.length,1);
+  }
+});
+test('rejects notification floods on the first disallowed event', async () => {
+  const {router,input} = setup();
+  const pending = router.request('initialize','initialize',{},1000);
+  const line = JSON.stringify({method:'unknown/PRIVATE_CANARY',params:{}}) + '\n';
+  input.write(line.repeat(1000));
+  await assert.rejects(pending, (error: any) =>
+    error.code === 'unexpected_notification' && !JSON.stringify(error).includes('PRIVATE_CANARY'));
+  input.end();
+});
