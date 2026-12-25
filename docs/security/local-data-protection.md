@@ -9,7 +9,19 @@ Use a new destination path for each backup and restore. Existing destinations ar
 ```sh
 ./node_modules/.bin/tsx tools/local-backup.ts create-application "$FOLIOWEAVE_DATA_DIR" "/secure/location/folio-backup-20261026"
 ./node_modules/.bin/tsx tools/local-backup.ts restore-application "/secure/location/folio-backup-20261026" "/new/private/folio-data"
+./node_modules/.bin/tsx tools/local-backup.ts audit-artifacts "$FOLIOWEAVE_DATA_DIR"
+./node_modules/.bin/tsx tools/local-backup.ts cleanup-artifacts "$FOLIOWEAVE_DATA_DIR" --dry-run
+./node_modules/.bin/tsx tools/local-backup.ts cleanup-artifacts "$FOLIOWEAVE_DATA_DIR" --confirm-quarantine-orphans --quarantine-dir "/secure/location/folio-quarantine-20261026"
+./node_modules/.bin/tsx tools/local-backup.ts cleanup-artifacts "$FOLIOWEAVE_DATA_DIR" --confirm-cleanup-derivatives
 ```
+
+Matching `package.json` scripts are available as `bun run backup:audit-artifacts -- "$FOLIOWEAVE_DATA_DIR"` and `bun run backup:cleanup-artifacts -- "$FOLIOWEAVE_DATA_DIR" ...`.
+
+- `audit-artifacts <data-root>` acquires the exclusive offline data-root lease, runs `LocalArtifactStore.audit()`, and prints sorted `orphanFileIds`, `missingArtifactIds`, and `corruptArtifactIds` as JSON without modifying files.
+- `cleanup-artifacts <data-root>` defaults to `--dry-run` (making zero filesystem writes) and prints planned orphan quarantine and eligible derivative cleanup IDs.
+- `--confirm-quarantine-orphans --quarantine-dir <new-quarantine-dir>` moves only unmanifested `.blob` files from `artifacts-v1/objects/` into a new external `0700` quarantine directory with `0600` files (enforcing `O_NOFOLLOW`, single-link regular file, and owner-only checks) instead of deleting bytes, unblocking `create-application` while preserving forensic evidence.
+- `--confirm-cleanup-derivatives` loads `NativeJobStore`, runs `jobStore.recover()`, and invokes `LocalArtifactStore.cleanupEligibleDerivatives()`, removing only manifested `cleanupEligible` derivatives whose jobs are in terminal `succeeded` or `failed` states while preserving all source artifacts.
+- Failed `create-application` or `restore-application` runs preserve the `Artifact backup failed integrity or orphan checks` error prefix and append the exact sorted `orphanFileIds`, `missingArtifactIds`, and `corruptArtifactIds`.
 
 The legacy `create` and `restore` operations continue to handle one `ProjectRepository` workspace. The application operations are bounded to 1 GiB and 20,000 files by default. Payload and manifest files are SHA-256 checked; files and directories are created with owner-only permissions. Symlinks, hard links, traversal paths, unmanifested content, incomplete backups, corrupt hashes and existing destinations are refused. Restore builds a private staging tree and publishes it atomically.
 

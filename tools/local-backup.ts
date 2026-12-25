@@ -1,9 +1,97 @@
-import { createApplicationBackup, createLocalBackup, restoreApplicationBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
+import {
+  auditApplicationArtifacts,
+  cleanupApplicationArtifacts,
+  createApplicationBackup,
+  createLocalBackup,
+  restoreApplicationBackup,
+  restoreLocalBackup,
+  type ArtifactCleanupOptions,
+} from '../src/server/local-backup.ts';
+
+const USAGE =
+  'Usage: tsx tools/local-backup.ts ' +
+  'create <workspace-dir> <new-backup-dir> | ' +
+  'restore <backup-dir> <new-workspace-dir> | ' +
+  'create-application <data-root> <new-backup-dir> | ' +
+  'restore-application <backup-dir> <new-data-root> | ' +
+  'audit-artifacts <data-root> | ' +
+  'cleanup-artifacts <data-root> [--dry-run] [--confirm-quarantine-orphans --quarantine-dir <new-quarantine-dir>] [--confirm-cleanup-derivatives]';
+
+function parseCleanupArgs(args: readonly string[]): { dataRoot: string; options: ArtifactCleanupOptions } {
+  const [dataRoot, ...flags] = args;
+  if (!dataRoot || dataRoot.startsWith('--')) {
+    throw new Error(USAGE);
+  }
+  let explicitDryRun = false;
+  let confirmQuarantineOrphans = false;
+  let confirmCleanupDerivatives = false;
+  let quarantineDir: string | undefined;
+
+  for (let i = 0; i < flags.length; i++) {
+    const flag = flags[i]!;
+    if (flag === '--dry-run') {
+      explicitDryRun = true;
+    } else if (flag === '--confirm-quarantine-orphans') {
+      confirmQuarantineOrphans = true;
+    } else if (flag === '--confirm-cleanup-derivatives') {
+      confirmCleanupDerivatives = true;
+    } else if (flag === '--quarantine-dir') {
+      const value = flags[i + 1];
+      if (!value || value.startsWith('--')) {
+        throw new Error('Option --quarantine-dir requires a path argument');
+      }
+      quarantineDir = value;
+      i += 1;
+    } else if (flag.startsWith('--quarantine-dir=')) {
+      const value = flag.slice('--quarantine-dir='.length);
+      if (!value) {
+        throw new Error('Option --quarantine-dir requires a path argument');
+      }
+      quarantineDir = value;
+    } else {
+      throw new Error(`Unknown option: ${flag}\n${USAGE}`);
+    }
+  }
+
+  if (explicitDryRun && (confirmQuarantineOrphans || confirmCleanupDerivatives)) {
+    throw new Error('Cannot combine --dry-run with confirmation flags');
+  }
+  if (confirmQuarantineOrphans && !quarantineDir) {
+    throw new Error('Option --confirm-quarantine-orphans requires --quarantine-dir <new-quarantine-dir>');
+  }
+
+  return {
+    dataRoot,
+    options: {
+      confirmQuarantineOrphans,
+      confirmCleanupDerivatives,
+      ...(quarantineDir !== undefined ? { quarantineDir } : {}),
+    },
+  };
+}
 
 async function main(): Promise<void> {
-  const [operation, source, destination, ...extra] = process.argv.slice(2);
+  const [operation, ...rest] = process.argv.slice(2);
+  if (operation === 'audit-artifacts') {
+    const [dataRoot, ...extra] = rest;
+    if (!dataRoot || extra.length > 0 || dataRoot.startsWith('--')) {
+      throw new Error(USAGE);
+    }
+    const result = await auditApplicationArtifacts(dataRoot);
+    process.stdout.write(`${JSON.stringify({ operation: 'audit-artifacts', ...result })}\n`);
+    return;
+  }
+
+  if (operation === 'cleanup-artifacts') {
+    const { dataRoot, options } = parseCleanupArgs(rest);
+    const result = await cleanupApplicationArtifacts(dataRoot, options);
+    process.stdout.write(`${JSON.stringify({ operation: 'cleanup-artifacts', ...result })}\n`);
+    return;
+  }
+
+  const [source, destination, ...extra] = rest;
   if (extra.length || !source || !destination || !['create', 'restore', 'create-application', 'restore-application'].includes(operation ?? '')) {
-    throw new Error('Usage: tsx tools/local-backup.ts create <workspace-dir> <new-backup-dir> | restore <backup-dir> <new-workspace-dir> | create-application <data-root> <new-backup-dir> | restore-application <backup-dir> <new-data-root>');
+    throw new Error(USAGE);
   }
   const result = operation === 'create'
     ? await createLocalBackup(source, destination)
