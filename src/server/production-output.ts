@@ -314,6 +314,7 @@ export function buildProductionOfflineProofBundle(
     artifacts: artifactSpecs,
     preflight,
     humanReview: options.humanReview ?? null,
+    nativeAttestation: null,
   });
 
   const artifacts = new Map<string, Buffer>();
