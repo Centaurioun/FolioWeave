@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { access, lstat, mkdir, mkdtemp, readdir, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
-import { constants as fsConstants, createReadStream, realpathSync } from 'node:fs';
+import { constants as fsConstants, createReadStream, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:net';
 import { ReadIpcClientConfigSchema } from '../src/server/mcp/read-ipc-contract.ts';
@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { ProbeFailure, stageMethod, ProbeReceiptSchema, type ProbeJournal, type ProbeMethod, type ProbeStage, type ProbeCode } from './r66-codex-probe-diagnostics.ts';
 import { tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
+import type { Writable } from 'node:stream';
 
 const CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
 const CODEX_BINARY = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
@@ -327,19 +328,59 @@ export function formatSandboxProfile(root: string, socketPath: string, home: str
   ].join('\n');
 }
 
+/** Fixed gate. The target cannot execute until the parent has persisted the
+ * detached process identity. No shell interpolation is used for arguments. */
+const GATE_SHELL_SHA256 = '84ca7f9b83021621e16059a1c7850df72a462d879e8239d566236ca6ddd00953';
+const GATE_SCRIPT = 'IFS= read -r token <&3 || exit 125; [ "$token" = "R66_RELEASE" ] || exit 125; exec "$@"';
+interface LaunchGate { stream: Writable }
+function spawnGated(args: string[], options: {cwd:string; env:NodeJS.ProcessEnv}) {
+  const shell = lstatSync('/bin/sh');
+  if (realpathSync('/bin/sh') !== '/bin/sh' || !shell.isFile() || shell.uid !== 0 || (shell.mode & 0o022) !== 0 ||
+      createHash('sha256').update(readFileSync('/bin/sh')).digest('hex') !== GATE_SHELL_SHA256) {
+    throw new ProbeFailure('process_start','process_error',null,0);
+  }
+  const child = spawn('/bin/sh',['-c',GATE_SCRIPT,'r66-gate',...args], {
+    ...options, detached:true, stdio:['pipe','pipe','pipe','pipe'],
+  }) as ChildProcessWithoutNullStreams;
+  const stream = child.stdio[3] as Writable;
+  stream.on('error', () => {});
+  return {child, gate:{stream}};
+}
+/** Fixed synthetic target for gate qualification. It never launches a host app. */
+export function spawnSyntheticProbeGate() {
+  return spawnGated(['/usr/bin/printf','R66_SYNTHETIC_TARGET'], {
+    cwd: '/', env:{PATH:'/usr/bin:/bin',OPENSSL_CONF:'/dev/null'},
+  });
+}
+async function closeGateAndObserve(child: ChildProcessWithoutNullStreams, gate?: LaunchGate) {
+  gate?.stream.end(); // EOF makes the wrapper exit without executing the target.
+  let timer: ReturnType<typeof setTimeout>;
+  const closed = await Promise.race([
+    new Promise<boolean>(resolve => {
+      if (child.exitCode !== null || child.signalCode !== null) resolve(true);
+      else child.once('close', () => resolve(true));
+    }),
+    new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false),2000); }),
+  ]);
+  clearTimeout(timer!);
+  if (!closed) { child.unref(); child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy(); }
+  return closed;
+}
+
 /** Request graceful shutdown and observe the detached group. Signal 0 only
  * checks existence. No terminating signal is sent to a PID or process group.
  * Group IDs may be recycled, so a surviving or inaccessible group is uncertain.
  * Processes that leave the group and OS services are outside this observation. */
 async function withOwnedGroup<T>(child: ChildProcessWithoutNullStreams, work: () => Promise<T>, receipt?: ProbeReceipt,
-  journal?: ProbeJournal, journalIndex?: number): Promise<T> {
+  journal?: ProbeJournal, journalIndex?: number, gate?: LaunchGate): Promise<T> {
   child.on('error', () => {});
   child.stdin.on('error', () => {});
   if (journal && journalIndex !== undefined) {
     try { journal.spawned(journalIndex, child.pid); }
     catch {
       if (receipt) receipt.cleanup = 'not_quiescent';
-      child.unref(); child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
+      await closeGateAndObserve(child, gate);
+      if (gate) { child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy(); }
       throw new ProbeFailure('process_start','not_quiescent',null,0);
     }
   }
@@ -348,11 +389,12 @@ async function withOwnedGroup<T>(child: ChildProcessWithoutNullStreams, work: ()
   if (!pid || pid <= 1) {
     if (receipt) receipt.cleanup = 'unobserved';
     if (journal && journalIndex !== undefined) journal.finish(journalIndex,'unobserved',null,null);
-    child.stdin.end();
+    await closeGateAndObserve(child, gate);
     throw new ProbeFailure('process_start', 'process_error', null, 0);
   }
   try { process.kill(-pid, 0); }
   catch {
+    await closeGateAndObserve(child, gate);
     child.unref();
     child.stdin.destroy();
     child.stdout.destroy();
@@ -361,6 +403,7 @@ async function withOwnedGroup<T>(child: ChildProcessWithoutNullStreams, work: ()
     if (journal && journalIndex !== undefined) journal.finish(journalIndex,'not_quiescent',child.exitCode,child.signalCode);
     throw new ProbeFailure('process_start', 'not_quiescent', null, 0);
   }
+  if (gate) gate.stream.end('R66_RELEASE\n');
   let primary: unknown;
   try { return await work(); }
   catch (error) { primary = error; throw error; }
@@ -408,8 +451,8 @@ async function withOwnedGroup<T>(child: ChildProcessWithoutNullStreams, work: ()
   }
 }
 
-export async function runOwnedProbeProtocol(child: ChildProcessWithoutNullStreams, options: ProbeProtocolOptions, receipt = createProbeReceipt(), journal?: ProbeJournal, journalIndex?: number) {
-  return withOwnedGroup(child, () => runProbeProtocol(child, options, true, receipt), receipt, journal, journalIndex);
+export async function runOwnedProbeProtocol(child: ChildProcessWithoutNullStreams, options: ProbeProtocolOptions, receipt = createProbeReceipt(), journal?: ProbeJournal, journalIndex?: number, gate?: LaunchGate) {
+  return withOwnedGroup(child, () => runProbeProtocol(child, options, true, receipt), receipt, journal, journalIndex, gate);
 }
 
 async function fileSha256(file: string): Promise<string> {
@@ -481,11 +524,10 @@ export async function runSandboxPreflight(root: string, socketPath: string, home
       process.stdout.write(r.stdout);
     `;
     const journalIndex = journal.intent('preflight',[protectedDir, writeCanary]);
-    const child = spawn('/usr/bin/sandbox-exec', [
+    const {child, gate} = spawnGated(['/usr/bin/sandbox-exec',
       '-p', buildSandboxProfile(root, socketPath, home), NODE, '-e', outer, nested,
       writeCanary, socketPath, canary, String(address.port),
-    ], { cwd: root, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
-      env: { PATH: '/usr/bin:/bin', OPENSSL_CONF: '/dev/null', HOME: root, TMPDIR: root + '/' } });
+    ], { cwd: root, env: { PATH: '/usr/bin:/bin', OPENSSL_CONF: '/dev/null', HOME: root, TMPDIR: root + '/' } });
     const preflightReceipt = createProbeReceipt();
     const stdout = await withOwnedGroup(child, async () => {
       child.stderr.resume();
@@ -504,7 +546,7 @@ export async function runSandboxPreflight(root: string, socketPath: string, home
       })();
       try { return await Promise.race([collect, deadline]); }
       finally { clearTimeout(timer!); }
-    }, preflightReceipt, journal, journalIndex).finally(() => {
+    }, preflightReceipt, journal, journalIndex, gate).finally(() => {
       if (preflightReceipt.cleanup === 'not_quiescent' || preflightReceipt.cleanup === 'unobserved') preserveCanaries = true;
     });
     const observed: unknown = JSON.parse(stdout);
@@ -580,7 +622,7 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
     throw new Error('INVALID_ISOLATED_ROOT');
   }
   const entries = await readdir(root);
-  if (entries.length !== 3 || !entries.includes('probe-recovery.json') || !entries.includes('bridge.mjs') || !entries.includes(path.basename(socketPath))) {
+  if (entries.length !== 2 || !entries.includes('bridge.mjs') || !entries.includes(path.basename(socketPath))) {
     throw new Error('REUSED_ISOLATED_ROOT');
   }
   const socketStat = await lstat(socketPath);
@@ -610,14 +652,14 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
   await writeFile(path.join(codexHome, 'config.toml'), config, { mode: 0o600, flag: 'wx' });
   const profile = buildSandboxProfile(root, socketPath, home);
   const journalIndex = options.journal.intent('app_server');
-  const child = spawn('/usr/bin/sandbox-exec', ['-p', profile, CODEX_BINARY, 'app-server'], {
+  const {child, gate} = spawnGated(['/usr/bin/sandbox-exec', '-p', profile, CODEX_BINARY, 'app-server'], {
     cwd, env: {
       HOME: isolatedHome, CODEX_HOME: codexHome, TMPDIR: tmp + '/',
       PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8', OPENSSL_CONF: '/dev/null',
       FW_READ_IPC_CONFIG: JSON.stringify(ipcConfig),
-    }, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
+    },
   });
   // On any setup or probe failure, retain the synthetic root and its known
   // codex-home/work/home/tmp entries for the caller to inspect and dispose.
-  return runOwnedProbeProtocol(child, { serverName: SERVER, expectedCommand: bridgeCommand, expectedArgs: bridgeArgs, fixture: fixture.data, cwd, timeoutMs: 45_000, stageTimeoutMs: 15_000 }, options.receipt, options.journal, journalIndex);
+  return runOwnedProbeProtocol(child, { serverName: SERVER, expectedCommand: bridgeCommand, expectedArgs: bridgeArgs, fixture: fixture.data, cwd, timeoutMs: 45_000, stageTimeoutMs: 15_000 }, options.receipt, options.journal, journalIndex, gate);
 }

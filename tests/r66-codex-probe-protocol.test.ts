@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, statSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, statSync, rmSync, realpathSync, writeFileSync, linkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { createProbeReceipt, runOwnedProbeProtocol, runProbeProtocol } from '../scripts/r66-codex-app-server-probe.ts';
+import { createProbeReceipt, runOwnedProbeProtocol, runProbeProtocol, spawnSyntheticProbeGate } from '../scripts/r66-codex-app-server-probe.ts';
 import { createProbeJournal, ProbeFailure, type ProbeStage } from '../scripts/r66-codex-probe-diagnostics.ts';
 
 const fixture = {projectId:'project-1',jobId:'job-1',forbiddenProjectId:'project-2'};
@@ -255,7 +255,9 @@ test('private journal retains identity and location on an uncertain group', asyn
     // The journal is keyed to the same local run ID in production.
     await assert.rejects(runOwnedProbeProtocol(child,options,receipt,journal,index), (e: unknown) =>
       e instanceof ProbeFailure && e.stage === 'config' && e.code === 'rpc_error');
-    const file = path.join(root,'probe-recovery.json');
+    const file = path.join(parent,'fw-r66-evidence-' + runId,'probe-recovery.json');
+    assert.equal(statSync(path.dirname(file)).mode & 0o777,0o700);
+    assert.ok(!file.startsWith(root + path.sep));
     const privateData = JSON.parse(readFileSync(file,'utf8'));
     assert.equal(statSync(file).mode & 0o777,0o600);
     assert.equal(privateData.root,root);
@@ -304,7 +306,7 @@ test('journal persistence failure preserves a live child without signalling it',
     assert.equal(receipt.cleanup,'not_quiescent');
     assert.equal(child.signalCode,null);
     assert.doesNotThrow(() => process.kill(child.pid!,0));
-    const privateData = JSON.parse(readFileSync(path.join(root,'probe-recovery.json'),'utf8'));
+    const privateData = JSON.parse(readFileSync(path.join(parent,'fw-r66-evidence-' + runId,'probe-recovery.json'),'utf8'));
     assert.equal(privateData.groups[0].state,'intent');
     assert.doesNotMatch(JSON.stringify(receipt),/CANARY_SECRET|fw-r66-codex/);
   } finally {
@@ -315,4 +317,46 @@ test('journal persistence failure preserves a live child without signalling it',
     }
     rmSync(parent,{recursive:true,force:true});
   }
+});
+
+test('gate exits without executing target when post-spawn persistence fails', async () => {
+  const runId = randomUUID();
+  const parent = mkdtempSync(path.join(realpathSync(tmpdir()),'fw-r66-test-'));
+  const root = path.join(parent,'fw-r66-codex-' + runId);
+  mkdirSync(root,{mode:0o700});
+  try {
+    const journal = createProbeJournal(root,runId);
+    const index = journal.intent('app_server');
+    const {child,gate} = spawnSyntheticProbeGate();
+    let output = '';
+    child.stdout.on('data',chunk => { output += String(chunk); });
+    const failed = {...journal, spawned() { throw new Error('CANARY_SECRET'); }};
+    const receipt = createProbeReceipt();
+    await assert.rejects(runOwnedProbeProtocol(child,options,receipt,failed,index,gate), (e: unknown) =>
+      e instanceof ProbeFailure && e.stage === 'process_start' && e.code === 'not_quiescent');
+    assert.equal(child.exitCode,125);
+    assert.equal(child.signalCode,null);
+    assert.equal(output,'');
+    assert.equal(receipt.cleanup,'not_quiescent');
+    const data = JSON.parse(readFileSync(path.join(parent,'fw-r66-evidence-' + runId,'probe-recovery.json'),'utf8'));
+    assert.equal(data.groups[0].state,'intent');
+  } finally { rmSync(parent,{recursive:true,force:true}); }
+});
+test('journal refuses a replaced recovery file', () => {
+  const runId = randomUUID();
+  const parent = mkdtempSync(path.join(realpathSync(tmpdir()),'fw-r66-test-'));
+  const root = path.join(parent,'fw-r66-codex-' + runId);
+  mkdirSync(root,{mode:0o700});
+  try {
+    const journal = createProbeJournal(root,runId);
+    const file = path.join(parent,'fw-r66-evidence-' + runId,'probe-recovery.json');
+    // Replacing the file changes its inode even when mode and contents match.
+    const original = readFileSync(file);
+    rmSync(file);
+    writeFileSync(file,original,{mode:0o600});
+    // On filesystems that immediately recycle the inode, hard links still
+    // violate the single-link invariant.
+    linkSync(file,file + '.link');
+    assert.throws(() => journal.intent('app_server'));
+  } finally { rmSync(parent,{recursive:true,force:true}); }
 });

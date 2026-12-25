@@ -50,7 +50,7 @@ export class ProbeFailure extends Error {
 }
 
 // Private local recovery journal. Its contents never enter the public DTO.
-import { closeSync, fsyncSync, lstatSync, openSync, realpathSync, renameSync, writeFileSync, unlinkSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, writeFileSync, unlinkSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
@@ -93,15 +93,34 @@ export function createProbeJournal(root: string, runId: string): ProbeJournal {
   if (realpathSync(root) !== root || !initial.isDirectory() || initial.isSymbolicLink() ||
       initial.uid !== uid || (initial.mode & 0o777) !== 0o700 ||
       path.basename(root) !== 'fw-r66-codex-' + safeId) throw new Error('PRIVATE_JOURNAL_UNAVAILABLE');
-  const file = path.join(root,'probe-recovery.json');
+  // The sandbox may write root. Keep recovery evidence in a sibling that the
+  // sandbox profile does not permit reading or writing.
+  const evidence = path.join(path.dirname(root), 'fw-r66-evidence-' + safeId);
+  mkdirSync(evidence, {mode:0o700});
+  const parentFd = openSync(path.dirname(evidence),'r');
+  try { fsyncSync(parentFd); } finally { closeSync(parentFd); }
+  const evidenceStat = lstatSync(evidence);
+  const file = path.join(evidence,'probe-recovery.json');
+  let fileIdentity: {dev:number; ino:number} | null = null;
   const groups: PrivateGroup[] = [];
   function persist(first = false) {
     const current = lstatSync(root);
+    const currentEvidence = lstatSync(evidence);
+    if (!currentEvidence.isDirectory() || currentEvidence.isSymbolicLink() ||
+        currentEvidence.dev !== evidenceStat.dev || currentEvidence.ino !== evidenceStat.ino ||
+        currentEvidence.uid !== uid || (currentEvidence.mode & 0o777) !== 0o700 ||
+        realpathSync(evidence) !== evidence) throw new Error('PRIVATE_JOURNAL_UNAVAILABLE');
+    if (fileIdentity) {
+      const currentFile = lstatSync(file);
+      if (!currentFile.isFile() || currentFile.isSymbolicLink() || currentFile.uid !== uid ||
+          (currentFile.mode & 0o777) !== 0o600 || currentFile.nlink !== 1 ||
+          currentFile.dev !== fileIdentity.dev || currentFile.ino !== fileIdentity.ino) throw new Error('PRIVATE_JOURNAL_UNAVAILABLE');
+    }
     if (current.dev !== initial.dev || current.ino !== initial.ino || current.uid !== uid ||
         (current.mode & 0o777) !== 0o700 || !current.isDirectory() || realpathSync(root) !== root) {
       throw new Error('PRIVATE_JOURNAL_UNAVAILABLE');
     }
-    const temp = first ? file : path.join(root, '.recovery-' + randomUUID());
+    const temp = first ? file : path.join(evidence, '.recovery-' + randomUUID());
     let fd: number | undefined;
     try {
       fd = openSync(temp,'wx',0o600);
@@ -109,7 +128,9 @@ export function createProbeJournal(root: string, runId: string): ProbeJournal {
       fsyncSync(fd);
       closeSync(fd); fd = undefined;
       if (!first) renameSync(temp,file);
-      const dir = openSync(root,'r');
+      const saved = lstatSync(file);
+      fileIdentity = {dev:saved.dev,ino:saved.ino};
+      const dir = openSync(evidence,'r');
       try { fsyncSync(dir); } finally { closeSync(dir); }
     } catch {
       if (fd !== undefined) closeSync(fd);
