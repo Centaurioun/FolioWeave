@@ -1,0 +1,14 @@
+{
+  "experiment": "discovery only; no production schema change",
+  "originalBytes": 24793,
+  "specializedBytes": 10174,
+  "reductionBytes": 14619,
+  "reductionPercent": "59.0",
+  "tools": [
+    "system_status",
+    "list_projects",
+    "get_project_overview",
+    "get_job_status"
+  ],
+  "tokenizer": "unavailable; no token estimate"
+}

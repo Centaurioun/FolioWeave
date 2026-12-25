@@ -3,6 +3,8 @@ import { z } from 'zod';
 export const READ_SCHEMA_VERSION = '1.0.0' as const;
 export const READ_MAX_BYTES = 32_768;
 export const READ_MAX_PROJECTS = 100;
+// Bound identity validation and membership checks independently of result size.
+export const READ_MAX_GRANTS = 1024;
 export const ReadId = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/);
 const Label = z.string().min(1).max(256);
 const Version = z.string().min(1).max(128);
@@ -21,9 +23,16 @@ export const ReadBindingSchema = z.object({
   schemaVersion: z.literal(READ_SCHEMA_VERSION), authorityGeneration: Version.nullable(),
 }).strict();
 export type ReadBinding = z.infer<typeof ReadBindingSchema>;
+// Zod's array max check still visits elements. Reject oversized arrays before
+// passing them to the element parser.
+function boundedGrants<T extends z.ZodTypeAny>(entry: T, max: number) {
+  return z.custom<unknown[]>(value => Array.isArray(value) && value.length <= max)
+    .pipe(z.array(entry).max(max));
+}
 export const ReadIdentitySchema = z.object({
   binding: ReadBindingSchema, actorId: ReadId,
-  capabilities: z.array(ReadKind), projectIds: z.array(ReadId), jobIds: z.array(ReadId),
+  capabilities: boundedGrants(ReadKind, ReadKind.options.length),
+  projectIds: boundedGrants(ReadId, READ_MAX_GRANTS), jobIds: boundedGrants(ReadId, READ_MAX_GRANTS),
 }).strict();
 export type ReadIdentity = z.infer<typeof ReadIdentitySchema>;
 

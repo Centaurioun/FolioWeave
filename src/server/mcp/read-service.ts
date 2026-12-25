@@ -3,7 +3,7 @@ import {
   ReadIdentitySchema, ReadRequestSchema, ReadResultSchema, ProjectProjectionSchema,
   JobProjectionSchema, ReadId,
   type ReadBinding, type ReadErrorCode, type ReadQueryClient, type ReadResult,
-  type ReadSnapshotSource, type TrustedReadChannel,
+  type ReadSnapshotSource, type TrustedReadChannel, type ReadIdentity, type ReadRequest,
 } from './read-contract.ts';
 import { z } from 'zod';
 
@@ -26,7 +26,78 @@ function unique(values: readonly string[]): boolean {
 }
 
 function sameGrants(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && unique(b) && a.every(value => b.includes(value));
+  const values = new Set(b);
+  return a.length === b.length && values.size === b.length && a.every(value => values.has(value));
+}
+
+// A canceled RPC may finish before its source promise. Keep the actual work
+// charged globally until that promise settles, including across reconnects.
+export const READ_MAX_SOURCE_WORK = 16;
+const MAX_GRANTS = 1024;
+const MAX_SNAPSHOT_PROJECTS = 1024;
+const MAX_SNAPSHOT_JOBS = 1024;
+const SOURCE_DRAIN_MS = 2000;
+const globalSourceWork = new Set<Promise<unknown>>();
+
+export function createReadSourceWorkGroup() {
+  const pending = new Set<Promise<unknown>>();
+  let closing = false;
+  return {
+    status() { return { pending: pending.size, closing }; },
+    run<T>(read: () => Promise<T>): Promise<T> {
+      if (closing || globalSourceWork.size >= READ_MAX_SOURCE_WORK) {
+        return Promise.reject(new Error('Read source work unavailable'));
+      }
+      const work = Promise.resolve().then(() => {
+        if (closing) throw new Error('Read source work unavailable');
+        return read();
+      });
+      pending.add(work);
+      globalSourceWork.add(work);
+      const release = () => { pending.delete(work); globalSourceWork.delete(work); };
+      void work.then(release, release);
+      return work;
+    },
+    async close(): Promise<void> {
+      closing = true;
+      if (!pending.size) return;
+      let timer: ReturnType<typeof setTimeout>;
+      try {
+        const settled = await Promise.race([
+          Promise.allSettled([...pending]).then(() => true),
+          new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), SOURCE_DRAIN_MS); }),
+        ]);
+        if (!settled || pending.size) throw new Error(`Read IPC shutdown has unresolved source work (${pending.size})`);
+      } finally { clearTimeout(timer!); }
+    },
+  };
+}
+export type ReadSourceWorkGroup = ReturnType<typeof createReadSourceWorkGroup>;
+
+function boundedIdentity(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Partial<ReadIdentity>;
+  return Array.isArray(v.capabilities) && v.capabilities.length <= 4 &&
+    Array.isArray(v.projectIds) && v.projectIds.length <= MAX_GRANTS &&
+    Array.isArray(v.jobIds) && v.jobIds.length <= MAX_GRANTS;
+}
+
+function boundedSnapshot(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as { projects?: unknown; jobs?: unknown };
+  return Array.isArray(v.projects) && v.projects.length <= MAX_SNAPSHOT_PROJECTS &&
+    Array.isArray(v.jobs) && v.jobs.length <= MAX_SNAPSHOT_JOBS;
+}
+
+function withAbort<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) return Promise.reject(new Error('Read canceled'));
+  return new Promise((resolve, reject) => {
+    const abort = () => { cleanup(); reject(new Error('Read canceled')); };
+    const cleanup = () => signal.removeEventListener('abort', abort);
+    signal.addEventListener('abort', abort, { once: true });
+    void work.then(value => { cleanup(); resolve(value); }, error => { cleanup(); reject(error); });
+  });
 }
 
 export function createReadQueryService(options: {
@@ -34,9 +105,12 @@ export function createReadQueryService(options: {
   channel: TrustedReadChannel;
   source: ReadSnapshotSource;
   now?: () => Date;
-}): ReadQueryClient {
+  work?: ReadSourceWorkGroup;
+}): ReadQueryClient & { close(): Promise<void> } {
   const binding = ReadBindingSchema.parse(options.binding);
   const now = options.now ?? (() => new Date());
+  const work = options.work ?? createReadSourceWorkGroup();
+  let closed = false;
 
   return {
     async query(request: unknown, signal?: AbortSignal): Promise<ReadResult> {
@@ -48,12 +122,13 @@ export function createReadQueryService(options: {
 
       const input = ReadRequestSchema.safeParse(request);
       if (!input.success) return fail('INVALID_INPUT');
-      if (signal?.aborted) return fail('UNAVAILABLE');
+      if (closed || signal?.aborted) return fail('UNAVAILABLE');
 
       let rawIdentity: unknown;
       try { rawIdentity = await options.channel.resolveIdentity(); }
       catch { return fail('UNAVAILABLE'); }
       if (rawIdentity == null) return fail('UNAUTHENTICATED');
+      if (!boundedIdentity(rawIdentity)) return fail('UNAUTHENTICATED');
       const identity = ReadIdentitySchema.safeParse(rawIdentity);
       if (!identity.success) return fail('UNAUTHENTICATED');
       const actor = identity.data;
@@ -70,17 +145,23 @@ export function createReadQueryService(options: {
       }
 
       let rawSnapshot: unknown;
-      if (signal?.aborted) return fail('UNAVAILABLE');
-      try { rawSnapshot = await options.source.read(structuredClone(actor), input.data, signal); }
+      if (closed || signal?.aborted) return fail('UNAVAILABLE');
+      try {
+        rawSnapshot = await withAbort(work.run(() => {
+          if (closed || signal?.aborted) throw new Error('Read canceled');
+          return options.source.read(structuredClone(actor), input.data as ReadRequest, signal);
+        }), signal);
+      }
       catch { return fail('UNAVAILABLE'); }
-      if (signal?.aborted) return fail('UNAVAILABLE');
+      if (closed || signal?.aborted) return fail('UNAVAILABLE');
       // The source may await another authority. Recheck the live session before
       // disclosing any result, including when its scope or capabilities changed.
       let currentIdentity: unknown;
       try { currentIdentity = await options.channel.resolveIdentity(); }
       catch { return fail('UNAVAILABLE'); }
-      if (signal?.aborted) return fail('UNAVAILABLE');
+      if (closed || signal?.aborted) return fail('UNAVAILABLE');
       if (currentIdentity == null) return fail('UNAUTHENTICATED');
+      if (!boundedIdentity(currentIdentity)) return fail('UNAUTHENTICATED');
       const current = ReadIdentitySchema.safeParse(currentIdentity);
       if (!current.success) return fail('UNAUTHENTICATED');
       const renewed = current.data;
@@ -90,6 +171,7 @@ export function createReadQueryService(options: {
         return fail('IDENTITY_MISMATCH');
       }
       if (rawSnapshot == null) return fail('UNAVAILABLE');
+      if (!boundedSnapshot(rawSnapshot)) return fail('INVALID_PROJECTION');
       const parsed = SnapshotSchema.safeParse(rawSnapshot);
       if (!parsed.success) return fail('INVALID_PROJECTION');
       const snapshot = parsed.data;
@@ -110,7 +192,8 @@ export function createReadQueryService(options: {
           result = { ...base, kind: 'system_status', data: { readOnly: true } };
           break;
         case 'list_projects': {
-          const allowed = snapshot.projects.filter(p => actor.projectIds.includes(p.projectId));
+          const grants = new Set(actor.projectIds);
+          const allowed = snapshot.projects.filter(p => grants.has(p.projectId));
           if (allowed.length > READ_MAX_PROJECTS) return fail('RESULT_TOO_LARGE');
           result = { ...base, kind: 'list_projects', data: allowed };
           break;
@@ -139,6 +222,10 @@ export function createReadQueryService(options: {
         return fail('RESULT_TOO_LARGE');
       }
       return validated.data;
+    },
+    async close() {
+      closed = true;
+      if (!options.work) await work.close();
     },
   };
 }
