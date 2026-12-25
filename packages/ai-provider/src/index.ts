@@ -2,15 +2,11 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   AIArticleProposal,
   AIArticleProposalSchema,
+  buildMinimizedAISuggestionPayload,
   LayoutArchetype,
   SCHEMA_VERSION,
   StructuredArticle,
 } from '../../contracts/src/index.ts';
-
-const STRUCTURAL_SLOT_ALLOWLIST = new Set([
-  'headline', 'subtitle', 'byline', 'heroImage', 'lead', 'heading', 'body',
-  'pullQuote', 'table', 'footnote', 'caption',
-]);
 
 export interface AIProviderStatus {
   available: boolean;
@@ -60,23 +56,10 @@ export async function suggestArticleArchetypeWithGemini(
 
   // Send only coarse structural metadata. Names, text, file/article identifiers,
   // image references, and source digests remain local.
-  const boundedSummary = {
-    deterministicRole: article.editorialType,
-    totalWords: article.lossAccounting.totalWordsExtracted,
-    segmentCount: article.segments.length,
-    tablesCount: article.lossAccounting.tablesDetected,
-    footnotesCount: article.lossAccounting.footnotesDetected,
-    imagesCount: article.images.length,
-    segmentRoles: [...new Set(article.segments.map((s) => s.role))].sort(),
-  };
-
-  const archetypeCatalog = availableArchetypes.map((a) => ({
-    // IDs and user-authored labels may identify a publication or contain names.
-    // Send stable ordinal choices and safe structural attributes only.
-    option: availableArchetypes.indexOf(a) + 1,
-    contentRole: a.contentRole,
-    expectedSlots: a.expectedSlots.filter((slot) => STRUCTURAL_SLOT_ALLOWLIST.has(slot)),
-  }));
+  const { boundedSummary, archetypeCatalog } = buildMinimizedAISuggestionPayload(
+    article,
+    availableArchetypes,
+  );
 
   const modelName = status.configuredModel;
   const isGemini3Or4 = modelName.includes('gemini-3') || modelName.includes('gemini-4');

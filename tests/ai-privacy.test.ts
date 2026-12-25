@@ -126,3 +126,117 @@ test('Gemini empty or invalid choices produce explicit no-match and never select
     }), /AI_NO_MATCH/);
   }
 });
+
+test('GET /api/ai/disclosure returns Turkish copy and POST /api/ai/suggest-article maps known provider errors to typed non-502 responses', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-typed-errors-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = new ProjectRepository(path.join(root, 'projects'));
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Typed error fixture', publicationTitle: 'Typed error fixture' });
+  const imported = await repository.ingestBuffer(project.projectId, 'synthetic.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  assert.ok(imported.article);
+  const article = imported.article;
+
+  const cases: Array<{
+    thrownMessage: string;
+    expectedStatus: number;
+    expectedCode: string;
+    expectedOutcome?: string;
+    expectedError?: string;
+  }> = [
+    {
+      thrownMessage: 'AI_NO_MATCH',
+      expectedStatus: 200,
+      expectedCode: 'AI_NO_MATCH',
+      expectedOutcome: 'no-match',
+    },
+    {
+      thrownMessage: 'ARKETIP_LISTESI_BOS: secret-raw-detail-must-not-leak',
+      expectedStatus: 409,
+      expectedCode: 'ARKETIP_LISTESI_BOS',
+      expectedError: 'AI_ARCHETYPE_CATALOG_EMPTY',
+    },
+    {
+      thrownMessage: 'YAPAY_ZEKA_ANAHTARI_YOK: secret-raw-detail-must-not-leak',
+      expectedStatus: 409,
+      expectedCode: 'YAPAY_ZEKA_ANAHTARI_YOK',
+      expectedError: 'AI_PROVIDER_NOT_CONFIGURED',
+    },
+    {
+      thrownMessage: 'YAPAY_ZEKA_BOS_YANIT: secret-raw-detail-must-not-leak',
+      expectedStatus: 422,
+      expectedCode: 'YAPAY_ZEKA_BOS_YANIT',
+      expectedError: 'AI_PROVIDER_EMPTY_RESPONSE',
+    },
+  ];
+
+  let nextErrorToThrow = cases[0]!.thrownMessage;
+  const app = await createAppServer({
+    projectRepository: repository,
+    dataRoot: path.join(root, 'runtime'),
+    aiSuggestionProvider: async () => {
+      throw new Error(nextErrorToThrow);
+    },
+  });
+  const server: Server = createServer(app as unknown as import('node:http').RequestListener);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const base = `http://127.0.0.1:${address.port}`;
+  t.after(async () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))));
+
+  const disclosureRes = await fetch(`${base}/api/ai/disclosure`);
+  assert.equal(disclosureRes.status, 200);
+  const disclosure = await disclosureRes.json() as {
+    provider: string;
+    purpose: string;
+    scope: string;
+    retention: string;
+    disclosureVersion: string;
+  };
+  assert.equal(disclosure.disclosureVersion, 'gemini-minimized-v1');
+  assert.match(disclosure.purpose, /mizanpaj arketipini önermek/i);
+  assert.match(disclosure.scope, /asla gönderilmez/i);
+  assert.match(disclosure.retention, /Google Gemini API koşulları/i);
+
+  const headers = { Origin: base, 'Content-Type': 'application/json' };
+  for (const testCase of cases) {
+    nextErrorToThrow = testCase.thrownMessage;
+    const consentRes: Response = await fetch(`${base}/api/ai/consent`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        projectId: project.projectId,
+        articleId: article.articleId,
+        confirmed: true,
+        disclosureVersion: disclosure.disclosureVersion,
+      }),
+    });
+    assert.equal(consentRes.status, 201);
+    const { grant } = await consentRes.json() as { grant: string };
+
+    const suggestRes: Response = await fetch(`${base}/api/ai/suggest-article`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        projectId: project.projectId,
+        articleId: article.articleId,
+        grant,
+      }),
+    });
+    assert.equal(suggestRes.status, testCase.expectedStatus);
+    const bodyText = await suggestRes.text();
+    assert.ok(!bodyText.includes('secret-raw-detail-must-not-leak'), 'raw provider error detail must never leak');
+    const body = JSON.parse(bodyText) as Record<string, unknown>;
+    assert.equal(body.code, testCase.expectedCode);
+    if (testCase.expectedOutcome) {
+      assert.equal(body.outcome, testCase.expectedOutcome);
+      assert.equal(body.reviewRequired, true);
+    }
+    if (testCase.expectedError) {
+      assert.equal(body.error, testCase.expectedError);
+    }
+    assert.equal(typeof body.message, 'string');
+    assert.ok((body.message as string).length > 10);
+  }
+});

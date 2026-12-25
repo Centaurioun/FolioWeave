@@ -2304,9 +2304,41 @@ export async function createAppServer(options: AppServerOptions = {}) {
     if (typeof grant !== 'string' || !aiConsentGrants.consume(grant, snap.project.projectId, article.articleId, article.sourceSha256)) return res.status(403).json({ error: 'AI_CONSENT_REQUIRED_OR_EXPIRED' });
     try {
       const proposal = await (options.aiSuggestionProvider ?? suggestArticleArchetypeWithGemini)(article, snap.archetypes);
-      return res.json({ proposal });
-    } catch {
+      return res.json({ outcome: 'proposal', proposal });
+    } catch (error) {
       // Provider exceptions can contain request payloads, account identifiers, or credentials.
+      // Match only known static error codes and never echo raw exception strings.
+      const rawMessage = error instanceof Error ? error.message : '';
+      if (rawMessage === 'AI_NO_MATCH' || rawMessage.startsWith('AI_NO_MATCH:')) {
+        return res.status(200).json({
+          outcome: 'no-match',
+          code: 'AI_NO_MATCH',
+          articleId: article.articleId,
+          message: 'Mevcut arketip kataloğunda bu makale için güvenilir bir eşleşme bulunamadı. Otomatik varsayılan arketip seçilmedi; lütfen Sayı Planlayıcıda manuel inceleme yapın.',
+          reviewRequired: true,
+        });
+      }
+      if (rawMessage === 'ARKETIP_LISTESI_BOS' || rawMessage.startsWith('ARKETIP_LISTESI_BOS:')) {
+        return res.status(409).json({
+          error: 'AI_ARCHETYPE_CATALOG_EMPTY',
+          code: 'ARKETIP_LISTESI_BOS',
+          message: 'Öneri üretilebilmesi için projede kayıtlı en az bir mizanpaj arketipi bulunmalıdır. Önce bir IDML dosyası içe aktarın.',
+        });
+      }
+      if (rawMessage === 'YAPAY_ZEKA_ANAHTARI_YOK' || rawMessage.startsWith('YAPAY_ZEKA_ANAHTARI_YOK:')) {
+        return res.status(409).json({
+          error: 'AI_PROVIDER_NOT_CONFIGURED',
+          code: 'YAPAY_ZEKA_ANAHTARI_YOK',
+          message: 'Sunucu ortamında GEMINI_API_KEY yapılandırılmamış. Deterministik analiz ve manuel arketip seçimi kullanılabilir.',
+        });
+      }
+      if (rawMessage === 'YAPAY_ZEKA_BOS_YANIT' || rawMessage.startsWith('YAPAY_ZEKA_BOS_YANIT:')) {
+        return res.status(422).json({
+          error: 'AI_PROVIDER_EMPTY_RESPONSE',
+          code: 'YAPAY_ZEKA_BOS_YANIT',
+          message: 'Gemini modeli geçerli bir yapısal öneri yanıtı döndürmedi. Lütfen isteği yineleyin veya manuel inceleme yapın.',
+        });
+      }
       return res.status(502).json({ error: 'AI_PROVIDER_REQUEST_FAILED' });
     }
   });

@@ -9,17 +9,33 @@ import {
 } from 'lucide-react';
 import {
   AIArticleProposal,
+  LayoutArchetype,
   StructuredArticle,
 } from '../../packages/contracts/src/index.ts';
+import {
+  AISuggestionPanel,
+  type AIConsentDraftState,
+  type AIErrorState,
+  type AINoMatchState,
+} from './AISuggestionPanel.tsx';
 
 interface ManuscriptLibraryViewProps {
   articles: StructuredArticle[];
+  archetypes?: LayoutArchetype[];
   selectedArticleId: string | null;
   onSelectArticle: (articleId: string) => void;
   onUploadDocx: (file: File) => Promise<void>;
   onLoadFixture: (fixtureKey: string) => Promise<void>;
   onRequestAISuggestion: (articleId: string) => Promise<void>;
   aiProposalsByArticleId: Record<string, AIArticleProposal>;
+  aiNoMatchByArticleId?: Record<string, AINoMatchState>;
+  aiErrorByArticleId?: Record<string, AIErrorState>;
+  aiConsentDraft?: AIConsentDraftState | null;
+  onCancelAIConsent?: () => void;
+  onConfirmAIConsent?: (articleId: string) => Promise<void>;
+  onAcceptAIProposal?: (articleId: string, archetypeId: string) => void;
+  onDismissAIProposal?: (articleId: string) => void;
+  onOpenManualReview?: () => void;
   aiAvailable: boolean;
   aiNotice: string;
   isBusy: boolean;
@@ -27,12 +43,21 @@ interface ManuscriptLibraryViewProps {
 
 export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
   articles,
+  archetypes = [],
   selectedArticleId,
   onSelectArticle,
   onUploadDocx,
   onLoadFixture,
   onRequestAISuggestion,
   aiProposalsByArticleId,
+  aiNoMatchByArticleId = {},
+  aiErrorByArticleId = {},
+  aiConsentDraft = null,
+  onCancelAIConsent = () => {},
+  onConfirmAIConsent = async () => {},
+  onAcceptAIProposal = () => {},
+  onDismissAIProposal = () => {},
+  onOpenManualReview = () => {},
   aiAvailable,
   aiNotice,
   isBusy,
@@ -216,20 +241,21 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                 </div>
               </div>
 
-              {/* AI Proposal Box if requested */}
-              {currentProposal && (
-                <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded-md space-y-2 text-xs">
-                  <div className="flex items-center justify-between font-mono tabular-nums text-[#1C1917]">
-                    <strong>GEMINI YAPISAL ÖNERİSİ (Onay Bekliyor)</strong>
-                    <span>Güven: {(currentProposal.confidence * 100).toFixed(0)}%</span>
-                  </div>
-                  <p className="text-[#292524]">{currentProposal.rationale}</p>
-                  <div className="font-mono text-[#57534E]">
-                    Önerilen Tür: <strong>{currentProposal.suggestedEditorialType}</strong> · Aday Arketipler:{' '}
-                    <strong>{currentProposal.recommendedArchetypeIds.join(', ')}</strong>
-                  </div>
-                </div>
-              )}
+              {/* Inline AI Consent, Proposal, No-Match, or Typed Error Panel */}
+              <AISuggestionPanel
+                article={currentArticle}
+                archetypes={archetypes}
+                consentDraft={aiConsentDraft}
+                proposal={currentProposal}
+                noMatch={aiNoMatchByArticleId[currentArticle.articleId]}
+                errorState={aiErrorByArticleId[currentArticle.articleId]}
+                isBusy={isBusy}
+                onCancelConsent={onCancelAIConsent}
+                onConfirmConsent={onConfirmAIConsent}
+                onAcceptProposal={onAcceptAIProposal}
+                onDismissProposal={onDismissAIProposal}
+                onOpenManualReview={onOpenManualReview}
+              />
 
               {/* Loss Accounting Strip */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 py-3 px-4 bg-[#F3EFE6] border border-[#E7E2D8] rounded-md text-xs">

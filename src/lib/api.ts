@@ -122,6 +122,39 @@ export interface StoryFlowRequestIdentity {
   expectedArticleSha256: string;
 }
 
+export interface AIDisclosureResponse {
+  provider: string;
+  purpose: string;
+  scope: string;
+  retention: string;
+  disclosureVersion: string;
+}
+
+export type AISuggestionResponse =
+  | {
+      outcome: 'proposal';
+      proposal: AIArticleProposal;
+    }
+  | {
+      outcome: 'no-match';
+      code: 'AI_NO_MATCH';
+      articleId: string;
+      message: string;
+      reviewRequired: true;
+    };
+
+export class AISuggestionApiError extends Error {
+  readonly code: string;
+  readonly status: number;
+
+  constructor(message: string, code: string, status: number) {
+    super(message);
+    this.name = 'AISuggestionApiError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
 async function handleJson<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -309,25 +342,67 @@ export const api = {
     return fetch(`/api/compositions/${encodeURIComponent(compositionId)}?${query}`).then((response) => handleJson(response));
   },
 
-  suggestArticleWithAI(payload: {
+  getAIDisclosure(): Promise<AIDisclosureResponse> {
+    return fetch('/api/ai/disclosure').then((r) => handleJson<AIDisclosureResponse>(r));
+  },
+
+  async suggestArticleWithAI(payload: {
     projectId: string;
     articleId: string;
     grant: string;
-  }): Promise<{ proposal: AIArticleProposal }> {
-    return fetch('/api/ai/suggest-article', {
+  }): Promise<AISuggestionResponse> {
+    const res = await fetch('/api/ai/suggest-article', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }).then((r) => handleJson<{ proposal: AIArticleProposal }>(r));
+    });
+    const data = await res.json().catch(() => ({})) as Record<string, unknown>;
+    if (!res.ok) {
+      const code = typeof data.code === 'string'
+        ? data.code
+        : typeof data.error === 'string'
+        ? data.error
+        : `HTTP_${res.status}`;
+      const message = typeof data.message === 'string'
+        ? data.message
+        : code === 'AI_PROVIDER_REQUEST_FAILED'
+        ? 'Yapay zekâ sağlayıcısına ulaşılamadı. Lütfen bağlantınızı kontrol edip yeniden deneyin veya manuel seçim yapın.'
+        : typeof data.error === 'string'
+        ? data.error
+        : `İstek başarısız oldu (HTTP ${res.status})`;
+      throw new AISuggestionApiError(message, code, res.status);
+    }
+    if (data.outcome === 'no-match') {
+      return {
+        outcome: 'no-match',
+        code: 'AI_NO_MATCH',
+        articleId: typeof data.articleId === 'string' ? data.articleId : payload.articleId,
+        message: typeof data.message === 'string'
+          ? data.message
+          : 'Mevcut arketip kataloğunda bu makale için güvenilir bir eşleşme bulunamadı.',
+        reviewRequired: true,
+      };
+    }
+    return {
+      outcome: 'proposal',
+      proposal: data.proposal as AIArticleProposal,
+    };
   },
 
-  async consentToAISuggestion(payload: { projectId: string; articleId: string }): Promise<{ grant: string; expiresInMs: number }> {
-    const disclosure = await fetch('/api/ai/disclosure').then((r) => handleJson<{ provider: string; purpose: string; scope: string; retention: string; disclosureVersion: string }>(r));
-    const approved = window.confirm(`${disclosure.provider} — açık onay\n\nAmaç: ${disclosure.purpose}\n\nGönderilecek veri: ${disclosure.scope}\n\nSaklama ve kullanım: ${disclosure.retention}\n\nDevam ederseniz bu makale için iki dakika içinde tek kullanımlık onay verilir.`);
-    if (!approved) throw new Error('AI_CONSENT_CANCELLED');
+  consentToAISuggestion(payload: {
+    projectId: string;
+    articleId: string;
+    disclosureVersion: string;
+  }): Promise<{ grant: string; expiresInMs: number }> {
     return fetch('/api/ai/consent', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...payload, confirmed: true, disclosureVersion: disclosure.disclosureVersion }),
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projectId: payload.projectId,
+        articleId: payload.articleId,
+        confirmed: true,
+        disclosureVersion: payload.disclosureVersion,
+      }),
     }).then((r) => handleJson<{ grant: string; expiresInMs: number }>(r));
   },
 };

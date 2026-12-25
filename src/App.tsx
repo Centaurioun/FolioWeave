@@ -59,6 +59,10 @@ export default function App() {
     designerSelection,
     setDesignerSelection,
     aiProposals,
+    aiNoMatchByArticleId,
+    aiErrorByArticleId,
+    aiConsentDraft,
+    pendingIssuePlanArchetypeDrafts,
     isBusy,
     statusBanner,
     clearStatusBanner,
@@ -82,6 +86,12 @@ export default function App() {
     handleValidateOperation,
     openDesignerSelection,
     handleRequestAISuggestion,
+    handleCancelAIConsent,
+    handleConfirmAIConsent,
+    handleAcceptAIProposal,
+    handleDismissAIProposal,
+    handleConsumePendingAIProposalDrafts,
+    handleOpenManualReview,
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,
@@ -561,12 +571,21 @@ export default function App() {
           {activeNav === 'icerik-kutuphanesi' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><ManuscriptLibraryView
               articles={snapshot.articles}
+              archetypes={snapshot.archetypes}
               selectedArticleId={selectedArticleId}
               onSelectArticle={setSelectedArticleId}
               onUploadDocx={handleUploadFile}
               onLoadFixture={handleLoadFixture}
               onRequestAISuggestion={handleRequestAISuggestion}
               aiProposalsByArticleId={aiProposals}
+              aiNoMatchByArticleId={aiNoMatchByArticleId}
+              aiErrorByArticleId={aiErrorByArticleId}
+              aiConsentDraft={aiConsentDraft}
+              onCancelAIConsent={handleCancelAIConsent}
+              onConfirmAIConsent={handleConfirmAIConsent}
+              onAcceptAIProposal={handleAcceptAIProposal}
+              onDismissAIProposal={handleDismissAIProposal}
+              onOpenManualReview={handleOpenManualReview}
               aiAvailable={Boolean(health?.aiProvider.available)}
               aiNotice={health?.aiProvider.notice ?? ''}
               isBusy={isBusy}
@@ -583,6 +602,8 @@ export default function App() {
               onSavePlan={handleSaveIssuePlan}
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}
               onOpenLayoutSelection={openDesignerSelection}
+              pendingAIProposalDrafts={pendingIssuePlanArchetypeDrafts}
+              onConsumePendingAIProposalDrafts={handleConsumePendingAIProposalDrafts}
               isBusy={isBusy}
             /></Suspense>
           )}
@@ -594,8 +615,20 @@ export default function App() {
               files={snapshot.files}
               idmlReports={snapshot.idmlReports}
               articles={snapshot.articles}
+              archetypes={snapshot.archetypes}
+              selectedArticleId={selectedArticleId}
+              onSelectArticle={setSelectedArticleId}
               onValidateOperation={handleValidateOperation}
               onRequestAISuggestion={handleRequestAISuggestion}
+              aiProposalsByArticleId={aiProposals}
+              aiNoMatchByArticleId={aiNoMatchByArticleId}
+              aiErrorByArticleId={aiErrorByArticleId}
+              aiConsentDraft={aiConsentDraft}
+              onCancelAIConsent={handleCancelAIConsent}
+              onConfirmAIConsent={handleConfirmAIConsent}
+              onAcceptAIProposal={handleAcceptAIProposal}
+              onDismissAIProposal={handleDismissAIProposal}
+              onOpenManualReview={handleOpenManualReview}
               aiAvailable={Boolean(health?.aiProvider.available)}
               isBusy={isBusy}
               plan={activeIssuePlan ?? undefined}

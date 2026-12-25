@@ -2,9 +2,9 @@ import { randomBytes } from 'node:crypto';
 
 export const AI_CONSENT_TTL_MS = 2 * 60 * 1000;
 export const AI_CONSENT_DISCLOSURE_VERSION = 'gemini-minimized-v1';
-export const AI_CONSENT_PURPOSE = 'Suggest a layout archetype from minimized structural article metadata.';
-export const AI_CONSENT_SCOPE = 'Gemini receives editorial role, word/segment/table/footnote/image counts, segment roles, archetype content roles, and expected layout slot tokens only when they match a fixed FolioWeave allowlist (headline, subtitle, byline, heroImage, lead, heading, body, pullQuote, table, footnote, caption). Unknown slot labels are omitted. It does not receive source text, names, filenames, IDs, media, or source hashes.';
-export const AI_CONSENT_RETENTION = 'Google Gemini API terms vary by billing status and region. Unpaid service content may be used to improve Google products and reviewed by humans. Paid service prompts are not used for product improvement, but Google may retain prompts/responses for a limited period for abuse monitoring and legal requirements. Current official terms: https://ai.google.dev/gemini-api/terms ; https://ai.google.dev/gemini-api/docs/zdr';
+export const AI_CONSENT_PURPOSE = 'En aza indirilmiş yapısal makale üst verilerinden uygun dergi mizanpaj arketipini önermek.';
+export const AI_CONSENT_SCOPE = 'Gemini yalnızca editoryal tür, kelime/blok/tablo/dipnot/görsel sayıları, blok rolleri, arketip içerik rolleri ve FolioWeave izin listesiyle eşleşen yuva (slot) belirteçlerini (headline, subtitle, byline, heroImage, lead, heading, body, pullQuote, table, footnote, caption) alır. İzin listesi dışındaki etiketler çıkarılır; kaynak metin, başlık, yazar adı, dosya adı, kimlik, görsel veya SHA-256 özeti asla gönderilmez.';
+export const AI_CONSENT_RETENTION = 'Google Gemini API koşulları faturalandırma durumuna ve bölgeye göre değişir. Ücretsiz hizmet içeriği Google ürünlerini iyileştirmek için kullanılabilir ve insan incelemesine tabi tutulabilir. Ücretli hizmet istemleri ürün iyileştirme için kullanılmaz; ancak Google kötüye kullanım izleme ve yasal yükümlülükler kapsamında sınırlı süreyle saklayabilir. Güncel resmi koşullar: https://ai.google.dev/gemini-api/terms ; https://ai.google.dev/gemini-api/docs/zdr';
 
 const MAX_SCOPE_ID_LENGTH = 256;
 const MAX_TOKEN_LENGTH = 256;

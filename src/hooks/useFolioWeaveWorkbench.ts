@@ -7,8 +7,24 @@ import type {
   ProjectRecord,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
-import { api, type HealthResponse, type WorkspaceSnapshot } from '../lib/api.ts';
+import {
+  api,
+  AISuggestionApiError,
+  type AIDisclosureResponse,
+  type HealthResponse,
+  type WorkspaceSnapshot,
+} from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
+import type {
+  AIConsentDraftState,
+  AIErrorState,
+  AINoMatchState,
+} from '../components/AISuggestionPanel.tsx';
+
+export interface PendingIssuePlanArchetypeDraft {
+  articleId: string;
+  archetypeId: string;
+}
 
 export type NavSectionId =
   | 'kontrol-merkezi'
@@ -290,6 +306,11 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
   const [designerSelection, setDesignerSelection] = useState<DesignerWorkspaceSelection | null>(null);
   const [aiProposals, setAiProposals] = useState<Record<string, AIArticleProposal>>({});
+  const [aiNoMatchByArticleId, setAiNoMatchByArticleId] = useState<Record<string, AINoMatchState>>({});
+  const [aiErrorByArticleId, setAiErrorByArticleId] = useState<Record<string, AIErrorState>>({});
+  const [aiConsentDraft, setAiConsentDraft] = useState<AIConsentDraftState | null>(null);
+  const [cachedDisclosure, setCachedDisclosure] = useState<AIDisclosureResponse | null>(null);
+  const [pendingIssuePlanArchetypeDrafts, setPendingIssuePlanArchetypeDrafts] = useState<PendingIssuePlanArchetypeDraft[]>([]);
 
   // UI states
   const [isBusy, setIsBusy] = useState<boolean>(false);
@@ -331,6 +352,11 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         return false;
       }
       setSelectedProjectId(outcome.nextProjectId);
+      setAiConsentDraft(null);
+      setAiProposals({});
+      setAiNoMatchByArticleId({});
+      setAiErrorByArticleId({});
+      setPendingIssuePlanArchetypeDrafts([]);
       return true;
     },
     [activeNav, hasUnsavedIssuePlanChanges]
@@ -586,17 +612,114 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   };
 
   const handleRequestAISuggestion = async (articleId: string) => {
+    setStatusBanner(null);
+    setAiErrorByArticleId((prev) => {
+      if (!(articleId in prev)) return prev;
+      const next = { ...prev };
+      delete next[articleId];
+      return next;
+    });
+    if (cachedDisclosure) {
+      setAiConsentDraft({
+        articleId,
+        disclosure: cachedDisclosure,
+        isLoadingDisclosure: false,
+        disclosureError: null,
+      });
+      return;
+    }
+    setAiConsentDraft({
+      articleId,
+      disclosure: null,
+      isLoadingDisclosure: true,
+      disclosureError: null,
+    });
+    try {
+      const disclosure = await apiClient.getAIDisclosure();
+      setCachedDisclosure(disclosure);
+      setAiConsentDraft((current) =>
+        current && current.articleId === articleId
+          ? {
+              articleId,
+              disclosure,
+              isLoadingDisclosure: false,
+              disclosureError: null,
+            }
+          : current
+      );
+    } catch {
+      setAiConsentDraft((current) =>
+        current && current.articleId === articleId
+          ? {
+              articleId,
+              disclosure: null,
+              isLoadingDisclosure: false,
+              disclosureError: 'Sunucu gizlilik bildirimi yüklenemedi. Lütfen tekrar deneyin.',
+            }
+          : current
+      );
+    }
+  };
+
+  const handleCancelAIConsent = useCallback(() => {
+    setAiConsentDraft(null);
+    setStatusBanner({
+      type: 'info',
+      text: 'Gemini isteği iptal edildi; hiçbir makale verisi gönderilmedi.',
+    });
+  }, []);
+
+  const handleConfirmAIConsent = async (articleId: string) => {
+    const disclosureVersion =
+      aiConsentDraft?.disclosure?.disclosureVersion ??
+      cachedDisclosure?.disclosureVersion ??
+      'gemini-minimized-v1';
     setIsBusy(true);
     setStatusBanner(null);
+    setAiErrorByArticleId((prev) => {
+      if (!(articleId in prev)) return prev;
+      const next = { ...prev };
+      delete next[articleId];
+      return next;
+    });
     try {
       const { grant } = await apiClient.consentToAISuggestion({
         projectId: selectedProjectId,
         articleId,
+        disclosureVersion,
       });
       const res = await apiClient.suggestArticleWithAI({
         projectId: selectedProjectId,
         articleId,
         grant,
+      });
+      setAiConsentDraft(null);
+      if (res.outcome === 'no-match') {
+        setAiProposals((prev) => {
+          if (!(articleId in prev)) return prev;
+          const next = { ...prev };
+          delete next[articleId];
+          return next;
+        });
+        setAiNoMatchByArticleId((prev) => ({
+          ...prev,
+          [articleId]: {
+            articleId,
+            code: 'AI_NO_MATCH',
+            message: res.message,
+          },
+        }));
+        setStatusBanner({
+          type: 'info',
+          text: res.message,
+        });
+        return;
+      }
+      setAiNoMatchByArticleId((prev) => {
+        if (!(articleId in prev)) return prev;
+        const next = { ...prev };
+        delete next[articleId];
+        return next;
       });
       setAiProposals((prev) => ({
         ...prev,
@@ -604,25 +727,79 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       }));
       setStatusBanner({
         type: 'success',
-        text: `Gemini (${health?.aiProvider.configuredModel}) makale için mizanpaj arketipi önerisini üretti.`,
+        text: `Gemini (${health?.aiProvider.configuredModel ?? 'yapay zekâ'}) makale için mizanpaj arketipi önerisini üretti. Onaylayıp taslağa aktarabilir veya reddedebilirsiniz.`,
       });
     } catch (err) {
-      if ((err as Error).message === 'AI_CONSENT_CANCELLED') {
-        setStatusBanner({
-          type: 'info',
-          text: 'Gemini isteği iptal edildi; hiçbir makale verisi gönderilmedi.',
-        });
-        setIsBusy(false);
-        return;
-      }
+      setAiConsentDraft(null);
+      const code = err instanceof AISuggestionApiError ? err.code : 'AI_PROVIDER_REQUEST_FAILED';
+      const message = (err as Error).message || 'Yapay zekâ isteği tamamlanamadı.';
+      setAiErrorByArticleId((prev) => ({
+        ...prev,
+        [articleId]: { code, message },
+      }));
       setStatusBanner({
         type: 'info',
-        text: (err as Error).message,
+        text: message,
       });
     } finally {
       setIsBusy(false);
     }
   };
+
+  const handleDismissAIProposal = useCallback((articleId: string) => {
+    setAiProposals((prev) => {
+      if (!(articleId in prev)) return prev;
+      const next = { ...prev };
+      delete next[articleId];
+      return next;
+    });
+    setAiNoMatchByArticleId((prev) => {
+      if (!(articleId in prev)) return prev;
+      const next = { ...prev };
+      delete next[articleId];
+      return next;
+    });
+    setAiErrorByArticleId((prev) => {
+      if (!(articleId in prev)) return prev;
+      const next = { ...prev };
+      delete next[articleId];
+      return next;
+    });
+    setStatusBanner({
+      type: 'info',
+      text: 'Yapay zekâ önerisi oturum durumundan kaldırıldı.',
+    });
+  }, []);
+
+  const handleAcceptAIProposal = useCallback(
+    (articleId: string, archetypeId: string) => {
+      setPendingIssuePlanArchetypeDrafts((prev) => [
+        ...prev.filter((item) => item.articleId !== articleId),
+        { articleId, archetypeId },
+      ]);
+      setAiProposals((prev) => {
+        if (!(articleId in prev)) return prev;
+        const next = { ...prev };
+        delete next[articleId];
+        return next;
+      });
+      setAiConsentDraft(null);
+      setActiveNav('sayi-planlayici');
+      setStatusBanner({
+        type: 'success',
+        text: `Arketip (${archetypeId}) Sayı Planlayıcı taslağına aktarıldı. Değişikliği kalıcı kılmak için planı kaydedin.`,
+      });
+    },
+    []
+  );
+
+  const handleConsumePendingAIProposalDrafts = useCallback(() => {
+    setPendingIssuePlanArchetypeDrafts([]);
+  }, []);
+
+  const handleOpenManualReview = useCallback(() => {
+    requestNavigation('sayi-planlayici');
+  }, [requestNavigation]);
 
   const runRenderJob = (adapterId: string, sourceFileId: string, idempotencyKey: string) =>
     apiClient.runRenderJob({
@@ -663,6 +840,10 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     designerSelection,
     setDesignerSelection,
     aiProposals,
+    aiNoMatchByArticleId,
+    aiErrorByArticleId,
+    aiConsentDraft,
+    pendingIssuePlanArchetypeDrafts,
     isBusy,
     statusBanner,
     clearStatusBanner: () => setStatusBanner(null),
@@ -686,6 +867,12 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     handleValidateOperation,
     openDesignerSelection,
     handleRequestAISuggestion,
+    handleCancelAIConsent,
+    handleConfirmAIConsent,
+    handleAcceptAIProposal,
+    handleDismissAIProposal,
+    handleConsumePendingAIProposalDrafts,
+    handleOpenManualReview,
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,
