@@ -13,6 +13,10 @@ function mock(stage = '', fault = '', stuck = false) {
     const rl = require('node:readline').createInterface({input:process.stdin});
     const secret = 'CANARY_SECRET_/Users/private/token';
     rl.on('close', () => {
+      if (process.env.FAULT === 'deadline-shutdown') {
+        process.stderr.write('SHUTDOWN_CLOCK');
+        setTimeout(() => {}, 50);
+      }
       if (process.env.FAULT === 'slow-shutdown' || process.env.FAULT === 'abort-shutdown') {
         if (process.env.FAULT === 'abort-shutdown') process.stderr.write('SHUTDOWN_READY');
         setTimeout(() => {}, 500);
@@ -109,10 +113,19 @@ for (const [fault, code] of [
     assert.equal(receipt.cleanup,'closed');
   });
 }
-test('global deadline covers shutdown and cleanup still observes the child', async () => {
+test('global deadline covers shutdown and cleanup still observes the child', async t => {
+  // Freeze the probe clock until shutdown. Advancing it by 1100 ms exceeds
+  // the 1000 ms global budget while staying below the separate 2000 ms cap.
+  const baseline = performance.now();
+  let elapsed = 0;
+  t.mock.method(performance,'now',() => baseline + elapsed);
+  const child = mock('','deadline-shutdown');
+  child.stderr.on('data', data => {
+    if (String(data).includes('SHUTDOWN_CLOCK')) elapsed = 1100;
+  });
   const receipt = createProbeReceipt();
-  await assert.rejects(runOwnedProbeProtocol(mock('','slow-shutdown'),
-    {...options,timeoutMs:350,stageTimeoutMs:300},receipt), (error: unknown) =>
+  await assert.rejects(runOwnedProbeProtocol(child,
+    {...options,timeoutMs:1000,stageTimeoutMs:800},receipt), (error: unknown) =>
       error instanceof ProbeFailure && error.stage === 'shutdown' && error.code === 'timeout');
   assert.equal(receipt.lastCompletedStage,'denial');
   assert.equal(receipt.cleanup,'closed');
