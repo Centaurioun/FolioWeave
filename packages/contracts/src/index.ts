@@ -1944,6 +1944,20 @@ export const IssueCompositionRoleStyleMappingSchema = z.object({
 }).refine((mapping) => mapping.paragraphStyleId !== undefined || mapping.characterStyleId !== undefined,
   'A role mapping must name at least one target style.');
 
+const NonBlankStyleIdSchema = z.string().min(1).refine(
+  (value) => value.trim().length > 0,
+  'Character style ID must not be blank.',
+);
+
+export const IssueCompositionEmphasisStyleMappingsSchema = z.object({
+  bold: NonBlankStyleIdSchema.optional(),
+  italic: NonBlankStyleIdSchema.optional(),
+  underline: NonBlankStyleIdSchema.optional(),
+  boldItalic: NonBlankStyleIdSchema.optional(),
+}).strict();
+
+export type IssueCompositionEmphasisStyleMappings = z.infer<typeof IssueCompositionEmphasisStyleMappingsSchema>;
+
 export const IssueCompositionBlockSchema = z.object({
   sourceBlockId: z.string().min(1),
   orderIndex: z.number().int().nonnegative(),
@@ -2265,6 +2279,7 @@ export const IssueCompositionArticleSchema = z.object({
   roleStyleMappings: z.array(IssueCompositionRoleStyleMappingSchema).min(1)
     .refine((mappings) => new Set(mappings.map((m) => m.role)).size === mappings.length,
       'Role mappings must have unique roles.'),
+  emphasisStyleMappings: IssueCompositionEmphasisStyleMappingsSchema.optional(),
   blocks: z.array(IssueCompositionBlockSchema).min(1)
     .refine((blocks) => new Set(blocks.map((b) => b.sourceBlockId)).size === blocks.length,
       'Source block identifiers must be unique within an article.')

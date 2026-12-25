@@ -75,7 +75,7 @@ import { isLoopbackHostAndOrigin } from './src/server/strict-json-object.ts';
 import { isSafeLocalMutationRequest } from './src/server/request-origin.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
-import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
+import { compileAndMapArticleParagraphRuns } from './src/server/issue-composition-run-fidelity.ts';
 import { composeIdmlStories } from './packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants, AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE } from './src/server/ai-consent.ts';
@@ -361,21 +361,29 @@ export async function createAppServer(options: AppServerOptions = {}) {
           producerBinding: result.producerBinding,
         };
       }
-      const replacements = articles.map(({ article }, index) => {
-        const requested = request.articles[index];
-        const ledger = buildDocxFidelityLedger(article);
-        if (ledger.entries.length !== requested.blocks.length || ledger.entries.some((entry, entryIndex) =>
-          entry.classification !== 'preserved-text' || entry.sourceBlockId !== requested.blocks[entryIndex]?.sourceBlockId ||
-          entry.orderIndex !== requested.blocks[entryIndex]?.orderIndex || entry.role !== requested.blocks[entryIndex]?.role)) {
-          throw new Error(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
-        }
-        const paragraphs = ledger.entries.map((entry) => {
-          const mapping = requested.roleStyleMappings.find((item) => item.role === entry.role);
-          if (!mapping?.paragraphStyleId) throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${entry.role}`);
-          return { text: entry.text, paragraphStyleId: mapping.paragraphStyleId, characterStyleId: mapping.characterStyleId };
-        });
-        return { storyId: requested.targetStoryId, paragraphs };
+      const sourceIdmlReport = await inspectIdmlBuffer(Buffer.from(sourceIdmlBytes), {
+        fileId: request.idmlSourceFileId,
+        fileName: 'composition-source.idml',
       });
+      const validCharacterStyleIds = new Set(
+        sourceIdmlReport.styles.filter((style) => style.kind === 'character').map((style) => style.styleId),
+      );
+      const replacements = await Promise.all(articles.map(async ({ article, sourceDocxBytes }, index) => {
+        const requested = request.articles[index]!;
+        const mapped = await compileAndMapArticleParagraphRuns({
+          requested,
+          article,
+          sourceDocxBytes,
+          validCharacterStyleIds,
+        });
+        const paragraphs = mapped.paragraphs.map((paragraph) => ({
+          text: paragraph.text,
+          paragraphStyleId: paragraph.paragraphStyleId,
+          ...(paragraph.characterStyleId !== undefined ? { characterStyleId: paragraph.characterStyleId } : {}),
+          ...(paragraph.characterRuns !== undefined ? { characterRuns: paragraph.characterRuns } : {}),
+        }));
+        return { storyId: requested.targetStoryId, paragraphs };
+      }));
       const result = await composeIdmlStories({ source: sourceIdmlBytes, replacements });
       const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements);
       return {

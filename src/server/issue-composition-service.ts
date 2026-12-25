@@ -20,7 +20,8 @@ import type {
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import { IdempotencyConflictError } from './native-job-store.ts';
-import { buildDocxFidelityLedger } from '../../packages/docx-core/src/fidelity.ts';
+import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
+import { compileAndMapArticleParagraphRuns } from './issue-composition-run-fidelity.ts';
 import { CompositionRefusalError, resolveOverflowSafeProfile } from './overflow-composition-profile.ts';
 
 type CompleteCompositionRecord = ReturnType<typeof IssueCompositionRecordV2Schema.parse>;
@@ -139,7 +140,7 @@ export class IssueCompositionService {
 
     const context = this.dependencies.repository.resolve(request);
     if (!context) throw new Error('COMPOSITION_PROJECT_SOURCE_OR_PLAN_NOT_FOUND');
-    this.validate(request, context);
+    await this.validate(request, context);
 
     const sourceArtifact = await this.ensureSourceArtifact(request, context);
     let job = existingJob;
@@ -377,7 +378,7 @@ export class IssueCompositionService {
     throw new CompositionRefusalError(refusalCode);
   }
 
-  private validate(request: IssueCompositionRequest, context: ResolvedIssueComposition): void {
+  private async validate(request: IssueCompositionRequest, context: ResolvedIssueComposition): Promise<void> {
     const { project, sourceIdml, sourceIdmlBytes, articles, plan } = context;
     if (project.projectId !== request.projectId || project.isSampleData ||
         sourceIdml.projectId !== project.projectId || sourceIdml.fileId !== request.idmlSourceFileId ||
@@ -400,6 +401,13 @@ export class IssueCompositionService {
     }
     const byId = new Map(articles.map((item) => [item.article.articleId, item]));
     if (byId.size !== articles.length || articles.length !== request.articles.length) throw new Error('COMPOSITION_ARTICLE_SET_MISMATCH');
+    const sourceIdmlReport = await inspectIdmlBuffer(Buffer.from(sourceIdmlBytes), {
+      fileId: sourceIdml.fileId,
+      fileName: sourceIdml.originalName ?? 'composition-source.idml',
+    });
+    const validCharacterStyleIds = new Set(
+      sourceIdmlReport.styles.filter((style) => style.kind === 'character').map((style) => style.styleId),
+    );
     for (const requested of request.articles) {
       const resolved = byId.get(requested.articleId);
       const binding = plan.articles.find((item) => item.articleId === requested.articleId);
@@ -417,33 +425,12 @@ export class IssueCompositionService {
         return !segment || block.orderIndex !== index || block.sourceBlockId !== segment.sourceBlockId ||
           block.role !== segment.role || block.preservationStatus !== segment.preservationStatus;
       })) throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
-      const fidelity = buildDocxFidelityLedger(resolved.article);
-      if (fidelity.entries.some((entry) => entry.classification !== 'preserved-text')) {
-        throw new Error(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
-      }
-      const roleFormatting = new Map<string, string>();
-      for (const segment of resolved.article.segments) {
-        const formatting = segment.inlineFormatting;
-        const paragraphFormatting = segment.paragraphFormatting;
-        if (formatting.isPartialRunFormatting || formatting.hasLinks || formatting.hasFootnoteRefs ||
-            segment.revisions.length > 0 || segment.tableMetadata || segment.role === 'table' || segment.role === 'unsupported') {
-          throw new Error(`COMPOSITION_DOCX_FORMAT_OR_REVISION_UNSUPPORTED:${requested.articleId}:${segment.sourceBlockId}`);
-        }
-        const emphasis = JSON.stringify({ bold: formatting.hasBold || Boolean(paragraphFormatting?.hasParagraphDefaultBold),
-          italic: formatting.hasItalic || Boolean(paragraphFormatting?.hasParagraphDefaultItalic), underline: formatting.hasUnderline });
-        const prior = roleFormatting.get(segment.role);
-        if (prior !== undefined && prior !== emphasis) {
-          throw new Error(`COMPOSITION_ROLE_FORMATTING_AMBIGUOUS:${requested.articleId}:${segment.role}`);
-        }
-        roleFormatting.set(segment.role, emphasis);
-        const mapping = requested.roleStyleMappings.find((item) => item.role === segment.role);
-        if (!mapping?.paragraphStyleId) throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${requested.articleId}:${segment.role}`);
-        const needsCharacterStyle = formatting.hasBold || formatting.hasItalic || formatting.hasUnderline ||
-          Boolean(paragraphFormatting?.hasParagraphDefaultBold || paragraphFormatting?.hasParagraphDefaultItalic);
-        if (needsCharacterStyle && !mapping.characterStyleId) {
-          throw new Error(`COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`);
-        }
-      }
+      await compileAndMapArticleParagraphRuns({
+        requested,
+        article: resolved.article,
+        sourceDocxBytes: resolved.sourceDocxBytes,
+        validCharacterStyleIds,
+      });
     }
   }
 

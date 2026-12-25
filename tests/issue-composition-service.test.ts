@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import JSZip from 'jszip';
 import {
   SCHEMA_VERSION,
   digestIssueCompositionProposal,
@@ -23,19 +24,49 @@ const qcReport = (request: IssueCompositionRequest, source: Buffer, output: Buff
   verifiedStories: request.articles.map((article) => article.targetStoryId), unchangedEntryCount: 1, nativeLayoutVerified: false as const,
 });
 
-async function proposal(idempotencyKey = 'compose-key-0001'): Promise<IssueCompositionRequest> {
+async function makeMinimalDocx(text: string, bold = false): Promise<Buffer> {
+  const zip = new JSZip();
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`);
+  zip.file('_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`);
+  zip.file('word/document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r>${bold ? '<w:rPr><w:b/></w:rPr>' : ''}<w:t>${text}</w:t></w:r></w:p>
+  </w:body>
+</w:document>`);
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+
+const syntheticFixtureBuffersPromise = Promise.all([
+  buildSyntheticIdmlBuffer('three-active-stories'),
+  makeMinimalDocx('Paragraph 1', false),
+  makeMinimalDocx('Paragraph 2', false),
+  makeMinimalDocx('Paragraph 1', true),
+]);
+
+async function proposal(idempotencyKey = 'compose-key-0001', options: { emphasized?: boolean } = {}): Promise<IssueCompositionRequest> {
+  const [idmlBytes, plainDocx1, plainDocx2, boldDocx1] = await syntheticFixtureBuffersPromise;
+  const docxBuffers = [options.emphasized ? boldDocx1 : plainDocx1, plainDocx2];
   const proposal = {
     schemaVersion: SCHEMA_VERSION,
     projectId: 'project-live',
     idmlSourceFileId: 'idml-1',
-    idmlSourceSha256: hash(Buffer.from('source idml')),
+    idmlSourceSha256: hash(idmlBytes),
     planId: 'plan-1',
     planVersion: 2,
     mode: 'issue' as const,
     articles: [0, 1].map((index) => ({
       articleId: `article-${index + 1}`,
       docxFileId: `docx-${index + 1}`,
-      docxSha256: hash(Buffer.from(`source docx ${index + 1}`)),
+      docxSha256: hash(docxBuffers[index]!),
       targetStoryId: `story-${index + 1}`,
       roleStyleMappings: [{ role: 'body' as const, paragraphStyleId: `body-${index + 1}` }],
       blocks: [{ sourceBlockId: `block-${index + 1}`, orderIndex: 0, role: 'body' as const, preservationStatus: 'preserved' as const }],
@@ -45,10 +76,11 @@ async function proposal(idempotencyKey = 'compose-key-0001'): Promise<IssueCompo
   return { ...proposal, proposalDigest: await digestIssueCompositionProposal(proposal) } as IssueCompositionRequest;
 }
 
-function fixture(options: { failAt?: string; emphasized?: boolean } = {}) {
-  const idmlBytes = Buffer.from('source idml');
+async function fixture(options: { failAt?: string; emphasized?: boolean } = {}) {
+  const [idmlBytes, plainDocx1, plainDocx2, boldDocx1] = await syntheticFixtureBuffersPromise;
+  const docxBuffers = [options.emphasized ? boldDocx1 : plainDocx1, plainDocx2];
   const articleContexts = [0, 1].map((index) => {
-    const docxBytes = Buffer.from(`source docx ${index + 1}`);
+    const docxBytes = Buffer.from(docxBuffers[index]!);
     const sha256 = hash(docxBytes);
     const article = {
       articleId: `article-${index + 1}`, sourceFileId: `docx-${index + 1}`, sourceSha256: sha256,
@@ -165,7 +197,7 @@ function fixture(options: { failAt?: string; emphasized?: boolean } = {}) {
 
 test('stores pending record before job success, then returns only a verified completed record', async () => {
   const proposalRequest = await proposal();
-  const f = fixture();
+  const f = await fixture();
   const result = await new IssueCompositionService(f.deps).compose(proposalRequest);
   assert.equal(result.lifecycleStatus, 'completed');
   assert.equal(result.articles.length, 2);
@@ -177,15 +209,15 @@ test('stores pending record before job success, then returns only a verified com
 });
 
 test('server refuses emphasized source content without an explicit character style before creating a job', async () => {
-  const f = fixture({ emphasized: true });
-  await assert.rejects(new IssueCompositionService(f.deps).compose(await proposal()), /COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED/);
+  const f = await fixture({ emphasized: true });
+  await assert.rejects(new IssueCompositionService(f.deps).compose(await proposal('compose-key-0001', { emphasized: true })), /COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED/);
   assert.equal(f.getComposeCount(), 0);
   assert.equal(f.jobs.size, 0);
   assert.equal(f.artifacts.filter((artifact) => artifact.kind === 'derivative').length, 0);
 });
 
 test('server rejects missing or mismatched proposal digests and stale plan versions before publication', async () => {
-  const f = fixture();
+  const f = await fixture();
   const valid = await proposal('digest-preflight-0001');
   const { proposalDigest: _digest, ...unsigned } = valid;
   await assert.rejects(new IssueCompositionService(f.deps).compose(unsigned as IssueCompositionRequest), /COMPOSITION_PROPOSAL_DIGEST_MISMATCH/);
@@ -201,7 +233,7 @@ test('server rejects missing or mismatched proposal digests and stale plan versi
 
 test('same key and same digest reopen completed record without composing or publishing twice', async () => {
   const req = await proposal();
-  const f = fixture();
+  const f = await fixture();
   const first = await new IssueCompositionService(f.deps).compose(req);
   const reopenedService = new IssueCompositionService(f.deps);
   const second = await reopenedService.compose(req);
@@ -216,7 +248,7 @@ test('same key with changed proposal digest is rejected by the job journal', asy
   changed.articles[0]!.targetStoryId = 'story-changed';
   const { proposalDigest: _old, ...withoutDigest } = changed;
   changed.proposalDigest = await digestIssueCompositionProposal(withoutDigest);
-  const f = fixture();
+  const f = await fixture();
   await new IssueCompositionService(f.deps).compose(first);
   await assert.rejects(new IssueCompositionService(f.deps).compose(changed), IdempotencyConflictError);
 });
@@ -228,7 +260,7 @@ for (const faultAt of [
 ]) {
   test(`recovers idempotently after injected ${faultAt} failure`, async () => {
     const req = await proposal();
-    const f = fixture({ failAt: faultAt });
+    const f = await fixture({ failAt: faultAt });
     const service = new IssueCompositionService(f.deps);
     await assert.rejects(service.compose(req), new RegExp(`FAULT:${faultAt}`));
     const result = await new IssueCompositionService(f.deps).compose(req);
