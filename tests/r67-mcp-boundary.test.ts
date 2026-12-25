@@ -23,6 +23,9 @@ test('boundary rejects unknown tools and malformed arguments without querying or
   try {
     await send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } } });
     await client.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    const unknown = await send({ jsonrpc: '2.0', id: 99, method: 'PRIVATE_SENTINEL' });
+    assert.ok('error' in unknown && unknown.error.code === -32601);
+    assert.equal(JSON.stringify(unknown).includes('PRIVATE_SENTINEL'), false);
     for (const [id, name, args] of [
       [2, '__proto__', {}], [3, 'missing', { secret: 'PRIVATE_SENTINEL' }],
       [4, 'get_project_overview', { projectId: 'bad space' }],

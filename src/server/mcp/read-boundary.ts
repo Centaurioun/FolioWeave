@@ -60,6 +60,8 @@ const tools = new Map<string, z.ZodTypeAny>([
 ]);
 const call = z.object({ name: z.string(), arguments: z.unknown().optional() }).strict();
 const list = z.object({}).strict();
+const methods = new Set(['initialize', 'ping', 'tools/list', 'tools/call',
+  'notifications/initialized', 'notifications/cancelled']);
 
 function validRequest(message: JSONRPCMessage): boolean {
   if (!('method' in message)) return false;
@@ -139,7 +141,7 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
         const badPhase = (message.method === 'initialize' && (negotiated || [...active.values()].some(m => 'method' in m && m.method === 'initialize'))) ||
           (message.method === 'notifications/initialized' && (!negotiated || initialized));
         if (!envelope || badPhase || (needsInit && !initialized) || !boundedReadJson(value, READ_BOUNDARY.inputBytes) || !validRequest(message)) {
-          if ('id' in message) reject(message.id, -32602);
+          if ('id' in message) reject(message.id, envelope && !methods.has(message.method) ? -32601 : -32602);
           else fail();
           return;
         }
