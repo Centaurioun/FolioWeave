@@ -177,7 +177,12 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
       const request = active.get(id);
       if (!request) { fail(); throw invalid(); }
       release(id);
-      if ('method' in request && request.method === 'initialize' && !("error" in value)) negotiated = true;
+      const envelope = 'error' in value ? { jsonrpc: '2.0', id, error: value.error } :
+        'result' in value ? { jsonrpc: '2.0', id, result: value.result } : null;
+      if (!JSONRPCMessageSchema.safeParse(envelope).success) {
+        try { await raw.send(errorReply(id, -32603)); } catch { fail(); throw invalid(); }
+        return;
+      }
       let response: JSONRPCMessage = value;
       if (value && !('error' in value) && request && 'method' in request && request.method === 'tools/call') {
         const result = 'result' in value ? value.result : undefined;
@@ -205,9 +210,32 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
       } else if ('error' in value) {
         const code = [-32601, -32602].includes(value.error.code) ? value.error.code : -32603;
         response = errorReply(id, code);
-      } else if (!boundedReadJson(value, READ_BOUNDARY.outputBytes, true)) {
+      } else if ('method' in request && request.method === 'ping') {
+        response = { jsonrpc: '2.0', id, result: {} };
+      } else if ('result' in value && 'method' in request && request.method === 'initialize') {
+        const result = value.result;
+        const info = result.serverInfo as { name?: unknown; version?: unknown } | undefined;
+        const caps = result.capabilities as { tools?: { listChanged?: unknown } } | undefined;
+        if (typeof result.protocolVersion !== 'string' || info?.name !== 'folioweave-read-only' ||
+          info.version !== '1.0.0' || caps?.tools?.listChanged !== true) response = errorReply(id, -32603);
+        else response = { jsonrpc: '2.0', id, result: {
+          protocolVersion: result.protocolVersion, serverInfo: { name: info.name, version: info.version },
+          capabilities: { tools: { listChanged: true } },
+        } };
+      } else if ('result' in value && 'method' in request && request.method === 'tools/list') {
+        const entries = value.result.tools;
+        if (!Array.isArray(entries) || entries.length !== tools.size ||
+          !entries.every(tool => tool && typeof tool.name === 'string' && tools.has(tool.name) &&
+            typeof tool.title === 'string' && typeof tool.description === 'string' && tool.inputSchema && tool.outputSchema) ||
+          new Set(entries.map(tool => tool.name)).size !== tools.size) response = errorReply(id, -32603);
+        else response = { jsonrpc: '2.0', id, result: { tools: entries.map(tool => ({
+          name: tool.name, title: tool.title, description: tool.description,
+          inputSchema: tool.inputSchema, outputSchema: tool.outputSchema,
+        })) } };
+      } else {
         response = errorReply(id, -32603);
       }
+      if ('method' in request && request.method === 'initialize' && !('error' in response)) negotiated = true;
       if (!boundedReadJson(response, 'error' in response ? READ_BOUNDARY.errorBytes : READ_BOUNDARY.outputBytes, true)) {
         fail(); throw invalid();
       }

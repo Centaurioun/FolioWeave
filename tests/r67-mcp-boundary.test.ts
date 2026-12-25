@@ -118,7 +118,10 @@ test('bounded correlation, cancellation, concurrency and error containment', asy
     protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' },
   } };
   receive(init);
-  await boundary.send({ jsonrpc: '2.0', id: 1, result: {} });
+  await boundary.send({ jsonrpc: '2.0', id: 1, result: {
+    protocolVersion: '2025-11-25', serverInfo: { name: 'folioweave-read-only', version: '1.0.0' },
+    capabilities: { tools: { listChanged: true } },
+  } });
   receive({ jsonrpc: '2.0', method: 'notifications/initialized' });
   for (let id = 2; id < 18; id++) receive({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'system_status', arguments: {} } });
   const count = forwarded.length;
@@ -171,7 +174,10 @@ test('successful tool replies discard all non-contract envelope fields', async (
   raw.onmessage?.({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
     protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' },
   } });
-  await boundary.send({ jsonrpc: '2.0', id: 1, result: {} });
+  await boundary.send({ jsonrpc: '2.0', id: 1, result: {
+    protocolVersion: '2025-11-25', serverInfo: { name: 'folioweave-read-only', version: '1.0.0' },
+    capabilities: { tools: { listChanged: true } },
+  } });
   raw.onmessage?.({ jsonrpc: '2.0', method: 'notifications/initialized' });
   raw.onmessage?.({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'system_status', arguments: {} } });
   const projection = ReadResultSchema.parse({ schemaVersion: '1.0.0', observedAt: '2026-12-24T00:00:00.000Z',
@@ -186,5 +192,16 @@ test('successful tool replies discard all non-contract envelope fields', async (
   assert.deepEqual(last, { jsonrpc: '2.0', id: 2, result: {
     structuredContent: { result: projection }, content: [{ type: 'text', text: JSON.stringify(projection) }],
   } });
+  await boundary.close();
+});
+
+test('non-tool responses cannot carry outer extensions or ping data', async () => {
+  const sent: JSONRPCMessage[] = [];
+  const raw: Transport = { async start() {}, async close() {}, async send(m) { sent.push(m); } };
+  const boundary = createReadBoundaryTransport(raw);
+  await boundary.start();
+  raw.onmessage?.({ jsonrpc: '2.0', id: 7, method: 'ping' });
+  await boundary.send({ jsonrpc: '2.0', id: 7, result: { secret: 'PRIVATE_SENTINEL' }, extra: 'PRIVATE_SENTINEL' } as JSONRPCMessage);
+  assert.deepEqual(sent[0], { jsonrpc: '2.0', id: 7, result: {} });
   await boundary.close();
 });
