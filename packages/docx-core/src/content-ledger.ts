@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
-import { XMLParser } from 'fast-xml-parser';
 import {
   assertXmlSafeNoEntities,
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
+import { parseSafeDocxXml } from './safe-xml-parser.ts';
 
 export interface ContentLedgerOptions {
   articleId?: string;
@@ -144,11 +144,6 @@ export interface DocxContentLedger {
   accounting: { blockCount: number; runCount: number; topLevelRunCount: number; tableRunCount: number; noteRunCount: number; hyperlinkCount: number; noteReferenceCount: number; mediaReferenceCount: number; revisionCount: number; unsupportedConstructCount: number; reviewRequiredBlocks: number; unsupportedBlocks: number };
 }
 
-const parser = new XMLParser({
-  ignoreAttributes: false, attributeNamePrefix: '@_', preserveOrder: true,
-  processEntities: false, trimValues: false, parseTagValue: false,
-});
-
 function tag(node: XmlNode): string | null { return Object.keys(node).find((key) => key !== ':@' && key !== '#text') ?? null; }
 function children(node: XmlNode): XmlNode[] {
   const name = tag(node); if (!name) return [];
@@ -187,10 +182,6 @@ function collectAcceptedText(nodes: XmlNode[]): string {
   return text;
 }
 function getTextElement(node: XmlNode): string { return xmlText(children(node)); }
-function decodeXmlAttribute(value: string): string {
-  const entities: Record<string, string> = { '&quot;': '"', '&apos;': "'", '&amp;': '&', '&lt;': '<', '&gt;': '>' };
-  return value.replace(/&(?:quot|apos|amp|lt|gt);/g, (entity) => entities[entity] ?? entity);
-}
 function isOn(node: XmlNode): boolean { const value = attr(node, 'val'); return value !== '0' && value !== 'false' && value !== 'none'; }
 
 function parseRelationships(entries: Map<string, { buffer: Buffer }>, partPath: string): RelationshipMap {
@@ -198,7 +189,7 @@ function parseRelationships(entries: Map<string, { buffer: Buffer }>, partPath: 
   const relPath = `${partPath.slice(0, slash)}/_rels/${partPath.slice(slash + 1)}.rels`;
   const entry = entries.get(relPath);
   if (!entry) return new Map();
-  const tree = parser.parse(entry.buffer.toString('utf8')) as XmlNode[];
+  const tree = parseSafeDocxXml<XmlNode[]>(entry.buffer.toString('utf8'), relPath);
   const output = new Map<string, { target: string; external: boolean; type: string | null }>();
   for (const root of tree) for (const relationship of children(root)) {
     if (!is(relationship, 'Relationship')) continue;
@@ -322,8 +313,7 @@ function parseParagraph(node: XmlNode, blockId: string, sourcePath: string, rels
         const startCodePoint = codePointCursor;
         walk(children(child), style, revision, hyperlinkTarget);
         const cachedResult = out.text.slice(startUtf16);
-        const rawInstruction = attr(child, 'instr');
-        const instruction = rawInstruction === null ? null : decodeXmlAttribute(rawInstruction);
+        const instruction = attr(child, 'instr');
         if (instruction) {
           out.fieldReferences.push({
             instruction,
@@ -443,7 +433,7 @@ function parseTable(node: XmlNode, prefix: string, rels: RelationshipMap, entrie
 
 function parseNotes(entries: ArchiveEntries, partPath: 'word/footnotes.xml' | 'word/endnotes.xml', kind: 'footnote' | 'endnote', unsupported: ContentLedgerLedgerUnsupported): DocxContentLedger['notes'] {
   const entry = entries.get(partPath); if (!entry) return [];
-  const output: DocxContentLedger['notes'] = []; const tree = parser.parse(entry.buffer.toString('utf8')) as XmlNode[];
+  const output: DocxContentLedger['notes'] = []; const tree = parseSafeDocxXml<XmlNode[]>(entry.buffer.toString('utf8'), partPath);
   for (const root of tree) for (const note of children(root)) {
     if (!is(note, kind)) continue;
     const id = attr(note, 'id'); if (!id || ['0', '-1'].includes(id) || attr(note, 'type')?.includes('Separator')) continue;
@@ -482,7 +472,7 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
   if (!entries.has('word/document.xml')) throw new Error('Invalid DOCX: word/document.xml is missing.');
   for (const [name, entry] of entries) if (name.endsWith('.xml') || name.endsWith('.rels')) assertXmlSafeNoEntities(entry.buffer.toString('utf8'), name);
   const partPath = 'word/document.xml'; const rels = parseRelationships(entries, partPath);
-  const document = parser.parse(entries.get(partPath)!.buffer.toString('utf8')) as XmlNode[];
+  const document = parseSafeDocxXml<XmlNode[]>(entries.get(partPath)!.buffer.toString('utf8'), partPath);
   let body: XmlNode | undefined;
   for (const root of document) for (const child of children(root)) if (is(child, 'body')) body = child;
   if (!body) throw new Error('Invalid DOCX: w:body is missing.');
@@ -546,7 +536,7 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
   const modeledParts = new Set(['word/document.xml', 'word/footnotes.xml', 'word/endnotes.xml']);
   for (const [name, entry] of [...entries.entries()].sort(([left], [right]) => left.localeCompare(right))) {
     if (!name.startsWith('word/') || !name.endsWith('.xml') || modeledParts.has(name)) continue;
-    const partTree = parser.parse(entry.buffer.toString('utf8')) as XmlNode[];
+    const partTree = parseSafeDocxXml<XmlNode[]>(entry.buffer.toString('utf8'), name);
     const evidenceText = collectText(partTree);
     if (!evidenceText) continue;
     textIdentityBlocks.push(collectAcceptedText(partTree));

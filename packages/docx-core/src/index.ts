@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import { XMLParser } from 'fast-xml-parser';
 import {
   ContentSegment,
   ContentSegmentRole,
@@ -14,6 +13,14 @@ import {
   loadAndValidateZipArchive,
   ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
+import { parseSafeDocxXml } from './safe-xml-parser.ts';
+
+export {
+  parseSafeDocxXml,
+  createBoundedXmlEntityDecoder,
+  SAFE_DOCX_XML_ENTITY_LIMITS,
+} from './safe-xml-parser.ts';
+export type { SafeDocxXmlParserOptions } from './safe-xml-parser.ts';
 
 export { buildDocxContentLedger } from './content-ledger.ts';
 export type {
@@ -632,25 +639,15 @@ export async function parseDocxBuffer(
 
   const docXmlText = entries.get('word/document.xml')!.buffer.toString('utf8');
 
-  const orderedParser = new XMLParser({
-    ignoreAttributes: false,
-    attributeNamePrefix: '@_',
-    preserveOrder: true,
-    processEntities: false,
-    trimValues: false,
-    parseTagValue: false,
-  });
-
   // Parse relationship map if present
   const relMap = new Map<string, string>();
   if (entries.has('word/_rels/document.xml.rels')) {
     const relsXml = entries.get('word/_rels/document.xml.rels')!.buffer.toString('utf8');
-    const flatParser = new XMLParser({
-      ignoreAttributes: false,
-      attributeNamePrefix: '@_',
-      processEntities: false,
-    });
-    const relsObj = flatParser.parse(relsXml);
+    const relsObj = parseSafeDocxXml<{ Relationships?: { Relationship?: any } }>(
+      relsXml,
+      'word/_rels/document.xml.rels',
+      { preserveOrder: false },
+    );
     const relList = relsObj?.Relationships?.Relationship;
     const arr = Array.isArray(relList) ? relList : relList ? [relList] : [];
     for (const r of arr) {
@@ -667,7 +664,7 @@ export async function parseDocxBuffer(
   >();
   if (entries.has('word/footnotes.xml')) {
     const fnXml = entries.get('word/footnotes.xml')!.buffer.toString('utf8');
-    const fnTree = orderedParser.parse(fnXml) as OrderedXmlNode[];
+    const fnTree = parseSafeDocxXml<OrderedXmlNode[]>(fnXml, 'word/footnotes.xml');
     for (const rootNode of fnTree) {
       if (matchesTag(getTagName(rootNode), 'footnotes')) {
         for (const fnNode of getChildren(rootNode)) {
@@ -711,7 +708,7 @@ export async function parseDocxBuffer(
     }
   }
 
-  const docTree = orderedParser.parse(docXmlText) as OrderedXmlNode[];
+  const docTree = parseSafeDocxXml<OrderedXmlNode[]>(docXmlText, 'word/document.xml');
   let bodyChildren: OrderedXmlNode[] = [];
   for (const rootNode of docTree) {
     if (matchesTag(getTagName(rootNode), 'document')) {

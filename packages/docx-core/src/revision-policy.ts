@@ -1,12 +1,11 @@
 import crypto from 'node:crypto';
-import { XMLParser } from 'fast-xml-parser';
 import { z } from 'zod';
 import {
-  assertXmlSafeNoEntities,
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 import type { DocxContentLedger } from './content-ledger.ts';
+import { parseSafeDocxXml } from './safe-xml-parser.ts';
 
 export const RevisionEditorialPolicySchema = z.enum([
   'preserve-original',
@@ -89,15 +88,6 @@ const DOCX_ZIP_LIMITS: ZipSecurityLimits = {
   maxCompressionRatio: 120,
 };
 
-const xmlParser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  preserveOrder: true,
-  processEntities: false,
-  trimValues: false,
-  parseTagValue: false,
-});
-
 type XmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
 
 function sha256Hex(value: string | Buffer): string {
@@ -155,9 +145,8 @@ async function scanDocxComments(sourceDocxBytes: Buffer): Promise<CommentSummary
   const commentsEntry = archive.entries.get('word/comments.xml');
   if (!commentsEntry) return [];
   const xml = commentsEntry.buffer.toString('utf8');
-  assertXmlSafeNoEntities(xml, 'word/comments.xml');
 
-  const roots = xmlParser.parse(xml) as XmlNode[];
+  const roots = parseSafeDocxXml<XmlNode[]>(xml, 'word/comments.xml');
   const results: CommentSummary[] = [];
   for (const root of roots) {
     if (getLocalName(getTagName(root) ?? '') !== 'comments') continue;

@@ -29,6 +29,10 @@ import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import {
+  parseSafeDocxXml,
+  SAFE_DOCX_XML_ENTITY_LIMITS,
+} from '../packages/docx-core/src/safe-xml-parser.ts';
 
 const VALID_SECRET = 'fw-hardening-secret-at-least-32-chars-01';
 const SHA_A = 'a'.repeat(64);
@@ -398,4 +402,46 @@ test('FW-06-006: AIConsentGrants enforces explicit opt-in, strict scope validati
   assert.equal(grants.revoke('non-existent'), false);
   assert.equal(grants.activeGrantCount, 0);
   assert.equal(grants.consume(t2, 'proj-1', 'art-2', SHA_B), false);
+});
+
+// ---------------------------------------------------------------------------
+// 7. Gated DOCX XML Entity Decoding Hardening
+// ---------------------------------------------------------------------------
+
+test('parseSafeDocxXml rejects DOCTYPE/ENTITY/ELEMENT/ATTLIST with GUVENLIK_IHLALI_XXE before parsing and enforces expansion caps', () => {
+  const maliciousPayloads = [
+    '<!DOCTYPE doc [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><w:document><w:t>&xxe;</w:t></w:document>',
+    '<!ENTITY xxe "boom"><w:document/>',
+    '<!ELEMENT w:t (#PCDATA)><w:document/>',
+    '<!ATTLIST w:t xml:space CDATA #IMPLIED><w:document/>',
+  ];
+
+  for (const payload of maliciousPayloads) {
+    assert.throws(
+      () => parseSafeDocxXml(payload, 'word/document.xml'),
+      /GUVENLIK_IHLALI_XXE/,
+    );
+  }
+
+  // Excessive entity count hits default maxTotalExpansions (10,000)
+  const overDefaultCount = `<w:t>${'&amp;'.repeat(SAFE_DOCX_XML_ENTITY_LIMITS.maxTotalExpansions + 1)}</w:t>`;
+  assert.throws(
+    () => parseSafeDocxXml(overDefaultCount, 'word/document.xml'),
+    /GUVENLIK_IHLALI_XML_ENTITY_LIMIT|expansion count limit exceeded/i,
+  );
+
+  // Custom smaller maxExpandedLength cap is enforced
+  const overLength = `<w:t>${'&#x1F44B;'.repeat(6)}</w:t>`;
+  assert.throws(
+    () => parseSafeDocxXml(overLength, 'word/document.xml', { maxExpandedLength: 10 }),
+    /GUVENLIK_IHLALI_XML_ENTITY_LIMIT|length limit exceeded/i,
+  );
+
+  // Valid bounded payload decodes predefined XML entities and numeric refs, leaves HTML entities raw
+  const parsed = parseSafeDocxXml<Array<Record<string, unknown>>>(
+    '<w:t>Linotype &amp; Tipo &#8212; &nbsp;</w:t>',
+    'word/document.xml',
+  );
+  const children = parsed[0]['w:t'] as Array<Record<string, unknown>>;
+  assert.equal(children[0]['#text'], 'Linotype & Tipo — &nbsp;');
 });

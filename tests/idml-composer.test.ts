@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import { composeIdmlStories, composeIdmlStory, extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 
@@ -208,4 +209,36 @@ test('prevalidates duplicate and unsafe batch targets', async () => {
   await assert.rejects(() => composeIdmlStories({ source, replacements: [
     { storyId: '../u310', paragraphs: ['a'], paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
   ] }), /Duplicate or unsafe/);
+});
+
+test('DOCX entities round-trip through composeIdmlStories without &amp;amp; double-escaping', async () => {
+  const docxBuffer = await buildSyntheticDocxBuffer('complex-article');
+  const article = await parseDocxBuffer(docxBuffer, {
+    articleId: 'article-docx-roundtrip-entities',
+    sourceFileId: 'docx-roundtrip-entities',
+    fileName: 'complex.docx',
+  });
+  const tableSegment = article.segments.find((segment) => segment.role === 'table');
+  assert.ok(tableSegment, 'expected table segment from complex-article DOCX fixture');
+
+  const lines = tableSegment.text.split('\n').flatMap((row) => row.split(' | ')).filter((cell) => cell.includes('&'));
+  assert.deepEqual(lines, ['Linotype & Tipo', 'InDesign & Ofset']);
+
+  const idmlSource = await buildSyntheticIdmlBuffer('minimal-valid');
+  const composed = await composeIdmlStories({
+    source: idmlSource,
+    replacements: [
+      {
+        storyId: 'u201',
+        paragraphs: lines,
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+      },
+    ],
+  });
+
+  const outZip = await JSZip.loadAsync(composed.buffer);
+  const storyXml = await outZip.file('Stories/Story_u201.xml')!.async('string');
+  assert.ok(storyXml.includes('<Content>Linotype &amp; Tipo</Content>'), 'expected single-escaped Linotype &amp; Tipo');
+  assert.ok(storyXml.includes('<Content>InDesign &amp; Ofset</Content>'), 'expected single-escaped InDesign &amp; Ofset');
+  assert.ok(!storyXml.includes('&amp;amp;'), 'IDML output must not contain double-escaped &amp;amp;');
 });
