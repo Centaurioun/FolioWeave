@@ -344,3 +344,98 @@ test('marks mismatched lifecycle identity disallowed without exposing it', async
   assert.doesNotMatch(JSON.stringify(records),/PRIVATE_CANARY/);
   input.end();
 });
+const remoteParams = {status:'disabled',serverName:'PRIVATE_CANARY',installationId:'PRIVATE_INSTALLATION',environmentId:null};
+test('permits one disabled remote status during config without retaining identity', async () => {
+  const input = new PassThrough();
+  const records: R67Diagnostic[] = [];
+  const router = createMessageRouter(input, () => {}, record => records.push(record));
+  const pending = router.request('config','config/read',{},1000);
+  input.write(JSON.stringify({method:'remoteControl/status/changed',params:remoteParams}) + '\n');
+  input.write(JSON.stringify({id:1,result:{config:{}}}) + '\n');
+  assert.deepEqual(await pending,{config:{}});
+  router.assertHealthy();
+  assert.deepEqual(records,[]);
+  input.end();
+});
+test('rejects remote status variants, extras, duplicates and requests', async () => {
+  const method = 'remoteControl/status/changed';
+  for (const message of [
+    ...['connected','connecting','errored'].map(status => ({method,params:{...remoteParams,status}})),
+    {method,params:{...remoteParams,environmentId:'PRIVATE_CANARY'}},
+    {method,params:{...remoteParams,extra:'PRIVATE_CANARY'}},
+    {method,params:{...remoteParams,serverName:''}},
+    {method,params:{...remoteParams,installationId:'x'.repeat(257)}},
+    {method,params:{...remoteParams,installationId:null}},
+    {method,params:remoteParams,extra:'PRIVATE_CANARY'},
+    {id:1,method,params:remoteParams},
+  ]) {
+    const input = new PassThrough();
+    const records: R67Diagnostic[] = [];
+    const router = createMessageRouter(input, () => {}, record => records.push(record));
+    const pending = router.request('config','config/read',{},1000);
+    input.write(JSON.stringify(message) + '\n');
+    await assert.rejects(pending);
+    assert.equal(records.length,1);
+    assert.doesNotMatch(JSON.stringify(records),/PRIVATE_CANARY|PRIVATE_INSTALLATION/);
+    input.end();
+  }
+  const input = new PassThrough();
+  const records: R67Diagnostic[] = [];
+  const router = createMessageRouter(input, () => {}, record => records.push(record));
+  const pending = router.request('config','config/read',{},1000);
+  const wire = JSON.stringify({method,params:remoteParams}) + '\n';
+  input.write(wire + wire);
+  await assert.rejects(pending);
+  assert.equal(records[0].allowedInLifecycle,false);
+  input.end();
+});
+test('rejects remote status outside the pending config read', async () => {
+  for (const [stage,method] of [['initialize','initialize'],['config','other']] as const) {
+    const input = new PassThrough();
+    const records: R67Diagnostic[] = [];
+    const router = createMessageRouter(input, () => {}, record => records.push(record));
+    const pending = router.request(stage,method,{},1000);
+    input.write(JSON.stringify({method:'remoteControl/status/changed',params:remoteParams}) + '\n');
+    await assert.rejects(pending);
+    assert.equal(records[0].allowedInLifecycle,false);
+    input.end();
+  }
+});
+test('disabled remote status does not extend the config deadline', async t => {
+  const start = performance.now();
+  let elapsed = 0;
+  t.mock.method(performance,'now',() => start + elapsed);
+  const input = new PassThrough();
+  const records: R67Diagnostic[] = [];
+  const router = createMessageRouter(input, () => {}, record => records.push(record));
+  const pending = router.request('config','config/read',{},1000);
+  elapsed = 900;
+  input.write(JSON.stringify({method:'remoteControl/status/changed',params:remoteParams}) + '\n');
+  elapsed = 1001;
+  input.write(JSON.stringify({id:1,result:{config:{}}}) + '\n');
+  await assert.rejects(pending, (error: any) => error.code === 'timeout');
+  assert.equal(records.length,1);
+  assert.doesNotMatch(JSON.stringify(records),/PRIVATE_CANARY|PRIVATE_INSTALLATION/);
+  input.end();
+});
+test('remote diagnostic permission reflects stage and not payload validity', async () => {
+  const input = new PassThrough();
+  const records: R67Diagnostic[] = [];
+  const router = createMessageRouter(input, () => {}, record => records.push(record));
+  const pending = router.request('config','config/read',{},1000);
+  input.write(JSON.stringify({method:'remoteControl/status/changed',params:{...remoteParams,status:'connected'}}) + '\n');
+  await assert.rejects(pending);
+  assert.equal(records[0].lifecycle,'remote_control_status_changed');
+  assert.equal(records[0].allowedInLifecycle,true);
+  assert.equal(records[0].validation,'invalid_params');
+  assert.doesNotMatch(JSON.stringify(records),/PRIVATE_CANARY|PRIVATE_INSTALLATION|connected/);
+  input.end();
+});
+test('rejects remote status after config response', async () => {
+  const {router,emit} = setup();
+  const pending = router.request('config','config/read',{},1000);
+  emit({id:1,result:{config:{}}});
+  await pending;
+  emit({method:'remoteControl/status/changed',params:remoteParams});
+  assert.throws(() => router.assertHealthy(), (error: any) => error.code === 'unexpected_notification');
+});

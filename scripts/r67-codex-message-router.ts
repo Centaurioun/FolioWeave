@@ -1,4 +1,5 @@
 import type { Readable } from 'node:stream';
+import { z } from 'zod';
 import { ProbeFailure, R67DiagnosticSchema, classifyR67Method, type R67Diagnostic, type ProbeCode, type ProbeStage } from './r67-codex-probe-diagnostics.ts';
 
 type ObjectValue = Record<string, unknown>;
@@ -8,8 +9,16 @@ const MAX_FRAME = 1024 * 1024;
 const MAX_NOTIFICATIONS = 32;
 const MAX_FRAME_FRAGMENTS = 4096;
 const MAX_TOTAL_BYTES = 8 * MAX_FRAME;
+// Pinned ts/v2/RemoteControlStatusChangedNotification.ts and
+// RemoteControlConnectionStatus.ts define the fields and status variants.
+// This probe accepts only the disabled/null subset. Identity values are
+// validated and discarded without influencing authorization or routing.
+const DisabledRemoteStatusSchema = z.object({
+  status:z.literal('disabled'), serverName:z.string().min(1).max(256),
+  installationId:z.string().min(1).max(256), environmentId:z.null(),
+}).strict();
 type Pending = {
-  stage: ProbeStage; id: number; started: number; timeoutMs: number;
+  stage: ProbeStage; method: string; id: number; started: number; timeoutMs: number;
   resolve(value: ObjectValue): void; reject(error: ProbeFailure): void;
   cleanup(): void;
 };
@@ -42,6 +51,7 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
   let threadId: string | null = null;
   let startedSeen = false;
   let idleSeen = false;
+  let remoteStatusSeen = false;
   let ended = false;
   let closing = false;
   let finishResolve: (() => void) | undefined;
@@ -60,13 +70,17 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
     info.messageClass = hasMethod ? hasId ? 'server_request' : 'notification' : hasId ? 'response' : 'invalid';
     info.method = hasMethod ? classifyR67Method(message.method) : 'NONE';
     info.lifecycle = info.method === 'thread/started' ? 'thread_started' :
-      info.method === 'thread/status/changed' ? 'thread_status_changed' : 'none';
+      info.method === 'thread/status/changed' ? 'thread_status_changed' :
+      info.method === 'remoteControl/status/changed' ? 'remote_control_status_changed' : 'none';
     // This describes the method's lifecycle permission independently of its
     // parameter shape. A malformed payload can still name a permitted method.
     if (!hasId && info.lifecycle === 'thread_started') {
       const thread = object(message.params) && object(message.params.thread) ? message.params.thread : null;
       info.allowedInLifecycle = !closing && !startedSeen && pending?.stage === 'thread' &&
         (!threadId || !thread || typeof thread.id !== 'string' || thread.id === threadId);
+    } else if (!hasId && info.lifecycle === 'remote_control_status_changed') {
+      info.allowedInLifecycle = !closing && !remoteStatusSeen &&
+        pending?.stage === 'config' && pending.method === 'config/read';
     } else if (!hasId && info.lifecycle === 'thread_status_changed') {
       const params = object(message.params) ? message.params : null;
       info.allowedInLifecycle = !closing && !idleSeen && !!threadId &&
@@ -120,6 +134,16 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
     if ('method' in message) {
       if ('id' in message) { fail('unexpected_request'); return; }
       if (++notifications > MAX_NOTIFICATIONS) { fail('notification_limit'); return; }
+      if (message.method === 'remoteControl/status/changed') {
+        if (closing || remoteStatusSeen || pending?.stage !== 'config' || pending.method !== 'config/read') {
+          fail('unexpected_notification'); return;
+        }
+        if (Object.keys(message).length !== 2 || !DisabledRemoteStatusSchema.safeParse(message.params).success) {
+          fail('unexpected_notification', 'invalid_params'); return;
+        }
+        remoteStatusSeen = true;
+        return;
+      }
       if (message.method !== 'thread/started' && message.method !== 'thread/status/changed') {
         fail('unexpected_notification'); return;
       }
@@ -209,6 +233,7 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
       let decoded: string;
       try { decoded = new TextDecoder('utf-8', {fatal:true}).decode(frame.subarray(0, frameLength)); }
       catch { fail('invalid_utf8'); return; }
+      finally { frame.fill(0, 0, frameLength); }
       frameLength = 0;
       frameFragments = 0;
       let parsed: unknown;
@@ -242,7 +267,7 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => fail('timeout'), timeoutMs);
         const abort = () => fail('cancelled');
-        pending = {stage:next,id,started:performance.now(),timeoutMs,resolve,reject,
+        pending = {stage:next,method,id,started:performance.now(),timeoutMs,resolve,reject,
           cleanup() { clearTimeout(timer); signal?.removeEventListener('abort',abort); }};
         signal?.addEventListener('abort',abort,{once:true});
         try { send({id,method,params}); } catch { fail('process_error'); }
