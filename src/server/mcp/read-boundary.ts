@@ -97,6 +97,9 @@ function errorReply(id: Id, code: number): JSONRPCMessage {
  * the connection. The query service remains responsible for authorization. */
 export function createReadBoundaryTransport(raw: Transport): Transport {
   const active = new Map<Id, JSONRPCMessage>(), canceled = new Set<Id>();
+  // A completed wire ID or a private SDK ID must never identify a later
+  // request: a delayed duplicate SDK response could otherwise match it.
+  const retired = new Set<Id>(), privateIds = new Set<Id>();
   // The SDK treats cancellation ID 0 as absent. Translate that one wire ID
   // to a nonzero private ID while it is active, and restore it on responses.
   let zeroInternal: Id | undefined;
@@ -114,7 +117,7 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
     if (closed) return;
     closed = true;
     for (const timer of timers.values()) clearTimeout(timer);
-    timers.clear(); active.clear(); canceled.clear(); zeroInternal = undefined;
+    timers.clear(); active.clear(); canceled.clear(); retired.clear(); privateIds.clear(); zeroInternal = undefined;
     void raw.close().catch(() => {});
     transport.onclose?.();
   }
@@ -137,8 +140,8 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
         if (!parsed.success) { fail(); return; }
         const message = value as JSONRPCMessage;
         if (!('method' in message) || ('id' in message && !validId(message.id))) { fail(); return; }
-        if ('id' in message && message.id === zeroInternal) { reject(message.id, -32602); return; }
-        if ('id' in message && (active.has(message.id) || canceled.has(message.id))) { fail(); return; }
+        if ('id' in message && privateIds.has(message.id)) { reject(message.id, -32602); return; }
+        if ('id' in message && (active.has(message.id) || retired.has(message.id))) { fail(); return; }
         const keys = Object.keys(message);
         const envelope = keys.every(key => ['jsonrpc', 'id', 'method', 'params'].includes(key));
         const needsInit = message.method === 'tools/call' || message.method === 'tools/list';
@@ -150,13 +153,16 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
           return;
         }
         if ('id' in message) {
-          if (active.size >= READ_BOUNDARY.pending) { reject(message.id, -32603); return; }
+          if (active.size >= READ_BOUNDARY.pending || retired.size + active.size >= READ_BOUNDARY.pending * 16) {
+            reject(message.id, -32603); return;
+          }
           active.set(message.id, message);
           timers.set(message.id, setTimeout(fail, 5_000));
           if (message.id === 0) {
             let candidate = -1;
-            while (active.has(candidate) || canceled.has(candidate)) candidate--;
+            while (active.has(candidate) || retired.has(candidate) || privateIds.has(candidate)) candidate--;
             zeroInternal = candidate;
+            privateIds.add(candidate);
             transport.onmessage?.({ ...message, id: candidate });
             return;
           }
@@ -166,10 +172,13 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
           const id = (message.params as { requestId: Id }).requestId;
           if (!active.has(id)) return;
           release(id);
+          retired.add(id);
           if (canceled.size >= READ_BOUNDARY.pending * 16) { fail(); return; }
           canceled.add(id);
           if (id === 0 && zeroInternal !== undefined) {
-            transport.onmessage?.({ ...message, params: { ...message.params, requestId: zeroInternal } });
+            const internal = zeroInternal;
+            zeroInternal = undefined;
+            transport.onmessage?.({ ...message, params: { ...message.params, requestId: internal } });
             return;
           }
         }
@@ -180,13 +189,14 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
     async send(value) {
       if (closed || !started) throw invalid();
       const descriptor = value && typeof value === 'object' ? Object.getOwnPropertyDescriptor(value, 'id') : undefined;
+      if (descriptor && 'value' in descriptor && privateIds.has(descriptor.value) && descriptor.value !== zeroInternal) return;
       if (zeroInternal !== undefined && descriptor && 'value' in descriptor && descriptor.value === zeroInternal) {
         // Preserve the original size checks without invoking untrusted accessors.
         if (boundedReadJson(value, READ_BOUNDARY.outputBytes, true)) value = { ...value, id: 0 };
         else {
           if (canceled.has(0)) return;
           if (!active.has(0)) { fail(); throw invalid(); }
-          release(0); zeroInternal = undefined;
+          release(0); retired.add(0); zeroInternal = undefined;
           try { await raw.send(errorReply(0, -32603)); } catch { fail(); throw invalid(); }
           return;
         }
@@ -196,7 +206,7 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
         const id = descriptor && 'value' in descriptor ? descriptor.value : undefined;
         if (validId(id) && canceled.has(id)) return;
         if (!validId(id) || !active.has(id)) { fail(); throw invalid(); }
-        release(id);
+        release(id); retired.add(id);
         try { await raw.send(errorReply(id, -32603)); } catch { fail(); throw invalid(); }
         return;
       }
@@ -206,6 +216,7 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
       const request = active.get(id);
       if (!request) { fail(); throw invalid(); }
       release(id);
+      retired.add(id);
       if (id === 0) zeroInternal = undefined;
       const envelope = 'error' in value ? { jsonrpc: '2.0', id, error: value.error } :
         'result' in value ? { jsonrpc: '2.0', id, result: value.result } : null;
