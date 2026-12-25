@@ -1,0 +1,117 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createProbeReceipt, runOwnedProbeProtocol } from '../scripts/r66-codex-app-server-probe.ts';
+import { ProbeFailure, type ProbeStage } from '../scripts/r66-codex-probe-diagnostics.ts';
+
+const fixture = {projectId:'project-1',jobId:'job-1',forbiddenProjectId:'project-2'};
+const options = {serverName:'folio',expectedCommand:'bridge',expectedArgs:['shim'],fixture,timeoutMs:5000,stageTimeoutMs:800};
+// The child only speaks a synthetic local protocol. Its secret appears in every
+// response and stderr to detect accidental copying into receipts or errors.
+function mock(stage = '', fault = '', stuck = false) {
+  const program = `
+    if (process.env.STUCK) setInterval(() => {}, 1000);
+    const rl = require('node:readline').createInterface({input:process.stdin});
+    const secret = 'CANARY_SECRET_/Users/private/token';
+    process.stderr.write(secret);
+    const reply = (id,result) => process.stdout.write(JSON.stringify({id,result,secret})+'\\n');
+    rl.on('line', line => {
+      const m = JSON.parse(line);
+      if (m.method === 'initialized') return;
+      let stage = ({initialize:'initialize','config/read':'config','thread/start':'thread','mcpServerStatus/list':'discovery'})[m.method];
+      if (m.method === 'mcpServer/tool/call') {
+        const tool = m.params.tool;
+        stage = tool === 'system_status' ? 'status' : tool === 'list_projects' ? 'projects' :
+          tool === 'get_job_status' ? 'job' : m.params.arguments.projectId === 'project-2' ? 'denial' : 'overview';
+      }
+      if (stage === process.env.STAGE) {
+        switch (process.env.FAULT) {
+          case 'timeout': return;
+          case 'eof': return process.exit(3);
+          case 'utf8': return process.stdout.write(Buffer.from([0xff,10]));
+          case 'json': return process.stdout.write('{'+secret+'\\n');
+          case 'frame': return process.stdout.write('x'.repeat(1048577));
+          case 'id': return reply(999,{secret});
+          case 'rpc': return process.stdout.write(JSON.stringify({id:m.id,error:{message:secret}})+'\\n');
+          case 'request': return process.stdout.write(JSON.stringify({id:9,method:secret})+'\\n');
+          case 'notification': return process.stdout.write(JSON.stringify({method:secret})+'\\n');
+          case 'shape': return reply(m.id,{secret});
+          case 'budget': for (let i=0;i<9;i++) process.stdout.write(JSON.stringify({method:'thread/started',params:{secret}})+'\\n'); return;
+          case 'version': return reply(m.id,{serverInfo:{version:{secret}}});
+        }
+      }
+      if (stage === 'initialize') return reply(m.id,{serverInfo:{version:'1'}});
+      if (stage === 'config') return reply(m.id,{config:{mcp_servers:{folio:{command:'bridge',args:['shim'],env_vars:['FW_READ_IPC_CONFIG'],secret}}}});
+      if (stage === 'thread') return reply(m.id,{thread:{id:'thread-1',ephemeral:true}});
+      if (stage === 'discovery') return reply(m.id,{data:[{name:'folio',tools:{system_status:{},list_projects:{},get_project_overview:{},get_job_status:{}}}]});
+      const kinds = {status:'system_status',projects:'list_projects',overview:'get_project_overview',job:'get_job_status'};
+      const data = {status:{readOnly:true},projects:[{projectId:'project-1'}],overview:{projectId:'project-1'},job:{jobId:'job-1'}};
+      const result = stage === 'denial' ? {status:'ERROR',error:{code:'FORBIDDEN',secret}} :
+        {status:'OK',kind:kinds[stage],data:data[stage]};
+      reply(m.id,{isError:stage === 'denial',structuredContent:{result}});
+    });
+  `;
+  return spawn(process.execPath,['-e',program],{detached:true,stdio:['pipe','pipe','pipe'],env:{STAGE:stage,FAULT:fault,STUCK:stuck ? '1' : ''}});
+}
+
+test('successful synthetic run exposes only bounded facts', async () => {
+  const receipt = createProbeReceipt();
+  const result = await runOwnedProbeProtocol(mock(),options,receipt);
+  assert.equal(result.forbiddenVerified,true);
+  assert.equal(receipt.cleanup,'closed');
+  assert.equal(receipt.stage,'shutdown');
+  assert.doesNotMatch(JSON.stringify({result,receipt}),/CANARY_SECRET|project-1|job-1|thread-1|bridge|\/Users/);
+});
+
+const stages: ProbeStage[] = ['initialize','config','thread','discovery','status','projects','overview','job','denial'];
+for (const stage of stages) {
+  for (const [fault,code] of [
+    ['timeout','timeout'],['eof','eof'],['utf8','invalid_utf8'],['json','invalid_json'],
+    ['frame','frame_limit'],['id','id_mismatch'],['rpc','rpc_error'],
+    ['request','unexpected_request'],['notification','unexpected_notification'],
+    ['shape',stage === 'config' ? 'config_mismatch' : 'result_mismatch'],
+  ] as const) {
+    // An empty initialize result is valid for the pinned protocol.
+    if (stage === 'initialize' && fault === 'shape') continue;
+    test(stage + ' reports ' + fault + ' without leaking data', async () => {
+      const receipt = createProbeReceipt();
+      await assert.rejects(runOwnedProbeProtocol(mock(stage,fault),options,receipt), (error: unknown) => {
+        assert.ok(error instanceof ProbeFailure);
+        assert.equal(error.stage,stage);
+        assert.equal(error.code,code);
+        assert.ok(error.requestId && error.requestId > 0);
+        assert.doesNotMatch(JSON.stringify({failure:error.toJSON(),receipt}),/CANARY_SECRET|\/Users|project-1|job-1/);
+        return true;
+      });
+      assert.equal(receipt.cleanup,'closed');
+    });
+  }
+}
+test('rejects an incompatible initialize version shape', async () => {
+  await assert.rejects(runOwnedProbeProtocol(mock('initialize','version'),options), (e: unknown) =>
+    e instanceof ProbeFailure && e.stage === 'initialize' && e.code === 'version_mismatch');
+});
+
+test('notification budget is enforced even on the allowed stage', async () => {
+  await assert.rejects(runOwnedProbeProtocol(mock('thread','budget'),options), (e: unknown) =>
+    e instanceof ProbeFailure && e.stage === 'thread' && e.code === 'notification_limit');
+});
+test('uncertain shutdown does not replace primary failure', async () => {
+  const child = mock('config','rpc',true);
+  const receipt = createProbeReceipt();
+  try {
+    await assert.rejects(runOwnedProbeProtocol(child,options,receipt), (e: unknown) =>
+      e instanceof ProbeFailure && e.stage === 'config' && e.code === 'rpc_error');
+    assert.equal(receipt.cleanup,'not_quiescent');
+    assert.equal(receipt.stage,'config');
+    assert.doesNotMatch(JSON.stringify(receipt), /CANARY_SECRET|Users|project-1/);
+  } finally {
+    // This test owns the synthetic child and can terminate it directly.
+    if (child.exitCode === null && child.signalCode === null) {
+      child.ref();
+      const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+      child.kill('SIGKILL');
+      await closed;
+    }
+  }
+});
