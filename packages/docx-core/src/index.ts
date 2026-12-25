@@ -16,6 +16,7 @@ import {
 } from '../../idml-core/src/index.ts';
 
 export { buildDocxContentLedger } from './content-ledger.ts';
+export { buildDocxFidelityLedger } from './fidelity.ts';
 export type {
   ContentLedgerBlock,
   ContentLedgerCell,

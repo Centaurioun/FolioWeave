@@ -1,17 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, FileText, Layers, Loader2, ShieldCheck } from 'lucide-react';
-import {
+import type {
   ContentSegment,
-  digestIssueCompositionProposal,
   IdmlStoryRecord,
   IdmlStyleRecord,
   IssueCompositionRequest,
-  IssueCompositionRequestSchema,
-  SCHEMA_VERSION,
   StructuredArticle,
   UploadedFileRecord,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
+import {
+  digestIssueCompositionProposal,
+  IssueCompositionRequestSchema,
+  SCHEMA_VERSION,
+} from '../../packages/contracts/src/browser.ts';
 
 export interface ComposerMapping {
   articleId: string;

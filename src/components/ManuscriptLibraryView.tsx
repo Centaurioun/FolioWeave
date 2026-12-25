@@ -7,7 +7,7 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
-import {
+import type {
   AIArticleProposal,
   StructuredArticle,
 } from '../../packages/contracts/src/index.ts';

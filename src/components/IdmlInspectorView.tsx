@@ -9,7 +9,7 @@ import {
   Search,
   Upload,
 } from 'lucide-react';
-import {
+import type {
   IdmlInspectionReport,
   UploadedFileRecord,
 } from '../../packages/contracts/src/index.ts';

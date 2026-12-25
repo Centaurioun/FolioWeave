@@ -12,7 +12,7 @@ import {
   Server,
   ShieldAlert,
 } from 'lucide-react';
-import {
+import type {
   DesignProfile,
   IdmlInspectionReport,
   StructuredArticle,

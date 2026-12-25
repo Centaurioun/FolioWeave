@@ -11,7 +11,7 @@ import {
   Trash2,
   Unlock,
 } from 'lucide-react';
-import {
+import type {
   IdmlInspectionReport,
   IssuePlanArticleItem,
   IssueSectionConstraint,

@@ -9,17 +9,17 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import {
+import type {
   EditOperation,
   IdmlInspectionReport,
   IdmlValidationFinding,
-  SCHEMA_VERSION,
   StructuredArticle,
   UploadedFileRecord,
   IssueCompositionRecord,
   VersionedIssuePlan,
   IssueCompositionRequest,
 } from '../../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../../packages/contracts/src/browser.ts';
 import { EditableIssueComposerPanel, ComposerMapping } from './EditableIssueComposerPanel.tsx';
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
