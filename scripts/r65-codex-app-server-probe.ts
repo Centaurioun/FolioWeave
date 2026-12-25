@@ -197,10 +197,15 @@ export interface IsolatedProbeOptions {
 
 function quote(value: string): string { return JSON.stringify(value); }
 
-/** Read data is restricted to the synthetic root and runtime code locations. */
+/** The launcher always validates the actual pinned runtime before building a policy. */
 export function buildSandboxProfile(root: string, socketPath: string, home: string): string {
   const node = realpathSync(process.execPath);
   if (node !== NODE) throw new Error('INVALID_NODE_RUNTIME');
+  return formatSandboxProfile(root, socketPath, home, node);
+}
+
+/** Pure policy formatting for synthetic inspection. This does not attest a runtime. */
+export function formatSandboxProfile(root: string, socketPath: string, home: string, node: string): string {
   if (![root, socketPath, home, node].every(p => path.isAbsolute(p) && !/[\x00-\x1f]/.test(p))) {
     throw new Error('INVALID_SANDBOX_PATH');
   }

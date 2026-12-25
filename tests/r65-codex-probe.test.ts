@@ -1,25 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
 import { promisify } from 'node:util';
 import path from 'node:path';
-import { runProbeProtocol, runIsolatedCodexProbe, buildSandboxProfile, runSandboxPreflight, runOwnedProbeProtocol } from '../scripts/r65-codex-app-server-probe.ts';
+import { runProbeProtocol, runIsolatedCodexProbe, buildSandboxProfile, formatSandboxProfile, runSandboxPreflight, runOwnedProbeProtocol } from '../scripts/r65-codex-app-server-probe.ts';
 
 const fixture = {projectId:'project-1', jobId:'job-1', forbiddenProjectId:'project-other'};
 
 function mockChild(mode: string, detached = false) {
   const program = `
     const readline = require('node:readline');
+    if (process.env.MODE === 'stubborn') {
+      setInterval(() => {}, 1000);
+      process.stderr.write('ready\\n');
+    }
     const rl = readline.createInterface({input:process.stdin});
     const reply = (id,result) => process.stdout.write(JSON.stringify({id,result})+'\\n');
     rl.on('line', line => {
       const m = JSON.parse(line);
-      if (process.env.MODE === 'stubborn') {
-        setInterval(() => {}, 1000);
-        return;
-      }
+      if (process.env.MODE === 'stubborn') return;
       if (process.env.MODE === 'hang') return;
       if (process.env.MODE === 'oversize') return process.stdout.write('x'.repeat(1048577));
       if (process.env.MODE === 'request') return process.stdout.write(JSON.stringify({id:99,method:'account/login/start'})+'\\n');
@@ -94,7 +96,7 @@ for (const mode of ['wrong-env', 'extra-server', 'wrong-args', 'inline-env', 'ht
 }
 
 test('sandbox permits only the exact outbound socket and isolated writes', () => {
-  const profile = buildSandboxProfile('/private/tmp/root', '/private/tmp/root/read.sock', '/Users/example');
+  const profile = formatSandboxProfile('/private/tmp/root', '/private/tmp/root/read.sock', '/Users/example', '/synthetic/node');
   assert.match(profile, /deny network-inbound/);
   assert.match(profile, /deny network-outbound \(require-not \(remote unix-socket \(path "\/private\/tmp\/root\/read.sock"/);
   assert.match(profile, /deny file-write\* \(require-all \(require-not \(subpath "\/private\/tmp\/root"/);
@@ -107,7 +109,7 @@ test('sandbox permits only the exact outbound socket and isolated writes', () =>
 });
 
 test('sandbox escapes quotes in path literals', () => {
-  const profile = buildSandboxProfile('/private/tmp/root', '/private/tmp/root/a"b', '/Users/example');
+  const profile = formatSandboxProfile('/private/tmp/root', '/private/tmp/root/a"b', '/Users/example', '/synthetic/node');
   assert.ok(profile.includes(JSON.stringify('/private/tmp/root/a"b')));
 });
 
@@ -203,6 +205,7 @@ test('owned probe preserves an unresponsive group and reports its PID', async ()
   const child = mockChild('stubborn', true);
   const pid = child.pid!;
   try {
+    await once(child.stderr, 'data', { signal: AbortSignal.timeout(10_000) });
     await assert.rejects(runOwnedProbeProtocol(child, {
       serverName:'folio', expectedCommand:'bridge', expectedArgs:['shim'], fixture, timeoutMs:200,
     }), new RegExp('PROBE_PROCESS_GROUP_NOT_QUIESCENT.*' + pid));
@@ -211,9 +214,12 @@ test('owned probe preserves an unresponsive group and reports its PID', async ()
   } finally {
     // This test created and owns this synthetic child.
     if (child.exitCode === null && child.signalCode === null) {
-      const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+      // The probe releases its handles when a group is not quiescent. Keep
+      // this test's own child referenced until its exit has been observed.
+      child.ref();
+      const exited = new Promise<void>(resolve => child.once('exit', () => resolve()));
       child.kill('SIGKILL');
-      await closed;
+      await exited;
     }
   }
 });
