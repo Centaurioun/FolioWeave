@@ -13,6 +13,7 @@ import { runIsolatedCodexProbe } from './r65-codex-app-server-probe.ts';
 async function qualify() {
   let root: string | undefined;
   let bridgeSha256: string | undefined;
+  let cleanupFailed = false;
   try {
     if (process.argv[2] !== '--authorize-synthetic-r65-once' || process.argv.length !== 3) {
       throw new Error('EXPLICIT_SYNTHETIC_OPT_IN_REQUIRED');
@@ -48,12 +49,16 @@ async function qualify() {
       } };
       const host = await listenReadIpc({ socketPath, binding, authority, source,
         resolveSession: id => id === 'session-1' ? { secret, readCredential } : null });
+      let probeFailed = false;
       try {
         result = await runIsolatedCodexProbe({ authorization: 'R65_SYNTHETIC_ONLY', root, bridgeSha256,
           ipcConfig: { socketPath, binding, sessionId: 'session-1', secret },
           fixture: { projectId: 'project-1', jobId: 'job-1', forbiddenProjectId: 'project-2' } });
+      } catch (error) {
+        probeFailed = true;
+        throw error;
       } finally {
-        await host.close();
+        try { await host.close(); } catch (error) { cleanupFailed = true; if (!probeFailed) throw error; }
       }
     } finally {
       authority.close();
@@ -63,12 +68,16 @@ async function qualify() {
     // Keep only the numeric process identity needed for manual reconciliation.
     const message = error instanceof Error ? error.message : '';
     const pid = /^(?:PROBE_PROCESS_GROUP_NOT_QUIESCENT|SANDBOX_PREFLIGHT_GROUP_NOT_QUIESCENT: PROBE_PROCESS_GROUP_NOT_QUIESCENT) pid=([1-9][0-9]{0,9})(?: |$)/.exec(message)?.[1];
-    const paths = /^SANDBOX_PREFLIGHT_GROUP_NOT_QUIESCENT: (?:PROBE_PROCESS_GROUP_NOT_QUIESCENT pid=[1-9][0-9]{0,9}|PROBE_PROCESS_GROUP_UNAVAILABLE) (\S+) (\S+)$/.exec(message);
-    const canaries = paths && root && path.dirname(paths[1]) === path.dirname(root) &&
-      /^fw65-protected-[A-Za-z0-9]{6}$/.test(path.basename(paths[1])) && path.dirname(paths[2]) === root &&
-      /^preflight-[0-9a-f-]{36}$/.test(path.basename(paths[2])) ? [paths[1], paths[2]] : undefined;
+    const prefix = /^SANDBOX_PREFLIGHT_GROUP_NOT_QUIESCENT: (?:PROBE_PROCESS_GROUP_NOT_QUIESCENT pid=[1-9][0-9]{0,9}|PROBE_PROCESS_GROUP_UNAVAILABLE) /.exec(message);
+    const split = root ? message.lastIndexOf(' ' + path.join(root, 'preflight-')) : -1;
+    const protectedDir = prefix && split > prefix[0].length ? message.slice(prefix[0].length, split) : '';
+    const writeCanary = split > 0 ? message.slice(split + 1) : '';
+    const canaries = root && protectedDir && path.dirname(protectedDir) === path.dirname(root) &&
+      /^fw65-protected-[A-Za-z0-9]{6}$/.test(path.basename(protectedDir)) && path.dirname(writeCanary) === root &&
+      /^preflight-[0-9a-f-]{36}$/.test(path.basename(writeCanary)) ? [protectedDir, writeCanary] : undefined;
     process.stdout.write(JSON.stringify({ outcome: 'NOT_QUALIFIED', code: pid || canaries ? 'PROCESS_GROUP_NOT_QUIESCENT' : 'PROBE_FAILED',
       ...(pid ? { pid: Number(pid) } : {}), ...(canaries ? { retainedCanaries: canaries } : {}),
+      ...(cleanupFailed ? { cleanupFailed: true } : {}),
       bridgeSha256, retainedRoot: root }) + '\n');
     process.exitCode = 1;
   }
