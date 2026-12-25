@@ -150,7 +150,7 @@ export class StoryFlowReviewService {
     const article = snapshot.articles.find((candidate) => candidate.articleId === request.articleId);
     if (!article) throw new StoryFlowServiceError(404, 'STORY_FLOW_ARTICLE_NOT_FOUND');
     const articleFile = snapshot.files.find((candidate) => candidate.fileId === article.sourceFileId && candidate.kind === 'docx');
-    const articleBytes = articleFile ? this.repository.getFileBuffer(articleFile.fileId) : undefined;
+    const articleBytes = articleFile ? await this.repository.readFileBuffer(articleFile.fileId) : undefined;
     if (!articleFile || !articleBytes || articleFile.projectId !== projectId || article.sourceSha256 !== articleFile.sha256 ||
         articleBytes.byteLength !== articleFile.sizeBytes || digestBytes(articleBytes) !== articleFile.sha256 ||
         request.expectedArticleSha256 !== articleFile.sha256) {
@@ -158,7 +158,7 @@ export class StoryFlowReviewService {
     }
 
     const idmlFile = snapshot.files.find((candidate) => candidate.fileId === request.idmlFileId && candidate.kind === 'idml');
-    const idmlBytes = idmlFile ? this.repository.getFileBuffer(idmlFile.fileId) : undefined;
+    const idmlBytes = idmlFile ? await this.repository.readFileBuffer(idmlFile.fileId) : undefined;
     const storedReport = snapshot.idmlReports[request.idmlFileId];
     if (!idmlFile || !idmlBytes || idmlFile.projectId !== projectId || !storedReport) {
       throw new StoryFlowServiceError(404, 'STORY_FLOW_IDML_NOT_FOUND');
@@ -204,7 +204,7 @@ export class StoryFlowReviewService {
     }
     for (const article of planArticles as NonNullable<(typeof planArticles)[number]>[]) {
       const source = snapshot.files.find((file) => file.fileId === article.sourceFileId && file.kind === 'docx');
-      const bytes = source ? this.repository.getFileBuffer(source.fileId) : undefined;
+      const bytes = source ? await this.repository.readFileBuffer(source.fileId) : undefined;
       if (!source || source.projectId !== plan.projectId || !bytes || source.sha256 !== article.sourceSha256 ||
           bytes.byteLength !== source.sizeBytes || digestBytes(bytes) !== source.sha256) {
         return { reason: `The DOCX source for article ${article.articleId} is missing or no longer matches its project record.` };
@@ -216,7 +216,7 @@ export class StoryFlowReviewService {
       if (!item.targetIssueFileId || reports.has(item.targetIssueFileId)) continue;
       const file = snapshot.files.find((candidate) => candidate.fileId === item.targetIssueFileId && candidate.kind === 'idml');
       const stored = snapshot.idmlReports[item.targetIssueFileId];
-      const bytes = file ? this.repository.getFileBuffer(file.fileId) : undefined;
+      const bytes = file ? await this.repository.readFileBuffer(file.fileId) : undefined;
       if (!file || file.projectId !== plan.projectId || !stored || !bytes || stored.fileId !== file.fileId ||
           stored.sha256 !== file.sha256 || bytes.byteLength !== file.sizeBytes || digestBytes(bytes) !== file.sha256) {
         return { reason: 'A plan-bound IDML source or its inspection report is no longer current in this project.' };

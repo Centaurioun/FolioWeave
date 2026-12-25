@@ -736,7 +736,7 @@ test('15. Phase A.5 Task 4: Newly created user projects have a genuinely empty D
   assert.ok(demoSnap.designProfile.archetypes.every((a) => a.status === 'sample-only'));
 
   // Create a clean real project
-  const cleanProj = projectRepository.createProject({
+  const cleanProj = await projectRepository.createProject({
     name: 'Yeni Gerçek Dergi Projesi',
     publicationTitle: 'Kıyı Edebiyat',
     issnOrCode: 'ISSN 1300-9999',

@@ -25,7 +25,7 @@ async function fixture(options: { now?: () => number; readinessSnapshotLookup?: 
   const artifacts = new LocalArtifactStore(path.join(directory, 'artifacts'));
   await artifacts.load();
   const jobs = new NativeJobStore(path.join(directory, 'jobs'), options.now ? { now: options.now } : {});
-  const project = projectRepository.createProject({ name: 'G1 readiness', publicationTitle: 'Synthetic only' });
+  const project = await projectRepository.createProject({ name: 'G1 readiness', publicationTitle: 'Synthetic only' });
   const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
   const ingested = await projectRepository.ingestBuffer(project.projectId, 'synthetic.idml', bytes, false);
   const source = await artifacts.putSource({ projectId: project.projectId, bytes, validationStatus: 'structural' });

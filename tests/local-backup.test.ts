@@ -21,7 +21,7 @@ test('local backup restores validated workspace and exact source bytes with priv
   const source = await buildSyntheticDocxBuffer('simple-article');
   const repository = new ProjectRepository(sourceRoot);
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Synthetic issue', publicationTitle: 'Test Journal' });
+  const project = await repository.createProject({ name: 'Synthetic issue', publicationTitle: 'Test Journal' });
   const input = await repository.ingestBuffer(project.projectId, 'article.docx', source, false);
 
   const result = await createLocalBackup(sourceRoot, backupPath);
@@ -84,7 +84,7 @@ test('restore rejects incomplete and corrupt backups before publishing a destina
   const corruptRestore = path.join(root, 'corrupt-restore');
   const repository = new ProjectRepository(sourceRoot);
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Synthetic', publicationTitle: 'Journal' });
+  const project = await repository.createProject({ name: 'Synthetic', publicationTitle: 'Journal' });
   const input = await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
   await createLocalBackup(sourceRoot, backupPath);
   await rm(path.join(backupPath, 'source-bytes', `${input.file.fileId}.blob`));

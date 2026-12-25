@@ -2,8 +2,8 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { mkdir, lstat, readFile } from 'node:fs/promises';
+import { constants as fsConstants, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { chmod, mkdir, lstat, open, readFile, unlink, type FileHandle } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
 import { z } from 'zod';
@@ -89,13 +89,83 @@ import { createExecutionDispatchFence } from './src/server/execution-dispatch-fe
 import { createCoordinatedRecoveryReceipts } from './src/server/coordinated-recovery-verifier.ts';
 import { validateOverflowLayoutBinding } from './packages/idml-core/src/composer/multi-frame.ts';
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: {
-    fileSize: 25 * 1024 * 1024, // 25 MB max upload size
-    files: 5,
-  },
-});
+const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024; // 25 MB max upload size
+const MAX_UPLOAD_FILES = 5;
+
+async function writeAllToHandle(handle: FileHandle, data: Buffer): Promise<void> {
+  let offset = 0;
+  while (offset < data.byteLength) {
+    const { bytesWritten } = await handle.write(data, offset, data.byteLength - offset);
+    if (bytesWritten <= 0) throw new Error('Short write to temporary upload file');
+    offset += bytesWritten;
+  }
+}
+
+async function ensurePrivateUploadDir(dirPath: string): Promise<string> {
+  await mkdir(dirPath, { recursive: true, mode: 0o700 });
+  const stat = await lstat(dirPath);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error('Unsafe upload temporary directory');
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    await chmod(dirPath, 0o700);
+  }
+  return dirPath;
+}
+
+function createPrivateDiskUploadStorage(uploadTmpDir: string): multer.StorageEngine {
+  return {
+    _handleFile(_req, file, cb) {
+      const filename = `.upload-${crypto.randomUUID()}.tmp`;
+      const tempPath = path.join(uploadTmpDir, filename);
+      void (async () => {
+        let handle: FileHandle | null = null;
+        try {
+          await ensurePrivateUploadDir(uploadTmpDir);
+          handle = await open(
+            tempPath,
+            fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+            0o600,
+          );
+          let size = 0;
+          for await (const rawChunk of file.stream) {
+            const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+            await writeAllToHandle(handle, chunk);
+            size += chunk.byteLength;
+          }
+          await handle.close();
+          handle = null;
+          cb(null, {
+            destination: uploadTmpDir,
+            filename,
+            path: tempPath,
+            size,
+          });
+        } catch (error) {
+          if (handle) {
+            try { await handle.close(); } catch { /* ignore */ }
+          }
+          try { await unlink(tempPath); } catch { /* ignore */ }
+          cb(error as Error);
+        }
+      })();
+    },
+    _removeFile(_req, file, cb) {
+      const filePath = file.path;
+      if (!filePath) {
+        cb(null);
+        return;
+      }
+      void unlink(filePath).then(
+        () => cb(null),
+        (err) => {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') cb(null);
+          else cb(err);
+        },
+      );
+    },
+  };
+}
 
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
 const indesignAdapter = new AdobeInDesignUxpRendererAdapter();
@@ -285,6 +355,14 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const storyFlowReviewService = new StoryFlowReviewService(repository);
   const aiConsentGrants = new AIConsentGrants(options.now);
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
+  const uploadTmpDir = await ensurePrivateUploadDir(path.join(dataRoot, 'upload-tmp'));
+  const upload = multer({
+    storage: createPrivateDiskUploadStorage(uploadTmpDir),
+    limits: {
+      fileSize: MAX_UPLOAD_FILE_BYTES,
+      files: MAX_UPLOAD_FILES,
+    },
+  });
   const approvalHmacKey = await loadNativeApprovalKey({ envKey: options.approvalHmacKey, dataRoot });
   await repository.ensureInitialized();
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
@@ -773,7 +851,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
 
   // 3. POST /api/projects
-  app.post('/api/projects', (req, res) => {
+  app.post('/api/projects', async (req, res) => {
     try {
       const { name, publicationTitle, issnOrCode } = req.body ?? {};
       if (!name || typeof name !== 'string' || !name.trim()) {
@@ -782,7 +860,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       if (!publicationTitle || typeof publicationTitle !== 'string' || !publicationTitle.trim()) {
         return res.status(400).json({ error: 'Yayın/dergi adı (publicationTitle) zorunludur.' });
       }
-      const created = repository.createProject({
+      const created = await repository.createProject({
         name,
         publicationTitle,
         issnOrCode,
@@ -836,19 +914,20 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   // 5. POST /api/projects/:projectId/files (Multipart upload)
   app.post('/api/projects/:projectId/files', upload.single('file'), async (req, res) => {
+    const tempPath = req.file?.path;
     try {
       const { projectId } = req.params;
-      if (!req.file) {
+      if (!req.file || !tempPath) {
         return res.status(400).json({ error: 'Yüklenecek dosya (file) bulunamadı.' });
       }
       const originalName = Buffer.from(req.file.originalname, 'latin1').toString('utf8');
-      const result = await repository.ingestBuffer(
+      const result = await repository.ingestFile(
         projectId,
         originalName,
-        req.file.buffer,
+        tempPath,
         false
       );
-      const artifact = await artifactStore.putSource({ projectId, bytes: req.file.buffer });
+      const artifact = await artifactStore.putSource({ projectId, filePath: tempPath });
       if (artifact.sha256 !== result.file.sha256 || artifact.sizeBytes !== result.file.sizeBytes) {
         throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
       }
@@ -857,6 +936,10 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return res.status(422).json({
         error: (err as Error).message,
       });
+    } finally {
+      if (tempPath) {
+        try { await unlink(tempPath); } catch { /* already cleaned up */ }
+      }
     }
   });
 
@@ -962,20 +1045,24 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
 
   // 9. GET /api/files/:fileId/download
-  app.get('/api/files/:fileId/download', (req, res) => {
-    const file = repository.getFile(req.params.fileId);
-    const buf = repository.getFileBuffer(req.params.fileId);
-    if (!file || !buf) {
-      return res.status(404).json({ error: 'Dosya bulunamadı.' });
+  app.get('/api/files/:fileId/download', async (req, res) => {
+    try {
+      const file = repository.getFile(req.params.fileId);
+      const buf = await repository.readFileBuffer(req.params.fileId);
+      if (!file || !buf) {
+        return res.status(404).json({ error: 'Dosya bulunamadı.' });
+      }
+      const inline = req.query.inline === '1';
+      res.setHeader('Content-Type', file.mimeType || 'application/octet-stream');
+      res.setHeader('X-Source-SHA256', file.sha256);
+      res.setHeader(
+        'Content-Disposition',
+        `${inline ? 'inline' : 'attachment'}; filename="${file.sanitizedName}"`
+      );
+      return res.send(buf);
+    } catch {
+      return res.status(409).json({ error: 'Kaynak dosya bütünlük denetiminden geçmedi.' });
     }
-    const inline = req.query.inline === '1';
-    res.setHeader('Content-Type', file.mimeType || 'application/octet-stream');
-    res.setHeader('X-Source-SHA256', file.sha256);
-    res.setHeader(
-      'Content-Disposition',
-      `${inline ? 'inline' : 'attachment'}; filename="${file.sanitizedName}"`
-    );
-    return res.send(buf);
   });
 
   app.get('/api/artifacts/:artifactId/download', async (req, res) => {
@@ -1055,7 +1142,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
 
   // 10. POST /api/issue-plans
-  app.post('/api/issue-plans', (req, res) => {
+  app.post('/api/issue-plans', async (req, res) => {
     try {
       const parsed = IssuePlanCreateRequestSchema.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_REQUEST', details: parsed.error.issues });
@@ -1092,7 +1179,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       };
 
       const { warnings } = validateIssuePlanProposal(newPlan, context);
-      repository.saveIssuePlan(newPlan);
+      await repository.saveIssuePlan(newPlan);
       return res.status(201).json({ plan: newPlan, warnings });
     } catch (err) {
       return res.status(422).json({ error: (err as Error).message });
@@ -1109,7 +1196,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
 
   // 12. PATCH /api/issue-plans/:id
-  app.patch('/api/issue-plans/:id', (req, res) => {
+  app.patch('/api/issue-plans/:id', async (req, res) => {
     try {
       const existing = repository.getIssuePlan(req.params.id);
       if (!existing) {
@@ -1141,7 +1228,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
         context
       );
 
-      repository.saveIssuePlan(plan);
+      await repository.saveIssuePlan(plan);
       return res.json({ plan, warnings });
     } catch (err) {
       const msg = (err as Error).message;
@@ -1187,7 +1274,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       }
       const snapshot = repository.getWorkspaceSnapshot(projectId);
       const layoutFile = snapshot?.files.find((file) => file.fileId === layoutFileId && file.kind === 'idml');
-      const layoutBytes = repository.getFileBuffer(layoutFileId);
+      const layoutBytes = await repository.readFileBuffer(layoutFileId);
       const layoutReport = repository.getIdmlReport(layoutFileId);
       if (!snapshot || !layoutFile || !layoutBytes || !layoutReport) return res.status(404).json({ error: 'PROJECT_LAYOUT_REPORT_OR_SOURCE_NOT_FOUND' });
       if (layoutFile.status !== 'parsed' && layoutFile.status !== 'partially-parsed') {
@@ -1199,7 +1286,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const sourceDocxBytesByFileId = new Map<string, Buffer>();
       for (const article of articles) {
         if (snapshot.files.some((file) => file.fileId === article.sourceFileId && file.projectId === projectId)) {
-          const bytes = repository.getFileBuffer(article.sourceFileId);
+          const bytes = await repository.readFileBuffer(article.sourceFileId);
           if (bytes) sourceDocxBytesByFileId.set(article.sourceFileId, bytes);
         }
       }
@@ -1294,7 +1381,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       (item) => item.kind === 'source' && item.projectId === file.projectId && item.sha256 === file.sha256,
     );
     if (existing) return existing;
-    const bytes = repository.getFileBuffer(file.fileId);
+    const bytes = await repository.readFileBuffer(file.fileId);
     if (!bytes) throw new Error('SOURCE_ARTIFACT_NOT_FOUND');
     const created = await artifactStore.putSource({ projectId: file.projectId, bytes });
     if (created.sha256 !== file.sha256) throw new Error('SOURCE_ARTIFACT_IDENTITY_MISMATCH');
@@ -1571,7 +1658,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
               canonicalJson(repository.getIssueComposition(descriptor.compositionId))) {
             throw new Error('EXECUTION_AUTHORITY_SCOPE_STALE');
           }
-          const sourceBytes = repository.getFileBuffer(descriptor.fileId);
+          const sourceBytes = await repository.readFileBuffer(descriptor.fileId);
           if (!sourceBytes || crypto.createHash('sha256').update(sourceBytes).digest('hex') !== resolved.scope.sourceSha256) {
             throw new Error('EXECUTION_AUTHORITY_SOURCE_MISMATCH');
           }
@@ -1582,7 +1669,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
           if (admission.state !== 'reserved') throw new Error('EXECUTION_AUTHORITY_INVALID_STATE');
           const { scope, operation, native, semanticContext, overflowLayout } = resolved;
           const article = native.nativeComposition.articles.find(a => a.articleId === operation.sourceArticleId);
-          const docx = article && repository.getFileBuffer(article.docxFileId);
+          const docx = article ? await repository.readFileBuffer(article.docxFileId) : undefined;
           const composed = await artifactStore.read(native.nativeComposition.derivativeArtifactId!);
           if (!docx || crypto.createHash('sha256').update(docx).digest('hex') !== native.nativeSourceDocxSha256 ||
               crypto.createHash('sha256').update(composed).digest('hex') !== native.nativeComposedIdmlSha256) {
@@ -2170,7 +2257,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const snapshot = repository.getWorkspaceSnapshot(projectId);
       const plan = snapshot?.issuePlans.find((candidate) => candidate.planId === issuePlanId);
       const sourceFile = snapshot?.files.find((candidate) => candidate.fileId === sourceFileId && candidate.kind === 'idml');
-      const sourceBytes = repository.getFileBuffer(sourceFileId);
+      const sourceBytes = await repository.readFileBuffer(sourceFileId);
       if (!snapshot || !plan || !sourceFile || !sourceBytes) {
         return res.status(404).json({ error: 'PROJECT_PLAN_OR_SOURCE_NOT_FOUND', nativeMutationEnabled: false });
       }

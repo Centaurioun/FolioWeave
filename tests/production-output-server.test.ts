@@ -23,7 +23,7 @@ test('production API creates and serves a persistent source-preserving package a
   t.after(async () => rm(root, { recursive: true, force: true }));
   const repository = new ProjectRepository(path.join(root, 'projects'));
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Production API', publicationTitle: 'Local Journal' });
+  const project = await repository.createProject({ name: 'Production API', publicationTitle: 'Local Journal' });
   const layoutBytes = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
   const docxBytes = await buildSyntheticDocxBuffer('simple-article');
   const layout = await repository.ingestBuffer(project.projectId, 'layout.idml', layoutBytes, false);
@@ -32,7 +32,7 @@ test('production API creates and serves a persistent source-preserving package a
   const activeStory = layout.idmlReport.stories.find((story) => story.isActive && story.editSafety !== 'unsupported-read-only');
   assert.ok(activeStory);
   const plan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
-  repository.saveIssuePlan({
+  await repository.saveIssuePlan({
     ...plan,
     articles: [{
       articleId: manuscript.article.articleId,
@@ -81,7 +81,7 @@ test('production API creates and serves a persistent source-preserving package a
   assert.equal(bytes.readUInt32LE(0), 0x04034b50);
   assert.ok(body.warnings.some((warning) => /InDesign/.test(warning)));
 
-  const otherProject = repository.createProject({ name: 'Another project', publicationTitle: 'Other Journal' });
+  const otherProject = await repository.createProject({ name: 'Another project', publicationTitle: 'Other Journal' });
   const collision = await fetch(`${target.baseUrl}/api/issue-plans`, {
     method: 'POST',
     headers: { Origin: target.baseUrl, 'Content-Type': 'application/json' },

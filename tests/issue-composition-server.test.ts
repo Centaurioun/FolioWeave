@@ -160,7 +160,7 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   const dataRoot = path.join(root, 'runtime');
   const repository = new ProjectRepository(projectRoot);
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Synthetic Composer', publicationTitle: 'Synthetic Review' });
+  const project = await repository.createProject({ name: 'Synthetic Composer', publicationTitle: 'Synthetic Review' });
   const sourceIdml = await buildSyntheticIdmlBuffer('three-active-stories');
   const importedLayout = await repository.ingestBuffer(project.projectId, 'layout.idml', sourceIdml, false);
   assert.ok(importedLayout.idmlReport);
@@ -197,7 +197,7 @@ test('three-article Composer API writes one derivative, reopens after restart, a
       reviewRequired: false,
     })),
   };
-  repository.saveIssuePlan(plan);
+  await repository.saveIssuePlan(plan);
 
   const articles = imported.map((item, i) => ({
     articleId: item.article!.articleId,
@@ -320,7 +320,7 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   assert.ok(saved && 'lifecycleStatus' in saved && saved.lifecycleStatus === 'completed');
   const legacySaved = { ...saved } as Record<string, unknown>;
   delete legacySaved.producer;
-  reopened.saveIssueComposition(legacySaved as Parameters<ProjectRepository['saveIssueComposition']>[0]);
+  await reopened.saveIssueComposition(legacySaved as Parameters<ProjectRepository['saveIssueComposition']>[0]);
   assert.equal((reopened.getIssueComposition(body.composition.compositionId) as { producer?: string } | undefined)?.producer, undefined);
   const reopenedServer = await start(reopened);
   const recordResponse = await fetch(`${reopenedServer.baseUrl}/api/compositions/${encodeURIComponent(body.composition.compositionId)}?projectId=${encodeURIComponent(project.projectId)}`);
@@ -387,7 +387,7 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   t.after(async () => rm(root, { recursive: true, force: true }));
   const repository = new ProjectRepository(path.join(root, 'projects'));
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Synthetic R24', publicationTitle: 'Synthetic R24' });
+  const project = await repository.createProject({ name: 'Synthetic R24', publicationTitle: 'Synthetic R24' });
   const layout = await repository.ingestBuffer(project.projectId, 'r24-base.idml', pair.baseIdmlBuffer, false);
   const docx = await repository.ingestBuffer(project.projectId, 'r24-article.docx', pair.docxBuffer, false);
   assert.ok(layout.idmlReport && docx.article);
@@ -413,7 +413,7 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
       reviewRequired: false,
     }],
   };
-  repository.saveIssuePlan(plan);
+  await repository.saveIssuePlan(plan);
   const styleForRole = (role: string) => role === 'headline' || role === 'heading'
     ? 'ParagraphStyle/Baslik_Ana'
     : ['subtitle', 'byline', 'lead', 'pullQuote'].includes(role)

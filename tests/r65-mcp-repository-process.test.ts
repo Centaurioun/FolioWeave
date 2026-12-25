@@ -39,8 +39,8 @@ test('R65 real bridge reads initialized repository without opening editorial mat
   const client = new Client({ name: 'r65-repository-test', version: '1.0.0' });
   try {
     await repository.ensureInitialized();
-    const visible = repository.createProject({ name: 'Synthetic visible', publicationTitle: 'Visible issue' });
-    const hidden = repository.createProject({ name: 'Synthetic hidden', publicationTitle: 'Hidden issue' });
+    const visible = await repository.createProject({ name: 'Synthetic visible', publicationTitle: 'Visible issue' });
+    const hidden = await repository.createProject({ name: 'Synthetic hidden', publicationTitle: 'Hidden issue' });
     const ingested = await repository.ingestBuffer(visible.projectId, 'synthetic.docx', await buildSyntheticDocxBuffer('plain-article'), true);
     assert.ok(ingested.article, 'fixture must contain a parsed editorial article');
     let editorialReads = 0;

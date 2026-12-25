@@ -13,13 +13,13 @@ test('projects, original source bytes, parsed data, and plans survive repository
   t.after(async () => rm(root, { recursive: true, force: true }));
   const first = new ProjectRepository(root);
   await first.ensureInitialized();
-  const project = first.createProject({ name: 'Persisted issue', publicationTitle: 'Local Journal' });
+  const project = await first.createProject({ name: 'Persisted issue', publicationTitle: 'Local Journal' });
   const idml = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
   const docx = await buildSyntheticDocxBuffer('simple-article');
   const idmlResult = await first.ingestBuffer(project.projectId, 'layout.idml', idml, false);
   const docxResult = await first.ingestBuffer(project.projectId, 'story.docx', docx, false);
   const plan = first.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
-  first.saveIssuePlan({ ...plan, issueTitle: 'Persisted title', version: plan.version + 1 });
+  await first.saveIssuePlan({ ...plan, issueTitle: 'Persisted title', version: plan.version + 1 });
 
   const reopened = new ProjectRepository(root);
   await reopened.ensureInitialized();
@@ -52,7 +52,7 @@ test('persisted section constraints and article section identities survive manif
       { sectionId: 'section-interview', sectionLabel: 'Matbaa Tarihi Söyleşisi', startPageParity: 'recto', orderIndex: 1 },
     ],
   } as typeof plan;
-  first.saveIssuePlan(withSections);
+  await first.saveIssuePlan(withSections);
 
   const manifest = JSON.parse(await readFile(path.join(root, 'workspace-v1.json'), 'utf8')) as {
     issuePlans: Array<[string, { sectionConstraints?: unknown[]; articles: Array<{ sectionId?: string }> }]>;
@@ -74,7 +74,7 @@ test('repository refuses a persisted source whose bytes no longer match its reco
   t.after(async () => rm(root, { recursive: true, force: true }));
   const first = new ProjectRepository(root);
   await first.ensureInitialized();
-  const project = first.createProject({ name: 'Integrity', publicationTitle: 'Journal' });
+  const project = await first.createProject({ name: 'Integrity', publicationTitle: 'Journal' });
   const bytes = await buildSyntheticDocxBuffer('simple-article');
   const result = await first.ingestBuffer(project.projectId, 'story.docx', bytes, false);
   const { writeFile } = await import('node:fs/promises');
@@ -88,7 +88,7 @@ test('repository refuses traversal identities in its persisted manifest before o
   t.after(async () => rm(root, { recursive: true, force: true }));
   const first = new ProjectRepository(root);
   await first.ensureInitialized();
-  const project = first.createProject({ name: 'Path validation', publicationTitle: 'Journal' });
+  const project = await first.createProject({ name: 'Path validation', publicationTitle: 'Journal' });
   const bytes = await buildSyntheticDocxBuffer('simple-article');
   await first.ingestBuffer(project.projectId, 'article.docx', bytes, false);
   const manifestPath = path.join(root, 'workspace-v1.json');
@@ -105,7 +105,7 @@ test('repository preserves the explicit unsupported native INDD status and refus
   t.after(async () => rm(root, { recursive: true, force: true }));
   const repository = new ProjectRepository(root);
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Unsupported native', publicationTitle: 'Journal' });
+  const project = await repository.createProject({ name: 'Unsupported native', publicationTitle: 'Journal' });
   const indd = await repository.ingestBuffer(project.projectId, 'layout.indd', Buffer.from('binary'), false);
   assert.equal(indd.file.status, 'unsupported');
   assert.match(indd.file.statusMessage ?? '', /\.idml/);
@@ -119,10 +119,10 @@ test('repository does not allow one project to overwrite another project issue p
   t.after(async () => rm(root, { recursive: true, force: true }));
   const repository = new ProjectRepository(root);
   await repository.ensureInitialized();
-  const first = repository.createProject({ name: 'First', publicationTitle: 'First Journal' });
-  const second = repository.createProject({ name: 'Second', publicationTitle: 'Second Journal' });
+  const first = await repository.createProject({ name: 'First', publicationTitle: 'First Journal' });
+  const second = await repository.createProject({ name: 'Second', publicationTitle: 'Second Journal' });
   const firstPlan = repository.getWorkspaceSnapshot(first.projectId)!.issuePlans[0]!;
-  assert.throws(() => repository.saveIssuePlan({ ...firstPlan, projectId: second.projectId, version: firstPlan.version + 1 }), /PROJECT|KIMLIGI/);
+  await assert.rejects(() => repository.saveIssuePlan({ ...firstPlan, projectId: second.projectId, version: firstPlan.version + 1 }), /PROJECT|KIMLIGI/);
 });
 
 test('manifest write and rename failures roll back project state before returning failure', async (t) => {
@@ -135,7 +135,7 @@ test('manifest write and rename failures roll back project state before returnin
     });
     await repository.ensureInitialized();
     activeFailure = stage;
-    assert.throws(() => repository.createProject({ name: 'Must roll back', publicationTitle: 'Journal' }), /injected/);
+    await assert.rejects(() => repository.createProject({ name: 'Must roll back', publicationTitle: 'Journal' }), /injected/);
     assert.equal(repository.listProjects().some((project) => project.name === 'Must roll back'), false);
   }
 });
@@ -162,7 +162,7 @@ test('failed section-constraint writes restore the previously committed plan in 
     ],
   } as typeof original;
   failWrite = true;
-  assert.throws(() => repository.saveIssuePlan(changed), /injected section manifest failure/);
+  await assert.rejects(() => repository.saveIssuePlan(changed), /injected section manifest failure/);
   assert.deepEqual(repository.getIssuePlan(original.planId), original);
 
   const reopened = new ProjectRepository(root);
@@ -188,7 +188,7 @@ test('repository rejects an article section identity with no persisted constrain
       { sectionId: 'section-interview', sectionLabel: 'Matbaa Tarihi Söyleşisi' },
     ],
   } as typeof original;
-  assert.throws(() => repository.saveIssuePlan(invalid));
+  await assert.rejects(() => repository.saveIssuePlan(invalid));
   assert.deepEqual(repository.getIssuePlan(original.planId), original);
 });
 
@@ -201,9 +201,9 @@ test('directory fsync failure rolls back memory and fail-stops later manifest wr
   });
   await repository.ensureInitialized();
   failDirectorySync = true;
-  assert.throws(() => repository.createProject({ name: 'Not durable', publicationTitle: 'Journal' }), /injected directory fsync/);
+  await assert.rejects(() => repository.createProject({ name: 'Not durable', publicationTitle: 'Journal' }), /injected directory fsync/);
   assert.equal(repository.listProjects().some((project) => project.name === 'Not durable'), false);
-  assert.throws(() => repository.createProject({ name: 'Blocked after uncertain durability', publicationTitle: 'Journal' }), /PERSISTENCE_STATE_UNCERTAIN/);
+  await assert.rejects(() => repository.createProject({ name: 'Blocked after uncertain durability', publicationTitle: 'Journal' }), /PERSISTENCE_STATE_UNCERTAIN/);
 });
 
 test('rejected DOCX imports remain visible after restart with their original bytes and rejection status', async (t) => {
@@ -211,7 +211,7 @@ test('rejected DOCX imports remain visible after restart with their original byt
   t.after(async () => rm(root, { recursive: true, force: true }));
   const repository = new ProjectRepository(root);
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Rejected import', publicationTitle: 'Journal' });
+  const project = await repository.createProject({ name: 'Rejected import', publicationTitle: 'Journal' });
   const rejectedBytes = Buffer.from('not a DOCX archive');
   await assert.rejects(repository.ingestBuffer(project.projectId, 'broken.docx', rejectedBytes, false));
   const rejected = repository.getWorkspaceSnapshot(project.projectId)!.files.find((file) => file.originalName === 'broken.docx');
@@ -227,7 +227,7 @@ test('V2 composition lifecycle and artifact identities survive restart with job 
   t.after(async () => rm(root, { recursive: true, force: true }));
   const repository = new ProjectRepository(root);
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Composition persistence', publicationTitle: 'Synthetic Journal' });
+  const project = await repository.createProject({ name: 'Composition persistence', publicationTitle: 'Synthetic Journal' });
   const idmlBytes = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
   const docxBytes = await buildSyntheticDocxBuffer('simple-article');
   const idml = await repository.ingestBuffer(project.projectId, 'source.idml', idmlBytes, false);
@@ -265,11 +265,11 @@ test('V2 composition lifecycle and artifact identities survive restart with job 
     updatedAt: now,
   };
 
-  repository.saveIssueComposition(record);
-  repository.saveIssueComposition({ ...record, lifecycleStatus: 'running', updatedAt: now });
+  await repository.saveIssueComposition(record);
+  await repository.saveIssueComposition({ ...record, lifecycleStatus: 'running', updatedAt: now });
   const artifactIds = { derivativeArtifactId: 'art_derivative', derivativeSha256: crypto.createHash('sha256').update('derivative').digest('hex'), qcArtifactId: 'art_qc', classification: 'structurally-composed' as const };
-  repository.saveIssueComposition({ ...record, ...artifactIds, lifecycleStatus: 'artifacts-published', updatedAt: now });
-  repository.saveIssueComposition({ ...record, ...artifactIds, lifecycleStatus: 'completed', updatedAt: now });
+  await repository.saveIssueComposition({ ...record, ...artifactIds, lifecycleStatus: 'artifacts-published', updatedAt: now });
+  await repository.saveIssueComposition({ ...record, ...artifactIds, lifecycleStatus: 'completed', updatedAt: now });
 
   const reopened = new ProjectRepository(root);
   await reopened.ensureInitialized();
@@ -278,6 +278,6 @@ test('V2 composition lifecycle and artifact identities survive restart with job 
   assert.equal(restored?.derivativeArtifactId, 'art_derivative');
   assert.equal(restored?.qcArtifactId, 'art_qc');
   assert.equal(reopened.findCompositionByRequestDigest(project.projectId, record.requestDigest)?.jobId, 'job-v2-test');
-  assert.throws(() => reopened.saveIssueComposition({ ...record, lifecycleStatus: 'reconciliation-required', ...artifactIds, updatedAt: now }), /LIFECYCLE_TRANSITION_INVALID/);
-  assert.throws(() => reopened.saveIssueComposition({ ...record, lifecycleStatus: 'completed', ...artifactIds, derivativeSha256: crypto.createHash('sha256').update('different').digest('hex'), updatedAt: now }), /ARTIFACT_IDENTITY_CHANGED/);
+  await assert.rejects(() => reopened.saveIssueComposition({ ...record, lifecycleStatus: 'reconciliation-required', ...artifactIds, updatedAt: now }), /LIFECYCLE_TRANSITION_INVALID/);
+  await assert.rejects(() => reopened.saveIssueComposition({ ...record, lifecycleStatus: 'completed', ...artifactIds, derivativeSha256: crypto.createHash('sha256').update('different').digest('hex'), updatedAt: now }), /ARTIFACT_IDENTITY_CHANGED/);
 });

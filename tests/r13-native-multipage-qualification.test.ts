@@ -381,7 +381,7 @@ async function setupR13QualificationHarness(
         : item,
     ),
   };
-  repository.saveIssuePlan(confirmedPlan);
+  await repository.saveIssuePlan(confirmedPlan);
 
   const artifactStore = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'), { now });
   await artifactStore.load();

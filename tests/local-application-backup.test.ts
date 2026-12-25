@@ -17,7 +17,7 @@ const hash = (letter: string) => letter.repeat(64);
 async function workspace(dataRoot: string) {
   const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Synthetic', publicationTitle: 'Test Journal' });
+  const project = await repository.createProject({ name: 'Synthetic', publicationTitle: 'Test Journal' });
   return { repository, project };
 }
 
@@ -86,7 +86,7 @@ test('application backup includes durable content and restores uncertain jobs on
     }],
     sectionConstraints: [{ sectionId: 'section-backup-proof', sectionLabel: 'Synthetic Feature', locked: true, orderIndex: 0 }],
   };
-  repository.saveIssuePlan({ ...issuePlan, ...sectionState, version: issuePlan.version + 1 });
+  await repository.saveIssuePlan({ ...issuePlan, ...sectionState, version: issuePlan.version + 1 });
   const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
   await artifacts.load();
   const source = await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('synthetic source') });

@@ -227,7 +227,7 @@ test('FW-06-003: backup manifests enforce strict schemas and restore preserves n
   const backupPath = path.join(root, 'backup');
   const repository = new ProjectRepository(sourceRoot);
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Hardening', publicationTitle: 'Test' });
+  const project = await repository.createProject({ name: 'Hardening', publicationTitle: 'Test' });
   await repository.ingestBuffer(project.projectId, 'doc.docx', await buildSyntheticDocxBuffer('simple-article'), false);
   await createLocalBackup(sourceRoot, backupPath);
 

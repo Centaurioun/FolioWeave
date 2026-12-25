@@ -62,8 +62,8 @@ test('initialized repository projection is scoped, deterministic and does not mu
   try {
     const repository = new ProjectRepository(path.join(temp, 'projects'));
     await repository.ensureInitialized();
-    const visible = repository.createProject({ name: 'Synthetic visible', publicationTitle: 'Synthetic issue' });
-    const hidden = repository.createProject({ name: 'Synthetic hidden', publicationTitle: 'Hidden issue' });
+    const visible = await repository.createProject({ name: 'Synthetic visible', publicationTitle: 'Synthetic issue' });
+    const hidden = await repository.createProject({ name: 'Synthetic hidden', publicationTitle: 'Hidden issue' });
     const source = createRepositoryReadSnapshotSource({ repository, binding });
     const before = tree(temp);
     const first = await source.read(identity([visible.projectId]), { kind: 'list_projects' });
@@ -92,8 +92,8 @@ test('each request reads only its needed metadata and never opens editorial snap
   try {
     const repository = new ProjectRepository(path.join(temp, 'projects'));
     await repository.ensureInitialized();
-    const visible = repository.createProject({ name: 'Synthetic visible', publicationTitle: 'Synthetic issue' });
-    const other = repository.createProject({ name: 'Synthetic other', publicationTitle: 'Other issue' });
+    const visible = await repository.createProject({ name: 'Synthetic visible', publicationTitle: 'Synthetic issue' });
+    const other = await repository.createProject({ name: 'Synthetic other', publicationTitle: 'Other issue' });
     const metadataReads: string[] = [];
     const summary = repository.getProjectMetadataSummary.bind(repository);
     repository.getProjectMetadataSummary = (id) => { metadataReads.push(id); return summary(id); };

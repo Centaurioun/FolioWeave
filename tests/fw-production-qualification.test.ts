@@ -464,7 +464,7 @@ test('FW-6.3.1 (2): ApprovalClaimJournal rejects cross-actor replay (403), idemp
         : item,
     ),
   };
-  repository.saveIssuePlan(confirmedPlan);
+  await repository.saveIssuePlan(confirmedPlan);
 
   const artifactStore = new LocalArtifactStore(path.join(root, 'artifacts-v1'), { now });
   await artifactStore.load();

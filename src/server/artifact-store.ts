@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, readdir, lstat, link, rename, unlink, realpath } from 'node:fs/promises';
+import { mkdir, open, readdir, lstat, link, rename, unlink, realpath, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { NativeArtifactMetadata, NativeArtifactMetadataSchema, type NativeJobState } from '../../packages/contracts/src/index.ts';
@@ -9,7 +9,12 @@ const MANIFEST = 'artifact-manifest-v1.json';
 const ManifestSchema = z.object({ schemaVersion: z.literal(1), artifacts: z.array(NativeArtifactMetadataSchema) }).strict();
 const HASH = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const SAFE_ID = /^art_[a-f0-9-]{36}$/;
+const ARTIFACT_STREAM_CHUNK_BYTES = 64 * 1024;
 type ValidationStatus = 'unverified' | 'structural';
+
+export type PutSourceInput =
+  | { projectId: string; bytes: Buffer; validationStatus?: ValidationStatus }
+  | { projectId: string; filePath: string; validationStatus?: ValidationStatus };
 
 export interface LocalArtifactStoreOptions {
   now?: () => number;
@@ -62,7 +67,7 @@ export class LocalArtifactStore {
     this.loaded = true;
   }
 
-  async putSource(input: { projectId: string; bytes: Buffer; validationStatus?: ValidationStatus }): Promise<NativeArtifactMetadata> {
+  async putSource(input: PutSourceInput): Promise<NativeArtifactMetadata> {
     return this.serialize(async () => this.put(input, 'source'));
   }
 
@@ -210,9 +215,14 @@ export class LocalArtifactStore {
     });
   }
 
-  private async put(input: { projectId: string; bytes: Buffer; validationStatus?: ValidationStatus; sourceArtifactId?: string; jobId?: string; cleanupEligible?: boolean }, kind: 'source' | 'derivative' | 'report'): Promise<NativeArtifactMetadata> {
+  private async put(
+    input: { projectId: string; bytes?: Buffer; filePath?: string; validationStatus?: ValidationStatus; sourceArtifactId?: string; jobId?: string; cleanupEligible?: boolean },
+    kind: 'source' | 'derivative' | 'report',
+  ): Promise<NativeArtifactMetadata> {
     this.requireWritable();
-    if (!input.projectId || input.projectId.length > 128 || !Buffer.isBuffer(input.bytes)) throw new Error('Invalid artifact input');
+    const hasBytes = Buffer.isBuffer(input.bytes);
+    const hasFilePath = typeof input.filePath === 'string' && input.filePath.length > 0;
+    if (!input.projectId || input.projectId.length > 128 || hasBytes === hasFilePath) throw new Error('Invalid artifact input');
     if (input.validationStatus !== undefined && input.validationStatus !== 'unverified' && input.validationStatus !== 'structural') {
       throw new Error('Native-app-verified status requires validated native proof evidence');
     }
@@ -220,17 +230,44 @@ export class LocalArtifactStore {
     const folder = join(this.root, 'objects', kind);
     const finalPath = join(folder, `${artifactId}.blob`);
     const tempPath = join(folder, `.tmp-${randomUUID()}`);
-    const originalHash = HASH(input.bytes);
+    let originalHash = '';
+    let writtenBytes = 0;
     try {
+      const writeHash = createHash('sha256');
       const file = await open(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
       try {
-        await file.writeFile(input.bytes);
+        if (hasBytes && input.bytes) {
+          for (let offset = 0; offset < input.bytes.byteLength; offset += ARTIFACT_STREAM_CHUNK_BYTES) {
+            const slice = input.bytes.subarray(offset, Math.min(offset + ARTIFACT_STREAM_CHUNK_BYTES, input.bytes.byteLength));
+            writeHash.update(slice);
+            await this.writeAllToHandle(file, slice);
+            writtenBytes += slice.byteLength;
+          }
+        } else if (hasFilePath && input.filePath) {
+          const sourceHandle = await open(input.filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+          try {
+            const srcStat = await sourceHandle.stat();
+            if (!srcStat.isFile() || srcStat.nlink !== 1 || (srcStat.mode & 0o077) !== 0) {
+              throw new Error('Unsafe artifact source file');
+            }
+            const chunk = Buffer.allocUnsafe(ARTIFACT_STREAM_CHUNK_BYTES);
+            while (true) {
+              const { bytesRead } = await sourceHandle.read(chunk, 0, chunk.length, null);
+              if (bytesRead === 0) break;
+              const slice = chunk.subarray(0, bytesRead);
+              writeHash.update(slice);
+              await this.writeAllToHandle(file, slice);
+              writtenBytes += bytesRead;
+            }
+          } finally {
+            await sourceHandle.close();
+          }
+        }
+        originalHash = writeHash.digest('hex');
         await this.fault('artifact-write');
         await file.sync();
         await this.fault('artifact-sync');
       } finally { await file.close(); }
-      const check = await readFile(tempPath);
-      if (HASH(check) !== originalHash) throw new Error('Artifact changed before publication');
     } catch (error) {
       try { await unlink(tempPath); } catch { /* absent after an earlier failure */ }
       throw error;
@@ -242,14 +279,33 @@ export class LocalArtifactStore {
       await this.fault('artifact-rename');
       const stat = await lstat(finalPath);
       if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error('Unsafe published artifact');
-      const stored = await readFile(finalPath);
-      if (stored.length !== input.bytes.length || HASH(stored) !== originalHash) throw new Error('Published artifact integrity check failed');
+      const verifyHandle = await open(finalPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      let verifiedBytes = 0;
+      let verifiedHash = '';
+      try {
+        const opened = await verifyHandle.stat();
+        if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== stat.dev || opened.ino !== stat.ino) {
+          throw new Error('Unsafe published artifact');
+        }
+        const readHash = createHash('sha256');
+        const chunk = Buffer.allocUnsafe(ARTIFACT_STREAM_CHUNK_BYTES);
+        while (true) {
+          const { bytesRead } = await verifyHandle.read(chunk, 0, chunk.length, null);
+          if (bytesRead === 0) break;
+          readHash.update(chunk.subarray(0, bytesRead));
+          verifiedBytes += bytesRead;
+        }
+        verifiedHash = readHash.digest('hex');
+      } finally {
+        await verifyHandle.close();
+      }
+      if (verifiedBytes !== writtenBytes || verifiedHash !== originalHash) throw new Error('Published artifact integrity check failed');
       const metadata = NativeArtifactMetadataSchema.parse({
         schemaVersion: 1,
         artifactId,
         kind,
         sha256: originalHash,
-        sizeBytes: stored.length,
+        sizeBytes: verifiedBytes,
         createdAt: new Date(this.now()).toISOString(),
         projectId: input.projectId,
         ...(input.sourceArtifactId ? { sourceArtifactId: input.sourceArtifactId } : {}),
@@ -349,6 +405,15 @@ export class LocalArtifactStore {
         const child = await lstat(current);
         if (!child.isDirectory() || child.isSymbolicLink()) throw new Error(`Unsafe artifact directory: ${current}`);
       }
+    }
+  }
+
+  private async writeAllToHandle(handle: FileHandle, data: Buffer): Promise<void> {
+    let offset = 0;
+    while (offset < data.byteLength) {
+      const { bytesWritten } = await handle.write(data, offset, data.byteLength - offset);
+      if (bytesWritten <= 0) throw new Error('Short write to artifact file');
+      offset += bytesWritten;
     }
   }
 

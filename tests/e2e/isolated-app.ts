@@ -26,7 +26,7 @@ async function start() {
   });
 
   // A clearly synthetic corpus exercises the safe Composer path without private files.
-  const project = repository.createProject({
+  const project = await repository.createProject({
     name: '[G2 SYNTHETIC TEST] Editorial E2E workspace',
     publicationTitle: '[G2 SYNTHETIC TEST] FolioWeave',
   });
@@ -36,7 +36,7 @@ async function start() {
   await repository.ingestBuffer(project.projectId, 'G2-synthetic-proof.pdf', proof, false);
   await repository.ingestBuffer(project.projectId, 'G2-synthetic-proof-alternate.pdf', proof, false);
 
-  const legacyProject = repository.createProject({
+  const legacyProject = await repository.createProject({
     name: '[G2 SYNTHETIC TEST] Legacy and ambiguous geometry',
     publicationTitle: '[G2 SYNTHETIC TEST] Legacy fixtures',
   });

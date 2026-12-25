@@ -269,14 +269,14 @@ test('restart resumes succeeded job from durable pending record and artifacts wi
   t.after(async () => rm(root, { recursive: true, force: true }));
   const repository = new ProjectRepository(path.join(root, 'projects'));
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Synthetic composition', publicationTitle: 'Synthetic Journal' });
+  const project = await repository.createProject({ name: 'Synthetic composition', publicationTitle: 'Synthetic Journal' });
   const idmlBytes = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
   const docxBytes = await buildSyntheticDocxBuffer('plain-article');
   const idml = await repository.ingestBuffer(project.projectId, 'layout.idml', idmlBytes, false);
   const docx = await repository.ingestBuffer(project.projectId, 'article.docx', docxBytes, false);
   const article = docx.article!;
   const plan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
-  repository.saveIssuePlan({
+  await repository.saveIssuePlan({
     ...plan,
     version: 2,
     articles: [{ articleId: article.articleId, position: 1, sectionLabel: 'Test', archetypeCandidates: ['synthetic'],

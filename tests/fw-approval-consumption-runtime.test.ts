@@ -141,7 +141,7 @@ async function createRuntimeHarness(t: test.TestContext, initialNowMs = Date.par
         : item,
     ),
   };
-  repository.saveIssuePlan(confirmedPlan);
+  await repository.saveIssuePlan(confirmedPlan);
 
   const artifactStore = new LocalArtifactStore(path.join(root, 'artifacts-v1'), { now });
   await artifactStore.load();

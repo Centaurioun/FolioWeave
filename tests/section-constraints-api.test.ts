@@ -16,7 +16,7 @@ async function makeContext(t: test.TestContext) {
   t.after(async () => rm(root, { recursive: true, force: true }));
   const repository = new ProjectRepository(path.join(root, 'projects'));
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Synthetic Sections', publicationTitle: 'Synthetic Review' });
+  const project = await repository.createProject({ name: 'Synthetic Sections', publicationTitle: 'Synthetic Review' });
   const idml = await repository.ingestBuffer(project.projectId, 'synthetic-layout.idml', await buildSyntheticIdmlBuffer('threaded-story'), false);
   const docx = await repository.ingestBuffer(project.projectId, 'synthetic-article.docx', await buildSyntheticDocxBuffer('plain-article'), false);
   assert.ok(idml.idmlReport && docx.article);
@@ -175,7 +175,7 @@ test('issue-plan PATCH rejects stale expectedVersion without changing the saved 
 
 test('issue-plan POST rejects article identities belonging to another project', async (t) => {
   const { baseUrl, project, repository } = await makeContext(t);
-  const otherProject = repository.createProject({ name: 'Other Synthetic Project', publicationTitle: 'Other Press' });
+  const otherProject = await repository.createProject({ name: 'Other Synthetic Project', publicationTitle: 'Other Press' });
   const foreignArticle = await repository.ingestBuffer(otherProject.projectId, 'foreign.docx', await buildSyntheticDocxBuffer('plain-article'), false);
   assert.ok(foreignArticle.article);
   const response = await request(baseUrl, 'POST', '/api/issue-plans', {

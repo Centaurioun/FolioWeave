@@ -35,7 +35,7 @@ test('AI endpoint denies by default, requires disclosure, and consumes explicit 
   t.after(async () => rm(root, { recursive: true, force: true }));
   const repository = new ProjectRepository(path.join(root, 'projects'));
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Synthetic only', publicationTitle: 'Synthetic only' });
+  const project = await repository.createProject({ name: 'Synthetic only', publicationTitle: 'Synthetic only' });
   const imported = await repository.ingestBuffer(project.projectId, 'synthetic.docx', await buildSyntheticDocxBuffer('simple-article'), false);
   assert.ok(imported.article);
   let calls = 0;
@@ -82,7 +82,7 @@ test('Gemini request contains only disclosed structural counts and no identifyin
   t.after(async () => rm(root, { recursive: true, force: true }));
   const repository = new ProjectRepository(path.join(root, 'projects'));
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Synthetic privacy fixture', publicationTitle: 'Synthetic only' });
+  const project = await repository.createProject({ name: 'Synthetic privacy fixture', publicationTitle: 'Synthetic only' });
   const result = await repository.ingestBuffer(project.projectId, 'private-filename-synthetic.docx', await buildSyntheticDocxBuffer('simple-article'), false);
   assert.ok(result.article);
   const oldKey = process.env.GEMINI_API_KEY;

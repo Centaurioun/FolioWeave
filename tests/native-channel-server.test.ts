@@ -27,7 +27,7 @@ async function fixture(options: { now?: () => number; fault?: (point: string) =>
   const artifacts = new LocalArtifactStore(path.join(directory, 'artifacts'));
   await artifacts.load();
   const jobs = new NativeJobStore(path.join(directory, 'jobs'), { ...(options.now ? { now: options.now } : {}), ...(options.fault ? { fault: options.fault } : {}) });
-  const project = projectRepository.createProject({ name: 'G1 host channel synthetic', publicationTitle: 'Synthetic only' });
+  const project = await projectRepository.createProject({ name: 'G1 host channel synthetic', publicationTitle: 'Synthetic only' });
   const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
   const file = await projectRepository.ingestBuffer(project.projectId, 'channel-synthetic.idml', bytes, false);
   const source = await artifacts.putSource({ projectId: project.projectId, bytes, validationStatus: 'structural' });

@@ -29,7 +29,7 @@ test('MCP exposes only the bounded read-only project tools', async () => withRep
 }));
 
 test('project tools validate arguments and return project-scoped metadata without manuscript text', async () => withRepository(async (repo) => {
-  const project = repo.createProject({ name: 'Test', publicationTitle: 'Synthetic' });
+  const project = await repo.createProject({ name: 'Test', publicationTitle: 'Synthetic' });
   const { client } = await connected(repo);
   const list = await client.callTool({ name: 'list_projects', arguments: {} });
   const items = JSON.parse((list.content as Array<{ text: string }>)[0].text);
@@ -50,17 +50,17 @@ test('unknown tools are rejected by MCP protocol dispatch', async () => withRepo
 }));
 
 test('project and overview arrays succeed at their caps and fail closed above them', async () => withRepository(async (repo) => {
-  for (let index = 0; index < MCP_OUTPUT_LIMITS.projects; index++) repo.createProject({ name: `P${index}`, publicationTitle: `Pub${index}` });
+  for (let index = 0; index < MCP_OUTPUT_LIMITS.projects; index++) await repo.createProject({ name: `P${index}`, publicationTitle: `Pub${index}` });
   const { client } = await connected(repo);
   const exact = await client.callTool({ name: 'list_projects', arguments: {} });
   assert.equal(exact.isError, undefined);
   assert.equal(JSON.parse((exact.content as Array<{ text: string }>)[0].text).length, MCP_OUTPUT_LIMITS.projects);
-  repo.createProject({ name: 'Overflow', publicationTitle: 'Overflow' });
+  await repo.createProject({ name: 'Overflow', publicationTitle: 'Overflow' });
   assert.equal((await client.callTool({ name: 'list_projects', arguments: {} })).isError, true);
 }));
 
 test('overview file and plan arrays succeed at caps and fail closed above them', async () => withRepository(async (repo) => {
-  const project = repo.createProject({ name: 'Overview', publicationTitle: 'Synthetic' });
+  const project = await repo.createProject({ name: 'Overview', publicationTitle: 'Synthetic' });
   const base = repo.getWorkspaceSnapshot(project.projectId)!;
   const original = repo.getWorkspaceSnapshot.bind(repo);
   const fakeFile = { fileId: 'file-12345678', projectId: project.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'parsed', proofKind: 'none', isSampleData: false };
@@ -84,7 +84,7 @@ test('oversized and invalid repository output records fail closed', async () => 
   repo.listProjects = (() => [{ projectId: 'proj-invalid', name: 'x'.repeat(513), publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false }]) as typeof repo.listProjects;
   assert.equal((await client.callTool({ name: 'list_projects', arguments: {} })).isError, true);
   repo.listProjects = (() => [{ projectId: 'proj-invalid', name: 'Synthetic', publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false }]) as typeof repo.listProjects;
-  const project = repo.createProject({ name: 'Safe', publicationTitle: 'Safe' });
+  const project = await repo.createProject({ name: 'Safe', publicationTitle: 'Safe' });
   const base = repo.getWorkspaceSnapshot(project.projectId)!;
   const fakeFile = { fileId: 'file-12345678', projectId: project.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'mystery', proofKind: 'none', isSampleData: false };
   repo.getWorkspaceSnapshot = (() => ({ ...base, files: [fakeFile] })) as unknown as typeof repo.getWorkspaceSnapshot;

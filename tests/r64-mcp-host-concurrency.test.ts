@@ -44,8 +44,8 @@ test('host sessions isolate concurrent project scopes and revoke a pending read 
   try {
     const repository = new ProjectRepository(path.join(temp, 'projects'));
     await repository.ensureInitialized();
-    const a = repository.createProject({ name: 'Synthetic Alice private', publicationTitle: 'Alice issue' });
-    const b = repository.createProject({ name: 'Synthetic Bob private', publicationTitle: 'Bob issue' });
+    const a = await repository.createProject({ name: 'Synthetic Alice private', publicationTitle: 'Alice issue' });
+    const b = await repository.createProject({ name: 'Synthetic Bob private', publicationTitle: 'Bob issue' });
     const projection = createRepositoryReadSnapshotSource({ repository, binding });
     const arrivals: string[] = [];
     let bothStarted!: () => void;

@@ -32,7 +32,7 @@ test('validated uploads persist immutable source artifacts before returning succ
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-g0-state-'));
   const artifactStore = new LocalArtifactStore(path.join(directory, 'artifacts'));
   const jobStore = new NativeJobStore(path.join(directory, 'jobs'));
-  const project = projectRepository.createProject({ name: 'G0-State test', publicationTitle: 'Synthetic test' });
+  const project = await projectRepository.createProject({ name: 'G0-State test', publicationTitle: 'Synthetic test' });
   const app = await createAppServer({ artifactStore, jobStore, pairingSecret: '' });
   const { server, baseUrl } = await listen(app);
   const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
@@ -57,7 +57,7 @@ test('render job requests with stable idempotency keys persist a single read-onl
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-g0-state-'));
   const artifactStore = new LocalArtifactStore(path.join(directory, 'artifacts'));
   const jobStore = new NativeJobStore(path.join(directory, 'jobs'));
-  const project = projectRepository.createProject({ name: 'G0-State jobs', publicationTitle: 'Synthetic test' });
+  const project = await projectRepository.createProject({ name: 'G0-State jobs', publicationTitle: 'Synthetic test' });
   const app = await createAppServer({ artifactStore, jobStore, pairingSecret: '' });
   const { server, baseUrl } = await listen(app);
   try {
@@ -103,7 +103,7 @@ test('server startup recovers interrupted running jobs without retrying them', a
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-g0-state-'));
   const jobRoot = path.join(directory, 'jobs');
   const writer = new NativeJobStore(jobRoot);
-  const project = projectRepository.createProject({ name: 'G0 recovery history', publicationTitle: 'Synthetic test' });
+  const project = await projectRepository.createProject({ name: 'G0 recovery history', publicationTitle: 'Synthetic test' });
   await writer.load();
   const created = await writer.create({
     projectId: project.projectId,
@@ -142,7 +142,7 @@ test('server startup recovers interrupted running jobs without retrying them', a
       updatedAt: job!.updatedAt,
       resultArtifactIds: [],
     });
-    const otherProject = await fetch(`${baseUrl}/api/render-jobs?projectId=${encodeURIComponent(projectRepository.createProject({ name: 'G0 other project', publicationTitle: 'Synthetic test' }).projectId)}`);
+    const otherProject = await fetch(`${baseUrl}/api/render-jobs?projectId=${encodeURIComponent((await projectRepository.createProject({ name: 'G0 other project', publicationTitle: 'Synthetic test' })).projectId)}`);
     assert.deepEqual(await otherProject.json(), { jobs: [] });
   } finally {
     await stop(server);

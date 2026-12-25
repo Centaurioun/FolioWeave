@@ -48,9 +48,9 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function saveNextPlan(plan: NonNullable<ReturnType<typeof projectRepository.getIssuePlan>>) {
+async function saveNextPlan(plan: NonNullable<ReturnType<typeof projectRepository.getIssuePlan>>) {
   const next = { ...plan, version: projectRepository.getIssuePlan(plan.planId)!.version + 1 };
-  projectRepository.saveIssuePlan(next);
+  await projectRepository.saveIssuePlan(next);
   return next;
 }
 
@@ -67,7 +67,7 @@ async function prepareTestState() {
     report.stories.some((story) => story.storyId === candidate.targetStoryId && story.isActive && story.editSafety === 'safe-editable')
   )!;
   const story = report.stories.find((candidate) => candidate.storyId === planArticle.targetStoryId)!;
-  const confirmedPlan = saveNextPlan({
+  const confirmedPlan = await saveNextPlan({
     ...plan,
     articles: plan.articles.map((article) => article.articleId === planArticle.articleId
       ? { ...article, bindingStatus: 'confirmed' as const }
@@ -350,7 +350,7 @@ test('client-confirmed Story bindings must match the current versioned issue pla
 
     for (const candidateOperation of operations) {
       for (const testCase of cases) {
-        const candidatePlan = saveNextPlan({
+        const candidatePlan = await saveNextPlan({
           ...plan,
           articles: plan.articles.map((article) => article.articleId === planArticle.articleId ? testCase.article : article),
         });
@@ -377,7 +377,7 @@ test('client-confirmed Story bindings must match the current versioned issue pla
       }
     }
   } finally {
-    if (originalPlan) saveNextPlan(originalPlan);
+    if (originalPlan) await saveNextPlan(originalPlan);
     await stopServer(server);
     await rm(directory, { recursive: true, force: true });
   }

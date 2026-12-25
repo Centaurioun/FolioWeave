@@ -25,7 +25,7 @@ async function makeContext(t: test.TestContext) {
   t.after(async () => rm(root, { recursive: true, force: true }));
   const repository = new ProjectRepository(path.join(root, 'projects'));
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Synthetic Story Flow', publicationTitle: 'Synthetic Review' });
+  const project = await repository.createProject({ name: 'Synthetic Story Flow', publicationTitle: 'Synthetic Review' });
   const importedIdml = await repository.ingestBuffer(
     project.projectId,
     'threaded-story.idml',
@@ -67,7 +67,7 @@ async function makeContext(t: test.TestContext) {
       bindingStatus: 'confirmed' as const,
     })),
   };
-  repository.saveIssuePlan(plan);
+  await repository.saveIssuePlan(plan);
 
   const app = await createAppServer({ projectRepository: repository, dataRoot: path.join(root, 'runtime') });
   const server = await listen(app);
@@ -130,7 +130,7 @@ test('project Story Flow endpoint returns one current structural chain without m
 
 test('Story Flow endpoints reject file and plan identifiers mixed across projects', async (t) => {
   const context = await makeContext(t);
-  const otherProject = context.repository.createProject({ name: 'Other', publicationTitle: 'Other' });
+  const otherProject = await context.repository.createProject({ name: 'Other', publicationTitle: 'Other' });
   const graph = await postAnalysis(context, {}, otherProject.projectId);
   assert.equal(graph.status, 404);
 
@@ -211,13 +211,13 @@ test('removing an optional section constraint invalidates a prior Story Flow con
     articles: current.articles.map((item) => ({ ...item, sectionId, sectionLabel: 'Features' })),
     sectionConstraints: [constraint],
   }, context.repository.getValidationContextForProject(context.project.projectId));
-  context.repository.saveIssuePlan(withConstraint);
+  await context.repository.saveIssuePlan(withConstraint);
   const { lockedStartPage: _lockedStartPage, ...withoutLockedStart } = constraint;
   const { fixedPageCount: _fixedPageCount, minPageBudget: _minPageBudget, maxPageBudget: _maxPageBudget, ...withoutNumericConstraints } = withoutLockedStart;
   const { plan: removedConstraint } = applyIssuePlanUpdate(withConstraint, withConstraint.version, {
     sectionConstraints: [withoutNumericConstraints],
   }, context.repository.getValidationContextForProject(context.project.projectId));
-  context.repository.saveIssuePlan(removedConstraint);
+  await context.repository.saveIssuePlan(removedConstraint);
 
   const response = await postContinuation({ ...context, plan: withConstraint }, {
     expectedPlanVersion: removedConstraint.version,
@@ -234,7 +234,7 @@ test('continuation endpoint exposes refusal diagnostics for an unconfirmed Story
     version: current.version + 1,
     articles: current.articles.map((item) => ({ ...item, bindingStatus: 'inferred' as const })),
   };
-  context.repository.saveIssuePlan(unconfirmed);
+  await context.repository.saveIssuePlan(unconfirmed);
   const response = await postContinuation({ ...context, plan: unconfirmed }, { expectedPlanVersion: unconfirmed.version });
 
   assert.equal(response.status, 200);
@@ -252,7 +252,7 @@ test('continuation endpoint refuses when recomputed schedule ranges do not match
     version: current.version + 1,
     articles: current.articles.map((item) => ({ ...item, estimatedPages: { ...item.estimatedPages, max: item.estimatedPages.max + 2 } })),
   };
-  context.repository.saveIssuePlan(inconsistent);
+  await context.repository.saveIssuePlan(inconsistent);
   const response = await postContinuation({ ...context, plan: inconsistent }, { expectedPlanVersion: inconsistent.version });
 
   assert.equal(response.status, 200);
@@ -282,7 +282,7 @@ test('continuation uses persisted stable section constraints and refuses an infe
       sectionLabel: 'Düzenlenmiş Editorya',
     })),
   };
-  context.repository.saveIssuePlan(constrained);
+  await context.repository.saveIssuePlan(constrained);
   const response = await postContinuation({ ...context, plan: constrained }, { expectedPlanVersion: constrained.version });
 
   assert.equal(response.status, 200);
@@ -308,7 +308,7 @@ test('continuation preserves a persisted section ID and safe rename in the recom
     }],
     articles: current.articles.map((item) => ({ ...item, sectionId, sectionLabel: 'Yeni Editorya Adı' })),
   };
-  context.repository.saveIssuePlan(renamed);
+  await context.repository.saveIssuePlan(renamed);
   const response = await postContinuation({ ...context, plan: renamed }, { expectedPlanVersion: renamed.version });
 
   assert.equal(response.status, 200, await response.clone().text());
@@ -356,7 +356,7 @@ test('Story Flow keeps unrelated articles unconstrained beside persisted section
       ? { ...item, targetIssueFileId: context.idml.fileId, targetStoryId: context.storyId, bindingStatus: 'confirmed' as const }
       : item),
   };
-  context.repository.saveIssuePlan(plan);
+  await context.repository.saveIssuePlan(plan);
   const response = await postContinuation({ ...context, plan }, { expectedPlanVersion: plan.version });
 
   assert.equal(response.status, 200, await response.clone().text());

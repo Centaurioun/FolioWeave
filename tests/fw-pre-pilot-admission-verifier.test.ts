@@ -146,7 +146,7 @@ async function createAdmittedDurableFixture(t: test.TestContext) {
         : item,
     ),
   };
-  repository.saveIssuePlan(confirmedPlan);
+  await repository.saveIssuePlan(confirmedPlan);
 
   const artifactStore = new LocalArtifactStore(path.join(root, 'artifacts-v1'), { now });
   await artifactStore.load();
@@ -666,7 +666,7 @@ test('Integrated HTTP admit (IDML) + distinct DOCX + durable verifier + lifecycl
         : item,
     ),
   };
-  repository.saveIssuePlan(confirmedPlan);
+  await repository.saveIssuePlan(confirmedPlan);
 
   const artifactStore = new LocalArtifactStore(path.join(root, 'artifacts-v1'), { now });
   await artifactStore.load();

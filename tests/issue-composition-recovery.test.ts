@@ -62,7 +62,7 @@ for (const scenario of recoveryFaultCases) test(`real composer and durable store
     }
   });
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Recovery fixture', publicationTitle: 'Synthetic' });
+  const project = await repository.createProject({ name: 'Recovery fixture', publicationTitle: 'Synthetic' });
   const sourceIdml = await buildSyntheticIdmlBuffer('three-active-stories');
   const sourceLayout = await repository.ingestBuffer(project.projectId, 'source.idml', sourceIdml, false);
   assert.ok(sourceLayout.idmlReport);
@@ -95,7 +95,7 @@ for (const scenario of recoveryFaultCases) test(`real composer and durable store
       bindingStatus: 'confirmed' as const, locked: false, reviewRequired: false,
     })),
   };
-  repository.saveIssuePlan(plan);
+  await repository.saveIssuePlan(plan);
   const articles = imported.map((item, index) => ({
     articleId: item.article!.articleId, docxFileId: item.file.fileId, docxSha256: item.file.sha256,
     targetStoryId: stories[index]!.storyId,

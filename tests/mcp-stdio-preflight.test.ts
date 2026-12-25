@@ -317,7 +317,7 @@ test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWE
   const projectsRoot = path.join(dataDir, 'projects-v1');
   const repo = new ProjectRepository(projectsRoot);
   await repo.ensureInitialized();
-  const project = repo.createProject({
+  const project = await repo.createProject({
     name: 'Preflight Read-Only Project',
     publicationTitle: 'FolioWeave Preflight Journal',
   });

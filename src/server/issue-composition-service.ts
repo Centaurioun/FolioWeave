@@ -43,7 +43,7 @@ export interface IssueCompositionRepositoryPort {
   resolve(request: IssueCompositionRequest): ResolvedIssueComposition | undefined;
   findCompositionByRequestDigest(projectId: string, requestDigest: string): IssueCompositionRecord | undefined;
   findCompositionByJobId(jobId: string): IssueCompositionRecord | undefined;
-  saveIssueComposition(record: IssueCompositionRecord): void;
+  saveIssueComposition(record: IssueCompositionRecord): Promise<void> | void;
 }
 
 export interface IssueCompositionArtifactStorePort {
@@ -258,7 +258,7 @@ export class IssueCompositionService {
         warnings: output.warnings,
       }, saved);
       await this.dependencies.fault?.('before-pending-record');
-      this.dependencies.repository.saveIssueComposition(pendingRecord);
+      await this.dependencies.repository.saveIssueComposition(pendingRecord);
       await this.dependencies.fault?.('after-pending-record');
       await this.dependencies.fault?.('before-job-succeeded');
       try {
@@ -321,7 +321,7 @@ export class IssueCompositionService {
         ...(persisted?.classification ? { classification: persisted.classification } : {}),
         warnings: persisted?.warnings ?? [],
       }, persisted);
-      try { this.dependencies.repository.saveIssueComposition(candidate); } catch { /* preserve ambiguous durable outcome for restart inspection */ }
+      try { await this.dependencies.repository.saveIssueComposition(candidate); } catch { /* preserve ambiguous durable outcome for restart inspection */ }
     }
     const current = await this.dependencies.jobs.get(job.jobId).catch(() => null);
     if (current && (current.state === 'running' || current.state === 'unknown-outcome')) {
@@ -344,7 +344,7 @@ export class IssueCompositionService {
       refusal = this.buildRecord(request, digest, job.jobId, 'running', {
         classification: 'composition-refused', refusalCode, warnings: [refusalCode],
       }, prior);
-      this.dependencies.repository.saveIssueComposition(refusal);
+      await this.dependencies.repository.saveIssueComposition(refusal);
     }
     let observed = await this.dependencies.jobs.get(job.jobId);
     if (!observed) throw new Error('COMPOSITION_REFUSAL_JOB_MISSING');
@@ -358,7 +358,7 @@ export class IssueCompositionService {
               const reconciliation = this.buildRecord(request, digest, job.jobId, 'reconciliation-required', {
                 classification: 'composition-refused', refusalCode, warnings: [refusalCode],
               }, refusal);
-              this.dependencies.repository.saveIssueComposition(reconciliation);
+              await this.dependencies.repository.saveIssueComposition(reconciliation);
           }
           throw new Error(`COMPOSITION_REFUSAL_JOB_TRANSITION_UNCERTAIN:${(error as Error).message}`);
         }
@@ -372,7 +372,7 @@ export class IssueCompositionService {
       refusal = this.buildRecord(request, digest, job.jobId, 'failed', {
         classification: 'composition-refused', refusalCode, warnings: [refusalCode],
       }, refusal);
-      this.dependencies.repository.saveIssueComposition(refusal);
+      await this.dependencies.repository.saveIssueComposition(refusal);
     }
     throw new CompositionRefusalError(refusalCode);
   }
@@ -499,7 +499,7 @@ export class IssueCompositionService {
       ...(existing?.refusalCode ? { refusalCode: existing.refusalCode } : {}),
       warnings: existing?.warnings ?? [],
     }, existing);
-    this.dependencies.repository.saveIssueComposition(record);
+    await this.dependencies.repository.saveIssueComposition(record);
   }
 
   private buildRecord(request: IssueCompositionRequest, digest: string, jobId: string,
@@ -626,7 +626,7 @@ export class IssueCompositionService {
       classification: report.classification, warnings: report.warnings ?? [],
       ...(report.producerBinding ? { producerBinding: report.producerBinding } : {}),
     }, record);
-    this.dependencies.repository.saveIssueComposition(pending);
+    await this.dependencies.repository.saveIssueComposition(pending);
     await this.verifyRecordArtifacts(pending, job);
     return this.completeRecord(request, digest, pending, job);
   }
@@ -658,7 +658,7 @@ export class IssueCompositionService {
       warnings: record.warnings,
     }, record);
     await this.dependencies.fault?.('before-completed-record');
-    this.dependencies.repository.saveIssueComposition(completed);
+    await this.dependencies.repository.saveIssueComposition(completed);
     await this.dependencies.fault?.('after-completed-record');
     const final = this.findRecord(request.projectId, digest, job.jobId) ?? completed;
     if (!isIssueCompositionRecordComplete(final)) throw new Error('COMPOSITION_COMPLETED_RECORD_VALIDATION_FAILURE');
