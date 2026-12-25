@@ -215,9 +215,12 @@ export async function runProbeProtocol(child: ChildProcessWithoutNullStreams, op
     router.assertHealthy();
     if (owned) {
       enter('shutdown');
-      const finished = router.finish(2000);
+      const remaining = Math.floor(options.timeoutMs - (performance.now() - started));
+      const finished = router.finish(Math.min(2000, remaining), options.signal);
       child.stdin.end();
       await finished;
+      if (options.signal?.aborted) failure('cancelled');
+      if (performance.now() - started >= options.timeoutMs) failure('timeout');
     }
     return {configurationMatched:true,discovery:true,readOnlyStatus:true,projectsVerified:true,projectVerified:true,jobVerified:true,forbiddenVerified:true};
   } finally {

@@ -136,3 +136,19 @@ test('rejects idle before thread identity and during shutdown', async () => {
   await assert.rejects(finished, (error: any) => error.code === 'unexpected_notification');
   late.input.end();
 });
+test('shutdown observes cancellation including already aborted signals', async () => {
+  for (const alreadyAborted of [false,true]) {
+    const {router,input} = setup();
+    const controller = new AbortController();
+    if (alreadyAborted) controller.abort();
+    const finished = router.finish(1000,controller.signal);
+    if (!alreadyAborted) controller.abort();
+    await assert.rejects(finished, (error: any) => error.stage === 'shutdown' && error.code === 'cancelled');
+    input.end();
+  }
+});
+test('shutdown deadline rejects a stream that does not close', async () => {
+  const {router,input} = setup();
+  await assert.rejects(router.finish(10), (error: any) => error.stage === 'shutdown' && error.code === 'timeout');
+  input.end();
+});

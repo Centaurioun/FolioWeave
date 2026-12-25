@@ -13,6 +13,10 @@ function mock(stage = '', fault = '', stuck = false) {
     const rl = require('node:readline').createInterface({input:process.stdin});
     const secret = 'CANARY_SECRET_/Users/private/token';
     rl.on('close', () => {
+      if (process.env.FAULT === 'slow-shutdown' || process.env.FAULT === 'abort-shutdown') {
+        if (process.env.FAULT === 'abort-shutdown') process.stderr.write('SHUTDOWN_READY');
+        setTimeout(() => {}, 500);
+      }
       if (process.env.FAULT === 'exit-nonzero') process.exitCode = 7;
       if (process.env.FAULT === 'exit-signal') process.kill(process.pid,'SIGTERM');
     });
@@ -101,3 +105,23 @@ for (const [fault, code] of [
     assert.equal(receipt.cleanup,'closed');
   });
 }
+test('global deadline covers shutdown and cleanup still observes the child', async () => {
+  const receipt = createProbeReceipt();
+  await assert.rejects(runOwnedProbeProtocol(mock('','slow-shutdown'),
+    {...options,timeoutMs:350,stageTimeoutMs:300},receipt), (error: unknown) =>
+      error instanceof ProbeFailure && error.stage === 'shutdown' && error.code === 'timeout');
+  assert.equal(receipt.lastCompletedStage,'denial');
+  assert.equal(receipt.cleanup,'closed');
+});
+test('abort during shutdown preserves cancellation through cleanup', async () => {
+  const child = mock('','abort-shutdown');
+  const controller = new AbortController();
+  child.stderr.on('data', data => {
+    if (String(data).includes('SHUTDOWN_READY')) controller.abort();
+  });
+  const receipt = createProbeReceipt();
+  await assert.rejects(runOwnedProbeProtocol(child,{...options,signal:controller.signal},receipt),
+    (error: unknown) => error instanceof ProbeFailure && error.stage === 'shutdown' && error.code === 'cancelled');
+  assert.equal(receipt.lastCompletedStage,'denial');
+  assert.equal(receipt.cleanup,'closed');
+});

@@ -162,14 +162,28 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
     } catch (error) { return Promise.reject(error); }
   }
   /** Keep reading until EOF, including frames delivered after the last response. */
-  function finish(timeoutMs: number): Promise<void> {
+  function finish(timeoutMs: number, signal?: AbortSignal): Promise<void> {
     try { assertHealthy(); } catch (error) { return Promise.reject(error); }
     if (pending || ended || closing) return Promise.reject(fail('invalid_frame'));
     stage = 'shutdown'; closing = true;
+    if (signal?.aborted) return Promise.reject(fail('cancelled'));
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs > 60_000) return Promise.reject(fail('invalid_frame'));
+    if (timeoutMs <= 0) return Promise.reject(fail('timeout'));
+    const deadline = performance.now() + timeoutMs;
     return new Promise((resolve,reject) => {
-      const timer = setTimeout(() => fail('not_quiescent'),timeoutMs);
-      finishResolve = () => { clearTimeout(timer); resolve(); };
-      finishReject = error => { clearTimeout(timer); reject(error); };
+      const timer = setTimeout(() => fail('timeout'),timeoutMs);
+      const abort = () => fail('cancelled');
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort',abort);
+        finishResolve = undefined; finishReject = undefined;
+      };
+      finishResolve = () => {
+        if (performance.now() >= deadline) { fail('timeout'); return; }
+        cleanup(); resolve();
+      };
+      finishReject = error => { cleanup(); reject(error); };
+      signal?.addEventListener('abort',abort,{once:true});
     });
   }
   return {request, assertHealthy, finish,
