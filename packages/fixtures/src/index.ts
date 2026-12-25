@@ -1,10 +1,6 @@
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
-import {
-  DesignProfile,
-  LayoutArchetype,
-  SCHEMA_VERSION,
-} from '../../contracts/src/index.ts';
+import { SCHEMA_VERSION, type DesignProfile, type LayoutArchetype } from '../../contracts/src/common.ts';
 import {
   buildDocxContentLedger,
   type DocxContentLedger,

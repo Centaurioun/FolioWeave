@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import * as contracts from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
+import type { NativeFieldValue, NativeInspectionEnvelope, NativeTarget } from '../packages/contracts/src/native-authority.ts';
+import * as nativeAuthority from '../packages/contracts/src/native-authority.ts';
 import { discoverMockCapabilities, inspectMockReadOnly } from '../packages/native-bridge/src/mock-readonly.ts';
 
+const contracts = { SCHEMA_VERSION, ...nativeAuthority };
+
 const hash = (value: string) => value.repeat(64);
-const measured = <T extends contracts.NativeFieldValue['value']>(value: T): contracts.NativeFieldValue => ({ status: 'measured', value });
+const measured = <T extends NativeFieldValue['value']>(value: T): NativeFieldValue => ({ status: 'measured', value });
 const bounds = { x: 0, y: 0, width: 612, height: 792 };
 
-function fixture(): contracts.NativeInspectionEnvelope {
-  const target: contracts.NativeTarget = {
+function fixture(): NativeInspectionEnvelope {
+  const target: NativeTarget = {
     schemaVersion: contracts.SCHEMA_VERSION, projectId: 'project-synthetic',
     sourceArtifactId: 'source-synthetic', sourceSha256: hash('a'),
     derivativeArtifactId: 'derivative-synthetic', derivativeSha256: hash('b'),
@@ -26,14 +30,14 @@ function fixture(): contracts.NativeInspectionEnvelope {
     { fieldId: 'story.context', status: 'measured' as const, recordId: 'story-1' },
     { fieldId: 'style.name', status: 'measured' as const, recordId: 'style-1' },
     { fieldId: 'style.basedOn', status: 'unknown' as const, reason: 'No parent style in fixture', recordId: 'style-1' },
-  ]) as contracts.NativeInspectionEnvelope['fieldAvailability'];
+  ]) as NativeInspectionEnvelope['fieldAvailability'];
   return {
     schemaVersion: contracts.SCHEMA_VERSION, target,
     request: { ...target, mode: 'inspect', capabilities: ['inspect-geometry', 'inspect-stories', 'inspect-styles'] },
     provenance: { kind: 'mock', host: { status: 'not-measured' }, version: { status: 'not-measured' }, capabilities: ['inspect-geometry', 'inspect-stories', 'inspect-styles'] },
     coordinates: { units: measured('pt'), origin: measured('top-left'), referenceFrame: measured('document'), xAxisDirection: measured('right'), yAxisDirection: measured('down'), transform: measured([1, 0, 0, 1, 0, 0]) },
     inspectionCompleteness: 'complete', unresolvedReferences: [],
-    collections: Object.fromEntries(['spreads', 'pages', 'objects', 'frames', 'stories', 'styles'].map((name) => [name, { observedCount: 1, totalCount: 1, completeness: 'complete' }])) as contracts.NativeInspectionEnvelope['collections'],
+    collections: Object.fromEntries(['spreads', 'pages', 'objects', 'frames', 'stories', 'styles'].map((name) => [name, { observedCount: 1, totalCount: 1, completeness: 'complete' }])) as NativeInspectionEnvelope['collections'],
     spreads: [{ id: 'spread-1', type: 'document-spread', pageCount: 1, bounds: measured(bounds), pageIds: ['page-1'] }],
     pages: [{ id: 'page-1', spreadId: 'spread-1', index: 0, type: 'document-page', bounds: measured(bounds) }],
     objects: [{ id: 'object-1', spreadId: 'spread-1', pageIds: measured(['page-1']), kind: 'text-frame', rawBounds: measured(bounds), transform: measured([1, 0, 0, 1, 0, 0]), geometryInterpretation: 'raw-object-space', visible: measured(true), hidden: measured(false), masterContext: { status: 'unknown' }, groupIds: measured([]) }],

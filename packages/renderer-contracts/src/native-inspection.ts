@@ -1,14 +1,14 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { SCHEMA_VERSION } from '../../contracts/src/common.ts';
 import {
   NativeInspectionEnvelopeSchema,
   NativeInspectionErrorSchema,
   NativeInspectionRequestSchema,
   NativeInspectionLimitsSchema,
-  SCHEMA_VERSION,
   type NativeInspectionEnvelope,
   type NativeInspectionError,
-} from '../../contracts/src/index.ts';
+} from '../../contracts/src/native-authority.ts';
 import { inspectMockReadOnly } from '../../native-bridge/src/mock-readonly.ts';
 
 export const NATIVE_INSPECTION_CAPABILITIES = Object.freeze([

@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  type EditOperation,
-  SCHEMA_VERSION,
-  type SemanticDocumentContext,
-  type StructuredArticle,
-  type VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
+import type { StructuredArticle } from '../packages/contracts/src/docx.ts';
+import type { VersionedIssuePlan } from '../packages/contracts/src/issue-plan.ts';
+import type { EditOperation, SemanticDocumentContext } from '../packages/contracts/src/native-authority.ts';
 import {
   OfflineHeuristicPageFitAdapter,
   recommendArchetypes,

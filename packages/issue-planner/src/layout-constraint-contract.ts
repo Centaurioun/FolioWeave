@@ -1,11 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import {
-  IssueSectionConstraintSchema,
-  LockedArticleConstraintSchema,
-  OfflinePageFitEvidenceClassificationSchema,
-  SCHEMA_VERSION,
-} from '../../contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../../contracts/src/common.ts';
+import { IssueSectionConstraintSchema, LockedArticleConstraintSchema, OfflinePageFitEvidenceClassificationSchema } from '../../contracts/src/issue-plan.ts';
 
 export const WritingDirectionSchema = z.enum(['ltr', 'rtl', 'auto', 'mixed']);
 export type WritingDirection = z.infer<typeof WritingDirectionSchema>;

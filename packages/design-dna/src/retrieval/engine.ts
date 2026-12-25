@@ -1,13 +1,13 @@
 import {
-  ArchetypeRetrievalRequest,
   ArchetypeRetrievalRequestSchema,
-  ArchetypeRetrievalResult,
   ArchetypeRetrievalResultSchema,
-  ArchetypeLibrary,
-  NoMatchDiagnosticReason,
-  ScoredCandidateArchetype,
-  ProvenanceRichLayoutArchetype,
-} from '../../../contracts/src/index.ts';
+  type ArchetypeRetrievalRequest,
+  type ArchetypeRetrievalResult,
+  type ArchetypeLibrary,
+  type NoMatchDiagnosticReason,
+  type ScoredCandidateArchetype,
+  type ProvenanceRichLayoutArchetype,
+} from '../../../contracts/src/design-dna.ts';
 import { ArchetypeLibraryStore } from '../archetypes/library.ts';
 import { assertNoCrossEraContamination, filterByDesignEraStrict } from '../eras/barrier.ts';
 import { evaluateHardConstraints } from './filters.ts';

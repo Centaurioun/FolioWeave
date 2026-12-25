@@ -8,40 +8,40 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
+import { ProjectRecordSchema, SCHEMA_VERSION, UploadedFileRecordSchema } from '../packages/contracts/src/common.ts';
 import {
-  ArchetypeLibrarySchema,
-  ArchetypeRetrievalRequestSchema,
-  ArchetypeRetrievalResultSchema,
   canonicalizeIssueCompositionProposal,
-  DesignEraSchema,
   digestIssueCompositionProposal,
-  EditOperationSchema,
-  IdmlInddLineageRecordSchema,
-  IdmlInspectionReportSchema,
-  isAllowedNativeJobTransition,
   isIssueCompositionRecordComplete,
   IssueCompositionRecordV2Schema,
   IssueCompositionRequestSchema,
   IssueCompositionRoleStyleMappingSchema,
+} from '../packages/contracts/src/composition.ts';
+import {
+  ArchetypeLibrarySchema,
+  ArchetypeRetrievalRequestSchema,
+  ArchetypeRetrievalResultSchema,
+  DesignEraSchema,
   LayoutProvenanceSchema,
+  ProvenanceRichLayoutArchetypeSchema,
+  StyleDriftReportSchema,
+} from '../packages/contracts/src/design-dna.ts';
+import { StructuredArticleSchema } from '../packages/contracts/src/docx.ts';
+import { IdmlInspectionReportSchema, StoryFlowAnalysisSchema } from '../packages/contracts/src/idml.ts';
+import { VersionedIssuePlanSchema, type VersionedIssuePlan } from '../packages/contracts/src/issue-plan.ts';
+import {
+  EditOperationSchema,
+  IdmlInddLineageRecordSchema,
+  isAllowedNativeJobTransition,
   NativeArtifactMetadataSchema,
   NativeInspectionLimitsSchema,
   NativeJobRecordSchema,
-  ProjectRecordSchema,
-  ProvenanceRichLayoutArchetypeSchema,
   safeParseNativeInspectionEnvelope,
-  SCHEMA_VERSION,
-  StoryFlowAnalysisSchema,
-  StructuredArticleSchema,
-  StyleDriftReportSchema,
-  UploadedFileRecordSchema,
   validateStoryTarget,
-  VersionedIssuePlanSchema,
   type NativeArtifactMetadata,
   type NativeInspectionRequest,
   type SemanticDocumentContext,
-  type VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
+} from '../packages/contracts/src/native-authority.ts';
 import {
   buildArticleEditorialLedger,
   compileDocxFidelity,

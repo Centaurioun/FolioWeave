@@ -2,15 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
+import { IssueCompositionRoleStyleMappingSchema } from '../packages/contracts/src/composition.ts';
 import {
   ArchetypeLibrarySchema,
   DesignEraSchema,
-  IssueCompositionRoleStyleMappingSchema,
   LayoutProvenanceSchema,
-  ProvenanceRichLayoutArchetype,
-  SCHEMA_VERSION,
-  SynthesizedDesignRule,
-} from '../packages/contracts/src/index.ts';
+  type ProvenanceRichLayoutArchetype,
+  type SynthesizedDesignRule,
+} from '../packages/contracts/src/design-dna.ts';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import {
@@ -19,7 +19,7 @@ import {
 } from '../packages/issue-planner/src/design-dna-adapter.ts';
 import {
   ArchetypeLibraryStore,
-  DesignDnaCorpusEntry,
+  type DesignDnaCorpusEntry,
   DesignDnaCorpusEntrySchema,
   admitDesignDnaCorpusManifest,
   admitDesignDnaCorpusSource,

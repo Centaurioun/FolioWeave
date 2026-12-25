@@ -12,14 +12,11 @@ import {
   Server,
   ShieldAlert,
 } from 'lucide-react';
-import {
-  DesignProfile,
-  IdmlInspectionReport,
-  StructuredArticle,
-  UploadedFileRecord,
-  VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
-import { HealthResponse } from '../lib/api.ts';
+import type { DesignProfile, UploadedFileRecord } from '../../packages/contracts/src/common.ts';
+import type { StructuredArticle } from '../../packages/contracts/src/docx.ts';
+import type { IdmlInspectionReport } from '../../packages/contracts/src/idml.ts';
+import type { VersionedIssuePlan } from '../../packages/contracts/src/issue-plan.ts';
+import { type HealthResponse } from '../lib/api.ts';
 import { recommendArchetypes } from '../../packages/issue-planner/src/index.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
 

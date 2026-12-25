@@ -10,7 +10,7 @@ import { deriveArchetypeFromSpread } from './archetypes/derivation.ts';
 import { toOfflinePlanningArchetype } from './planning-compat.ts';
 import { synthesizeDesignRules } from './archetypes/rules.ts';
 import type { ExtractedPublicationFeatures } from './extractor/types.ts';
-import { LayoutProvenanceSchema } from '../../contracts/src/index.ts';
+import { LayoutProvenanceSchema } from '../../contracts/src/design-dna.ts';
 
 const baseSpread = {
   spreadId: 'spread-1', filePath: 'Spreads/Spread_1.xml', spreadType: 'document-spread' as const,

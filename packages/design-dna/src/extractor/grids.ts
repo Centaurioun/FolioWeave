@@ -1,5 +1,5 @@
-import { IdmlTextFrameRecord, IdmlStyleRecord } from '../../../contracts/src/index.ts';
-import { ExtractedGridStructure, ExtractedPageGeometry } from './types.ts';
+import type { IdmlTextFrameRecord, IdmlStyleRecord } from '../../../contracts/src/idml.ts';
+import { type ExtractedGridStructure, type ExtractedPageGeometry } from './types.ts';
 import { resolveFramePage, usableFrameBounds } from './geometry-evidence.ts';
 
 export function extractGridStructure(textFrames: IdmlTextFrameRecord[], styles: IdmlStyleRecord[], pages: ExtractedPageGeometry[]): ExtractedGridStructure {

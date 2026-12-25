@@ -7,10 +7,8 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
-import {
-  AIArticleProposal,
-  StructuredArticle,
-} from '../../packages/contracts/src/index.ts';
+import type { AIArticleProposal } from '../../packages/contracts/src/common.ts';
+import type { StructuredArticle } from '../../packages/contracts/src/docx.ts';
 
 interface ManuscriptLibraryViewProps {
   articles: StructuredArticle[];

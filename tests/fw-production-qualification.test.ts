@@ -13,14 +13,12 @@ import {
   buildAdmissionBindingDigestPayload,
   buildAdmissionRequestDigestPayload,
   buildResolvedTargetProjection,
-  DesignEraSchema,
-  SCHEMA_VERSION,
-  type DesignEra,
-  type EditOperation,
-  type IdmlInspectionReport,
-  type SemanticDocumentContext,
-  type VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
+} from '../packages/contracts/src/approval.ts';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
+import { DesignEraSchema, type DesignEra } from '../packages/contracts/src/design-dna.ts';
+import type { IdmlInspectionReport } from '../packages/contracts/src/idml.ts';
+import type { VersionedIssuePlan } from '../packages/contracts/src/issue-plan.ts';
+import type { EditOperation, SemanticDocumentContext } from '../packages/contracts/src/native-authority.ts';
 import {
   buildGeometryToleranceManifest,
   calculateStyleDrift,

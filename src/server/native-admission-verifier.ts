@@ -9,7 +9,7 @@ import {
   buildAdmissionBindingDigestPayload,
   buildAdmissionRequestDigestPayload,
   canonicalizeUtf8NfcJson,
-} from '../../packages/contracts/src/index.ts';
+} from '../../packages/contracts/src/approval.ts';
 import type {
   AdmissionClaimBinding,
   AdmissionClaimVerificationContext,

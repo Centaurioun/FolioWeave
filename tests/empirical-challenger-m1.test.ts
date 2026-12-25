@@ -1,13 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  SCHEMA_VERSION,
-  type StructuredArticle,
-  type ContentSegment,
-  StructuredArticleSchema,
-  ArticleClassificationReportSchema,
-  ManuscriptMetricsSchema,
-} from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
+import { StructuredArticleSchema, type StructuredArticle, type ContentSegment } from '../packages/contracts/src/docx.ts';
+import { ArticleClassificationReportSchema, ManuscriptMetricsSchema } from '../packages/contracts/src/issue-plan.ts';
 import {
   classifyArticleStructure,
 } from '../packages/issue-planner/src/article-classification.ts';

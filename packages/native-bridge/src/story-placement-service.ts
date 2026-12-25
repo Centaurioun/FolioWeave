@@ -1,10 +1,6 @@
 import { createHash } from 'node:crypto';
-import {
-  SCHEMA_VERSION,
-  validateStoryTarget,
-  type EditOperation,
-  type SemanticDocumentContext,
-} from '../../contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../../contracts/src/common.ts';
+import { validateStoryTarget, type EditOperation, type SemanticDocumentContext } from '../../contracts/src/native-authority.ts';
 import {
   buildDocxContentLedger,
   parseDocxBuffer,

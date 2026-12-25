@@ -1,30 +1,32 @@
+import { SCHEMA_VERSION } from '../../contracts/src/common.ts';
+import { canonicalizeIssueCompositionProposal, digestIssueCompositionProposal } from '../../contracts/src/composition.ts';
+import { StructuredArticleSchema, type StructuredArticle } from '../../contracts/src/docx.ts';
+import { IdmlInspectionReportSchema, type IdmlInspectionReport } from '../../contracts/src/idml.ts';
 import {
-  canonicalizeIssueCompositionProposal,
-  digestIssueCompositionProposal,
-  IdmlInspectionReportSchema,
   IssueSectionConstraintSchema,
   LockedArticleConstraintSchema,
   StoryContinuationAlternativeSchema,
   StoryContinuationPlanningResultSchema,
-  SCHEMA_VERSION,
-  StructuredArticleSchema,
   VersionedIssuePlanSchema,
   WholeIssuePlanningResultSchema,
   type HeuristicOversetRisk,
-  type IdmlInspectionReport,
   type IssueSectionConstraint,
   type LockedArticleConstraint,
-  type StructuredArticle,
   type StoryContinuationAlternative,
   type StoryContinuationDiagnostic,
   type StoryContinuationPlanningResult,
   type VersionedIssuePlan,
   type WholeIssuePlanningResult,
-} from '../../contracts/src/index.ts';
+} from '../../contracts/src/issue-plan.ts';
 import { validateAndOptimizeIssueBudget } from '../../issue-planner/src/budget-optimizer.ts';
 import { analyzeStoryFlows } from './graph.ts';
 
-export type { StoryContinuationAlternative, StoryContinuationDiagnostic, StoryContinuationPlanningResult, StoryFlowFitEvidence } from '../../contracts/src/index.ts';
+export type {
+  StoryContinuationAlternative,
+  StoryContinuationDiagnostic,
+  StoryContinuationPlanningResult,
+  StoryFlowFitEvidence,
+} from '../../contracts/src/issue-plan.ts';
 export type StoryContinuationDiagnosticCode = StoryContinuationDiagnostic['code'];
 
 export interface StoryContinuationPlanningInput {

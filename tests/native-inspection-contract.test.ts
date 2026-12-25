@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import * as contracts from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
+import * as nativeAuthority from '../packages/contracts/src/native-authority.ts';
+
+const contracts = { SCHEMA_VERSION, ...nativeAuthority };
 
 const hash = (c: string) => c.repeat(64);
 const measured = (value: unknown) => ({ status: 'measured', value });

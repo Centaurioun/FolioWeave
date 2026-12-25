@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { digestIssueCompositionProposal, SCHEMA_VERSION, VersionedIssuePlanSchema } from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
+import { digestIssueCompositionProposal } from '../packages/contracts/src/composition.ts';
+import { VersionedIssuePlanSchema } from '../packages/contracts/src/issue-plan.ts';
 
 function makePlan(sectionConstraints?: unknown, sectionIds: Array<string | undefined> = ['section-features', 'section-features']) {
   const articles = sectionIds.map((sectionId, index) => ({

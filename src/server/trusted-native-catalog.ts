@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
-import { NativeArtifactMetadataSchema, ProjectRecordSchema, UploadedFileRecordSchema, VersionedIssuePlanSchema,
-  type NativeArtifactMetadata, type NativeJobRecord, type ProjectRecord, type UploadedFileRecord, type VersionedIssuePlan } from '../../packages/contracts/src/index.ts';
+import {
+  ProjectRecordSchema,
+  UploadedFileRecordSchema,
+  type ProjectRecord,
+  type UploadedFileRecord,
+} from '../../packages/contracts/src/common.ts';
+import { VersionedIssuePlanSchema, type VersionedIssuePlan } from '../../packages/contracts/src/issue-plan.ts';
+import { NativeArtifactMetadataSchema, type NativeArtifactMetadata, type NativeJobRecord } from '../../packages/contracts/src/native-authority.ts';
 
 const MAX_SOURCE_BYTES = 64 * 1024 * 1024;
 const HASH = (value: Buffer | string) => createHash('sha256').update(value).digest('hex');

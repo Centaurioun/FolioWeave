@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { digestIssueCompositionProposal, SCHEMA_VERSION, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
+import { digestIssueCompositionProposal } from '../packages/contracts/src/composition.ts';
+import type { VersionedIssuePlan } from '../packages/contracts/src/issue-plan.ts';
 import { applyIssuePlanUpdate, type IssuePlanValidationContext } from '../packages/issue-planner/src/index.ts';
 
 const context: IssuePlanValidationContext = {

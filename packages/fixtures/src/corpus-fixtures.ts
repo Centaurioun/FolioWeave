@@ -2,23 +2,20 @@ import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import { z } from 'zod';
 import {
-  EditOperation,
   EditorialContentRoleSchema,
-  IdmlInspectionReport,
   ProjectRecordSchema,
   SCHEMA_VERSION,
-  SemanticDocumentContext,
-  StructuredArticle,
-  UploadedFileRecord,
   UploadedFileRecordSchema,
-  validateStoryTarget,
-  VersionedIssuePlan,
-  VersionedIssuePlanSchema,
-} from '../../contracts/src/index.ts';
+  type UploadedFileRecord,
+} from '../../contracts/src/common.ts';
+import type { StructuredArticle } from '../../contracts/src/docx.ts';
+import type { IdmlInspectionReport } from '../../contracts/src/idml.ts';
+import { VersionedIssuePlanSchema, type VersionedIssuePlan } from '../../contracts/src/issue-plan.ts';
+import { validateStoryTarget, type EditOperation, type SemanticDocumentContext } from '../../contracts/src/native-authority.ts';
 import { inspectIdmlBuffer } from '../../idml-core/src/index.ts';
 import {
   compileDocxFidelity,
-  DocxFidelityCompilationResult,
+  type DocxFidelityCompilationResult,
   parseDocxBuffer,
 } from '../../docx-core/src/index.ts';
 import {
@@ -28,14 +25,14 @@ import {
 import {
   evaluateSyntheticPilotObservation,
   PILOT_READ_ONLY_CAPABILITIES,
-  PilotHostObservation,
-  PilotProbeRequest,
+  type PilotHostObservation,
+  type PilotProbeRequest,
   PilotProbeRequestSchema,
-  PilotTrustedContext,
+  type PilotTrustedContext,
 } from '../../native-bridge/src/pilot-protocol.ts';
 import {
   buildIssueProductionOutput,
-  IssueProductionOutput,
+  type IssueProductionOutput,
 } from '../../../src/server/production-output.ts';
 
 /**

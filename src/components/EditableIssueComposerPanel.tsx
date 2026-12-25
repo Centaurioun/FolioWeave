@@ -1,17 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, FileText, Layers, Loader2, ShieldCheck } from 'lucide-react';
-import {
-  ContentSegment,
-  digestIssueCompositionProposal,
-  IdmlStoryRecord,
-  IdmlStyleRecord,
-  IssueCompositionRequest,
-  IssueCompositionRequestSchema,
-  SCHEMA_VERSION,
-  StructuredArticle,
-  UploadedFileRecord,
-  VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION, type UploadedFileRecord } from '../../packages/contracts/src/common.ts';
+import { digestIssueCompositionProposal, IssueCompositionRequestSchema, type IssueCompositionRequest } from '../../packages/contracts/src/composition.ts';
+import type { ContentSegment, StructuredArticle } from '../../packages/contracts/src/docx.ts';
+import type { IdmlStoryRecord, IdmlStyleRecord } from '../../packages/contracts/src/idml.ts';
+import type { VersionedIssuePlan } from '../../packages/contracts/src/issue-plan.ts';
 
 export interface ComposerMapping {
   articleId: string;

@@ -8,11 +8,8 @@ import JSZip from 'jszip';
 import type { Express } from 'express';
 import test from 'node:test';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer, buildTurkishMultiPageSyntheticPair } from '../packages/fixtures/src/index.ts';
-import {
-  digestIssueCompositionProposal,
-  IssueCompositionRecordV2Schema,
-  SCHEMA_VERSION,
-} from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
+import { digestIssueCompositionProposal, IssueCompositionRecordV2Schema } from '../packages/contracts/src/composition.ts';
 import { analyzeStoryFlows, solveOverflowLayout, type EditorialFlowBlock } from '../packages/story-flow/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/multi-frame.ts';

@@ -50,7 +50,7 @@ test('legacy stored inspection reports parse unchanged without additive geometry
       pages: pages.map(({ rawBounds, worldBounds, coordinateFrame, ...page }) => page),
     })),
   };
-  const { IdmlInspectionReportSchema } = await import('../packages/contracts/src/index.ts');
+  const { IdmlInspectionReportSchema } = await import('../packages/contracts/src/idml.ts');
   assert.equal(IdmlInspectionReportSchema.safeParse(legacyShape).success, true);
 });
 

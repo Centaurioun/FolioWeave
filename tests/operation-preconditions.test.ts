@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
 import {
-  EditOperation,
-  SCHEMA_VERSION,
-  SemanticDocumentContext,
   validatePreserveConstraints,
   validateStoryTarget,
-} from '../packages/contracts/src/index.ts';
+  type EditOperation,
+  type SemanticDocumentContext,
+} from '../packages/contracts/src/native-authority.ts';
 
 const framePath = 'frame:f1.parentStoryId';
 const snapshot = new Map<string, string | number | boolean | null>([

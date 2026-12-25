@@ -4,10 +4,8 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeF
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import {
-  canonicalizeUtf8NfcJson,
-  type SemanticDocumentContext,
-} from '../packages/contracts/src/index.ts';
+import { canonicalizeUtf8NfcJson } from '../packages/contracts/src/approval.ts';
+import type { SemanticDocumentContext } from '../packages/contracts/src/native-authority.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import {
   ensureSafePublishingDirectory,

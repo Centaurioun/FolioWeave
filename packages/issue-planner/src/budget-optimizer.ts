@@ -1,20 +1,20 @@
+import { SCHEMA_VERSION } from '../../contracts/src/common.ts';
+import type { IdmlInspectionReport } from '../../contracts/src/idml.ts';
 import {
+  BudgetValidationAndOptimizationReportSchema,
   type AlternativeIssuePlanProposal,
   type BudgetValidationAndOptimizationReport,
-  BudgetValidationAndOptimizationReportSchema,
   type ConstraintDiagnostic,
   type ConstraintViolationCode,
   type EditorialSectionRole,
-  type IdmlInspectionReport,
   type IssuePlanArticleItem,
   type IssueSectionConstraint,
   type LockedArticleConstraint,
   type PlannedArticlePlacement,
   type PlannedSectionSummary,
-  SCHEMA_VERSION,
   type SectionStartPageParity,
   type VersionedIssuePlan,
-} from '../../contracts/src/index.ts';
+} from '../../contracts/src/issue-plan.ts';
 import type { DesignDnaProvider } from './design-dna-adapter.ts';
 import { UNASSIGNED_ARCHETYPE_ID } from './index.ts';
 import { assertOfflinePageFitHonesty } from './page-fit.ts';

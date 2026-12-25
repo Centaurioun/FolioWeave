@@ -1,18 +1,18 @@
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import { XMLParser } from 'fast-xml-parser';
+import { SCHEMA_VERSION } from '../../contracts/src/common.ts';
 import {
-  IdmlImageFrameRecord,
-  IdmlInspectionReport,
   IdmlInspectionReportSchema,
-  IdmlSpreadRecord,
-  IdmlStoryRecord,
-  IdmlStyleRecord,
-  IdmlTextFrameRecord,
-  IdmlValidationFinding,
-  SCHEMA_VERSION,
-  ZipManifestEntry,
-} from '../../contracts/src/index.ts';
+  type IdmlImageFrameRecord,
+  type IdmlInspectionReport,
+  type IdmlSpreadRecord,
+  type IdmlStoryRecord,
+  type IdmlStyleRecord,
+  type IdmlTextFrameRecord,
+  type IdmlValidationFinding,
+  type ZipManifestEntry,
+} from '../../contracts/src/idml.ts';
 import {
   boundsToPolygon,
   composeTransformResolutions,
@@ -1503,3 +1503,7 @@ export async function inspectIdmlBuffer(
 
   return IdmlInspectionReportSchema.parse(report);
 }
+
+export { composeIdmlStories } from './composer/index.ts';
+export { validateOverflowLayoutBinding } from './composer/multi-frame.ts';
+

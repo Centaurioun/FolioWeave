@@ -1,5 +1,5 @@
-import { IdmlImageFrameRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
-import { ExtractedPageGeometry } from './types.ts';
+import type { IdmlImageFrameRecord, IdmlTextFrameRecord } from '../../../contracts/src/idml.ts';
+import { type ExtractedPageGeometry } from './types.ts';
 
 type Frame = IdmlImageFrameRecord | IdmlTextFrameRecord;
 export type Bounds = { top:number; left:number; bottom:number; right:number };

@@ -18,11 +18,9 @@ import {
   useFolioWeaveWorkbench,
 } from '../src/hooks/useFolioWeaveWorkbench.ts';
 import type { WorkspaceSnapshot } from '../src/lib/api.ts';
-import type {
-  IdmlInspectionReport,
-  ProjectRecord,
-  VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
+import type { ProjectRecord } from '../packages/contracts/src/common.ts';
+import type { IdmlInspectionReport } from '../packages/contracts/src/idml.ts';
+import type { VersionedIssuePlan } from '../packages/contracts/src/issue-plan.ts';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 

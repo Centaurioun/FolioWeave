@@ -1,9 +1,6 @@
 import { z } from 'zod';
-import {
-  ArchetypeLibrary,
-  ArchetypeRetrievalRequestSchema,
-  SCHEMA_VERSION,
-} from '../../../contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../../../contracts/src/common.ts';
+import { ArchetypeRetrievalRequestSchema, type ArchetypeLibrary } from '../../../contracts/src/design-dna.ts';
 import { ArchetypeLibraryStore } from '../archetypes/library.ts';
 import {
   DETERMINISTIC_EXTRACTION_TIMESTAMP,

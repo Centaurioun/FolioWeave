@@ -1,10 +1,5 @@
-import {
-  type EditOperation,
-  type SemanticDocumentContext,
-  validateStoryTarget,
-  type VersionedIssuePlan,
-  VersionedIssuePlanSchema,
-} from '../../contracts/src/index.ts';
+import { VersionedIssuePlanSchema, type VersionedIssuePlan } from '../../contracts/src/issue-plan.ts';
+import { validateStoryTarget, type EditOperation, type SemanticDocumentContext } from '../../contracts/src/native-authority.ts';
 
 export interface SourceProseSnapshot {
   articleId: string;

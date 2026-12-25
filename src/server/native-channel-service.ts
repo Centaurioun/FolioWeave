@@ -10,7 +10,7 @@ import {
   type HostChannelTarget,
   type HostChannelTicket,
 } from '../../packages/native-bridge/src/host-channel-protocol.ts';
-import { NativeArtifactMetadataSchema, type NativeJobRecord } from '../../packages/contracts/src/index.ts';
+import { NativeArtifactMetadataSchema, type NativeJobRecord } from '../../packages/contracts/src/native-authority.ts';
 import { NativeChannelSessionManager } from './native-channel-session.ts';
 import { NativeJobStore } from './native-job-store.ts';
 import { LocalArtifactStore } from './artifact-store.ts';

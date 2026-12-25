@@ -3,25 +3,24 @@ import os from 'node:os';
 import path from 'node:path';
 import { constants as fsConstants, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, lstatSync, fstatSync, fsyncSync, chmodSync, existsSync, unlinkSync } from 'node:fs';
 import {
-  DesignProfile,
   DesignProfileSchema,
-  IdmlInspectionReport,
-  IdmlInspectionReportSchema,
-  IssueCompositionRecord,
+  ProjectRecordSchema,
+  SCHEMA_VERSION,
+  UploadedFileRecordSchema,
+  type DesignProfile,
+  type LayoutArchetype,
+  type ProjectRecord,
+  type UploadedFileRecord,
+} from '../../packages/contracts/src/common.ts';
+import {
   IssueCompositionRecordSchema,
   IssueCompositionRecordV2Schema,
   LegacyIssueCompositionRecordSchema,
-  LayoutArchetype,
-  ProjectRecord,
-  ProjectRecordSchema,
-  SCHEMA_VERSION,
-  StructuredArticle,
-  StructuredArticleSchema,
-  UploadedFileRecord,
-  UploadedFileRecordSchema,
-  VersionedIssuePlan,
-  VersionedIssuePlanSchema,
-} from '../../packages/contracts/src/index.ts';
+  type IssueCompositionRecord,
+} from '../../packages/contracts/src/composition.ts';
+import { StructuredArticleSchema, type StructuredArticle } from '../../packages/contracts/src/docx.ts';
+import { IdmlInspectionReportSchema, type IdmlInspectionReport } from '../../packages/contracts/src/idml.ts';
+import { VersionedIssuePlanSchema, type VersionedIssuePlan } from '../../packages/contracts/src/issue-plan.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../../packages/docx-core/src/index.ts';
 import { deriveArchetypesFromIdml, estimateHeuristicPageRange } from '../../packages/issue-planner/src/index.ts';

@@ -9,10 +9,8 @@ import {
   Search,
   Upload,
 } from 'lucide-react';
-import {
-  IdmlInspectionReport,
-  UploadedFileRecord,
-} from '../../packages/contracts/src/index.ts';
+import type { UploadedFileRecord } from '../../packages/contracts/src/common.ts';
+import type { IdmlInspectionReport } from '../../packages/contracts/src/idml.ts';
 import { buildIdmlSpreadPreview } from '../../packages/idml-core/src/structural-preview.ts';
 
 interface IdmlInspectorViewProps {

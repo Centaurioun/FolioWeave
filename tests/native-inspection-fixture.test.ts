@@ -2,10 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import test from 'node:test';
-import {
-  NativeInspectionEnvelopeSchema,
-  safeParseNativeInspectionEnvelope,
-} from '../packages/contracts/src/index.ts';
+import { NativeInspectionEnvelopeSchema, safeParseNativeInspectionEnvelope } from '../packages/contracts/src/native-authority.ts';
 
 const fixturePath = resolve('tests/fixtures/native-inspection-synthetic.json');
 

@@ -1,13 +1,13 @@
+import type { EditorialContentRole } from '../../contracts/src/common.ts';
 import {
+  DesignDnaRetrievalResultSchema,
   type DesignDnaDiagnosticReason,
   type DesignDnaLifecycleStatus,
   type DesignDnaRecommendation,
   type DesignDnaRetrievalResult,
-  DesignDnaRetrievalResultSchema,
-  type EditorialContentRole,
   type IssuePlanArticleItem,
   type ManuscriptMetrics,
-} from '../../contracts/src/index.ts';
+} from '../../contracts/src/issue-plan.ts';
 import { UNASSIGNED_ARCHETYPE_ID } from './index.ts';
 import { computeHeuristicPageRangeFromMetrics } from './page-fit.ts';
 

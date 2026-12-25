@@ -1,21 +1,20 @@
-import {
+import type {
   AIArticleProposal,
   DesignProfile,
-  EditOperation,
-  IdmlInspectionReport,
-  IssuePlanArticleItem,
-  IssueSectionConstraint,
-  IssueCompositionRecord,
-  IssueCompositionRecordV2,
-  IssueCompositionRequest,
   LayoutArchetype,
   ProjectRecord,
-  StoryContinuationPlanningResult,
-  StoryFlowAnalysis,
-  StructuredArticle,
   UploadedFileRecord,
+} from '../../packages/contracts/src/common.ts';
+import type { IssueCompositionRecord, IssueCompositionRecordV2, IssueCompositionRequest } from '../../packages/contracts/src/composition.ts';
+import type { StructuredArticle } from '../../packages/contracts/src/docx.ts';
+import type { IdmlInspectionReport, StoryFlowAnalysis } from '../../packages/contracts/src/idml.ts';
+import type {
+  IssuePlanArticleItem,
+  IssueSectionConstraint,
+  StoryContinuationPlanningResult,
   VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
+} from '../../packages/contracts/src/issue-plan.ts';
+import type { EditOperation } from '../../packages/contracts/src/native-authority.ts';
 
 export interface HealthResponse {
   status: string;

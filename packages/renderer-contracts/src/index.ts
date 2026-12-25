@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
-import {
+import type {
   RendererAdapter,
   RenderJobRequest,
   RenderStatus,
   RenderArtifact,
-} from '../../contracts/src/index.ts';
+} from '../../contracts/src/native-authority.ts';
 
 export * from './native-audit.ts';
 export * from './proof-attestation.ts';

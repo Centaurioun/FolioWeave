@@ -1,11 +1,11 @@
 import { z } from 'zod';
+import { SCHEMA_VERSION } from '../../../contracts/src/common.ts';
 import {
-  ArchetypeRetrievalResult,
   ArchetypeRetrievalResultSchema,
   LayoutProvenanceSchema,
-  SCHEMA_VERSION,
   ScoredCandidateArchetypeSchema,
-} from '../../../contracts/src/index.ts';
+  type ArchetypeRetrievalResult,
+} from '../../../contracts/src/design-dna.ts';
 import {
   DETERMINISTIC_EXTRACTION_TIMESTAMP,
   computeDesignDnaSha256,

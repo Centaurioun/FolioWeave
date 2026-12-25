@@ -1,10 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  NativeJobRecordSchema,
-  NativeJobStateSchema,
-  isAllowedNativeJobTransition,
-} from '../packages/contracts/src/index.ts';
+import { NativeJobRecordSchema, NativeJobStateSchema, isAllowedNativeJobTransition } from '../packages/contracts/src/native-authority.ts';
 
 const record = {
   schemaVersion: 1,

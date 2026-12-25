@@ -1,17 +1,15 @@
+import { SCHEMA_VERSION, type EditorialContentRole, type LayoutArchetype } from '../../contracts/src/common.ts';
+import type { StructuredArticle } from '../../contracts/src/docx.ts';
 import {
+  PageFitMeasurementRecordSchema,
   type ArticleClassificationReport,
   type DesignDnaRecommendation,
-  type EditorialContentRole,
   type HeuristicOversetRisk,
-  type LayoutArchetype,
   type ManuscriptMetrics,
   type OfflinePageFitEvidenceClassification,
   type PageFitMeasurementRecord,
-  PageFitMeasurementRecordSchema,
   type PageRangeEstimate,
-  SCHEMA_VERSION,
-  type StructuredArticle,
-} from '../../contracts/src/index.ts';
+} from '../../contracts/src/issue-plan.ts';
 import { classifyArticleStructure } from './article-classification.ts';
 import {
   solveOverflowLayout,

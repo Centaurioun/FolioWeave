@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
 import {
   IssueCompositionRequestSchema,
   IssueCompositionRecordSchema,
@@ -7,8 +8,7 @@ import {
   canonicalizeIssueCompositionProposal,
   digestIssueCompositionProposal,
   isIssueCompositionRecordComplete,
-  SCHEMA_VERSION,
-} from '../packages/contracts/src/index.ts';
+} from '../packages/contracts/src/composition.ts';
 
 const hash = (letter: string) => letter.repeat(64);
 const block = (sourceBlockId: string, orderIndex: number, role = 'body') => ({

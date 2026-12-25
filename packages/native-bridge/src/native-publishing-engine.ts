@@ -10,12 +10,10 @@ import {
   isValidNativeProducerAuthority,
   isValidNativeProducerAuthorityPair,
   canonicalizeUtf8NfcJson,
-  SCHEMA_VERSION,
-  validateStoryTarget,
-  type EditOperation,
-  type IdmlInspectionReport,
-  type SemanticDocumentContext,
-} from '../../contracts/src/index.ts';
+} from '../../contracts/src/approval.ts';
+import { SCHEMA_VERSION } from '../../contracts/src/common.ts';
+import type { IdmlInspectionReport } from '../../contracts/src/idml.ts';
+import { validateStoryTarget, type EditOperation, type SemanticDocumentContext } from '../../contracts/src/native-authority.ts';
 import {
   buildDocxContentLedger,
   type DocxContentLedger,

@@ -1,9 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import type {
-  IdmlInspectionReport,
-  IdmlTextFrameRecord,
-} from '../../contracts/src/index.ts';
+import type { IdmlInspectionReport, IdmlTextFrameRecord } from '../../contracts/src/idml.ts';
 import type { TypographyLockSpec } from '../../story-flow/src/index.ts';
 import type { AppleEventScriptRunner } from './appleevent-runner.ts';
 import { DocxPlacementError } from './story-placement-service.ts';

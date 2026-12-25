@@ -4,13 +4,9 @@ import crypto from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  SCHEMA_VERSION,
-  digestIssueCompositionProposal,
-  type IssueCompositionRequest,
-  type NativeArtifactMetadata,
-  type NativeJobRecord,
-} from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
+import { digestIssueCompositionProposal, type IssueCompositionRequest } from '../packages/contracts/src/composition.ts';
+import type { NativeArtifactMetadata, NativeJobRecord } from '../packages/contracts/src/native-authority.ts';
 import { IdempotencyConflictError, NativeJobStore } from '../src/server/native-job-store.ts';
 import { IssueCompositionService, type IssueCompositionServiceDependencies } from '../src/server/issue-composition-service.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';

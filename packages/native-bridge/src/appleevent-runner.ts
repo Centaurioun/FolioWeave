@@ -7,7 +7,8 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { types as nodeTypes } from 'node:util';
-import { SCHEMA_VERSION, type VersionedIssuePlan } from '../../contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../../contracts/src/common.ts';
+import type { VersionedIssuePlan } from '../../contracts/src/issue-plan.ts';
 import {
   A4NativeInspectionRequestSchema,
   safeParseA4NativeInspectionResponse,

@@ -1,12 +1,8 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import type {
-  AIArticleProposal,
-  EditOperation,
-  IssueCompositionRequest,
-  IssuePlanArticleItem,
-  ProjectRecord,
-  VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
+import type { AIArticleProposal, ProjectRecord } from '../../packages/contracts/src/common.ts';
+import type { IssueCompositionRequest } from '../../packages/contracts/src/composition.ts';
+import type { IssuePlanArticleItem, VersionedIssuePlan } from '../../packages/contracts/src/issue-plan.ts';
+import type { EditOperation } from '../../packages/contracts/src/native-authority.ts';
 import { api, type HealthResponse, type WorkspaceSnapshot } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
 

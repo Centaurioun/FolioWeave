@@ -6,8 +6,9 @@ import {
 } from '../../packages/idml-core/src/composer/multi-frame.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { analyzeStoryFlows, DEFAULT_TURKISH_TYPOGRAPHY_LOCK, solveOverflowLayout, type EditorialFlowBlock } from '../../packages/story-flow/src/index.ts';
-import { canonicalizeIssueCompositionProposal, type CompositionProfileRef, type IssueCompositionRequest } from '../../packages/contracts/src/index.ts';
-import type { StructuredArticle } from '../../packages/contracts/src/index.ts';
+import { canonicalizeIssueCompositionProposal, type IssueCompositionRequest } from '../../packages/contracts/src/composition.ts';
+import type { CompositionProfileRef } from '../../packages/contracts/src/issue-plan.ts';
+import type { StructuredArticle } from '../../packages/contracts/src/docx.ts';
 import JSZip from 'jszip';
 
 const sha256 = (value: Buffer | string) => crypto.createHash('sha256').update(value).digest('hex');

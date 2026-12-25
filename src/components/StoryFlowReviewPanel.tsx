@@ -1,6 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { IdmlInspectionReport, StructuredArticle, UploadedFileRecord, VersionedIssuePlan } from '../../packages/contracts/src/index.ts';
-import { api, StoryFlowAnalysisResponse, StoryFlowContinuationResponse } from '../lib/api.ts';
+import type { UploadedFileRecord } from '../../packages/contracts/src/common.ts';
+import type { StructuredArticle } from '../../packages/contracts/src/docx.ts';
+import type { IdmlInspectionReport } from '../../packages/contracts/src/idml.ts';
+import type { VersionedIssuePlan } from '../../packages/contracts/src/issue-plan.ts';
+import { api, type StoryFlowAnalysisResponse, type StoryFlowContinuationResponse } from '../lib/api.ts';
 
 interface StoryFlowReviewPanelProps {
   projectId: string;

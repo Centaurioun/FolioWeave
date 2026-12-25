@@ -1,23 +1,21 @@
+import { SCHEMA_VERSION, type EditorialContentRole, type LayoutArchetype } from '../../contracts/src/common.ts';
+import type { StructuredArticle } from '../../contracts/src/docx.ts';
+import type { IdmlInspectionReport } from '../../contracts/src/idml.ts';
 import {
+  WholeIssuePlanningResultSchema,
   type AlternativeIssuePlanProposal,
   type ArticleClassificationReport,
   type ConstraintDiagnostic,
   type DesignDnaDiagnosticReason,
   type DesignDnaRecommendation,
-  type EditorialContentRole,
   type EditorialSectionRole,
-  type IdmlInspectionReport,
   type IssuePlanArticleItem,
   type IssueSectionConstraint,
-  type LayoutArchetype,
   type LockedArticleConstraint,
   type PlannedArticlePlacement,
-  SCHEMA_VERSION,
-  type StructuredArticle,
   type VersionedIssuePlan,
   type WholeIssuePlanningResult,
-  WholeIssuePlanningResultSchema,
-} from '../../contracts/src/index.ts';
+} from '../../contracts/src/issue-plan.ts';
 import type { DocxContentLedger } from '../../docx-core/src/content-ledger.ts';
 import { classifyArticleStructure } from './article-classification.ts';
 import {

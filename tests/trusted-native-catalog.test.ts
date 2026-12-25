@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { SCHEMA_VERSION, type NativeArtifactMetadata, type NativeJobRecord, type ProjectRecord, type UploadedFileRecord, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION, type ProjectRecord, type UploadedFileRecord } from '../packages/contracts/src/common.ts';
+import type { VersionedIssuePlan } from '../packages/contracts/src/issue-plan.ts';
+import type { NativeArtifactMetadata, NativeJobRecord } from '../packages/contracts/src/native-authority.ts';
 import { TrustedNativeCatalog, type CatalogArtifactAccess, type CatalogJobAccess } from '../src/server/trusted-native-catalog.ts';
 
 const bytes = Buffer.from('synthetic IDML bytes');

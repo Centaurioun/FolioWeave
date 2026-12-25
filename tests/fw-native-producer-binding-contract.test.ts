@@ -11,7 +11,7 @@ import {
   isValidNativeProducerAuthority,
   isValidNativeProducerAuthorityPair,
   sha256Utf8NfcJson,
-} from '../packages/contracts/src/index.ts';
+} from '../packages/contracts/src/approval.ts';
 import { signNativePublishingApproval } from '../packages/native-bridge/src/native-publishing-engine.ts';
 
 const ARTIFACT_DIR = path.resolve(process.cwd(), 'docs/orchestration/runs/FW-H0-RUN-20261223-01/FW-1.1.2');

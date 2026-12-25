@@ -15,7 +15,7 @@ import {
   assertNoCrossEraContamination,
   rankArchetypesForContent,
   retrieveAndRankArchetypes,
-  ExtractedPublicationFeatures,
+  type ExtractedPublicationFeatures,
 } from '../packages/design-dna/src/index.ts';
 import {
   ProvenanceRichLayoutArchetypeSchema,
@@ -24,8 +24,8 @@ import {
   DesignEraSchema,
   StyleDriftReportSchema,
   ArchetypeRetrievalResultSchema,
-  ArchetypeRetrievalRequest,
-} from '../packages/contracts/src/index.ts';
+  type ArchetypeRetrievalRequest,
+} from '../packages/contracts/src/design-dna.ts';
 
 test('Design DNA: Feature Extraction across single pages, spreads, and margins (#15)', async () => {
   const buf = await buildSyntheticIdmlBuffer('minimal-valid');

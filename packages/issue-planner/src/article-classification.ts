@@ -1,17 +1,16 @@
-import {
-  SCHEMA_VERSION,
-  type ArticleClassificationEvidence,
-  type ArticleClassificationField,
-  type ArticleClassificationReport,
-  type ArticleClassificationStatus,
-  type ArticleImageClassification,
-  type ArticleRole,
-  type ArticleRoleAssignment,
-  type EditorialContentRole,
-  type EditorialSectionRole,
-  type ManuscriptMetrics,
-  type StructuredArticle,
-} from '../../contracts/src/index.ts';
+import { SCHEMA_VERSION, type EditorialContentRole } from '../../contracts/src/common.ts';
+import type { StructuredArticle } from '../../contracts/src/docx.ts';
+import type {
+  ArticleClassificationEvidence,
+  ArticleClassificationField,
+  ArticleClassificationReport,
+  ArticleClassificationStatus,
+  ArticleImageClassification,
+  ArticleRole,
+  ArticleRoleAssignment,
+  EditorialSectionRole,
+  ManuscriptMetrics,
+} from '../../contracts/src/issue-plan.ts';
 import type { ContentLedgerBlock, DocxContentLedger } from '../../docx-core/src/content-ledger.ts';
 
 const ROLE_STYLE_PATTERNS: Array<{ role: ArticleRole; pattern: RegExp }> = [

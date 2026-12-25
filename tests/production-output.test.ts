@@ -6,7 +6,8 @@ import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/
 import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { buildIssueProductionOutput } from '../src/server/production-output.ts';
-import { SCHEMA_VERSION, UploadedFileRecord, VersionedIssuePlan } from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION, type UploadedFileRecord } from '../packages/contracts/src/common.ts';
+import type { VersionedIssuePlan } from '../packages/contracts/src/issue-plan.ts';
 
 const digest = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
 

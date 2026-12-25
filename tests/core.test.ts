@@ -2,12 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
-import {
-  EditOperation,
-  SCHEMA_VERSION,
-  validateStoryTarget,
-  VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
+import type { VersionedIssuePlan } from '../packages/contracts/src/issue-plan.ts';
+import { validateStoryTarget, type EditOperation } from '../packages/contracts/src/native-authority.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import {

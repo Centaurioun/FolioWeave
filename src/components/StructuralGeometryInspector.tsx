@@ -1,5 +1,5 @@
 import React from 'react';
-import type { IdmlInspectionReport } from '../../packages/contracts/src/index.ts';
+import type { IdmlInspectionReport } from '../../packages/contracts/src/idml.ts';
 
 export type GeometryLayers = { text: boolean; image: boolean; identity: boolean; raw: boolean; resolved: boolean; ambiguous: boolean; pages: boolean; findings: boolean; master: boolean };
 export const DEFAULT_GEOMETRY_LAYERS: GeometryLayers = { text: true, image: true, identity: true, raw: true, resolved: true, ambiguous: true, pages: true, findings: true, master: true };

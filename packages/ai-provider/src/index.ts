@@ -1,11 +1,11 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
-  AIArticleProposal,
   AIArticleProposalSchema,
-  LayoutArchetype,
   SCHEMA_VERSION,
-  StructuredArticle,
-} from '../../contracts/src/index.ts';
+  type AIArticleProposal,
+  type LayoutArchetype,
+} from '../../contracts/src/common.ts';
+import type { StructuredArticle } from '../../contracts/src/docx.ts';
 
 const STRUCTURAL_SLOT_ALLOWLIST = new Set([
   'headline', 'subtitle', 'byline', 'heroImage', 'lead', 'heading', 'body',

@@ -4,7 +4,10 @@ import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { planWholeIssue } from '../packages/issue-planner/src/whole-issue-planner.ts';
 import { analyzeStoryFlows, planStoryContinuation } from '../packages/story-flow/src/index.ts';
-import { digestIssueCompositionProposal, SCHEMA_VERSION, type StructuredArticle, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
+import { digestIssueCompositionProposal } from '../packages/contracts/src/composition.ts';
+import type { StructuredArticle } from '../packages/contracts/src/docx.ts';
+import type { VersionedIssuePlan } from '../packages/contracts/src/issue-plan.ts';
 
 async function threadedReport() {
   return inspectIdmlBuffer(await buildSyntheticIdmlBuffer('threaded-story'), {

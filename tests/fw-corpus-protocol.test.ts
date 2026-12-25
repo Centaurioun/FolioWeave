@@ -2,18 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import JSZip from 'jszip';
-import {
-  EditOperation,
-  SCHEMA_VERSION,
-  SemanticDocumentContext,
-  UploadedFileRecordSchema,
-  validateStoryTarget,
-} from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION, UploadedFileRecordSchema } from '../packages/contracts/src/common.ts';
+import { validateStoryTarget, type EditOperation, type SemanticDocumentContext } from '../packages/contracts/src/native-authority.ts';
 import {
   assertXmlSafeNoEntities,
   inspectIdmlBuffer,
   inspectRawZipCentralDirectory,
-  ZipSecurityLimits,
+  type ZipSecurityLimits,
 } from '../packages/idml-core/src/index.ts';
 import {
   compileDocxFidelity,
@@ -22,9 +17,9 @@ import {
 import {
   evaluateSyntheticPilotObservation,
   PILOT_READ_ONLY_CAPABILITIES,
-  PilotHostObservation,
+  type PilotHostObservation,
   PilotProbeRequestSchema,
-  PilotTrustedContext,
+  type PilotTrustedContext,
 } from '../packages/native-bridge/src/pilot-protocol.ts';
 import {
   buildSyntheticGoldenIssueSuite,

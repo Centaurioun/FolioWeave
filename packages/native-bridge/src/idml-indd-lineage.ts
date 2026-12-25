@@ -6,7 +6,7 @@ import {
   IdmlInddLineageScopeSchema,
   type IdmlInddLineageRecord,
   type IdmlInddLineageScope,
-} from '../../contracts/src/index.ts';
+} from '../../contracts/src/native-authority.ts';
 
 export interface IdmlInddLineageValidationContext {
   readonly now: number;

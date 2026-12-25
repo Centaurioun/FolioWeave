@@ -1,14 +1,14 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
+import { SCHEMA_VERSION } from '../../packages/contracts/src/common.ts';
+import { digestIssueCompositionProposal } from '../../packages/contracts/src/composition.ts';
+import type { IdmlInspectionReport } from '../../packages/contracts/src/idml.ts';
 import {
-  digestIssueCompositionProposal,
-  SCHEMA_VERSION,
   StoryContinuationPlanningResultSchema,
-  type IdmlInspectionReport,
   type LockedArticleConstraint,
   type StoryContinuationPlanningResult,
   type VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
+} from '../../packages/contracts/src/issue-plan.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { planWholeIssue } from '../../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows, planStoryContinuation } from '../../packages/story-flow/src/index.ts';

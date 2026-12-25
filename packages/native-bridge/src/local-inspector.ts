@@ -1,13 +1,13 @@
 import { types as nodeTypes } from 'node:util';
+import { SCHEMA_VERSION } from '../../contracts/src/common.ts';
 import {
   NativeInspectionErrorSchema,
   NativeInspectionRequestSchema,
   safeParseNativeInspectionEnvelope,
-  SCHEMA_VERSION,
   type NativeInspectionError,
   type NativeInspectionRequest,
   type NativeTarget,
-} from '../../contracts/src/index.ts';
+} from '../../contracts/src/native-authority.ts';
 import { consumeTrustedResolvedNativeTarget, isTrustedResolvedNativeTarget, type ResolvedNativeTarget } from './target-resolver.ts';
 
 /**

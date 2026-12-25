@@ -5,7 +5,7 @@ import {
   type NativeInspectionExtension,
   type NativeInspectionExtensionRequest,
 } from './native-inspection.ts';
-import { SCHEMA_VERSION } from '../../contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../../contracts/src/common.ts';
 
 const MAX_REQUEST_BYTES = 16 * 1024;
 const MAX_RAW_RECORDS = 5_000;

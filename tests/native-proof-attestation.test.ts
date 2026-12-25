@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { NativeArtifactMetadataSchema } from '../packages/contracts/src/index.ts';
+import { NativeArtifactMetadataSchema } from '../packages/contracts/src/native-authority.ts';
 import { NATIVE_AUDIT_REQUIRED_CHECKS, NativeProofAttestationSchema, evaluateProofAttestation } from '../packages/renderer-contracts/src/index.ts';
 
 const sha = (char: string) => char.repeat(64);

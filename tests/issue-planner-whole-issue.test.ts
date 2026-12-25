@@ -1,8 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  WholeIssuePlanningResultSchema,
-} from '../packages/contracts/src/index.ts';
+import { WholeIssuePlanningResultSchema } from '../packages/contracts/src/issue-plan.ts';
 import {
   buildSyntheticTwentyArticleCorpus as buildTwentyArticleCorpus,
   LiveDesignDnaAdapter,

@@ -1,7 +1,4 @@
-import {
-  ProvenanceRichLayoutArchetype,
-  SynthesizedDesignRule,
-} from '../../../contracts/src/index.ts';
+import type { ProvenanceRichLayoutArchetype, SynthesizedDesignRule } from '../../../contracts/src/design-dna.ts';
 
 export type EraScopedCandidate =
   | ProvenanceRichLayoutArchetype

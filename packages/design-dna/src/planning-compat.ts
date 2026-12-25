@@ -1,14 +1,14 @@
 import { z } from 'zod';
+import { SCHEMA_VERSION } from '../../contracts/src/common.ts';
+import { IssueCompositionRoleStyleMappingSchema } from '../../contracts/src/composition.ts';
 import {
-  ArchetypeLibrary,
   ArchetypeRetrievalRequestSchema,
-  IssueCompositionRoleStyleMappingSchema,
-  ProvenanceRichLayoutArchetype,
   ProvenanceRichLayoutArchetypeSchema,
-  SCHEMA_VERSION,
-  SynthesizedDesignRule,
   SynthesizedDesignRuleSchema,
-} from '../../contracts/src/index.ts';
+  type ArchetypeLibrary,
+  type ProvenanceRichLayoutArchetype,
+  type SynthesizedDesignRule,
+} from '../../contracts/src/design-dna.ts';
 
 export type DesignDnaRoleStyleMapping = z.infer<typeof IssueCompositionRoleStyleMappingSchema>;
 import {
@@ -16,7 +16,7 @@ import {
   computeDesignDnaSha256,
 } from './canonical.ts';
 import {
-  DesignDnaCorpusTargetUsage,
+  type DesignDnaCorpusTargetUsage,
   assertAdmittedDesignDnaCorpusSource,
 } from './corpus/admission.ts';
 import { assertNoCrossEraContamination } from './eras/barrier.ts';

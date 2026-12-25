@@ -1,5 +1,11 @@
-import { SCHEMA_VERSION, EditorialContentRole, ProvenanceRichLayoutArchetype, ProvenanceRichLayoutArchetypeSchema, ArchetypeSlot, LayoutProvenance } from '../../../contracts/src/index.ts';
-import { ExtractedPublicationFeatures, ExtractedSpreadFeatures } from '../extractor/types.ts';
+import { SCHEMA_VERSION, type EditorialContentRole } from '../../../contracts/src/common.ts';
+import {
+  ProvenanceRichLayoutArchetypeSchema,
+  type ProvenanceRichLayoutArchetype,
+  type ArchetypeSlot,
+  type LayoutProvenance,
+} from '../../../contracts/src/design-dna.ts';
+import { type ExtractedPublicationFeatures, type ExtractedSpreadFeatures } from '../extractor/types.ts';
 import { DETERMINISTIC_EXTRACTION_TIMESTAMP } from '../canonical.ts';
 
 export function deriveLayoutArchetypes(features:ExtractedPublicationFeatures,eraId='era-default',options:{extractedAt?:string}={}):ProvenanceRichLayoutArchetype[]{

@@ -11,14 +11,10 @@ import {
   Trash2,
   Unlock,
 } from 'lucide-react';
-import {
-  IdmlInspectionReport,
-  IssuePlanArticleItem,
-  IssueSectionConstraint,
-  LayoutArchetype,
-  StructuredArticle,
-  VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
+import type { LayoutArchetype } from '../../packages/contracts/src/common.ts';
+import type { StructuredArticle } from '../../packages/contracts/src/docx.ts';
+import type { IdmlInspectionReport } from '../../packages/contracts/src/idml.ts';
+import type { IssuePlanArticleItem, IssueSectionConstraint, VersionedIssuePlan } from '../../packages/contracts/src/issue-plan.ts';
 import {
   estimateHeuristicPageRange,
   UNASSIGNED_ARCHETYPE_ID,

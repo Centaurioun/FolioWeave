@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { SCHEMA_VERSION } from '../../../contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../../../contracts/src/common.ts';
 import {
   DETERMINISTIC_EXTRACTION_TIMESTAMP,
   computeDesignDnaSha256,

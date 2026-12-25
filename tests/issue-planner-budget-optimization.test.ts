@@ -1,8 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  BudgetValidationAndOptimizationReportSchema,
-} from '../packages/contracts/src/index.ts';
+import { BudgetValidationAndOptimizationReportSchema } from '../packages/contracts/src/issue-plan.ts';
 import {
   buildSyntheticTwentyArticleCorpus as buildTwentyArticleCorpus,
   computePlacementSchedule,

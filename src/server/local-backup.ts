@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { ProjectRepository } from './repository.ts';
 import { LocalArtifactStore } from './artifact-store.ts';
 import { NativeJobStore } from './native-job-store.ts';
-import { NativeArtifactMetadataSchema, type NativeArtifactMetadata } from '../../packages/contracts/src/index.ts';
+import { NativeArtifactMetadataSchema, type NativeArtifactMetadata } from '../../packages/contracts/src/native-authority.ts';
 
 const BACKUP_MANIFEST = 'backup-manifest-v1.json';
 const WORKSPACE = 'workspace-v1.json';

@@ -4,13 +4,9 @@ import { mkdtemp, mkdir, rm, writeFile, link, symlink, realpath, readFile } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import {
-  NativeInspectionErrorSchema,
-  SCHEMA_VERSION,
-  type NativeArtifactMetadata,
-  type NativeInspectionRequest,
-  type VersionedIssuePlan,
-} from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
+import type { VersionedIssuePlan } from '../packages/contracts/src/issue-plan.ts';
+import { NativeInspectionErrorSchema, type NativeArtifactMetadata, type NativeInspectionRequest } from '../packages/contracts/src/native-authority.ts';
 import { inspectResolvedNativeTarget } from '../packages/native-bridge/src/local-inspector.ts';
 import { resolveNativeTarget, type TrustedTargetEvidence } from '../packages/native-bridge/src/target-resolver.ts';
 

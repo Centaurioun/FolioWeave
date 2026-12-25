@@ -1,14 +1,14 @@
 import { createHash } from 'node:crypto';
+import { SCHEMA_VERSION } from '../../contracts/src/common.ts';
 import {
   NativeInspectionErrorSchema,
   NativeInspectionRequestSchema,
-  SCHEMA_VERSION,
   safeParseNativeInspectionEnvelope,
   type NativeInspectionError,
   type NativeInspectionRequest,
   type NativeInspectionEnvelope,
   type NativeTarget,
-} from '../../contracts/src/index.ts';
+} from '../../contracts/src/native-authority.ts';
 
 const CAPABILITIES = Object.freeze(['inspect-read-only', 'inspect-geometry', 'inspect-stories', 'inspect-styles'] as const);
 const REQUEST_CAPABILITIES = new Set(['inspect-geometry', 'inspect-stories', 'inspect-styles']);

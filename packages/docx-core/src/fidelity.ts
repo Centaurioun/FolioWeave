@@ -1,4 +1,4 @@
-import type { StructuredArticle } from '../../contracts/src/index.ts';
+import type { StructuredArticle } from '../../contracts/src/docx.ts';
 
 /**
  * Evidence-limited accounting over the current StructuredArticle projection.

@@ -7,7 +7,7 @@ import {
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../index.ts';
-import type { IdmlInspectionReport } from '../../../contracts/src/index.ts';
+import type { IdmlInspectionReport } from '../../../contracts/src/idml.ts';
 import {
   OverflowLayoutResultSchema,
   computeOverflowFrameAssignmentsHash,

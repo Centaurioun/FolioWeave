@@ -1,18 +1,17 @@
 import crypto from 'node:crypto';
 import { XMLParser } from 'fast-xml-parser';
+import { SCHEMA_VERSION, type EditorialContentRole } from '../../contracts/src/common.ts';
 import {
-  ContentSegment,
-  ContentSegmentRole,
-  DocxTrackedRevision,
-  EditorialContentRole,
-  SCHEMA_VERSION,
-  StructuredArticle,
   StructuredArticleSchema,
-} from '../../contracts/src/index.ts';
+  type ContentSegment,
+  type ContentSegmentRole,
+  type DocxTrackedRevision,
+  type StructuredArticle,
+} from '../../contracts/src/docx.ts';
 import {
   assertXmlSafeNoEntities,
   loadAndValidateZipArchive,
-  ZipSecurityLimits,
+  type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 
 export { buildDocxContentLedger } from './content-ledger.ts';
@@ -1137,3 +1136,6 @@ export function buildArticleEditorialLedger(article: StructuredArticle): {
     classificationReviewRequired: article.classificationReviewRequired,
   };
 }
+
+export { buildDocxFidelityLedger } from './fidelity.ts';
+

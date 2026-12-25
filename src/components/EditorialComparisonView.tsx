@@ -1,5 +1,6 @@
 import React from 'react';
-import type { IdmlInspectionReport, UploadedFileRecord } from '../../packages/contracts/src/index.ts';
+import type { UploadedFileRecord } from '../../packages/contracts/src/common.ts';
+import type { IdmlInspectionReport } from '../../packages/contracts/src/idml.ts';
 
 export type EditorialViewMode = 'idml-schematic' | 'source-pdf' | 'comparison';
 

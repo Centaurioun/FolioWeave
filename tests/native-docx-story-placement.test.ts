@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import JSZip from 'jszip';
 import { compileDocxFidelity } from '../packages/docx-core/src/index.ts';
-import type { SemanticDocumentContext } from '../packages/contracts/src/index.ts';
+import type { SemanticDocumentContext } from '../packages/contracts/src/native-authority.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import {
   DocxPlacementError,

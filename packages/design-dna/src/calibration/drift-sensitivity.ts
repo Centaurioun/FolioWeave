@@ -1,10 +1,6 @@
 import { z } from 'zod';
-import {
-  DesignEra,
-  SCHEMA_VERSION,
-  StyleDriftReport,
-  StyleDriftReportSchema,
-} from '../../../contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../../../contracts/src/common.ts';
+import { StyleDriftReportSchema, type DesignEra, type StyleDriftReport } from '../../../contracts/src/design-dna.ts';
 import {
   DETERMINISTIC_EXTRACTION_TIMESTAMP,
   computeDesignDnaSha256,

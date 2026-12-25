@@ -6,7 +6,7 @@ import { QualityControlView, resolveFindingWorkspaceSelection } from '../src/com
 import { IssuePlannerView } from '../src/components/IssuePlannerView.tsx';
 import { LayoutWorkspaceView, resolveSupportedWorkspaceArticleId } from '../src/components/LayoutWorkspaceView.tsx';
 import { DesignerContextSummary } from '../src/components/DesignerContextSummary.tsx';
-import type { IdmlInspectionReport } from '../packages/contracts/src/index.ts';
+import type { IdmlInspectionReport } from '../packages/contracts/src/idml.ts';
 
 const report = (findingTarget: string): IdmlInspectionReport => ({
   fileId: 'synthetic-idml', fileName: 'synthetic.idml', sha256: 'f'.repeat(64), documentFingerprint: 'fingerprint',

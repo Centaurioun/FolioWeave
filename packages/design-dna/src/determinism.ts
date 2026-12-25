@@ -1,9 +1,6 @@
-import {
-  IdmlInspectionReport,
-  ProvenanceRichLayoutArchetype,
-  SCHEMA_VERSION,
-  SynthesizedDesignRule,
-} from '../../contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../../contracts/src/common.ts';
+import type { ProvenanceRichLayoutArchetype, SynthesizedDesignRule } from '../../contracts/src/design-dna.ts';
+import type { IdmlInspectionReport } from '../../contracts/src/idml.ts';
 import {
   DETERMINISTIC_EXTRACTION_TIMESTAMP,
   canonicalDesignDnaJson,
@@ -11,12 +8,12 @@ import {
   computeDesignDnaSha256,
 } from './canonical.ts';
 import { extractPublicationLayoutFeatures } from './extractor/index.ts';
-import { ExtractedPublicationFeatures } from './extractor/types.ts';
+import { type ExtractedPublicationFeatures } from './extractor/types.ts';
 import { deriveLayoutArchetypes } from './archetypes/derivation.ts';
 import { synthesizeDesignRules } from './archetypes/rules.ts';
 import {
-  DesignDnaCorpusEntry,
-  DesignDnaCorpusTargetUsage,
+  type DesignDnaCorpusEntry,
+  type DesignDnaCorpusTargetUsage,
   assertAdmittedDesignDnaCorpusSource,
 } from './corpus/admission.ts';
 import { assertNoCrossEraContamination } from './eras/barrier.ts';

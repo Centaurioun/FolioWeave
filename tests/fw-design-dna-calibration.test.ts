@@ -1,12 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  DesignEra,
-  DesignEraSchema,
-  ProvenanceRichLayoutArchetype,
-  SCHEMA_VERSION,
-} from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
+import { DesignEraSchema, type DesignEra, type ProvenanceRichLayoutArchetype } from '../packages/contracts/src/design-dna.ts';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import {

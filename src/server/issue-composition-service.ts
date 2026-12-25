@@ -1,24 +1,17 @@
 import crypto from 'node:crypto';
+import { SCHEMA_VERSION } from '../../packages/contracts/src/common.ts';
 import {
   CompositionProducerBindingSchema,
   IssueCompositionRecordV2Schema,
   IssueCompositionRequestSchema,
-  SCHEMA_VERSION,
   canonicalizeIssueCompositionProposal,
   isIssueCompositionRecordComplete,
-} from '../../packages/contracts/src/index.ts';
-import type {
-  CompositionProducerBinding,
-  IssueCompositionRecord,
-  IssueCompositionRequest,
-  NativeArtifactMetadata,
-  NativeJobRecord,
-  NativeJobState,
-  ProjectRecord,
-  StructuredArticle,
-  UploadedFileRecord,
-  VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
+} from '../../packages/contracts/src/composition.ts';
+import type { ProjectRecord, UploadedFileRecord } from '../../packages/contracts/src/common.ts';
+import type { CompositionProducerBinding, IssueCompositionRecord, IssueCompositionRequest } from '../../packages/contracts/src/composition.ts';
+import type { StructuredArticle } from '../../packages/contracts/src/docx.ts';
+import type { VersionedIssuePlan } from '../../packages/contracts/src/issue-plan.ts';
+import type { NativeArtifactMetadata, NativeJobRecord, NativeJobState } from '../../packages/contracts/src/native-authority.ts';
 import { IdempotencyConflictError } from './native-job-store.ts';
 import { buildDocxFidelityLedger } from '../../packages/docx-core/src/fidelity.ts';
 import { CompositionRefusalError, resolveOverflowSafeProfile } from './overflow-composition-profile.ts';

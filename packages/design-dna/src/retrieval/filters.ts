@@ -1,8 +1,4 @@
-import {
-  ArchetypeRetrievalRequest,
-  ProvenanceRichLayoutArchetype,
-  NoMatchDiagnosticReason,
-} from '../../../contracts/src/index.ts';
+import type { ArchetypeRetrievalRequest, ProvenanceRichLayoutArchetype, NoMatchDiagnosticReason } from '../../../contracts/src/design-dna.ts';
 
 export interface HardFilterEvaluation {
   passed: boolean;

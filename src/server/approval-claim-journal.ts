@@ -21,18 +21,20 @@ import {
   isValidNativeProducerAuthority,
   StrictEditOperationSchema,
   TargetSafetyFactsSchema,
-  validateStoryTarget,
+  ApprovalClaimStateSchema,
   type ApprovalClaimState,
+  type TargetSafetyFacts,
+} from '../../packages/contracts/src/approval.ts';
+import type { UploadedFileRecord } from '../../packages/contracts/src/common.ts';
+import type { IdmlInspectionReport } from '../../packages/contracts/src/idml.ts';
+import type { VersionedIssuePlan } from '../../packages/contracts/src/issue-plan.ts';
+import {
+  validateStoryTarget,
   type EditOperation,
-  type IdmlInspectionReport,
   type NativeArtifactMetadata,
   type NativeJobRecord,
   type SemanticDocumentContext,
-  type TargetSafetyFacts,
-  type UploadedFileRecord,
-  type VersionedIssuePlan,
-  ApprovalClaimStateSchema,
-} from '../../packages/contracts/src/index.ts';
+} from '../../packages/contracts/src/native-authority.ts';
 import type { ApprovalScope, LocalApprovalStore } from './approval-store.ts';
 import type { LocalPairingIdentity } from './local-pairing.ts';
 import { IdempotencyConflictError, type NativeJobStore } from './native-job-store.ts';

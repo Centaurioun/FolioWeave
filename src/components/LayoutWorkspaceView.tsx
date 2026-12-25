@@ -9,21 +9,16 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import {
-  EditOperation,
-  IdmlInspectionReport,
-  IdmlValidationFinding,
-  SCHEMA_VERSION,
-  StructuredArticle,
-  UploadedFileRecord,
-  IssueCompositionRecord,
-  VersionedIssuePlan,
-  IssueCompositionRequest,
-} from '../../packages/contracts/src/index.ts';
-import { EditableIssueComposerPanel, ComposerMapping } from './EditableIssueComposerPanel.tsx';
+import { SCHEMA_VERSION, type UploadedFileRecord } from '../../packages/contracts/src/common.ts';
+import type { IssueCompositionRecord, IssueCompositionRequest } from '../../packages/contracts/src/composition.ts';
+import type { StructuredArticle } from '../../packages/contracts/src/docx.ts';
+import type { IdmlInspectionReport, IdmlValidationFinding } from '../../packages/contracts/src/idml.ts';
+import type { VersionedIssuePlan } from '../../packages/contracts/src/issue-plan.ts';
+import type { EditOperation } from '../../packages/contracts/src/native-authority.ts';
+import { EditableIssueComposerPanel, type ComposerMapping } from './EditableIssueComposerPanel.tsx';
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
-import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
-import { DesignerContextSummary, DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, type GeometryLayers } from './StructuralGeometryInspector.tsx';
+import { DesignerContextSummary, type DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
 import { StoryFlowReviewPanel } from './StoryFlowReviewPanel.tsx';
 
 type StructuralSpread = IdmlInspectionReport['spreads'][number];

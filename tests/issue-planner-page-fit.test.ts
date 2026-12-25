@@ -1,11 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  PageFitMeasurementRecordSchema,
-  SCHEMA_VERSION,
-  type ContentSegment,
-  type StructuredArticle,
-} from '../packages/contracts/src/index.ts';
+import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
+import type { ContentSegment, StructuredArticle } from '../packages/contracts/src/docx.ts';
+import { PageFitMeasurementRecordSchema } from '../packages/contracts/src/issue-plan.ts';
 import {
   assertOfflinePageFitHonesty,
   computeHeuristicPageRangeFromMetrics,

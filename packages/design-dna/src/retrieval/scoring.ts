@@ -1,8 +1,4 @@
-import {
-  ArchetypeRetrievalRequest,
-  ProvenanceRichLayoutArchetype,
-  ScoredCandidateArchetype,
-} from '../../../contracts/src/index.ts';
+import type { ArchetypeRetrievalRequest, ProvenanceRichLayoutArchetype, ScoredCandidateArchetype } from '../../../contracts/src/design-dna.ts';
 
 export function scoreCandidateArchetype(
   candidate: ProvenanceRichLayoutArchetype,

@@ -2,16 +2,15 @@ import { constants as fsConstants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, parse, resolve, sep } from 'node:path';
+import { VersionedIssuePlanSchema, type VersionedIssuePlan } from '../../contracts/src/issue-plan.ts';
 import {
   NativeInspectionRequestSchema,
   NativeInspectionErrorSchema,
   NativeArtifactMetadataSchema,
-  VersionedIssuePlanSchema,
   type NativeArtifactMetadata,
   type NativeInspectionRequest,
   type NativeInspectionError,
-  type VersionedIssuePlan,
-} from '../../contracts/src/index.ts';
+} from '../../contracts/src/native-authority.ts';
 
 /** Trusted catalog evidence. This interface must only be populated inside the local worker boundary. */
 export interface TrustedTargetArtifact extends NativeArtifactMetadata {

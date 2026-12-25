@@ -1,7 +1,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { SemanticDocumentContext } from '../../packages/contracts/src/index.ts';
+import type { SemanticDocumentContext } from '../../packages/contracts/src/native-authority.ts';
 import type { AppleEventScriptRunner } from '../../packages/native-bridge/src/appleevent-runner.ts';
 import type { ExpectedStyleMetric } from '../../packages/native-bridge/src/composed-idml-verification.ts';
 import {

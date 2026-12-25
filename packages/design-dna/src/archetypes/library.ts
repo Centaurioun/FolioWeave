@@ -1,11 +1,10 @@
+import { SCHEMA_VERSION, type EditorialContentRole } from '../../../contracts/src/common.ts';
 import {
-  SCHEMA_VERSION,
-  ArchetypeLibrary,
   ArchetypeLibrarySchema,
-  EditorialContentRole,
-  ProvenanceRichLayoutArchetype,
-  SynthesizedDesignRule,
-} from '../../../contracts/src/index.ts';
+  type ArchetypeLibrary,
+  type ProvenanceRichLayoutArchetype,
+  type SynthesizedDesignRule,
+} from '../../../contracts/src/design-dna.ts';
 import { DETERMINISTIC_EXTRACTION_TIMESTAMP } from '../canonical.ts';
 import { filterByDesignEraStrict } from '../eras/barrier.ts';
 

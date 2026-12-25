@@ -10,7 +10,7 @@ import {
   validateStoryTarget,
   type EditOperation,
   type SemanticDocumentContext,
-} from '../packages/contracts/src/index.ts';
+} from '../packages/contracts/src/native-authority.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import { IdempotencyConflictError, NativeJobStore } from '../src/server/native-job-store.ts';

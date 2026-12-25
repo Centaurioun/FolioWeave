@@ -6,7 +6,7 @@ import path from 'node:path';
 import type { Express } from 'express';
 import test from 'node:test';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { digestIssueCompositionProposal } from '../packages/contracts/src/index.ts';
+import { digestIssueCompositionProposal } from '../packages/contracts/src/composition.ts';
 import { UNASSIGNED_ARCHETYPE_ID } from '../packages/issue-planner/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createAppServer } from '../server.ts';
