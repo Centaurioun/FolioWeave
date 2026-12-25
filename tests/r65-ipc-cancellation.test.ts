@@ -82,9 +82,9 @@ test('canceled IDs remain retired and bounded while distinct ID types remain ind
     assert.equal(window.complete(1), false);
     assert.equal(window.complete('1'), true);
     assert.throws(() => window.start(1));
-    for (let id = 2; id <= 256; id++) { window.start(id); window.cancel(id); }
-    window.start(257);
-    assert.throws(() => window.cancel(257));
+    for (let id = 2; id <= 255; id++) { window.start(id); window.cancel(id); }
+    // Both completed and canceled IDs consume the retirement budget.
+    assert.throws(() => window.start(257));
   } finally { window.clear(); }
 });
 

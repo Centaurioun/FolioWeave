@@ -105,6 +105,7 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
   let zeroInternal: Id | undefined;
   let negotiated = false, initialized = false;
   const timers = new Map<Id, ReturnType<typeof setTimeout>>();
+  const writes = new Set<() => void>();
   let rejecting = 0;
   function release(id: Id) {
     const timer = timers.get(id);
@@ -117,15 +118,32 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
     if (closed) return;
     closed = true;
     for (const timer of timers.values()) clearTimeout(timer);
+    for (const cancel of writes) cancel();
+    writes.clear();
     timers.clear(); active.clear(); canceled.clear(); retired.clear(); privateIds.clear(); zeroInternal = undefined;
     void raw.close().catch(() => {});
     transport.onclose?.();
   }
-  function fail() { transport.onerror?.(invalid()); finish(); }
+  function fail() { if (closed) return; transport.onerror?.(invalid()); finish(); }
+  function sendRaw(message: JSONRPCMessage): Promise<void> {
+    if (closed || writes.size >= READ_BOUNDARY.pending) {
+      fail();
+      return Promise.reject(invalid());
+    }
+    return new Promise<void>((resolve, reject) => {
+      const cleanup = () => { clearTimeout(timer); writes.delete(cancel); };
+      const cancel = () => { cleanup(); reject(invalid()); };
+      const timer = setTimeout(fail, 5_000);
+      writes.add(cancel);
+      try {
+        void raw.send(message).then(() => { cleanup(); resolve(); }, () => { cancel(); fail(); });
+      } catch { cancel(); fail(); }
+    });
+  }
   function reject(id: Id, code: number) {
     if (rejecting >= READ_BOUNDARY.pending) { fail(); return; }
     rejecting++;
-    void raw.send(errorReply(id, code)).catch(fail).finally(() => { rejecting--; });
+    void sendRaw(errorReply(id, code)).catch(fail).finally(() => { rejecting--; });
   }
   const transport: Transport = {
     async start() {
@@ -197,7 +215,7 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
           if (canceled.has(0)) return;
           if (!active.has(0)) { fail(); throw invalid(); }
           release(0); retired.add(0); zeroInternal = undefined;
-          try { await raw.send(errorReply(0, -32603)); } catch { fail(); throw invalid(); }
+          try { await sendRaw(errorReply(0, -32603)); } catch { fail(); throw invalid(); }
           return;
         }
       }
@@ -207,7 +225,7 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
         if (validId(id) && canceled.has(id)) return;
         if (!validId(id) || !active.has(id)) { fail(); throw invalid(); }
         release(id); retired.add(id);
-        try { await raw.send(errorReply(id, -32603)); } catch { fail(); throw invalid(); }
+        try { await sendRaw(errorReply(id, -32603)); } catch { fail(); throw invalid(); }
         return;
       }
       if (!('id' in value) || 'method' in value || !validId(value.id)) { fail(); throw invalid(); }
@@ -221,7 +239,7 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
       const envelope = 'error' in value ? { jsonrpc: '2.0', id, error: value.error } :
         'result' in value ? { jsonrpc: '2.0', id, result: value.result } : null;
       if (!JSONRPCMessageSchema.safeParse(envelope).success) {
-        try { await raw.send(errorReply(id, -32603)); } catch { fail(); throw invalid(); }
+        try { await sendRaw(errorReply(id, -32603)); } catch { fail(); throw invalid(); }
         return;
       }
       let response: JSONRPCMessage = value;
@@ -280,7 +298,7 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
       if (!boundedReadJson(response, 'error' in response ? READ_BOUNDARY.errorBytes : READ_BOUNDARY.outputBytes, true)) {
         fail(); throw invalid();
       }
-      try { await raw.send(response); } catch { fail(); throw invalid(); }
+      try { await sendRaw(response); } catch { fail(); throw invalid(); }
     },
     async close() { finish(); },
   };
