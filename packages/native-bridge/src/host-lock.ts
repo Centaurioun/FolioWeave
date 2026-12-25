@@ -1,12 +1,12 @@
 import { lstat, readFile } from 'node:fs/promises';
+import path from 'node:path';
 import {
   acquireDurableHostLock,
+  COORDINATED_HOST_LOCK_PATH,
   DurableHostLockHandle,
   type DurableHostLockOptions,
   type HostLockPayload,
   isProcessRunning,
-  resolveDefaultLockFilePath,
-  resolveMachineWideLockFilePath,
   withDurableHostLock,
   HostLockConflictError,
   HostLockStateError,
@@ -15,12 +15,11 @@ import {
 
 export {
   acquireDurableHostLock,
+  COORDINATED_HOST_LOCK_PATH,
   DurableHostLockHandle,
   type DurableHostLockOptions,
   type HostLockPayload,
   isProcessRunning,
-  resolveDefaultLockFilePath,
-  resolveMachineWideLockFilePath,
   withDurableHostLock,
   HostLockConflictError,
   HostLockStateError,
@@ -36,9 +35,18 @@ export interface LockStatus {
 }
 
 export class NativeHostLock {
-  private readonly options?: DurableHostLockOptions;
+  private readonly options: DurableHostLockOptions;
 
-  constructor(options?: DurableHostLockOptions) {
+  constructor(options: DurableHostLockOptions) {
+    if (
+      !options ||
+      typeof options.lockFilePath !== 'string' ||
+      options.lockFilePath.length === 0 ||
+      /[\u0000-\u001f\u007f]/.test(options.lockFilePath) ||
+      !path.isAbsolute(options.lockFilePath)
+    ) {
+      throw new HostLockStateError('Invalid lockFilePath: explicit absolute lockFilePath is required.');
+    }
     this.options = options;
   }
 
@@ -68,11 +76,7 @@ export class NativeHostLock {
   }
 
   async inspect(): Promise<LockStatus> {
-    const lockFilePath = this.options?.lockFilePath ?? (
-      this.options?.workspaceRoot
-        ? resolveDefaultLockFilePath(this.options.workspaceRoot)
-        : resolveMachineWideLockFilePath()
-    );
+    const lockFilePath = this.options.lockFilePath;
 
     const st = await lstat(lockFilePath).catch(() => null);
     if (!st) {
@@ -85,7 +89,7 @@ export class NativeHostLock {
       const pidAlive = isProcessRunning(payload.pid);
       const lastHeartbeatMs = Date.parse(payload.heartbeatAt);
       const elapsed = Number.isFinite(lastHeartbeatMs) ? Date.now() - lastHeartbeatMs : Infinity;
-      const staleTimeoutMs = this.options?.staleTimeoutMs ?? 60_000;
+      const staleTimeoutMs = this.options.staleTimeoutMs ?? 60_000;
       const isStale = !pidAlive || elapsed > staleTimeoutMs;
       const barrierActive = payload.state === 'unknown-outcome' || payload.state === 'reconciliation-required' || Boolean(payload.barrier);
 

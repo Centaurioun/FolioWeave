@@ -153,6 +153,7 @@ test('FW-1.2.2: valid bounded appleevent execution writes private IPC artifacts,
       hostRuntimeJsxPath: fx.scriptPath,
       allowedScriptRoot: fx.scriptDir,
       durableLock: lock,
+      expectedLockFilePath: lockPath,
       spawn: stubSpawn,
       onLifecycle: (ev) => {
         events.push(ev);
@@ -219,6 +220,7 @@ test('FW-1.2.2: timeout transitions to cancellation-requested + unknown-outcome 
       allowedBinaries: [fx.stubBin],
       hostRuntimeJsxPath: fx.scriptPath,
       durableLock: lock,
+      expectedLockFilePath: lockPath,
       spawn: hangingSpawn,
       onLifecycle: (ev) => {
         events.push(ev);
@@ -270,6 +272,7 @@ test('FW-1.2.2: pre-dispatch and mid-flight AbortSignal fail closed and preserve
       allowedBinaries: [fx.stubBin],
       hostRuntimeJsxPath: fx.scriptPath,
       durableLock: lock,
+      expectedLockFilePath: lockPath,
       spawn: (() => { throw new Error('must not spawn on pre-aborted signal'); }) as unknown as typeof import('node:child_process').spawn,
     });
     await assert.rejects(
@@ -298,6 +301,7 @@ test('FW-1.2.2: pre-dispatch and mid-flight AbortSignal fail closed and preserve
       allowedBinaries: [fx.stubBin],
       hostRuntimeJsxPath: fx.scriptPath,
       durableLock: lock,
+      expectedLockFilePath: lockPath,
       spawn: abortableSpawn,
       onLifecycle: (ev) => {
         events.push(ev);
@@ -354,8 +358,12 @@ test('FW-1.2.2: rejects relative, traversal, missing, non-jsx, symlink, and root
       { label: 'script outside allowedScriptRoot', scriptPath: outsideScript, allowedRoot: fx.scriptDir },
     ];
 
+    const lockPath = path.join(fx.base, 'paths-host.lock');
+    const lock = await acquireDurableHostLock('job-paths-1', { lockFilePath: lockPath, heartbeatIntervalMs: 0 });
     for (const c of badScriptCases) {
       const runner = createOsascriptAppleEventRunner({
+        durableLock: lock,
+        expectedLockFilePath: lockPath,
         executablePath: fx.stubBin,
         allowedBinaries: [fx.stubBin],
         hostRuntimeJsxPath: c.scriptPath,
@@ -370,6 +378,8 @@ test('FW-1.2.2: rejects relative, traversal, missing, non-jsx, symlink, and root
     }
 
     const runnerGoodScript = createOsascriptAppleEventRunner({
+      durableLock: lock,
+      expectedLockFilePath: lockPath,
       executablePath: fx.stubBin,
       allowedBinaries: [fx.stubBin],
       hostRuntimeJsxPath: fx.scriptPath,
@@ -417,8 +427,12 @@ test('FW-1.2.2: rejects disallowed, missing, non-executable, relative, and symli
       { label: 'empty allowlist', executablePath: fx.stubBin, allowedBinaries: [] },
     ];
 
+    const lockPath = path.join(fx.base, 'bin-host.lock');
+    const lock = await acquireDurableHostLock('job-bin-1', { lockFilePath: lockPath, heartbeatIntervalMs: 0 });
     for (const c of cases) {
       const runner = createOsascriptAppleEventRunner({
+        durableLock: lock,
+        expectedLockFilePath: lockPath,
         executablePath: c.executablePath,
         ...(c.allowedBinaries !== undefined ? { allowedBinaries: c.allowedBinaries } : {}),
         hostRuntimeJsxPath: fx.scriptPath,
@@ -444,7 +458,11 @@ test('FW-1.2.2: rejects NUL bytes, control characters, prototype keys, and inval
       throw new Error('spawn must never run on rejected inputs');
     }) as unknown as typeof import('node:child_process').spawn;
 
+    const lockPath = path.join(fx.base, 'inj-host.lock');
+    const lock = await acquireDurableHostLock('job-inj-1', { lockFilePath: lockPath, heartbeatIntervalMs: 0 });
     const runner = createOsascriptAppleEventRunner({
+      durableLock: lock,
+      expectedLockFilePath: lockPath,
       executablePath: fx.stubBin,
       allowedBinaries: [fx.stubBin],
       hostRuntimeJsxPath: fx.scriptPath,
@@ -479,6 +497,8 @@ test('FW-1.2.2: rejects NUL bytes, control characters, prototype keys, and inval
     // Control char in appName / hostRuntimeJsxPath / executablePath
     for (const badApp of ['', 'Adobe InDesign\n2026', 'Adobe\0InDesign', 'A'.repeat(129)]) {
       const badAppRunner = createOsascriptAppleEventRunner({
+        durableLock: lock,
+        expectedLockFilePath: lockPath,
         appName: badApp,
         executablePath: fx.stubBin,
         allowedBinaries: [fx.stubBin],
@@ -491,6 +511,8 @@ test('FW-1.2.2: rejects NUL bytes, control characters, prototype keys, and inval
       );
     }
     const nulScriptRunner = createOsascriptAppleEventRunner({
+      durableLock: lock,
+      expectedLockFilePath: lockPath,
       executablePath: fx.stubBin,
       allowedBinaries: [fx.stubBin],
       hostRuntimeJsxPath: `${fx.scriptPath}\0.jsx`,
@@ -542,6 +564,7 @@ test('FW-1.2.2: bounds stdout, stderr, and IPC result size while preserving lock
       allowedBinaries: [fx.stubBin],
       hostRuntimeJsxPath: fx.scriptPath,
       durableLock: lock1,
+      expectedLockFilePath: lock1.lockFilePath,
       maxStdoutBytes: 1024,
       spawn: stdoutOverflowSpawn,
     });
@@ -567,7 +590,13 @@ test('FW-1.2.2: bounds stdout, stderr, and IPC result size while preserving lock
       return child;
     }) as unknown as typeof import('node:child_process').spawn;
 
+    const lock2 = await acquireDurableHostLock('job-stderr-overflow', {
+      lockFilePath: path.join(fx.base, 'lock2.lock'),
+      heartbeatIntervalMs: 0,
+    });
     const runnerStderr = createOsascriptAppleEventRunner({
+      durableLock: lock2,
+      expectedLockFilePath: lock2.lockFilePath,
       executablePath: fx.stubBin,
       allowedBinaries: [fx.stubBin],
       hostRuntimeJsxPath: fx.scriptPath,
@@ -600,6 +629,7 @@ test('FW-1.2.2: bounds stdout, stderr, and IPC result size while preserving lock
       allowedBinaries: [fx.stubBin],
       hostRuntimeJsxPath: fx.scriptPath,
       durableLock: lock3,
+      expectedLockFilePath: lock3.lockFilePath,
       spawn: failExitSpawn,
     });
     await assert.rejects(
@@ -630,7 +660,13 @@ test('FW-1.2.2: bounds stdout, stderr, and IPC result size while preserving lock
       return child;
     }) as unknown as typeof import('node:child_process').spawn;
 
+    const lock4 = await acquireDurableHostLock('job-big-result', {
+      lockFilePath: path.join(fx.base, 'lock4.lock'),
+      heartbeatIntervalMs: 0,
+    });
     const runnerBigResult = createOsascriptAppleEventRunner({
+      durableLock: lock4,
+      expectedLockFilePath: lock4.lockFilePath,
       executablePath: fx.stubBin,
       allowedBinaries: [fx.stubBin],
       hostRuntimeJsxPath: fx.scriptPath,
@@ -757,7 +793,10 @@ test('repeated preflight gates retain separate exclusive IPC files', async () =>
   }) as unknown as typeof import('node:child_process').spawn;
   try {
     const { assertHostIdleAndClean } = await import('../packages/native-bridge/src/preflight.ts');
-    const runner = createOsascriptAppleEventRunner({ executablePath: fx.stubBin, allowedBinaries: [fx.stubBin],
+    const lockPath = path.join(fx.base, 'preflight-gates.lock');
+    const lock = await acquireDurableHostLock('job-preflight-gates', { lockFilePath: lockPath, heartbeatIntervalMs: 0 });
+    const runner = createOsascriptAppleEventRunner({ durableLock: lock, expectedLockFilePath: lockPath,
+      executablePath: fx.stubBin, allowedBinaries: [fx.stubBin],
       hostRuntimeJsxPath: fx.scriptPath, allowedScriptRoot: fx.scriptDir, spawn: stubSpawn });
     await assertHostIdleAndClean(runner, { runDir: fx.runDir });
     await assertHostIdleAndClean(runner, { runDir: fx.runDir, stepName: 'preflight-dispatch-check' });
@@ -787,7 +826,10 @@ test('runner refuses pre-existing results before dispatch and rejects host IPC e
     return child;
   }) as unknown as typeof import('node:child_process').spawn;
   try {
-    const runner = createOsascriptAppleEventRunner({ executablePath: fx.stubBin, allowedBinaries: [fx.stubBin],
+    const lockPath = path.join(fx.base, 'stale-result.lock');
+    const lock = await acquireDurableHostLock('job-stale-result', { lockFilePath: lockPath, heartbeatIntervalMs: 0 });
+    const runner = createOsascriptAppleEventRunner({ durableLock: lock, expectedLockFilePath: lockPath,
+      executablePath: fx.stubBin, allowedBinaries: [fx.stubBin],
       hostRuntimeJsxPath: fx.scriptPath, allowedScriptRoot: fx.scriptDir, spawn: stubSpawn });
     await writeFile(path.join(fx.runDir, 'stale-result.json'), '{"ok":true}', { mode: 0o600 });
     await assert.rejects(runner({ runDir: fx.runDir, stepName: 'stale', params: { operation: 'preflight-host' } }), /EEXIST/);

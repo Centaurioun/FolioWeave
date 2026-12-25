@@ -51,12 +51,15 @@ import { runSyntheticNativePublishingCli as syntheticCli } from '../tools/native
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
 
+let testLockFilePath: string | undefined;
+
 // Validation-only cases receive a runner that fails closed if reached.
 const executeNativePublishingPipeline = (request: Parameters<typeof syntheticPipeline>[0]) =>
   syntheticPipeline({
     ...request,
     options: {
       ...request.options,
+      ...(testLockFilePath ? { durableLockOptions: { ...request.options?.durableLockOptions, lockFilePath: testLockFilePath } } : {}),
       runner: request.options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
     },
   });
@@ -64,6 +67,7 @@ const executeNativePublishingPipeline = (request: Parameters<typeof syntheticPip
 const runNativePublishingCli = (args: string[], options?: Parameters<typeof syntheticCli>[1]) =>
   syntheticCli(args, {
     ...options,
+    ...(testLockFilePath ? { lockFilePath: options?.lockFilePath ?? testLockFilePath } : {}),
     runner: options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
   });
 
@@ -626,9 +630,10 @@ test('pdfExportPreset policy rejects unapproved presets and CLI creates zero dir
 test('Integrated HTTP admit (IDML) + distinct DOCX + durable verifier + lifecycle hooks + concurrent reload + nested authorizedOutputRoot', async (t) => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-pr91-integrated-')));
   const host = createMockExtendScriptHost();
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(root, 'machine.lock');
+  testLockFilePath = path.join(root, 'machine.lock');
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = APPROVAL_KEY;
   t.after(async () => {
+    testLockFilePath = undefined;
     host.cleanup();
     await rm(root, { recursive: true, force: true }).catch(() => undefined);
   });

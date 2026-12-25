@@ -444,7 +444,10 @@ test('Native Recovery: offline assessment never clears a recovery barrier', asyn
   const store = new DurableRecoveryStore(tempDir);
   try {
     await store.recordTransition('offline-job', 'UNKNOWN_RECOVERY_BARRIER', { runDir: tempDir });
-    const outcome = await reconcileJob('offline-job', { recoveryStore: store });
+    const outcome = await reconcileJob('offline-job', {
+      recoveryStore: store,
+      lockFilePath: path.join(tempDir, 'offline-host.lock'),
+    });
     assert.equal(outcome.status, 'reconciliation-blocked');
     assert.equal(outcome.canReclaimLock, false);
     assert.equal((await store.getJobRecord('offline-job'))?.barrierActive, true);

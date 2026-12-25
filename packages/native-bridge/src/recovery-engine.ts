@@ -10,9 +10,9 @@ import {
 } from './appleevent-runner.ts';
 import { safeCloseTargetDocument } from './cleanup.ts';
 import {
+  HostLockStateError,
   isProcessRunning,
   probeProcessState,
-  resolveMachineWideLockFilePath,
   withCoordinatedHostLockMutation,
   type HostLockPayload,
 } from './durable-host-lock.ts';
@@ -63,8 +63,8 @@ export interface ReconciliationOptions {
   readonly runner?: AppleEventScriptRunner;
   readonly recoveryStore?: DurableRecoveryStore;
   readonly runDir?: string;
-  /** Test/operator override. Production uses the configured machine-wide path. */
-  readonly lockFilePath?: string;
+  /** Explicit host lock file path; production entrypoints pass COORDINATED_HOST_LOCK_PATH. */
+  readonly lockFilePath: string;
   /** Explicit local-operator attestation that the old InDesign session was manually quit and relaunched. */
   readonly operatorQuiescence?: {
     readonly jobId: string;
@@ -351,9 +351,13 @@ export class DurableRecoveryStore {
  */
 export async function reconcileJob(
   jobId: string,
-  options?: ReconciliationOptions,
+  options: ReconciliationOptions,
 ): Promise<ReconciliationOutcome> {
-  const store = options?.recoveryStore ?? new DurableRecoveryStore();
+  const lockFilePath = options?.lockFilePath;
+  if (typeof lockFilePath !== 'string' || lockFilePath.length === 0 || /[\u0000-\u001f\u007f]/.test(lockFilePath) || !path.isAbsolute(lockFilePath)) {
+    throw new HostLockStateError('Invalid lockFilePath: explicit absolute lockFilePath is required for reconcileJob.');
+  }
+  const store = options.recoveryStore ?? new DurableRecoveryStore();
   const jobRecord = await store.getJobRecord(jobId);
   if (!jobRecord?.hostLockId || !['PENDING', 'ACQUIRED', 'EXECUTING', 'COMPLETED', 'UNKNOWN_RECOVERY_BARRIER'].includes(jobRecord.state)) {
     return {
@@ -364,7 +368,6 @@ export async function reconcileJob(
     };
   }
 
-  const lockFilePath = options?.lockFilePath ?? resolveMachineWideLockFilePath();
   let lockPayload: HostLockPayload;
   try {
     lockPayload = await readMatchingStoppedLock(lockFilePath, jobId, jobRecord.hostLockId);
@@ -638,18 +641,22 @@ export interface ReconciledLockReleaseOptions {
   readonly workspaceRoot?: string;
   readonly recoveryStore?: DurableRecoveryStore;
   readonly runner?: AppleEventScriptRunner;
-  /** Test-only path override; production resolves the configured machine-wide lock. */
-  readonly lockFilePath?: string;
+  /** Explicit host lock file path; production entrypoints pass COORDINATED_HOST_LOCK_PATH. */
+  readonly lockFilePath: string;
 }
 
 /** Explicit operator step: re-read durable reconciliation evidence, transition the exact original lock, then unlink it. */
 export async function releaseReconciledHostLock(
   jobId: string,
   expectedLockId: string,
-  options?: ReconciledLockReleaseOptions,
+  options: ReconciledLockReleaseOptions,
 ): Promise<{ readonly jobId: string; readonly lockId: string; readonly released: true }> {
   if (!jobId || !expectedLockId) throw new Error('HOST_LOCK_IDENTITY_MISMATCH: job and lock identities are required');
-  const store = options?.recoveryStore ?? new DurableRecoveryStore(options?.workspaceRoot);
+  const lockFilePath = options?.lockFilePath;
+  if (typeof lockFilePath !== 'string' || lockFilePath.length === 0 || /[\u0000-\u001f\u007f]/.test(lockFilePath) || !path.isAbsolute(lockFilePath)) {
+    throw new HostLockStateError('Invalid lockFilePath: explicit absolute lockFilePath is required for releaseReconciledHostLock.');
+  }
+  const store = options.recoveryStore ?? new DurableRecoveryStore(options.workspaceRoot);
   const record = await store.getJobRecord(jobId);
   const proof = record?.reconciliationOutcome;
   const details = proof?.details as Record<string, any> | undefined;
@@ -720,7 +727,6 @@ export async function releaseReconciledHostLock(
     }
   }
 
-  const lockFilePath = options?.lockFilePath ?? resolveMachineWideLockFilePath();
   return withCoordinatedHostLockMutation(lockFilePath, async () => {
     const lockDir = path.dirname(lockFilePath);
     const before = await lstat(lockFilePath).catch(() => null);

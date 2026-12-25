@@ -12,7 +12,7 @@ import { open } from 'node:fs/promises';
 import { z } from 'zod';
 import { releaseStoppedPreIntentHostLock } from '../../packages/native-bridge/src/durable-host-lock.js';
 import { DurableRecoveryStore } from '../../packages/native-bridge/src/recovery-engine.js';
-import { createOsascriptAppleEventRunner } from '../../packages/native-bridge/src/appleevent-runner.js';
+import { createRecoveryOsascriptAppleEventRunner } from '../../packages/native-bridge/src/appleevent-runner.js';
 import { loadNativeApprovalKey } from '../../src/server/native-approval-key.js';
 import { openExecutionAuthority } from '../../src/server/execution-authority-store.js';
 import { createCoordinatedRecoveryReceipts } from '../../src/server/coordinated-recovery-verifier.js';
@@ -104,7 +104,7 @@ export async function runCoordinatedRecovery(args: string[]): Promise<unknown> {
       ? await readQuiescenceAttestation(args[10]!, binding) : undefined;
     return await reconcileCoordinatedExecution({
       binding, authority, receipts, operatorQuiescence, recoveryStore: new DurableRecoveryStore(root),
-      runner: createOsascriptAppleEventRunner(),
+      runner: createRecoveryOsascriptAppleEventRunner({ recoveryBinding: binding }),
       authorizeOperator: async expected => {
         const current = await fetchBinding();
         return recoveryBindingDigest(current) === recoveryBindingDigest(expected)

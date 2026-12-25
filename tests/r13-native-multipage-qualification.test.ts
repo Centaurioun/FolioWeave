@@ -70,12 +70,15 @@ import {
 } from './helpers/extendscript-vm-harness.ts';
 
 
+let testLockFilePath: string | undefined;
+
 // Validation-only cases receive a runner that fails closed if reached.
 const executeNativePublishingPipeline = (request: Parameters<typeof syntheticPipeline>[0]) =>
   syntheticPipeline({
     ...request,
     options: {
       ...request.options,
+      ...(testLockFilePath ? { durableLockOptions: { ...request.options?.durableLockOptions, lockFilePath: testLockFilePath } } : {}),
       runner: request.options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
     },
   });
@@ -123,6 +126,7 @@ const runNativePublishingCli = async (args: string[], options: CliOptions) => {
   }
   return runNativePublishingCliImpl(args, {
     ...options,
+    ...(testLockFilePath ? { lockFilePath: options.lockFilePath ?? testLockFilePath } : {}),
     runner: options.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
     admissionClaimVerifier: verifySyntheticNativeClaim,
     ...(jobLifecycleHooks ? { jobLifecycleHooks } : {}),
@@ -326,15 +330,13 @@ async function setupR13QualificationHarness(
     faults: options?.faults,
   });
 
-  const prevLockEnv = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
   const prevHmacEnv = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockPath;
+  testLockFilePath = lockPath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = APPROVAL_KEY;
 
   t.after(async () => {
     host.cleanup();
-    if (prevLockEnv === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockEnv;
+    testLockFilePath = undefined;
     if (prevHmacEnv === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
     else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = prevHmacEnv;
     await rm(root, { recursive: true, force: true }).catch(() => undefined);

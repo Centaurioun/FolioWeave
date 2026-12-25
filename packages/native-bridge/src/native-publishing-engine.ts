@@ -56,7 +56,6 @@ import {
 import {
   acquireDurableHostLock,
   COORDINATED_HOST_LOCK_PATH,
-  resolveMachineWideLockFilePath,
   validateHostIdentity,
   withDurableHostLock,
   type DurableHostLockOptions,
@@ -223,7 +222,7 @@ export interface NativePublishingEngineOptions {
   readonly runner?: AppleEventScriptRunner;
   readonly pdfExportPreset?: string;
   readonly timeoutMs?: number;
-  readonly durableLockOptions?: DurableHostLockOptions;
+  readonly durableLockOptions?: Omit<DurableHostLockOptions, 'lockFilePath'> & { readonly lockFilePath?: string };
   readonly recoveryStore?: DurableRecoveryStore;
   readonly admissionClaimVerifier?: AdmissionClaimVerifier;
   readonly jobLifecycleHooks?: NativeJobLifecycleHooks;
@@ -710,8 +709,8 @@ async function rollbackCreatedClaims(
   }
 }
 
-async function claimDurableNativeInvocation(jobId: string, operationId: string, requestDigest: string, coordinated = false): Promise<void> {
-  const lockDirectoryPath = path.dirname(coordinated ? COORDINATED_HOST_LOCK_PATH : resolveMachineWideLockFilePath());
+async function claimDurableNativeInvocation(jobId: string, operationId: string, requestDigest: string, lockFilePath: string): Promise<void> {
+  const lockDirectoryPath = path.dirname(lockFilePath);
   await assertNoSymlinkAncestors(lockDirectoryPath, 'NATIVE_JOB_CLAIM_STORE_UNSAFE');
   await mkdir(lockDirectoryPath, { recursive: true, mode: 0o700 });
   await assertPrivateNonSymlinkDirectory(lockDirectoryPath, 'NATIVE_JOB_CLAIM_STORE_UNSAFE');
@@ -1347,11 +1346,9 @@ async function executeNativePublishingPipelineInternal(
 
   const hostRuntimeJsxPath = path.resolve(request.options?.hostRuntimeJsxPath ?? DEFAULT_HOST_RUNTIME_JSX_PATH);
   const runnerAppName = request.options?.durableLockOptions?.hostIdentity;
-  const runner = request.options?.runner ?? createOsascriptAppleEventRunner({
-    hostRuntimeJsxPath,
-    ...(runnerAppName ? { appName: runnerAppName } : {}),
-    ...(assertDispatchFresh ? { beforeSpawn: createFirstDocumentSpawnFence(assertDispatchFresh) } : {}),
-  });
+  const effectiveLockFilePath = commitDispatchIntent
+    ? COORDINATED_HOST_LOCK_PATH
+    : (request.options?.durableLockOptions?.lockFilePath ?? COORDINATED_HOST_LOCK_PATH);
 
   const recoveryStore = request.options?.recoveryStore ?? new DurableRecoveryStore(workspaceRoot);
   if (await recoveryStore.getJobRecord(request.jobId)) {
@@ -1377,7 +1374,7 @@ async function executeNativePublishingPipelineInternal(
   }), 'utf8').digest('hex');
   // Coordinated executions are uniquely claimed by the transactional authority.
   // Legacy filesystem claims would strand an operation if retirement wins before intent.
-  if (!commitDispatchIntent) await claimDurableNativeInvocation(request.jobId, request.approval.operationId, invocationDigest);
+  if (!commitDispatchIntent) await claimDurableNativeInvocation(request.jobId, request.approval.operationId, invocationDigest, effectiveLockFilePath);
   await recoveryStore.recordTransition(request.jobId, 'PENDING', {
     runId,
     runDir,
@@ -1405,6 +1402,13 @@ async function executeNativePublishingPipelineInternal(
   return await withDurableHostLock(
     request.jobId,
     async (lock) => {
+      const runner = request.options?.runner ?? createOsascriptAppleEventRunner({
+        durableLock: lock,
+        expectedLockFilePath: effectiveLockFilePath,
+        hostRuntimeJsxPath,
+        ...(runnerAppName ? { appName: runnerAppName } : {}),
+        ...(assertDispatchFresh ? { beforeSpawn: createFirstDocumentSpawnFence(assertDispatchFresh) } : {}),
+      });
       await recoveryStore.recordTransition(request.jobId, 'ACQUIRED', {
         runId,
         hostLockId: lock.payload.lockId,
@@ -2190,7 +2194,7 @@ async function executeNativePublishingPipelineInternal(
     {
       ...request.options?.durableLockOptions,
       workspaceRoot,
-      lockFilePath: commitDispatchIntent ? COORDINATED_HOST_LOCK_PATH : resolveMachineWideLockFilePath(),
+      lockFilePath: effectiveLockFilePath,
     },
     reservedLockId,
   );

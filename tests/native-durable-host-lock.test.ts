@@ -9,8 +9,6 @@ import {
   HostLockStateError,
   isProcessRunning,
   withDurableHostLock,
-  resolveDefaultLockFilePath,
-  resolveMachineWideLockFilePath,
   releaseStoppedPreIntentHostLock,
   COORDINATED_HOST_LOCK_PATH,
   type HostLockPayload,
@@ -63,24 +61,27 @@ test('Durable Host Lock: basic acquire, heartbeat, and release', async () => {
   }
 });
 
-test('Durable Host Lock: workspace roots still resolve to one machine-wide path', () => {
-  assert.equal(resolveDefaultLockFilePath('/tmp/worktree-one'), resolveMachineWideLockFilePath());
-  assert.equal(resolveDefaultLockFilePath('/tmp/worktree-two'), resolveMachineWideLockFilePath());
-});
-
-test('Durable Host Lock: configured environment path is canonical across workspaces and acquisition', async () => {
-  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-configured-'));
-  const configuredPath = path.join(tempDir, 'canonical-machine.lock');
+test('Durable Host Lock: explicit lockFilePath is required and ignores FOLIOWEAVE_HOST_LOCK_PATH', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-explicit-'));
+  const explicitPath = path.join(tempDir, 'explicit-machine.lock');
+  const envOverridePath = path.join(tempDir, 'ignored-env.lock');
   const previous = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = configuredPath;
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = envOverridePath;
   try {
-    assert.equal(resolveMachineWideLockFilePath(), configuredPath);
-    assert.equal(resolveDefaultLockFilePath('/tmp/worktree-one'), configuredPath);
-    assert.equal(resolveDefaultLockFilePath('/tmp/worktree-two'), configuredPath);
-    const handle = await acquireDurableHostLock('configured-path-job', {
-      workspaceRoot: '/tmp/worktree-one', heartbeatIntervalMs: 0,
+    await assert.rejects(
+      () => acquireDurableHostLock('missing-path-job', { heartbeatIntervalMs: 0 } as any),
+      HostLockStateError,
+    );
+    await assert.rejects(
+      () => acquireDurableHostLock('relative-path-job', { lockFilePath: 'relative.lock', heartbeatIntervalMs: 0 }),
+      HostLockStateError,
+    );
+    const handle = await acquireDurableHostLock('explicit-path-job', {
+      lockFilePath: explicitPath,
+      workspaceRoot: '/tmp/worktree-one',
+      heartbeatIntervalMs: 0,
     });
-    assert.equal(handle.lockFilePath, configuredPath);
+    assert.equal(handle.lockFilePath, explicitPath);
     await handle.release();
   } finally {
     if (previous === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;

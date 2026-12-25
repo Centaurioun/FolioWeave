@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -271,10 +271,13 @@ test('executeGoalATask02NativeExperiment completes end-to-end against the Extend
   const host = createMockExtendScriptHost();
   const runId = `test-vm-${Date.now().toString(16)}`;
   const outputDir = path.join(process.cwd(), '.local', 'artifacts', 'goal-a', 'task-02', runId);
+  const lockDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-goal-a-lock-')));
+  const lockFilePath = path.join(lockDir, 'host.lock');
   try {
     const result = await executeGoalATask02NativeExperiment({
       runId,
       outputDir,
+      lockFilePath,
       runner: host.runDispatch,
     });
 
@@ -301,6 +304,7 @@ test('executeGoalATask02NativeExperiment completes end-to-end against the Extend
   } finally {
     host.cleanup();
     await rm(outputDir, { recursive: true, force: true });
+    await rm(lockDir, { recursive: true, force: true });
   }
 });
 
@@ -308,27 +312,31 @@ test('executeGoalATask02NativeExperiment refuses fail-closed when preflight dete
   const hostWithDoc = createMockExtendScriptHost([{ id: 9, saved: true, modified: false }]);
   const runId1 = `test-open-doc-${Date.now().toString(16)}`;
   const outputDir1 = path.join(process.cwd(), '.local', 'artifacts', 'goal-a', 'task-02', runId1);
+  const lockDir1 = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-goal-a-lock-1-')));
   try {
     await assert.rejects(
-      () => executeGoalATask02NativeExperiment({ runId: runId1, outputDir: outputDir1, runner: hostWithDoc.runDispatch }),
+      () => executeGoalATask02NativeExperiment({ runId: runId1, outputDir: outputDir1, lockFilePath: path.join(lockDir1, 'host.lock'), runner: hostWithDoc.runDispatch }),
       /zero open documents required/,
     );
   } finally {
     hostWithDoc.cleanup();
     await rm(outputDir1, { recursive: true, force: true });
+    await rm(lockDir1, { recursive: true, force: true });
   }
 
   const hostModal = createMockExtendScriptHost([], true);
   const runId2 = `test-modal-${Date.now().toString(16)}`;
   const outputDir2 = path.join(process.cwd(), '.local', 'artifacts', 'goal-a', 'task-02', runId2);
+  const lockDir2 = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-goal-a-lock-2-')));
   try {
     await assert.rejects(
-      () => executeGoalATask02NativeExperiment({ runId: runId2, outputDir: outputDir2, runner: hostModal.runDispatch }),
+      () => executeGoalATask02NativeExperiment({ runId: runId2, outputDir: outputDir2, lockFilePath: path.join(lockDir2, 'host.lock'), runner: hostModal.runDispatch }),
       /modal state/,
     );
   } finally {
     hostModal.cleanup();
     await rm(outputDir2, { recursive: true, force: true });
+    await rm(lockDir2, { recursive: true, force: true });
   }
 });
 

@@ -15,7 +15,15 @@ import {
   type NativeInspectionExtension,
 } from '../../renderer-contracts/src/native-inspection.ts';
 import { normalizeNativeInspectorReport } from '../../renderer-contracts/src/native-inspector-report-normalizer.ts';
-import type { DurableHostLockHandle } from './durable-host-lock.ts';
+import {
+  COORDINATED_HOST_LOCK_PATH,
+  DurableHostLockHandle,
+  HostLockStateError,
+  normalizeLockPathForComparison,
+  probeProcessState,
+  withDurableHostLock,
+  type HostLockPayload,
+} from './durable-host-lock.ts';
 import { resolveNativeTarget, type TrustedTargetEvidence } from './target-resolver.ts';
 
 const PACKAGE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -108,6 +116,12 @@ export interface RunnerLifecycleEvent {
 }
 
 export interface CreateOsascriptRunnerOptions {
+  /** Required live durable host lock handle bound to the canonical lock domain. */
+  readonly durableLock: DurableHostLockHandle;
+  /** Expected canonical lock file path (defaults to COORDINATED_HOST_LOCK_PATH; custom path permitted only under NODE_TEST_CONTEXT). */
+  readonly expectedLockFilePath?: string;
+  /** Maximum heartbeat age in milliseconds before the lock handle is treated as expired (defaults to 60_000). */
+  readonly staleTimeoutMs?: number;
   /** Synchronous trusted gate immediately before spawning the host command. */
   readonly beforeSpawn?: (input: AppleEventDispatchInput) => void;
   readonly appName?: string;
@@ -117,7 +131,25 @@ export interface CreateOsascriptRunnerOptions {
   readonly allowedBinaries?: readonly string[];
   readonly allowedScriptRoot?: string;
   readonly spawn?: typeof nodeSpawn;
-  readonly durableLock?: DurableHostLockHandle;
+  readonly onLifecycle?: (event: RunnerLifecycleEvent) => void | Promise<void>;
+  readonly signal?: AbortSignal;
+  readonly maxStdoutBytes?: number;
+  readonly maxStderrBytes?: number;
+}
+
+export interface CreateRecoveryOsascriptRunnerOptions {
+  readonly recoveryBinding: {
+    readonly jobId: string;
+    readonly hostLockId: string;
+    readonly lockPath: typeof COORDINATED_HOST_LOCK_PATH;
+  };
+  readonly appName?: string;
+  readonly hostRuntimeJsxPath?: string;
+  readonly queue?: SingleFlightQueue;
+  readonly executablePath?: string;
+  readonly allowedBinaries?: readonly string[];
+  readonly allowedScriptRoot?: string;
+  readonly spawn?: typeof nodeSpawn;
   readonly onLifecycle?: (event: RunnerLifecycleEvent) => void | Promise<void>;
   readonly signal?: AbortSignal;
   readonly maxStdoutBytes?: number;
@@ -387,16 +419,177 @@ function escapeExtendScriptString(value: string): string {
   return JSON.stringify(value);
 }
 
-export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerOptions): AppleEventScriptRunner {
-  const rawAppName = options?.appName ?? DEFAULT_INDESIGN_APP_NAME;
-  const rawHostRuntimeJsxPath = options?.hostRuntimeJsxPath ?? DEFAULT_HOST_RUNTIME_JSX_PATH;
-  const rawExecutablePath = options?.executablePath ?? DEFAULT_OSASCRIPT_PATH;
-  const rawAllowedBinaries = options?.allowedBinaries ?? DEFAULT_ALLOWED_RUNNER_BINARIES;
-  const rawAllowedScriptRoot = options?.allowedScriptRoot;
-  const maxStdoutBytes = options?.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES;
-  const maxStderrBytes = options?.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES;
-  const spawnFn = options?.spawn ?? nodeSpawn;
-  const queue = options?.queue ?? defaultHostQueue;
+const DEFAULT_RUNNER_LOCK_STALE_TIMEOUT_MS = 60_000;
+const ALLOWED_RECOVERY_OPERATIONS = new Set<string>([
+  'preflight-host',
+  'inspect-target-document',
+  'close-target-document',
+  'close-synthetic-fixture',
+]);
+
+function resolveExpectedRunnerLockPath(expectedLockFilePath?: string): string {
+  if (expectedLockFilePath === undefined) {
+    return COORDINATED_HOST_LOCK_PATH;
+  }
+  if (
+    typeof expectedLockFilePath !== 'string' ||
+    expectedLockFilePath.length === 0 ||
+    hasControlOrNul(expectedLockFilePath) ||
+    !path.isAbsolute(expectedLockFilePath)
+  ) {
+    throw new HostLockStateError('INVALID_HOST_LOCK_PATH: expectedLockFilePath must be an absolute printable path.');
+  }
+  const normalizedExpected = normalizeLockPathForComparison(expectedLockFilePath);
+  const normalizedCoordinated = normalizeLockPathForComparison(COORDINATED_HOST_LOCK_PATH);
+  if (normalizedExpected !== normalizedCoordinated && !process.env.NODE_TEST_CONTEXT) {
+    throw new HostLockStateError(
+      `HOST_LOCK_PATH_MISMATCH: live AppleEvent dispatch requires lock bound to ${COORDINATED_HOST_LOCK_PATH} (got ${expectedLockFilePath}).`,
+    );
+  }
+  return expectedLockFilePath;
+}
+
+function assertActiveDurableLock(
+  durableLock: unknown,
+  expectedLockFilePath: string,
+  staleTimeoutMs: number,
+): asserts durableLock is DurableHostLockHandle {
+  if (!(durableLock instanceof DurableHostLockHandle)) {
+    throw new HostLockStateError(
+      'HOST_LOCK_REQUIRED: createOsascriptAppleEventRunner requires a live DurableHostLockHandle.',
+    );
+  }
+  if (durableLock.isReleased) {
+    throw new HostLockStateError(
+      `HOST_LOCK_RELEASED: cannot dispatch AppleEvent with a released lock handle (job=${durableLock.payload.jobId}).`,
+    );
+  }
+  if (
+    durableLock.state !== 'reserved' &&
+    durableLock.state !== 'response-received' &&
+    durableLock.state !== 'dispatched'
+  ) {
+    throw new HostLockStateError(
+      `HOST_LOCK_NOT_DISPATCHABLE: lock handle is in non-dispatchable state "${durableLock.state}" (job=${durableLock.payload.jobId}).`,
+    );
+  }
+  const actualLockPath = normalizeLockPathForComparison(durableLock.lockFilePath);
+  const expectedNormalized = normalizeLockPathForComparison(expectedLockFilePath);
+  if (actualLockPath !== expectedNormalized) {
+    throw new HostLockStateError(
+      `HOST_LOCK_PATH_MISMATCH: lock handle is bound to ${durableLock.lockFilePath}, expected ${expectedLockFilePath}.`,
+    );
+  }
+  if (!Number.isSafeInteger(staleTimeoutMs) || staleTimeoutMs < 1) {
+    throw new HostLockStateError('INVALID_STALE_TIMEOUT: staleTimeoutMs must be a positive integer.');
+  }
+  const heartbeatMs = Date.parse(durableLock.payload.heartbeatAt);
+  if (!Number.isFinite(heartbeatMs) || Date.now() - heartbeatMs > staleTimeoutMs) {
+    throw new HostLockStateError(
+      `HOST_LOCK_EXPIRED: lock handle heartbeat is stale or invalid (heartbeatAt=${durableLock.payload.heartbeatAt}).`,
+    );
+  }
+}
+
+async function verifyStoppedRecoveryLockOnDisk(binding: {
+  readonly jobId: string;
+  readonly hostLockId: string;
+  readonly lockPath: string;
+}): Promise<void> {
+  if (
+    !binding ||
+    binding.lockPath !== COORDINATED_HOST_LOCK_PATH ||
+    typeof binding.jobId !== 'string' ||
+    binding.jobId.length === 0 ||
+    typeof binding.hostLockId !== 'string' ||
+    binding.hostLockId.length === 0
+  ) {
+    throw new HostLockStateError('INVALID_RECOVERY_BINDING: recovery runner requires a valid COORDINATED_HOST_LOCK_PATH binding.');
+  }
+  const before = await lstat(binding.lockPath).catch(() => null);
+  if (!before || !before.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
+    throw new HostLockStateError('RECOVERY_LOCK_UNSAFE_OR_MISSING: expected regular single-link host lock at COORDINATED_HOST_LOCK_PATH.');
+  }
+  const handle = await open(binding.lockPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  let payload: HostLockPayload;
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== before.dev || stat.ino !== before.ino) {
+      throw new HostLockStateError('RECOVERY_LOCK_CHANGED: host lock identity changed during inspection.');
+    }
+    payload = JSON.parse(await handle.readFile('utf8')) as HostLockPayload;
+  } finally {
+    await handle.close();
+  }
+  if (
+    payload.jobId !== binding.jobId ||
+    payload.lockId !== binding.hostLockId ||
+    probeProcessState(payload.pid) !== 'dead'
+  ) {
+    throw new HostLockStateError('RECOVERY_LOCK_MISMATCH_OR_LIVE_OWNER: recovery dispatch requires a matching stopped-owner host lock.');
+  }
+}
+
+export function createOsascriptAppleEventRunner(options: CreateOsascriptRunnerOptions): AppleEventScriptRunner {
+  const expectedLockFilePath = resolveExpectedRunnerLockPath(options?.expectedLockFilePath);
+  const staleTimeoutMs = options?.staleTimeoutMs ?? DEFAULT_RUNNER_LOCK_STALE_TIMEOUT_MS;
+  assertActiveDurableLock(options?.durableLock, expectedLockFilePath, staleTimeoutMs);
+  return createOsascriptAppleEventRunnerInternal({
+    ...options,
+    expectedLockFilePath,
+    staleTimeoutMs,
+  });
+}
+
+/**
+ * Operator recovery runner bound to an existing stopped-owner host lock at
+ * COORDINATED_HOST_LOCK_PATH. Refuses dispatch if the lock is missing, live,
+ * or mismatched, and permits only recovery inspection/close operations.
+ */
+export function createRecoveryOsascriptAppleEventRunner(
+  options: CreateRecoveryOsascriptRunnerOptions,
+): AppleEventScriptRunner {
+  if (
+    !options?.recoveryBinding ||
+    options.recoveryBinding.lockPath !== COORDINATED_HOST_LOCK_PATH ||
+    !options.recoveryBinding.jobId ||
+    !options.recoveryBinding.hostLockId
+  ) {
+    throw new HostLockStateError('INVALID_RECOVERY_BINDING: recovery runner requires a valid COORDINATED_HOST_LOCK_PATH binding.');
+  }
+  return createOsascriptAppleEventRunnerInternal({
+    appName: options.appName,
+    hostRuntimeJsxPath: options.hostRuntimeJsxPath,
+    queue: options.queue,
+    executablePath: options.executablePath,
+    allowedBinaries: options.allowedBinaries,
+    allowedScriptRoot: options.allowedScriptRoot,
+    spawn: options.spawn,
+    onLifecycle: options.onLifecycle,
+    signal: options.signal,
+    maxStdoutBytes: options.maxStdoutBytes,
+    maxStderrBytes: options.maxStderrBytes,
+    recoveryBinding: options.recoveryBinding,
+  });
+}
+
+interface InternalOsascriptRunnerOptions extends Omit<CreateOsascriptRunnerOptions, 'durableLock'> {
+  readonly durableLock?: DurableHostLockHandle;
+  readonly recoveryBinding?: CreateRecoveryOsascriptRunnerOptions['recoveryBinding'];
+}
+
+function createOsascriptAppleEventRunnerInternal(options: InternalOsascriptRunnerOptions): AppleEventScriptRunner {
+  const rawAppName = options.appName ?? DEFAULT_INDESIGN_APP_NAME;
+  const rawHostRuntimeJsxPath = options.hostRuntimeJsxPath ?? DEFAULT_HOST_RUNTIME_JSX_PATH;
+  const rawExecutablePath = options.executablePath ?? DEFAULT_OSASCRIPT_PATH;
+  const rawAllowedBinaries = options.allowedBinaries ?? DEFAULT_ALLOWED_RUNNER_BINARIES;
+  const rawAllowedScriptRoot = options.allowedScriptRoot;
+  const maxStdoutBytes = options.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES;
+  const maxStderrBytes = options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES;
+  const spawnFn = options.spawn ?? nodeSpawn;
+  const queue = options.queue ?? defaultHostQueue;
+  const expectedLockFilePath = options.expectedLockFilePath ?? COORDINATED_HOST_LOCK_PATH;
+  const staleTimeoutMs = options.staleTimeoutMs ?? DEFAULT_RUNNER_LOCK_STALE_TIMEOUT_MS;
 
   return async (input: AppleEventDispatchInput): Promise<AppleEventDispatchOutput> => {
     return queue.enqueue(async () => {
@@ -420,6 +613,21 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
       }
 
       try {
+        const durableLock = options.durableLock;
+        const recoveryBinding = options.recoveryBinding;
+        if (recoveryBinding) {
+          const operation = typeof input?.params?.operation === 'string' ? input.params.operation : '';
+          if (!ALLOWED_RECOVERY_OPERATIONS.has(operation)) {
+            throw new HostLockStateError(
+              `RECOVERY_OPERATION_FORBIDDEN: operation "${operation || 'unknown'}" is not permitted on a recovery runner.`,
+            );
+          }
+          await verifyStoppedRecoveryLockOnDisk(recoveryBinding);
+        } else {
+          assertActiveDurableLock(durableLock, expectedLockFilePath, staleTimeoutMs);
+          await durableLock.verifyOnDiskOwnership();
+        }
+
         const appName = assertSafeIdentifierString(rawAppName, 'appName', 128);
         if (!Number.isSafeInteger(maxStdoutBytes) || maxStdoutBytes < 1024 || maxStdoutBytes > 4 * 1024 * 1024) {
           throw new RunnerSandboxError('RUNNER_INVALID_INPUT', 'maxStdoutBytes must be an integer between 1024 and 4194304.');
@@ -475,14 +683,8 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
         }
 
         const safeRunDir = await verifySafeRunDirectory(input?.runDir);
-        const durableLock = options?.durableLock;
         if (durableLock) {
-          if (durableLock.isReleased || (durableLock.state !== 'reserved' && durableLock.state !== 'response-received' && durableLock.state !== 'dispatched')) {
-            throw new RunnerSandboxError(
-              'RUNNER_INVALID_INPUT',
-              `Durable host lock is not in a dispatchable state (${durableLock.state}, released=${String(durableLock.isReleased)}).`,
-            );
-          }
+          assertActiveDurableLock(durableLock, expectedLockFilePath, staleTimeoutMs);
         }
 
         if (combinedSignal?.aborted) {
@@ -520,11 +722,18 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
         ];
         const osascriptArgs = appleScriptLines.flatMap((line) => ['-e', line]);
 
-        if (durableLock && (durableLock.state === 'reserved' || durableLock.state === 'response-received')) {
-          await durableLock.transitionState('dispatched', { stepName, appName });
-        }
+        let transitionedToDispatched = false;
         if (durableLock) {
+          assertActiveDurableLock(durableLock, expectedLockFilePath, staleTimeoutMs);
+          if (durableLock.state === 'reserved' || durableLock.state === 'response-received') {
+            await durableLock.transitionState('dispatched', { stepName, appName });
+            transitionedToDispatched = true;
+          } else {
+            await durableLock.verifyOnDiskOwnership();
+          }
           await emit('locked');
+        } else if (recoveryBinding) {
+          await verifyStoppedRecoveryLockOnDisk(recoveryBinding);
         }
 
         let child: ChildProcess | undefined;
@@ -684,7 +893,7 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
           }
 
           await emit('response-received', { pid: child.pid, exitCode: close.code });
-          if (durableLock && durableLock.state === 'dispatched') {
+          if (durableLock && transitionedToDispatched && durableLock.state === 'dispatched') {
             await durableLock.transitionState('response-received', { stepName, durationMs });
           }
 
@@ -780,6 +989,8 @@ export interface GoalATask02ExperimentOptions {
   readonly hostRuntimeJsxPath?: string;
   readonly runner?: AppleEventScriptRunner;
   readonly runId?: string;
+  /** Explicit host lock file path (defaults to COORDINATED_HOST_LOCK_PATH). */
+  readonly lockFilePath?: string;
 }
 
 export interface GoalATask02ExperimentResult {
@@ -876,15 +1087,44 @@ export async function executeGoalATask02NativeExperiment(
 
   const hostRuntimeJsxPath = path.resolve(options?.hostRuntimeJsxPath ?? DEFAULT_HOST_RUNTIME_JSX_PATH);
   const sourceGeneratorBefore = await verifyAndHashRegularFile(hostRuntimeJsxPath);
-  const runner = options?.runner ?? createOsascriptAppleEventRunner({ hostRuntimeJsxPath: sourceGeneratorBefore.canonicalPath });
+  const lockFilePath = options?.lockFilePath ?? COORDINATED_HOST_LOCK_PATH;
+  const expectedLockFilePath = resolveExpectedRunnerLockPath(lockFilePath);
 
-  // 1. Non-destructive host preflight
-  const preflightDispatch = await runner({
-    runDir: outputDir,
-    stepName: '01-preflight',
-    params: { operation: 'preflight-host' },
-    timeoutMs: 10_000,
-  });
+  return await withDurableHostLock(
+    `goal-a-task-02-${runId}`,
+    async (lock) => {
+      const baseRunner = options?.runner;
+      const runner: AppleEventScriptRunner = baseRunner
+        ? async (input) => {
+            assertActiveDurableLock(lock, expectedLockFilePath, DEFAULT_RUNNER_LOCK_STALE_TIMEOUT_MS);
+            await lock.verifyOnDiskOwnership();
+            let transitioned = false;
+            if (lock.state === 'reserved' || lock.state === 'response-received') {
+              await lock.transitionState('dispatched', {
+                stepName: input.stepName,
+                operation: typeof input.params?.operation === 'string' ? input.params.operation : 'unknown',
+              });
+              transitioned = true;
+            }
+            const response = await baseRunner(input);
+            if (transitioned && lock.state === 'dispatched') {
+              await lock.transitionState('response-received', { stepName: input.stepName });
+            }
+            return response;
+          }
+        : createOsascriptAppleEventRunner({
+            durableLock: lock,
+            expectedLockFilePath,
+            hostRuntimeJsxPath: sourceGeneratorBefore.canonicalPath,
+          });
+
+      // 1. Non-destructive host preflight
+      const preflightDispatch = await runner({
+        runDir: outputDir,
+        stepName: '01-preflight',
+        params: { operation: 'preflight-host' },
+        timeoutMs: 10_000,
+      });
   if (!preflightDispatch.parsedResult.ok) {
     throw new Error(`Host preflight failed: ${String(preflightDispatch.parsedResult.error ?? 'unknown')}`);
   }
@@ -1220,6 +1460,13 @@ export async function executeGoalATask02NativeExperiment(
     normalizedEnvelope: normalized.envelope,
   };
 
-  await writePrivateFileExclusive(evidenceReportPath, `${JSON.stringify(resultSummary, null, 2)}\n`);
-  return resultSummary;
+      await writePrivateFileExclusive(evidenceReportPath, `${JSON.stringify(resultSummary, null, 2)}\n`);
+      return resultSummary;
+    },
+    {
+      workspaceRoot,
+      lockFilePath: expectedLockFilePath,
+      heartbeatIntervalMs: 0,
+    },
+  );
 }

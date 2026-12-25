@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DEFAULT_INDESIGN_APP_NAME } from './appleevent-runner.ts';
 
@@ -125,13 +124,26 @@ class StaleLockDecisionRequired extends Error {
 
 export interface DurableHostLockOptions {
   readonly workspaceRoot?: string;
-  readonly lockFilePath?: string;
+  readonly lockFilePath: string;
   readonly heartbeatIntervalMs?: number;
   readonly staleTimeoutMs?: number;
   readonly hostIdentity?: string;
   /** Optional allowlist of approved host identities (fail-closed when supplied). */
   readonly allowedHostIdentities?: readonly string[];
   readonly reconcileStaleLock?: (existing: HostLockPayload) => Promise<boolean>;
+}
+
+export function normalizeLockPathForComparison(lockFilePath: string): string {
+  const resolved = path.resolve(lockFilePath);
+  if (process.platform === 'darwin') {
+    if (resolved === '/private/tmp' || resolved.startsWith('/private/tmp/')) {
+      return resolved.slice('/private'.length);
+    }
+    if (resolved === '/private/var' || resolved.startsWith('/private/var/')) {
+      return resolved.slice('/private'.length);
+    }
+  }
+  return resolved;
 }
 
 const VALID_TRANSITIONS: Record<ReservationState, readonly ReservationState[]> = {
@@ -334,6 +346,25 @@ export class DurableHostLockHandle {
 
   get isReleased(): boolean {
     return this._isReleased;
+  }
+
+  async verifyOnDiskOwnership(): Promise<void> {
+    if (this._isReleased) {
+      throw new HostLockStateError('HOST_LOCK_RELEASED: lock handle has already been released.');
+    }
+    if (this._writeFailed) {
+      throw new HostLockStateError('HOST_LOCK_UPDATE_FAILED_RECONCILIATION_REQUIRED');
+    }
+    const verified = await verifyLockFileIdentityAndLockId(
+      this._lockFilePath,
+      this._fileIdentity,
+      this._payload.lockId,
+    );
+    if (verified !== 'match') {
+      throw new HostLockStateError(
+        `HOST_LOCK_OWNERSHIP_INVALID: on-disk lock at ${this._lockFilePath} verification returned "${verified}".`,
+      );
+    }
   }
 
   async transitionState(nextState: ReservationState, details?: Record<string, unknown>): Promise<void> {
@@ -548,20 +579,6 @@ function isValidHostLockPayload(value: unknown): value is HostLockPayload {
   );
 }
 
-export function resolveMachineWideLockFilePath(): string {
-  if (process.env.FOLIOWEAVE_HOST_LOCK_PATH) {
-    return path.resolve(process.env.FOLIOWEAVE_HOST_LOCK_PATH);
-  }
-  return path.join(tmpdir(), 'folioweave-host-lock', 'native-indesign-host.lock');
-}
-
-export function resolveDefaultLockFilePath(workspaceRoot?: string): string {
-  // InDesign is a machine-wide singleton. Workspace-local locks permit two
-  // worktrees to publish concurrently into the same host process.
-  void workspaceRoot;
-  return resolveMachineWideLockFilePath();
-}
-
 const DEFAULT_LOCK_RACE_RETRIES = 4;
 
 /** Explicit operator recovery only, after the authority has fenced the original
@@ -615,13 +632,16 @@ async function releaseStoppedPreIntentHostLockGuarded(binding: {
 
 export async function acquireDurableHostLock(
   jobId: string,
-  options?: DurableHostLockOptions,
+  options: DurableHostLockOptions,
   reservedLockId?: string,
 ): Promise<DurableHostLockHandle> {
   if (reservedLockId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(reservedLockId)) {
     throw new HostLockStateError('INVALID_RESERVED_LOCK_ID');
   }
-  const lockFilePath = options?.lockFilePath ?? resolveDefaultLockFilePath(options?.workspaceRoot);
+  const lockFilePath = options?.lockFilePath;
+  if (typeof lockFilePath !== 'string' || lockFilePath.length === 0 || /[\u0000-\u001f\u007f]/.test(lockFilePath) || !path.isAbsolute(lockFilePath)) {
+    throw new HostLockStateError('Invalid lockFilePath: an explicit absolute printable path is required.');
+  }
   if (options?.reconcileStaleLock) {
     const actual = await normalizeAllowedSystemPrefix(path.resolve(lockFilePath));
     const coordinated = await normalizeAllowedSystemPrefix(COORDINATED_HOST_LOCK_PATH);
@@ -654,15 +674,15 @@ export async function acquireDurableHostLock(
 
 async function acquireDurableHostLockInternal(
   jobId: string,
-  options: DurableHostLockOptions | undefined,
+  options: DurableHostLockOptions,
   raceRetriesRemaining: number,
   reservedLockId?: string,
 ): Promise<DurableHostLockHandle> {
   if (typeof jobId !== 'string' || jobId.trim().length === 0 || /[\u0000-\u001f\u007f]/.test(jobId)) {
     throw new HostLockStateError('Invalid jobId: must be a non-empty printable string.');
   }
-  const lockFilePath = options?.lockFilePath ?? resolveDefaultLockFilePath(options?.workspaceRoot);
-  if (/[\u0000-\u001f\u007f]/.test(lockFilePath) || !path.isAbsolute(lockFilePath)) {
+  const lockFilePath = options?.lockFilePath;
+  if (typeof lockFilePath !== 'string' || lockFilePath.length === 0 || /[\u0000-\u001f\u007f]/.test(lockFilePath) || !path.isAbsolute(lockFilePath)) {
     throw new HostLockStateError(`Invalid lockFilePath: must be an absolute printable path.`);
   }
   const lockDir = path.dirname(lockFilePath);
@@ -847,7 +867,7 @@ async function acquireDurableHostLockInternal(
 export async function withDurableHostLock<T>(
   jobId: string,
   fn: (lock: DurableHostLockHandle) => Promise<T>,
-  options?: DurableHostLockOptions,
+  options: DurableHostLockOptions,
   reservedLockId?: string,
 ): Promise<T> {
   const lock = await acquireDurableHostLock(jobId, options, reservedLockId);
@@ -860,6 +880,12 @@ export async function withDurableHostLock<T>(
       try {
         await lock.transitionState('unknown-outcome', { error: String(err) });
         await lock.transitionState('reconciliation-required');
+      } catch (_transErr) {
+        // preserve original error
+      }
+    } else if (lock.state === 'unknown-outcome') {
+      try {
+        await lock.transitionState('reconciliation-required', { error: String(err) });
       } catch (_transErr) {
         // preserve original error
       }

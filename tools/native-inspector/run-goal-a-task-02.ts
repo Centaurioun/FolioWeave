@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { executeGoalATask02NativeExperiment } from '../../packages/native-bridge/src/appleevent-runner.ts';
+import { COORDINATED_HOST_LOCK_PATH } from '../../packages/native-bridge/src/durable-host-lock.ts';
 
 function parseArgs(argv: string[]): { outputDir?: string; runId?: string; help?: boolean } {
   const out: { outputDir?: string; runId?: string; help?: boolean } = {};
@@ -38,6 +39,7 @@ async function main(): Promise<void> {
   }
 
   const result = await executeGoalATask02NativeExperiment({
+    lockFilePath: COORDINATED_HOST_LOCK_PATH,
     ...(args.outputDir ? { outputDir: args.outputDir } : {}),
     ...(args.runId ? { runId: args.runId } : {}),
   });
