@@ -57,3 +57,20 @@ git diff --check c6e644f7d07546173fe8bef410967950529b704a..HEAD
 TypeScript and the diff check passed. IPC tests used temporary local Unix
 sockets and synthetic credentials. This selection does not establish full
 repository qualification, production deployment or external provider behavior.
+
+## Final verification amendment
+
+The separate final verifier found that numeric request ID 0 was treated as
+absent by the SDK cancellation path. Commit
+`888969761de46a9b3194b68407cf1ba18f277086` (tree
+`fedf3bbc048c8e2e9e2d307a02d444e7d339ac5b`) translates zero to a bounded
+private SDK ID, restores the wire ID, guards collisions, and permits zero in
+IPC cancellation retirement. The verifier reran the 13-file selection above:
+66 passed, zero failed or skipped. Typecheck and the baseline diff check passed.
+Actual in-memory SDK cancellation and local IPC regressions cover zero and
+nonzero IDs and late responses. This remains synthetic local evidence.
+
+The full local canonical suite passed 1,268/1,268, the production build
+completed, and Chromium E2E passed 24/24. These runs used the corrected code
+at `888969761de46a9b3194b68407cf1ba18f277086`; this amendment changes only
+documentation. Exact-head hosted CI remains a separate publication gate.
