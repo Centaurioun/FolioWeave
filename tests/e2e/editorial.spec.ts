@@ -1,5 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './fixtures.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../../packages/fixtures/src/index.ts';
 
 const syntheticProject = '[G2 SYNTHETIC TEST] Editorial E2E workspace';
@@ -483,7 +483,14 @@ test('keeps navigation, proof panes, filenames, and focus usable at required wid
 test('announces upload errors and passes axe checks on empty and comparison states', async ({ page }) => {
   const checkA11y = async () => {
     await page.mouse.move(0, 0);
-    await page.waitForTimeout(200);
+    await expect(page.locator('#main-content')).toBeVisible();
+    await page.evaluate(async () => {
+      const finiteAnimations = document
+        .getAnimations()
+        .filter((animation) => animation.effect?.getTiming().iterations !== Infinity);
+      await Promise.allSettled(finiteAnimations.map((animation) => animation.finished));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    });
     return new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
   };
   await page.goto('/');

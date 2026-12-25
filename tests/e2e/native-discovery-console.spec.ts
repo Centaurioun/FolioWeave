@@ -1,9 +1,9 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from './fixtures.ts';
 
 const pairingSecret = 'e2e-only-synthetic-local-pairing-secret-123456';
 
-async function pair(page: import('@playwright/test').Page) {
+async function pair(page: Page) {
   await page.goto('/local-pairing');
   await page.getByLabel('Local pairing secret').fill(pairingSecret);
   const response = page.waitForResponse((item) => item.url().endsWith('/api/local-identity/pair'));
@@ -11,7 +11,7 @@ async function pair(page: import('@playwright/test').Page) {
   expect((await response).status()).toBe(200);
 }
 
-async function openConsole(page: import('@playwright/test').Page) {
+async function openConsole(page: Page) {
   await pair(page);
   await page.goto('/native-discovery');
   await expect(page.getByRole('heading', { name: 'Stage 0 Discovery Operator Console' })).toBeVisible();
