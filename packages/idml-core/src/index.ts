@@ -121,9 +121,21 @@ export function inspectRawZipCentralDirectory(
     );
   }
 
+  const entriesOnDisk = buffer.readUInt16LE(eocdOffset + 8);
   const totalEntriesDeclared = buffer.readUInt16LE(eocdOffset + 10);
   const cdSize = buffer.readUInt32LE(eocdOffset + 12);
   const cdOffset = buffer.readUInt32LE(eocdOffset + 16);
+
+  if (
+    entriesOnDisk === 0xffff ||
+    totalEntriesDeclared === 0xffff ||
+    cdSize === 0xffffffff ||
+    cdOffset === 0xffffffff
+  ) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP64 merkezi dizin başlıkları desteklenmiyor.`
+    );
+  }
 
   if (totalEntriesDeclared === 0) {
     throw new Error(`BOS_${limits.archiveLabel}_ARSIVI: ZIP arşivi hiçbir girdi içermiyor.`);
@@ -134,7 +146,8 @@ export function inspectRawZipCentralDirectory(
     );
   }
 
-  if (cdOffset + cdSize > buffer.byteLength) {
+  const cdEnd = cdOffset + cdSize;
+  if (cdEnd > buffer.byteLength) {
     throw new Error(
       `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin sınırları dosya boyutunu aşıyor.`
     );
@@ -143,11 +156,14 @@ export function inspectRawZipCentralDirectory(
   let offset = cdOffset;
   let declaredTotalUncompressed = 0;
   let entriesInspected = 0;
+  const seenEntryNames = new Set<string>();
 
-  while (offset + 46 <= cdOffset + cdSize && entriesInspected < totalEntriesDeclared) {
+  while (offset + 46 <= cdEnd && entriesInspected < totalEntriesDeclared) {
     const sig = buffer.readUInt32LE(offset);
     if (sig !== 0x02014b50) {
-      break;
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin başlık imzası geçersiz (0x${sig.toString(16)}).`
+      );
     }
 
     const compressedSize = buffer.readUInt32LE(offset + 20);
@@ -156,7 +172,8 @@ export function inspectRawZipCentralDirectory(
     const extraLen = buffer.readUInt16LE(offset + 30);
     const commentLen = buffer.readUInt16LE(offset + 32);
 
-    if (offset + 46 + fileNameLen > buffer.byteLength) {
+    const nextOffset = offset + 46 + fileNameLen + extraLen + commentLen;
+    if (offset + 46 + fileNameLen > cdEnd || nextOffset > cdEnd) {
       throw new Error(`BOZUK_${limits.archiveLabel}_ARSIVI: Bozuk ZIP dosya adı alanı.`);
     }
 
@@ -166,6 +183,12 @@ export function inspectRawZipCentralDirectory(
         `GUVENSIZ_ARSIV_YOLU: Arşiv içinde geçersiz veya dizin aşımı (Zip-Slip) içeren yol tespit edildi: "${rawEntryName}".`
       );
     }
+    if (seenEntryNames.has(rawEntryName)) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: Arşiv içinde yinelenen girdi yolu tespit edildi: "${rawEntryName}".`
+      );
+    }
+    seenEntryNames.add(rawEntryName);
 
     if (uncompressedSize > limits.maxSingleEntryUncompressedBytes) {
       throw new Error(
@@ -187,8 +210,14 @@ export function inspectRawZipCentralDirectory(
       );
     }
 
-    offset += 46 + fileNameLen + extraLen + commentLen;
+    offset = nextOffset;
     entriesInspected++;
+  }
+
+  if (entriesInspected !== totalEntriesDeclared || offset !== cdEnd) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin bütünlüğü bozuk (incelenen girdi: ${entriesInspected}/${totalEntriesDeclared}).`
+    );
   }
 }
 
@@ -613,9 +642,11 @@ export async function inspectIdmlBuffer(
       category: classifyZipEntry(name),
     });
 
-    if (name.endsWith('.xml') || name === 'mimetype') {
+    const lowerName = name.toLowerCase();
+    const isXmlOrRels = lowerName.endsWith('.xml') || lowerName.endsWith('.rels');
+    if (isXmlOrRels || name === 'mimetype') {
       const text = entry.buffer.toString('utf8');
-      if (name.endsWith('.xml')) {
+      if (isXmlOrRels) {
         assertXmlSafeNoEntities(text, name);
       }
       rawFiles.set(name, text);

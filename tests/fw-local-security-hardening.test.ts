@@ -4,6 +4,13 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from '
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import JSZip from 'jszip';
+import {
+  inspectIdmlBuffer,
+  inspectRawZipCentralDirectory,
+  loadAndValidateZipArchive,
+  type ZipSecurityLimits,
+} from '../packages/idml-core/src/index.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import {
   APP_DISPOSITIONS,
@@ -28,7 +35,7 @@ import { isSafeLocalMutationRequest } from '../src/server/request-origin.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 
 const VALID_SECRET = 'fw-hardening-secret-at-least-32-chars-01';
 const SHA_A = 'a'.repeat(64);
@@ -398,4 +405,162 @@ test('FW-06-006: AIConsentGrants enforces explicit opt-in, strict scope validati
   assert.equal(grants.revoke('non-existent'), false);
   assert.equal(grants.activeGrantCount, 0);
   assert.equal(grants.consume(t2, 'proj-1', 'art-2', SHA_B), false);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Shared ZIP Loader & IDML .rels XXE Hardening
+// ---------------------------------------------------------------------------
+
+function locateZipEocd(buffer: Buffer): { eocdOffset: number; cdOffset: number; cdSize: number; totalEntries: number } {
+  const minEocdOffset = Math.max(0, buffer.byteLength - 65557);
+  for (let i = buffer.byteLength - 22; i >= minEocdOffset; i--) {
+    if (buffer.readUInt32LE(i) === 0x06054b50) {
+      return {
+        eocdOffset: i,
+        totalEntries: buffer.readUInt16LE(i + 10),
+        cdSize: buffer.readUInt32LE(i + 12),
+        cdOffset: buffer.readUInt32LE(i + 16),
+      };
+    }
+  }
+  throw new Error('EOCD not found in test fixture');
+}
+
+const TEST_IDML_ZIP_LIMITS: ZipSecurityLimits = {
+  archiveLabel: 'IDML',
+  maxCompressedBytes: 10 * 1024 * 1024,
+  maxUncompressedBytes: 20 * 1024 * 1024,
+  maxSingleEntryUncompressedBytes: 10 * 1024 * 1024,
+  maxEntries: 500,
+  maxCompressionRatio: 120,
+};
+
+const TEST_DOCX_ZIP_LIMITS: ZipSecurityLimits = {
+  ...TEST_IDML_ZIP_LIMITS,
+  archiveLabel: 'DOCX',
+};
+
+test('ZIP loader rejects duplicate Central Directory entry names pre-decompression', async () => {
+  const zip = new JSZip();
+  zip.file('Stories/Story_1.xml', '<Story Self="s1">benign</Story>');
+  zip.file('Stories/Story_2.xml', '<Story Self="s1">tampered</Story>');
+  const baseBuffer = await zip.generateAsync({ type: 'nodebuffer' });
+
+  // Mutate the second Central Directory entry name to collide with the first
+  const duplicateBuffer = Buffer.from(baseBuffer);
+  const { cdOffset, cdSize } = locateZipEocd(duplicateBuffer);
+  const cdSlice = duplicateBuffer.subarray(cdOffset, cdOffset + cdSize);
+  const secondNameIdx = cdSlice.indexOf('Stories/Story_2.xml');
+  assert.ok(secondNameIdx >= 0, 'second entry name must exist in Central Directory');
+  duplicateBuffer.write('Stories/Story_1.xml', cdOffset + secondNameIdx, 'utf8');
+
+  assert.throws(
+    () => inspectRawZipCentralDirectory(duplicateBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(duplicateBuffer, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+});
+
+test('ZIP loader rejects corrupted Central Directory signatures, truncated counts, trailing bytes, out-of-bounds headers, and ZIP64 sentinels', async () => {
+  const zip = new JSZip();
+  zip.file('designmap.xml', '<Document DOMVersion="19.0" Self="d"/>');
+  zip.file('Stories/Story_a.xml', '<Story Self="a"/>');
+  const baseBuffer = await zip.generateAsync({ type: 'nodebuffer' });
+  const { eocdOffset, cdOffset, totalEntries } = locateZipEocd(baseBuffer);
+  assert.ok(totalEntries >= 2, 'fixture must contain at least 2 entries');
+
+  // 1. Bad Central Directory signature on second entry (previously silently broke out of loop)
+  const firstFileNameLen = baseBuffer.readUInt16LE(cdOffset + 28);
+  const firstExtraLen = baseBuffer.readUInt16LE(cdOffset + 30);
+  const firstCommentLen = baseBuffer.readUInt16LE(cdOffset + 32);
+  const secondHeaderOffset = cdOffset + 46 + firstFileNameLen + firstExtraLen + firstCommentLen;
+  const badSigBuffer = Buffer.from(baseBuffer);
+  badSigBuffer.writeUInt32LE(0xdeadbeef, secondHeaderOffset);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(badSigBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 2. Truncated entry count: EOCD declares more entries than present in Central Directory
+  const truncatedCountBuffer = Buffer.from(baseBuffer);
+  truncatedCountBuffer.writeUInt16LE(totalEntries + 1, eocdOffset + 10);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(truncatedCountBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 3. Trailing bytes / uninspected entries: EOCD declares fewer entries than Central Directory size holds
+  const trailingBytesBuffer = Buffer.from(baseBuffer);
+  trailingBytesBuffer.writeUInt16LE(totalEntries - 1, eocdOffset + 10);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(trailingBytesBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 4. Out-of-bounds entry length (extraLen pushes nextOffset past cdOffset + cdSize)
+  const badBoundsBuffer = Buffer.from(baseBuffer);
+  badBoundsBuffer.writeUInt16LE(0x0400, cdOffset + 30);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(badBoundsBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 5. ZIP64 sentinel headers (0xFFFF entry count and 0xFFFFFFFF directory bounds)
+  const zip64EntriesBuffer = Buffer.from(baseBuffer);
+  zip64EntriesBuffer.writeUInt16LE(0xffff, eocdOffset + 10);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(zip64EntriesBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  const zip64CdSizeBuffer = Buffer.from(baseBuffer);
+  zip64CdSizeBuffer.writeUInt32LE(0xffffffff, eocdOffset + 12);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(zip64CdSizeBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  const zip64CdOffsetBuffer = Buffer.from(baseBuffer);
+  zip64CdOffsetBuffer.writeUInt32LE(0xffffffff, eocdOffset + 16);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(zip64CdOffsetBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+});
+
+test('inspectIdmlBuffer rejects DOCTYPE/ENTITY declarations in .rels and case-variant .RELS/.XML entries while accepting valid IDML/DOCX fixtures', async () => {
+  const validIdml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const validDocx = await buildSyntheticDocxBuffer('simple-article');
+
+  // Positive: valid IDML and DOCX fixtures pass Central Directory, loader, and IDML inspector
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(validIdml, TEST_IDML_ZIP_LIMITS));
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(validDocx, TEST_DOCX_ZIP_LIMITS));
+  const loadedIdml = await loadAndValidateZipArchive(validIdml, TEST_IDML_ZIP_LIMITS);
+  const loadedDocx = await loadAndValidateZipArchive(validDocx, TEST_DOCX_ZIP_LIMITS);
+  assert.ok(loadedIdml.entries.has('designmap.xml'));
+  assert.ok(loadedDocx.entries.has('word/document.xml'));
+
+  // Positive: benign .rels entry inside an IDML archive is accepted
+  const benignRelsZip = await JSZip.loadAsync(validIdml);
+  benignRelsZip.file('Resources/links.rels', '<?xml version="1.0"?><Relationships/>');
+  const benignReport = await inspectIdmlBuffer(await benignRelsZip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'benign-rels',
+    fileName: 'benign-rels.idml',
+  });
+  assert.equal(benignReport.status, 'parsed');
+
+  // Negative: DOCTYPE / ENTITY declarations in .rels, uppercase .RELS, and uppercase .XML must fail with GUVENLIK_IHLALI_XXE
+  const xxePayload = '<!DOCTYPE Relationships [<!ENTITY unsafe "synthetic">]><Relationships/>';
+  for (const entryPath of ['Resources/links.rels', 'Resources/LINKS.RELS', 'Resources/CUSTOM.XML']) {
+    const evilZip = await JSZip.loadAsync(validIdml);
+    evilZip.file(entryPath, xxePayload);
+    const evilBuffer = await evilZip.generateAsync({ type: 'nodebuffer' });
+    await assert.rejects(
+      () => inspectIdmlBuffer(evilBuffer, { fileId: `xxe-${entryPath}`, fileName: 'xxe.idml' }),
+      /GUVENLIK_IHLALI_XXE/,
+    );
+  }
 });
