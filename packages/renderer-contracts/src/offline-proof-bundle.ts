@@ -83,6 +83,7 @@ export interface HumanEditorialReviewExpectation {
   projectId?: string;
   artifactId?: string;
   artifactSha256: string;
+  proofKind?: OfflineProofKind;
 }
 
 export interface HumanEditorialReviewVerificationResult {
@@ -121,6 +122,9 @@ export function verifyHumanEditorialReviewRecord(
   }
   if (expected.artifactId !== undefined && record.artifactId !== expected.artifactId) {
     blockers.push(`Review artifactId "${record.artifactId}" does not match expected "${expected.artifactId}".`);
+  }
+  if (expected.proofKind !== undefined && record.proofKind !== expected.proofKind) {
+    blockers.push(`Review proofKind "${record.proofKind}" does not match expected "${expected.proofKind}".`);
   }
 
   const valid = blockers.length === 0;
@@ -185,16 +189,18 @@ export const PrintVisualPreflightInputSchema = z
   .strict();
 export type PrintVisualPreflightInput = z.input<typeof PrintVisualPreflightInputSchema>;
 
+export const CANONICAL_PREFLIGHT_CHECK_IDS = Object.freeze([
+  'bleed',
+  'color-cmyk-icc',
+  'pdf-ua-tags',
+  'pdf-ua-alt-text',
+  'font-embedding-and-eula-fstype',
+  'effective-image-resolution',
+] as const);
+
 export const PreflightCheckResultSchema = z
   .object({
-    checkId: z.enum([
-      'bleed',
-      'color-cmyk-icc',
-      'pdf-ua-tags',
-      'pdf-ua-alt-text',
-      'font-embedding-and-eula-fstype',
-      'effective-image-resolution',
-    ]),
+    checkId: z.enum(CANONICAL_PREFLIGHT_CHECK_IDS),
     status: PreflightCheckStatusSchema,
     blocking: z.boolean(),
     reason: z.string().min(1).max(1000),
@@ -202,6 +208,17 @@ export const PreflightCheckResultSchema = z
   })
   .strict();
 export type PreflightCheckResult = z.infer<typeof PreflightCheckResultSchema>;
+
+function matchesExactIdSet(actual: readonly string[], expected: readonly string[]): boolean {
+  if (actual.length !== expected.length) {
+    return false;
+  }
+  const actualSet = new Set(actual);
+  if (actualSet.size !== actual.length) {
+    return false;
+  }
+  return expected.every((id) => actualSet.has(id));
+}
 
 export const PrintVisualPreflightReportSchema = z
   .object({
@@ -215,7 +232,114 @@ export const PrintVisualPreflightReportSchema = z
     blockingFailures: z.array(z.string()),
     notTestedChecks: z.array(z.string()),
   })
-  .strict();
+  .strict()
+  .superRefine((report, ctx) => {
+    const seenCheckIds = new Set<string>();
+    const failIds: string[] = [];
+    const notTestedIds: string[] = [];
+
+    for (let i = 0; i < report.checks.length; i++) {
+      const check = report.checks[i];
+      if (seenCheckIds.has(check.checkId)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['checks', i, 'checkId'],
+          message: `Duplicate preflight checkId: ${check.checkId}.`,
+        });
+      }
+      seenCheckIds.add(check.checkId);
+
+      if (check.status === 'FAIL') {
+        failIds.push(check.checkId);
+      } else if (check.status === 'NOT_TESTED') {
+        notTestedIds.push(check.checkId);
+      } else if (check.blocking) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['checks', i, 'blocking'],
+          message: `Passing preflight check "${check.checkId}" cannot be marked blocking.`,
+        });
+      }
+    }
+
+    if (!matchesExactIdSet(report.blockingFailures, failIds)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['blockingFailures'],
+        message: 'blockingFailures must match all FAIL check IDs without duplicates.',
+      });
+    }
+
+    if (!matchesExactIdSet(report.notTestedChecks, notTestedIds)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['notTestedChecks'],
+        message: 'notTestedChecks must match all NOT_TESTED check IDs without duplicates.',
+      });
+    }
+
+    if (report.overallStatus === 'NOT_TESTED' && failIds.length > 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['overallStatus'],
+        message: 'overallStatus="NOT_TESTED" cannot be asserted when FAIL checks exist.',
+      });
+    }
+
+    if (report.overallStatus === 'PASS' || report.printReady) {
+      if (report.overallStatus !== 'PASS') {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['printReady'],
+          message: 'printReady=true requires overallStatus="PASS".',
+        });
+      }
+      if (!report.nativePdfBinaryAvailable) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['nativePdfBinaryAvailable'],
+          message: 'Preflight PASS and printReady=true require nativePdfBinaryAvailable=true.',
+        });
+      }
+      if (!report.nativeFontBinariesAvailable) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['nativeFontBinariesAvailable'],
+          message: 'Preflight PASS and printReady=true require nativeFontBinariesAvailable=true.',
+        });
+      }
+      if (report.blockingFailures.length > 0) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['blockingFailures'],
+          message: 'Preflight PASS and printReady=true cannot have blockingFailures.',
+        });
+      }
+      if (report.notTestedChecks.length > 0) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['notTestedChecks'],
+          message: 'Preflight PASS and printReady=true cannot have notTestedChecks.',
+        });
+      }
+      if (report.checks.some((check) => check.status !== 'PASS' || check.blocking)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['checks'],
+          message: 'Preflight PASS and printReady=true require every check to have status="PASS" and blocking=false.',
+        });
+      }
+      for (const requiredCheckId of CANONICAL_PREFLIGHT_CHECK_IDS) {
+        if (!seenCheckIds.has(requiredCheckId)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['checks'],
+            message: `Preflight PASS and printReady=true require canonical check "${requiredCheckId}".`,
+          });
+        }
+      }
+    }
+  });
 export type PrintVisualPreflightReport = z.infer<typeof PrintVisualPreflightReportSchema>;
 
 export function evaluatePrintVisualPreflight(rawInput: PrintVisualPreflightInput): PrintVisualPreflightReport {
@@ -236,15 +360,40 @@ export function evaluatePrintVisualPreflight(rawInput: PrintVisualPreflightInput
     const { top, right, bottom, left } = input.bleedMm;
     const minBleed = Math.min(top, right, bottom, left);
     const ok = minBleed >= input.requiredBleedMm;
-    checks.push({
-      checkId: 'bleed',
-      status: ok ? 'PASS' : 'FAIL',
-      blocking: !ok,
-      reason: ok
-        ? `All bleed sides meet minimum ${input.requiredBleedMm}mm (min=${minBleed}mm).`
-        : `Insufficient bleed: min=${minBleed}mm is below required ${input.requiredBleedMm}mm.`,
-      measured: { top, right, bottom, left, requiredBleedMm: input.requiredBleedMm },
-    });
+    if (!ok) {
+      checks.push({
+        checkId: 'bleed',
+        status: 'FAIL',
+        blocking: true,
+        reason: `Insufficient bleed: min=${minBleed}mm is below required ${input.requiredBleedMm}mm.`,
+        measured: { top, right, bottom, left, requiredBleedMm: input.requiredBleedMm },
+      });
+    } else if (input.nativePdfBinaryAvailable) {
+      checks.push({
+        checkId: 'bleed',
+        status: 'PASS',
+        blocking: false,
+        reason: `All bleed sides meet minimum ${input.requiredBleedMm}mm (min=${minBleed}mm).`,
+        measured: { top, right, bottom, left, requiredBleedMm: input.requiredBleedMm },
+      });
+    } else {
+      checks.push({
+        checkId: 'bleed',
+        status: input.assertedPrintReady ? 'FAIL' : 'NOT_TESTED',
+        blocking: input.assertedPrintReady,
+        reason: input.assertedPrintReady
+          ? 'Native PDF binary unavailable; bleed measurement cannot be verified for print readiness.'
+          : 'Native PDF binary unavailable; bleed box measurement was not verified.',
+        measured: {
+          top,
+          right,
+          bottom,
+          left,
+          requiredBleedMm: input.requiredBleedMm,
+          nativePdfBinaryAvailable: false,
+        },
+      });
+    }
   }
 
   // 2. CMYK / ICC profile
@@ -417,13 +566,27 @@ export function evaluatePrintVisualPreflight(rawInput: PrintVisualPreflightInput
       reason: `Effective image resolution ${input.effectiveImageDpiMin} DPI is below minimum ${input.requiredImageDpiMin} DPI.`,
       measured: { effectiveImageDpiMin: input.effectiveImageDpiMin, requiredImageDpiMin: input.requiredImageDpiMin },
     });
-  } else {
+  } else if (input.nativePdfBinaryAvailable) {
     checks.push({
       checkId: 'effective-image-resolution',
       status: 'PASS',
       blocking: false,
       reason: `Effective image resolution ${input.effectiveImageDpiMin} DPI meets minimum ${input.requiredImageDpiMin} DPI.`,
       measured: { effectiveImageDpiMin: input.effectiveImageDpiMin, requiredImageDpiMin: input.requiredImageDpiMin },
+    });
+  } else {
+    checks.push({
+      checkId: 'effective-image-resolution',
+      status: input.assertedPrintReady ? 'FAIL' : 'NOT_TESTED',
+      blocking: input.assertedPrintReady,
+      reason: input.assertedPrintReady
+        ? 'Native PDF binary unavailable; effective image DPI cannot be verified for print readiness.'
+        : 'Native PDF binary unavailable; effective image DPI was not verified.',
+      measured: {
+        effectiveImageDpiMin: input.effectiveImageDpiMin,
+        requiredImageDpiMin: input.requiredImageDpiMin,
+        nativePdfBinaryAvailable: false,
+      },
     });
   }
 
@@ -552,14 +715,25 @@ function refineOfflineProofBundle(
         message: 'Human editorial review projectId must match bundle projectId.',
       });
     }
+    if (bundle.humanReview.proofKind !== bundle.proofKind) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['humanReview', 'proofKind'],
+        message: `Human editorial review proofKind "${bundle.humanReview.proofKind}" must match bundle proofKind "${bundle.proofKind}".`,
+      });
+    }
+    const expectedReviewRole: OfflineArtifactRole =
+      bundle.proofKind === 'source-proof-pdf' ? 'source' : 'derivative';
     const matched = bundle.artifacts.some(
-      (artifact) => artifact.sha256 === bundle.humanReview!.artifactSha256,
+      (artifact) =>
+        artifact.role === expectedReviewRole &&
+        artifact.sha256 === bundle.humanReview!.artifactSha256,
     );
     if (!matched) {
       ctx.addIssue({
         code: 'custom',
         path: ['humanReview', 'artifactSha256'],
-        message: 'Human editorial review artifactSha256 must match a declared artifact in the bundle manifest.',
+        message: `Human editorial review artifactSha256 must match a declared "${expectedReviewRole}" artifact in the bundle manifest.`,
       });
     }
   }
@@ -635,9 +809,21 @@ export interface OfflineProofBundleVerificationResult {
   readonly blockers: readonly string[];
 }
 
+export interface OfflineProofBundleTrustContext {
+  /**
+   * Must authenticate native-app-verified proof claims against external host receipts or
+   * cryptographic provenance rather than self-asserted JSON fields.
+   */
+  verifyNativeBundleTrust?: (
+    bundle: OfflineProofBundle,
+    artifacts: ReadonlyMap<string, Buffer>,
+  ) => boolean;
+}
+
 export function verifyOfflineProofBundle(
   bundleInput: unknown,
   actualArtifacts: ReadonlyMap<string, Buffer> | Readonly<Record<string, Buffer>>,
+  trust: OfflineProofBundleTrustContext = {},
 ): OfflineProofBundleVerificationResult {
   const parsed = OfflineProofBundleSchema.safeParse(bundleInput);
   if (!parsed.success) {
@@ -667,6 +853,7 @@ export function verifyOfflineProofBundle(
       : new Map<string, Buffer>(Object.entries(actualArtifacts));
 
   const declaredPaths = new Set<string>();
+  const actualShaByPath = new Map<string, string>();
   for (const entry of bundle.artifacts) {
     declaredPaths.add(entry.path);
     const actual = artifactMap.get(entry.path);
@@ -680,6 +867,7 @@ export function verifyOfflineProofBundle(
       );
     }
     const actualSha = sha256Hex(actual);
+    actualShaByPath.set(entry.path, actualSha);
     if (actualSha !== entry.sha256) {
       blockers.push(
         `Artifact SHA-256 mismatch for ${entry.path}: expected ${entry.sha256}, got ${actualSha}.`,
@@ -695,9 +883,20 @@ export function verifyOfflineProofBundle(
 
   let humanReviewApproved = false;
   if (bundle.humanReview !== null) {
+    const expectedReviewRole: OfflineArtifactRole =
+      bundle.proofKind === 'source-proof-pdf' ? 'source' : 'derivative';
+    const matchedArtifact = bundle.artifacts.find(
+      (artifact) =>
+        artifact.role === expectedReviewRole &&
+        artifact.sha256 === bundle.humanReview!.artifactSha256,
+    );
+    const expectedReviewArtifactSha256 = matchedArtifact
+      ? (actualShaByPath.get(matchedArtifact.path) ?? '')
+      : '';
     const reviewCheck = verifyHumanEditorialReviewRecord(bundle.humanReview, {
       projectId: bundle.projectId,
-      artifactSha256: bundle.humanReview.artifactSha256,
+      artifactSha256: expectedReviewArtifactSha256,
+      proofKind: bundle.proofKind,
     });
     if (!reviewCheck.valid) {
       blockers.push(...reviewCheck.blockers);
@@ -706,10 +905,34 @@ export function verifyOfflineProofBundle(
     }
   }
 
+  const requiresNativeTrust =
+    bundle.nativeLayoutVerified || bundle.proofKind === 'native-app-verified';
+  let nativeTrustVerified = false;
+  if (requiresNativeTrust) {
+    if (typeof trust.verifyNativeBundleTrust !== 'function') {
+      blockers.push(
+        'Native layout verification requires an external trust verifier callback (fail-closed).',
+      );
+    } else {
+      let verifierThrew = false;
+      try {
+        nativeTrustVerified = trust.verifyNativeBundleTrust(bundle, artifactMap) === true;
+      } catch {
+        nativeTrustVerified = false;
+        verifierThrew = true;
+        blockers.push('External native bundle trust verifier threw an exception.');
+      }
+      if (!nativeTrustVerified && !verifierThrew) {
+        blockers.push('External native bundle trust verifier rejected native layout verification.');
+      }
+    }
+  }
+
+  const valid = blockers.length === 0;
   return {
-    valid: blockers.length === 0,
+    valid,
     proofKind: bundle.proofKind,
-    nativeLayoutVerified: blockers.length === 0 && bundle.nativeLayoutVerified,
+    nativeLayoutVerified: valid && bundle.nativeLayoutVerified && nativeTrustVerified,
     humanReviewApproved,
     preflightStatus: bundle.preflight.overallStatus,
     issues: [],
