@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createReadSessionAuthority } from '../src/server/mcp/read-session-authority.ts';
 import { listenReadIpc } from '../src/server/mcp/read-ipc-auth.ts';
 import { READ_SCHEMA_VERSION, type ReadBinding, type ReadIdentity, type ReadSnapshotSource } from '../src/server/mcp/read-contract.ts';
-import { ProbeFailure, ProbeReceiptSchema, ProbeFailureSchema, createProbeJournal, createProbeRoot, validateProbeSocketPaths } from './r67-codex-probe-diagnostics.ts';
+import { ProbeFailure, ProbeReceiptSchema, ProbeFailureSchema, R67DiagnosticSchema, createProbeJournal, createProbeRoot, validateProbeSocketPaths, type R67Diagnostic } from './r67-codex-probe-diagnostics.ts';
 import { createProbeReceipt, runIsolatedCodexProbe } from './r67-codex-app-server-probe.ts';
 import { claimR67Attempt, type R67Receipt } from './r67-attempt-reservation.ts';
 
@@ -36,6 +36,7 @@ async function qualify() {
   receipt.runId = claim.runId;
   let terminal: R67Receipt = { outcome: 'failed', code: 'PREFLIGHT_FAILED' };
   let failure: ReturnType<ProbeFailure['toJSON']> | undefined;
+  let diagnostic: R67Diagnostic | undefined;
   let result: Awaited<ReturnType<typeof runIsolatedCodexProbe>> | undefined;
   let cleanupFailed = false;
   try {
@@ -74,6 +75,7 @@ async function qualify() {
       try {
         terminal = { outcome: 'uncertain', code: 'UNKNOWN_OUTCOME' };
         result = await runIsolatedCodexProbe({ authorization: 'R67_SYNTHETIC_ONLY', attempt: claim, root, bridgeSha256, receipt, journal,
+          onDiagnostic: record => { if (!diagnostic) diagnostic = R67DiagnosticSchema.parse(record); },
           ipcConfig: { socketPath, binding, sessionId: 'session-1', secret },
           fixture: { projectId: 'project-1', jobId: 'job-1', forbiddenProjectId: 'project-2' } });
         terminal = { outcome: 'passed', code: 'PASS' };
@@ -92,7 +94,8 @@ async function qualify() {
     const terminalDigest = claim.finish(terminal).sha256;
     process.stdout.write(JSON.stringify({ outcome: terminal.outcome, code: terminal.code, ordinal: claim.ordinal,
       terminalSha256: terminalDigest, receipt: ProbeReceiptSchema.parse(receipt),
-      ...(failure ? { failure: ProbeFailureSchema.parse(failure) } : {}), ...(result ? { result } : {}) }) + '\n');
+      ...(failure ? { failure: ProbeFailureSchema.parse(failure) } : {}),
+      ...(diagnostic ? { diagnostic: R67DiagnosticSchema.parse(diagnostic) } : {}), ...(result ? { result } : {}) }) + '\n');
     if (terminal.outcome !== 'passed') process.exitCode = 1;
   } catch {
     process.stderr.write('R67_TERMINAL_RECORD_UNCONFIRMED\n');

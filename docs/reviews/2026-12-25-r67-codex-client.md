@@ -62,3 +62,23 @@ The canonical suite passed 1,315/1,315 on the corrected source. The local
 production build and 24/24 Chromium E2E passed on the preceding source; the
 deadline correction changes only the probe router and its synthetic test.
 Exact-head hosted CI is required after publication.
+
+## Attempt 1 — failed, closed
+
+The authorized isolated synthetic invocation ran at
+`7dbd88b60c191c85ec8fffac4452135d218c8012` (tree
+`c12a8cd8c0fde18d2a017dc7842febe9be7489a4`). Sandbox canaries passed.
+Initialization completed; request 2 (`config/read`) stopped on
+`unexpected_notification`. The rejected method was not captured, so its
+identity and legitimacy remain unknown. This exposed a gap in the R67 D3
+diagnostic classification. No subsequent request was sent.
+
+The preflight and app-server journal groups both recorded closed, exit 0,
+no signal; a read-only signal-0 check found both groups absent. Journal SHA-256
+`9507ab0fbe9e4548d7e170ba6c8e63e72abecb943463289056725a6186694ccf`.
+The durable terminal receipt is failed / `PROBE_FAILED`, SHA-256
+`13726f7532c8ec512e7f519d141d1fb1379d7b24d524162e63cf231d384fc0e5`.
+One of three R67 claims is consumed. No raw payload or method was retained.
+The next candidate adds bounded, pinned-contract diagnostic classification;
+it does not infer or permit the unknown event. A second invocation requires
+targeted independent review and fresh preflight.
