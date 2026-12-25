@@ -82,3 +82,26 @@ One of three R67 claims is consumed. No raw payload or method was retained.
 The next candidate adds bounded, pinned-contract diagnostic classification;
 it does not infer or permit the unknown event. A second invocation requires
 targeted independent review and fresh preflight.
+
+## Attempt 2 — failed, closed
+
+The corrected diagnostic candidate `b6def9e154644f8074574de12e9d171091f236c2`
+(tree `e5de5a27cda32fde628d2857af5adfc8ebb74fa9`) passed the independent
+targeted review and 1,322 local canonical tests. Review receipt SHA-256:
+`a095b35ef9750d042211bb1516a2c3dbfd43fc043d8d866518dc545f8d0f1505`.
+The second isolated invocation again stopped during `config/read`. The bounded
+diagnostic identified `remoteControl/status/changed`, notification, object
+parameters, 216 encoded bytes, lifecycle disallowed. The payload and status
+value were not retained. No identity, endpoint, or permission was adopted.
+
+Sandbox canaries passed. Both journal groups closed with exit 0 and no signal;
+read-only signal-0 checks found both absent. Journal SHA-256
+`3be1876c6c96cf49a177bc4cb91e4990a055ce7072d5e592e17772b4a6523085`.
+Terminal SHA-256 `186db28413280033a1d29840d3f1cc252c797efa21f249029f2d8060327a0e2b`;
+sanitized stdout SHA-256
+`77e0fb599c7b6cce8beb35d37a2a009851e921dd2e70c6a3b77704a17ee8d292`.
+Two of three claims are consumed. The pinned schema defines `disabled`,
+`connecting`, `connected` and `errored`. A final correction may admit only a
+strictly validated disabled notification in the observed configuration stage;
+all other states, malformed messages and duplicates remain outside the permitted
+lifecycle. Notification identity fields must never be adopted as authority.
