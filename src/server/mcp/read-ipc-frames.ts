@@ -197,9 +197,9 @@ export function readIpcCancellationId(message: JSONRPCMessage): RequestId | unde
   if (!('method' in message) || message.method !== 'notifications/cancelled') return undefined;
   if ('id' in message || !message.params || typeof message.params !== 'object') throw invalid();
   const id = (message.params as Record<string, unknown>).requestId;
-  // The installed SDK treats falsy cancellation IDs as absent. Fail closed
-  // before retiring or forwarding them. Ordinary request ID 0 remains valid.
-  if (id === 0 || id === '') throw invalid();
+  // Empty string IDs remain unsupported for cancellation. The host boundary
+  // translates numeric zero before delivering cancellation to the SDK.
+  if (id === '') throw invalid();
   if (typeof id === 'number' ? !Number.isSafeInteger(id) :
     typeof id !== 'string' || Buffer.byteLength(id, 'utf8') > 128) throw invalid();
   return id as RequestId;

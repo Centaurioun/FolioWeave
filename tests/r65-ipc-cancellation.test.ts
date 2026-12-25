@@ -121,7 +121,7 @@ test('malformed cancellation closes the transport', async () => {
   await transport.close();
 });
 
-for (const id of [0, ''] as const) {
+for (const id of [''] as const) {
   test('rejects unsupported cancellation ID ' + JSON.stringify(id) + ' at stdio ingress', async () => {
     const c = channel(), input = new PassThrough(), output = new PassThrough();
     const running = forwardReadIpcStdio(c.port, input, output);
@@ -154,7 +154,7 @@ test('ordinary request ID zero remains valid', async () => {
   await transport.close();
 });
 
-for (const id of [0, ''] as const) {
+for (const id of [''] as const) {
   test('rejects unsupported incoming cancellation ID ' + JSON.stringify(id), async () => {
     const c = channel(), transport = createReadIpcRpcTransport(c.port);
     const delivered: unknown[] = [];
@@ -169,3 +169,16 @@ for (const id of [0, ''] as const) {
     await transport.close();
   });
 }
+
+test('numeric zero cancellation traverses IPC and retires its request', async () => {
+  const c = channel(), transport = createReadIpcRpcTransport(c.port);
+  const delivered: unknown[] = [];
+  transport.onmessage = m => delivered.push(m);
+  await transport.start();
+  await c.deliver(request(0));
+  await c.deliver(cancel(0));
+  assert.deepEqual(delivered, [request(0), cancel(0)]);
+  await transport.send(response(0));
+  assert.deepEqual(c.sent, []);
+  await transport.close();
+});

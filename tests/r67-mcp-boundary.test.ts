@@ -209,7 +209,7 @@ test('non-tool responses cannot carry outer extensions or ping data', async () =
   await boundary.close();
 });
 
-test('SDK cancellation aborts the pending query and suppresses its late reply', async () => {
+for (const requestId of [0, 2]) test('SDK cancellation aborts request ' + requestId + ' and suppresses its late reply', async () => {
   let started!: () => void, aborted!: () => void;
   const start = new Promise<void>(resolve => { started = resolve; });
   const abort = new Promise<void>(resolve => { aborted = resolve; });
@@ -247,14 +247,45 @@ test('SDK cancellation aborts the pending query and suppresses its late reply', 
     } });
     await waitFor(1);
     await client.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
-    await client.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'system_status', arguments: {} } });
+    await client.send({ jsonrpc: '2.0', id: requestId, method: 'tools/call', params: { name: 'system_status', arguments: {} } });
     await within(start, 'Query start');
-    await client.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2, reason: 'test' } });
+    await client.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId, reason: 'test' } });
     await within(abort, 'Query abort');
     await client.send({ jsonrpc: '2.0', id: 3, method: 'ping' });
     await waitFor(3);
     assert.equal(calls, 1);
-    assert.equal(replies.some(m => 'id' in m && m.id === 2), false);
+    assert.equal(replies.some(m => 'id' in m && m.id === requestId), false);
     assert.equal(JSON.stringify(replies).includes('PRIVATE_SENTINEL'), false);
   } finally { await client.close(); await server.close(); }
+});
+
+test('zero ID response is restored', async () => {
+  const server = createReadOnlyMcpServer({ query: async () => { throw new Error('unexpected'); } });
+  const [client, raw] = InMemoryTransport.createLinkedPair();
+  const replies: JSONRPCMessage[] = [];
+  client.onmessage = m => replies.push(m);
+  await server.connect(createReadBoundaryTransport(raw));
+  await client.start();
+  try {
+    await client.send({ jsonrpc: '2.0', id: 0, method: 'ping' });
+    for (let i = 0; i < 100 && !replies.length; i++) await new Promise(r => setTimeout(r, 2));
+    assert.deepEqual(replies[0], { jsonrpc: '2.0', id: 0, result: {} });
+  } finally { await client.close(); await server.close(); }
+});
+
+test('private SDK ID cannot be reused by a concurrent wire request', async () => {
+  const sent: JSONRPCMessage[] = [], forwarded: JSONRPCMessage[] = [];
+  const raw: Transport = { async start() {}, async close() {}, async send(m) { sent.push(m); } };
+  const boundary = createReadBoundaryTransport(raw);
+  boundary.onmessage = m => forwarded.push(m);
+  await boundary.start();
+  raw.onmessage?.({ jsonrpc: '2.0', id: 0, method: 'ping' });
+  const internal = forwarded[0]!;
+  assert.ok('id' in internal && typeof internal.id === 'number' && internal.id !== 0);
+  raw.onmessage?.({ jsonrpc: '2.0', id: internal.id, method: 'ping' });
+  assert.equal(forwarded.length, 1);
+  assert.ok('error' in sent[0]!);
+  await boundary.send({ jsonrpc: '2.0', id: internal.id, result: {} });
+  assert.deepEqual(sent[1], { jsonrpc: '2.0', id: 0, result: {} });
+  await boundary.close();
 });
