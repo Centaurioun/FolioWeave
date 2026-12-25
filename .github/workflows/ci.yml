@@ -2,9 +2,12 @@ name: FolioWeave Studio CI
 
 on:
   push:
-    branches: ['**']
+    branches: ['main']
   pull_request:
-    branches: ['*']
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -30,9 +33,6 @@ jobs:
       - name: Install dependencies deterministically
         run: bun install --frozen-lockfile
 
-      - name: Install pinned Playwright Chromium
-        run: bunx playwright install --with-deps chromium
-
       - name: Run TypeScript typecheck (lint)
         run: bun run lint
 
@@ -41,6 +41,26 @@ jobs:
 
       - name: Build production frontend bundle
         run: bun run build
+
+      - name: Resolve pinned Playwright version
+        id: playwright-version
+        run: |
+          PW_VERSION="$(node -e "const v = require('./node_modules/@playwright/test/package.json').version; if (!v) process.exit(1); console.log(v);")"
+          echo "version=${PW_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium browser
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
+
+      - name: Install Playwright Chromium browser (cache miss)
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: bunx playwright install chromium
+
+      - name: Install Playwright Chromium OS dependencies
+        run: bunx playwright install-deps chromium
 
       - name: Run editorial browser regression suite
         run: bun run e2e
