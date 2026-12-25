@@ -57,6 +57,13 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
         }
       } catch (error) {
         if (res.headersSent) return;
+        if (error instanceof Error && error.message === 'EXECUTION_AUTHORITY_RESTORE_REPROVISION_REQUIRED') {
+          res.set('Cache-Control', 'no-store');
+          return res.status(503).json({
+            error: 'execution_authority_restore_reprovision_required',
+            action: 'Review restored data, remove application-restore-state-v1.json, provision a fresh private execution-authority-v1 directory with tools/native-inspector/provision-execution-authority.ts, and initialize a new approval HMAC key with bun run native:approval-key:init before restarting the server.',
+          });
+        }
         if (error instanceof Error && error.message === 'EXECUTION_AUTHORITY_NOT_INITIALIZED') {
           res.set('Cache-Control', 'no-store');
           return res.status(503).json({

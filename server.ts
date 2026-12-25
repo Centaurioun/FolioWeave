@@ -248,8 +248,21 @@ function hasSameOriginLoopbackRequest(req: express.Request): boolean {
 }
 
 const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
+const RESTORE_REPROVISION_ACTION =
+  'Review restored data, remove application-restore-state-v1.json, provision a fresh private execution-authority-v1 directory with tools/native-inspector/provision-execution-authority.ts, and initialize a new approval HMAC key with bun run native:approval-key:init before restarting the server.';
 
-export function resolveApprovalStorePath(dataRoot: string, configuredPath?: string): string {
+export interface ApplicationRestoreState {
+  schemaVersion: 1;
+  format: 'folioweave-restore-state-v1';
+  approvalStoreId: string;
+  authorizationResetRequired: true;
+  executionAuthorityReprovisionRequired: true;
+  approvalHmacKeyRotationRequired: true;
+  restoredAt?: string;
+  backupId?: string;
+}
+
+export function readApplicationRestoreState(dataRoot: string): ApplicationRestoreState | null {
   const root = path.resolve(dataRoot);
   const restoreMarker = path.join(root, APPLICATION_RESTORE_STATE);
   try {
@@ -261,19 +274,102 @@ export function resolveApprovalStorePath(dataRoot: string, configuredPath?: stri
     catch { throw new Error('Restored application authorization marker is corrupt'); }
     if (!marker || typeof marker !== 'object' || Array.isArray(marker)) throw new Error('Restored application authorization marker is invalid');
     const value = marker as Record<string, unknown>;
-    const keys = Object.keys(value).sort();
-    if (keys.join('|') !== 'approvalStoreId|authorizationResetRequired|format|schemaVersion' || value.schemaVersion !== 1 ||
+    const keys = Object.keys(value).sort().join('|');
+    const isLegacyV1 = keys === 'approvalStoreId|authorizationResetRequired|format|schemaVersion';
+    const isExpandedV1 = keys === 'approvalHmacKeyRotationRequired|approvalStoreId|authorizationResetRequired|backupId|executionAuthorityReprovisionRequired|format|restoredAt|schemaVersion';
+    if ((!isLegacyV1 && !isExpandedV1) || value.schemaVersion !== 1 ||
         value.format !== 'folioweave-restore-state-v1' || value.authorizationResetRequired !== true ||
         typeof value.approvalStoreId !== 'string' || !/^[a-f0-9-]{36}$/.test(value.approvalStoreId)) {
       throw new Error('Restored application authorization marker is invalid');
     }
-    // This persistent marker intentionally overrides external paths until an operator
-    // explicitly clears it after choosing a fresh, reviewed approval store.
-    return path.join(root, `approval-records-restored-${value.approvalStoreId}.json`);
+    if (isExpandedV1) {
+      if (value.executionAuthorityReprovisionRequired !== true ||
+          value.approvalHmacKeyRotationRequired !== true ||
+          typeof value.backupId !== 'string' || !/^[a-f0-9-]{36}$/.test(value.backupId) ||
+          typeof value.restoredAt !== 'string' || Number.isNaN(Date.parse(value.restoredAt))) {
+        throw new Error('Restored application authorization marker is invalid');
+      }
+      return {
+        schemaVersion: 1,
+        format: 'folioweave-restore-state-v1',
+        approvalStoreId: value.approvalStoreId,
+        authorizationResetRequired: true,
+        executionAuthorityReprovisionRequired: true,
+        approvalHmacKeyRotationRequired: true,
+        restoredAt: value.restoredAt,
+        backupId: value.backupId,
+      };
+    }
+    return {
+      schemaVersion: 1,
+      format: 'folioweave-restore-state-v1',
+      approvalStoreId: value.approvalStoreId,
+      authorizationResetRequired: true,
+      executionAuthorityReprovisionRequired: true,
+      approvalHmacKeyRotationRequired: true,
+    };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return null;
+  }
+}
+
+export function resolveApprovalStorePath(dataRoot: string, configuredPath?: string): string {
+  const root = path.resolve(dataRoot);
+  const restoreState = readApplicationRestoreState(root);
+  if (restoreState) {
+    // This persistent marker intentionally overrides external paths until an operator
+    // explicitly clears it after choosing a fresh, reviewed approval store.
+    return path.join(root, `approval-records-restored-${restoreState.approvalStoreId}.json`);
   }
   return path.resolve(configuredPath || path.join(root, 'approval-records-v1.json'));
+}
+
+export function resolveExecutionAuthorityRoot(dataRoot: string, configuredRoot?: string): {
+  root: string;
+  restoreReprovisionRequired: boolean;
+  externalOverrideBlocked: boolean;
+} {
+  const canonicalDataRoot = path.resolve(dataRoot);
+  const defaultRoot = path.join(canonicalDataRoot, 'execution-authority-v1');
+  const restoreState = readApplicationRestoreState(canonicalDataRoot);
+  if (restoreState) {
+    const externalOverrideBlocked = configuredRoot !== undefined && path.resolve(configuredRoot) !== defaultRoot;
+    return { root: defaultRoot, restoreReprovisionRequired: true, externalOverrideBlocked };
+  }
+  return {
+    root: path.resolve(configuredRoot ?? defaultRoot),
+    restoreReprovisionRequired: false,
+    externalOverrideBlocked: false,
+  };
+}
+
+export async function resolveNativeApprovalKeyForDataRoot(options: {
+  envKey?: string;
+  keyFile?: string;
+  dataRoot: string;
+}): Promise<{
+  key: string | undefined;
+  restoreReprovisionRequired: boolean;
+  externalOverrideBlocked: boolean;
+}> {
+  const canonicalDataRoot = path.resolve(options.dataRoot);
+  const restoreState = readApplicationRestoreState(canonicalDataRoot);
+  if (restoreState) {
+    const externalOverrideBlocked = Boolean(
+      options.envKey ||
+      process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY ||
+      options.keyFile ||
+      process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE,
+    );
+    return { key: undefined, restoreReprovisionRequired: true, externalOverrideBlocked };
+  }
+  const key = await loadNativeApprovalKey({
+    envKey: options.envKey,
+    keyFile: options.keyFile,
+    dataRoot: canonicalDataRoot,
+  });
+  return { key, restoreReprovisionRequired: false, externalOverrideBlocked: false };
 }
 
 function getDefaultApprovalStorePath(dataRoot = getDefaultDataRoot()): string {
@@ -285,7 +381,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const storyFlowReviewService = new StoryFlowReviewService(repository);
   const aiConsentGrants = new AIConsentGrants(options.now);
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
-  const approvalHmacKey = await loadNativeApprovalKey({ envKey: options.approvalHmacKey, dataRoot });
+  const restoreState = readApplicationRestoreState(dataRoot);
+  const approvalKeyResolution = await resolveNativeApprovalKeyForDataRoot({ envKey: options.approvalHmacKey, dataRoot });
+  const approvalHmacKey = approvalKeyResolution.key;
   await repository.ensureInitialized();
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...(options.now ? { now: options.now } : {}),
@@ -1499,7 +1597,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
     // Persist only JSON data; the same projection is recomputed before dispatch.
     return { descriptor, productionRunId, scope, operation, native, semanticContext, sourceArtifact, overflowLayout };
   }
-  const executionAuthorityRoot = path.resolve(options.executionAuthorityRoot ?? path.join(dataRoot, 'execution-authority-v1'));
+  const executionAuthorityResolution = resolveExecutionAuthorityRoot(dataRoot, options.executionAuthorityRoot);
+  const executionAuthorityRoot = executionAuthorityResolution.root;
   function executionWorkspaceIdentity() {
     const root = realpathSync(executionAuthorityRoot);
     const stat = statSync(root, { bigint: true });
@@ -1514,6 +1613,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
       ? localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId ?? null : null,
     resolveScope: async (value) => executionProjection(await resolveExecutionDescriptor(value)),
     openAuthority: () => {
+      if (restoreState || readApplicationRestoreState(dataRoot)) {
+        throw new Error('EXECUTION_AUTHORITY_RESTORE_REPROVISION_REQUIRED');
+      }
       const receipts = approvalHmacKey ? createCoordinatedRecoveryReceipts({
         directory: path.join(executionAuthorityRoot, 'recovery-receipts'), key: Buffer.from(approvalHmacKey, 'utf8'),
         ...(options.now ? { now: options.now } : {}),
@@ -1906,6 +2008,14 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const rawBodyJson = (req as express.Request & { rawBodyText?: string }).rawBodyText;
       let nativeScope: Awaited<ReturnType<typeof resolveNativePublishingScope>> | undefined;
       if (record.nativePublish === true) {
+        if (restoreState || readApplicationRestoreState(dataRoot)) {
+          return res.status(503).json({
+            error: 'execution_authority_restore_reprovision_required',
+            code: 'EXECUTION_AUTHORITY_RESTORE_REPROVISION_REQUIRED',
+            action: RESTORE_REPROVISION_ACTION,
+            ...disabled,
+          });
+        }
         if (!approvalHmacKey) throw new Error('NATIVE_APPROVAL_ISSUANCE_DISABLED_KEY_NOT_CONFIGURED');
         nativeScope = await resolveNativePublishingScope(record.compositionId, record.operation, record.idempotencyKey);
         const candidate = nativeScope.nativeComposition;
@@ -2322,7 +2432,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
 async function startServer() {
   const dataRoot = getDefaultDataRoot();
-  const approvalKey = await loadNativeApprovalKey({ dataRoot });
+  const { key: approvalKey } = await resolveNativeApprovalKeyForDataRoot({ dataRoot });
   if (approvalKey) process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
   try {

@@ -4,10 +4,12 @@ import type { Stats } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { ProjectRepository } from './repository.ts';
 import { LocalArtifactStore } from './artifact-store.ts';
 import { NativeJobStore } from './native-job-store.ts';
+import { ApprovalClaimEventSchema, type ApprovalClaimEvent } from './approval-claim-journal.ts';
 import { NativeArtifactMetadataSchema, type NativeArtifactMetadata } from '../../packages/contracts/src/index.ts';
 
 const BACKUP_MANIFEST = 'backup-manifest-v1.json';
@@ -22,12 +24,24 @@ const MAX_LEASE_LOCK_BYTES = 4096;
 const APPLICATION_MANIFEST = 'application-backup-manifest-v1.json';
 const APPLICATION_FORMAT = 'folioweave-application-backup-v1';
 const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
+const AUDIT_ARCHIVE_ROOT = 'audit-archive-v1';
+const AUDIT_ARCHIVE_FILE = 'audit-archive-v1.json';
+const AUDIT_ARCHIVE_PATH = `${AUDIT_ARCHIVE_ROOT}/${AUDIT_ARCHIVE_FILE}`;
 const APP_STORE_ROOTS = ['projects-v1', 'artifacts-v1', 'native-jobs-v1'] as const;
+const APP_PAYLOAD_ROOTS = [...APP_STORE_ROOTS, AUDIT_ARCHIVE_ROOT] as const;
+const TERMINAL_EXECUTION_RUN_STATES = new Set(['succeeded', 'failed', 'retired']);
+const TERMINAL_APPROVAL_CLAIM_STATES = new Set(['reconciled_completed', 'reconciled_aborted', 'rejected_before_consume']);
+const TERMINAL_DURABLE_RECOVERY_STATES = new Set(['COMPLETED', 'RECONCILED', 'FAILED']);
+const ZERO_DIGEST = '0'.repeat(64);
 export const APP_DISPOSITIONS = [
   { id: 'projects', disposition: 'included-and-validated' },
   { id: 'artifacts', disposition: 'included-and-validated' },
   { id: 'native-jobs', disposition: 'included-recovered-no-replay' },
   { id: 'native-job-writer-lock', disposition: 'refuse-if-present' },
+  { id: 'execution-authority-v1', disposition: 'excluded-reprovision-required' },
+  { id: 'approval-claims-v1', disposition: 'excluded-reauthorize' },
+  { id: 'native-approval-hmac.key', disposition: 'excluded-rotate-key' },
+  { id: 'audit-archive', disposition: 'included-readonly-audit-archive' },
   { id: 'approvals', disposition: 'excluded-reauthorize' },
   { id: 'native-discovery', disposition: 'excluded-recreate-empty' },
   { id: 'native-materializations', disposition: 'excluded-regenerable-copies' },
@@ -35,6 +49,45 @@ export const APP_DISPOSITIONS = [
   { id: 'external-configured-stores', disposition: 'excluded-not-under-data-root' },
   { id: 'other-data-root-entries', disposition: 'excluded-unclassified' },
 ] as const;
+
+export const AuditArchiveSchema = z.object({
+  schemaVersion: z.literal(1),
+  format: z.literal('folioweave-audit-archive-v1'),
+  exportedAt: z.string().datetime(),
+  readOnly: z.literal(true),
+  executionAuthority: z.object({
+    present: z.boolean(),
+    generation: z.string().min(1).nullable(),
+    runs: z.array(z.object({
+      runId: z.string().min(1),
+      productionRunId: z.string().min(1),
+      actorId: z.string().min(1),
+      scopeJson: z.string(),
+      scopeDigest: z.string().regex(HASH),
+      state: z.enum(['succeeded', 'failed', 'retired']),
+      retirementDigest: z.string().regex(HASH).nullable(),
+    }).strict()),
+    retirements: z.array(z.object({
+      retirementDigest: z.string().regex(HASH),
+      runId: z.string().min(1),
+      approvalId: z.string().min(1),
+      admissionId: z.string().min(1).nullable(),
+      reservationId: z.string().min(1).nullable(),
+      recordJson: z.string(),
+    }).strict()),
+    audit: z.array(z.object({
+      seq: z.number().int().positive(),
+      at: z.number().int().nonnegative(),
+      event: z.string().min(1),
+      runId: z.string().min(1),
+      detail: z.string(),
+    }).strict()),
+  }).strict(),
+  approvalClaims: z.object({
+    present: z.boolean(),
+    events: z.array(ApprovalClaimEventSchema),
+  }).strict(),
+}).strict();
 
 export const LOCAL_DATA_LEASE_BOUNDARY = {
   isolationModel: 'single-user-local-os-account',
@@ -416,7 +469,7 @@ export async function restoreLocalBackup(backupRoot: string, destination: string
   finally { await lease.release(); }
 }
 
-/** Creates a cold, application-wide snapshot of the three authoritative data stores. */
+/** Creates a cold, application-wide snapshot of the supported authoritative data stores and a read-only audit archive. */
 export async function createApplicationBackup(dataRoot: string, destination: string, options: LocalBackupOptions = {}): Promise<LocalBackupResult> {
   const maxBytes = checkedLimit(options.maxBytes ?? DEFAULT_MAX_BYTES, DEFAULT_MAX_BYTES, 'maxBytes');
   const maxFiles = checkedLimit(options.maxFiles ?? DEFAULT_MAX_FILES, DEFAULT_MAX_FILES, 'maxFiles');
@@ -428,6 +481,8 @@ export async function createApplicationBackup(dataRoot: string, destination: str
   if (await exists(target)) throw new Error('Application backup destination already exists');
   const lease = await acquireLocalDataLease(source);
   try {
+    const nowIso = (options.now ?? (() => new Date()))().toISOString();
+    const auditArchiveBytes = await inspectQuiescenceAndBuildAuditArchive(source, nowIso);
     await mkdir(target, { mode: 0o700 });
     await chmod(target, 0o700);
     const payload = join(target, 'payload');
@@ -439,6 +494,10 @@ export async function createApplicationBackup(dataRoot: string, destination: str
       await requirePrivateDirectory(from, `${storeRoot} store`);
       await collectApplicationStore(from, to, storeRoot, files, maxBytes, maxFiles);
     }
+    const auditArchiveDir = join(payload, AUDIT_ARCHIVE_ROOT);
+    await mkdir(auditArchiveDir, { mode: 0o700 });
+    await writeReadOnlyPrivateFile(join(auditArchiveDir, AUDIT_ARCHIVE_FILE), auditArchiveBytes);
+    files.push({ path: AUDIT_ARCHIVE_PATH, bytes: auditArchiveBytes, sha256: digest(auditArchiveBytes) });
     if (files.length === 0) throw new Error('Application backup has no durable payload');
     const totalBytes = files.reduce((sum, file) => sum + file.bytes.length, 0);
     if (totalBytes > maxBytes || files.length > maxFiles) throw new Error('Application backup exceeds configured file or byte limit');
@@ -450,7 +509,7 @@ export async function createApplicationBackup(dataRoot: string, destination: str
     await syncTreeDirectories(payload);
     const manifest = ApplicationManifestSchema.parse({
       schemaVersion: 1, format: APPLICATION_FORMAT, backupId: randomUUID(),
-      createdAt: (options.now ?? (() => new Date()))().toISOString(),
+      createdAt: nowIso,
       fileCount: normalizedFiles.length, totalBytes: normalizedBytes,
       stores: APP_DISPOSITIONS, files: normalizedFiles.map(({ path, bytes, sha256 }) => ({ path, sha256, sizeBytes: bytes.length })),
     });
@@ -496,13 +555,16 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
   const payload = join(backup, 'payload');
   await requirePrivateDirectory(payload, 'application backup payload');
   const payloadRoots = (await readdir(payload)).sort();
-  if (payloadRoots.join('\0') !== [...APP_STORE_ROOTS].sort().join('\0')) {
+  if (payloadRoots.join('\0') !== [...APP_PAYLOAD_ROOTS].sort().join('\0')) {
     throw new Error('Application backup payload has missing or unexpected store roots');
   }
-  for (const storeRoot of APP_STORE_ROOTS) await requirePrivateDirectory(join(payload, storeRoot), `${storeRoot} backup store`);
+  for (const storeRoot of APP_PAYLOAD_ROOTS) await requirePrivateDirectory(join(payload, storeRoot), `${storeRoot} backup store`);
   const actualFiles = await enumerateApplicationPayload(payload, maxBytes, maxFiles);
   if (actualFiles.length !== manifest.files.length || actualFiles.some(file => !seen.has(file.path))) {
     throw new Error('Application backup payload is incomplete or contains unmanifested files');
+  }
+  if (!seen.has(AUDIT_ARCHIVE_PATH)) {
+    throw new Error('Application backup payload is missing the required audit archive');
   }
   const payloadMap = new Map(actualFiles.map(item => [item.path, item]));
   for (const file of manifest.files) {
@@ -515,11 +577,15 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
   const staged = join(parent, `.${basename(target)}.restore-${randomUUID()}`);
   try {
     await mkdir(staged, { mode: 0o700 });
-    for (const storeRoot of APP_STORE_ROOTS) await mkdir(join(staged, storeRoot), { mode: 0o700 });
+    for (const storeRoot of APP_PAYLOAD_ROOTS) await mkdir(join(staged, storeRoot), { mode: 0o700 });
     for (const file of actualFiles) {
       const destinationPath = join(staged, ...file.path.split('/'));
       await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });
-      await writePrivateFile(destinationPath, file.bytes);
+      if (file.path === AUDIT_ARCHIVE_PATH) {
+        await writeReadOnlyPrivateFile(destinationPath, file.bytes);
+      } else {
+        await writePrivateFile(destinationPath, file.bytes);
+      }
     }
     await normalizeAndValidateApplicationPayload(staged);
     await writePrivateFile(join(staged, APPLICATION_RESTORE_STATE), Buffer.from(JSON.stringify({
@@ -527,6 +593,10 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
       format: 'folioweave-restore-state-v1',
       approvalStoreId: randomUUID(),
       authorizationResetRequired: true,
+      executionAuthorityReprovisionRequired: true,
+      approvalHmacKeyRotationRequired: true,
+      restoredAt: (options.now ?? (() => new Date()))().toISOString(),
+      backupId: manifest.backupId,
     })));
     await syncTreeDirectories(staged);
     const reservation = await reserveNewDirectory(target);
@@ -655,6 +725,218 @@ async function normalizeAndValidateApplicationPayload(payload: string): Promise<
     const normalized = await jobStore.get(job.jobId);
     if (normalized?.state === 'running' || normalized?.state === 'unknown-outcome') throw new Error('Native job backup contains unresolved work after recovery');
   }
+
+  await requirePrivateDirectory(join(payload, AUDIT_ARCHIVE_ROOT), `restored ${AUDIT_ARCHIVE_ROOT} store`);
+  const auditArchiveBytes = await readPrivateFile(join(payload, AUDIT_ARCHIVE_ROOT, AUDIT_ARCHIVE_FILE), MAX_MANIFEST_BYTES, 'audit archive');
+  try {
+    AuditArchiveSchema.parse(JSON.parse(auditArchiveBytes.toString('utf8')));
+  } catch {
+    throw new Error('Audit archive payload is invalid');
+  }
+}
+
+async function inspectDurableRecoveryBarriers(rootDir: string, maxBytes: number): Promise<void> {
+  const recoveryDir = join(rootDir, '.local', 'artifacts', 'recovery');
+  if (!(await exists(recoveryDir))) return;
+  await requirePrivateDirectory(recoveryDir, 'durable recovery store');
+  const entries = (await readdir(recoveryDir)).sort();
+  for (const name of entries) {
+    if (!name.startsWith('job-') || !name.endsWith('.json')) continue;
+    const bytes = await readPrivateFile(join(recoveryDir, name), maxBytes, `durable recovery record ${name}`);
+    let record: { jobId?: unknown; state?: unknown; barrierActive?: unknown };
+    try {
+      const parsed = JSON.parse(bytes.toString('utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+      record = parsed as { jobId?: unknown; state?: unknown; barrierActive?: unknown };
+    } catch {
+      throw new Error(`Application backup refused: corrupt DurableRecoveryStore record (${name})`);
+    }
+    const state = typeof record.state === 'string' ? record.state : '';
+    if (record.barrierActive === true || state === 'UNKNOWN_RECOVERY_BARRIER' || !TERMINAL_DURABLE_RECOVERY_STATES.has(state)) {
+      throw new Error(
+        `Application backup refused: active DurableRecoveryStore barrier or unresolved recovery job (${String(record.jobId ?? name)}, state=${state || 'unknown'})`,
+      );
+    }
+  }
+}
+
+async function inspectQuiescenceAndBuildAuditArchive(source: string, exportedAt: string): Promise<Buffer> {
+  await inspectDurableRecoveryBarriers(source, MAX_MANIFEST_BYTES);
+
+  const authorityRoot = join(source, 'execution-authority-v1');
+  let authorityPresent = false;
+  let generation: string | null = null;
+  const runs: z.infer<typeof AuditArchiveSchema>['executionAuthority']['runs'] = [];
+  const retirements: z.infer<typeof AuditArchiveSchema>['executionAuthority']['retirements'] = [];
+  const auditRows: z.infer<typeof AuditArchiveSchema>['executionAuthority']['audit'] = [];
+
+  if (await exists(authorityRoot)) {
+    const canonicalAuthorityRoot = await requirePrivateDirectory(authorityRoot, 'execution-authority-v1 store');
+    if (await exists(join(canonicalAuthorityRoot, '.execution-authority-provisioning.lock'))) {
+      throw new Error('Application backup refused: execution-authority-v1 provisioning lock is active');
+    }
+    await inspectDurableRecoveryBarriers(canonicalAuthorityRoot, MAX_MANIFEST_BYTES);
+
+    const dbPath = join(canonicalAuthorityRoot, 'execution-authority-v1.sqlite');
+    if (await exists(dbPath)) {
+      const dbStat = await lstat(dbPath);
+      if (!dbStat.isFile() || dbStat.isSymbolicLink() || dbStat.nlink !== 1 || (dbStat.mode & 0o077) !== 0 || !ownedByCurrentUser(dbStat.uid)) {
+        throw new Error('Application backup refused: execution-authority-v1.sqlite is unsafe');
+      }
+      authorityPresent = true;
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const idRow = db.prepare('SELECT generation FROM identity WHERE singleton=1').get() as Record<string, unknown> | undefined;
+        if (!idRow || typeof idRow.generation !== 'string' || idRow.generation.length === 0) {
+          throw new Error('Application backup refused: execution-authority-v1 identity metadata is invalid');
+        }
+        generation = idRow.generation;
+
+        const unresolvedRun = db.prepare(
+          "SELECT run_id, state FROM runs WHERE state NOT IN ('succeeded', 'failed', 'retired') ORDER BY run_id ASC LIMIT 1",
+        ).get() as Record<string, unknown> | undefined;
+        if (unresolvedRun) {
+          throw new Error(
+            `Application backup refused: unresolved execution-authority run exists (runId=${String(unresolvedRun.run_id)}, state=${String(unresolvedRun.state)})`,
+          );
+        }
+
+        const activeReservation = db.prepare(
+          "SELECT reservation_id, state, host_slot FROM reservations WHERE host_slot IS NOT NULL OR state NOT IN ('succeeded', 'failed', 'retired') ORDER BY reservation_id ASC LIMIT 1",
+        ).get() as Record<string, unknown> | undefined;
+        if (activeReservation) {
+          throw new Error(
+            `Application backup refused: active execution-authority reservation exists (reservationId=${String(activeReservation.reservation_id)}, state=${String(activeReservation.state)})`,
+          );
+        }
+
+        const unresolvedAdmission = db.prepare(
+          "SELECT admission_id, state FROM admissions WHERE state NOT IN ('succeeded', 'failed', 'retired') ORDER BY admission_id ASC LIMIT 1",
+        ).get() as Record<string, unknown> | undefined;
+        if (unresolvedAdmission) {
+          throw new Error(
+            `Application backup refused: unresolved execution-authority admission exists (admissionId=${String(unresolvedAdmission.admission_id)}, state=${String(unresolvedAdmission.state)})`,
+          );
+        }
+
+        const runRows = db.prepare(
+          'SELECT run_id, production_run_id, actor_id, scope_json, scope_digest, state, retirement_digest FROM runs ORDER BY run_id ASC',
+        ).all() as Array<Record<string, unknown>>;
+        for (const row of runRows) {
+          const state = String(row.state);
+          if (!TERMINAL_EXECUTION_RUN_STATES.has(state)) {
+            throw new Error(`Application backup refused: non-terminal execution-authority run (${String(row.run_id)})`);
+          }
+          runs.push({
+            runId: String(row.run_id),
+            productionRunId: String(row.production_run_id),
+            actorId: String(row.actor_id),
+            scopeJson: String(row.scope_json),
+            scopeDigest: String(row.scope_digest),
+            state: state as 'succeeded' | 'failed' | 'retired',
+            retirementDigest: row.retirement_digest === null ? null : String(row.retirement_digest),
+          });
+        }
+
+        const retirementRows = db.prepare(
+          'SELECT retirement_digest, run_id, approval_id, admission_id, reservation_id, record_json FROM retirements ORDER BY retirement_digest ASC',
+        ).all() as Array<Record<string, unknown>>;
+        for (const row of retirementRows) {
+          retirements.push({
+            retirementDigest: String(row.retirement_digest),
+            runId: String(row.run_id),
+            approvalId: String(row.approval_id),
+            admissionId: row.admission_id === null ? null : String(row.admission_id),
+            reservationId: row.reservation_id === null ? null : String(row.reservation_id),
+            recordJson: String(row.record_json),
+          });
+        }
+
+        const exportedAuditRows = db.prepare(
+          'SELECT seq, at, event, run_id, detail FROM audit ORDER BY seq ASC',
+        ).all() as Array<Record<string, unknown>>;
+        for (const row of exportedAuditRows) {
+          auditRows.push({
+            seq: Number(row.seq),
+            at: Number(row.at),
+            event: String(row.event),
+            runId: String(row.run_id),
+            detail: String(row.detail),
+          });
+        }
+      } finally {
+        db.close();
+      }
+    }
+  }
+
+  const claimsRoot = join(source, 'approval-claims-v1');
+  let claimsPresent = false;
+  const claimEvents: ApprovalClaimEvent[] = [];
+
+  if (await exists(claimsRoot)) {
+    const canonicalClaimsRoot = await requirePrivateDirectory(claimsRoot, 'approval-claims-v1 store');
+    if (await exists(join(canonicalClaimsRoot, 'claims.writer-lock'))) {
+      throw new Error('Application backup refused: approval-claims-v1 writer lock is active');
+    }
+    const journalPath = join(canonicalClaimsRoot, 'approval-claims.journal');
+    if (await exists(journalPath)) {
+      claimsPresent = true;
+      const bytes = await readPrivateFile(journalPath, MAX_MANIFEST_BYTES, 'approval-claims-v1 journal');
+      if (bytes.length > 0 && bytes[bytes.length - 1] !== 0x0a) {
+        throw new Error('Application backup refused: approval-claims-v1 journal has an unrecovered torn tail');
+      }
+      const lines = bytes.toString('utf8').split('\n').filter(Boolean);
+      let expectedSequence = 1;
+      let expectedPreviousDigest = ZERO_DIGEST;
+      const latestClaimState = new Map<string, string>();
+      for (const line of lines) {
+        let parsed: ApprovalClaimEvent;
+        try {
+          parsed = ApprovalClaimEventSchema.parse(JSON.parse(line));
+        } catch {
+          throw new Error('Application backup refused: approval-claims-v1 journal contains an invalid event');
+        }
+        if (parsed.sequence !== expectedSequence || parsed.previousDigest !== expectedPreviousDigest) {
+          throw new Error('Application backup refused: approval-claims-v1 journal hash chain is inconsistent');
+        }
+        expectedSequence += 1;
+        expectedPreviousDigest = parsed.digest;
+        latestClaimState.set(parsed.claimId, parsed.state);
+        claimEvents.push(parsed);
+      }
+      for (const [claimId, state] of latestClaimState.entries()) {
+        if (!TERMINAL_APPROVAL_CLAIM_STATES.has(state)) {
+          throw new Error(
+            `Application backup refused: active approval claim requires reconciliation (claimId=${claimId}, state=${state})`,
+          );
+        }
+      }
+    }
+  }
+
+  const archive = AuditArchiveSchema.parse({
+    schemaVersion: 1,
+    format: 'folioweave-audit-archive-v1',
+    exportedAt,
+    readOnly: true,
+    executionAuthority: {
+      present: authorityPresent,
+      generation,
+      runs,
+      retirements,
+      audit: auditRows,
+    },
+    approvalClaims: {
+      present: claimsPresent,
+      events: claimEvents,
+    },
+  });
+  const archiveBytes = Buffer.from(JSON.stringify(archive));
+  if (archiveBytes.length > MAX_MANIFEST_BYTES) {
+    throw new Error('Audit archive exceeds the supported size limit');
+  }
+  return archiveBytes;
 }
 
 async function replacePrivateFile(filePath: string, bytes: Buffer): Promise<void> {
@@ -702,13 +984,16 @@ function validateApplicationFilePath(value: string): void {
     if (parts.length === 1 && ['jobs.snapshot', 'jobs.journal'].includes(parts[0]!)) return;
     if (parts.length === 1 && /^jobs\.recovery-tail\.[a-f0-9-]{36}$/.test(parts[0]!)) return;
   }
+  if (store === AUDIT_ARCHIVE_ROOT) {
+    if (parts.length === 1 && parts[0] === AUDIT_ARCHIVE_FILE) return;
+  }
   throw new Error('Application backup contains an unsupported store path');
 }
 
 function validateApplicationPath(value: string): void {
   if (typeof value !== 'string' || value.includes('\\') || value.includes('\0') || value.startsWith('/') || value.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('Application backup contains an unsafe path');
   const [store, ...parts] = value.split('/');
-  if (APP_STORE_ROOTS.includes(store as typeof APP_STORE_ROOTS[number]) && parts.length === 0) return;
+  if (APP_PAYLOAD_ROOTS.includes(store as typeof APP_PAYLOAD_ROOTS[number]) && parts.length === 0) return;
   if (store === 'projects-v1' && parts.length === 1 && parts[0] === SOURCES) return;
   if (store === 'artifacts-v1' && parts.length === 1 && parts[0] === 'objects') return;
   if (store === 'artifacts-v1' && parts.length === 2 && parts[0] === 'objects' && ['source', 'derivative', 'report'].includes(parts[1]!)) return;
@@ -776,6 +1061,12 @@ async function writePrivateFile(filePath: string, bytes: Buffer): Promise<void> 
   const file = await open(filePath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
   try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
   await chmod(filePath, 0o600);
+}
+
+async function writeReadOnlyPrivateFile(filePath: string, bytes: Buffer): Promise<void> {
+  const file = await open(filePath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
+  try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
+  await chmod(filePath, 0o400);
 }
 
 async function syncDirectory(value: string): Promise<void> {

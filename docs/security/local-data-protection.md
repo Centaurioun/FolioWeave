@@ -21,17 +21,45 @@ The running server holds an exclusive process-level lease for its configured dat
 
 | Store | Backup behavior | Reason / restore handling |
 | --- | --- | --- |
-| `projects-v1` | Included and validated | Workspace metadata and immutable source blobs; project references and source hashes are checked. |
-| `artifacts-v1` | Included and validated | Artifact manifest and source, derivative and report objects; content hashes and job/project references are checked. Materialization inode/path references are removed because the copies are excluded and can be regenerated. |
-| `native-jobs-v1` | Included and recovered without replay | Snapshot, hash-chained journal and recovery-tail sidecars preserve audit/reconciliation evidence. No native operation is replayed. Queued work becomes failed with a restore-required reason; running/unknown outcomes require reconciliation. A writer lock makes backup refuse. |
-| Approval records | Excluded; reauthorization required | Persisted grants must not reactivate after restore. A private restore marker selects a new empty approval file on every restart and overrides `FOLIOWEAVE_APPROVAL_STORE_PATH` while the marker remains. The external file is not read, copied, or modified. |
-| Native discovery/session journal | Excluded; recreate empty | Credentials and one-use session state are not portable recovery state. |
-| `native-materializations` | Excluded; regenerate | Derived copies are rebuildable from included source/artifact evidence. |
-| `native-worker` locks | Excluded as ephemeral | Runtime locks must not be carried into a new process. |
-| Configured stores outside `dataRoot` | Excluded | The bundle does not follow arbitrary path configuration or copy external files. |
-| Unclassified data-root entries | Excluded | Only the three explicit store roots above are copied. Existing application data remains untouched. |
+| `projects-v1` | Included and validated (`included-and-validated`) | Workspace metadata and immutable source blobs; project references and source hashes are checked. |
+| `artifacts-v1` | Included and validated (`included-and-validated`) | Artifact manifest and source, derivative and report objects; content hashes and job/project references are checked. Materialization inode/path references are removed because the copies are excluded and can be regenerated. |
+| `native-jobs-v1` | Included and recovered without replay (`included-recovered-no-replay`) | Snapshot, hash-chained journal and recovery-tail sidecars preserve audit/reconciliation evidence. No native operation is replayed. Queued work becomes failed with a restore-required reason; running/unknown outcomes require reconciliation. A writer lock (`native-job-writer-lock`, `refuse-if-present`) makes backup refuse. |
+| `execution-authority-v1` | Excluded from live restore (`excluded-reprovision-required`); quiescence-checked | Live `execution-authority-v1.sqlite` is bound to exact `(root, root_dev, root_ino, db_dev, db_ino)` inodes and is never copied or modified during backup. Pre-backup quiescence refuses backup if any non-terminal run, active reservation/host slot, provisioning lock, or `DurableRecoveryStore` barrier exists. On restore, external `executionAuthorityRoot` overrides are fenced while `application-restore-state-v1.json` remains and `/api/operations/execution-authority/*` returns `503 execution_authority_restore_reprovision_required`. |
+| `approval-claims-v1` | Excluded from live restore (`excluded-reauthorize`); quiescence-checked | Claim journal history is exported into the read-only audit archive. Pre-backup quiescence refuses backup if `claims.writer-lock`, a torn journal tail, or any non-terminal approval claim exists. |
+| `native-approval-hmac.key` | Excluded (`excluded-rotate-key`) | Signing key material is never copied into backup bundles. On restore, external `FOLIOWEAVE_APPROVAL_HMAC_KEY` and `FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE` overrides are fenced while `application-restore-state-v1.json` remains until a fresh key is initialized. |
+| `audit-archive-v1/audit-archive-v1.json` | Included read-only audit archive (`included-readonly-audit-archive`) | Read-only (`0400`), manifest-tracked, SHA-256 verified JSON archive containing completed `execution-authority-v1` `runs`, `retirements`, and `audit` rows plus `approval-claims.journal` events. Verified on restore for compliance inspection without restoring live SQLite idempotency keys. |
+| Approval records (`approval-records-v1.json`) | Excluded; reauthorization required (`excluded-reauthorize`) | Persisted grants must not reactivate after restore. A private restore marker (`application-restore-state-v1.json`) isolates approvals to a single restore-scoped file (`approval-records-restored-<approvalStoreId>.json`) reused across restarts and overrides `FOLIOWEAVE_APPROVAL_STORE_PATH` while the marker remains. The external file is not read, copied, or modified. |
+| Native discovery/session journal | Excluded; recreate empty (`excluded-recreate-empty`) | Credentials and one-use session state are not portable recovery state. |
+| `native-materializations` | Excluded; regenerate (`excluded-regenerable-copies`) | Derived copies are rebuildable from included source/artifact evidence. |
+| `native-worker` locks | Excluded as ephemeral (`excluded-ephemeral`) | Runtime locks must not be carried into a new process. |
+| Configured stores outside `dataRoot` | Excluded (`excluded-not-under-data-root`) | The bundle does not follow arbitrary path configuration or copy external files. |
+| Unclassified data-root entries | Excluded (`excluded-unclassified`) | Only the supported store roots and the read-only audit archive are included. Existing application data remains untouched. |
 
-After restore, review interrupted jobs and reauthorize any action through the normal approval flow. The restore marker intentionally remains until an operator has reviewed the authorization boundary. The marker is schema-validated; malformed or unsafe markers fail closed rather than falling back to an old configured approval file.
+After restore, review interrupted jobs, the read-only offline audit archive (`audit-archive-v1/audit-archive-v1.json`), and reauthorize any action through the normal approval flow. The restore marker (`application-restore-state-v1.json`) intentionally remains until an operator has reviewed the authorization boundary; while it exists, external `FOLIOWEAVE_APPROVAL_STORE_PATH`, `executionAuthorityRoot`, `FOLIOWEAVE_APPROVAL_HMAC_KEY`, and `FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE` overrides are fenced. The marker is schema-validated; malformed or unsafe markers fail closed rather than falling back to an old configured store or key.
+
+### Post-restore re-provisioning runbook
+
+Before coordinated publishing (`/api/operations/execution-authority/*`) can resume against a restored `dataRoot`:
+
+1. Stop the FolioWeave server if running.
+2. Inspect restored projects, artifacts, native job history, and the read-only audit archive at `<restored-data-root>/audit-archive-v1/audit-archive-v1.json`.
+3. Remove the restore marker after review:
+   ```sh
+   rm "<restored-data-root>/application-restore-state-v1.json"
+   ```
+4. Create a fresh private empty directory and provision a new execution-authority store:
+   ```sh
+   mkdir -m 0700 "<restored-data-root>/execution-authority-v1"
+   node --import tsx tools/native-inspector/provision-execution-authority.ts \
+     --data-root "<restored-data-root>/execution-authority-v1" \
+     --confirm-initialize-execution-authority
+   ```
+5. Unset any stale `FOLIOWEAVE_APPROVAL_HMAC_KEY` or `FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE` environment variables and generate a fresh approval HMAC key:
+   ```sh
+   unset FOLIOWEAVE_APPROVAL_HMAC_KEY FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE
+   bun run native:approval-key:init -- "<restored-data-root>"
+   ```
+6. Start FolioWeave pointing `FOLIOWEAVE_DATA_DIR` at `<restored-data-root>`.
 
 ## Encryption decision and operational limits
 
