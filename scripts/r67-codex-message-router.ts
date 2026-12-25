@@ -46,9 +46,9 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
   let closing = false;
   let finishResolve: (() => void) | undefined;
   let finishReject: ((error: ProbeFailure) => void) | undefined;
-  type FrameInfo = Pick<R67Diagnostic, 'messageClass'|'method'|'lifecycle'|'parameterShape'|'encodedBytes'|'correlation'|'requestId'>;
+  type FrameInfo = Pick<R67Diagnostic, 'messageClass'|'method'|'lifecycle'|'allowedInLifecycle'|'parameterShape'|'encodedBytes'|'correlation'|'requestId'>;
   const emptyFrame = (encodedBytes = 0): FrameInfo => ({
-    messageClass:'invalid', method:'NONE', lifecycle:'none', parameterShape:'missing',
+    messageClass:'invalid', method:'NONE', lifecycle:'none', allowedInLifecycle:false, parameterShape:'missing',
     encodedBytes, correlation:'none', requestId:null,
   });
   let activeFrame: FrameInfo | null = null;
@@ -61,6 +61,18 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
     info.method = hasMethod ? classifyR67Method(message.method) : 'NONE';
     info.lifecycle = info.method === 'thread/started' ? 'thread_started' :
       info.method === 'thread/status/changed' ? 'thread_status_changed' : 'none';
+    // This describes the method's lifecycle permission independently of its
+    // parameter shape. A malformed payload can still name a permitted method.
+    if (!hasId && info.lifecycle === 'thread_started') {
+      const thread = object(message.params) && object(message.params.thread) ? message.params.thread : null;
+      info.allowedInLifecycle = !closing && !startedSeen && pending?.stage === 'thread' &&
+        (!threadId || !thread || typeof thread.id !== 'string' || thread.id === threadId);
+    } else if (!hasId && info.lifecycle === 'thread_status_changed') {
+      const params = object(message.params) ? message.params : null;
+      info.allowedInLifecycle = !closing && !idleSeen && !!threadId &&
+        ['thread','discovery','status','projects','overview','job','denial'].includes(stage) &&
+        (!params || typeof params.threadId !== 'string' || params.threadId === threadId);
+    }
     info.parameterShape = !('params' in message) ? 'missing' : message.params === null ? 'null' :
       Array.isArray(message.params) ? 'array' : object(message.params) ? 'object' : 'scalar';
     if (hasId && Number.isSafeInteger(message.id) && (message.id as number) >= 1 && (message.id as number) <= 9) {

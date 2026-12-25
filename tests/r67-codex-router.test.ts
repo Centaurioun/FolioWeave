@@ -265,7 +265,7 @@ test('first refusal emits a bounded known method diagnostic without peer data', 
   assert.equal(records.length,1);
   assert.deepEqual(R67DiagnosticSchema.parse(records[0]), {
     stage:'config',category:'unexpected_notification',messageClass:'notification',method:'thread/status/changed',
-    lifecycle:'thread_status_changed',parameterShape:'object',validation:'disallowed',
+    lifecycle:'thread_status_changed',allowedInLifecycle:false,parameterShape:'object',validation:'disallowed',
     encodedBytes:Buffer.byteLength(wire),correlation:'none',requestId:null,
   });
   assert.doesNotMatch(JSON.stringify(records), /PRIVATE_CANARY/);
@@ -304,4 +304,43 @@ test('malformed frames report only bounded metadata and observer failures cannot
     assert.doesNotMatch(JSON.stringify(records),/PRIVATE_CANARY/);
     input.end();
   }
+});
+test('distinguishes lifecycle permission from malformed parameters', async () => {
+  const input = new PassThrough();
+  const records: R67Diagnostic[] = [];
+  const router = createMessageRouter(input, () => {}, record => records.push(record));
+  const pending = router.request('thread','thread/start',{},1000);
+  input.write(JSON.stringify({method:'thread/started',params:{thread:{id:'PRIVATE_CANARY'}}}) + '\n');
+  await assert.rejects(pending, (error: any) => error.code === 'result_mismatch');
+  assert.equal(records[0].allowedInLifecycle,true);
+  assert.equal(records[0].validation,'invalid_params');
+  assert.doesNotMatch(JSON.stringify(records),/PRIVATE_CANARY/);
+  input.end();
+});
+test('marks a known lifecycle method disallowed after its stage', async () => {
+  const input = new PassThrough();
+  const records: R67Diagnostic[] = [];
+  const router = createMessageRouter(input, () => {}, record => records.push(record));
+  const pending = router.request('thread','thread/start',{},1000);
+  input.write(JSON.stringify({id:1,result:{thread:{id:'t'}}}) + '\n');
+  await pending;
+  input.write(JSON.stringify({method:'thread/started',params:{thread:{id:'t'}}}) + '\n');
+  assert.throws(() => router.assertHealthy());
+  assert.equal(records[0].allowedInLifecycle,false);
+  assert.equal(records[0].method,'thread/started');
+  input.end();
+});
+test('marks mismatched lifecycle identity disallowed without exposing it', async () => {
+  const input = new PassThrough();
+  const records: R67Diagnostic[] = [];
+  const router = createMessageRouter(input, () => {}, record => records.push(record));
+  const pending = router.request('thread','thread/start',{},1000);
+  input.write(JSON.stringify({id:1,result:{thread:{id:'t'}}}) + '\n');
+  await pending;
+  input.write(JSON.stringify({method:'thread/status/changed',params:{threadId:'PRIVATE_CANARY',status:{type:'idle'}}}) + '\n');
+  assert.throws(() => router.assertHealthy());
+  assert.equal(records[0].allowedInLifecycle,false);
+  assert.equal(records[0].validation,'identity_mismatch');
+  assert.doesNotMatch(JSON.stringify(records),/PRIVATE_CANARY/);
+  input.end();
 });

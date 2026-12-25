@@ -131,6 +131,7 @@ export const R67DiagnosticSchema = z.object({
   messageClass: z.enum(['none','notification','server_request','response','invalid']),
   method: R67DiagnosticMethodSchema,
   lifecycle: z.enum(['none','thread_started','thread_status_changed']),
+  allowedInLifecycle: z.boolean(),
   parameterShape: z.enum(['missing','object','array','null','scalar']),
   validation: z.enum(['unknown_method','disallowed','invalid_params','identity_mismatch','invalid_envelope','invalid_encoding','limit','other']),
   encodedBytes: z.number().int().min(0).max(1024 * 1024),
