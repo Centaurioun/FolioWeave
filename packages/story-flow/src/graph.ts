@@ -6,24 +6,69 @@ export type StoryFlowDiagnosticCode = StoryFlowDiagnostic['code'];
 const compare = (a: string, b: string) => a.localeCompare(b, 'en');
 type PageResolution = { status: 'resolved'; pageId: string } | { status: 'ambiguous' | 'unsupported' | 'unavailable' };
 
-function resolveFramePage(frame: IdmlTextFrameRecord, report: IdmlInspectionReport): PageResolution {
-  const owningSpread = report.spreads.find((spread) => spread.spreadId === frame.spreadId);
+interface IndexedPageRef {
+  readonly pageId: string;
+  readonly name: string;
+  readonly spreadId: string;
+}
+
+interface ReportPageLookupIndex {
+  readonly spreadsById: Map<string, IdmlInspectionReport['spreads'][number]>;
+  readonly pagesByPageId: Map<string, IndexedPageRef[]>;
+  readonly pagesBySpreadAndName: Map<string, Map<string, IndexedPageRef[]>>;
+}
+
+function buildReportPageLookupIndex(report: IdmlInspectionReport): ReportPageLookupIndex {
+  const spreadsById = new Map<string, IdmlInspectionReport['spreads'][number]>();
+  const pagesByPageId = new Map<string, IndexedPageRef[]>();
+  const pagesBySpreadAndName = new Map<string, Map<string, IndexedPageRef[]>>();
+
+  for (const spread of report.spreads) {
+    if (!spreadsById.has(spread.spreadId)) {
+      spreadsById.set(spread.spreadId, spread);
+    }
+    let spreadPagesByName = pagesBySpreadAndName.get(spread.spreadId);
+    if (!spreadPagesByName) {
+      spreadPagesByName = new Map<string, IndexedPageRef[]>();
+      pagesBySpreadAndName.set(spread.spreadId, spreadPagesByName);
+    }
+    for (const page of spread.pages) {
+      const ref: IndexedPageRef = {
+        pageId: page.pageId,
+        name: page.name,
+        spreadId: spread.spreadId,
+      };
+      const byId = pagesByPageId.get(page.pageId);
+      if (byId) {
+        byId.push(ref);
+      } else {
+        pagesByPageId.set(page.pageId, [ref]);
+      }
+      const byName = spreadPagesByName.get(page.name);
+      if (byName) {
+        byName.push(ref);
+      } else {
+        spreadPagesByName.set(page.name, [ref]);
+      }
+    }
+  }
+
+  return { spreadsById, pagesByPageId, pagesBySpreadAndName };
+}
+
+function resolveFramePage(frame: IdmlTextFrameRecord, pageIndex: ReportPageLookupIndex): PageResolution {
+  const owningSpread = pageIndex.spreadsById.get(frame.spreadId);
   if (!owningSpread || owningSpread.spreadType !== frame.spreadType) return { status: 'unsupported' };
-  const pages = report.spreads.flatMap((spread) => spread.pages.map((page) => ({
-    pageId: page.pageId,
-    name: page.name,
-    spreadId: spread.spreadId,
-  })));
   if (frame.geometry?.pageAssignment?.status === 'unsupported') return { status: 'unsupported' };
   if (frame.geometry?.pageAssignment?.status === 'ambiguous') return { status: 'ambiguous' };
   if (frame.pageId) {
-    const matches = pages.filter((page) => page.pageId === frame.pageId);
-    if (matches.length !== 1) return { status: 'ambiguous' };
+    const matches = pageIndex.pagesByPageId.get(frame.pageId);
+    if (!matches || matches.length !== 1) return { status: 'ambiguous' };
     return matches[0].spreadId === frame.spreadId ? { status: 'resolved', pageId: matches[0].pageId } : { status: 'unsupported' };
   }
   if (frame.pageName) {
-    const matches = pages.filter((page) => page.name === frame.pageName && page.spreadId === frame.spreadId);
-    return matches.length === 1 ? { status: 'resolved', pageId: matches[0].pageId } : { status: 'ambiguous' };
+    const matches = pageIndex.pagesBySpreadAndName.get(frame.spreadId)?.get(frame.pageName);
+    return matches && matches.length === 1 ? { status: 'resolved', pageId: matches[0].pageId } : { status: 'ambiguous' };
   }
   return { status: 'unavailable' };
 }
@@ -44,11 +89,24 @@ function geometryStatus(frames: readonly IdmlTextFrameRecord[]): 'available' | '
  * “verified” in this result is limited to structural IDML evidence.
  */
 export function analyzeStoryFlows(report: IdmlInspectionReport): StoryFlowAnalysis[] {
+  const pageIndex = buildReportPageLookupIndex(report);
   const framesById = new Map<string, IdmlTextFrameRecord[]>();
+  const framesByStoryId = new Map<string, IdmlTextFrameRecord[]>();
   for (const frame of report.textFrames) {
-    const group = framesById.get(frame.frameId) ?? [];
-    group.push(frame);
-    framesById.set(frame.frameId, group);
+    const group = framesById.get(frame.frameId);
+    if (group) {
+      group.push(frame);
+    } else {
+      framesById.set(frame.frameId, [frame]);
+    }
+    if (frame.parentStoryId !== null && frame.parentStoryId !== undefined) {
+      const storyGroup = framesByStoryId.get(frame.parentStoryId);
+      if (storyGroup) {
+        storyGroup.push(frame);
+      } else {
+        framesByStoryId.set(frame.parentStoryId, [frame]);
+      }
+    }
   }
 
   return [...report.stories]
@@ -56,7 +114,7 @@ export function analyzeStoryFlows(report: IdmlInspectionReport): StoryFlowAnalys
     .map((story): StoryFlowAnalysis => {
       const diagnostics: StoryFlowDiagnostic[] = [];
       const referencedIds = new Set(story.referencedByFrameIds);
-      const ownedFrames = report.textFrames.filter((frame) => frame.parentStoryId === story.storyId);
+      const ownedFrames = framesByStoryId.get(story.storyId) ?? [];
       for (const frame of ownedFrames) referencedIds.add(frame.frameId);
       const observedFrameIds = [...referencedIds].sort(compare);
       const frames = observedFrameIds.flatMap((id) => {
@@ -84,6 +142,7 @@ export function analyzeStoryFlows(report: IdmlInspectionReport): StoryFlowAnalys
         diagnostics.push({ code: 'ineligible-story', detail: 'IDML inspection marked this Story unsupported or read-only.' });
       }
 
+      const pageResolutionByFrameId = new Map<string, PageResolution>();
       for (const frame of frames) {
         if (frame.previousFrameId) {
           const target = framesById.get(frame.previousFrameId)?.[0];
@@ -97,7 +156,8 @@ export function analyzeStoryFlows(report: IdmlInspectionReport): StoryFlowAnalys
           else if (target.parentStoryId !== story.storyId) diagnostics.push({ code: 'cross-story-link', frameId: frame.frameId, relatedFrameId: frame.nextFrameId, detail: 'NextTextFrame resolves to a frame owned by another Story.' });
           else if (target.previousFrameId !== frame.frameId) diagnostics.push({ code: 'non-reciprocal-next-link', frameId: frame.frameId, relatedFrameId: target.frameId, detail: 'Next frame PreviousTextFrame does not point back to this frame.' });
         }
-        const pageResolution = resolveFramePage(frame, report);
+        const pageResolution = resolveFramePage(frame, pageIndex);
+        pageResolutionByFrameId.set(frame.frameId, pageResolution);
         if (pageResolution.status === 'ambiguous') diagnostics.push({ code: 'ambiguous-page-assignment', frameId: frame.frameId, detail: 'IDML geometry has multiple or unresolved candidate pages.' });
         if (pageResolution.status === 'unavailable') diagnostics.push({ code: 'page-assignment-unavailable', frameId: frame.frameId, detail: 'No source page identity is available for this frame.' });
         if (pageResolution.status === 'unsupported') diagnostics.push({ code: 'unsupported-page-assignment', frameId: frame.frameId, detail: 'IDML page assignment is unsupported.' });
@@ -170,7 +230,7 @@ export function analyzeStoryFlows(report: IdmlInspectionReport): StoryFlowAnalys
       if (!orderProven) orderedFrameIds.length = 0;
 
       const orderedFrames = orderedFrameIds.map((id) => frameById.get(id)).filter((frame): frame is IdmlTextFrameRecord => Boolean(frame));
-      const pageResolutions = orderedFrames.map((frame) => resolveFramePage(frame, report));
+      const pageResolutions = orderedFrames.map((frame) => pageResolutionByFrameId.get(frame.frameId) ?? resolveFramePage(frame, pageIndex));
       const pageIds = [...new Set(pageResolutions.filter((page): page is { status: 'resolved'; pageId: string } => page.status === 'resolved').map((page) => page.pageId))];
       const spreadIds = [...new Set(orderedFrames.map((frame) => frame.spreadId))];
       const pageAssignmentStatus = pageResolutions.length === 0 ? 'unavailable'

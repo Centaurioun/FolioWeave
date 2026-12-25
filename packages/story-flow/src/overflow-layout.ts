@@ -1,4 +1,9 @@
 import { z } from 'zod';
+import {
+  hasAabbOverlap,
+  PageObstacleIndex,
+  UniformSpatialGrid2D,
+} from './spatial-grid.ts';
 
 /**
  * Pure, browser-safe (zero node:* imports) layout-aware capacity estimation,
@@ -532,27 +537,71 @@ export function estimateFrameCapacity(
   };
 }
 
-/**
- * Browser-safe Unicode grapheme-cluster splitter.
- * Uses Intl.Segmenter('tr-TR', { granularity: 'grapheme' }) when available,
- * and falls back to codepoint-safe grouping that keeps combining marks (e.g.
- * 'i' + '\u0307') and surrogate pairs attached to their base character.
- * Never performs NFC/NFD normalization or drops code units.
- */
-export function segmentGraphemeClusters(text: string): string[] {
-  if (text.length === 0) return [];
+type GraphemeSegmenterLike = {
+  segment: (input: string) => Iterable<{ segment: string }>;
+};
 
+let cachedTrGraphemeSegmenter: GraphemeSegmenterLike | null | undefined = undefined;
+
+function getTrGraphemeSegmenter(): GraphemeSegmenterLike | null {
+  if (cachedTrGraphemeSegmenter !== undefined) {
+    return cachedTrGraphemeSegmenter;
+  }
   const SegmenterCtor = (
     Intl as unknown as {
       Segmenter?: new (
         locales?: string | string[],
         options?: { granularity?: 'grapheme' | 'word' | 'sentence' }
-      ) => { segment: (input: string) => Iterable<{ segment: string }> };
+      ) => GraphemeSegmenterLike;
     }
   ).Segmenter;
+  cachedTrGraphemeSegmenter =
+    typeof SegmenterCtor === 'function'
+      ? new SegmenterCtor('tr-TR', { granularity: 'grapheme' })
+      : null;
+  return cachedTrGraphemeSegmenter;
+}
 
-  if (typeof SegmenterCtor === 'function') {
-    const segmenter = new SegmenterCtor('tr-TR', { granularity: 'grapheme' });
+/**
+ * Browser-safe Unicode grapheme-cluster counter without allocating an array.
+ * Uses the lazy module-level Intl.Segmenter('tr-TR', { granularity: 'grapheme' })
+ * instance when available, falling back to codepoint-safe combining-mark grouping.
+ * Never performs NFC/NFD normalization or drops code units.
+ */
+export function countGraphemeClusters(text: string): number {
+  if (text.length === 0) return 0;
+
+  const segmenter = getTrGraphemeSegmenter();
+  if (segmenter !== null) {
+    let count = 0;
+    for (const _part of segmenter.segment(text)) {
+      count += 1;
+    }
+    return count;
+  }
+
+  let count = 0;
+  for (const cp of text) {
+    if (count > 0 && COMBINING_MARK_RE.test(cp)) {
+      continue;
+    }
+    count += 1;
+  }
+  return count;
+}
+
+/**
+ * Browser-safe Unicode grapheme-cluster splitter.
+ * Uses a lazy module-level Intl.Segmenter('tr-TR', { granularity: 'grapheme' })
+ * when available, and falls back to codepoint-safe grouping that keeps combining
+ * marks (e.g. 'i' + '\u0307') and surrogate pairs attached to their base character.
+ * Never performs NFC/NFD normalization or drops code units.
+ */
+export function segmentGraphemeClusters(text: string): string[] {
+  if (text.length === 0) return [];
+
+  const segmenter = getTrGraphemeSegmenter();
+  if (segmenter !== null) {
     const result: string[] = [];
     for (const part of segmenter.segment(text)) {
       result.push(part.segment);
@@ -697,7 +746,7 @@ export function wrapTextPreservingExactCharacters(
     let currentWidth = 0;
 
     for (const token of tokens) {
-      const tokenWidth = segmentGraphemeClusters(token).length;
+      const tokenWidth = countGraphemeClusters(token);
       if (currentWidth === 0) {
         if (tokenWidth <= limit) {
           currentText = token;
@@ -945,15 +994,6 @@ export function verifySourceTextBijection(
 const GEOMETRY_EPS = 1e-6;
 const DEFAULT_CONTINUATION_FRAME_GAP_PT = 12;
 
-function hasAabbOverlap(a: BoundsPt, b: BoundsPt, eps = GEOMETRY_EPS): boolean {
-  return (
-    a.left < b.right - eps &&
-    a.right > b.left + eps &&
-    a.top < b.bottom - eps &&
-    a.bottom > b.top + eps
-  );
-}
-
 function isInsideBounds(inner: BoundsPt, outer: BoundsPt, eps = GEOMETRY_EPS): boolean {
   return (
     inner.left >= outer.left - eps &&
@@ -990,7 +1030,7 @@ function findNonOverlappingSlotOnPage(
   safeBox: BoundsPt,
   frameWidthPt: number,
   frameHeightPt: number,
-  obstacles: readonly BoundsPt[],
+  obstaclesOrGrid: UniformSpatialGrid2D | readonly BoundsPt[],
   gapPt: number
 ): BoundsPt | null {
   if (
@@ -1002,6 +1042,10 @@ function findNonOverlappingSlotOnPage(
 
   const maxLeft = safeBox.right - frameWidthPt;
   const maxTop = safeBox.bottom - frameHeightPt;
+
+  const grid =
+    obstaclesOrGrid instanceof UniformSpatialGrid2D ? obstaclesOrGrid : null;
+  const obstacles = grid ? grid.getObstacles() : (obstaclesOrGrid as readonly BoundsPt[]);
 
   const rawXs: number[] = [safeBox.left];
   const rawYs: number[] = [safeBox.top];
@@ -1028,7 +1072,9 @@ function findNonOverlappingSlotOnPage(
         right: left + frameWidthPt,
       };
       if (!isInsideBounds(candidate, safeBox)) continue;
-      const collides = obstacles.some((obs) => hasAabbOverlap(candidate, obs));
+      const collides = grid
+        ? grid.hasOverlap(candidate, GEOMETRY_EPS)
+        : obstacles.some((obs) => hasAabbOverlap(candidate, obs, GEOMETRY_EPS));
       if (!collides) return candidate;
     }
   }
@@ -1449,53 +1495,59 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
   const occupiedFramesInput = input.occupiedFrames ?? [];
   const reservedRegionsInput = input.reservedRegions ?? [];
 
-  const getPageBoundsForPage = (pageIndex: number): BoundsPt => {
-    for (const f of frames) {
-      if (f.geometry.pageIndex === pageIndex && f.geometry.pageBoundsPt) {
-        return f.geometry.pageBoundsPt;
-      }
+  const defaultTemplatePageBounds: BoundsPt = {
+    top: 0,
+    left: 0,
+    bottom: input.policy.templatePageGeometry.pageHeightPt,
+    right: input.policy.templatePageGeometry.pageWidthPt,
+  };
+  const pageBoundsByPage = new Map<number, BoundsPt>();
+  for (const f of frames) {
+    if (f.geometry.pageBoundsPt && !pageBoundsByPage.has(f.geometry.pageIndex)) {
+      pageBoundsByPage.set(f.geometry.pageIndex, f.geometry.pageBoundsPt);
     }
+  }
+
+  const getPageBoundsForPage = (pageIndex: number): BoundsPt => {
+    const cached = pageBoundsByPage.get(pageIndex);
+    if (cached) return cached;
     if (input.pageBoundsPt) {
       return input.pageBoundsPt;
     }
-    return {
-      top: 0,
-      left: 0,
-      bottom: input.policy.templatePageGeometry.pageHeightPt,
-      right: input.policy.templatePageGeometry.pageWidthPt,
-    };
+    return defaultTemplatePageBounds;
   };
 
-  const getObstaclesOnPage = (pageIndex: number, safeBox: BoundsPt): BoundsPt[] => {
-    const obstacles: BoundsPt[] = [];
-    for (const f of frames) {
-      if (f.geometry.pageIndex !== pageIndex) continue;
-      const top =
-        f.geometry.topPt !== undefined && Number.isFinite(f.geometry.topPt)
-          ? f.geometry.topPt
-          : safeBox.top;
-      const left =
-        f.geometry.leftPt !== undefined && Number.isFinite(f.geometry.leftPt)
-          ? f.geometry.leftPt
-          : safeBox.left;
-      obstacles.push({
-        top,
-        left,
-        bottom: top + f.geometry.heightPt,
-        right: left + f.geometry.widthPt,
-      });
-    }
-    for (const occ of occupiedFramesInput) {
-      if (occ.pageIndex === pageIndex) {
-        obstacles.push(occ.boundsPt);
-      }
-    }
-    for (const region of reservedRegionsInput) {
-      if (region.pageIndex === pageIndex) {
-        obstacles.push(region.boundsPt);
-      }
-    }
-    return obstacles;
+  // Per-run 2D spatial grid index storing active frames, occupiedFramesInput,
+  // and reservedRegionsInput. Scoped strictly to this invocation so it is
+  // released for GC on return.
+  const pageObstacleIndex = new PageObstacleIndex();
+  for (const f of frames) {
+    const pageBounds = getPageBoundsForPage(f.geometry.pageIndex);
+    const safeBox = getSafeEditorialBox(pageBounds, snapshot.marginsPt);
+    const top =
+      f.geometry.topPt !== undefined && Number.isFinite(f.geometry.topPt)
+        ? f.geometry.topPt
+        : safeBox.top;
+    const left =
+      f.geometry.leftPt !== undefined && Number.isFinite(f.geometry.leftPt)
+        ? f.geometry.leftPt
+        : safeBox.left;
+    pageObstacleIndex.addObstacle(f.geometry.pageIndex, {
+      top,
+      left,
+      bottom: top + f.geometry.heightPt,
+      right: left + f.geometry.widthPt,
+    });
+  }
+  for (const occ of occupiedFramesInput) {
+    pageObstacleIndex.addObstacle(occ.pageIndex, occ.boundsPt);
+  }
+  for (const region of reservedRegionsInput) {
+    pageObstacleIndex.addObstacle(region.pageIndex, region.boundsPt);
+  }
+
+  const getObstaclesOnPage = (pageIndex: number): UniformSpatialGrid2D | readonly BoundsPt[] => {
+    return pageObstacleIndex.getGridForPage(pageIndex) ?? [];
   };
 
   const getFrameBoundsOrFallback = (f: ActiveFrameState): BoundsPt => {
@@ -1589,7 +1641,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
 
     const pageBounds = getPageBoundsForPage(pageIndex);
     const safeBox = getSafeEditorialBox(pageBounds, snapshot.marginsPt);
-    const obstacles = getObstaclesOnPage(pageIndex, safeBox);
+    const obstacles = getObstaclesOnPage(pageIndex);
     const slot = findNonOverlappingSlotOnPage(
       safeBox,
       input.policy.templatePageGeometry.frameWidthPt,
@@ -1631,15 +1683,15 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       usedLines: 0,
       segments: [],
     });
+    if (!pageBoundsByPage.has(pageIndex)) {
+      pageBoundsByPage.set(pageIndex, pageBounds);
+    }
+    pageObstacleIndex.addObstacle(pageIndex, slot);
     return { expanded: true, exhaustedOnPage: false };
   };
 
-  const getOccupiedPageIndices = (): Set<number> => {
-    const occupied = new Set<number>();
-    for (const f of frames) occupied.add(f.geometry.pageIndex);
-    for (const occ of occupiedFramesInput) occupied.add(occ.pageIndex);
-    for (const region of reservedRegionsInput) occupied.add(region.pageIndex);
-    return occupied;
+  const getOccupiedPageIndices = (): ReadonlySet<number> => {
+    return pageObstacleIndex.getOccupiedPageIndices();
   };
 
   const tryExpandPage = (): boolean => {
@@ -1728,6 +1780,10 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       usedLines: 0,
       segments: [],
     });
+    if (!pageBoundsByPage.has(pageIndex)) {
+      pageBoundsByPage.set(pageIndex, pageBounds);
+    }
+    pageObstacleIndex.addObstacle(pageIndex, slot);
     return true;
   };
 
@@ -1862,13 +1918,29 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
   };
 
   const spacingLines = paragraphSpacingLines(snapshot);
+  const typographySignature = canonicalizeTypography(snapshot);
+  // Per-run measurement memoization cache keyed by (blockIndex, roundedFrameWidth/charsPerLine, typographySignature).
+  // Scoped strictly to this solveOverflowLayout invocation and released on return.
+  const measurementCache = new Map<
+    string,
+    { readonly lines: readonly WrappedLine[]; readonly totalLines: number }
+  >();
 
   const measureBlockInFrame = (
+    blockIndex: number,
     block: EditorialFlowBlock,
     charsPerLine: number
-  ): { lines: WrappedLine[]; totalLines: number } => {
-    const lines = wrapTextPreservingExactCharacters(block.text, charsPerLine);
-    return { lines, totalLines: lines.length + spacingLines };
+  ): { readonly lines: readonly WrappedLine[]; readonly totalLines: number } => {
+    const roundedWidthLimit = Math.max(1, Math.floor(charsPerLine));
+    const cacheKey = `${blockIndex}:${roundedWidthLimit}:${typographySignature}`;
+    const cached = measurementCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const lines = wrapTextPreservingExactCharacters(block.text, roundedWidthLimit);
+    const entry = { lines, totalLines: lines.length + spacingLines };
+    measurementCache.set(cacheKey, entry);
+    return entry;
   };
 
   /**
@@ -1970,7 +2042,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     // 1. Honor explicit pageBreakBefore when current page already has content
     if (block.pageBreakBefore === true && currentFrame.usedLines > 0) {
       if (!advanceFrame(true)) {
-        const measured = measureBlockInFrame(block, currentFrame.capacity.charsPerLine);
+        const measured = measureBlockInFrame(blockCursor, block, currentFrame.capacity.charsPerLine);
         const remaining = orderedBlocks.slice(blockCursor);
         emitExpansionFailureDiagnostic(
           currentFrame,
@@ -1991,7 +2063,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       let bestRequiredLines = Infinity;
       let bestCapacityLines = 0;
       for (const candidate of candidates) {
-        const measured = measureBlockInFrame(block, candidate.charsPerLine);
+        const measured = measureBlockInFrame(blockCursor, block, candidate.charsPerLine);
         if (measured.totalLines <= candidate.totalLines) {
           canFitInSomeSingleFrame = true;
           break;
@@ -2026,7 +2098,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       while (!placed) {
         currentFrame = frames[frameCursor];
         const rem = currentFrame.capacity.totalLines - currentFrame.usedLines;
-        const measured = measureBlockInFrame(block, currentFrame.capacity.charsPerLine);
+        const measured = measureBlockInFrame(blockCursor, block, currentFrame.capacity.charsPerLine);
         if (measured.totalLines <= rem) {
           currentFrame.segments.push({
             sourceBlockId: block.sourceBlockId,
@@ -2093,7 +2165,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
           const b = group[i];
           const isLast = i === group.length - 1;
           if (!isLast || isIndivisibleBlock(b) || isKeepWithNext(b)) {
-            total += measureBlockInFrame(b, charsPerLine).totalLines;
+            total += measureBlockInFrame(blockCursor + i, b, charsPerLine).totalLines;
           } else {
             // Trailing splittable block: require at least 1 content line
             total += 1;
@@ -2160,7 +2232,11 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     // 4. Standard / splittable block placement (headline/heading/byline/lead/subtitle/body/caption/footnote)
     // Re-wrap remaining exact text whenever transitioning to a frame with a different charsPerLine.
     let wrappedCharsPerLine = currentFrame.capacity.charsPerLine;
-    let remainingLines = wrapTextPreservingExactCharacters(block.text, wrappedCharsPerLine);
+    let remainingLines: readonly WrappedLine[] = measureBlockInFrame(
+      blockCursor,
+      block,
+      wrappedCharsPerLine
+    ).lines;
     let segmentIndex = 0;
 
     while (remainingLines.length > 0) {
@@ -2192,9 +2268,13 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       }
 
       if (currentFrame.capacity.charsPerLine !== wrappedCharsPerLine) {
-        const remainingExactText = remainingLines.map((l) => l.text).join('');
         wrappedCharsPerLine = currentFrame.capacity.charsPerLine;
-        remainingLines = wrapTextPreservingExactCharacters(remainingExactText, wrappedCharsPerLine);
+        if (segmentIndex === 0) {
+          remainingLines = measureBlockInFrame(blockCursor, block, wrappedCharsPerLine).lines;
+        } else {
+          const remainingExactText = remainingLines.map((l) => l.text).join('');
+          remainingLines = wrapTextPreservingExactCharacters(remainingExactText, wrappedCharsPerLine);
+        }
       }
 
       const takeContentLines = Math.min(rem, remainingLines.length);
