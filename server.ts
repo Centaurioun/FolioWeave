@@ -2,8 +2,8 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { mkdir, lstat, readFile } from 'node:fs/promises';
+import { lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { mkdir, lstat, readFile, writeFile } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
 import { z } from 'zod';
@@ -73,6 +73,16 @@ import { NativeDiscoverySessionStore } from './src/server/native-discovery-sessi
 import { UxpRuntimeVersionSchema } from './packages/native-bridge/src/host-discovery-protocol.ts';
 import { isLoopbackHostAndOrigin } from './src/server/strict-json-object.ts';
 import { isSafeLocalMutationRequest } from './src/server/request-origin.ts';
+import {
+  buildLocalApiTokenCookieHeader,
+  countRawHeaderOccurrences,
+  generateLocalApiToken,
+  injectLocalApiTokenIntoHtml,
+  isValidLocalApiToken,
+  isWellFormedLocalApiToken,
+  LOCAL_API_TOKEN_COOKIE,
+  LOCAL_API_TOKEN_HEADER_LOWER,
+} from './src/server/local-api-token.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
 import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
@@ -139,7 +149,11 @@ export interface AppServerOptions {
   projectRepository?: ProjectRepository;
   now?: () => number;
   nativeDiscoveryEnabled?: boolean;
-  /** Test-only origin override; production discovery remains fixed to 127.0.0.1:3000. */
+  /** Bound loopback port for host and discovery origin validation (defaults to 3000 in startServer). */
+  port?: number;
+  /** Optional explicit per-boot capability token (defaults to a random 256-bit token). */
+  localApiToken?: string;
+  /** Origin override for native discovery (defaults to http://127.0.0.1:<port|3000>). */
   nativeDiscoveryEndpointOrigin?: string;
   /** Test seam; never configured by production callers. */
   aiSuggestionProvider?: typeof suggestArticleArchetypeWithGemini;
@@ -234,17 +248,20 @@ function getCookie(req: express.Request, name: string): string | undefined {
   return undefined;
 }
 
-function hasSameOriginLoopbackRequest(req: express.Request): boolean {
+function hasSameOriginLoopbackRequest(req: express.Request, expectedHost?: string): boolean {
   const origin = req.get('origin');
   const host = req.get('host');
   if (!origin || !host) return false;
-  try {
-    const url = new URL(origin);
-    const isLoopback = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]';
-    return url.protocol === 'http:' && isLoopback && url.host.toLowerCase() === host.toLowerCase();
-  } catch {
-    return false;
-  }
+  return isSafeLocalMutationRequest({
+    method: req.method,
+    host,
+    origin,
+    referer: req.get('referer'),
+    fetchSite: req.get('sec-fetch-site'),
+    headers: req.headers,
+    rawHeaders: req.rawHeaders,
+    expectedHost,
+  });
 }
 
 const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
@@ -387,18 +404,77 @@ export async function createAppServer(options: AppServerOptions = {}) {
     now: options.now ? () => new Date(options.now!()) : undefined,
   });
 
+  if (options.port !== undefined && (!Number.isInteger(options.port) || options.port < 1 || options.port > 65_535)) {
+    throw new Error('Server port must be an integer between 1 and 65535');
+  }
+  const localApiToken = options.localApiToken ?? generateLocalApiToken();
+  if (!isWellFormedLocalApiToken(localApiToken)) {
+    throw new Error('localApiToken must be a high-entropy URL-safe capability token');
+  }
+  const explicitPortHost = options.port !== undefined ? `${LOCAL_SERVER_HOST}:${options.port}` : undefined;
+  const discoveryEndpointOrigin = options.nativeDiscoveryEndpointOrigin ??
+    (explicitPortHost ? `http://${explicitPortHost}` : 'http://127.0.0.1:3000');
+  const discoveryEndpoint = new URL(discoveryEndpointOrigin);
+  if (discoveryEndpoint.protocol !== 'http:' || discoveryEndpoint.hostname !== '127.0.0.1' ||
+      discoveryEndpoint.username || discoveryEndpoint.password || discoveryEndpoint.pathname !== '/' ||
+      discoveryEndpoint.search || discoveryEndpoint.hash || !discoveryEndpoint.port) {
+    throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
+  }
+  const discoveryHost = discoveryEndpoint.host;
+  const configuredHost = explicitPortHost ?? (options.nativeDiscoveryEndpointOrigin ? discoveryHost : undefined);
+  const resolveExpectedHost = (req: express.Request): string => {
+    if (configuredHost) return configuredHost;
+    if (req.path.startsWith('/api/native-discovery/') || req.path === '/api/local-identity/status') {
+      return discoveryHost;
+    }
+    const socketPort = req.socket?.localPort;
+    return typeof socketPort === 'number' && Number.isInteger(socketPort) && socketPort >= 1 && socketPort <= 65_535
+      ? `${LOCAL_SERVER_HOST}:${socketPort}`
+      : discoveryHost;
+  };
+  const isBearerNativeCallbackRoute = (req: express.Request): boolean =>
+    (req.path === '/api/native-channel/report' && req.method === 'POST') ||
+    (req.path === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'));
+  const isBrowserNavigableDownloadRoute = (req: express.Request): boolean =>
+    req.method === 'GET' && (
+      /^\/api\/files\/[^/]+\/download$/.test(req.path) ||
+      /^\/api\/artifacts\/[^/]+\/download$/.test(req.path) ||
+      /^\/api\/issue-plans\/[^/]+\/export$/.test(req.path)
+    );
+  const checkSameOriginLoopback = (req: express.Request): boolean =>
+    hasSameOriginLoopbackRequest(req, resolveExpectedHost(req));
+
   const app = express();
+  app.locals.localApiToken = localApiToken;
+  app.locals.resolveExpectedHost = resolveExpectedHost;
   app.use((req, res, next) => {
-    if (req.path === '/api' || req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
-    if ((req.path === '/api' || req.path.startsWith('/api/')) && !isSafeLocalMutationRequest({
+    if (req.path !== '/api' && !req.path.startsWith('/api/')) return next();
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isSafeLocalMutationRequest({
       method: req.method,
       host: req.get('host'),
       origin: req.get('origin'),
+      referer: req.get('referer'),
       fetchSite: req.get('sec-fetch-site'),
+      headers: req.headers,
+      rawHeaders: req.rawHeaders,
+      expectedHost: resolveExpectedHost(req),
     })) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
     }
-    next();
+    if (!isBearerNativeCallbackRoute(req)) {
+      if (countRawHeaderOccurrences(req.rawHeaders, LOCAL_API_TOKEN_HEADER_LOWER) > 1) {
+        return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+      }
+      const headerToken = req.headers[LOCAL_API_TOKEN_HEADER_LOWER];
+      const validHeaderToken = isValidLocalApiToken(headerToken, localApiToken);
+      const validDownloadCookieToken = !validHeaderToken && isBrowserNavigableDownloadRoute(req) &&
+        isValidLocalApiToken(getCookie(req, LOCAL_API_TOKEN_COOKIE), localApiToken);
+      if (!validHeaderToken && !validDownloadCookieToken) {
+        return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+      }
+    }
+    return next();
   });
   app.post('/api/native-channel/report', express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }), async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -417,14 +493,6 @@ export async function createAppServer(options: AppServerOptions = {}) {
     }
   });
   const discoveryDisabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false } as const;
-  const discoveryEndpointOrigin = options.nativeDiscoveryEndpointOrigin ?? 'http://127.0.0.1:3000';
-  const discoveryEndpoint = new URL(discoveryEndpointOrigin);
-  if (discoveryEndpoint.protocol !== 'http:' || discoveryEndpoint.hostname !== '127.0.0.1' ||
-      discoveryEndpoint.username || discoveryEndpoint.password || discoveryEndpoint.pathname !== '/' ||
-      discoveryEndpoint.search || discoveryEndpoint.hash || !discoveryEndpoint.port) {
-    throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
-  }
-  const discoveryHost = discoveryEndpoint.host;
   const isDiscoveryRequest = (req: express.Request): boolean => req.get('host') === discoveryHost &&
     req.get('origin') === discoveryEndpointOrigin && req.get('sec-fetch-site') === 'same-origin';
   const isDiscoveryStatusReadRequest = (req: express.Request): boolean => req.get('host') === discoveryHost &&
@@ -605,7 +673,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   // requires a paired same-origin loopback session, and never enables native inspection or mutation.
   app.post('/api/native-readiness', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) return res.status(403).json({ error: 'LOCAL_READINESS_ORIGIN_REQUIRED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
+    if (!checkSameOriginLoopback(req)) return res.status(403).json({ error: 'LOCAL_READINESS_ORIGIN_REQUIRED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
     let readinessJobResult: Awaited<ReturnType<NativeJobStore['get']>> = null;
@@ -971,6 +1039,10 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const inline = req.query.inline === '1';
     res.setHeader('Content-Type', file.mimeType || 'application/octet-stream');
     res.setHeader('X-Source-SHA256', file.sha256);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (inline) {
+      res.setHeader('Content-Security-Policy', 'sandbox');
+    }
     res.setHeader(
       'Content-Disposition',
       `${inline ? 'inline' : 'attachment'}; filename="${file.sanitizedName}"`
@@ -1256,7 +1328,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
   app.post('/api/local-identity/pair', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!checkSameOriginLoopback(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
     }
     if (!localPairing.enabled) {
@@ -1278,7 +1350,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   app.post('/api/local-identity/unpair', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!checkSameOriginLoopback(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
     }
     const sessionToken = getCookie(req, 'folio_local_session');
@@ -1510,7 +1582,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       descriptor: resolved.descriptor, approvalScope: resolved.scope };
   }
   registerExecutionAuthorityRoutes(app, {
-    authenticate: (req) => hasSameOriginLoopbackRequest(req)
+    authenticate: (req) => checkSameOriginLoopback(req)
       ? localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId ?? null : null,
     resolveScope: async (value) => executionProjection(await resolveExecutionDescriptor(value)),
     openAuthority: () => {
@@ -1666,7 +1738,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   app.post('/api/operations/approvals', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!checkSameOriginLoopback(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED', nativeMutationEnabled: false });
     }
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
@@ -1741,7 +1813,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   app.post('/api/operations/approvals/:approvalId/revoke', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!checkSameOriginLoopback(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED' });
     }
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
@@ -1841,7 +1913,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.post('/api/operations/admit', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeMutationEnabled: false, nativeCommandDispatches: 0 as const };
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!checkSameOriginLoopback(req)) {
       return res.status(403).json({ error: 'LOCAL_ADMISSION_ORIGIN_REQUIRED', ...disabled });
     }
     const body = req.body;
@@ -2320,46 +2392,121 @@ export async function createAppServer(options: AppServerOptions = {}) {
   return app;
 }
 
+export async function attachSpaFrontend(
+  app: express.Express,
+  options: {
+    mode: 'vite' | 'static';
+    distPath?: string;
+    indexHtmlPath?: string;
+    hmr?: boolean;
+  },
+): Promise<{ close: () => Promise<void> }> {
+  const localApiToken = app.locals.localApiToken as string | undefined;
+  if (!isWellFormedLocalApiToken(localApiToken)) {
+    throw new Error('App server is missing a valid per-boot local API capability token');
+  }
+  const resolveExpectedHost = app.locals.resolveExpectedHost as ((req: express.Request) => string) | undefined;
+  const sendInjectedHtml = (req: express.Request, res: express.Response, html: string) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isSafeLocalMutationRequest({
+      method: req.method,
+      host: req.get('host'),
+      origin: req.get('origin'),
+      referer: req.get('referer'),
+      fetchSite: req.get('sec-fetch-site'),
+      headers: req.headers,
+      rawHeaders: req.rawHeaders,
+      expectedHost: resolveExpectedHost?.(req),
+    })) {
+      return res.status(403).type('text/plain').send('SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
+    }
+    res.setHeader('Set-Cookie', buildLocalApiTokenCookieHeader(localApiToken));
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(200).send(injectLocalApiTokenIntoHtml(html, localApiToken));
+  };
+
+  if (options.mode === 'vite') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true, ...(options.hmr === false ? { hmr: false } : {}) },
+      appType: 'custom',
+    });
+    app.use(vite.middlewares);
+    const indexPath = path.resolve(options.indexHtmlPath ?? path.join(process.cwd(), 'index.html'));
+    app.get('*', async (req, res, next) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+      try {
+        const rawHtml = await readFile(indexPath, 'utf8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        return sendInjectedHtml(req, res, transformed);
+      } catch (error) {
+        return next(error);
+      }
+    });
+    return { close: () => vite.close() };
+  }
+
+  const distPath = path.resolve(options.distPath ?? path.join(process.cwd(), 'dist'));
+  const indexPath = path.join(distPath, 'index.html');
+  app.use(express.static(distPath, { index: false }));
+  app.get('*', async (req, res, next) => {
+    if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+    try {
+      const rawHtml = await readFile(indexPath, 'utf8');
+      return sendInjectedHtml(req, res, rawHtml);
+    } catch (error) {
+      return next(error);
+    }
+  });
+  return { close: async () => {} };
+}
+
 async function startServer() {
   const dataRoot = getDefaultDataRoot();
   const approvalKey = await loadNativeApprovalKey({ dataRoot });
   if (approvalKey) process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
+  const tokenFilePath = path.join(dataRoot, 'local-api-token');
+  const cleanupTokenFile = () => {
+    try { unlinkSync(tokenFilePath); } catch { /* ignore if already removed */ }
+  };
   try {
-    const app = await createAppServer({ dataRoot });
-    const port = Number(process.env.PORT) || 3000;
-
-    if (process.env.NODE_ENV !== 'production') {
-      const vite = await createViteServer({
-        server: { middlewareMode: true },
-        appType: 'spa',
-      });
-      app.use(vite.middlewares);
-    } else {
-      const distPath = path.resolve(process.cwd(), 'dist');
-      app.use(express.static(distPath));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distPath, 'index.html'));
-      });
+    const port = process.env.PORT ? Number(process.env.PORT) : 3000;
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+      throw new Error(`Invalid PORT value: ${process.env.PORT}`);
     }
+    const app = await createAppServer({ dataRoot, port });
+    const localApiToken = app.locals.localApiToken as string;
+    await writeFile(tokenFilePath, `${localApiToken}\n`, { mode: 0o600 });
+
+    const spa = await attachSpaFrontend(app, {
+      mode: process.env.NODE_ENV !== 'production' ? 'vite' : 'static',
+      distPath: path.resolve(process.cwd(), 'dist'),
+    });
 
     const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
+    const cleanup = () => {
+      cleanupTokenFile();
+      lease.releaseSync();
+    };
     const shutdown = (signal: NodeJS.Signals) => {
       listener.close(() => {
-        lease.releaseSync();
-        process.removeListener(signal, handleSignal);
-        process.kill(process.pid, signal);
+        void spa.close().finally(() => {
+          cleanup();
+          process.removeListener(signal, handleSignal);
+          process.kill(process.pid, signal);
+        });
       });
     };
     const handleSignal = () => shutdown('SIGTERM');
     const handleInterrupt = () => shutdown('SIGINT');
     process.once('SIGTERM', handleSignal);
     process.once('SIGINT', handleInterrupt);
-    listener.once('close', lease.releaseSync);
-    process.once('exit', lease.releaseSync);
+    listener.once('close', cleanup);
+    process.once('exit', cleanup);
   } catch (error) {
+    cleanupTokenFile();
     lease.releaseSync();
     throw error;
   }

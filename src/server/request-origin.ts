@@ -9,9 +9,10 @@ export interface MutationRequestOrigin {
   referer?: HeaderValue;
   fetchSite?: HeaderValue;
   headers?: Record<string, string | string[] | undefined>;
+  rawHeaders?: readonly string[];
+  expectedHost?: string;
 }
 
-const SAFE_READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const MAX_HEADER_LENGTH = 2048;
 const CONTROL_OR_WHITESPACE = /[\x00-\x1f\x7f\s]/;
 const CANONICAL_LOOPBACK_HOST = /^127\.0\.0\.1:([1-9]\d{0,4})$/;
@@ -22,6 +23,19 @@ type ParsedHeader =
   | { present: false }
   | { present: true; invalid: true }
   | { present: true; invalid: false; value: string };
+
+function hasDuplicateRawHeader(rawHeaders: readonly string[] | undefined, name: string): boolean {
+  if (!Array.isArray(rawHeaders)) return false;
+  const target = name.toLowerCase();
+  let count = 0;
+  for (let index = 0; index < rawHeaders.length; index += 2) {
+    if (rawHeaders[index]?.toLowerCase() === target) {
+      count += 1;
+      if (count > 1) return true;
+    }
+  }
+  return false;
+}
 
 function lookupHeader(headers: Record<string, string | string[] | undefined>, name: string): HeaderValue {
   const target = name.toLowerCase();
@@ -52,12 +66,20 @@ function parseLoopbackPort(portText: string): number | null {
   return Number.isInteger(port) && port >= 1 && port <= 65_535 ? port : null;
 }
 
-/** Browser mutations must be same-origin on loopback; origin-less local CLI clients are allowed. */
+/** Local API requests (reads and mutations) must use a canonical loopback Host and same-origin headers. */
 export function isSafeLocalMutationRequest(request: MutationRequestOrigin): boolean {
   if (!request || typeof request !== 'object' || typeof request.method !== 'string') return false;
   const method = request.method.trim().toUpperCase();
   if (!method) return false;
-  if (SAFE_READ_METHODS.has(method)) return true;
+
+  if (
+    hasDuplicateRawHeader(request.rawHeaders, 'host') ||
+    hasDuplicateRawHeader(request.rawHeaders, 'origin') ||
+    hasDuplicateRawHeader(request.rawHeaders, 'referer') ||
+    hasDuplicateRawHeader(request.rawHeaders, 'sec-fetch-site')
+  ) {
+    return false;
+  }
 
   const hasHeaders = Boolean(request.headers && typeof request.headers === 'object' && !Array.isArray(request.headers));
   const rawHost = hasHeaders ? lookupHeader(request.headers!, 'host') : request.host;
@@ -74,6 +96,9 @@ export function isSafeLocalMutationRequest(request: MutationRequestOrigin): bool
 
   const host = parseSingleHeader(rawHost, { maxLength: 256 });
   let hostPort: number | null = null;
+  if (request.expectedHost !== undefined) {
+    if (!host.present || host.invalid) return false;
+  }
   if (host.present) {
     if (host.invalid) return false;
     const hostMatch = CANONICAL_LOOPBACK_HOST.exec(host.value);
@@ -81,6 +106,7 @@ export function isSafeLocalMutationRequest(request: MutationRequestOrigin): bool
     hostPort = parseLoopbackPort(hostMatch[1]!);
     if (hostPort === null) return false;
     if (!isLoopbackHostAndOrigin(host.value, undefined)) return false;
+    if (request.expectedHost !== undefined && host.value !== request.expectedHost) return false;
   }
 
   const origin = parseSingleHeader(rawOrigin, { maxLength: 512 });

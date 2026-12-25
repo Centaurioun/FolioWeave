@@ -40,6 +40,12 @@ async function createSectionConstraintProject(page: Page, name: string) {
   await openSection(page, /Sayı Planlayıcı/);
 }
 
+async function getLocalApiHeaders(page: Page): Promise<Record<string, string>> {
+  const token = await page.evaluate(() => document.querySelector<HTMLMetaElement>('meta[name="folioweave-local-token"]')?.content ?? '');
+  expect(token.length).toBeGreaterThan(0);
+  return { 'X-FolioWeave-Local-Token': token };
+}
+
 async function openSection(page: Page, name: RegExp) {
   await page.getByRole('navigation', { name: sections }).getByRole('button', { name }).click();
 }
@@ -75,11 +81,12 @@ test('edits persisted section constraints accessibly and blocks navigation while
   const sectionName = page.getByLabel('Bölüm adı');
   await sectionName.fill('Dosya');
 
-  const projectsResponse = await page.request.get('/api/projects');
+  const apiHeaders = await getLocalApiHeaders(page);
+  const projectsResponse = await page.request.get('/api/projects', { headers: apiHeaders });
   const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
   const project = projects.find((candidate) => candidate.name === projectName);
   expect(project).toBeTruthy();
-  const initialSnapshot = await (await page.request.get(`/api/projects/${project!.projectId}`)).json();
+  const initialSnapshot = await (await page.request.get(`/api/projects/${project!.projectId}`, { headers: apiHeaders })).json();
   const currentPlan = initialSnapshot.issuePlans[0];
   expect(currentPlan).toBeTruthy();
 
@@ -96,7 +103,7 @@ test('edits persisted section constraints accessibly and blocks navigation while
   expect((await saveRenameResponse).status()).toBe(200);
   await expect(page.getByRole('status').filter({ hasText: /v\d+ olarak kaydedildi/ })).toBeVisible();
 
-  const savedPlanResponse = await page.request.get(`/api/issue-plans/${currentPlan.planId}`);
+  const savedPlanResponse = await page.request.get(`/api/issue-plans/${currentPlan.planId}`, { headers: apiHeaders });
   const savedPlan = (await savedPlanResponse.json()).plan;
   expect(savedPlan.sectionConstraints[0].sectionId).toBe(sectionId);
   expect(savedPlan.articles[0].sectionId).toBe(sectionId);
@@ -138,18 +145,19 @@ test('clears saved optional numeric section constraints without losing other sec
   for (const [label] of optionalFields) await expect(page.getByLabel(label)).toBeDisabled();
   await page.getByRole('checkbox', { name: /bölümünü kilitle/i }).uncheck();
 
-  const projectsResponse = await page.request.get('/api/projects');
+  const apiHeaders = await getLocalApiHeaders(page);
+  const projectsResponse = await page.request.get('/api/projects', { headers: apiHeaders });
   const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
   const project = projects.find((candidate) => candidate.name === projectName);
   expect(project).toBeTruthy();
-  const snapshot = await (await page.request.get(`/api/projects/${project!.projectId}`)).json();
+  const snapshot = await (await page.request.get(`/api/projects/${project!.projectId}`, { headers: apiHeaders })).json();
   const plan = snapshot.issuePlans[0];
   const sourceIdentity = snapshot.files.map((file: { fileId: string; sha256: string }) => [file.fileId, file.sha256]);
   const initialSave = page.waitForResponse((response) => response.url().endsWith(`/api/issue-plans/${plan.planId}`) && response.request().method() === 'PATCH');
   await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
   expect((await initialSave).status()).toBe(200);
 
-  const persisted = (await (await page.request.get(`/api/issue-plans/${plan.planId}`)).json()).plan;
+  const persisted = (await (await page.request.get(`/api/issue-plans/${plan.planId}`, { headers: apiHeaders })).json()).plan;
   const persistedVersion = persisted.version;
   expect(persisted.sectionConstraints[0]).toMatchObject({ sectionId, locked: false, lockedStartPage: 17, fixedPageCount: 4, minPageBudget: 2, maxPageBudget: 6 });
 
@@ -174,9 +182,9 @@ test('clears saved optional numeric section constraints without losing other sec
   const clearSave = page.waitForResponse((response) => response.url().endsWith(`/api/issue-plans/${plan.planId}`) && response.request().method() === 'PATCH');
   await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
   expect((await clearSave).status()).toBe(200);
-  const removedResponse = await page.request.get(`/api/issue-plans/${plan.planId}`);
+  const removedResponse = await page.request.get(`/api/issue-plans/${plan.planId}`, { headers: apiHeaders });
   const removedPlan = (await removedResponse.json()).plan;
-  const exportResponse = await page.request.get(`/api/issue-plans/${plan.planId}/export`);
+  const exportResponse = await page.request.get(`/api/issue-plans/${plan.planId}/export`, { headers: apiHeaders });
   const exportedPlan = (await exportResponse.json()).issuePlan;
   expect(removedPlan.version).toBe(persistedVersion + 1);
   expect(removedPlan.sectionConstraints[0]).toEqual({ sectionId, sectionLabel: 'Yeni bölüm', orderIndex: 0, locked: false, startPageParity: 'any' });
@@ -184,9 +192,10 @@ test('clears saved optional numeric section constraints without losing other sec
   expect(removedPlan.articles[0].sectionId).toBe(sectionId);
   expect(removedPlan.articles[0].targetIssueFileId).toBe(persisted.articles[0].targetIssueFileId);
   expect(removedPlan.articles[0].targetStoryId).toBe(persisted.articles[0].targetStoryId);
-  const afterSnapshot = await (await page.request.get(`/api/projects/${project!.projectId}`)).json();
+  const afterSnapshot = await (await page.request.get(`/api/projects/${project!.projectId}`, { headers: apiHeaders })).json();
   expect(afterSnapshot.files.map((file: { fileId: string; sha256: string }) => [file.fileId, file.sha256])).toEqual(sourceIdentity);
   const stalePatch = await page.request.patch(`/api/issue-plans/${plan.planId}`, {
+    headers: apiHeaders,
     data: { expectedVersion: persistedVersion, issueTitle: 'Stale edit' },
   });
   expect(stalePatch.status()).toBe(409);
@@ -203,7 +212,13 @@ test('same-origin browser status GET allows omitted Origin only behind pairing a
   expect((await pairPromise).status()).toBe(200);
   await page.goto('/');
   const requestPromise = page.waitForRequest((request) => request.url().includes('/api/native-discovery/sessions/browser-header-probe'));
-  const statusPromise = page.evaluate(async () => (await fetch('/api/native-discovery/sessions/browser-header-probe', { cache: 'no-store' })).status);
+  const statusPromise = page.evaluate(async () => {
+    const token = document.querySelector<HTMLMetaElement>('meta[name="folioweave-local-token"]')?.content ?? '';
+    return (await fetch('/api/native-discovery/sessions/browser-header-probe', {
+      cache: 'no-store',
+      headers: { 'X-FolioWeave-Local-Token': token },
+    })).status;
+  });
   const [request, status] = await Promise.all([requestPromise, statusPromise]);
   const headers = await request.allHeaders();
   expect(status).toBe(404);
@@ -279,7 +294,7 @@ test('selects frames and Stories, toggles real geometry layers, and rejects orph
 
 test('keeps ambiguous and legacy geometry visibly unresolved', async ({ page }) => {
   await page.goto('/');
-  const projectsResponse = await page.request.get('/api/projects');
+  const projectsResponse = await page.request.get('/api/projects', { headers: await getLocalApiHeaders(page) });
   const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
   const legacy = projects.find((project) => project.name === '[G2 SYNTHETIC TEST] Legacy and ambiguous geometry');
   expect(legacy).toBeTruthy();
@@ -389,7 +404,7 @@ test('composes a synthetic output, reports its status, and reopens the completed
   await expect(storyFlow.getByRole('button', { name: 'Devam önerilerini hesapla' })).toBeEnabled();
   const projectId = await page.getByLabel(projectSelect).inputValue();
   const readOnlySnapshot = async () => {
-    const response = await page.request.get(`/api/projects/${encodeURIComponent(projectId)}`);
+    const response = await page.request.get(`/api/projects/${encodeURIComponent(projectId)}`, { headers: await getLocalApiHeaders(page) });
     expect(response.ok()).toBeTruthy();
     const snapshot = await response.json();
     return JSON.stringify({
