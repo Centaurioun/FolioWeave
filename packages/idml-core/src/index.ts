@@ -1657,8 +1657,8 @@ export async function inspectIdmlBuffer(
   buffer: Buffer,
   options: IdmlParseOptions
 ): Promise<IdmlInspectionReport> {
-  const session = await inspectIdmlArchiveSession(buffer, options);
-  return session.report;
+  const snapshot = await getOrInspectIdmlSnapshot(buffer, options);
+  return structuredClone(snapshot.report);
 }
 
 import {
@@ -1707,12 +1707,44 @@ export {
   type ZipWriteEntry,
 } from './streaming-zip.ts';
 
+const IdmlReportIdentitySchema = IdmlInspectionReportSchema.pick({
+  fileId: true,
+  fileName: true,
+  inspectedAt: true,
+  isSampleData: true,
+});
+
+function rebindIdmlSnapshotIdentity(
+  snapshot: Readonly<CachedIdmlSnapshot>,
+  options: IdmlParseOptions
+): Readonly<CachedIdmlSnapshot> {
+  const identity = IdmlReportIdentitySchema.parse({
+    fileId: options.fileId,
+    fileName: options.fileName,
+    inspectedAt: new Date().toISOString(),
+    isSampleData: Boolean(options.isSampleData),
+  });
+  const reboundReport: Readonly<IdmlInspectionReport> = Object.freeze({
+    ...snapshot.report,
+    fileId: identity.fileId,
+    fileName: identity.fileName,
+    inspectedAt: identity.inspectedAt,
+    isSampleData: identity.isSampleData,
+  });
+  return Object.freeze({
+    ...snapshot,
+    report: reboundReport,
+  });
+}
+
 /**
- * Opt-in content-addressed IDML inspection snapshot backed by a bounded LRU cache.
- * Delegates validation and indexing to `inspectIdmlArchiveSession` on cache miss,
- * copies the caller's input buffer up front, and encapsulates all Maps/Sets behind
- * runtime-immutable facades so neither caller input mutation nor returned-value
- * mutation can poison a later cache read.
+ * Content-addressed IDML inspection snapshot backed by a bounded LRU cache.
+ * Keyed strictly by SHA-256 + ZipSecurityLimits while rebinding caller-specific
+ * report identity fields (`fileId`, `fileName`, `isSampleData`, `inspectedAt`)
+ * on every call. Delegates validation and indexing to `inspectIdmlArchiveSession`
+ * on cache miss, copies the caller's input buffer up front, and encapsulates all
+ * Maps/Sets behind runtime-immutable facades so neither caller input mutation nor
+ * returned-value mutation can poison a later cache read.
  */
 export async function getOrInspectIdmlSnapshot(
   buffer: Buffer,
@@ -1726,7 +1758,8 @@ export async function getOrInspectIdmlSnapshot(
     maxCompressedBytes: options.maxCompressedBytes ?? DEFAULT_MAX_COMPRESSED_BYTES,
     maxUncompressedBytes: options.maxUncompressedBytes ?? DEFAULT_MAX_UNCOMPRESSED_BYTES,
     maxSingleEntryUncompressedBytes:
-      options.maxSingleEntryUncompressedBytes ?? DEFAULT_MAX_SINGLE_ENTRY_BYTES,
+      options.maxSingleEntryUncompressedBytes ??
+      Math.min(options.maxUncompressedBytes ?? DEFAULT_MAX_UNCOMPRESSED_BYTES, DEFAULT_MAX_SINGLE_ENTRY_BYTES),
     maxEntries: options.maxEntries ?? DEFAULT_MAX_ENTRIES,
     maxCompressionRatio: options.maxCompressionRatio ?? DEFAULT_MAX_COMPRESSION_RATIO,
   };
@@ -1737,11 +1770,10 @@ export async function getOrInspectIdmlSnapshot(
 
   const cached = cache.get(cacheKey);
   if (cached) {
-    return cached;
+    return rebindIdmlSnapshotIdentity(cached, options);
   }
 
   const session = await inspectIdmlArchiveSession(isolatedInput, options);
-  const rawArchive = parseRawZipArchive(isolatedInput, limits);
 
   const frozenReport = deepFreeze(structuredClone(session.report));
 
@@ -1771,22 +1803,28 @@ export async function getOrInspectIdmlSnapshot(
     frozenReport.textFrames.map((frame) => [frame.frameId, frame]);
 
   const rawEntryMetaEntries: Array<[string, Readonly<CachedRawZipEntryMeta>]> = [];
-  for (const [entryPath, rawEntry] of rawArchive.entries.entries()) {
-    const validatedEntry = session.entries.get(entryPath);
-    const uncompressedSha256 = validatedEntry ? computeSha256Hex(validatedEntry.buffer) : '';
-    rawEntryMetaEntries.push([
-      entryPath,
-      Object.freeze({
-        path: rawEntry.path,
-        compressionMethod: rawEntry.compressionMethod,
-        crc32: rawEntry.crc32,
-        compressedSize: rawEntry.compressedSize,
-        uncompressedSize: rawEntry.uncompressedSize,
-        localHeaderOffset: rawEntry.localHeaderOffset,
-        dataOffset: rawEntry.dataOffset,
-        uncompressedSha256,
-      }),
-    ]);
+  try {
+    const rawArchive = parseRawZipArchive(isolatedInput, limits);
+    for (const [entryPath, rawEntry] of rawArchive.entries.entries()) {
+      const validatedEntry = session.entries.get(entryPath);
+      const uncompressedSha256 = validatedEntry ? computeSha256Hex(validatedEntry.buffer) : '';
+      rawEntryMetaEntries.push([
+        entryPath,
+        Object.freeze({
+          path: rawEntry.path,
+          compressionMethod: rawEntry.compressionMethod,
+          crc32: rawEntry.crc32,
+          compressedSize: rawEntry.compressedSize,
+          uncompressedSize: rawEntry.uncompressedSize,
+          localHeaderOffset: rawEntry.localHeaderOffset,
+          dataOffset: rawEntry.dataOffset,
+          uncompressedSha256,
+        }),
+      ]);
+    }
+  } catch {
+    // `inspectIdmlArchiveSession` has already validated all ZIP & XML/RELS security invariants.
+    // Leave `rawEntryMeta` empty if the archive uses ZIP features outside `STREAMING_ZIP_COMPATIBILITY_LIMITS`.
   }
 
   const estimatedBytes =

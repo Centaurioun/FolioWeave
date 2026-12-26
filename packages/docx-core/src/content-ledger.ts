@@ -1,9 +1,8 @@
 import crypto from 'node:crypto';
 import {
-  assertXmlSafeNoEntities,
-  loadAndValidateZipArchive,
-  type ZipSecurityLimits,
-} from '../../idml-core/src/index.ts';
+  getOrLoadValidatedDocx,
+  resolveDocxSecurityLimits,
+} from './validated-docx-cache.ts';
 import { hasLedgerBlockContent } from './paragraph-projection.ts';
 import {
   collectAcceptedText,
@@ -548,21 +547,14 @@ export function buildDocxContentLedgerFromEntries(
 
 /** Extracts a source-ordered fidelity ledger without changing source bytes or legacy Composer projections. */
 export async function buildDocxContentLedger(buffer: Buffer, options: ContentLedgerOptions = {}): Promise<DocxContentLedger> {
-  const maxUncompressed = options.maxUncompressedBytes ?? 60 * 1024 * 1024;
-  const limits: ZipSecurityLimits = {
-    archiveLabel: 'DOCX', maxCompressedBytes: options.maxCompressedBytes ?? 25 * 1024 * 1024,
-    maxUncompressedBytes: maxUncompressed,
-    maxSingleEntryUncompressedBytes: options.maxSingleEntryUncompressedBytes ?? Math.min(maxUncompressed, 25 * 1024 * 1024),
-    maxEntries: options.maxEntries ?? 1000, maxCompressionRatio: options.maxCompressionRatio ?? 120,
-  };
-  const { entries } = await loadAndValidateZipArchive(buffer, limits);
-  if (!entries.has('word/document.xml')) throw new Error('Invalid DOCX: word/document.xml is missing.');
-  for (const [name, entry] of entries) if (name.endsWith('.xml') || name.endsWith('.rels')) assertXmlSafeNoEntities(entry.buffer.toString('utf8'), name);
+  const limits = resolveDocxSecurityLimits(options);
+  const validatedDocx = await getOrLoadValidatedDocx(buffer, limits);
   return buildDocxContentLedgerFromEntries(
     {
-      entries,
-      sourceBytesSha256: digest(buffer),
+      entries: validatedDocx.entries,
+      sourceBytesSha256: validatedDocx.sha256,
       byteLength: buffer.length,
+      parsedDocumentXml: validatedDocx.documentAst,
     },
     options
   );

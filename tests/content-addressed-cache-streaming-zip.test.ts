@@ -6,6 +6,11 @@ import { XMLParser } from 'fast-xml-parser';
 import {
   BoundedLruByteCache,
   clearSharedIdmlSnapshotCache,
+  getOrInspectIdmlSnapshot,
+  getSharedIdmlSnapshotCacheStats,
+  inspectIdmlArchiveSession,
+  inspectIdmlBuffer,
+  loadAndValidateZipArchive,
   parseRawZipArchive,
   readRawZipEntryDecompressed,
   STREAMING_ZIP_COMPATIBILITY_LIMITS,
@@ -14,10 +19,13 @@ import {
   type ZipWriteEntry,
 } from '../packages/idml-core/src/index.ts';
 import {
+  buildDocxContentLedger,
   clearSharedValidatedDocxCache,
   getOrLoadValidatedDocx,
+  getSharedValidatedDocxCacheStats,
   resolveDocxSecurityLimits,
 } from '../packages/docx-core/src/index.ts';
+import { buildDocxContentLedgerFromEntries } from '../packages/docx-core/src/content-ledger.ts';
 import {
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
@@ -393,4 +401,262 @@ test('bounded LRU cache eviction: stays within configured maxBytes cap under dis
   await getOrLoadValidatedDocx(docxB, limits, { cache: docxCache });
   assert.ok(docxCache.getStats().totalBytes <= 128 * 1024);
   assert.ok(docxCache.getStats().size <= 2);
+});
+
+test('identity rebinding regression: identical IDML bytes with different fileId/fileName/isSampleData hit content cache without stale identity', async () => {
+  const idmlCache = new BoundedLruByteCache<Awaited<ReturnType<typeof getOrInspectIdmlSnapshot>>>({
+    maxBytes: 16 * 1024 * 1024,
+    maxEntries: 16,
+  });
+  const idmlBytes = await buildSyntheticIdmlBuffer('three-active-stories');
+
+  const originalLoadAsync = JSZip.loadAsync;
+  const originalParse = XMLParser.prototype.parse;
+  let loadAsyncCalls = 0;
+  let xmlParseCalls = 0;
+
+  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((
+    ...args: Parameters<typeof JSZip.loadAsync>
+  ) => {
+    loadAsyncCalls++;
+    return originalLoadAsync.apply(JSZip, args);
+  }) as typeof JSZip.loadAsync;
+
+  XMLParser.prototype.parse = function (xmlData: string | Buffer, ...rest: unknown[]) {
+    xmlParseCalls++;
+    return (originalParse as (data: string | Buffer, ...args: unknown[]) => unknown).call(
+      this,
+      xmlData,
+      ...rest
+    );
+  };
+
+  try {
+    const first = await getOrInspectIdmlSnapshot(
+      idmlBytes,
+      { fileId: 'file-first', fileName: 'first.idml', isSampleData: false },
+      idmlCache
+    );
+    assert.equal(loadAsyncCalls, 1);
+    assert.ok(xmlParseCalls > 0);
+    assert.equal(first.report.fileId, 'file-first');
+    assert.equal(first.report.fileName, 'first.idml');
+    assert.equal(first.report.isSampleData, false);
+    assert.equal(idmlCache.getStats().size, 1);
+
+    loadAsyncCalls = 0;
+    xmlParseCalls = 0;
+    const second = await getOrInspectIdmlSnapshot(
+      idmlBytes,
+      { fileId: 'file-second', fileName: 'second.idml', isSampleData: true },
+      idmlCache
+    );
+    // Content-only cache key: single entry, cache hit, 0 decompressions, 0 XML parses
+    assert.equal(loadAsyncCalls, 0);
+    assert.equal(xmlParseCalls, 0);
+    assert.equal(idmlCache.getStats().size, 1);
+    assert.equal(idmlCache.getStats().hits, 1);
+
+    // Caller identity rebound on second result without mutating first result
+    assert.equal(first.report.fileId, 'file-first');
+    assert.equal(first.report.fileName, 'first.idml');
+    assert.equal(first.report.isSampleData, false);
+    assert.equal(second.report.fileId, 'file-second');
+    assert.equal(second.report.fileName, 'second.idml');
+    assert.equal(second.report.isSampleData, true);
+    assert.equal(second.sha256, first.sha256);
+    assert.equal(second.report.documentFingerprint, first.report.documentFingerprint);
+    assert.deepEqual(second.report.counts, first.report.counts);
+
+    // Rebound report remains frozen and invalid identity still fails schema validation on cache hit
+    assert.throws(() => {
+      (second.report as { fileId: string }).fileId = 'mutated';
+    }, TypeError);
+    await assert.rejects(
+      () => getOrInspectIdmlSnapshot(idmlBytes, { fileId: '', fileName: 'empty-id.idml' }, idmlCache),
+      /fileId|too_small|>=1/i
+    );
+  } finally {
+    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+    XMLParser.prototype.parse = originalParse;
+  }
+});
+
+test('production entrypoint warm path: inspectIdmlBuffer hits content cache with exact caller identity and semantic parity against inspectIdmlArchiveSession', async () => {
+  clearSharedIdmlSnapshotCache();
+  const idmlBytes = await buildSyntheticIdmlBuffer('three-active-stories');
+
+  // Establish uncached reference directly from inspectIdmlArchiveSession (#146 baseline)
+  const referenceSession = await inspectIdmlArchiveSession(idmlBytes, {
+    fileId: 'prod-second',
+    fileName: 'second-import.idml',
+    isSampleData: true,
+  });
+
+  const originalLoadAsync = JSZip.loadAsync;
+  const originalParse = XMLParser.prototype.parse;
+  let loadAsyncCalls = 0;
+  let xmlParseCalls = 0;
+
+  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((
+    ...args: Parameters<typeof JSZip.loadAsync>
+  ) => {
+    loadAsyncCalls++;
+    return originalLoadAsync.apply(JSZip, args);
+  }) as typeof JSZip.loadAsync;
+
+  XMLParser.prototype.parse = function (xmlData: string | Buffer, ...rest: unknown[]) {
+    xmlParseCalls++;
+    return (originalParse as (data: string | Buffer, ...args: unknown[]) => unknown).call(
+      this,
+      xmlData,
+      ...rest
+    );
+  };
+
+  try {
+    const statsBefore = getSharedIdmlSnapshotCacheStats();
+
+    // Cold call via production entrypoint inspectIdmlBuffer
+    const coldReport = await inspectIdmlBuffer(idmlBytes, {
+      fileId: 'prod-first',
+      fileName: 'first-import.idml',
+      isSampleData: false,
+    });
+    assert.equal(loadAsyncCalls, 1);
+    assert.ok(xmlParseCalls > 0);
+    assert.equal(coldReport.fileId, 'prod-first');
+    assert.equal(coldReport.fileName, 'first-import.idml');
+    assert.equal(coldReport.isSampleData, false);
+    assert.equal(getSharedIdmlSnapshotCacheStats().misses, statsBefore.misses + 1);
+
+    // Mutating returned report must not poison subsequent cache reads
+    coldReport.fileId = 'caller-mutated';
+    coldReport.stories.length = 0;
+
+    // Warm call via production entrypoint with a different fileId/fileName/isSampleData
+    loadAsyncCalls = 0;
+    xmlParseCalls = 0;
+    const warmReport = await inspectIdmlBuffer(idmlBytes, {
+      fileId: 'prod-second',
+      fileName: 'second-import.idml',
+      isSampleData: true,
+    });
+    assert.equal(loadAsyncCalls, 0, 'Warm inspectIdmlBuffer call must perform 0 JSZip.loadAsync calls');
+    assert.equal(xmlParseCalls, 0, 'Warm inspectIdmlBuffer call must perform 0 XML parses');
+    assert.equal(getSharedIdmlSnapshotCacheStats().hits, statsBefore.hits + 1);
+
+    // Semantic parity against uncached inspectIdmlArchiveSession (excluding wall-clock inspectedAt)
+    const { inspectedAt: _warmTs, ...warmWithoutTs } = warmReport;
+    const { inspectedAt: _refTs, ...refWithoutTs } = referenceSession.report;
+    assert.deepEqual(warmWithoutTs, refWithoutTs);
+
+    // Stricter ZipSecurityLimits must bypass cached entry and reject fail-closed
+    await assert.rejects(
+      () =>
+        inspectIdmlBuffer(idmlBytes, {
+          fileId: 'prod-strict',
+          fileName: 'strict.idml',
+          maxEntries: 2,
+        }),
+      /GIRIS_SINIRI_ASILDI/
+    );
+  } finally {
+    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+    XMLParser.prototype.parse = originalParse;
+  }
+});
+
+test('production entrypoint warm path: buildDocxContentLedger hits validated DOCX cache with identity binding and parity against uncached baseline', async () => {
+  clearSharedValidatedDocxCache();
+  const docxBytes = await buildSyntheticDocxBuffer('complex-article');
+
+  // Establish uncached baseline via loadAndValidateZipArchive + buildDocxContentLedgerFromEntries (#146/#152)
+  const limits = resolveDocxSecurityLimits();
+  const { entries: baselineEntries } = await loadAndValidateZipArchive(docxBytes, limits);
+  const referenceLedger = buildDocxContentLedgerFromEntries(
+    {
+      entries: baselineEntries,
+      sourceBytesSha256: sha256(docxBytes),
+      byteLength: docxBytes.length,
+    },
+    {
+      articleId: 'art-second',
+      sourceFileId: 'file-second',
+      fileName: 'second.docx',
+    }
+  );
+
+  const originalLoadAsync = JSZip.loadAsync;
+  const originalParse = XMLParser.prototype.parse;
+  let loadAsyncCalls = 0;
+  let documentXmlParseCalls = 0;
+
+  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((
+    ...args: Parameters<typeof JSZip.loadAsync>
+  ) => {
+    loadAsyncCalls++;
+    return originalLoadAsync.apply(JSZip, args);
+  }) as typeof JSZip.loadAsync;
+
+  XMLParser.prototype.parse = function (xmlData: string | Buffer, ...rest: unknown[]) {
+    const text = typeof xmlData === 'string' ? xmlData : xmlData.toString('utf8');
+    if (text.includes('<w:document') || text.includes('<w:body')) {
+      documentXmlParseCalls++;
+    }
+    return (originalParse as (data: string | Buffer, ...args: unknown[]) => unknown).call(
+      this,
+      xmlData,
+      ...rest
+    );
+  };
+
+  try {
+    const statsBefore = getSharedValidatedDocxCacheStats();
+
+    // Cold call via production entrypoint buildDocxContentLedger
+    const coldLedger = await buildDocxContentLedger(docxBytes, {
+      articleId: 'art-first',
+      sourceFileId: 'file-first',
+      fileName: 'first.docx',
+    });
+    assert.equal(loadAsyncCalls, 1);
+    assert.equal(documentXmlParseCalls, 1);
+    assert.equal(coldLedger.source.articleId, 'art-first');
+    assert.equal(coldLedger.source.fileId, 'file-first');
+    assert.equal(coldLedger.source.fileName, 'first.docx');
+    assert.equal(getSharedValidatedDocxCacheStats().misses, statsBefore.misses + 1);
+
+    // Warm call via production entrypoint with different identity metadata
+    loadAsyncCalls = 0;
+    documentXmlParseCalls = 0;
+    const warmLedger = await buildDocxContentLedger(docxBytes, {
+      articleId: 'art-second',
+      sourceFileId: 'file-second',
+      fileName: 'second.docx',
+    });
+    assert.equal(loadAsyncCalls, 0, 'Warm buildDocxContentLedger call must perform 0 JSZip.loadAsync calls');
+    assert.equal(
+      documentXmlParseCalls,
+      0,
+      'Warm buildDocxContentLedger call must perform 0 word/document.xml parses'
+    );
+    assert.equal(getSharedValidatedDocxCacheStats().hits, statsBefore.hits + 1);
+    assert.deepEqual(warmLedger, referenceLedger);
+
+    // Stricter ZipSecurityLimits must bypass cached entry and reject fail-closed
+    await assert.rejects(
+      () =>
+        buildDocxContentLedger(docxBytes, {
+          articleId: 'art-strict',
+          sourceFileId: 'file-strict',
+          fileName: 'strict.docx',
+          maxEntries: 2,
+        }),
+      /GIRIS_SINIRI_ASILDI/
+    );
+  } finally {
+    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+    XMLParser.prototype.parse = originalParse;
+  }
 });
