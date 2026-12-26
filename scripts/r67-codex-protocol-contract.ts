@@ -3,12 +3,12 @@
 // nullable fields that the JSON Schema permits callers to omit.
 const sourceFields = ['name','threadId','environmentId','status','durationMs','error','failureReason'] as const;
 type SourceField = typeof sourceFields[number] | 'envelope' | 'unknown' | 'lifecycle' | 'none';
-type ValueState = 'absent' | 'null' | 'valid' | 'invalid';
-type Shape = { classification:'SOURCE_SHAPE_VALID'|'SOURCE_SHAPE_INVALID'; fields:Record<typeof sourceFields[number],ValueState>; field:SourceField; reason:'none'|'missing'|'type'|'nullability'|'enum'|'integer'|'minimum'|'uint64'; additionalFieldCount:number };
+type ValueState = 'absent' | 'null' | 'valid' | 'invalid' | 'uncertain';
+type Shape = { classification:'SOURCE_SHAPE_VALID'|'SOURCE_SHAPE_INVALID'|'SOURCE_PRECISION_UNCERTAIN'; fields:Record<typeof sourceFields[number],ValueState>; field:SourceField; reason:'none'|'missing'|'type'|'nullability'|'enum'|'integer'|'minimum'|'uint64'|'precision'; additionalFieldCount:number };
 export type R67StartupStatusContractDecision = {
   classification:'INVALID_PROTOCOL_SHAPE'|'VALID_PROTOCOL_POLICY_DENIED'|'VALID_PROTOCOL_POLICY_ALLOWED';
   field:SourceField;
-  reason:'none'|'missing'|'type'|'nullability'|'enum'|'integer'|'minimum'|'uint64'|'source_projection_mismatch'|'unexpected_field'|'length'|'identity_mismatch'|'lifecycle'|'invalid_envelope';
+  reason:'none'|'missing'|'type'|'nullability'|'enum'|'integer'|'minimum'|'uint64'|'precision_uncertain'|'source_projection_mismatch'|'unexpected_field'|'length'|'identity_mismatch'|'lifecycle'|'invalid_envelope';
   unknownFieldCount:number;
   sourceTypescript:Shape;
   sourceJsonSchema:Shape;
@@ -17,7 +17,6 @@ export type R67StartupStatusContractDecision = {
 const startupStatuses = new Set(['starting','ready','failed','cancelled']);
 const failureReasons = new Set(['reauthenticationRequired']);
 const fieldSet = new Set<string>(sourceFields);
-const uint64Max = (1n << 64n) - 1n;
 const emptyStates = (): Record<typeof sourceFields[number],ValueState> => ({
   name:'absent', threadId:'absent', environmentId:'absent', status:'absent', durationMs:'absent', error:'absent', failureReason:'absent',
 });
@@ -92,10 +91,18 @@ export function projectMcpServerStartupStatusJsonSchema(value: unknown): Shape {
   else states.failureReason='valid';
   if (!Object.hasOwn(value,'durationMs')) states.durationMs='absent';
   else if (value.durationMs === null) states.durationMs='null';
-  else if (typeof value.durationMs !== 'number' || !Number.isFinite(value.durationMs)) { states.durationMs='invalid'; issue('durationMs','type'); }
+  else if (typeof value.durationMs !== 'number') { states.durationMs='invalid'; issue('durationMs','type'); }
+  else if (value.durationMs === Infinity) { states.durationMs='invalid'; issue('durationMs','uint64'); }
+  else if (value.durationMs === -Infinity) { states.durationMs='invalid'; issue('durationMs','minimum'); }
+  else if (!Number.isFinite(value.durationMs)) { states.durationMs='invalid'; issue('durationMs','type'); }
   else if (!Number.isInteger(value.durationMs)) { states.durationMs='invalid'; issue('durationMs','integer'); }
   else if (value.durationMs < 0) { states.durationMs='invalid'; issue('durationMs','minimum'); }
-  else if (BigInt(value.durationMs) > uint64Max) { states.durationMs='invalid'; issue('durationMs','uint64'); }
+  else if (!Number.isSafeInteger(value.durationMs)) {
+    // JSON.parse has already rounded unsafe integer tokens. The original
+    // mathematical integer cannot be classified from this Number alone.
+    states.durationMs='uncertain';
+    return {classification:'SOURCE_PRECISION_UNCERTAIN',fields:states,field:'durationMs',reason:'precision',additionalFieldCount:countExtras(value)};
+  }
   else states.durationMs='valid';
   // additionalProperties is omitted in the pinned schema: extras remain valid.
   if (issues.length) return fail(issues[0].field,issues[0].reason);
@@ -108,11 +115,17 @@ export function classifyMcpServerStartupStatus(value: unknown, identity: { expec
   const decision = (classification:R67StartupStatusContractDecision['classification'], field:SourceField, reason:R67StartupStatusContractDecision['reason']): R67StartupStatusContractDecision => ({
     classification,field,reason,unknownFieldCount:sourceJsonSchema.additionalFieldCount,sourceTypescript,sourceJsonSchema,
   });
-  if (sourceJsonSchema.classification === 'SOURCE_SHAPE_INVALID') return decision('INVALID_PROTOCOL_SHAPE',sourceJsonSchema.field,sourceJsonSchema.reason);
+  if (sourceJsonSchema.classification === 'SOURCE_SHAPE_INVALID') {
+    return decision('INVALID_PROTOCOL_SHAPE',sourceJsonSchema.field,
+      sourceJsonSchema.reason === 'precision' ? 'precision_uncertain' : sourceJsonSchema.reason);
+  }
   if (sourceTypescript.classification === 'SOURCE_SHAPE_INVALID') {
     // The known source mismatch is requiredness only. JSON-valid omissions are
     // denied by the common local policy, never mislabeled JSON-invalid.
     return decision('VALID_PROTOCOL_POLICY_DENIED',sourceTypescript.field,'source_projection_mismatch');
+  }
+  if (sourceJsonSchema.classification === 'SOURCE_PRECISION_UNCERTAIN') {
+    return decision('VALID_PROTOCOL_POLICY_DENIED','durationMs','precision_uncertain');
   }
   if (!isRecord(value)) return decision('INVALID_PROTOCOL_SHAPE','envelope','type');
   if (sourceJsonSchema.additionalFieldCount > 0) return decision('VALID_PROTOCOL_POLICY_DENIED','unknown','unexpected_field');
@@ -120,8 +133,11 @@ export function classifyMcpServerStartupStatus(value: unknown, identity: { expec
     const item = value[field];
     if (typeof item === 'string' && (item.length < 1 || item.length > 256)) return decision('VALID_PROTOCOL_POLICY_DENIED',field,'length');
   }
-  if (typeof value.durationMs === 'number' && (!Number.isSafeInteger(value.durationMs) || value.durationMs < 0)) {
-    return decision('VALID_PROTOCOL_POLICY_DENIED','durationMs',value.durationMs < 0 ? 'minimum' : 'integer');
+  if (typeof value.durationMs === 'number' && !Number.isSafeInteger(value.durationMs)) {
+    return decision('VALID_PROTOCOL_POLICY_DENIED','durationMs','precision_uncertain');
+  }
+  if (typeof value.durationMs === 'number' && value.durationMs < 0) {
+    return decision('VALID_PROTOCOL_POLICY_DENIED','durationMs','minimum');
   }
   if (value.name !== identity.expectedName || value.threadId !== identity.expectedThreadId) {
     return decision('VALID_PROTOCOL_POLICY_DENIED',value.name !== identity.expectedName ? 'name' : 'threadId','identity_mismatch');

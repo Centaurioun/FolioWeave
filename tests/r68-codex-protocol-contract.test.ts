@@ -161,18 +161,76 @@ test('startup status preserves distinct TypeScript and JSON Schema projections',
   assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,failureReason:'secret'}).reason,'enum');
 });
 
-test('startup duration retains source-specific constraints and local safe-integer policy', () => {
+test('startup duration separates source validity, numeric uncertainty, and local policy', () => {
   assert.equal(projectMcpServerStartupStatusTypescript({...startup,durationMs:1.5}).classification,'SOURCE_SHAPE_VALID');
   assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:1.5}).reason,'integer');
   assert.equal(projectMcpServerStartupStatusTypescript({...startup,durationMs:-1}).classification,'SOURCE_SHAPE_VALID');
   assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:-1}).reason,'minimum');
   assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:1}).classification,'SOURCE_SHAPE_VALID');
-  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:Number.MAX_SAFE_INTEGER + 2}).classification,'SOURCE_SHAPE_VALID');
-  assert.equal(classifyMcpServerStartupStatus({...startup,durationMs:Number.MAX_SAFE_INTEGER + 2},{expectedName:'synthetic-server',expectedThreadId:'thread-1'}).reason,'integer');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:Number.MAX_SAFE_INTEGER}).classification,'SOURCE_SHAPE_VALID');
+  assert.equal(projectMcpServerStartupStatusTypescript({...startup,durationMs:Number.MAX_SAFE_INTEGER + 1}).classification,'SOURCE_SHAPE_VALID');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:Number.MAX_SAFE_INTEGER + 1}).classification,'SOURCE_PRECISION_UNCERTAIN');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:Number.MAX_SAFE_INTEGER + 1}).fields.durationMs,'uncertain');
+  assert.equal(classifyMcpServerStartupStatus({...startup,durationMs:Number.MAX_SAFE_INTEGER + 1},{expectedName:'synthetic-server',expectedThreadId:'thread-1'}).reason,'precision_uncertain');
   assert.equal(projectMcpServerStartupStatusTypescript({...startup,durationMs:null}).fields.durationMs,'null');
   assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:null}).fields.durationMs,'null');
   assert.equal(projectMcpServerStartupStatusTypescript({...startup,durationMs:'1'}).reason,'type');
   assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:'1'}).reason,'type');
+});
+
+test('serialized startup durations retain source, precision, policy, and routing outcomes', async () => {
+  const cases = [
+    {label:'omitted',field:'',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
+    {label:'null',field:',"durationMs":null',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
+    {label:'zero',field:',"durationMs":0',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
+    {label:'ordinary integer',field:',"durationMs":240',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
+    {label:'negative integer',field:',"durationMs":-1',shape:'SOURCE_SHAPE_INVALID',reason:'minimum',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
+    {label:'fraction',field:',"durationMs":1.5',shape:'SOURCE_SHAPE_INVALID',reason:'integer',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
+    {label:'MAX_SAFE_INTEGER',field:',"durationMs":9007199254740991',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
+    {label:'MAX_SAFE_INTEGER plus one',field:',"durationMs":9007199254740992',shape:'SOURCE_PRECISION_UNCERTAIN',reason:'precision',decision:'VALID_PROTOCOL_POLICY_DENIED',route:'rejected'},
+    {label:'rounded MAX_SAFE_INTEGER plus two',field:',"durationMs":9007199254740993',shape:'SOURCE_PRECISION_UNCERTAIN',reason:'precision',decision:'VALID_PROTOCOL_POLICY_DENIED',route:'rejected'},
+    {label:'uint64 maximum',field:',"durationMs":18446744073709551615',shape:'SOURCE_PRECISION_UNCERTAIN',reason:'precision',decision:'VALID_PROTOCOL_POLICY_DENIED',route:'rejected'},
+    {label:'uint64 maximum plus one',field:',"durationMs":18446744073709551616',shape:'SOURCE_PRECISION_UNCERTAIN',reason:'precision',decision:'VALID_PROTOCOL_POLICY_DENIED',route:'rejected'},
+    {label:'positive numeric overflow',field:',"durationMs":1e309',shape:'SOURCE_SHAPE_INVALID',reason:'uint64',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
+    {label:'negative numeric overflow',field:',"durationMs":-1e309',shape:'SOURCE_SHAPE_INVALID',reason:'minimum',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
+    {label:'nonnumeric string',field:',"durationMs":"1"',shape:'SOURCE_SHAPE_INVALID',reason:'type',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
+  ] as const;
+
+  for (const item of cases) {
+    const paramsJson = `{"name":"synthetic-server","threadId":"thread-1","environmentId":null,"status":"ready"${item.field},"error":null,"failureReason":null}`;
+    const parsed = JSON.parse(paramsJson) as Record<string,unknown>;
+    const sourceTs = projectMcpServerStartupStatusTypescript(parsed);
+    const sourceJson = projectMcpServerStartupStatusJsonSchema(parsed);
+    const decision = classifyMcpServerStartupStatus(parsed,{expectedName:'synthetic-server',expectedThreadId:'thread-1'});
+    assert.equal(sourceTs.classification,item.label === 'nonnumeric string' ? 'SOURCE_SHAPE_INVALID' : 'SOURCE_SHAPE_VALID',item.label);
+    assert.equal(sourceJson.classification,item.shape,item.label);
+    assert.equal(sourceJson.reason,item.reason,item.label);
+    assert.equal(decision.classification,item.decision,item.label);
+
+    const input = new PassThrough();
+    const records: R67Diagnostic[] = [];
+    const router = createMessageRouter(input,() => {},record => records.push(record));
+    const start = router.request('thread','thread/start',{},1000);
+    input.write('{"id":1,"result":{"thread":{"id":"thread-1"}}}\n');
+    await start;
+    const discovery = router.request('discovery','mcpServerStatus/list',{threadId:'thread-1',serverName:'synthetic-server'},1000);
+    const observed = discovery.then(value => ({ok:true as const,value}), error => ({ok:false as const,error}));
+    input.write(`{"method":"mcpServer/startupStatus/updated","params":${paramsJson}}\n`);
+    input.write('{"id":2,"result":{"data":[{"name":"synthetic-server","opaque":"response-canary"}]}}\n');
+    const routed = await observed;
+    if (item.route === 'accepted') {
+      if (!routed.ok) assert.fail(`${item.label}: routed outcome was rejected`);
+      assert.deepEqual(routed.value.data,[{name:'synthetic-server',opaque:'response-canary'}],item.label);
+      assert.equal(records.length,1,item.label);
+      assert.equal(records[0].validation,'diagnostic_only',item.label);
+      assert.equal(records[0].startupStatus?.classification,'VALID_PROTOCOL_POLICY_ALLOWED',item.label);
+    } else {
+      if (routed.ok) assert.fail(`${item.label}: routed outcome was accepted`);
+      assert.equal(records.some(record => record.category === 'startup_status_diagnostic'),false,item.label);
+      assert.doesNotMatch(JSON.stringify(records),/1844674407370955161|9007199254740993/);
+    }
+    input.end();
+  }
 });
 
 test('JSON-schema-permitted extras stay source-valid and are denied only by local policy', () => {
