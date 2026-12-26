@@ -36,12 +36,15 @@ import {
   ArchetypeLibraryStore,
   EditorialOverrideTrace,
   EditorialOverrideTraceLedger,
+  type DesignDnaConstraintBundle,
 } from '../../packages/design-dna/src/index.ts';
 import {
   PersistedProjectDesignDnaState,
   PersistedProjectDesignDnaStateSchema,
   ProjectDesignDnaSummary,
   appendProjectEditorialOverride,
+  assertDesignDnaStateVersion,
+  buildProjectDesignDnaConstraintBundle,
   buildProjectDesignDnaSummary,
   extractProjectDesignDna,
   syncDesignProfileFromLibrary,
@@ -1163,6 +1166,20 @@ export class ProjectRepository {
     return buildProjectDesignDnaSummary(state, eraId);
   }
 
+  /** Strictly read-only: builds and validates a DesignDnaConstraintBundle without mutating state. */
+  buildProjectDesignDnaBundle(projectId: string, eraId?: string): DesignDnaConstraintBundle | null {
+    const project = this.projects.get(projectId);
+    if (!project || project.isSampleData) return null;
+    const state = this.designDnaStates.get(projectId);
+    if (!state) return null;
+    return buildProjectDesignDnaConstraintBundle({
+      projectId,
+      publicationName: project.publicationTitle,
+      state,
+      eraId,
+    });
+  }
+
   extractDesignDna(
     projectId: string,
     options?: { eraId?: string; eraLabel?: string }
@@ -1217,6 +1234,7 @@ export class ProjectRepository {
       actorId: string;
       reason: string;
       expectedEraId?: string;
+      expectedStateVersion: number;
     }
   ) {
     const project = this.projects.get(projectId);
@@ -1231,6 +1249,7 @@ export class ProjectRepository {
     if (!state || !existingProfile) {
       throw new Error('DESIGN_DNA_NOT_EXTRACTED: Önce Tasarım DNA çıkarımı çalıştırılmalıdır.');
     }
+    assertDesignDnaStateVersion(state, input.expectedStateVersion);
 
     const store = ArchetypeLibraryStore.fromJSON(state.library);
     const updatedRule = store.reviewRule(ruleId, {
@@ -1241,6 +1260,7 @@ export class ProjectRepository {
     });
     const nextState: PersistedProjectDesignDnaState = PersistedProjectDesignDnaStateSchema.parse({
       ...state,
+      stateVersion: state.stateVersion + 1,
       library: store.toJSON(),
     });
     const nextProfile = syncDesignProfileFromLibrary({
@@ -1267,6 +1287,7 @@ export class ProjectRepository {
       actorId: string;
       reason: string;
       expectedEraId?: string;
+      expectedStateVersion: number;
     }
   ) {
     const project = this.projects.get(projectId);
@@ -1281,6 +1302,7 @@ export class ProjectRepository {
     if (!state || !existingProfile) {
       throw new Error('DESIGN_DNA_NOT_EXTRACTED: Önce Tasarım DNA çıkarımı çalıştırılmalıdır.');
     }
+    assertDesignDnaStateVersion(state, input.expectedStateVersion);
 
     const store = ArchetypeLibraryStore.fromJSON(state.library);
     const updatedArchetype = store.reviewArchetype(archetypeId, {
@@ -1291,6 +1313,7 @@ export class ProjectRepository {
     });
     const nextState: PersistedProjectDesignDnaState = PersistedProjectDesignDnaStateSchema.parse({
       ...state,
+      stateVersion: state.stateVersion + 1,
       library: store.toJSON(),
     });
     const nextProfile = syncDesignProfileFromLibrary({
@@ -1319,6 +1342,7 @@ export class ProjectRepository {
       actorId: string;
       reason: string;
       overrideKind?: 're-rank-selection' | 'manual-replacement' | 'reject-recommendation';
+      expectedStateVersion: number;
     }
   ): {
     trace: EditorialOverrideTrace;
@@ -1336,6 +1360,7 @@ export class ProjectRepository {
     if (!state) {
       throw new Error('DESIGN_DNA_NOT_EXTRACTED: Önce Tasarım DNA çıkarımı çalıştırılmalıdır.');
     }
+    assertDesignDnaStateVersion(state, input.expectedStateVersion);
 
     let article: StructuredArticle | undefined;
     if (input.articleId) {
@@ -1349,6 +1374,7 @@ export class ProjectRepository {
 
     const { state: nextState, trace, chainVerification } = appendProjectEditorialOverride({
       state,
+      expectedStateVersion: input.expectedStateVersion,
       article,
       targetDesignEraId: input.targetDesignEraId,
       selectedDesignEraId: input.selectedDesignEraId,

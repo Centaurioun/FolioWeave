@@ -48,6 +48,7 @@ export interface EditorialOverrideTraceDto {
 }
 
 export interface ProjectDesignDnaSummaryDto {
+  stateVersion: number;
   activeEraId: string;
   eras: DesignEra[];
   driftReports: StyleDriftReport[];
@@ -376,11 +377,23 @@ export const api = {
     }).then((r) => handleJson<{ grant: string; expiresInMs: number }>(r));
   },
 
+  getDesignDnaBundle(
+    projectId: string,
+    eraId?: string,
+    signal?: AbortSignal
+  ): Promise<Record<string, unknown>> {
+    const query = eraId ? `?${new URLSearchParams({ eraId }).toString()}` : '';
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/bundle${query}`, {
+      cache: 'no-store',
+      signal,
+    }).then((r) => handleJson<Record<string, unknown>>(r));
+  },
+
   extractDesignDna(
     projectId: string,
     payload: { eraId?: string; eraLabel?: string } = {}
   ): Promise<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }> {
-    return fetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/extract`, {
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/extract`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -398,13 +411,14 @@ export const api = {
       actorId: string;
       reason: string;
       expectedEraId?: string;
+      expectedStateVersion: number;
     }
   ): Promise<{
     rule: SynthesizedDesignRule;
     designProfile: DesignProfile;
     designDna: ProjectDesignDnaSummaryDto;
   }> {
-    return fetch(
+    return apiFetch(
       `/api/projects/${encodeURIComponent(projectId)}/design-dna/rules/${encodeURIComponent(ruleId)}/review`,
       {
         method: 'POST',
@@ -429,13 +443,14 @@ export const api = {
       actorId: string;
       reason: string;
       expectedEraId?: string;
+      expectedStateVersion: number;
     }
   ): Promise<{
     archetype: ProvenanceRichLayoutArchetype;
     designProfile: DesignProfile;
     designDna: ProjectDesignDnaSummaryDto;
   }> {
-    return fetch(
+    return apiFetch(
       `/api/projects/${encodeURIComponent(projectId)}/design-dna/archetypes/${encodeURIComponent(archetypeId)}/review`,
       {
         method: 'POST',
@@ -462,13 +477,14 @@ export const api = {
       actorId: string;
       reason: string;
       overrideKind?: 're-rank-selection' | 'manual-replacement' | 'reject-recommendation';
+      expectedStateVersion: number;
     }
   ): Promise<{
     trace: EditorialOverrideTraceDto;
     chainVerification: { valid: true; count: number } | { valid: false; error: string };
     designDna: ProjectDesignDnaSummaryDto;
   }> {
-    return fetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/overrides`, {
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/overrides`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),

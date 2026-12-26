@@ -1058,6 +1058,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       actorId: string;
       reason: string;
       expectedEraId?: string;
+      expectedStateVersion: number;
     }
   ) => {
     if (!selectedProjectId) return;
@@ -1093,6 +1094,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       actorId: string;
       reason: string;
       expectedEraId?: string;
+      expectedStateVersion: number;
     }
   ) => {
     if (!selectedProjectId) return;
@@ -1129,6 +1131,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     actorId: string;
     reason: string;
     overrideKind?: 're-rank-selection' | 'manual-replacement' | 'reject-recommendation';
+    expectedStateVersion: number;
   }) => {
     if (!selectedProjectId) return;
     const op = sessionController.beginOperation({ trackBusy: true });

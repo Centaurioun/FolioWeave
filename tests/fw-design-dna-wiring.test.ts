@@ -14,6 +14,7 @@ import {
   extractPublicationLayoutFeatures,
   synthesizeDesignRules,
   toOfflinePlanningLibrary,
+  validateDesignDnaConstraintBundle,
 } from '../packages/design-dna/src/index.ts';
 import {
   LiveDesignDnaAdapter,
@@ -28,6 +29,8 @@ import { SCHEMA_VERSION } from '../packages/contracts/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { StoryFlowReviewService } from '../src/server/story-flow-service.ts';
 import { estimateHeuristicPageRange, recommendArchetypes } from '../packages/issue-planner/src/index.ts';
+import { LOCAL_API_TOKEN_HEADER, LOCAL_API_TOKEN_META_NAME } from '../src/server/local-api-token.ts';
+import { api } from '../src/lib/api.ts';
 import { createAppServer } from '../server.ts';
 
 test('1. ArchetypeLibraryStore review transitions admit approved archetypes in evaluateHardConstraints and enforce era isolation', async () => {
@@ -241,7 +244,7 @@ test('2. LiveDesignDnaAdapter.retrieveArchetypes invokes library.queryArchetypes
   assert.deepEqual(crossEra.recommendations, []);
 });
 
-test('3. End-to-end server Design DNA extraction, review persistence, era isolation, and hash-chained editorial overrides', async () => {
+test('3. End-to-end server Design DNA extraction, token & origin guards, stale-version 409 precondition, read-only bundle export, and hash-chained editorial overrides', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-design-dna-wiring-'));
   try {
     const repo = new ProjectRepository(path.join(tmpDir, 'projects-v1'));
@@ -249,24 +252,47 @@ test('3. End-to-end server Design DNA extraction, review persistence, era isolat
       dataRoot: tmpDir,
       projectRepository: repo,
     });
+    const localApiToken = String(app.locals.localApiToken);
     const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));
     });
     const port = (server.address() as AddressInfo).port;
     const baseUrl = `http://127.0.0.1:${port}`;
+    const localGetHeaders = {
+      [LOCAL_API_TOKEN_HEADER]: localApiToken,
+    };
     const localHeaders = {
       'Content-Type': 'application/json',
       Origin: baseUrl,
+      [LOCAL_API_TOKEN_HEADER]: localApiToken,
+    };
+    const wrongTokenHeaders = {
+      'Content-Type': 'application/json',
+      Origin: baseUrl,
+      [LOCAL_API_TOKEN_HEADER]: 'wrong-token-value-123456789012345678901234567890',
     };
 
     try {
-      // 1. Create a real user project
+      // 1. Create a real user project; before any IDML ingest, GET summary & bundle are read-only and do not fabricate state
       const created = repo.createProject({
         name: 'Kültür ve Mimarlık Sayı 42',
         publicationTitle: 'Kültür ve Mimarlık Dergisi',
       });
 
+      const emptyGetRes = await fetch(`${baseUrl}/api/projects/${created.projectId}/design-dna`, {
+        headers: localGetHeaders,
+      });
+      assert.equal(emptyGetRes.status, 200);
+      const emptyGet = await emptyGetRes.json();
+      assert.equal(emptyGet.designDna, null);
+
+      const emptyBundleRes = await fetch(`${baseUrl}/api/projects/${created.projectId}/design-dna/bundle`, {
+        headers: localGetHeaders,
+      });
+      assert.equal(emptyBundleRes.status, 404);
+
       // 2. Upload real (non-sample) IDML and DOCX files
+      // Non-sample IDML ingest automatically triggers Design DNA extraction (stateVersion = 1)
       const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
       const ingestedIdml = await repo.ingestBuffer(
         created.projectId,
@@ -276,6 +302,13 @@ test('3. End-to-end server Design DNA extraction, review persistence, era isolat
       );
       const originalSha = ingestedIdml.file.sha256;
 
+      const afterAutoIngest = repo.getDesignDnaSummary(created.projectId);
+      assert.ok(afterAutoIngest, 'Automatic extraction on non-sample IDML ingest must populate designDna');
+      assert.equal(afterAutoIngest.stateVersion, 1);
+      assert.ok(afterAutoIngest.rules.length > 0);
+      assert.ok(afterAutoIngest.archetypes.length > 0);
+      assert.ok(afterAutoIngest.lastExtractedAt !== null);
+
       const docxBuf = await buildSyntheticDocxBuffer('simple-article');
       const ingestedDocx = await repo.ingestBuffer(
         created.projectId,
@@ -284,18 +317,66 @@ test('3. End-to-end server Design DNA extraction, review persistence, era isolat
         false
       );
 
-      // 3. Reject non-loopback origin on mutating endpoint
+      // 3a. Missing per-boot token is rejected with 403 on GET and POST Design DNA endpoints
+      const missingTokenGet = await fetch(`${baseUrl}/api/projects/${created.projectId}/design-dna`);
+      assert.equal(missingTokenGet.status, 403);
+      const missingTokenBundle = await fetch(`${baseUrl}/api/projects/${created.projectId}/design-dna/bundle`);
+      assert.equal(missingTokenBundle.status, 403);
+      const missingTokenExtract = await fetch(`${baseUrl}/api/projects/${created.projectId}/design-dna/extract`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({ eraId: 'era-2026-sonbahar' }),
+      });
+      assert.equal(missingTokenExtract.status, 403);
+
+      // 3b. Wrong per-boot token is rejected with 403
+      const wrongTokenGet = await fetch(`${baseUrl}/api/projects/${created.projectId}/design-dna`, {
+        headers: { [LOCAL_API_TOKEN_HEADER]: wrongTokenHeaders[LOCAL_API_TOKEN_HEADER] },
+      });
+      assert.equal(wrongTokenGet.status, 403);
+      const wrongTokenExtract = await fetch(`${baseUrl}/api/projects/${created.projectId}/design-dna/extract`, {
+        method: 'POST',
+        headers: wrongTokenHeaders,
+        body: JSON.stringify({ eraId: 'era-2026-sonbahar' }),
+      });
+      assert.equal(wrongTokenExtract.status, 403);
+
+      // 3c. Reject non-loopback origin on mutating endpoint even when valid token is supplied
       const evilOriginRes = await fetch(`${baseUrl}/api/projects/${created.projectId}/design-dna/extract`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Origin: 'https://evil.example',
+          [LOCAL_API_TOKEN_HEADER]: localApiToken,
         },
         body: JSON.stringify({ eraId: 'era-2026-sonbahar' }),
       });
       assert.equal(evilOriginRes.status, 403);
 
-      // 4. Trigger explicit Design DNA extraction on loopback
+      // 3d. GET summary and GET bundle are strictly read-only (stateVersion and lastExtractedAt unchanged)
+      const readonlySummaryRes = await fetch(`${baseUrl}/api/projects/${created.projectId}/design-dna`, {
+        headers: localGetHeaders,
+      });
+      assert.equal(readonlySummaryRes.status, 200);
+      const readonlySummary = await readonlySummaryRes.json();
+      assert.equal(readonlySummary.designDna.stateVersion, afterAutoIngest.stateVersion);
+      assert.equal(readonlySummary.designDna.lastExtractedAt, afterAutoIngest.lastExtractedAt);
+
+      const readonlyBundleRes = await fetch(`${baseUrl}/api/projects/${created.projectId}/design-dna/bundle`, {
+        headers: localGetHeaders,
+      });
+      assert.equal(readonlyBundleRes.status, 200);
+      const initialBundleCheck = validateDesignDnaConstraintBundle(await readonlyBundleRes.json());
+      assert.equal(initialBundleCheck.valid, true);
+      const initialBundle = initialBundleCheck.bundle;
+      assert.equal(initialBundle.calibratedNativeMeasurement, false);
+      assert.equal(initialBundle.designEraId, afterAutoIngest.activeEraId);
+      assert.equal(repo.getDesignDnaSummary(created.projectId)?.stateVersion, afterAutoIngest.stateVersion);
+
+      // 4. Trigger explicit Design DNA extraction on loopback with valid token (bumps stateVersion -> 2)
       const extractRes = await fetch(`${baseUrl}/api/projects/${created.projectId}/design-dna/extract`, {
         method: 'POST',
         headers: localHeaders,
@@ -306,6 +387,7 @@ test('3. End-to-end server Design DNA extraction, review persistence, era isolat
       });
       assert.equal(extractRes.status, 200);
       const extracted = await extractRes.json();
+      assert.equal(extracted.designDna.stateVersion, 2);
 
       // Measured tokens replace "Henüz ölçülmedi"
       assert.ok(extracted.designProfile.pageDimensionsMm !== null);
@@ -329,6 +411,7 @@ test('3. End-to-end server Design DNA extraction, review persistence, era isolat
 
       const firstRuleId = extracted.designDna.rules[0].ruleId;
       const firstArchId = extracted.designDna.archetypes[0].archetypeId;
+      let currentVersion: number = extracted.designDna.stateVersion;
 
       // 5. Cross-era review attempt is rejected
       const crossEraReviewRes = await fetch(
@@ -341,12 +424,14 @@ test('3. End-to-end server Design DNA extraction, review persistence, era isolat
             actorId: 'editor-test',
             reason: 'Yanlış dönem testi',
             expectedEraId: 'era-wrong-2020',
+            expectedStateVersion: currentVersion,
           }),
         }
       );
       assert.equal(crossEraReviewRes.status, 422);
 
-      // 6. Approve rule and archetype in the active era
+      // 6. Approve rule and archetype in the active era with matching expectedStateVersion
+      const staleVersionBeforeRuleReview = currentVersion;
       const ruleApproveRes = await fetch(
         `${baseUrl}/api/projects/${created.projectId}/design-dna/rules/${encodeURIComponent(firstRuleId)}/review`,
         {
@@ -357,6 +442,7 @@ test('3. End-to-end server Design DNA extraction, review persistence, era isolat
             actorId: 'editor-ayse',
             reason: 'Gövde puntosu doğrulandı.',
             expectedEraId: 'era-2026-sonbahar',
+            expectedStateVersion: currentVersion,
           }),
         }
       );
@@ -364,6 +450,33 @@ test('3. End-to-end server Design DNA extraction, review persistence, era isolat
       const ruleApproved = await ruleApproveRes.json();
       assert.equal(ruleApproved.rule.status, 'approved');
       assert.equal(ruleApproved.rule.provenance.reviewLifecycleStatus, 'approved');
+      assert.equal(ruleApproved.designDna.stateVersion, currentVersion + 1);
+      currentVersion = ruleApproved.designDna.stateVersion;
+
+      // 6b. Deterministic stale-version rejection on rule review: stale action cannot overwrite newer review
+      const staleRuleRejectRes = await fetch(
+        `${baseUrl}/api/projects/${created.projectId}/design-dna/rules/${encodeURIComponent(firstRuleId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'rejected',
+            actorId: 'editor-stale',
+            reason: 'Eski sekmeden gelen red denemesi',
+            expectedEraId: 'era-2026-sonbahar',
+            expectedStateVersion: staleVersionBeforeRuleReview,
+          }),
+        }
+      );
+      assert.equal(staleRuleRejectRes.status, 409);
+      const staleRuleBody = await staleRuleRejectRes.json();
+      assert.match(staleRuleBody.error, /DESIGN_DNA_VERSION_CONFLICT/);
+      assert.equal(staleRuleBody.currentStateVersion, currentVersion);
+      assert.equal(
+        repo.getDesignDnaSummary(created.projectId)?.rules.find((r) => r.ruleId === firstRuleId)?.status,
+        'approved',
+        'Stale rule review must not overwrite newer approved review'
+      );
 
       const archApproveRes = await fetch(
         `${baseUrl}/api/projects/${created.projectId}/design-dna/archetypes/${encodeURIComponent(firstArchId)}/review`,
@@ -375,6 +488,7 @@ test('3. End-to-end server Design DNA extraction, review persistence, era isolat
             actorId: 'editor-ayse',
             reason: 'Mizanpaj arketipi onaylandı.',
             expectedEraId: 'era-2026-sonbahar',
+            expectedStateVersion: currentVersion,
           }),
         }
       );
@@ -382,6 +496,31 @@ test('3. End-to-end server Design DNA extraction, review persistence, era isolat
       const archApproved = await archApproveRes.json();
       assert.equal(archApproved.archetype.status, 'approved');
       assert.equal(archApproved.archetype.provenance.reviewLifecycleStatus, 'approved');
+      assert.equal(archApproved.designDna.stateVersion, currentVersion + 1);
+      const staleVersionBeforeArchReview = currentVersion;
+      currentVersion = archApproved.designDna.stateVersion;
+
+      // 6c. Deterministic stale-version rejection on archetype review
+      const staleArchRejectRes = await fetch(
+        `${baseUrl}/api/projects/${created.projectId}/design-dna/archetypes/${encodeURIComponent(firstArchId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'rejected',
+            actorId: 'editor-stale',
+            reason: 'Eski sekmeden gelen arketip reddi',
+            expectedEraId: 'era-2026-sonbahar',
+            expectedStateVersion: staleVersionBeforeArchReview,
+          }),
+        }
+      );
+      assert.equal(staleArchRejectRes.status, 409);
+      assert.equal(
+        repo.getDesignDnaSummary(created.projectId)?.archetypes.find((a) => a.archetypeId === firstArchId)?.status,
+        'approved',
+        'Stale archetype review must not overwrite newer approved review'
+      );
 
       // 7. Cross-era override attempt is rejected
       const crossEraOverrideRes = await fetch(
@@ -396,12 +535,33 @@ test('3. End-to-end server Design DNA extraction, review persistence, era isolat
             selectedArchetypeId: firstArchId,
             actorId: 'editor-ayse',
             reason: 'Çapraz dönem denemesi',
+            expectedStateVersion: currentVersion,
           }),
         }
       );
       assert.equal(crossEraOverrideRes.status, 422);
 
-      // 8. Record valid same-era editorial override
+      // 7b. Stale-version override attempt is rejected with 409 and does not append to ledger
+      const staleOverrideRes = await fetch(
+        `${baseUrl}/api/projects/${created.projectId}/design-dna/overrides`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            articleId: ingestedDocx.article?.articleId,
+            targetDesignEraId: 'era-2026-sonbahar',
+            selectedDesignEraId: 'era-2026-sonbahar',
+            selectedArchetypeId: firstArchId,
+            actorId: 'editor-stale',
+            reason: 'Eski sürümle override denemesi',
+            expectedStateVersion: staleVersionBeforeArchReview,
+          }),
+        }
+      );
+      assert.equal(staleOverrideRes.status, 409);
+      assert.equal(repo.getDesignDnaSummary(created.projectId)?.overrideTraces.length, 0);
+
+      // 8. Record valid same-era editorial override with current expectedStateVersion
       const overrideRes = await fetch(
         `${baseUrl}/api/projects/${created.projectId}/design-dna/overrides`,
         {
@@ -414,6 +574,7 @@ test('3. End-to-end server Design DNA extraction, review persistence, era isolat
             selectedArchetypeId: firstArchId,
             actorId: 'editor-ayse',
             reason: 'Mimari çizimlerin tam genişlikte okunabilmesi için sütun birleştirme.',
+            expectedStateVersion: currentVersion,
           }),
         }
       );
@@ -422,13 +583,36 @@ test('3. End-to-end server Design DNA extraction, review persistence, era isolat
       assert.equal(overrideData.trace.mutatesHistoricalVectors, false);
       assert.equal(overrideData.chainVerification.valid, true);
       assert.equal(overrideData.chainVerification.count, 1);
+      assert.equal(overrideData.designDna.stateVersion, currentVersion + 1);
+      currentVersion = overrideData.designDna.stateVersion;
 
-      // 9. Verify persistence across repository reload and ledger verifyChain
+      // 8b. Read-only /design-dna/bundle reflects approved review state and remains valid
+      const postReviewBundleRes = await fetch(
+        `${baseUrl}/api/projects/${created.projectId}/design-dna/bundle?eraId=era-2026-sonbahar`,
+        { headers: localGetHeaders }
+      );
+      assert.equal(postReviewBundleRes.status, 200);
+      const postReviewBundleCheck = validateDesignDnaConstraintBundle(await postReviewBundleRes.json());
+      assert.equal(postReviewBundleCheck.valid, true);
+      const postReviewBundle = postReviewBundleCheck.bundle;
+      assert.equal(postReviewBundle.designEraId, 'era-2026-sonbahar');
+      assert.equal(
+        postReviewBundle.archetypes.find((a) => a.archetypeId === firstArchId)?.status,
+        'approved'
+      );
+      assert.equal(
+        postReviewBundle.rules.find((r) => r.ruleId === firstRuleId)?.status,
+        'approved'
+      );
+      assert.equal(repo.getDesignDnaSummary(created.projectId)?.stateVersion, currentVersion);
+
+      // 9. Verify persistence across repository reload, stateVersion continuity, and ledger verifyChain
       const reloadedRepo = new ProjectRepository(path.join(tmpDir, 'projects-v1'));
       await reloadedRepo.ensureInitialized();
       const reloadedSnap = reloadedRepo.getWorkspaceSnapshot(created.projectId);
       assert.ok(reloadedSnap);
       assert.ok(reloadedSnap.designDna);
+      assert.equal(reloadedSnap.designDna.stateVersion, currentVersion);
       assert.equal(reloadedSnap.designDna.chainVerification.valid, true);
       assert.equal(reloadedSnap.designDna.overrideTraces.length, 1);
       const verifiedLedger = EditorialOverrideTraceLedger.fromJSON(reloadedSnap.designDna.overrideTraces);
@@ -440,6 +624,18 @@ test('3. End-to-end server Design DNA extraction, review persistence, era isolat
       assert.equal(
         reloadedSnap.designDna.archetypes.find((a) => a.archetypeId === firstArchId)?.status,
         'approved'
+      );
+      // Stale version is still rejected deterministically after repository reload
+      assert.throws(
+        () =>
+          reloadedRepo.reviewDesignDnaRule(created.projectId, firstRuleId, {
+            decision: 'rejected',
+            actorId: 'editor-after-reload',
+            reason: 'Yeniden yükleme sonrası eski sürüm reddi',
+            expectedEraId: 'era-2026-sonbahar',
+            expectedStateVersion: currentVersion - 1,
+          }),
+        /DESIGN_DNA_VERSION_CONFLICT/
       );
     } finally {
       server.close();
@@ -538,6 +734,286 @@ test('4. Extracted Design DNA archetypes expose canonical expectedSlots compatib
       `Unexpected mismatch diagnostics: ${JSON.stringify(continuation.result.diagnostics)}`
     );
     assert.ok(continuation.result.alternatives.length >= 2);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('5. Client Design DNA API methods route through apiFetch and attach X-FolioWeave-Local-Token', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  const testToken = 'tok_design_dna_client_test_0123456789abcdef';
+  const captured: Array<{ url: string; token: string | null; method: string }> = [];
+
+  (globalThis as { document?: unknown }).document = {
+    querySelector: (selector: string) =>
+      selector === `meta[name="${LOCAL_API_TOKEN_META_NAME}"]`
+        ? { getAttribute: (name: string) => (name === 'content' ? testToken : null) }
+        : null,
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    captured.push({
+      url: String(input),
+      token: headers.get(LOCAL_API_TOKEN_HEADER),
+      method: init?.method ?? 'GET',
+    });
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    await api.getDesignDnaBundle('proj-1', 'era-2026-default');
+    await api.extractDesignDna('proj-1', { eraId: 'era-2026-default' });
+    await api.reviewDesignDnaRule('proj-1', 'rule-1', {
+      decision: 'approved',
+      actorId: 'editor-1',
+      reason: 'Onay',
+      expectedStateVersion: 1,
+    });
+    await api.reviewDesignDnaArchetype('proj-1', 'arch-1', {
+      decision: 'approved',
+      actorId: 'editor-1',
+      reason: 'Onay',
+      expectedStateVersion: 2,
+    });
+    await api.recordDesignDnaOverride('proj-1', {
+      targetDesignEraId: 'era-2026-default',
+      selectedDesignEraId: 'era-2026-default',
+      selectedArchetypeId: 'arch-1',
+      actorId: 'editor-1',
+      reason: 'Override',
+      expectedStateVersion: 3,
+    });
+
+    assert.equal(captured.length, 5);
+    for (const call of captured) {
+      assert.equal(
+        call.token,
+        testToken,
+        `Expected ${LOCAL_API_TOKEN_HEADER} on ${call.method} ${call.url}`
+      );
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = originalDocument;
+    }
+  }
+});
+
+test('6. Two-project isolation regression: extraction, review, overrides, and queries do not cross project boundaries', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-two-project-iso-'));
+  try {
+    const repo = new ProjectRepository(path.join(tmpDir, 'projects-v1'));
+    const app = await createAppServer({
+      dataRoot: tmpDir,
+      projectRepository: repo,
+    });
+    const localApiToken = String(app.locals.localApiToken);
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const localGetHeaders = { [LOCAL_API_TOKEN_HEADER]: localApiToken };
+    const localHeaders = {
+      'Content-Type': 'application/json',
+      Origin: baseUrl,
+      [LOCAL_API_TOKEN_HEADER]: localApiToken,
+    };
+
+    try {
+      const projectA = repo.createProject({
+        name: 'Proje A — Mimarlık',
+        publicationTitle: 'Mimarlık Dergisi',
+      });
+      const projectB = repo.createProject({
+        name: 'Proje B — Edebiyat',
+        publicationTitle: 'Edebiyat Dergisi',
+      });
+
+      const idmlA = await repo.ingestBuffer(
+        projectA.projectId,
+        'proje_a.idml',
+        await buildSyntheticIdmlBuffer('minimal-valid'),
+        false
+      );
+      const docxA = await repo.ingestBuffer(
+        projectA.projectId,
+        'makale_a.docx',
+        await buildSyntheticDocxBuffer('simple-article'),
+        false
+      );
+      const idmlB = await repo.ingestBuffer(
+        projectB.projectId,
+        'proje_b.idml',
+        await buildSyntheticIdmlBuffer('two-stories-with-orphan'),
+        false
+      );
+
+      assert.notEqual(idmlA.file.sha256, idmlB.file.sha256);
+
+      // Query summaries and bundles for both projects
+      const [sumARes, sumBRes, bundleARes, bundleBRes] = await Promise.all([
+        fetch(`${baseUrl}/api/projects/${projectA.projectId}/design-dna`, { headers: localGetHeaders }),
+        fetch(`${baseUrl}/api/projects/${projectB.projectId}/design-dna`, { headers: localGetHeaders }),
+        fetch(`${baseUrl}/api/projects/${projectA.projectId}/design-dna/bundle`, { headers: localGetHeaders }),
+        fetch(`${baseUrl}/api/projects/${projectB.projectId}/design-dna/bundle`, { headers: localGetHeaders }),
+      ]);
+      assert.equal(sumARes.status, 200);
+      assert.equal(sumBRes.status, 200);
+      assert.equal(bundleARes.status, 200);
+      assert.equal(bundleBRes.status, 200);
+
+      const sumA = await sumARes.json();
+      const sumB = await sumBRes.json();
+      const bundleACheck = validateDesignDnaConstraintBundle(await bundleARes.json());
+      const bundleBCheck = validateDesignDnaConstraintBundle(await bundleBRes.json());
+      assert.equal(bundleACheck.valid, true);
+      assert.equal(bundleBCheck.valid, true);
+      const bundleA = bundleACheck.bundle;
+      const bundleB = bundleBCheck.bundle;
+
+      // Source hashes and publication identities are strictly isolated
+      assert.deepEqual(bundleA.sourceCorpusHashes, [idmlA.file.sha256.toLowerCase()]);
+      assert.deepEqual(bundleB.sourceCorpusHashes, [idmlB.file.sha256.toLowerCase()]);
+      assert.equal(bundleA.publicationName, 'Mimarlık Dergisi');
+      assert.equal(bundleB.publicationName, 'Edebiyat Dergisi');
+
+      const ruleA = sumA.designDna.rules[0];
+      const archA = sumA.designDna.archetypes[0];
+      const archB = sumB.designDna.archetypes[0];
+      assert.ok(ruleA && archA && archB);
+      assert.notEqual(archA.archetypeId, archB.archetypeId);
+
+      // Approve Project A rule & archetype, then record an override in Project A
+      const approveRuleARes = await fetch(
+        `${baseUrl}/api/projects/${projectA.projectId}/design-dna/rules/${encodeURIComponent(ruleA.ruleId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-a',
+            reason: 'Proje A kural onayı',
+            expectedStateVersion: sumA.designDna.stateVersion,
+          }),
+        }
+      );
+      assert.equal(approveRuleARes.status, 200);
+      const afterRuleA = await approveRuleARes.json();
+
+      const approveArchARes = await fetch(
+        `${baseUrl}/api/projects/${projectA.projectId}/design-dna/archetypes/${encodeURIComponent(archA.archetypeId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-a',
+            reason: 'Proje A arketip onayı',
+            expectedStateVersion: afterRuleA.designDna.stateVersion,
+          }),
+        }
+      );
+      assert.equal(approveArchARes.status, 200);
+      const afterArchA = await approveArchARes.json();
+
+      const overrideARes = await fetch(
+        `${baseUrl}/api/projects/${projectA.projectId}/design-dna/overrides`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            articleId: docxA.article?.articleId,
+            targetDesignEraId: afterArchA.designDna.activeEraId,
+            selectedDesignEraId: afterArchA.designDna.activeEraId,
+            selectedArchetypeId: archA.archetypeId,
+            actorId: 'editor-a',
+            reason: 'Proje A override kaydı',
+            expectedStateVersion: afterArchA.designDna.stateVersion,
+          }),
+        }
+      );
+      assert.equal(overrideARes.status, 201);
+      const afterOverrideA = await overrideARes.json();
+
+      // Project B must remain completely untouched
+      const sumBAfterRes = await fetch(`${baseUrl}/api/projects/${projectB.projectId}/design-dna`, {
+        headers: localGetHeaders,
+      });
+      assert.equal(sumBAfterRes.status, 200);
+      const sumBAfter = await sumBAfterRes.json();
+      assert.equal(sumBAfter.designDna.stateVersion, sumB.designDna.stateVersion);
+      assert.equal(sumBAfter.designDna.overrideTraces.length, 0);
+      assert.ok(
+        sumBAfter.designDna.rules.every((r: { status: string }) => r.status === 'inferred-candidate'),
+        'Project A rule approval must not leak into Project B'
+      );
+      assert.ok(
+        sumBAfter.designDna.archetypes.every((a: { status: string }) => a.status === 'inferred-candidate'),
+        'Project A archetype approval must not leak into Project B'
+      );
+
+      // Cross-project archetype review & override attempts fail closed with 404
+      const crossArchReview = await fetch(
+        `${baseUrl}/api/projects/${projectB.projectId}/design-dna/archetypes/${encodeURIComponent(archA.archetypeId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-b',
+            reason: 'Çapraz proje denemesi',
+            expectedStateVersion: sumBAfter.designDna.stateVersion,
+          }),
+        }
+      );
+      assert.equal(crossArchReview.status, 404);
+
+      const crossArticleOverride = await fetch(
+        `${baseUrl}/api/projects/${projectB.projectId}/design-dna/overrides`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            articleId: docxA.article?.articleId,
+            targetDesignEraId: sumBAfter.designDna.activeEraId,
+            selectedDesignEraId: sumBAfter.designDna.activeEraId,
+            selectedArchetypeId: archB.archetypeId,
+            actorId: 'editor-b',
+            reason: 'Çapraz proje makale referansı',
+            expectedStateVersion: sumBAfter.designDna.stateVersion,
+          }),
+        }
+      );
+      assert.equal(crossArticleOverride.status, 404);
+
+      // Re-extracting Project B into a new era does not affect Project A
+      const extractBNewEra = await fetch(`${baseUrl}/api/projects/${projectB.projectId}/design-dna/extract`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({ eraId: 'era-2027-edebiyat', eraLabel: '2027 Edebiyat' }),
+      });
+      assert.equal(extractBNewEra.status, 200);
+      const sumAAfterExtractB = repo.getDesignDnaSummary(projectA.projectId);
+      assert.ok(sumAAfterExtractB);
+      assert.equal(sumAAfterExtractB.activeEraId, afterOverrideA.designDna.activeEraId);
+      assert.equal(sumAAfterExtractB.stateVersion, afterOverrideA.designDna.stateVersion);
+      assert.equal(sumAAfterExtractB.overrideTraces.length, 1);
+      assert.ok(
+        sumAAfterExtractB.eras.every((era) => era.eraId !== 'era-2027-edebiyat'),
+        'Project B era must not appear in Project A'
+      );
+    } finally {
+      server.close();
+    }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

@@ -26,6 +26,7 @@ import {
   EditorialOverrideTraceLedger,
   EditorialOverrideTraceSchema,
   assertNoCrossEraContamination,
+  buildDesignDnaConstraintBundle,
   calculateStyleDrift,
   deriveLayoutArchetypes,
   extractPublicationLayoutFeatures,
@@ -33,6 +34,8 @@ import {
   rankArchetypesForContent,
   scoreCandidateArchetype,
   synthesizeDesignRules,
+  validateDesignDnaConstraintBundle,
+  type DesignDnaConstraintBundle,
   type ExtractedPublicationFeatures,
 } from '../../packages/design-dna/src/index.ts';
 import { isVerifiedRealProvenance } from '../../packages/issue-planner/src/design-dna-adapter.ts';
@@ -41,6 +44,7 @@ export const DEFAULT_DESIGN_ERA_ID = 'era-2026-default';
 
 export const PersistedProjectDesignDnaStateSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
+  stateVersion: z.number().int().positive().default(1),
   activeEraId: z.string().min(1),
   eras: z.array(DesignEraSchema),
   library: ArchetypeLibrarySchema,
@@ -49,7 +53,24 @@ export const PersistedProjectDesignDnaStateSchema = z.object({
 });
 export type PersistedProjectDesignDnaState = z.infer<typeof PersistedProjectDesignDnaStateSchema>;
 
+export function assertDesignDnaStateVersion(
+  state: PersistedProjectDesignDnaState,
+  expectedStateVersion: number
+): void {
+  if (!Number.isInteger(expectedStateVersion) || expectedStateVersion <= 0) {
+    throw new Error(
+      `DESIGN_DNA_VERSION_CONFLICT: Geçersiz beklenen sürüm (${expectedStateVersion}).`
+    );
+  }
+  if (state.stateVersion !== expectedStateVersion) {
+    throw new Error(
+      `DESIGN_DNA_VERSION_CONFLICT: Tasarım DNA durumu güncel değil (beklenen sürüm: ${expectedStateVersion}, mevcut sürüm: ${state.stateVersion}). Lütfen sayfayı yenileyip tekrar deneyin.`
+    );
+  }
+}
+
 export interface ProjectDesignDnaSummary {
+  stateVersion: number;
   activeEraId: string;
   eras: DesignEra[];
   driftReports: StyleDriftReport[];
@@ -516,6 +537,7 @@ export function extractProjectDesignDna(params: {
 
   const nextState: PersistedProjectDesignDnaState = PersistedProjectDesignDnaStateSchema.parse({
     schemaVersion: SCHEMA_VERSION,
+    stateVersion: (params.existingState?.stateVersion ?? 0) + 1,
     activeEraId: eraId,
     eras: nextEras.sort((a, b) => a.eraId.localeCompare(b.eraId)),
     library: store.toJSON(),
@@ -558,6 +580,7 @@ export function buildProjectDesignDnaSummary(
   }
 
   return {
+    stateVersion: state.stateVersion,
     activeEraId,
     eras: state.eras,
     driftReports,
@@ -573,8 +596,48 @@ export function buildProjectDesignDnaSummary(
   };
 }
 
+export function buildProjectDesignDnaConstraintBundle(params: {
+  projectId: string;
+  publicationName: string;
+  state: PersistedProjectDesignDnaState;
+  eraId?: string;
+}): DesignDnaConstraintBundle | null {
+  const targetEraId = params.eraId?.trim() || params.state.activeEraId;
+  const store = ArchetypeLibraryStore.fromJSON(params.state.library);
+  const eraArchetypes = filterByDesignEraStrict(targetEraId, store.getAllArchetypes());
+  const eraRules = filterByDesignEraStrict(targetEraId, store.getAllRules());
+  const eraMeta = params.state.eras.find((era) => era.eraId === targetEraId);
+  const sourceCorpusHashes = uniqueSorted([
+    ...(eraMeta?.contributingIssueHashes ?? []),
+    ...eraArchetypes.map((arch) => arch.provenance.sourceSha256.toLowerCase()),
+    ...eraRules.map((rule) => rule.provenance.sourceSha256.toLowerCase()),
+  ]).filter((hash) => /^[0-9a-f]{64}$/i.test(hash));
+
+  if (sourceCorpusHashes.length === 0) {
+    return null;
+  }
+
+  const bundle = buildDesignDnaConstraintBundle({
+    bundleId: `bundle-${params.projectId}-${targetEraId}`,
+    designEraId: targetEraId,
+    publicationName: params.publicationName,
+    corpusOrigin: 'synthetic',
+    archetypes: eraArchetypes,
+    rules: eraRules,
+    sourceCorpusHashes,
+    createdAt: params.state.lastExtractedAt ?? '1970-01-01T00:00:00.000Z',
+  });
+
+  const validated = validateDesignDnaConstraintBundle(bundle);
+  if (!validated.valid) {
+    throw new Error(`DESIGN_DNA_BUNDLE_INVALID: ${validated.errors.join(' | ')}`);
+  }
+  return validated.bundle;
+}
+
 export function appendProjectEditorialOverride(params: {
   state: PersistedProjectDesignDnaState;
+  expectedStateVersion: number;
   article?: StructuredArticle;
   targetDesignEraId: string;
   selectedDesignEraId: string;
@@ -588,6 +651,7 @@ export function appendProjectEditorialOverride(params: {
   trace: EditorialOverrideTrace;
   chainVerification: { valid: true; count: number } | { valid: false; error: string };
 } {
+  assertDesignDnaStateVersion(params.state, params.expectedStateVersion);
   const store = ArchetypeLibraryStore.fromJSON(params.state.library);
   const selectedArchetype = store.getArchetype(params.selectedArchetypeId);
   if (!selectedArchetype) {
@@ -686,6 +750,7 @@ export function appendProjectEditorialOverride(params: {
 
   const nextState: PersistedProjectDesignDnaState = PersistedProjectDesignDnaStateSchema.parse({
     ...params.state,
+    stateVersion: params.state.stateVersion + 1,
     overrideTraces: ledger.getAll(),
   });
 

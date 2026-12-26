@@ -98,6 +98,7 @@ export const DesignDnaView: React.FC<{
       actorId: string;
       reason: string;
       expectedEraId?: string;
+      expectedStateVersion: number;
     }
   ) => Promise<void> | void;
   onReviewArchetype?: (
@@ -107,6 +108,7 @@ export const DesignDnaView: React.FC<{
       actorId: string;
       reason: string;
       expectedEraId?: string;
+      expectedStateVersion: number;
     }
   ) => Promise<void> | void;
   onRecordOverride?: (payload: {
@@ -117,6 +119,7 @@ export const DesignDnaView: React.FC<{
     actorId: string;
     reason: string;
     overrideKind?: 're-rank-selection' | 'manual-replacement' | 'reject-recommendation';
+    expectedStateVersion: number;
   }) => Promise<unknown> | void;
 }> = ({
   designProfile,
@@ -184,7 +187,7 @@ export const DesignDnaView: React.FC<{
     event.preventDefault();
     setOverrideFeedback(null);
     setOverrideError(null);
-    if (!onRecordOverride) return;
+    if (!onRecordOverride || !designDna) return;
     if (!selectedOverrideArchetypeId) {
       setOverrideError('Değişiklik kaydı için aynı dönemden onaylı bir arketip seçilmelidir.');
       return;
@@ -201,6 +204,7 @@ export const DesignDnaView: React.FC<{
         selectedArchetypeId: selectedOverrideArchetypeId,
         actorId: 'editor-workbench',
         reason: overrideReason.trim(),
+        expectedStateVersion: designDna.stateVersion,
       });
       setOverrideReason('');
       setOverrideFeedback('Editoryal değişiklik kaydı yerel oturuma ve özet zincirine işlendi.');
@@ -388,7 +392,7 @@ export const DesignDnaView: React.FC<{
             {designProfile.rules.map((rule) => {
               const richRule = richRulesById.get(rule.ruleId);
               const badge = formatReviewBadge(richRule?.provenance.reviewLifecycleStatus ?? rule.status);
-              const canReviewThisRule = canMutateProject && Boolean(onReviewRule) && Boolean(richRule);
+              const canReviewThisRule = canMutateProject && Boolean(onReviewRule) && Boolean(richRule) && Boolean(designDna);
               return (
                 <div
                   key={rule.ruleId}
@@ -420,11 +424,13 @@ export const DesignDnaView: React.FC<{
                           type="button"
                           disabled={!canReviewThisRule}
                           onClick={() =>
+                            designDna &&
                             onReviewRule?.(rule.ruleId, {
                               decision: 'approved',
                               actorId: 'editor-workbench',
                               reason: 'Editör tarafından yerel inceleme ile onaylandı.',
                               expectedEraId: selectedEraId,
+                              expectedStateVersion: designDna.stateVersion,
                             })
                           }
                           className="border border-[#E7E2D8] bg-white hover:bg-[#FBF9F5] disabled:opacity-50 text-[#1C1917] text-xs font-medium px-3 py-1.5 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
@@ -435,11 +441,13 @@ export const DesignDnaView: React.FC<{
                           type="button"
                           disabled={!canReviewThisRule}
                           onClick={() =>
+                            designDna &&
                             onReviewRule?.(rule.ruleId, {
                               decision: 'rejected',
                               actorId: 'editor-workbench',
                               reason: 'Editör tarafından yerel inceleme ile reddedildi.',
                               expectedEraId: selectedEraId,
+                              expectedStateVersion: designDna.stateVersion,
                             })
                           }
                           className="border border-[#E7E2D8] bg-white hover:bg-[#FBF9F5] disabled:opacity-50 text-[#57534E] text-xs font-medium px-3 py-1.5 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
@@ -483,7 +491,7 @@ export const DesignDnaView: React.FC<{
               const badge = formatReviewBadge(lifecycle);
               const isApproved = lifecycle === 'approved';
               const canReviewThisArch =
-                canMutateProject && Boolean(onReviewArchetype) && Boolean(richArch);
+                canMutateProject && Boolean(onReviewArchetype) && Boolean(richArch) && Boolean(designDna);
               const primaryEv = arch.sourceEvidence[0];
               return (
                 <div
@@ -531,11 +539,13 @@ export const DesignDnaView: React.FC<{
                           type="button"
                           disabled={!canReviewThisArch}
                           onClick={() =>
+                            designDna &&
                             onReviewArchetype?.(arch.archetypeId, {
                               decision: 'approved',
                               actorId: 'editor-workbench',
                               reason: 'Editör tarafından yerel inceleme ile onaylandı.',
                               expectedEraId: selectedEraId,
+                              expectedStateVersion: designDna.stateVersion,
                             })
                           }
                           className="border border-[#E7E2D8] bg-white hover:bg-[#FBF9F5] disabled:opacity-50 text-[#1C1917] text-[11px] font-medium px-2.5 py-1 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
@@ -546,11 +556,13 @@ export const DesignDnaView: React.FC<{
                           type="button"
                           disabled={!canReviewThisArch}
                           onClick={() =>
+                            designDna &&
                             onReviewArchetype?.(arch.archetypeId, {
                               decision: 'rejected',
                               actorId: 'editor-workbench',
                               reason: 'Editör tarafından yerel inceleme ile reddedildi.',
                               expectedEraId: selectedEraId,
+                              expectedStateVersion: designDna.stateVersion,
                             })
                           }
                           className="border border-[#E7E2D8] bg-white hover:bg-[#FBF9F5] disabled:opacity-50 text-[#57534E] text-[11px] font-medium px-2.5 py-1 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"

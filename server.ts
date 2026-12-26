@@ -168,6 +168,7 @@ const DesignDnaReviewRequestSchema = z.object({
   actorId: z.string().trim().min(1).max(120),
   reason: z.string().trim().min(1).max(500),
   expectedEraId: z.string().trim().min(1).max(80).optional(),
+  expectedStateVersion: z.number().int().positive(),
 }).strict();
 
 const DesignDnaOverrideRequestSchema = z.object({
@@ -178,6 +179,7 @@ const DesignDnaOverrideRequestSchema = z.object({
   actorId: z.string().trim().min(1).max(120),
   reason: z.string().trim().min(1).max(500),
   overrideKind: z.enum(['re-rank-selection', 'manual-replacement', 'reject-recommendation']).optional(),
+  expectedStateVersion: z.number().int().positive(),
 }).strict();
 
 function acceptsGzip(acceptEncoding: string | undefined): boolean {
@@ -991,6 +993,25 @@ export async function createAppServer(options: AppServerOptions = {}) {
     });
   });
 
+  // Read-only validated constraint-bundle export (preserves #151 contract without mutating state)
+  app.get('/api/projects/:projectId/design-dna/bundle', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
+      ? req.query.eraId.trim()
+      : undefined;
+    try {
+      const bundle = repository.buildProjectDesignDnaBundle(req.params.projectId, eraId);
+      if (!bundle) {
+        return res.status(404).json({
+          error: 'Bu proje için doğrulanabilir Tasarım DNA kısıt paketi bulunamadı.',
+        });
+      }
+      return res.json(bundle);
+    } catch (err) {
+      return res.status(422).json({ error: (err as Error).message });
+    }
+  });
+
   app.post('/api/projects/:projectId/design-dna/extract', (req, res) => {
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
@@ -1028,6 +1049,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return res.json(result);
     } catch (err) {
       const message = (err as Error).message;
+      if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
+        return res.status(409).json({
+          error: message,
+          currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
+        });
+      }
       const status =
         message.startsWith('PROJE_BULUNAMADI') || message.startsWith('DESIGN_DNA_RULE_NOT_FOUND')
           ? 404
@@ -1056,6 +1083,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return res.json(result);
     } catch (err) {
       const message = (err as Error).message;
+      if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
+        return res.status(409).json({
+          error: message,
+          currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
+        });
+      }
       const status =
         message.startsWith('PROJE_BULUNAMADI') || message.startsWith('DESIGN_DNA_ARCHETYPE_NOT_FOUND')
           ? 404
@@ -1080,6 +1113,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return res.status(201).json(result);
     } catch (err) {
       const message = (err as Error).message;
+      if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
+        return res.status(409).json({
+          error: message,
+          currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
+        });
+      }
       const status =
         message.startsWith('PROJE_BULUNAMADI') ||
         message.startsWith('MAKALE_BULUNAMADI') ||
