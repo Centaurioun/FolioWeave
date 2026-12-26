@@ -4,7 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { attachSpaFrontend, createAppServer } from '../../server.ts';
 import { LocalApprovalStore } from '../../src/server/approval-store.ts';
+import { closeServerAndDrainWriter } from '../../src/server/graceful-shutdown.ts';
 import { ProjectRepository } from '../../src/server/repository.ts';
+import {
+  acquireProjectWriterLease,
+  bindProjectRepository,
+  withProjectWriterOperation,
+} from '../../src/server/writer-authority.ts';
 import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
@@ -39,18 +45,31 @@ export async function startIsolatedAppServer(options: IsolatedAppServerOptions =
     cleanedUp = true;
     rmSync(dataRoot, { recursive: true, force: true });
   };
-  process.once('exit', cleanupDataRoot);
 
   const requestedPort = options.port ?? 0;
   const server = http.createServer();
+  let lease: Awaited<ReturnType<typeof acquireProjectWriterLease>> | undefined;
+  let closeAfterStartupFailure: (() => Promise<void>) | undefined;
+  let closeSpaAfterStartupFailure: (() => Promise<void>) | undefined;
 
   try {
+    lease = await acquireProjectWriterLease(dataRoot, { createRoot: false, adjustRootPermissions: false });
+    const activeLease = lease;
+    const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+    bindProjectRepository(activeLease, repository);
+
     await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(requestedPort, '127.0.0.1', () => {
-        server.off('error', reject);
+      const onListening = () => {
+        server.off('error', onError);
         resolve();
-      });
+      };
+      const onError = (error: Error) => {
+        server.off('listening', onListening);
+        reject(error);
+      };
+      server.once('listening', onListening);
+      server.once('error', onError);
+      server.listen(requestedPort, '127.0.0.1');
     });
 
     const address = server.address();
@@ -60,7 +79,6 @@ export async function startIsolatedAppServer(options: IsolatedAppServerOptions =
     const port = address.port;
     const baseURL = `http://127.0.0.1:${port}`;
 
-    const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
     const app = await createAppServer({
       projectRepository: repository,
       dataRoot,
@@ -72,53 +90,84 @@ export async function startIsolatedAppServer(options: IsolatedAppServerOptions =
     });
 
     // A clearly synthetic corpus exercises the safe Composer path without private files.
-    const project = repository.createProject({
-      name: '[G2 SYNTHETIC TEST] Editorial E2E workspace',
-      publicationTitle: '[G2 SYNTHETIC TEST] FolioWeave',
-    });
-    await repository.ingestBuffer(project.projectId, 'G2-synthetic-layout.idml', await buildSyntheticIdmlBuffer('two-stories-with-orphan'), false);
-    await repository.ingestBuffer(project.projectId, 'G2-synthetic-article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
-    const proof = buildSampleSourceProofPdfBuffer();
-    await repository.ingestBuffer(project.projectId, 'G2-synthetic-proof.pdf', proof, false);
-    await repository.ingestBuffer(project.projectId, 'G2-synthetic-proof-alternate.pdf', proof, false);
+    await withProjectWriterOperation(repository, async () => {
+      const project = repository.createProject({
+        name: '[G2 SYNTHETIC TEST] Editorial E2E workspace',
+        publicationTitle: '[G2 SYNTHETIC TEST] FolioWeave',
+      });
+      await repository.ingestBuffer(project.projectId, 'G2-synthetic-layout.idml', await buildSyntheticIdmlBuffer('two-stories-with-orphan'), false);
+      await repository.ingestBuffer(project.projectId, 'G2-synthetic-article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+      const proof = buildSampleSourceProofPdfBuffer();
+      await repository.ingestBuffer(project.projectId, 'G2-synthetic-proof.pdf', proof, false);
+      await repository.ingestBuffer(project.projectId, 'G2-synthetic-proof-alternate.pdf', proof, false);
 
-    const legacyProject = repository.createProject({
-      name: '[G2 SYNTHETIC TEST] Legacy and ambiguous geometry',
-      publicationTitle: '[G2 SYNTHETIC TEST] Legacy fixtures',
+      const legacyProject = repository.createProject({
+        name: '[G2 SYNTHETIC TEST] Legacy and ambiguous geometry',
+        publicationTitle: '[G2 SYNTHETIC TEST] Legacy fixtures',
+      });
+      await repository.ingestBuffer(legacyProject.projectId, 'G2-synthetic-legacy-layout.idml', await buildSyntheticIdmlBuffer('nested-groups-and-master'), false);
     });
-    await repository.ingestBuffer(legacyProject.projectId, 'G2-synthetic-legacy-layout.idml', await buildSyntheticIdmlBuffer('nested-groups-and-master'), false);
 
     const spa = await attachSpaFrontend(app, { mode: 'static', distPath });
+    closeSpaAfterStartupFailure = () => spa.close();
+    closeAfterStartupFailure = async () => {
+      await closeServerAndDrainWriter(server, spa, activeLease);
+    };
 
     server.on('request', app);
 
     let stopPromise: Promise<void> | null = null;
     const stop = () => {
       if (stopPromise) return stopPromise;
-      stopPromise = new Promise<void>((resolve) => {
-        if (!server.listening) {
-          resolve();
-          return;
-        }
-        server.close(() => resolve());
-        server.closeAllConnections?.();
-      })
-        .then(() => spa.close())
-        .finally(() => {
-          process.off('exit', cleanupDataRoot);
-          cleanupDataRoot();
-        });
+      stopPromise = closeServerAndDrainWriter(server, spa, activeLease).then(() => {
+        cleanupDataRoot();
+      });
       return stopPromise;
     };
 
     return { baseURL, port, dataRoot, stop };
   } catch (error) {
-    if (server.listening) {
-      server.close();
-      server.closeAllConnections?.();
+    try {
+      if (closeAfterStartupFailure) {
+        await closeAfterStartupFailure();
+      } else {
+        if (server.listening) {
+          await new Promise<void>((resolve, reject) => {
+            server.close((closeError) => {
+              if (!closeError || ((closeError as NodeJS.ErrnoException).code === 'ERR_SERVER_NOT_RUNNING' && !server.listening)) {
+                resolve();
+                return;
+              }
+              reject(closeError);
+            });
+          });
+        }
+        if (closeSpaAfterStartupFailure) {
+          try {
+            await closeSpaAfterStartupFailure();
+          } catch (spaError) {
+            console.error('FolioWeave E2E startup cleanup could not close the SPA server.', spaError);
+          }
+        }
+        if (lease) {
+          await lease.release();
+        }
+      }
+    } catch (cleanupError) {
+      console.error('FolioWeave E2E startup failed and writer cleanup also failed; data root preserved.', {
+        startupError: error,
+        cleanupError,
+      });
+      throw error;
     }
-    process.off('exit', cleanupDataRoot);
-    cleanupDataRoot();
+    try {
+      cleanupDataRoot();
+    } catch (cleanupError) {
+      console.error('FolioWeave E2E startup failed and data-root cleanup also failed.', {
+        startupError: error,
+        cleanupError,
+      });
+    }
     throw error;
   }
 }
@@ -131,13 +180,17 @@ if (isMain) {
   const envPort = process.env.E2E_PORT ? Number(process.env.E2E_PORT) : 0;
   void startIsolatedAppServer({ port: Number.isFinite(envPort) ? envPort : 0 })
     .then((instance) => {
+      let shutdownStarted = false;
       const shutdown = () => {
-        void instance.stop().finally(() => {
-          process.exit(0);
+        if (shutdownStarted) return;
+        shutdownStarted = true;
+        void instance.stop().catch((error) => {
+          console.error('FolioWeave E2E shutdown failed; writer lease remains held.', error);
+          process.exitCode = 1;
         });
       };
-      process.once('SIGTERM', shutdown);
-      process.once('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
+      process.on('SIGINT', shutdown);
     })
     .catch((error) => {
       console.error(error);
