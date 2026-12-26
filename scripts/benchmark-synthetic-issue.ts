@@ -1,7 +1,9 @@
 import { performance } from 'node:perf_hooks';
+import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
-import { resolve } from 'node:path';
+import path, { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import JSZip from 'jszip';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { composeIdmlStory } from '../packages/idml-core/src/composer/index.ts';
@@ -18,6 +20,7 @@ import {
   type OverflowExpansionPolicy,
   type ReservedRegion,
 } from '../packages/story-flow/src/index.ts';
+import { ProjectRepository } from '../src/server/repository.ts';
 
 export interface SummaryStats {
   minMs: number;
@@ -482,6 +485,121 @@ async function benchmarkPageCount(pageCount: number): Promise<IssueBenchmarkResu
   };
 }
 
+interface WorkspaceSnapshotBenchmarkResult {
+  idmlCount: number;
+  spreadsPerIdml: number;
+  articleCount: number;
+  paragraphsPerArticle: number;
+  archetypeCount: number;
+  coldSnapshotMs: number;
+  warmSnapshot: SummaryStats;
+  rawJsonBytes: number;
+  gzipBytes: number;
+  gzipReductionPct: number;
+  gzipCompressMs: number;
+  meetsGzipReductionTarget: boolean;
+}
+
+async function buildSyntheticFortyParagraphDocx(articleIndex: number): Promise<Buffer> {
+  const zip = new JSZip();
+  const pinnedDate = new Date('2000-01-01T00:00:00.000Z');
+  const put = (filePath: string, content: string) => {
+    zip.file(filePath, content, { date: pinnedDate, compression: 'DEFLATE' });
+  };
+  put(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+  );
+  put(
+    '_rels/.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`
+  );
+  const paragraphs: string[] = [
+    `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Makale ${articleIndex}: Çağdaş Dergi Tipografisi ve Mizanpaj İncelemesi</w:t></w:r></w:p>`,
+  ];
+  for (let p = 2; p <= 40; p++) {
+    paragraphs.push(
+      `<w:p><w:r><w:t>Paragraf ${p} (Makale ${articleIndex}): İstanbul ve Iğdır hattındaki dergi üretim süreçlerinde şğüöçı İ harfleri ile ölçülmüş gövde metni, sütun dengesi ve editöryal akış korunarak sentetik karşılaştırma verisi oluşturulur.</w:t></w:r></w:p>`
+    );
+  }
+  put(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    ${paragraphs.join('\n    ')}
+  </w:body>
+</w:document>`
+  );
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+async function benchmarkWorkspaceSnapshot(): Promise<WorkspaceSnapshotBenchmarkResult> {
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-snapshot-bench-'));
+  try {
+    const repo = new ProjectRepository(tempRoot);
+    await repo.ensureInitialized();
+    const project = repo.createProject({
+      name: 'Sentetik 1-Sayı Anlık Görüntü Ölçümü',
+      publicationTitle: 'FolioWeave Benchmark Dergisi',
+    });
+
+    const idmlBuffer = await buildScaledSyntheticIdml(96); // 48 spreads
+    for (let i = 1; i <= 2; i++) {
+      await repo.ingestBuffer(project.projectId, `synthetic-issue-forma-${i}.idml`, idmlBuffer, true);
+    }
+    for (let i = 1; i <= 20; i++) {
+      const docxBuffer = await buildSyntheticFortyParagraphDocx(i);
+      await repo.ingestBuffer(project.projectId, `synthetic-article-${i}.docx`, docxBuffer, true);
+    }
+
+    const tCold0 = performance.now();
+    const coldSnapshot = repo.getWorkspaceSnapshot(project.projectId);
+    const coldSnapshotMs = round2(performance.now() - tCold0);
+    if (!coldSnapshot) {
+      throw new Error('Failed to build workspace snapshot for benchmark project');
+    }
+
+    const warmSamples: number[] = [];
+    for (let i = 0; i < WARM_RUNS; i++) {
+      const t0 = performance.now();
+      repo.getWorkspaceSnapshot(project.projectId);
+      warmSamples.push(performance.now() - t0);
+    }
+
+    const rawJson = Buffer.from(JSON.stringify(coldSnapshot), 'utf8');
+    const tGzip0 = performance.now();
+    const gzipped = gzipSync(rawJson);
+    const gzipCompressMs = round2(performance.now() - tGzip0);
+    const gzipReductionPct = round2((1 - gzipped.byteLength / rawJson.byteLength) * 100);
+
+    return {
+      idmlCount: 2,
+      spreadsPerIdml: 48,
+      articleCount: 20,
+      paragraphsPerArticle: 40,
+      archetypeCount: coldSnapshot.archetypes.length,
+      coldSnapshotMs,
+      warmSnapshot: summarize(warmSamples),
+      rawJsonBytes: rawJson.byteLength,
+      gzipBytes: gzipped.byteLength,
+      gzipReductionPct,
+      gzipCompressMs,
+      meetsGzipReductionTarget: gzipReductionPct >= 90,
+    };
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+}
+
 /**
  * Deterministic Turkish vocabulary containing both precomposed characters
  * (ğ, ş, ı, İ, ö, ü, ç) and NFD combining marks (I\u0307, g\u0306, s\u0327, c\u0327, o\u0308, u\u0308)
@@ -880,10 +998,12 @@ export function evaluateOption1PromotionGate(
 async function main() {
   const storyFlowOnly = process.argv.includes('--story-flow-only');
   const results: IssueBenchmarkResult[] = [];
+  let workspaceSnapshot: WorkspaceSnapshotBenchmarkResult | undefined;
   if (!storyFlowOnly) {
     for (const pageCount of [48, 96]) {
       results.push(await benchmarkPageCount(pageCount));
     }
+    workspaceSnapshot = await benchmarkWorkspaceSnapshot();
   }
 
   const storyFlowPagination: StoryFlowPaginationCorpusResult[] = [];
@@ -910,6 +1030,7 @@ async function main() {
       nativePdfProofExport: 'NOT_MEASURED — awaiting Owner-authorized FW-1.6.1/FW-6.4.2',
     },
     results,
+    ...(workspaceSnapshot ? { workspaceSnapshot } : {}),
     storyFlowPagination,
     option1PromotionGate,
   };
