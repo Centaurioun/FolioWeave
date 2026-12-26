@@ -592,12 +592,12 @@ export default function App() {
           )}
 
           {/* VIEW 06: MİZANPAJ ÇALIŞMA ALANI */}
-          {activeNav === 'mizanpaj-calisma-alani' && snapshot && (
+          {activeNav === 'mizanpaj-calisma-alani' && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><LayoutWorkspaceView
               projectId={selectedProjectId}
-              files={snapshot.files}
-              idmlReports={snapshot.idmlReports}
-              articles={snapshot.articles}
+              files={snapshot?.files ?? []}
+              idmlReports={snapshot?.idmlReports ?? {}}
+              articles={snapshot?.articles ?? []}
               selectedIdmlFileId={selectedIdmlFileId}
               onSelectIdmlFile={setSelectedIdmlFileId}
               selectedPdfFileId={selectedPdfFileId}
@@ -607,7 +607,7 @@ export default function App() {
               aiAvailable={Boolean(health?.aiProvider.available)}
               isBusy={isBusy}
               plan={activeIssuePlan ?? undefined}
-              issueCompositions={snapshot.issueCompositions}
+              issueCompositions={snapshot?.issueCompositions}
               onComposeIssue={handleComposeIssue}
               workspaceSelection={designerSelection}
               onWorkspaceSelectionChange={setDesignerSelection}

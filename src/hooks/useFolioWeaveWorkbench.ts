@@ -489,6 +489,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(readStoredProjectId);
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
+  const activeSnapshot = snapshot?.project.projectId === selectedProjectId ? snapshot : null;
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [selectedIdmlFileId, setSelectedIdmlFileId] = useState<string>('');
   const [selectedPdfFileId, setSelectedPdfFileId] = useState<string>('');
@@ -540,7 +541,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
 
   const selectArchiveFile = useCallback(
     (fileId: string) => {
-      const files = snapshot?.files ?? [];
+      const files = activeSnapshot?.files ?? [];
       const target = files.find((file) => file.fileId === fileId);
       setSelectedFileId(fileId);
       if (target?.kind === 'idml') {
@@ -549,7 +550,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         setSelectedPdfFileId(target.fileId);
       }
     },
-    [snapshot]
+    [activeSnapshot]
   );
 
   const selectIdmlFile = useCallback((fileId: string) => {
@@ -843,7 +844,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     }
   };
 
-  const activeIssuePlan = snapshot?.issuePlans[0] ?? null;
+  const activeIssuePlan = activeSnapshot?.issuePlans[0] ?? null;
 
   const handleSaveIssuePlan = async (
     planId: string,
@@ -874,11 +875,11 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     const op = sessionController.beginOperation({ trackBusy: false });
     try {
       const targetProjectId = op.session.projectId;
-      if (!snapshot || snapshot.project.isSampleData) {
+      if (!activeSnapshot || activeSnapshot.project.isSampleData) {
         throw new Error('Gerçek bir yayın projesi seçilmelidir; örnek proje salt okunurdur.');
       }
       const plan = activeIssuePlan;
-      const layout = snapshot.files.find(
+      const layout = activeSnapshot.files.find(
         (file) => file.fileId === input.idmlSourceFileId && file.kind === 'idml'
       );
       if (
@@ -893,8 +894,8 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         throw new Error('Proje, kaynak IDML veya sayı planı onaylanan tekliften sonra değişti.');
       }
       for (const item of input.articles) {
-        const article = snapshot.articles.find((candidate) => candidate.articleId === item.articleId);
-        const docx = snapshot.files.find(
+        const article = activeSnapshot.articles.find((candidate) => candidate.articleId === item.articleId);
+        const docx = activeSnapshot.files.find(
           (file) => file.fileId === item.docxFileId && file.kind === 'docx'
         );
         if (
@@ -932,7 +933,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       });
       return;
     }
-    const resolved = resolveSafeDesignerSelection(snapshot, target);
+    const resolved = resolveSafeDesignerSelection(activeSnapshot, target);
     if (!resolved) return;
 
     setDesignerSelection(resolved);
@@ -1014,7 +1015,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     health,
     projects,
     selectedProjectId,
-    snapshot,
+    snapshot: activeSnapshot,
     selectedFileId,
     setSelectedFileId,
     selectArchiveFile,

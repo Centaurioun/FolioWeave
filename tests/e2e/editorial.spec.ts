@@ -662,6 +662,73 @@ test('switches between user-created two-project layouts with isolated spread, St
   await expect(pdfObject.locator('a')).toContainText('Kaynak PDF Dosyasını İndir (G2-synthetic-proof-alternate.pdf)');
 });
 
+test('hides the previous project snapshot while the newly selected project is loading', async ({ page }) => {
+  await openSyntheticProject(page);
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  const oldStory = page.getByRole('button', { name: /Story Self="u310"/ });
+  await expect(oldStory).toBeVisible();
+
+  const projectBName = `[Snapshot Ownership B] ${Date.now()}`;
+  await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+  await page.getByLabel('Proje Çalışma Adı *').fill(projectBName);
+  await page.getByLabel('Dergi / Yayın Adı *').fill('Snapshot Ownership Press');
+  await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  const projectsResponse = await page.request.get('/api/projects');
+  const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
+  const projectB = projects.find((project) => project.name === projectBName);
+  expect(projectB).toBeTruthy();
+  await page.getByLabel(projectSelect).selectOption({ label: syntheticProject });
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  await expect(oldStory).toBeVisible();
+
+  const captured = createDeferred<void>();
+  const release = createDeferred<void>();
+  await page.route(`**/api/projects/${projectB!.projectId}`, async (route) => {
+    captured.resolve();
+    await release.promise;
+    await route.continue();
+  });
+
+  await page.getByLabel(projectSelect).selectOption(projectB!.projectId);
+  await captured.promise;
+  await expect(page.getByLabel(projectSelect)).toHaveValue(projectB!.projectId);
+  await expect(oldStory).toHaveCount(0);
+  await expect(page.locator('#workspace-idml-select option')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' })).toHaveCount(0);
+
+  release.resolve();
+  await openSection(page, /Kontrol Merkezi/);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  await expect(oldStory).toHaveCount(0);
+  await page.unroute(`**/api/projects/${projectB!.projectId}`);
+
+  await page.getByLabel(projectSelect).selectOption({ label: syntheticProject });
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  await expect(oldStory).toBeVisible();
+  const failedLoadCaptured = createDeferred<void>();
+  const releaseFailedLoad = createDeferred<void>();
+  await page.route(`**/api/projects/${projectB!.projectId}`, async (route) => {
+    failedLoadCaptured.resolve();
+    await releaseFailedLoad.promise;
+    await route.fulfill({
+      status: 500,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: 'Synthetic initial project load failure' }),
+    });
+  });
+
+  await page.getByLabel(projectSelect).selectOption(projectB!.projectId);
+  await failedLoadCaptured.promise;
+  await expect(oldStory).toHaveCount(0);
+  await expect(page.locator('#workspace-idml-select option')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' })).toHaveCount(0);
+  releaseFailedLoad.resolve();
+  await expect(page.getByRole('alert')).toContainText('Synthetic initial project load failure');
+  await expect(oldStory).toHaveCount(0);
+  await page.unroute(`**/api/projects/${projectB!.projectId}`);
+});
+
 test('isolates delayed upload and fixture continuations across A -> B and A -> B -> A while preserving original-project persistence', async ({ page }) => {
   const suffix = Date.now();
   const projectAName = `[Async Isolation A] ${suffix}`;
