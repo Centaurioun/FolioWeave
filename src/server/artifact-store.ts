@@ -4,6 +4,11 @@ import { mkdir, open, readFile, readdir, lstat, link, rename, unlink, realpath }
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { NativeArtifactMetadata, NativeArtifactMetadataSchema, type NativeJobState } from '../../packages/contracts/src/index.ts';
+import {
+  runBackupStreamPipeline,
+  streamHashPrivateFile,
+  type BackupStreamPipelineOptions,
+} from './backup-stream-pipeline.ts';
 
 const MANIFEST = 'artifact-manifest-v1.json';
 const ManifestSchema = z.object({ schemaVersion: z.literal(1), artifacts: z.array(NativeArtifactMetadataSchema) }).strict();
@@ -137,7 +142,7 @@ export class LocalArtifactStore {
     });
   }
 
-  async audit(): Promise<{ orphanFileIds: string[]; missingArtifactIds: string[]; corruptArtifactIds: string[] }> {
+  async audit(options?: BackupStreamPipelineOptions): Promise<{ orphanFileIds: string[]; missingArtifactIds: string[]; corruptArtifactIds: string[] }> {
     this.requireLoaded();
     const known = new Set(this.artifacts.keys());
     const orphanFileIds: string[] = [];
@@ -150,13 +155,24 @@ export class LocalArtifactStore {
     }
     const missingArtifactIds: string[] = [];
     const corruptArtifactIds: string[] = [];
-    for (const metadata of this.artifacts.values()) {
-      try { await this.read(metadata.artifactId); }
-      catch (error) {
+    const artifacts = [...this.artifacts.values()];
+    await runBackupStreamPipeline(artifacts, options, async (metadata, context) => {
+      try {
+        const objectPath = this.objectPath(metadata);
+        const hashed = await streamHashPrivateFile(
+          objectPath,
+          Math.max(metadata.sizeBytes, 1024 * 1024 * 1024),
+          `artifact ${metadata.artifactId}`,
+          context,
+        );
+        if (hashed.sizeBytes !== metadata.sizeBytes || hashed.sha256 !== metadata.sha256) {
+          corruptArtifactIds.push(metadata.artifactId);
+        }
+      } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') missingArtifactIds.push(metadata.artifactId);
         else corruptArtifactIds.push(metadata.artifactId);
       }
-    }
+    });
     return { orphanFileIds: orphanFileIds.sort(), missingArtifactIds: missingArtifactIds.sort(), corruptArtifactIds: corruptArtifactIds.sort() };
   }
 

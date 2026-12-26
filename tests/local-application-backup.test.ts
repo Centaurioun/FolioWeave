@@ -395,3 +395,127 @@ test('application backup refuses a terminal job with a missing result artifact',
   await jobs.transition(job.jobId, 'succeeded', { resultArtifactIds: ['art_00000000-0000-0000-0000-000000000000'] });
   await assert.rejects(createApplicationBackup(dataRoot, path.join(root, 'backup')), /result artifact lineage is inconsistent/);
 });
+
+test('application backup, restore, and artifact audit enforce concurrency and memory ceilings with deterministic manifest ordering', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-streaming-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundleSerial = path.join(root, 'bundle-serial');
+  const bundleConcurrent = path.join(root, 'bundle-concurrent');
+  const restored = path.join(root, 'restored');
+  await import('node:fs/promises').then(({ mkdir }) => mkdir(dataRoot, { mode: 0o700 }));
+  const { project } = await workspace(dataRoot);
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+
+  // Create multi-chunk (> 64 KiB) artifacts of varying sizes so workers complete out of order.
+  const sizes = [192 * 1024, 96 * 1024, 160 * 1024, 80 * 1024, 144 * 1024, 72 * 1024];
+  const createdIds: string[] = [];
+  for (let i = 0; i < sizes.length; i += 1) {
+    const payload = Buffer.alloc(sizes[i]!, 0x41 + i);
+    const src = await artifacts.putSource({ projectId: project.projectId, bytes: payload });
+    createdIds.push(src.artifactId);
+  }
+
+  let auditPeakWorkers = 0;
+  let auditPeakBytes = 0;
+  const auditResult = await artifacts.audit({
+    concurrency: 2,
+    chunkBytes: 64 * 1024,
+    maxInFlightBytes: 128 * 1024,
+    onWorkerStart: (active) => { if (active > auditPeakWorkers) auditPeakWorkers = active; },
+    onBudgetChange: (inFlight) => { if (inFlight > auditPeakBytes) auditPeakBytes = inFlight; },
+  });
+  assert.deepEqual(auditResult, { orphanFileIds: [], missingArtifactIds: [], corruptArtifactIds: [] });
+  assert.ok(auditPeakWorkers <= 2);
+  assert.ok(auditPeakBytes <= 128 * 1024);
+
+  const fixedNow = () => new Date('2026-01-01T00:00:00.000Z');
+  await createApplicationBackup(dataRoot, bundleSerial, { concurrency: 1, now: fixedNow });
+
+  let backupPeakWorkers = 0;
+  let backupPeakBytes = 0;
+  let backupEndBytes = -1;
+  await createApplicationBackup(dataRoot, bundleConcurrent, {
+    concurrency: 4,
+    chunkBytes: 64 * 1024,
+    maxInFlightBytes: 128 * 1024,
+    now: fixedNow,
+    onWorkerStart: (active) => { if (active > backupPeakWorkers) backupPeakWorkers = active; },
+    onBudgetChange: (inFlight) => { if (inFlight > backupPeakBytes) backupPeakBytes = inFlight; backupEndBytes = inFlight; },
+  });
+
+  assert.ok(backupPeakWorkers <= 4);
+  assert.ok(backupPeakBytes <= 128 * 1024, 'memory cap must throttle concurrent chunk buffers');
+  assert.equal(backupEndBytes, 0);
+
+  const serialManifest = JSON.parse(await readFile(path.join(bundleSerial, 'application-backup-manifest-v1.json'), 'utf8')) as {
+    files: Array<{ path: string; sha256: string; sizeBytes: number }>;
+  };
+  const concurrentManifest = JSON.parse(await readFile(path.join(bundleConcurrent, 'application-backup-manifest-v1.json'), 'utf8')) as {
+    files: Array<{ path: string; sha256: string; sizeBytes: number }>;
+  };
+  assert.deepEqual(concurrentManifest.files, serialManifest.files, 'application manifests must be byte-identical regardless of worker completion order');
+  const sortedPaths = [...concurrentManifest.files.map((item) => item.path)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  assert.deepEqual(concurrentManifest.files.map((item) => item.path), sortedPaths);
+
+  let restorePeakWorkers = 0;
+  let restorePeakBytes = 0;
+  let restoreEndBytes = -1;
+  await restoreApplicationBackup(bundleConcurrent, restored, {
+    concurrency: 3,
+    chunkBytes: 64 * 1024,
+    maxInFlightBytes: 128 * 1024,
+    onWorkerStart: (active) => { if (active > restorePeakWorkers) restorePeakWorkers = active; },
+    onBudgetChange: (inFlight) => { if (inFlight > restorePeakBytes) restorePeakBytes = inFlight; restoreEndBytes = inFlight; },
+  });
+  assert.ok(restorePeakWorkers <= 3);
+  assert.ok(restorePeakBytes <= 128 * 1024);
+  assert.equal(restoreEndBytes, 0);
+
+  const restoredArtifacts = new LocalArtifactStore(path.join(restored, 'artifacts-v1'));
+  await restoredArtifacts.load();
+  for (let i = 0; i < createdIds.length; i += 1) {
+    assert.deepEqual(await restoredArtifacts.read(createdIds[i]!), Buffer.alloc(sizes[i]!, 0x41 + i));
+  }
+});
+
+test('application restore aborts concurrent workers cleanly and leaves zero staging or lock residue on mid-stream corruption', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-abort-cleanup-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const target = path.join(root, 'restored');
+  await import('node:fs/promises').then(({ mkdir }) => mkdir(dataRoot, { mode: 0o700 }));
+  const { project } = await workspace(dataRoot);
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+
+  const artifactIds: string[] = [];
+  for (let i = 0; i < 6; i += 1) {
+    const src = await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.alloc(128 * 1024, 0x30 + i) });
+    artifactIds.push(src.artifactId);
+  }
+  await createApplicationBackup(dataRoot, bundle, { concurrency: 4 });
+
+  // Corrupt one artifact in place with the exact same byte length so corruption is detected during streaming hash.
+  const corruptPath = path.join(bundle, 'payload', 'artifacts-v1', 'objects', 'source', `${artifactIds[2]}.blob`);
+  await writeFile(corruptPath, Buffer.alloc(128 * 1024, 0xff), { mode: 0o600 });
+
+  let endBytes = -1;
+  await assert.rejects(
+    restoreApplicationBackup(bundle, target, {
+      concurrency: 4,
+      chunkBytes: 64 * 1024,
+      maxInFlightBytes: 256 * 1024,
+      onBudgetChange: (inFlight) => { endBytes = inFlight; },
+    }),
+    /integrity check failed/i,
+  );
+  assert.equal(endBytes, 0, 'all chunk buffers must be released before restore error returns');
+  await assertRestoreFailureLeavesNoResidue(root, target);
+});

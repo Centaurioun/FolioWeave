@@ -33,6 +33,17 @@ import {
   getSampleDesignProfile,
 } from '../../packages/fixtures/src/index.ts';
 
+import {
+  runBackupStreamPipeline,
+  streamHashPrivateFile,
+  type BackupStreamPipelineOptions,
+} from './backup-stream-pipeline.ts';
+
+export interface EnsureInitializedOptions {
+  validationOnly?: boolean;
+  pipeline?: BackupStreamPipelineOptions;
+}
+
 export interface ProjectWorkspaceSnapshot {
   project: ProjectRecord;
   files: UploadedFileRecord[];
@@ -76,6 +87,7 @@ export class ProjectRepository {
   private committedFileBuffers = new Map<string, Buffer>();
   private persistenceUncertain = false;
   private initialized = false;
+  private validationOnlyMode = false;
   private initializing = false;
   private initializationPromise: Promise<void> | null = null;
   private dataRoot: string;
@@ -101,18 +113,38 @@ export class ProjectRepository {
     this.dataRoot = path.resolve(root);
   }
 
-  async ensureInitialized(): Promise<void> {
-    if (this.initialized) return;
+  async ensureInitialized(options: EnsureInitializedOptions = {}): Promise<void> {
+    const validationOnly = options.validationOnly === true;
+    if (this.initialized) {
+      if (!this.validationOnlyMode || validationOnly) return;
+      this.initialized = false;
+      this.validationOnlyMode = false;
+      this.initializationPromise = null;
+      this.projects.clear();
+      this.files.clear();
+      this.fileBuffers.clear();
+      this.idmlReports.clear();
+      this.articles.clear();
+      this.issuePlans.clear();
+      this.designProfiles.clear();
+      this.issueCompositions.clear();
+      this.committedWorkspace = null;
+      this.committedFileBuffers.clear();
+    }
     if (this.initializationPromise) return this.initializationPromise;
     this.initializing = true;
-    this.initializationPromise = this.initializeWorkspace().finally(() => {
+    this.initializationPromise = this.initializeWorkspace(options).finally(() => {
       this.initializing = false;
+      if (!this.initialized) {
+        this.initializationPromise = null;
+      }
     });
     return this.initializationPromise;
   }
 
-  private async initializeWorkspace(): Promise<void> {
+  private async initializeWorkspace(options: EnsureInitializedOptions = {}): Promise<void> {
     if (this.initialized) return;
+    const validationOnly = options.validationOnly === true;
     mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
     const rootStat = lstatSync(this.dataRoot);
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
@@ -157,18 +189,35 @@ export class ProjectRepository {
         }
         filesById.set(file.fileId, file);
         this.files.set(file.fileId, file);
-        const blobPath = path.join(blobsDir, `${file.fileId}.blob`);
-        const blobFd = openSync(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-        let bytes: Buffer;
-        try {
-          const st = fstatSync(blobFd);
-          if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) throw new Error('Unsafe persisted source file');
-          bytes = readFileSync(blobFd);
-        } finally { closeSync(blobFd); }
-        if (bytes.length !== file.sizeBytes || crypto.createHash('sha256').update(bytes).digest('hex') !== file.sha256) {
-          throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
+      }
+      if (validationOnly) {
+        await runBackupStreamPipeline(parsed.files, options.pipeline, async (file, context) => {
+          const blobPath = path.join(blobsDir, `${file.fileId}.blob`);
+          const hashed = await streamHashPrivateFile(
+            blobPath,
+            Math.max(file.sizeBytes, 1024 * 1024 * 1024),
+            `persisted source file ${file.fileId}`,
+            context,
+          );
+          if (hashed.sizeBytes !== file.sizeBytes || hashed.sha256 !== file.sha256) {
+            throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
+          }
+        });
+      } else {
+        for (const file of parsed.files) {
+          const blobPath = path.join(blobsDir, `${file.fileId}.blob`);
+          const blobFd = openSync(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+          let bytes: Buffer;
+          try {
+            const st = fstatSync(blobFd);
+            if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) throw new Error('Unsafe persisted source file');
+            bytes = readFileSync(blobFd);
+          } finally { closeSync(blobFd); }
+          if (bytes.length !== file.sizeBytes || crypto.createHash('sha256').update(bytes).digest('hex') !== file.sha256) {
+            throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
+          }
+          this.fileBuffers.set(file.fileId, bytes);
         }
-        this.fileBuffers.set(file.fileId, bytes);
       }
       for (const [id, value] of parsed.idmlReports) {
         const source = filesById.get(id);
@@ -198,10 +247,13 @@ export class ProjectRepository {
         this.issueCompositions.set(id, value);
       }
       this.initialized = true;
-      this.rememberCommittedWorkspace(parsed);
+      this.validationOnlyMode = validationOnly;
+      if (!validationOnly) {
+        this.rememberCommittedWorkspace(parsed);
+      }
       return;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || existsSync(manifestPath)) throw error;
+      if (validationOnly || (error as NodeJS.ErrnoException).code !== 'ENOENT' || existsSync(manifestPath)) throw error;
     }
 
     const demoProjectId = 'project-demo-mizan';

@@ -6,6 +6,11 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { acquireLocalDataLease, createLocalBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
+import {
+  DEFAULT_BACKUP_CHUNK_BYTES,
+  InFlightMemoryBudget,
+  runBackupStreamPipeline,
+} from '../src/server/backup-stream-pipeline.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 
 async function tempRoot(prefix: string) {
@@ -183,4 +188,153 @@ test('restore rejects a backup with no completion manifest and manifest path tra
   manifest.files[0]!.path = '../../outside.txt';
   await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
   await assert.rejects(restoreLocalBackup(traversed, path.join(root, 'traversal-restore')), /unsafe path/i);
+});
+
+test('backup-stream-pipeline enforces worker concurrency, in-flight memory ceiling, and clean abort settlement', async () => {
+  let maxObservedWorkers = 0;
+  let maxObservedBytes = 0;
+  let lastObservedBytes = -1;
+
+  const items = Array.from({ length: 12 }, (_, index) => index);
+  const { results, stats } = await runBackupStreamPipeline(
+    items,
+    {
+      concurrency: 4,
+      chunkBytes: DEFAULT_BACKUP_CHUNK_BYTES,
+      maxInFlightBytes: 2 * DEFAULT_BACKUP_CHUNK_BYTES,
+      onWorkerStart: (active) => {
+        if (active > maxObservedWorkers) maxObservedWorkers = active;
+      },
+      onBudgetChange: (inFlight) => {
+        if (inFlight > maxObservedBytes) maxObservedBytes = inFlight;
+        lastObservedBytes = inFlight;
+      },
+    },
+    async (item, context) => {
+      const release = await context.budget.acquire(context.chunkBytes, context.signal);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, (item % 3) * 5 + 2));
+        return item * 2;
+      } finally {
+        release();
+      }
+    },
+  );
+
+  assert.deepEqual(results, items.map((item) => item * 2));
+  assert.ok(maxObservedWorkers <= 4);
+  assert.ok(stats.peakActiveWorkers <= 4);
+  assert.ok(maxObservedBytes <= 2 * DEFAULT_BACKUP_CHUNK_BYTES);
+  assert.ok(stats.peakInFlightBytes <= 2 * DEFAULT_BACKUP_CHUNK_BYTES);
+  assert.equal(lastObservedBytes, 0);
+
+  // Verify cancellation aborts pending tasks and waits for active tasks to close before rejecting.
+  let openHandles = 0;
+  let startedCount = 0;
+  let handlesOpenAtRejection = -1;
+  const abortItems = Array.from({ length: 10 }, (_, index) => index);
+  await assert.rejects(
+    runBackupStreamPipeline(
+      abortItems,
+      { concurrency: 3, chunkBytes: 1024, maxInFlightBytes: 3 * 1024 },
+      async (item, context) => {
+        startedCount += 1;
+        openHandles += 1;
+        const release = await context.budget.acquire(context.chunkBytes, context.signal);
+        try {
+          if (item === 1) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            throw new Error('synthetic worker failure');
+          }
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          return item;
+        } finally {
+          release();
+          openHandles -= 1;
+        }
+      },
+    ).catch((error) => {
+      handlesOpenAtRejection = openHandles;
+      throw error;
+    }),
+    /synthetic worker failure/,
+  );
+  assert.equal(handlesOpenAtRejection, 0, 'all active worker handles must be closed before pipeline rejects');
+  assert.ok(startedCount < abortItems.length, 'pending tasks must be cancelled after the first error');
+
+  // Direct budget check rejects requests larger than maxBytes.
+  const tightBudget = new InFlightMemoryBudget(1024);
+  await assert.rejects(tightBudget.acquire(2048), /exceeds in-flight memory budget/i);
+});
+
+test('local backup and restore honor bounded pipeline options, deterministic manifest ordering, and validation-only repository mode', async (t) => {
+  const root = await tempRoot('folioweave-backup-streaming-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const backupSerial = path.join(root, 'backup-serial');
+  const backupConcurrent = path.join(root, 'backup-concurrent');
+  const restoredRoot = path.join(root, 'restored');
+
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Streaming Issue', publicationTitle: 'Test Journal' });
+  const docx = await buildSyntheticDocxBuffer('simple-article');
+  const ingested: string[] = [];
+  for (let i = 0; i < 4; i += 1) {
+    const res = await repository.ingestBuffer(project.projectId, `article-${i}.docx`, docx, false);
+    ingested.push(res.file.fileId);
+  }
+
+  // Validation-only mode validates all blobs without populating fileBuffers.
+  const validationRepo = new ProjectRepository(sourceRoot);
+  await validationRepo.ensureInitialized({ validationOnly: true, pipeline: { concurrency: 2, maxInFlightBytes: 128 * 1024 } });
+  assert.ok(validationRepo.listProjects().some((item) => item.projectId === project.projectId));
+  for (const fileId of ingested) {
+    assert.equal(validationRepo.getFileBuffer(fileId), undefined, 'validationOnly must not retain fileBuffers in memory');
+  }
+
+  let peakWorkers = 0;
+  let peakBytes = 0;
+  let endBytes = -1;
+  const fixedNow = () => new Date('2026-01-01T00:00:00.000Z');
+  await createLocalBackup(sourceRoot, backupSerial, { concurrency: 1, now: fixedNow });
+  await createLocalBackup(sourceRoot, backupConcurrent, {
+    concurrency: 2,
+    chunkBytes: 64 * 1024,
+    maxInFlightBytes: 128 * 1024,
+    now: fixedNow,
+    onWorkerStart: (active) => { if (active > peakWorkers) peakWorkers = active; },
+    onBudgetChange: (inFlight) => { if (inFlight > peakBytes) peakBytes = inFlight; endBytes = inFlight; },
+  });
+
+  assert.ok(peakWorkers <= 2);
+  assert.ok(peakBytes <= 128 * 1024);
+  assert.equal(endBytes, 0);
+
+  const serialManifest = JSON.parse(await readFile(path.join(backupSerial, 'backup-manifest-v1.json'), 'utf8')) as {
+    files: Array<{ path: string; sha256: string; sizeBytes: number }>;
+  };
+  const concurrentManifest = JSON.parse(await readFile(path.join(backupConcurrent, 'backup-manifest-v1.json'), 'utf8')) as {
+    files: Array<{ path: string; sha256: string; sizeBytes: number }>;
+  };
+  assert.deepEqual(concurrentManifest.files, serialManifest.files, 'manifest file entries must be byte-identical regardless of concurrency');
+  const sortedPaths = [...concurrentManifest.files.map((item) => item.path)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  assert.deepEqual(concurrentManifest.files.map((item) => item.path), sortedPaths);
+
+  let restorePeakWorkers = 0;
+  let restorePeakBytes = 0;
+  await restoreLocalBackup(backupConcurrent, restoredRoot, {
+    concurrency: 2,
+    chunkBytes: 64 * 1024,
+    maxInFlightBytes: 128 * 1024,
+    onWorkerStart: (active) => { if (active > restorePeakWorkers) restorePeakWorkers = active; },
+    onBudgetChange: (inFlight) => { if (inFlight > restorePeakBytes) restorePeakBytes = inFlight; },
+  });
+  assert.ok(restorePeakWorkers <= 2);
+  assert.ok(restorePeakBytes <= 128 * 1024);
+
+  // Tampering a blob must still fail validationOnly initialization.
+  await writeFile(path.join(restoredRoot, 'source-bytes', `${ingested[0]}.blob`), Buffer.from('corrupted-bytes'), { mode: 0o600 });
+  const tamperedRepo = new ProjectRepository(restoredRoot);
+  await assert.rejects(tamperedRepo.ensureInitialized({ validationOnly: true }), /integrity check failed/i);
 });
