@@ -159,10 +159,12 @@ interface PreparedStatements {
   insertFile: StatementSync;
   getIdmlReport: StatementSync;
   listIdmlReportsByProject: StatementSync;
+  countIdmlReportsByProject: StatementSync;
   insertIdmlReport: StatementSync;
   getArticle: StatementSync;
   getArticleByFileId: StatementSync;
   listArticlesByProject: StatementSync;
+  countArticlesByProject: StatementSync;
   insertArticle: StatementSync;
   getIssuePlan: StatementSync;
   listIssuePlansByProject: StatementSync;
@@ -172,6 +174,7 @@ interface PreparedStatements {
   upsertDesignProfile: StatementSync;
   getIssueComposition: StatementSync;
   listIssueCompositionsByProject: StatementSync;
+  countIssueCompositionsByProject: StatementSync;
   findCompositionByRequestDigest: StatementSync;
   findCompositionByJobId: StatementSync;
   upsertIssueComposition: StatementSync;
@@ -250,6 +253,7 @@ export class ProjectRepository {
   private stmts: PreparedStatements | null = null;
   private primaryArtifactStore: LocalArtifactStore | null = null;
   private fallbackArtifactStore: LocalArtifactStore | null = null;
+  private derivedArchetypeCache = new Map<string, { sha256: string; archetypes: LayoutArchetype[] }>();
   private persistenceUncertain = false;
   private uncertainHiddenProjectIds = new Set<string>();
   private uncertainCompositionOverrides = new Map<string, IssueCompositionRecord | undefined>();
@@ -336,6 +340,7 @@ export class ProjectRepository {
     this.db.close();
     this.db = null;
     this.stmts = null;
+    this.derivedArchetypeCache.clear();
     this.initialized = false;
     this.initializationPromise = null;
   }
@@ -381,6 +386,7 @@ export class ProjectRepository {
 
   private async initializeWorkspace(): Promise<void> {
     if (this.initialized) return;
+    this.derivedArchetypeCache.clear();
     mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
     const rootStat = lstatSync(this.dataRoot);
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
@@ -883,11 +889,17 @@ export class ProjectRepository {
       listIdmlReportsByProject: db.prepare(
         'SELECT r.file_id, r.report_json FROM idml_reports r INNER JOIN files f ON r.file_id = f.file_id WHERE f.project_id = ?',
       ),
+      countIdmlReportsByProject: db.prepare(
+        'SELECT COUNT(*) AS count FROM idml_reports r INNER JOIN files f ON r.file_id = f.file_id WHERE f.project_id = ?',
+      ),
       insertIdmlReport: db.prepare('INSERT INTO idml_reports(file_id, sha256, report_json) VALUES (?, ?, ?)'),
       getArticle: db.prepare('SELECT article_json FROM articles WHERE article_id = ?'),
       getArticleByFileId: db.prepare('SELECT article_json FROM articles WHERE source_file_id = ? LIMIT 1'),
       listArticlesByProject: db.prepare(
         'SELECT a.article_json FROM articles a INNER JOIN files f ON a.source_file_id = f.file_id WHERE f.project_id = ? ORDER BY a.rowid ASC',
+      ),
+      countArticlesByProject: db.prepare(
+        'SELECT COUNT(*) AS count FROM articles a INNER JOIN files f ON a.source_file_id = f.file_id WHERE f.project_id = ?',
       ),
       insertArticle: db.prepare(
         'INSERT INTO articles(article_id, source_file_id, source_sha256, article_json) VALUES (?, ?, ?, ?)',
@@ -907,6 +919,9 @@ export class ProjectRepository {
       getIssueComposition: db.prepare('SELECT record_json FROM issue_compositions WHERE composition_id = ?'),
       listIssueCompositionsByProject: db.prepare(
         'SELECT record_json FROM issue_compositions WHERE project_id = ? ORDER BY rowid ASC',
+      ),
+      countIssueCompositionsByProject: db.prepare(
+        'SELECT COUNT(*) AS count FROM issue_compositions WHERE project_id = ?',
       ),
       findCompositionByRequestDigest: db.prepare(
         'SELECT record_json FROM issue_compositions WHERE project_id = ? AND request_digest = ? LIMIT 1',
@@ -994,6 +1009,7 @@ export class ProjectRepository {
           this.persistenceUncertain = true;
         }
       }
+      this.derivedArchetypeCache.clear();
       throw error;
     }
   }
@@ -1006,6 +1022,67 @@ export class ProjectRepository {
       return projects.filter((p) => !this.uncertainHiddenProjectIds.has(p.projectId));
     }
     return projects;
+  }
+
+  hasProject(projectId: string): boolean {
+    if (!this.stmts || this.uncertainHiddenProjectIds.has(projectId)) return false;
+    return Boolean(this.stmts.getProject.get(projectId));
+  }
+
+  getProject(projectId: string): ProjectRecord | undefined {
+    if (!this.stmts || this.uncertainHiddenProjectIds.has(projectId)) return undefined;
+    const row = this.stmts.getProject.get(projectId) as DbRow | undefined;
+    return row ? (JSON.parse(String(row.record_json)) as ProjectRecord) : undefined;
+  }
+
+  private getDerivedArchetypesForReport(report: IdmlInspectionReport): LayoutArchetype[] {
+    const cached = this.derivedArchetypeCache.get(report.fileId);
+    if (cached && cached.sha256 === report.sha256) {
+      return cached.archetypes;
+    }
+    const archetypes = deriveArchetypesFromIdml(report);
+    this.derivedArchetypeCache.set(report.fileId, { sha256: report.sha256, archetypes });
+    return archetypes;
+  }
+
+  getProjectArchetypes(projectId: string): LayoutArchetype[] {
+    if (!this.stmts || this.uncertainHiddenProjectIds.has(projectId)) return [];
+    const profileRow = this.stmts.getDesignProfile.get(projectId) as DbRow | undefined;
+    if (!profileRow) return [];
+    const designProfile = JSON.parse(String(profileRow.profile_json)) as DesignProfile;
+    const derived: LayoutArchetype[] = [];
+    for (const row of this.stmts.listIdmlReportsByProject.all(projectId) as DbRow[]) {
+      const report = JSON.parse(String(row.report_json)) as IdmlInspectionReport;
+      derived.push(...this.getDerivedArchetypesForReport(report));
+    }
+    return [...designProfile.archetypes, ...derived];
+  }
+
+  getProjectOverview(projectId: string): {
+    project: ProjectRecord;
+    files: UploadedFileRecord[];
+    issuePlans: VersionedIssuePlan[];
+    counts: { idmlReports: number; articles: number; compositions: number };
+  } | null {
+    const project = this.getProject(projectId);
+    if (!project || !this.stmts) return null;
+    const files = (this.stmts.listFilesByProject.all(projectId) as DbRow[]).map(
+      (row) => JSON.parse(String(row.record_json)) as UploadedFileRecord,
+    );
+    const issuePlans = (this.stmts.listIssuePlansByProject.all(projectId) as DbRow[]).map(
+      (row) => JSON.parse(String(row.plan_json)) as VersionedIssuePlan,
+    );
+    const idmlReports = Number((this.stmts.countIdmlReportsByProject.get(projectId) as DbRow | undefined)?.count ?? 0);
+    const articles = Number((this.stmts.countArticlesByProject.get(projectId) as DbRow | undefined)?.count ?? 0);
+    const compositions = this.uncertainCompositionOverrides.size > 0
+      ? this.listIssueCompositions(projectId).length
+      : Number((this.stmts.countIssueCompositionsByProject.get(projectId) as DbRow | undefined)?.count ?? 0);
+    return {
+      project,
+      files,
+      issuePlans,
+      counts: { idmlReports, articles, compositions },
+    };
   }
 
   /** Read only the metadata needed by scoped query clients from an initialized owner. */
@@ -1120,7 +1197,9 @@ export class ProjectRepository {
     }
     const designProfile = JSON.parse(String(profileRow.profile_json)) as DesignProfile;
 
-    const derivedArchetypes = Object.values(idmlReports).flatMap((report) => deriveArchetypesFromIdml(report));
+    const derivedArchetypes = Object.values(idmlReports).flatMap((report) =>
+      this.getDerivedArchetypesForReport(report)
+    );
     const workspaceDesignProfile: DesignProfile = {
       ...designProfile,
       archetypes: [...designProfile.archetypes, ...derivedArchetypes],
