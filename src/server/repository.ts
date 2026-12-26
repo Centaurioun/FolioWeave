@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { constants as fsConstants, openSync, closeSync, readFileSync, fstatSync } from 'node:fs';
+import { constants as fsConstants, openSync, closeSync, readFileSync, lstatSync, fstatSync, readdirSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, rename, unlink, type FileHandle } from 'node:fs/promises';
 import {
   DesignProfile,
@@ -65,11 +65,26 @@ const SOURCE_FILE_ID = /^file-[a-f0-9]{8}$/;
 const MAX_WORKSPACE_MANIFEST_BYTES = 64 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 64 * 1024;
 const DEFAULT_MAX_BLOB_CACHE_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_WORKSPACE_STORED_FILES = 256;
+const DEFAULT_MAX_WORKSPACE_STORED_BYTES = 256 * 1024 * 1024;
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
 
 export type ProjectRepositoryAccessMode = 'read-write' | 'read-only';
 
+export interface ProjectRepositoryOptions {
+  maxBlobCacheBytes?: number;
+  accessMode?: ProjectRepositoryAccessMode;
+}
+
+export interface ProjectRepositoryLimits extends ProjectRepositoryOptions {
+  maxStoredFiles?: number;
+  maxStoredBytes?: number;
+  maxManifestBytes?: number;
+}
+
 export class WorkspaceNotInitializedError extends Error {
-  readonly code = 'WORKSPACE_NOT_INITIALIZED';
+  readonly code = 'WORKSPACE_NOT_INITIALIZED' as const;
 
   constructor(message: string) {
     super(message);
@@ -77,11 +92,72 @@ export class WorkspaceNotInitializedError extends Error {
   }
 }
 
-export interface ProjectRepositoryOptions {
-  maxBlobCacheBytes?: number;
-  accessMode?: ProjectRepositoryAccessMode;
+export type ProjectRepositoryFaultStage =
+  | 'manifest-write'
+  | 'manifest-rename'
+  | 'manifest-directory-fsync'
+  | 'blob-cleanup';
+
+export type SourceStorageAccountingUnreliableReason =
+  | 'REPOSITORY_NOT_INITIALIZED'
+  | 'PERSISTENCE_STATE_UNCERTAIN'
+  | 'SOURCE_STORAGE_DIRECTORY_UNREADABLE'
+  | 'SOURCE_STORAGE_ENTRY_STAT_FAILED'
+  | 'UNEXPECTED_SYMLINK_IN_SOURCE_STORAGE'
+  | 'UNEXPECTED_NON_REGULAR_ENTRY_IN_SOURCE_STORAGE'
+  | 'UNEXPECTED_NON_BLOB_ENTRY_IN_SOURCE_STORAGE'
+  | 'HARD_LINKED_SOURCE_BLOB_DETECTED'
+  | 'DUPLICATE_INODE_SOURCE_BLOB_DETECTED'
+  | 'INVALID_SOURCE_BLOB_SIZE_METADATA'
+  | 'ACTIVE_BLOB_METADATA_INCONSISTENCY'
+  | 'ACTIVE_BLOB_MISSING_ON_DISK'
+  | 'RETAINED_LEGACY_BLOB_SIZE_MISMATCH'
+  | 'MANIFEST_ACTIVE_BLOB_STATE_MISMATCH'
+  | 'STORAGE_ACCOUNTING_OVERFLOW';
+
+export interface SourceStorageAccountingSnapshot {
+  /** Regular .blob bytes belonging to active, accessible manifest records. */
+  activeBytes: number;
+  /** Regular .blob bytes belonging to manifest-linked rejected/unsupported legacy records. */
+  retainedLegacyBytes: number;
+  /** Regular .blob bytes not linked to any manifest record (orphans, failed cleanup, uncertain durability). */
+  unreferencedBytes: number;
+  /** Sum of all accounted physical regular .blob file lengths contributing to maxStoredBytes admission. */
+  totalAccountedBytes: number;
+  /** Logical count of active accessible stored source files (governs maxStoredFiles). */
+  activeFileCount: number;
+  /** Count of manifest-linked retained legacy .blob files on disk. */
+  retainedLegacyBlobCount: number;
+  /** Count of unreferenced or uncertain-outcome .blob files accounted on disk. */
+  unreferencedBlobCount: number;
+  maxStoredFiles: number;
+  maxStoredBytes: number;
+  reliable: boolean;
+  unreliableReason: SourceStorageAccountingUnreliableReason | null;
+  /**
+   * Supported writer concurrency model: single-process, single-ProjectRepository-instance writer
+   * ownership per projectsRoot. No cross-process writer lock is implemented or claimed; concurrent
+   * calls within the same ProjectRepository instance serialize across the write queue and the
+   * shared initialization promise.
+   */
+  writerConcurrencyModel: 'single-process-single-repository-instance';
 }
 
+/**
+ * Local durable project repository (`projects-v1`).
+ *
+ * Writer concurrency model: single-process, single-`ProjectRepository`-instance writer ownership
+ * per `dataRoot`. Concurrent `ingestBuffer()` calls on the same instance serialize at startup via
+ * `initializationPromise` and execute quota checks, blob writes, manifest persistence, and
+ * incremental byte accounting inside non-yielding synchronous critical sections. Cross-process
+ * concurrent writes to the same `dataRoot` are not coordinated by a filesystem lock and are not
+ * claimed to enforce cross-process storage quotas.
+ *
+ * Read-only consumers (such as the STDIO MCP facade) MUST open the repository with
+ * `{ accessMode: 'read-only' }`, which loads an already-initialized workspace without creating
+ * directories, repairing permissions, seeding sample data, or persisting manifests, and rejects
+ * all write operations with `REPOSITORY_READ_ONLY`.
+ */
 export class ProjectRepository {
   private projects = new Map<string, ProjectRecord>();
   private files = new Map<string, UploadedFileRecord>();
@@ -95,27 +171,57 @@ export class ProjectRepository {
   private issueCompositions = new Map<string, IssueCompositionRecord>();
   private derivedArchetypeCache = new Map<string, { sha256: string; archetypes: LayoutArchetype[] }>();
   private committedWorkspace: PersistedWorkspace | null = null;
+  private activeFileIds = new Set<string>();
+  private committedActiveFileIds = new Set<string>();
+  private activeBlobBytes = 0;
+  private committedActiveBlobBytes = 0;
+  private retainedLegacyBlobBytes = 0;
+  private retainedLegacyBlobCount = 0;
+  private unreferencedBlobBytes = 0;
+  private unreferencedBlobCount = 0;
+  private accountingReliable = false;
+  private accountingUnreliableReason: SourceStorageAccountingUnreliableReason | null = null;
   private persistenceUncertain = false;
   private initialized = false;
   private initializing = false;
   private initializationPromise: Promise<void> | null = null;
   private writeQueue: Promise<void> = Promise.resolve();
   private dataRoot: string;
+  private readonly maxStoredFiles: number;
+  private readonly maxStoredBytes: number;
+  private readonly maxManifestBytes: number;
   private readonly accessModeValue: ProjectRepositoryAccessMode;
 
   constructor(
     dataRoot = path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1'),
-    private readonly fault?: (stage: 'manifest-write' | 'manifest-rename' | 'manifest-directory-fsync') => void | Promise<void>,
-    options: ProjectRepositoryOptions = {},
+    private readonly fault?: (stage: ProjectRepositoryFaultStage) => void | Promise<void>,
+    limits: ProjectRepositoryLimits = {},
   ) {
     if (!path.isAbsolute(dataRoot)) throw new Error('Project data root must be absolute');
     this.dataRoot = path.resolve(dataRoot);
-    const configuredLimit = options.maxBlobCacheBytes ?? DEFAULT_MAX_BLOB_CACHE_BYTES;
+    const configuredLimit = limits.maxBlobCacheBytes ?? DEFAULT_MAX_BLOB_CACHE_BYTES;
     if (!Number.isFinite(configuredLimit) || configuredLimit < 0) {
       throw new Error('Blob cache byte limit must be a non-negative finite number');
     }
     this.maxBlobCacheBytes = Math.floor(configuredLimit);
-    this.accessModeValue = options.accessMode ?? 'read-write';
+    this.maxStoredFiles = limits.maxStoredFiles ?? DEFAULT_MAX_WORKSPACE_STORED_FILES;
+    this.maxStoredBytes = limits.maxStoredBytes ?? DEFAULT_MAX_WORKSPACE_STORED_BYTES;
+    if (
+      limits.maxManifestBytes !== undefined &&
+      (!Number.isSafeInteger(limits.maxManifestBytes) ||
+        limits.maxManifestBytes <= 0 ||
+        limits.maxManifestBytes > MAX_WORKSPACE_MANIFEST_BYTES)
+    ) {
+      throw new Error(
+        `Invalid maxManifestBytes limit: must be a positive integer <= ${MAX_WORKSPACE_MANIFEST_BYTES}`,
+      );
+    }
+    this.maxManifestBytes = limits.maxManifestBytes ?? MAX_WORKSPACE_MANIFEST_BYTES;
+    this.accessModeValue = limits.accessMode ?? 'read-write';
+  }
+
+  get isInitialized(): boolean {
+    return this.initialized;
   }
 
   getBlobCacheStats(): { entryCount: number; totalBytes: number; maxBytes: number } {
@@ -132,10 +238,6 @@ export class ProjectRepository {
 
   get isReadOnly(): boolean {
     return this.accessModeValue === 'read-only';
-  }
-
-  get isInitialized(): boolean {
-    return this.initialized;
   }
 
   configureDataRoot(root: string): void {
@@ -182,7 +284,7 @@ export class ProjectRepository {
       if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1 || (manifestStat.mode & 0o077) !== 0) {
         throw new Error('Unsafe persisted project manifest');
       }
-      if (manifestStat.size > MAX_WORKSPACE_MANIFEST_BYTES) throw new Error('Persisted project manifest exceeds the supported size limit');
+      if (manifestStat.size > this.maxManifestBytes) throw new Error('Persisted project manifest exceeds the supported size limit');
       const manifestHandle = await open(manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
       let manifestBytes: string;
       try { manifestBytes = await manifestHandle.readFile('utf8'); } finally { await manifestHandle.close(); }
@@ -212,8 +314,13 @@ export class ProjectRepository {
         }
         filesById.set(file.fileId, file);
         this.files.set(file.fileId, file);
+        if (file.status === 'rejected' || file.status === 'unsupported') {
+          continue;
+        }
         const blobPath = path.join(blobsDir, `${file.fileId}.blob`);
         await this.verifyBlobOnDisk(blobPath, file, chunk);
+        this.activeFileIds.add(file.fileId);
+        this.activeBlobBytes += file.sizeBytes;
       }
       for (const [id, value] of parsed.idmlReports) {
         const source = filesById.get(id);
@@ -242,6 +349,7 @@ export class ProjectRepository {
         if (id !== value.compositionId || !projectIds.has(value.projectId)) throw new Error('Persisted composition reference is invalid');
         this.issueCompositions.set(id, value);
       }
+      this.reconcileSourceStorageDirectory();
       this.initialized = true;
       this.rememberCommittedWorkspace(parsed);
       return;
@@ -253,13 +361,18 @@ export class ProjectRepository {
         }
         throw error;
       }
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || manifestExists) throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || manifestExists) {
+        this.resetUninitializedState();
+        throw error;
+      }
     }
 
     if (readOnly) {
       this.resetUninitializedState();
       throw new WorkspaceNotInitializedError('WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.');
     }
+
+    this.reconcileSourceStorageDirectory();
 
     const demoProjectId = 'project-demo-mizan';
     const now = new Date().toISOString();
@@ -277,15 +390,15 @@ export class ProjectRepository {
 
     // 1. Seed real parsed synthetic IDML #1 (two-stories-with-orphan)
     const idmlBuf1 = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
-    await this.ingestBuffer(demoProjectId, 'sayi48_forma02_yetim_oykulu.idml', idmlBuf1, true);
+    await this.ingestBufferInternal(demoProjectId, 'sayi48_forma02_yetim_oykulu.idml', idmlBuf1, true);
 
     // 2. Seed real parsed synthetic IDML #2 (threaded-story)
     const idmlBuf2 = await buildSyntheticIdmlBuffer('threaded-story');
-    await this.ingestBuffer(demoProjectId, 'sayi47_forma03_zincirli_akis.idml', idmlBuf2, true);
+    await this.ingestBufferInternal(demoProjectId, 'sayi47_forma03_zincirli_akis.idml', idmlBuf2, true);
 
     // 3. Seed real parsed synthetic DOCX #1 (simple-article)
     const docxBuf1 = await buildSyntheticDocxBuffer('simple-article');
-    const resDocx1 = await this.ingestBuffer(
+    const resDocx1 = await this.ingestBufferInternal(
       demoProjectId,
        'makale01_anadolu_brutalizm.docx',
       docxBuf1,
@@ -294,7 +407,7 @@ export class ProjectRepository {
 
     // 4. Seed real parsed synthetic DOCX #2 (complex-article)
     const docxBuf2 = await buildSyntheticDocxBuffer('complex-article');
-    const resDocx2 = await this.ingestBuffer(
+    const resDocx2 = await this.ingestBufferInternal(
       demoProjectId,
       'makale02_kursun_hurufat_soylesi.docx',
       docxBuf2,
@@ -303,7 +416,7 @@ export class ProjectRepository {
 
     // 5. Seed real sample source proof PDF
     const pdfBuf = buildSampleSourceProofPdfBuffer();
-    await this.ingestBuffer(demoProjectId, 'sayi48_s24_25_kaynak_prova.pdf', pdfBuf, true);
+    await this.ingestBufferInternal(demoProjectId, 'sayi48_s24_25_kaynak_prova.pdf', pdfBuf, true);
 
     // 6. Seed initial sample Issue Plan
     const archetypes = getSampleArchetypes();
@@ -392,11 +505,23 @@ export class ProjectRepository {
     this.issueCompositions.clear();
     this.derivedArchetypeCache.clear();
     this.committedWorkspace = null;
+    this.activeFileIds.clear();
+    this.committedActiveFileIds.clear();
+    this.activeBlobBytes = 0;
+    this.committedActiveBlobBytes = 0;
+    this.retainedLegacyBlobBytes = 0;
+    this.retainedLegacyBlobCount = 0;
+    this.unreferencedBlobBytes = 0;
+    this.unreferencedBlobCount = 0;
+    this.accountingReliable = false;
+    this.accountingUnreliableReason = null;
     this.initialized = false;
   }
 
   private assertWritable(): void {
-    if (this.isReadOnly) throw new Error('REPOSITORY_READ_ONLY');
+    if (this.isReadOnly) {
+      throw new Error('REPOSITORY_READ_ONLY: Bu depo salt okunur kipte açıldı; yazma işlemleri engellendi.');
+    }
   }
 
   listProjects(): ProjectRecord[] {
@@ -592,6 +717,46 @@ export class ProjectRepository {
     };
   }
 
+  /**
+   * Returns a path-free aggregate view of physical regular `.blob` byte accounting and logical
+   * active file count for this repository instance.
+   */
+  getSourceStorageAccounting(): SourceStorageAccountingSnapshot {
+    const totalAccountedBytes = this.activeBlobBytes + this.retainedLegacyBlobBytes + this.unreferencedBlobBytes;
+    const reliable = this.initialized && this.accountingReliable && !this.persistenceUncertain;
+    const unreliableReason: SourceStorageAccountingUnreliableReason | null = !this.initialized
+      ? 'REPOSITORY_NOT_INITIALIZED'
+      : this.persistenceUncertain
+        ? 'PERSISTENCE_STATE_UNCERTAIN'
+        : this.accountingUnreliableReason;
+    return {
+      activeBytes: this.activeBlobBytes,
+      retainedLegacyBytes: this.retainedLegacyBlobBytes,
+      unreferencedBytes: this.unreferencedBlobBytes,
+      totalAccountedBytes,
+      activeFileCount: this.activeFileIds.size,
+      retainedLegacyBlobCount: this.retainedLegacyBlobCount,
+      unreferencedBlobCount: this.unreferencedBlobCount,
+      maxStoredFiles: this.maxStoredFiles,
+      maxStoredBytes: this.maxStoredBytes,
+      reliable,
+      unreliableReason,
+      writerConcurrencyModel: 'single-process-single-repository-instance',
+    };
+  }
+
+  /**
+   * Non-destructively reconciles `source-bytes/` regular `.blob` file lengths against the
+   * repository's manifest and active in-memory buffers without modifying historical files.
+   */
+  reconcileSourceStorageAccounting(): SourceStorageAccountingSnapshot {
+    if (!this.initialized) {
+      return this.getSourceStorageAccounting();
+    }
+    this.reconcileSourceStorageDirectory();
+    return this.getSourceStorageAccounting();
+  }
+
   async ingestBuffer(
     projectId: string,
     originalName: string,
@@ -603,7 +768,21 @@ export class ProjectRepository {
     article?: StructuredArticle;
   }> {
     this.assertWritable();
-    if (!this.initialized && !this.initializing) await this.ensureInitialized();
+    if (!this.initialized) await this.ensureInitialized();
+    return this.ingestBufferInternal(projectId, originalName, buffer, isSampleData);
+  }
+
+  private async ingestBufferInternal(
+    projectId: string,
+    originalName: string,
+    buffer: Buffer,
+    isSampleData: boolean
+  ): Promise<{
+    file: UploadedFileRecord;
+    idmlReport?: IdmlInspectionReport;
+    article?: StructuredArticle;
+  }> {
+    this.assertWritable();
     if (!this.projects.has(projectId)) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
     }
@@ -615,13 +794,12 @@ export class ProjectRepository {
         `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg, .indd.`
       );
     }
-    if (lower.endsWith('.pdf') && buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
-      throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
-    }
+    this.validateHeaderMagic(lower, buffer);
 
     const fileId = `file-${crypto.randomUUID().slice(0, 8)}`;
     const uploadedAt = new Date().toISOString();
-    const { sha256, sizeBytes } = await this.writeImmutableBlobFromBuffer(fileId, buffer);
+    const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+    const sizeBytes = buffer.byteLength;
 
     return this.finalizeIngestedSource({
       projectId,
@@ -634,7 +812,55 @@ export class ProjectRepository {
       uploadedAt,
       isSampleData,
       loadParserBuffer: async () => buffer,
+      writeAcceptedBlob: () => this.persistAcceptedBlobFromBuffer(fileId, buffer),
     });
+  }
+
+  private validateHeaderMagic(lower: string, header: Buffer): void {
+    if (lower.endsWith('.pdf') && (header.length < 5 || header.subarray(0, 5).toString('ascii') !== '%PDF-')) {
+      throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
+    }
+    if (lower.endsWith('.png') && (header.length < PNG_MAGIC.length || !header.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC))) {
+      throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .png olmasına rağmen geçerli PNG imzası taşımıyor.');
+    }
+    if ((lower.endsWith('.jpg') || lower.endsWith('.jpeg')) && (header.length < JPEG_MAGIC.length || !header.subarray(0, JPEG_MAGIC.length).equals(JPEG_MAGIC))) {
+      throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .jpg/.jpeg olmasına rağmen geçerli JPEG imzası taşımıyor.');
+    }
+  }
+
+  private async readPrivateUploadFileBuffer(sourceFilePath: string): Promise<Buffer> {
+    const handle = await open(sourceFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    try {
+      const st = await handle.stat();
+      if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
+        throw new Error('Unsafe temporary upload source file');
+      }
+      return await handle.readFile();
+    } finally {
+      await handle.close();
+    }
+  }
+
+  private async hashPrivateUploadFile(sourceFilePath: string): Promise<{ sha256: string; sizeBytes: number }> {
+    const handle = await open(sourceFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    try {
+      const st = await handle.stat();
+      if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
+        throw new Error('Unsafe temporary upload source file');
+      }
+      const hash = crypto.createHash('sha256');
+      const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+      let sizeBytes = 0;
+      while (true) {
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+        if (bytesRead === 0) break;
+        hash.update(chunk.subarray(0, bytesRead));
+        sizeBytes += bytesRead;
+      }
+      return { sha256: hash.digest('hex'), sizeBytes };
+    } finally {
+      await handle.close();
+    }
   }
 
   async ingestFile(
@@ -661,26 +887,62 @@ export class ProjectRepository {
       );
     }
 
-    if (lower.endsWith('.pdf')) {
-      const header = Buffer.alloc(5);
-      const probeHandle = await open(sourceFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-      try {
-        const st = await probeHandle.stat();
-        if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
-          throw new Error('Unsafe temporary upload source file');
-        }
-        const { bytesRead } = await probeHandle.read(header, 0, 5, 0);
-        if (bytesRead < 5 || header.toString('ascii') !== '%PDF-') {
-          throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
-        }
-      } finally {
-        await probeHandle.close();
+    let sizeBytes = 0;
+    const probeHandle = await open(sourceFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    try {
+      const st = await probeHandle.stat();
+      if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
+        throw new Error('Unsafe temporary upload source file');
       }
+      sizeBytes = st.size;
+      if (lower.endsWith('.pdf') || lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+        const header = Buffer.alloc(8);
+        const { bytesRead } = await probeHandle.read(header, 0, header.length, 0);
+        this.validateHeaderMagic(lower, header.subarray(0, bytesRead));
+      }
+    } finally {
+      await probeHandle.close();
     }
 
     const fileId = `file-${crypto.randomUUID().slice(0, 8)}`;
     const uploadedAt = new Date().toISOString();
-    const { sha256, sizeBytes } = await this.writeImmutableBlobFromFile(fileId, sourceFilePath);
+
+    if (lower.endsWith('.indd') || lower.endsWith('.indt')) {
+      const hashed = await this.hashPrivateUploadFile(sourceFilePath);
+      return this.finalizeIngestedSource({
+        projectId,
+        fileId,
+        originalName,
+        sanitizedName,
+        lower,
+        sha256: hashed.sha256,
+        sizeBytes: hashed.sizeBytes,
+        uploadedAt,
+        isSampleData,
+        loadParserBuffer: async () => Buffer.alloc(0),
+        writeAcceptedBlob: async () => {
+          throw new Error('Unsupported binary files must not persist source blobs');
+        },
+      });
+    }
+
+    if (lower.endsWith('.idml') || lower.endsWith('.zip') || lower.endsWith('.docx')) {
+      const buffer = await this.readPrivateUploadFileBuffer(sourceFilePath);
+      const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+      return this.finalizeIngestedSource({
+        projectId,
+        fileId,
+        originalName,
+        sanitizedName,
+        lower,
+        sha256,
+        sizeBytes: buffer.byteLength,
+        uploadedAt,
+        isSampleData,
+        loadParserBuffer: async () => buffer,
+        writeAcceptedBlob: () => this.persistAcceptedBlobFromBuffer(fileId, buffer),
+      });
+    }
 
     return this.finalizeIngestedSource({
       projectId,
@@ -688,11 +950,12 @@ export class ProjectRepository {
       originalName,
       sanitizedName,
       lower,
-      sha256,
+      sha256: '',
       sizeBytes,
       uploadedAt,
       isSampleData,
-      loadParserBuffer: async () => this.readVerifiedBlobAsync(fileId, sizeBytes, sha256),
+      loadParserBuffer: async () => this.readPrivateUploadFileBuffer(sourceFilePath),
+      writeAcceptedBlob: () => this.persistAcceptedBlobFromFile(fileId, sourceFilePath, sizeBytes),
     });
   }
 
@@ -707,6 +970,7 @@ export class ProjectRepository {
     uploadedAt: string;
     isSampleData: boolean;
     loadParserBuffer: () => Promise<Buffer>;
+    writeAcceptedBlob: () => Promise<{ blobPath: string; byteLength: number; sha256: string }>;
   }): Promise<{
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
@@ -724,7 +988,24 @@ export class ProjectRepository {
       });
     };
 
-    // Reject native binary .indd / .indt with honest message (Rule 6)
+    const commitAcceptedWithBlob = async <T>(
+      onBlobWritten: (written: { sha256: string; byteLength: number }) => T,
+    ): Promise<T> => {
+      const run = async (): Promise<T> => {
+        const written = await input.writeAcceptedBlob();
+        const result = onBlobWritten(written);
+        if (this.initialized) {
+          await this.persistWithBlobCleanup(written.blobPath, written.byteLength);
+        }
+        return result;
+      };
+      if (!this.initialized) {
+        return run();
+      }
+      return this.serializeWrite(run);
+    };
+
+    // Reject native binary .indd / .indt with honest message (Rule 6) without storing unused binary blobs.
     if (lower.endsWith('.indd') || lower.endsWith('.indt')) {
       const record: UploadedFileRecord = {
         fileId,
@@ -749,22 +1030,46 @@ export class ProjectRepository {
     }
 
     if (lower.endsWith('.idml') || lower.endsWith('.zip')) {
+      let report: IdmlInspectionReport;
       try {
         const buffer = await input.loadParserBuffer();
-        const report = await inspectIdmlBuffer(buffer, {
+        report = await inspectIdmlBuffer(buffer, {
           fileId,
           fileName: sanitizedName,
           isSampleData,
         });
+      } catch (err) {
         const record: UploadedFileRecord = {
           fileId,
           projectId,
           originalName,
           sanitizedName,
           kind: 'idml',
-          mimeType: 'application/vnd.adobe.indesign-idml-package',
+          mimeType: 'application/octet-stream',
           sizeBytes,
           sha256,
+          uploadedAt,
+          status: 'rejected',
+          proofKind: 'none',
+          statusMessage: (err as Error).message,
+          isSampleData,
+        };
+        await commitMetadata(() => {
+          this.files.set(fileId, record);
+        });
+        throw err;
+      }
+
+      const record = await commitAcceptedWithBlob((written) => {
+        const nextRecord: UploadedFileRecord = {
+          fileId,
+          projectId,
+          originalName,
+          sanitizedName,
+          kind: 'idml',
+          mimeType: 'application/vnd.adobe.indesign-idml-package',
+          sizeBytes: written.byteLength,
+          sha256: written.sha256,
           uploadedAt,
           status: report.status,
           proofKind: 'approximate-idml-preview',
@@ -774,18 +1079,31 @@ export class ProjectRepository {
               : 'IDML yapısal olarak eksiksiz ayrıştırıldı.',
           isSampleData,
         };
-        await commitMetadata(() => {
-          this.files.set(fileId, record);
-          this.idmlReports.set(fileId, report);
+        this.files.set(fileId, nextRecord);
+        this.idmlReports.set(fileId, report);
+        return nextRecord;
+      });
+      return { file: record, idmlReport: report };
+    }
+
+    if (lower.endsWith('.docx')) {
+      const articleId = `art-${crypto.randomUUID().slice(0, 8)}`;
+      let article: StructuredArticle;
+      try {
+        const buffer = await input.loadParserBuffer();
+        article = await parseDocxBuffer(buffer, {
+          articleId,
+          sourceFileId: fileId,
+          fileName: sanitizedName,
+          isSampleData,
         });
-        return { file: record, idmlReport: report };
       } catch (err) {
         const record: UploadedFileRecord = {
           fileId,
           projectId,
           originalName,
           sanitizedName,
-          kind: 'idml',
+          kind: 'docx',
           mimeType: 'application/octet-stream',
           sizeBytes,
           sha256,
@@ -800,19 +1118,9 @@ export class ProjectRepository {
         });
         throw err;
       }
-    }
 
-    if (lower.endsWith('.docx')) {
-      try {
-        const buffer = await input.loadParserBuffer();
-        const articleId = `art-${crypto.randomUUID().slice(0, 8)}`;
-        const article = await parseDocxBuffer(buffer, {
-          articleId,
-          sourceFileId: fileId,
-          fileName: sanitizedName,
-          isSampleData,
-        });
-        const record: UploadedFileRecord = {
+      const record = await commitAcceptedWithBlob((written) => {
+        const nextRecord: UploadedFileRecord = {
           fileId,
           projectId,
           originalName,
@@ -820,8 +1128,8 @@ export class ProjectRepository {
           kind: 'docx',
           mimeType:
             'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-          sizeBytes,
-          sha256,
+          sizeBytes: written.byteLength,
+          sha256: written.sha256,
           uploadedAt,
           status:
             article.lossAccounting.unsupportedBlocks > 0
@@ -831,75 +1139,56 @@ export class ProjectRepository {
           statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
           isSampleData,
         };
-        await commitMetadata(() => {
-          this.files.set(fileId, record);
-          this.articles.set(articleId, article);
-        });
-        return { file: record, article };
-      } catch (err) {
-        const record: UploadedFileRecord = {
+        this.files.set(fileId, nextRecord);
+        this.articles.set(articleId, article);
+        return nextRecord;
+      });
+      return { file: record, article };
+    }
+
+    if (lower.endsWith('.pdf')) {
+      const record = await commitAcceptedWithBlob((written) => {
+        const nextRecord: UploadedFileRecord = {
           fileId,
           projectId,
           originalName,
           sanitizedName,
-          kind: 'docx',
-          mimeType: 'application/octet-stream',
-          sizeBytes,
-          sha256,
+          kind: 'pdf',
+          mimeType: 'application/pdf',
+          sizeBytes: written.byteLength,
+          sha256: written.sha256,
           uploadedAt,
-          status: 'rejected',
-          proofKind: 'none',
-          statusMessage: (err as Error).message,
+          status: 'parsed',
+          proofKind: 'source-proof-pdf',
+          statusMessage: 'Kullanıcı tarafından sağlanan kaynak PDF provası (Source Proof).',
           isSampleData,
         };
-        await commitMetadata(() => {
-          this.files.set(fileId, record);
-        });
-        throw err;
-      }
-    }
-
-    if (lower.endsWith('.pdf')) {
-      const record: UploadedFileRecord = {
-        fileId,
-        projectId,
-        originalName,
-        sanitizedName,
-        kind: 'pdf',
-        mimeType: 'application/pdf',
-        sizeBytes,
-        sha256,
-        uploadedAt,
-        status: 'parsed',
-        proofKind: 'source-proof-pdf',
-        statusMessage: 'Kullanıcı tarafından sağlanan kaynak PDF provası (Source Proof).',
-        isSampleData,
-      };
-      await commitMetadata(() => {
-        this.files.set(fileId, record);
+        this.files.set(fileId, nextRecord);
+        return nextRecord;
       });
       return { file: record };
     }
 
     if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
       const mimeType = lower.endsWith('.png') ? 'image/png' : 'image/jpeg';
-      const record: UploadedFileRecord = {
-        fileId,
-        projectId,
-        originalName,
-        sanitizedName,
-        kind: 'image',
-        mimeType,
-        sizeBytes,
-        sha256,
-        uploadedAt,
-        status: 'parsed',
-        proofKind: 'none',
-        statusMessage: 'Görsel varlığı kaynak bütünlüğü korunarak kaydedildi.',
-        isSampleData,
-      };
-      await commitMetadata(() => {
-        this.files.set(fileId, record);
+      const record = await commitAcceptedWithBlob((written) => {
+        const nextRecord: UploadedFileRecord = {
+          fileId,
+          projectId,
+          originalName,
+          sanitizedName,
+          kind: 'image',
+          mimeType,
+          sizeBytes: written.byteLength,
+          sha256: written.sha256,
+          uploadedAt,
+          status: 'parsed',
+          proofKind: 'none',
+          statusMessage: 'Görsel varlığı kaynak bütünlüğü korunarak kaydedildi.',
+          isSampleData,
+        };
+        this.files.set(fileId, nextRecord);
+        return nextRecord;
       });
       return { file: record };
     }
@@ -915,19 +1204,17 @@ export class ProjectRepository {
 
   getFileBuffer(fileId: string): Buffer | undefined {
     const file = this.files.get(fileId);
-    if (!file || !SOURCE_FILE_ID.test(fileId)) return undefined;
+    if (!file || !SOURCE_FILE_ID.test(fileId) || !this.activeFileIds.has(fileId)) return undefined;
     const cached = this.getCachedBlob(fileId);
-    if (cached) return Buffer.from(cached);
+    if (cached) return cached;
     const bytes = this.readVerifiedBlobSync(fileId, file.sizeBytes, file.sha256);
-    if (this.setCachedBlob(fileId, bytes)) {
-      return Buffer.from(bytes);
-    }
+    this.setCachedBlob(fileId, bytes);
     return bytes;
   }
 
   async readFileBuffer(fileId: string): Promise<Buffer | undefined> {
     const file = this.files.get(fileId);
-    if (!file || !SOURCE_FILE_ID.test(fileId)) return undefined;
+    if (!file || !SOURCE_FILE_ID.test(fileId) || !this.activeFileIds.has(fileId)) return undefined;
     const cached = this.getCachedBlob(fileId);
     if (cached) return Buffer.from(cached);
     const bytes = await this.readVerifiedBlobAsync(fileId, file.sizeBytes, file.sha256);
@@ -1117,59 +1404,6 @@ export class ProjectRepository {
     }
   }
 
-  private async writeImmutableBlobFromBuffer(fileId: string, buffer: Buffer): Promise<{ sha256: string; sizeBytes: number }> {
-    const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
-    const hash = crypto.createHash('sha256');
-    const handle = await open(blobPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
-    try {
-      for (let offset = 0; offset < buffer.byteLength; offset += STREAM_CHUNK_BYTES) {
-        const slice = buffer.subarray(offset, Math.min(offset + STREAM_CHUNK_BYTES, buffer.byteLength));
-        hash.update(slice);
-        await this.writeAllToHandle(handle, slice);
-      }
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await this.syncDirectory(path.dirname(blobPath));
-    return { sha256: hash.digest('hex'), sizeBytes: buffer.byteLength };
-  }
-
-  private async writeImmutableBlobFromFile(fileId: string, sourceFilePath: string): Promise<{ sha256: string; sizeBytes: number }> {
-    const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
-    const srcHandle = await open(sourceFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-    try {
-      const srcStat = await srcHandle.stat();
-      if (!srcStat.isFile() || srcStat.nlink !== 1 || (srcStat.mode & 0o077) !== 0) {
-        throw new Error('Unsafe temporary upload source file');
-      }
-      const hash = crypto.createHash('sha256');
-      let sizeBytes = 0;
-      const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
-      const outHandle = await open(blobPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
-      try {
-        while (true) {
-          const { bytesRead } = await srcHandle.read(chunk, 0, chunk.length, null);
-          if (bytesRead === 0) break;
-          const slice = chunk.subarray(0, bytesRead);
-          hash.update(slice);
-          await this.writeAllToHandle(outHandle, slice);
-          sizeBytes += bytesRead;
-        }
-        await outHandle.sync();
-      } catch (error) {
-        try { await unlink(blobPath); } catch { /* best effort cleanup */ }
-        throw error;
-      } finally {
-        await outHandle.close();
-      }
-      await this.syncDirectory(path.dirname(blobPath));
-      return { sha256: hash.digest('hex'), sizeBytes };
-    } finally {
-      await srcHandle.close();
-    }
-  }
-
   private readVerifiedBlobSync(fileId: string, expectedSizeBytes: number, expectedSha256: string): Buffer {
     const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
     const blobFd = openSync(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
@@ -1238,15 +1472,6 @@ export class ProjectRepository {
     return true;
   }
 
-  private pruneBlobCache(): void {
-    for (const [fileId, bytes] of this.blobCache.entries()) {
-      if (!this.files.has(fileId)) {
-        this.blobCache.delete(fileId);
-        this.blobCacheBytes -= bytes.byteLength;
-      }
-    }
-  }
-
   private async persist(): Promise<void> {
     this.assertWritable();
     if (!this.initialized) return;
@@ -1264,6 +1489,13 @@ export class ProjectRepository {
       designProfiles: [...this.designProfiles.entries()],
       issueCompositions: [...this.issueCompositions.entries()],
     };
+    const serializedManifest = Buffer.from(JSON.stringify(workspace), 'utf8');
+    if (serializedManifest.byteLength > this.maxManifestBytes) {
+      this.restoreCommittedWorkspace();
+      throw new Error(
+        `CALISMA_ALANI_MANIFEST_LIMITI_ASILDI: Çalışma alanı manifest boyutu (${serializedManifest.byteLength} bayt) desteklenen sınırı (${this.maxManifestBytes} bayt) aşıyor.`,
+      );
+    }
     const target = path.join(this.dataRoot, 'workspace-v1.json');
     const temporary = path.join(this.dataRoot, `.workspace-${crypto.randomUUID()}.tmp`);
     let renamed = false;
@@ -1271,7 +1503,7 @@ export class ProjectRepository {
       await this.fault?.('manifest-write');
       const handle = await open(temporary, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
       try {
-        await handle.writeFile(JSON.stringify(workspace), 'utf8');
+        await handle.writeFile(serializedManifest);
         await handle.sync();
       } finally {
         await handle.close();
@@ -1297,8 +1529,284 @@ export class ProjectRepository {
     }
   }
 
+  private reconcileSourceStorageDirectory(): void {
+    const blobsDir = path.join(this.dataRoot, 'source-bytes');
+    let entries: string[];
+    try {
+      entries = readdirSync(blobsDir);
+    } catch {
+      this.accountingReliable = false;
+      this.accountingUnreliableReason = 'SOURCE_STORAGE_DIRECTORY_UNREADABLE';
+      return;
+    }
+
+    let activeBytes = 0;
+    let retainedLegacyBytes = 0;
+    let retainedLegacyBlobCount = 0;
+    let unreferencedBytes = 0;
+    let unreferencedBlobCount = 0;
+    let unreliableReason: SourceStorageAccountingUnreliableReason | null = null;
+    const recordUnreliable = (reason: SourceStorageAccountingUnreliableReason) => {
+      if (unreliableReason === null) unreliableReason = reason;
+    };
+
+    const seenActiveIds = new Set<string>();
+    const seenInodes = new Set<string>();
+
+    for (const entryName of entries) {
+      const entryPath = path.join(blobsDir, entryName);
+      let st;
+      try {
+        st = lstatSync(entryPath);
+      } catch {
+        recordUnreliable('SOURCE_STORAGE_ENTRY_STAT_FAILED');
+        continue;
+      }
+
+      if (st.isSymbolicLink()) {
+        recordUnreliable('UNEXPECTED_SYMLINK_IN_SOURCE_STORAGE');
+        continue;
+      }
+      if (!st.isFile()) {
+        recordUnreliable('UNEXPECTED_NON_REGULAR_ENTRY_IN_SOURCE_STORAGE');
+        continue;
+      }
+      if (!entryName.endsWith('.blob')) {
+        recordUnreliable('UNEXPECTED_NON_BLOB_ENTRY_IN_SOURCE_STORAGE');
+        continue;
+      }
+      if (st.nlink !== 1) {
+        recordUnreliable('HARD_LINKED_SOURCE_BLOB_DETECTED');
+        continue;
+      }
+      if (!Number.isSafeInteger(st.size) || st.size < 0) {
+        recordUnreliable('INVALID_SOURCE_BLOB_SIZE_METADATA');
+        continue;
+      }
+      if (st.ino !== 0) {
+        const inodeKey = `${st.dev}:${st.ino}`;
+        if (seenInodes.has(inodeKey)) {
+          recordUnreliable('DUPLICATE_INODE_SOURCE_BLOB_DETECTED');
+          continue;
+        }
+        seenInodes.add(inodeKey);
+      }
+
+      const stem = entryName.slice(0, -'.blob'.length);
+      if (this.activeFileIds.has(stem)) {
+        const manifestRecord = this.files.get(stem);
+        if (!manifestRecord || st.size !== manifestRecord.sizeBytes) {
+          recordUnreliable('ACTIVE_BLOB_METADATA_INCONSISTENCY');
+        }
+        activeBytes += st.size;
+        seenActiveIds.add(stem);
+        continue;
+      }
+
+      const manifestRecord = this.files.get(stem);
+      if (manifestRecord !== undefined) {
+        if (manifestRecord.status === 'rejected' || manifestRecord.status === 'unsupported') {
+          retainedLegacyBytes += st.size;
+          retainedLegacyBlobCount += 1;
+          if (st.size !== manifestRecord.sizeBytes) {
+            recordUnreliable('RETAINED_LEGACY_BLOB_SIZE_MISMATCH');
+          }
+        } else {
+          unreferencedBytes += st.size;
+          unreferencedBlobCount += 1;
+          recordUnreliable('MANIFEST_ACTIVE_BLOB_STATE_MISMATCH');
+        }
+        continue;
+      }
+
+      unreferencedBytes += st.size;
+      unreferencedBlobCount += 1;
+    }
+
+    if (seenActiveIds.size !== this.activeFileIds.size) {
+      recordUnreliable('ACTIVE_BLOB_MISSING_ON_DISK');
+    }
+
+    const total = activeBytes + retainedLegacyBytes + unreferencedBytes;
+    if (!Number.isSafeInteger(activeBytes) || !Number.isSafeInteger(retainedLegacyBytes) ||
+        !Number.isSafeInteger(unreferencedBytes) || !Number.isSafeInteger(total)) {
+      recordUnreliable('STORAGE_ACCOUNTING_OVERFLOW');
+    }
+
+    this.activeBlobBytes = activeBytes;
+    this.retainedLegacyBlobBytes = retainedLegacyBytes;
+    this.retainedLegacyBlobCount = retainedLegacyBlobCount;
+    this.unreferencedBlobBytes = unreferencedBytes;
+    this.unreferencedBlobCount = unreferencedBlobCount;
+    this.accountingReliable = unreliableReason === null;
+    this.accountingUnreliableReason = unreliableReason;
+  }
+
+  private assertWorkspaceQuota(incomingBytes: number): void {
+    if (this.persistenceUncertain) {
+      throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
+    }
+    if (!this.accountingReliable) {
+      throw new Error(
+        `CALISMA_ALANI_DEPOLAMA_MUHASEBESI_GUVENILIR_DEGIL: Kaynak depolama muhasebesi doğrulanamadı (${this.accountingUnreliableReason ?? 'UNKNOWN'}); yeni depolama artıran yazmalar durduruldu.`
+      );
+    }
+    if (this.activeFileIds.size + 1 > this.maxStoredFiles) {
+      throw new Error(
+        `CALISMA_ALANI_DOSYA_LIMITI_ASILDI: Çalışma alanında en fazla ${this.maxStoredFiles} kaynak dosya saklanabilir.`
+      );
+    }
+    const totalAccountedBytes = this.activeBlobBytes + this.retainedLegacyBlobBytes + this.unreferencedBlobBytes;
+    if (
+      !Number.isSafeInteger(totalAccountedBytes) ||
+      !Number.isSafeInteger(incomingBytes) ||
+      incomingBytes < 0 ||
+      totalAccountedBytes > Number.MAX_SAFE_INTEGER - incomingBytes
+    ) {
+      this.accountingReliable = false;
+      this.accountingUnreliableReason = 'STORAGE_ACCOUNTING_OVERFLOW';
+      throw new Error(
+        'CALISMA_ALANI_DEPOLAMA_MUHASEBESI_GUVENILIR_DEGIL: Kaynak depolama muhasebesi doğrulanamadı (STORAGE_ACCOUNTING_OVERFLOW); yeni depolama artıran yazmalar durduruldu.'
+      );
+    }
+    if (totalAccountedBytes + incomingBytes > this.maxStoredBytes) {
+      throw new Error(
+        `CALISMA_ALANI_DEPOLAMA_LIMITI_ASILDI: Çalışma alanı depolama kotası (${this.maxStoredBytes} bayt) aşıldı.`
+      );
+    }
+  }
+
+  private async persistAcceptedBlobFromBuffer(
+    fileId: string,
+    buffer: Buffer,
+  ): Promise<{ blobPath: string; byteLength: number; sha256: string }> {
+    this.assertWorkspaceQuota(buffer.byteLength);
+    const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
+    const hash = crypto.createHash('sha256');
+    let handle: FileHandle | null = null;
+    let fileCreated = false;
+    try {
+      handle = await open(blobPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+      fileCreated = true;
+      for (let offset = 0; offset < buffer.byteLength; offset += STREAM_CHUNK_BYTES) {
+        const slice = buffer.subarray(offset, Math.min(offset + STREAM_CHUNK_BYTES, buffer.byteLength));
+        hash.update(slice);
+        await this.writeAllToHandle(handle, slice);
+      }
+      await handle.sync();
+      await handle.close();
+      handle = null;
+      await this.syncDirectory(path.dirname(blobPath));
+    } catch (error) {
+      if (handle !== null) {
+        try { await handle.close(); } catch { /* ignore close error */ }
+      }
+      if (fileCreated) {
+        await this.cleanupOrRetainUnreferencedBlob(blobPath, buffer.byteLength);
+      }
+      throw error;
+    }
+    this.activeFileIds.add(fileId);
+    this.activeBlobBytes += buffer.byteLength;
+    return { blobPath, byteLength: buffer.byteLength, sha256: hash.digest('hex') };
+  }
+
+  private async persistAcceptedBlobFromFile(
+    fileId: string,
+    sourceFilePath: string,
+    expectedBytes: number,
+  ): Promise<{ blobPath: string; byteLength: number; sha256: string }> {
+    this.assertWorkspaceQuota(expectedBytes);
+    const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
+    const srcHandle = await open(sourceFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    try {
+      const srcStat = await srcHandle.stat();
+      if (!srcStat.isFile() || srcStat.nlink !== 1 || (srcStat.mode & 0o077) !== 0) {
+        throw new Error('Unsafe temporary upload source file');
+      }
+      if (srcStat.size !== expectedBytes) {
+        this.assertWorkspaceQuota(srcStat.size);
+      }
+      const hash = crypto.createHash('sha256');
+      let sizeBytes = 0;
+      const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+      let outHandle: FileHandle | null = null;
+      let fileCreated = false;
+      try {
+        outHandle = await open(blobPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+        fileCreated = true;
+        while (true) {
+          const { bytesRead } = await srcHandle.read(chunk, 0, chunk.length, null);
+          if (bytesRead === 0) break;
+          const slice = chunk.subarray(0, bytesRead);
+          hash.update(slice);
+          await this.writeAllToHandle(outHandle, slice);
+          sizeBytes += bytesRead;
+        }
+        await outHandle.sync();
+        await outHandle.close();
+        outHandle = null;
+        await this.syncDirectory(path.dirname(blobPath));
+      } catch (error) {
+        if (outHandle !== null) {
+          try { await outHandle.close(); } catch { /* ignore close error */ }
+        }
+        if (fileCreated) {
+          await this.cleanupOrRetainUnreferencedBlob(blobPath, Math.max(sizeBytes, srcStat.size));
+        }
+        throw error;
+      }
+      this.activeFileIds.add(fileId);
+      this.activeBlobBytes += sizeBytes;
+      return { blobPath, byteLength: sizeBytes, sha256: hash.digest('hex') };
+    } finally {
+      await srcHandle.close();
+    }
+  }
+
+  private async cleanupOrRetainUnreferencedBlob(blobPath: string, fallbackBytes: number): Promise<void> {
+    try {
+      await this.fault?.('blob-cleanup');
+      await unlink(blobPath);
+      return;
+    } catch (cleanupError) {
+      if ((cleanupError as NodeJS.ErrnoException).code === 'ENOENT') {
+        return;
+      }
+    }
+    let retainedBytes = fallbackBytes;
+    try {
+      const st = await lstat(blobPath);
+      if (st.isFile() && !st.isSymbolicLink() && Number.isSafeInteger(st.size) && st.size >= 0) {
+        retainedBytes = Math.max(st.size, fallbackBytes);
+      }
+    } catch {
+      // Retain conservative fallbackBytes when stat cannot confirm length.
+    }
+    this.unreferencedBlobBytes += retainedBytes;
+    this.unreferencedBlobCount += 1;
+  }
+
+  private async persistWithBlobCleanup(blobPath: string, blobSizeBytes: number): Promise<void> {
+    try {
+      await this.persist();
+    } catch (error) {
+      if (this.persistenceUncertain) {
+        // Post-rename durability is uncertain: preserve the .blob on disk and retain its
+        // physical bytes in accounting since activeBlobBytes was rolled back.
+        this.unreferencedBlobBytes += blobSizeBytes;
+        this.unreferencedBlobCount += 1;
+      } else {
+        await this.cleanupOrRetainUnreferencedBlob(blobPath, blobSizeBytes);
+      }
+      throw error;
+    }
+  }
+
   private rememberCommittedWorkspace(workspace: PersistedWorkspace): void {
     this.committedWorkspace = structuredClone(workspace);
+    this.committedActiveFileIds = new Set(this.activeFileIds);
+    this.committedActiveBlobBytes = this.activeBlobBytes;
   }
 
   private restoreCommittedWorkspace(): void {
@@ -1306,12 +1814,15 @@ export class ProjectRepository {
     const state = this.committedWorkspace;
     this.projects = new Map(state.projects.map((value) => [value.projectId, value]));
     this.files = new Map(state.files.map((value) => [value.fileId, value]));
+    this.activeFileIds = new Set(this.committedActiveFileIds);
+    this.activeBlobBytes = this.committedActiveBlobBytes;
     this.idmlReports = new Map(state.idmlReports);
     this.articles = new Map(state.articles);
     this.issuePlans = new Map(state.issuePlans);
     this.designProfiles = new Map(state.designProfiles);
     this.issueCompositions = new Map(state.issueCompositions ?? []);
-    this.pruneBlobCache();
+    this.blobCache.clear();
+    this.blobCacheBytes = 0;
     this.derivedArchetypeCache.clear();
   }
 }
