@@ -25,10 +25,13 @@ import {
   EditOperation,
   EditOperationSchema,
   IssuePlanArticleItemSchema,
+  IssuePlanTransitionAuditRecord,
   IssueSectionConstraintSchema,
   IssueCompositionRequestSchema,
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
+  ReviewedSectionTransitionSchema,
+  resolveIssueCompositionStyleMapping,
   SAFE_ISSUE_PLAN_ID_PATTERN,
   SafeIssuePlanIdSchema,
   SCHEMA_VERSION,
@@ -99,8 +102,13 @@ import {
 } from './src/server/local-api-token.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
+import {
+  IssuePlanOptimizePreviewError,
+  previewIssuePlanOptimization,
+  type PreviewIssuePlanOptimizationOptions,
+} from './src/server/issue-plan-optimizer-preview.ts';
 import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
-import { composeIdmlStories } from './packages/idml-core/src/composer/index.ts';
+import { composeIdmlStoriesWithSessions } from './packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants, AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE } from './src/server/ai-consent.ts';
 import { StoryFlowReviewService, StoryFlowServiceError } from './src/server/story-flow-service.ts';
@@ -157,6 +165,31 @@ const IssuePlanPatchRequestSchema = z.object({
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
+  reviewedTransition: ReviewedSectionTransitionSchema.optional(),
+}).strict();
+
+const DesignDnaExtractRequestSchema = z.object({
+  eraId: z.string().trim().min(1).max(80).optional(),
+  eraLabel: z.string().trim().min(1).max(120).optional(),
+}).strict();
+
+const DesignDnaReviewRequestSchema = z.object({
+  decision: z.enum(['approved', 'rejected']),
+  actorId: z.string().trim().min(1).max(120),
+  reason: z.string().trim().min(1).max(500),
+  expectedEraId: z.string().trim().min(1).max(80).optional(),
+  expectedStateVersion: z.number().int().positive(),
+}).strict();
+
+const DesignDnaOverrideRequestSchema = z.object({
+  articleId: z.string().trim().min(1).max(120).optional(),
+  targetDesignEraId: z.string().trim().min(1).max(80),
+  selectedDesignEraId: z.string().trim().min(1).max(80),
+  selectedArchetypeId: z.string().trim().min(1).max(160),
+  actorId: z.string().trim().min(1).max(120),
+  reason: z.string().trim().min(1).max(500),
+  overrideKind: z.enum(['re-rank-selection', 'manual-replacement', 'reject-recommendation']).optional(),
+  expectedStateVersion: z.number().int().positive(),
 }).strict();
 
 function acceptsGzip(acceptEncoding: string | undefined): boolean {
@@ -197,6 +230,8 @@ export interface AppServerOptions {
   nativeDiscoveryEndpointOrigin?: string;
   /** Test seam; never configured by production callers. */
   aiSuggestionProvider?: typeof suggestArticleArchetypeWithGemini;
+  /** Test seam; never configured by production callers. */
+  inspectIdmlForPreview?: PreviewIssuePlanOptimizationOptions['inspectIdml'];
 }
 
 function getDefaultDataRoot(): string {
@@ -417,15 +452,19 @@ export async function createAppServer(options: AppServerOptions = {}) {
           entry.orderIndex !== requested.blocks[entryIndex]?.orderIndex || entry.role !== requested.blocks[entryIndex]?.role)) {
           throw new Error(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
         }
-        const paragraphs = ledger.entries.map((entry) => {
-          const mapping = requested.roleStyleMappings.find((item) => item.role === entry.role);
+        const paragraphs = ledger.entries.map((entry, entryIndex) => {
+          const segment = article.segments[entryIndex];
+          const mapping = resolveIssueCompositionStyleMapping(requested.roleStyleMappings, {
+            role: entry.role,
+            styleName: segment?.styleName ?? null,
+          });
           if (!mapping?.paragraphStyleId) throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${entry.role}`);
           return { text: entry.text, paragraphStyleId: mapping.paragraphStyleId, characterStyleId: mapping.characterStyleId };
         });
         return { storyId: requested.targetStoryId, paragraphs };
       });
-      const result = await composeIdmlStories({ source: sourceIdmlBytes, replacements });
-      const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements);
+      const { result, sourceSession, outputSession } = await composeIdmlStoriesWithSessions({ source: sourceIdmlBytes, replacements });
+      const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements, { sourceSession, outputSession });
       return {
         bytes: result.buffer, warnings: result.warnings, overset: result.overset,
         nativeLayoutVerified: result.nativeLayoutVerified, classification: qc.status === 'passed' ? 'structurally-composed' : 'composition-incomplete',
@@ -463,13 +502,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
       : undefined;
   };
   const isBearerNativeCallbackRoute = (req: express.Request): boolean =>
-    (req.path === '/api/native-channel/report' && req.method === 'POST') ||
-    (req.path === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'));
+    (req.path.toLowerCase() === '/api/native-channel/report' && req.method === 'POST') ||
+    (req.path.toLowerCase() === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'));
   const isBrowserNavigableDownloadRoute = (req: express.Request): boolean =>
     req.method === 'GET' && (
-      /^\/api\/files\/[^/]+\/download$/.test(req.path) ||
-      /^\/api\/artifacts\/[^/]+\/download$/.test(req.path) ||
-      /^\/api\/issue-plans\/[^/]+\/export$/.test(req.path)
+      /^\/api\/files\/[^/]+\/download$/i.test(req.path) ||
+      /^\/api\/artifacts\/[^/]+\/download$/i.test(req.path) ||
+      /^\/api\/issue-plans\/[^/]+\/export$/i.test(req.path)
     );
   const isStandardLoopbackApiRequest = (req: express.Request): boolean => {
     const expectedOrigin = resolveExpectedOrigin(req);
@@ -508,7 +547,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.locals.localApiToken = localApiToken;
   app.locals.resolveExpectedOrigin = resolveExpectedOrigin;
   app.use((req, res, next) => {
-    if (req.path !== '/api' && !req.path.startsWith('/api/')) return next();
+    const normalizedPath = req.path.toLowerCase();
+    if (normalizedPath !== '/api' && !normalizedPath.startsWith('/api/')) return next();
     res.setHeader('Cache-Control', 'no-store');
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
@@ -953,6 +993,212 @@ export async function createAppServer(options: AppServerOptions = {}) {
     }
   });
 
+  // Design DNA extraction, review lifecycle, era-drift, and editorial override trace endpoints
+  app.get('/api/projects/:projectId/design-dna', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
+    if (!snap) {
+      return res.status(404).json({ error: 'Proje bulunamadı.' });
+    }
+    const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
+      ? req.query.eraId.trim()
+      : undefined;
+    const designDna = repository.getDesignDnaSummary(req.params.projectId, eraId);
+    return res.json({
+      designProfile: snap.designProfile,
+      designDna,
+    });
+  });
+
+  // Read-only validated constraint-bundle export (preserves #151 contract without mutating state)
+  app.get('/api/projects/:projectId/design-dna/bundle', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
+      ? req.query.eraId.trim()
+      : undefined;
+    try {
+      const bundle = repository.buildProjectDesignDnaBundle(req.params.projectId, eraId);
+      if (!bundle) {
+        return res.status(404).json({
+          error: 'Bu proje için doğrulanabilir Tasarım DNA kısıt paketi bulunamadı.',
+        });
+      }
+      return res.json(bundle);
+    } catch (err) {
+      return res.status(422).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/extract', (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaExtractRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.extractDesignDna(req.params.projectId, parsed.data);
+      return res.json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      const status = message.startsWith('PROJE_BULUNAMADI') ? 404 : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/rules/:ruleId/review', (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaReviewRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.reviewDesignDnaRule(req.params.projectId, req.params.ruleId, parsed.data);
+      return res.json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
+        return res.status(409).json({
+          error: message,
+          currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
+        });
+      }
+      const status =
+        message.startsWith('PROJE_BULUNAMADI') || message.startsWith('DESIGN_DNA_RULE_NOT_FOUND')
+          ? 404
+          : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/archetypes/:archetypeId/review', (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaReviewRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.reviewDesignDnaArchetype(
+        req.params.projectId,
+        req.params.archetypeId,
+        parsed.data
+      );
+      return res.json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
+        return res.status(409).json({
+          error: message,
+          currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
+        });
+      }
+      const status =
+        message.startsWith('PROJE_BULUNAMADI') || message.startsWith('DESIGN_DNA_ARCHETYPE_NOT_FOUND')
+          ? 404
+          : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/overrides', (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaOverrideRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.recordDesignDnaOverride(req.params.projectId, parsed.data);
+      return res.status(201).json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
+        return res.status(409).json({
+          error: message,
+          currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
+        });
+      }
+      const status =
+        message.startsWith('PROJE_BULUNAMADI') ||
+        message.startsWith('MAKALE_BULUNAMADI') ||
+        message.startsWith('DESIGN_DNA_ARCHETYPE_NOT_FOUND')
+          ? 404
+          : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  const persistCommittedSourceArtifact = async (
+    projectId: string,
+    file: NonNullable<ReturnType<typeof repository.getFile>>,
+    bytes: Buffer
+  ): Promise<{
+    artifact: Awaited<ReturnType<typeof artifactStore.putSource>> | null;
+    artifactStorage:
+      | { status: 'stored'; artifactId: string; alreadyPresent?: boolean }
+      | { status: 'failed'; retryable: boolean; error: string };
+  }> => {
+    try {
+      const existing = (await artifactStore.list()).find(
+        (item) =>
+          item.kind === 'source' &&
+          item.projectId === projectId &&
+          item.sha256 === file.sha256 &&
+          item.sizeBytes === file.sizeBytes
+      );
+      if (existing) {
+        return {
+          artifact: existing,
+          artifactStorage: {
+            status: 'stored',
+            artifactId: existing.artifactId,
+            alreadyPresent: true,
+          },
+        };
+      }
+      const artifact = await artifactStore.putSource({ projectId, bytes });
+      if (artifact.sha256 !== file.sha256 || artifact.sizeBytes !== file.sizeBytes) {
+        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
+      }
+      return {
+        artifact,
+        artifactStorage: {
+          status: 'stored',
+          artifactId: artifact.artifactId,
+          alreadyPresent: false,
+        },
+      };
+    } catch (err) {
+      const message = (err as Error).message;
+      return {
+        artifact: null,
+        artifactStorage: {
+          status: 'failed',
+          retryable: !/poisoned/i.test(message),
+          error: message,
+        },
+      };
+    }
+  };
+
   // 5. POST /api/projects/:projectId/files (Multipart upload)
   app.post('/api/projects/:projectId/files', upload.single('file'), async (req, res) => {
     try {
@@ -967,16 +1213,53 @@ export async function createAppServer(options: AppServerOptions = {}) {
         req.file.buffer,
         false
       );
-      const artifact = await artifactStore.putSource({ projectId, bytes: req.file.buffer });
-      if (artifact.sha256 !== result.file.sha256 || artifact.sizeBytes !== result.file.sizeBytes) {
-        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
-      }
-      return res.status(201).json({ ...result, artifact });
+      const { artifact, artifactStorage } = await persistCommittedSourceArtifact(
+        projectId,
+        result.file,
+        req.file.buffer
+      );
+      return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
       return res.status(422).json({
         error: (err as Error).message,
       });
     }
+  });
+
+  // 5b. POST /api/projects/:projectId/files/:fileId/artifact-sync (Idempotent recovery for post-commit artifact-store failures)
+  app.post('/api/projects/:projectId/files/:fileId/artifact-sync', async (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'ARTIFACT_SYNC_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const { projectId, fileId } = req.params;
+    const file = repository.getFile(fileId);
+    if (!file || file.projectId !== projectId) {
+      return res.status(404).json({ error: 'DOSYA_BULUNAMADI: İstenen dosya bu projede bulunamadı.' });
+    }
+    if (file.status === 'rejected' || file.status === 'unsupported') {
+      return res.status(422).json({
+        error: 'DOSYA_KABUL_EDILMEDI: Reddedilen veya desteklenmeyen dosya için artifakt senkronizasyonu yapılamaz.',
+      });
+    }
+    const bytes = repository.getFileBuffer(fileId);
+    if (!bytes) {
+      return res.status(404).json({ error: 'KAYNAK_BAYT_BULUNAMADI: Dosyanın kalıcı baytları bulunamadı.' });
+    }
+    const actualSha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    if (actualSha256 !== file.sha256 || bytes.byteLength !== file.sizeBytes) {
+      return res.status(422).json({ error: 'PERSISTED_SOURCE_INTEGRITY_MISMATCH' });
+    }
+    const { artifact, artifactStorage } = await persistCommittedSourceArtifact(projectId, file, bytes);
+    if (artifactStorage.status === 'failed' || !artifact) {
+      return res.status(503).json({
+        file,
+        artifact: null,
+        artifactStorage,
+        error: artifactStorage.status === 'failed' ? artifactStorage.error : 'ARTIFACT_SYNC_FAILED',
+      });
+    }
+    return res.status(200).json({ file, artifact, artifactStorage });
   });
 
   // 6. POST /api/projects/:projectId/fixtures (Generate & ingest a synthetic redistributable fixture)
@@ -1050,11 +1333,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
         buffer,
         true // marked as synthetic sample/test fixture
       );
-      const artifact = await artifactStore.putSource({ projectId, bytes: buffer });
-      if (artifact.sha256 !== result.file.sha256 || artifact.sizeBytes !== result.file.sizeBytes) {
-        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
-      }
-      return res.status(201).json({ ...result, artifact });
+      const { artifact, artifactStorage } = await persistCommittedSourceArtifact(
+        projectId,
+        result.file,
+        buffer
+      );
+      return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
       return res.status(422).json({
         error: (err as Error).message,
@@ -1263,6 +1547,41 @@ export async function createAppServer(options: AppServerOptions = {}) {
     return res.json({ plan });
   });
 
+  // 11b. GET /api/issue-plans/:id/transitions (read-only audit history)
+  app.get('/api/issue-plans/:id/transitions', (req, res) => {
+    const plan = repository.getIssuePlan(req.params.id);
+    if (!plan) {
+      return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
+    }
+    return res.json({ transitions: repository.listIssuePlanTransitions(plan.planId) });
+  });
+
+  // 11c. POST /api/projects/:id/issue-plans/optimize-preview (read-only dry-run schedule & budget optimization)
+  app.post('/api/projects/:id/issue-plans/optimize-preview', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const result = await previewIssuePlanOptimization(
+        repository,
+        req.params.id,
+        req.body,
+        options.inspectIdmlForPreview ? { inspectIdml: options.inspectIdmlForPreview } : undefined
+      );
+      return res.json(result);
+    } catch (error) {
+      if (error instanceof IssuePlanOptimizePreviewError) {
+        return res.status(error.status).json({
+          error: error.code,
+          message: error.message,
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        });
+      }
+      return res.status(422).json({
+        error: 'OPTIMIZE_PREVIEW_FAILED',
+        message: (error as Error).message || 'Optimizasyon önizlemesi hesaplanamadı.',
+      });
+    }
+  });
+
   // 12. PATCH /api/issue-plans/:id
   app.patch('/api/issue-plans/:id', (req, res) => {
     try {
@@ -1281,7 +1600,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       }
 
       const context = repository.getValidationContextForProject(existing.projectId);
-      const { plan, warnings } = applyIssuePlanUpdate(
+      const { plan, warnings, reviewedTransition } = applyIssuePlanUpdate(
         existing,
         payload.expectedVersion,
         {
@@ -1292,12 +1611,31 @@ export async function createAppServer(options: AppServerOptions = {}) {
           articles: payload.articles,
           sectionConstraints: payload.sectionConstraints,
           compositionProfileRef: payload.compositionProfileRef,
+          reviewedTransition: payload.reviewedTransition,
         },
         context
       );
 
-      repository.saveIssuePlan(plan);
-      return res.json({ plan, warnings });
+      const transitionRecord: IssuePlanTransitionAuditRecord | undefined = reviewedTransition
+        ? {
+            transitionId: `transition-${crypto.randomUUID()}`,
+            planId: plan.planId,
+            projectId: plan.projectId,
+            priorVersion: existing.version,
+            nextVersion: plan.version,
+            transitionType: reviewedTransition.transitionType,
+            affectedSectionIds: reviewedTransition.affectedSectionIds,
+            reason: reviewedTransition.reason,
+            recordedAt: plan.updatedAt,
+          }
+        : undefined;
+
+      repository.saveIssuePlan(plan, transitionRecord);
+      return res.json({
+        plan,
+        warnings,
+        ...(transitionRecord ? { transitionRecord } : {}),
+      });
     } catch (err) {
       const msg = (err as Error).message;
       const status = msg.includes('SURUM_CAKISMASI') ? 409 : 422;

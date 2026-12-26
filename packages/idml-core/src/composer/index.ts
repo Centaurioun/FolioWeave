@@ -3,9 +3,8 @@ import JSZip from 'jszip';
 import { XMLBuilder, XMLParser, XMLValidator } from 'fast-xml-parser';
 import {
   assertXmlSafeNoEntities,
-  inspectIdmlBuffer,
-  loadAndValidateZipArchive,
-  type ZipSecurityLimits,
+  inspectIdmlArchiveSession,
+  type ValidatedArchiveSession,
 } from '../index.ts';
 
 /** Supported offline operation: replace all text in one simple active Story with plain text. */
@@ -47,17 +46,20 @@ export interface ComposeIdmlStoryResult {
 export interface ComposeIdmlStoriesRequest {
   source: Buffer;
   replacements: Array<{ storyId: string; paragraphs: Array<string | ComposeIdmlParagraph>; paragraphStyleId?: string; characterStyleId?: string }>;
+  /** Optional pre-validated archive session for `source`; SHA-256 is verified against `source`. */
+  sourceSession?: ValidatedArchiveSession;
 }
 
 export interface ComposeIdmlStoriesResult extends Omit<ComposeIdmlStoryResult, 'changedStoryId'> {
   changedStoryIds: string[];
 }
 
-const zipLimits: ZipSecurityLimits = {
-  archiveLabel: 'IDML', maxCompressedBytes: 25 * 1024 * 1024,
-  maxUncompressedBytes: 80 * 1024 * 1024, maxSingleEntryUncompressedBytes: 25 * 1024 * 1024,
-  maxEntries: 1500, maxCompressionRatio: 120,
-};
+export interface ComposeIdmlStoriesWithSessionsResult {
+  result: ComposeIdmlStoriesResult;
+  sourceSession: ValidatedArchiveSession;
+  outputSession: ValidatedArchiveSession;
+}
+
 // ZIP timestamps have a two-second DOS resolution. Pin every entry to a stable,
 // ZIP-valid epoch so retries of the same approved composition produce identical
 // package bytes even when they run in a later process.
@@ -69,6 +71,46 @@ function sha256(value: Buffer): string {
 
 function escapeXml(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+}
+
+export function decodeXmlEntities(value: string): string {
+  return value.replace(
+    /&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|quot|apos|amp);/g,
+    (match, entity: string) => {
+      if (entity === 'lt') return '<';
+      if (entity === 'gt') return '>';
+      if (entity === 'quot') return '"';
+      if (entity === 'apos') return "'";
+      if (entity === 'amp') return '&';
+      if (entity.startsWith('#x')) {
+        const cp = Number.parseInt(entity.slice(2), 16);
+        if (Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
+          return String.fromCodePoint(cp);
+        }
+        return match;
+      }
+      if (entity.startsWith('#')) {
+        const cp = Number.parseInt(entity.slice(1), 10);
+        if (Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
+          return String.fromCodePoint(cp);
+        }
+        return match;
+      }
+      return match;
+    },
+  );
+}
+
+const RAW_UNESCAPED_XML_ATTR_CHAR = /[<"]|&(?!#x[0-9a-fA-F]+;|#[0-9]+;|(?:lt|gt|quot|apos|amp);)/;
+
+function normalizeStyleIdForXmlAttribute(styleId: string): string {
+  // If the caller already decoded the style ID and it contains raw unescaped XML
+  // characters (`<`, `"`, or a bare `&`), escape directly without decoding
+  // entity-like substrings so literal `&amp;` / `&lt;` sequences are not corrupted.
+  if (RAW_UNESCAPED_XML_ATTR_CHAR.test(styleId)) {
+    return escapeXml(styleId);
+  }
+  return escapeXml(decodeXmlEntities(styleId));
 }
 
 function toIdmlText(value: string): string {
@@ -106,11 +148,17 @@ const UNSUPPORTED_STORY_LOCAL_TAGS = new Set([
   'Footnote',
   'Note',
   'HyperlinkTextSource',
+  'CrossReferenceSource',
   'TextFrame',
   'Rectangle',
+  'Oval',
+  'Polygon',
+  'GraphicLine',
+  'Group',
   'AnchoredObjectSetting',
   'ContentType',
   'TextVariable',
+  'TextVariableInstance',
   'XMLElement',
   'HiddenText',
   'Change',
@@ -154,10 +202,16 @@ const UNSUPPORTED_TAG_REASON_MAP: Record<string, ComposerGuardReasonCode> = {
   Footnote: 'FW-05-006:UNSUPPORTED_FOOTNOTE',
   Note: 'FW-05-006:UNSUPPORTED_NOTE',
   HyperlinkTextSource: 'FW-05-006:UNSUPPORTED_HYPERLINK',
+  CrossReferenceSource: 'FW-05-006:UNSUPPORTED_HYPERLINK',
   TextFrame: 'FW-05-006:UNSUPPORTED_NESTED_FRAME',
   Rectangle: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
+  Oval: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
+  Polygon: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
+  GraphicLine: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
+  Group: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
   AnchoredObjectSetting: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
   TextVariable: 'FW-05-006:UNSUPPORTED_TEXT_VARIABLE',
+  TextVariableInstance: 'FW-05-006:UNSUPPORTED_TEXT_VARIABLE',
   XMLElement: 'FW-05-006:UNSUPPORTED_XML_ELEMENT',
   HiddenText: 'FW-05-006:UNSUPPORTED_HIDDEN_TEXT',
   Change: 'FW-05-006:UNSUPPORTED_CHANGE_TRACKING',
@@ -298,6 +352,7 @@ function validateCharacterStyleRangeNode(node: OrderedXmlNode, tagName: string):
 function validateParagraphStyleRangeNode(node: OrderedXmlNode, tagName: string): void {
   const children = getOrderedChildren(node, tagName);
   let charRangeCount = 0;
+  let brCount = 0;
   for (const child of children) {
     if (isTriviaNode(child)) continue;
     if ('#text' in child || '__cdata' in child) {
@@ -316,11 +371,12 @@ function validateParagraphStyleRangeNode(node: OrderedXmlNode, tagName: string):
       assertNoUnsupportedRichDescendants(getOrderedChildren(child, childTag), true);
     } else if (localName === 'Br') {
       validateBrNode(child, childTag);
+      brCount++;
     } else {
       throw new Error(`Target Story paragraph has unsupported child markup (${childTag}).`);
     }
   }
-  if (charRangeCount === 0) {
+  if (charRangeCount === 0 && brCount === 0) {
     throw new Error('Target Story paragraph has no character runs.');
   }
 }
@@ -467,7 +523,7 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
     const charNodes: OrderedXmlNode[] = runs.map((run) => {
       const charAttrs: Record<string, string> = {};
       const styleId = run.characterStyleId ?? paragraph.characterStyleId;
-      if (styleId) charAttrs['@_AppliedCharacterStyle'] = escapeXml(styleId);
+      if (styleId) charAttrs['@_AppliedCharacterStyle'] = normalizeStyleIdForXmlAttribute(styleId);
       return {
         CharacterStyleRange: [{ Content: [{ '#text': escapeXml(toIdmlText(run.text)) }] }],
         ...(Object.keys(charAttrs).length > 0 ? { ':@': charAttrs } : {}),
@@ -481,7 +537,7 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
     return {
       ParagraphStyleRange: charNodes,
       ':@': {
-        '@_AppliedParagraphStyle': escapeXml(paragraph.paragraphStyleId),
+        '@_AppliedParagraphStyle': normalizeStyleIdForXmlAttribute(paragraph.paragraphStyleId),
       },
     };
   });
@@ -501,30 +557,44 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
   return built;
 }
 
-/** Validate and compose a set of active Stories from the same immutable source archive. */
-export async function composeIdmlStories(request: ComposeIdmlStoriesRequest): Promise<ComposeIdmlStoriesResult> {
+/**
+ * Validate and compose a set of active Stories from the same immutable source archive,
+ * returning both the composition result and the validated source/output archive sessions
+ * so downstream structural QC can reuse them without re-decompressing either ZIP.
+ */
+export async function composeIdmlStoriesWithSessions(
+  request: ComposeIdmlStoriesRequest
+): Promise<ComposeIdmlStoriesWithSessionsResult> {
   if (!request || !Buffer.isBuffer(request.source) || !Array.isArray(request.replacements) || request.replacements.length === 0) throw new Error('At least one Story replacement is required.');
   const ids = request.replacements.map((item) => item?.storyId);
   if (ids.some((id) => typeof id !== 'string' || !id || id.includes('/') || id.includes('\\') || id.includes('\0')) || new Set(ids).size !== ids.length) throw new Error('Duplicate or unsafe Story target.');
 
   // Read and validate the source exactly once. All replacement XML is derived from
   // these original entry bytes; the archive is rebuilt only after every target passes.
-  const report = await inspectIdmlBuffer(request.source, { fileId: 'batch-source', fileName: 'source.idml' });
-  const sourceEntries = (await loadAndValidateZipArchive(request.source, zipLimits)).entries;
+  let sourceSession: ValidatedArchiveSession;
+  if (request.sourceSession) {
+    if (request.sourceSession.sha256 !== sha256(request.source)) {
+      throw new Error('ARCHIVE_SESSION_SHA256_MISMATCH: Provided sourceSession does not match source buffer.');
+    }
+    sourceSession = request.sourceSession;
+  } else {
+    sourceSession = await inspectIdmlArchiveSession(request.source, { fileId: 'batch-source', fileName: 'source.idml' });
+  }
+  const sourceEntries = sourceSession.entries;
   const targetXml = new Map<string, Buffer>();
   for (const replacement of request.replacements) {
-    const matches = report.stories.filter((story) => story.storyId === replacement.storyId);
+    const matches = sourceSession.storiesById.get(replacement.storyId) ?? [];
     if (matches.length !== 1) throw new Error(`Target Story is missing or ambiguous: ${replacement.storyId}`);
-    const target = matches[0];
+    const target = matches[0]!;
     if (!target.isActive || target.storyContext !== 'document-active' || target.editSafety !== 'safe-editable') {
       throw new Error(`Target Story is not an active editable document Story (${target.storyId}/${target.storyContext}/${target.editSafety}).`);
     }
     const paragraphs = normalizeParagraphs({ paragraphs: replacement.paragraphs, paragraphStyleId: replacement.paragraphStyleId, characterStyleId: replacement.characterStyleId });
     for (const paragraph of paragraphs) {
-      if (!report.styles.some((style) => style.styleId === paragraph.paragraphStyleId && style.kind === 'paragraph')) throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
-      if (paragraph.characterStyleId && !report.styles.some((style) => style.styleId === paragraph.characterStyleId && style.kind === 'character')) throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
+      if (!sourceSession.paragraphStyleIds.has(paragraph.paragraphStyleId)) throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
+      if (paragraph.characterStyleId && !sourceSession.characterStyleIds.has(paragraph.characterStyleId)) throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
       for (const run of paragraph.characterRuns ?? []) {
-        if (run.characterStyleId && !report.styles.some((style) => style.styleId === run.characterStyleId && style.kind === 'character')) {
+        if (run.characterStyleId && !sourceSession.characterStyleIds.has(run.characterStyleId)) {
           throw new Error(`Character style ID does not resolve to a document character style: ${run.characterStyleId}`);
         }
       }
@@ -546,29 +616,35 @@ export async function composeIdmlStories(request: ComposeIdmlStoriesRequest): Pr
     createFolders: false,
   });
   const output = await zip.generateAsync({ type: 'nodebuffer', mimeType: 'application/vnd.adobe.indesign-idml-package', compression: 'DEFLATE', compressionOptions: { level: 6 } });
-  const outReport = await inspectIdmlBuffer(output, { fileId: 'batch-output', fileName: 'composed.idml' });
+  const outputSession = await inspectIdmlArchiveSession(output, { fileId: 'batch-output', fileName: 'composed.idml' });
   for (const item of request.replacements) {
-    const before = report.stories.find((story) => story.storyId === item.storyId)!;
-    const after = outReport.stories.filter((story) => story.storyId === item.storyId);
-    if (after.length !== 1 || !after[0].isActive || after[0].storyContext !== 'document-active' || after[0].editSafety !== 'safe-editable') throw new Error(`Output Story failed independent structural reinspection: ${item.storyId}`);
-    if (JSON.stringify(after[0].referencedByFrameIds) !== JSON.stringify(before.referencedByFrameIds)) throw new Error(`Output Story frame identities changed: ${item.storyId}`);
-    const zipPath = after[0].filePath;
+    const before = sourceSession.storiesById.get(item.storyId)![0]!;
+    const after = outputSession.storiesById.get(item.storyId) ?? [];
+    if (after.length !== 1 || !after[0]!.isActive || after[0]!.storyContext !== 'document-active' || after[0]!.editSafety !== 'safe-editable') throw new Error(`Output Story failed independent structural reinspection: ${item.storyId}`);
+    if (JSON.stringify(after[0]!.referencedByFrameIds) !== JSON.stringify(before.referencedByFrameIds)) throw new Error(`Output Story frame identities changed: ${item.storyId}`);
+    const zipPath = after[0]!.filePath;
     if (!targetXml.has(zipPath)) throw new Error(`Output Story path identity changed: ${item.storyId}`);
   }
-  const after = await loadAndValidateZipArchive(output, zipLimits);
   for (const [path, entry] of sourceEntries) {
-    const result = after.entries.get(path);
+    const result = outputSession.entries.get(path);
     if (!result) throw new Error(`Output package entry was removed: ${path}`);
     if (targetXml.has(path)) {
       if (!result.buffer.equals(targetXml.get(path)!)) throw new Error(`Output Story failed byte-level replacement verification: ${path}`);
     } else if (!result.buffer.equals(entry.buffer)) throw new Error(`Untouched IDML package entry changed: ${path}`);
   }
-  for (const path of after.entries.keys()) if (!sourceEntries.has(path)) throw new Error(`Output package entry was added: ${path}`);
-  return {
-    buffer: output, sourceSha256: sha256(request.source), outputSha256: sha256(output), changedStoryIds: [...ids],
+  for (const path of outputSession.entries.keys()) if (!sourceEntries.has(path)) throw new Error(`Output package entry was added: ${path}`);
+  const result: ComposeIdmlStoriesResult = {
+    buffer: output, sourceSha256: sourceSession.sha256, outputSha256: outputSession.sha256, changedStoryIds: [...ids],
     warnings: ['Structural validation only; native InDesign layout and overset were not measured.'],
     overset: 'not-measured', nativeLayoutVerified: false, proofLabel: 'approximate-structural-idml',
   };
+  return { result, sourceSession, outputSession };
+}
+
+/** Validate and compose a set of active Stories from the same immutable source archive. */
+export async function composeIdmlStories(request: ComposeIdmlStoriesRequest): Promise<ComposeIdmlStoriesResult> {
+  const { result } = await composeIdmlStoriesWithSessions(request);
+  return result;
 }
 
 export async function composeIdmlStory(request: ComposeIdmlStoryRequest): Promise<ComposeIdmlStoryResult> {
@@ -625,6 +701,273 @@ export function inspectStoryRichObjectGuards(sourceXml: string): IdmlRichObjectG
       unsupportedConstructCount: unsupportedEntries.length,
       silentDrops: 0,
     },
+  };
+}
+
+export interface OrderedStoryAnalysis {
+  storyId: string;
+  storyTitle?: string;
+  fullText: string;
+  paragraphRangeCount: number;
+  paragraphMarkCount: number;
+  appliedParagraphStyles: string[];
+  appliedCharacterStyles: string[];
+  unsupportedConstructs: string[];
+}
+
+function extractCdataText(cdataValue: unknown): string {
+  if (typeof cdataValue === 'string' || typeof cdataValue === 'number') {
+    return String(cdataValue);
+  }
+  if (Array.isArray(cdataValue)) {
+    return cdataValue
+      .map((item) => {
+        if (typeof item === 'string' || typeof item === 'number') return String(item);
+        if (item && typeof item === 'object' && '#text' in item) {
+          return String((item as Record<string, unknown>)['#text'] ?? '');
+        }
+        return '';
+      })
+      .join('');
+  }
+  return '';
+}
+
+/**
+ * Read-only ordered Story XML analyzer shared with `inspectIdmlBuffer`.
+ * Walks the `preserveOrder: true` AST with `processEntities: false`, detects all
+ * unsupported rich constructs (matching composer guards), and extracts `<Content>`
+ * and `<Br/>` text in exact document order with XML entity decoding.
+ */
+export function analyzeStoryXml(sourceXml: string, entryPath = 'Story.xml'): OrderedStoryAnalysis | null {
+  assertXmlSafeNoEntities(sourceXml, entryPath);
+
+  const ast = storyXmlParser.parse(sourceXml) as OrderedXmlNode[];
+  const rootElements: Array<{ node: OrderedXmlNode; tagName: string }> = [];
+  for (const node of ast) {
+    if (isTriviaNode(node)) continue;
+    const tagName = getOrderedTagName(node);
+    if (tagName) rootElements.push({ node, tagName });
+  }
+  if (rootElements.length === 0) return null;
+
+  let storyNode: OrderedXmlNode | null = null;
+  let storyTagName: string | null = null;
+  let ambiguousRoot = rootElements.length !== 1;
+
+  const firstRoot = rootElements[0]!;
+  if (firstRoot.tagName === 'idPkg:Story') {
+    const storyElements: Array<{ node: OrderedXmlNode; tagName: string }> = [];
+    for (const child of getOrderedChildren(firstRoot.node, firstRoot.tagName)) {
+      if (isTriviaNode(child)) continue;
+      const childTag = getOrderedTagName(child);
+      if (childTag === 'Story') {
+        storyElements.push({ node: child, tagName: childTag });
+      } else if (childTag) {
+        ambiguousRoot = true;
+      }
+    }
+    if (storyElements.length === 0) return null;
+    if (storyElements.length > 1) ambiguousRoot = true;
+    storyNode = storyElements[0]!.node;
+    storyTagName = storyElements[0]!.tagName;
+  } else if (firstRoot.tagName === 'Story') {
+    storyNode = firstRoot.node;
+    storyTagName = firstRoot.tagName;
+  } else {
+    return null;
+  }
+
+  const storyAttrs = storyNode[':@'] ?? {};
+  const storyId = String(storyAttrs['@_Self'] || '');
+  if (!storyId) return null;
+  const storyTitle = storyAttrs['@_StoryTitle'] ? String(storyAttrs['@_StoryTitle']) : undefined;
+
+  const appliedPStyles = new Set<string>();
+  const appliedCStyles = new Set<string>();
+  const unsupportedSet = new Set<string>();
+  const textChunks: string[] = [];
+  let paragraphRangeCount = 0;
+  let paragraphMarkCount = 0;
+
+  if (ambiguousRoot) {
+    unsupportedSet.add('Story');
+  }
+
+  const scanMetadataSubtree = (nodes: OrderedXmlNode[]): void => {
+    for (const node of nodes) {
+      if ('#text' in node || '__cdata' in node || '__comment' in node) continue;
+      const tagName = getOrderedTagName(node);
+      if (!tagName || tagName.startsWith('?')) continue;
+      const localName = getLocalName(tagName);
+      if (
+        UNSUPPORTED_STORY_LOCAL_TAGS.has(localName) ||
+        localName === 'ParagraphStyleRange' ||
+        localName === 'CharacterStyleRange' ||
+        localName === 'Content'
+      ) {
+        unsupportedSet.add(localName);
+      }
+      scanMetadataSubtree(getOrderedChildren(node, tagName));
+    }
+  };
+
+  const inspectBrChildren = (node: OrderedXmlNode, tagName: string): void => {
+    for (const child of getOrderedChildren(node, tagName)) {
+      if (!isTriviaNode(child)) {
+        unsupportedSet.add('Br');
+        break;
+      }
+    }
+  };
+
+  const walkContent = (node: OrderedXmlNode, tagName: string): void => {
+    for (const child of getOrderedChildren(node, tagName)) {
+      if ('__comment' in child) continue;
+      if ('#text' in child) {
+        const raw = String(child['#text'] ?? '');
+        if (raw) textChunks.push(decodeXmlEntities(raw));
+        continue;
+      }
+      if ('__cdata' in child) {
+        const raw = extractCdataText(child['__cdata']);
+        if (raw) textChunks.push(raw);
+        continue;
+      }
+      const childTag = getOrderedTagName(child);
+      if (!childTag || childTag.startsWith('?')) continue;
+      const localName = getLocalName(childTag);
+      unsupportedSet.add(localName);
+      walkUnsupportedContainer(getOrderedChildren(child, childTag));
+    }
+  };
+
+  const walkCharacterStyleRange = (node: OrderedXmlNode, tagName: string): void => {
+    const attrs = node[':@'];
+    if (attrs?.['@_AppliedCharacterStyle']) {
+      appliedCStyles.add(String(attrs['@_AppliedCharacterStyle']));
+    }
+    for (const child of getOrderedChildren(node, tagName)) {
+      if (isTriviaNode(child)) continue;
+      if ('#text' in child || '__cdata' in child) {
+        unsupportedSet.add('UncontainedCharacterText');
+        continue;
+      }
+      const childTag = getOrderedTagName(child);
+      if (!childTag) continue;
+      const localName = getLocalName(childTag);
+      if (localName === 'Content') {
+        walkContent(child, childTag);
+      } else if (localName === 'Br') {
+        inspectBrChildren(child, childTag);
+        paragraphMarkCount++;
+        textChunks.push('\n');
+      } else if (localName === 'Properties') {
+        scanMetadataSubtree(getOrderedChildren(child, childTag));
+      } else {
+        unsupportedSet.add(localName);
+        walkUnsupportedContainer(getOrderedChildren(child, childTag));
+      }
+    }
+  };
+
+  const walkParagraphStyleRange = (node: OrderedXmlNode, tagName: string): void => {
+    paragraphRangeCount++;
+    const attrs = node[':@'];
+    if (attrs?.['@_AppliedParagraphStyle']) {
+      appliedPStyles.add(String(attrs['@_AppliedParagraphStyle']));
+    }
+    for (const child of getOrderedChildren(node, tagName)) {
+      if (isTriviaNode(child)) continue;
+      if ('#text' in child || '__cdata' in child) {
+        unsupportedSet.add('DirectParagraphText');
+        continue;
+      }
+      const childTag = getOrderedTagName(child);
+      if (!childTag) continue;
+      const localName = getLocalName(childTag);
+      if (localName === 'CharacterStyleRange') {
+        walkCharacterStyleRange(child, childTag);
+      } else if (localName === 'Br') {
+        inspectBrChildren(child, childTag);
+        paragraphMarkCount++;
+        textChunks.push('\n');
+      } else if (localName === 'Properties') {
+        scanMetadataSubtree(getOrderedChildren(child, childTag));
+      } else {
+        unsupportedSet.add(localName);
+        walkUnsupportedContainer(getOrderedChildren(child, childTag));
+      }
+    }
+  };
+
+  const walkUnsupportedContainer = (nodes: OrderedXmlNode[]): void => {
+    for (const node of nodes) {
+      if (isTriviaNode(node) || '#text' in node || '__cdata' in node) continue;
+      const tagName = getOrderedTagName(node);
+      if (!tagName || tagName.startsWith('?')) continue;
+      const localName = getLocalName(tagName);
+      if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
+        unsupportedSet.add(localName);
+        walkUnsupportedContainer(getOrderedChildren(node, tagName));
+      } else if (localName === 'ParagraphStyleRange') {
+        walkParagraphStyleRange(node, tagName);
+      } else if (localName === 'CharacterStyleRange') {
+        walkCharacterStyleRange(node, tagName);
+      } else if (localName === 'Content') {
+        walkContent(node, tagName);
+      } else if (localName === 'Br') {
+        inspectBrChildren(node, tagName);
+        paragraphMarkCount++;
+        textChunks.push('\n');
+      } else if (STORY_METADATA_LOCAL_TAGS.has(localName)) {
+        scanMetadataSubtree(getOrderedChildren(node, tagName));
+      } else {
+        walkUnsupportedContainer(getOrderedChildren(node, tagName));
+      }
+    }
+  };
+
+  const storyChildren = getOrderedChildren(storyNode, storyTagName);
+  let seenParagraph = false;
+  let seenMetadataAfterParagraph = false;
+
+  for (const child of storyChildren) {
+    if (isTriviaNode(child)) continue;
+    if ('#text' in child || '__cdata' in child) {
+      unsupportedSet.add('DirectStoryText');
+      continue;
+    }
+    const childTag = getOrderedTagName(child);
+    if (!childTag) continue;
+    const localName = getLocalName(childTag);
+
+    if (localName === 'ParagraphStyleRange') {
+      if (seenMetadataAfterParagraph) {
+        unsupportedSet.add('InterleavedStoryMetadata');
+      }
+      seenParagraph = true;
+      walkParagraphStyleRange(child, childTag);
+    } else if (STORY_METADATA_LOCAL_TAGS.has(localName)) {
+      if (seenParagraph) {
+        seenMetadataAfterParagraph = true;
+      }
+      scanMetadataSubtree(getOrderedChildren(child, childTag));
+    } else {
+      unsupportedSet.add(localName);
+      walkUnsupportedContainer(getOrderedChildren(child, childTag));
+    }
+  }
+
+  return {
+    storyId,
+    storyTitle,
+    fullText: textChunks.join(''),
+    paragraphRangeCount,
+    paragraphMarkCount,
+    appliedParagraphStyles: Array.from(appliedPStyles),
+    appliedCharacterStyles: Array.from(appliedCStyles),
+    unsupportedConstructs: Array.from(unsupportedSet),
   };
 }
 
