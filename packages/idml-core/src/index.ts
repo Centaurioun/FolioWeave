@@ -56,6 +56,7 @@ export interface ValidatedZipEntry {
 
 export { buildIdmlSpreadPreview } from './structural-preview.ts';
 export type { IdmlStructuralPreviewItem, IdmlStructuralSpreadPreview } from './structural-preview.ts';
+export { STORY_METADATA_LOCAL_TAGS } from './composer/index.ts';
 
 const DEFAULT_MAX_COMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MB
 const DEFAULT_MAX_UNCOMPRESSED_BYTES = 80 * 1024 * 1024; // 80 MB

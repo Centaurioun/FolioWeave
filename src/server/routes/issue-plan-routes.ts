@@ -11,6 +11,8 @@ import {
   CompositionProfileRefSchema,
   IssuePlanArticleItemSchema,
   IssueSectionConstraintSchema,
+  SAFE_ISSUE_PLAN_ID_PATTERN,
+  SafeIssuePlanIdSchema,
   VersionedIssuePlanSchema,
   type VersionedIssuePlan,
 } from '../../../packages/contracts/src/issue-plan.ts';
@@ -23,9 +25,19 @@ import { CompositionRefusalError, resolveOverflowSafeProfile } from '../overflow
 import { buildIssueProductionOutput } from '../production-output.ts';
 import { canonicalJson, type ServerRuntimeContext } from '../services/server-context.ts';
 
+const DOWNLOAD_CSP_HEADER = "default-src 'none'; sandbox";
+
+function sanitizeExportPlanIdToken(planId: string): string {
+  const sanitized = planId.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '_').slice(0, 80);
+  return sanitized || 'plan';
+}
+
 const IssuePlanCreateRequestSchema = z.object({
   projectId: z.string().min(1),
-  planId: z.string().optional(),
+  planId: z.preprocess(
+    (value) => (typeof value === 'string' ? value.trim() : value),
+    z.union([z.literal(''), SafeIssuePlanIdSchema]).optional(),
+  ),
   publicationId: z.string().optional(),
   issueTitle: z.string().optional(),
   issueNumber: z.string().optional(),
@@ -119,6 +131,9 @@ export function registerIssuePlanRoutes(app: express.Express, ctx: ServerRuntime
       const projectId = payload.projectId;
       const context = repository.getValidationContextForProject(projectId);
       const requestedPlanId = typeof payload?.planId === 'string' ? payload.planId.trim() : '';
+      if (requestedPlanId && !SAFE_ISSUE_PLAN_ID_PATTERN.test(requestedPlanId)) {
+        return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_ID' });
+      }
       const planId = requestedPlanId || `plan-${crypto.randomUUID().slice(0, 8)}`;
       if (repository.getIssuePlan(planId)) return res.status(409).json({ error: 'ISSUE_PLAN_ID_ALREADY_EXISTS' });
 
@@ -218,9 +233,12 @@ export function registerIssuePlanRoutes(app: express.Express, ctx: ServerRuntime
     };
     const jsonBytes = Buffer.from(JSON.stringify(exportPayload, null, 2), 'utf8');
     const exportHash = crypto.createHash('sha256').update(jsonBytes).digest('hex').slice(0, 10);
-    const filename = `issue-plan-${plan.planId}-v${plan.version}-${exportHash}.json`;
+    const safePlanId = sanitizeExportPlanIdToken(plan.planId);
+    const filename = `issue-plan-${safePlanId}-v${plan.version}-${exportHash}.json`;
 
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', DOWNLOAD_CSP_HEADER);
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     return res.send(jsonBytes);
   });

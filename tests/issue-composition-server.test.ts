@@ -10,10 +10,10 @@ import test from 'node:test';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer, buildTurkishMultiPageSyntheticPair } from '../packages/fixtures/src/index.ts';
 import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
 import { digestIssueCompositionProposal, IssueCompositionRecordV2Schema } from '../packages/contracts/src/composition.ts';
-import { analyzeStoryFlows, solveOverflowLayout, type EditorialFlowBlock } from '../packages/story-flow/src/index.ts';
+import { analyzeStoryFlows, solveOverflowLayout } from '../packages/story-flow/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/multi-frame.ts';
-import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
+import { buildDocxContentLedger, projectDocxLedgerParagraphs } from '../packages/docx-core/src/index.ts';
 import { OVERFLOW_SAFE_V1_PROFILE_CONTENT, OVERFLOW_SAFE_V1_PROFILE_REF } from '../src/server/overflow-composition-profile.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
@@ -45,24 +45,6 @@ async function uniqueDocx(index: number): Promise<Buffer> {
 const PAIRING_SECRET = 'synthetic-native-publish-pairing-secret';
 const APPROVAL_KEY = 'synthetic-native-publish-hmac-key-32-bytes-minimum';
 
-function mapLedgerBlock(block: Awaited<ReturnType<typeof buildDocxContentLedger>>['blocks'][number]): EditorialFlowBlock {
-  const style = (block.styleName ?? '').toLowerCase();
-  let role: EditorialFlowBlock['role'] = 'body';
-  let headingLevel: number | null = null;
-  if (block.kind !== 'paragraph' || block.classification === 'unsupported') role = 'unsupported';
-  else if (style === 'title' || style === 'baslik' || style === 'headline') { role = 'headline'; headingLevel = 1; }
-  else if (style === 'subtitle' || style === 'altbaslik' || style === 'deck') { role = 'subtitle'; headingLevel = 2; }
-  else if (style.includes('byline') || style.includes('author') || style.includes('yazar')) role = 'byline';
-  else if (style.includes('lead') || style.includes('spot')) role = 'lead';
-  else if (style.includes('quote') || style.includes('alinti') || style.includes('pullquote')) role = 'pullQuote';
-  else {
-    const match = style.match(/heading\s*([1-6])/i) || style.match(/^h([1-6])$/i);
-    if (match) { role = 'heading'; headingLevel = Number(match[1]); }
-  }
-  return { sourceBlockId: block.id, orderIndex: block.sourceOrder, role, text: block.text,
-    styleName: block.styleName ?? null, headingLevel };
-}
-
 async function syntheticOverflowLayout(input: {
   report: Awaited<ReturnType<typeof inspectIdmlBuffer>>;
   storyId: string; sourceSha256: string; planVersion: number; docx: Buffer; articleId: string; sourceFileId: string;
@@ -71,7 +53,7 @@ async function syntheticOverflowLayout(input: {
   const ledger = await buildDocxContentLedger(input.docx, {
     articleId: input.articleId, sourceFileId: input.sourceFileId, fileName: 'composition-source.docx',
   });
-  const blocks = ledger.blocks.map(mapLedgerBlock);
+  const blocks = projectDocxLedgerParagraphs(ledger.blocks).flowBlocks;
   const activeFrames = report.textFrames.filter(frame => frame.parentStoryId === storyId && frame.isVisible && frame.spreadType === 'document-spread');
   if (activeFrames.length !== 1) throw new Error('Expected one synthetic source frame');
   const initialFrame = activeFrames[0]!;
