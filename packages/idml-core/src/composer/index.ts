@@ -1,12 +1,20 @@
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
-import { XMLBuilder, XMLParser, XMLValidator } from 'fast-xml-parser';
+import { XMLBuilder, XMLValidator } from 'fast-xml-parser';
 import {
   assertXmlSafeNoEntities,
   inspectIdmlBuffer,
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../index.ts';
+import {
+  UNSUPPORTED_STORY_LOCAL_TAGS,
+  createOrderedStoryXmlParser,
+  getLocalName,
+  getOrderedChildren,
+  getOrderedTagName,
+  type OrderedXmlNode,
+} from '../story-ast.ts';
 
 /** Supported offline operation: replace all text in one simple active Story with plain text. */
 export interface ComposeIdmlCharacterRun {
@@ -77,17 +85,7 @@ function toIdmlText(value: string): string {
   return value.replace(/\r\n?|\n/g, '\u2028');
 }
 
-const storyXmlParser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  preserveOrder: true,
-  processEntities: false,
-  trimValues: false,
-  parseTagValue: false,
-  cdataPropName: '__cdata',
-  commentPropName: '__comment',
-  ignorePiTags: false,
-});
+const storyXmlParser = createOrderedStoryXmlParser();
 
 const storyXmlBuilder = new XMLBuilder({
   ignoreAttributes: false,
@@ -98,24 +96,6 @@ const storyXmlBuilder = new XMLBuilder({
   commentPropName: '__comment',
   suppressEmptyNode: true,
 });
-
-type OrderedXmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
-
-const UNSUPPORTED_STORY_LOCAL_TAGS = new Set([
-  'Table',
-  'Footnote',
-  'Note',
-  'HyperlinkTextSource',
-  'TextFrame',
-  'Rectangle',
-  'AnchoredObjectSetting',
-  'ContentType',
-  'TextVariable',
-  'XMLElement',
-  'HiddenText',
-  'Change',
-  'Story',
-]);
 
 export type ComposerGuardReasonCode =
   | 'FW-05-006:UNSUPPORTED_TABLE'
@@ -154,10 +134,16 @@ const UNSUPPORTED_TAG_REASON_MAP: Record<string, ComposerGuardReasonCode> = {
   Footnote: 'FW-05-006:UNSUPPORTED_FOOTNOTE',
   Note: 'FW-05-006:UNSUPPORTED_NOTE',
   HyperlinkTextSource: 'FW-05-006:UNSUPPORTED_HYPERLINK',
+  CrossReferenceSource: 'FW-05-006:UNSUPPORTED_HYPERLINK',
   TextFrame: 'FW-05-006:UNSUPPORTED_NESTED_FRAME',
   Rectangle: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
+  Oval: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
+  Polygon: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
+  GraphicLine: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
+  Group: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
   AnchoredObjectSetting: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
   TextVariable: 'FW-05-006:UNSUPPORTED_TEXT_VARIABLE',
+  TextVariableInstance: 'FW-05-006:UNSUPPORTED_TEXT_VARIABLE',
   XMLElement: 'FW-05-006:UNSUPPORTED_XML_ELEMENT',
   HiddenText: 'FW-05-006:UNSUPPORTED_HIDDEN_TEXT',
   Change: 'FW-05-006:UNSUPPORTED_CHANGE_TRACKING',
@@ -197,25 +183,6 @@ const STORY_METADATA_LOCAL_TAGS = new Set([
   'StoryPreference',
   'InCopyExportOption',
 ]);
-
-function getOrderedTagName(node: OrderedXmlNode): string | null {
-  for (const key of Object.keys(node)) {
-    if (key !== ':@' && key !== '#text' && key !== '__cdata' && key !== '__comment') {
-      return key;
-    }
-  }
-  return null;
-}
-
-function getLocalName(tagName: string): string {
-  const colonIdx = tagName.indexOf(':');
-  return colonIdx >= 0 ? tagName.slice(colonIdx + 1) : tagName;
-}
-
-function getOrderedChildren(node: OrderedXmlNode, tagName: string): OrderedXmlNode[] {
-  const value = node[tagName];
-  return Array.isArray(value) ? (value as OrderedXmlNode[]) : [];
-}
 
 function isWhitespaceTextNode(node: OrderedXmlNode): boolean {
   return '#text' in node && typeof node['#text'] === 'string' && node['#text'].trim() === '';

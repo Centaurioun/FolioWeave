@@ -25,6 +25,7 @@ import {
   parseAffineTransform,
   translation,
 } from '../geometry.ts';
+import { decodeXmlEntities } from '../xml-entities.ts';
 
 /**
  * Deterministic multi-frame / multi-page IDML thread composer (Phase A, Ruling 09).
@@ -182,25 +183,7 @@ function escapeXml(value: string): string {
 }
 
 function unescapeXmlEntities(value: string): string {
-  return value.replace(
-    /&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|quot|apos|amp);/g,
-    (match, entity: string) => {
-      if (entity === 'lt') return '<';
-      if (entity === 'gt') return '>';
-      if (entity === 'quot') return '"';
-      if (entity === 'apos') return "'";
-      if (entity === 'amp') return '&';
-      if (entity.startsWith('#x')) {
-        const cp = Number.parseInt(entity.slice(2), 16);
-        return Number.isFinite(cp) ? String.fromCodePoint(cp) : match;
-      }
-      if (entity.startsWith('#')) {
-        const cp = Number.parseInt(entity.slice(1), 10);
-        return Number.isFinite(cp) ? String.fromCodePoint(cp) : match;
-      }
-      return match;
-    }
-  );
+  return decodeXmlEntities(value);
 }
 
 function getOrderedTagName(node: OrderedXmlNode): string | null {

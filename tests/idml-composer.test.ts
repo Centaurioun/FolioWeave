@@ -209,3 +209,53 @@ test('prevalidates duplicate and unsafe batch targets', async () => {
     { storyId: '../u310', paragraphs: ['a'], paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
   ] }), /Duplicate or unsafe/);
 });
+
+test('round-trips entity-encoded style IDs (ParagraphStyle/Q&amp;A) and Turkish text without double-escaping', async () => {
+  const base = await buildSyntheticIdmlBuffer('minimal-valid');
+  const zip = await JSZip.loadAsync(base);
+  const stylesXml = await zip.file('Resources/Styles.xml')!.async('string');
+  zip.file(
+    'Resources/Styles.xml',
+    stylesXml
+      .replace(
+        '</RootParagraphStyleGroup>',
+        '  <ParagraphStyle Self="ParagraphStyle/Q&amp;A" Name="Soru &amp; Cevap" PointSize="11"/>\n  </RootParagraphStyleGroup>'
+      )
+      .replace(
+        '</RootCharacterStyleGroup>',
+        '  <CharacterStyle Self="CharacterStyle/Vurgu&amp;1" Name="Vurgu &amp; 1"/>\n  </RootCharacterStyleGroup>'
+      )
+  );
+  const source = await zip.generateAsync({ type: 'nodebuffer' });
+
+  const inspected = await inspectIdmlBuffer(source, { fileId: 'qa-source', fileName: 'qa-source.idml' });
+  const qaStyle = inspected.styles.find((s) => s.styleId === 'ParagraphStyle/Q&A');
+  const charStyle = inspected.styles.find((s) => s.styleId === 'CharacterStyle/Vurgu&1');
+  assert.ok(qaStyle, 'Inspector must decode ParagraphStyle/Q&amp;A to ParagraphStyle/Q&A');
+  assert.ok(charStyle, 'Inspector must decode CharacterStyle/Vurgu&amp;1 to CharacterStyle/Vurgu&1');
+
+  const composed = await composeIdmlStory({
+    source,
+    storyId: 'u201',
+    paragraphs: [
+      {
+        text: 'İstanbul & Ankara: Soru & Cevap',
+        paragraphStyleId: qaStyle.styleId,
+        characterStyleId: charStyle.styleId,
+      },
+    ],
+  });
+
+  const outZip = await JSZip.loadAsync(composed.buffer);
+  const outXml = await outZip.file('Stories/Story_u201.xml')!.async('string');
+  assert.ok(outXml.includes('AppliedParagraphStyle="ParagraphStyle/Q&amp;A"'));
+  assert.ok(outXml.includes('AppliedCharacterStyle="CharacterStyle/Vurgu&amp;1"'));
+  assert.equal(outXml.includes('Q&amp;amp;A'), false, 'Style ID must never be double-escaped');
+  assert.equal(outXml.includes('Vurgu&amp;amp;1'), false, 'Character style ID must never be double-escaped');
+
+  const reinspected = await inspectIdmlBuffer(composed.buffer, { fileId: 'qa-out', fileName: 'qa-out.idml' });
+  const outStory = reinspected.stories.find((s) => s.storyId === 'u201')!;
+  assert.equal(outStory.sampleExcerpt, 'İstanbul & Ankara: Soru & Cevap');
+  assert.ok(outStory.appliedParagraphStyles.includes('ParagraphStyle/Q&A'));
+  assert.ok(outStory.appliedCharacterStyles.includes('CharacterStyle/Vurgu&1'));
+});

@@ -8,7 +8,7 @@ import {
   validateStoryTarget,
   VersionedIssuePlan,
 } from '../packages/contracts/src/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+import { decodeXmlEntities, inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import {
   applyIssuePlanUpdate,
@@ -793,5 +793,202 @@ test('15. Phase A.5 Task 4: Newly created user projects have a genuinely empty D
   assert.ok(
     updatedCleanPlan.warnings.some((w) => w.includes(UNASSIGNED_ARCHETYPE_ID)),
     'Must emit a transparent warning when unassigned-archetype is used in a clean project'
+  );
+});
+
+test('16. decodeXmlEntities decodes predefined entities and valid numeric refs while rejecting XML-invalid control codes', () => {
+  assert.equal(
+    decodeXmlEntities('&#x130;stanbul &amp; Ankara &lt;Q&amp;A&gt; &quot;1&quot; &apos;2&apos; &#304;&#305;&#x15E;&#x15F;&#x11E;&#x11F;'),
+    'İstanbul & Ankara <Q&A> "1" \'2\' İıŞşĞğ'
+  );
+  // Single-pass: never double-decode
+  assert.equal(decodeXmlEntities('&amp;amp; &amp;#x130;'), '&amp; &#x130;');
+  // Reject XML-invalid control codes, surrogates, and out-of-range numeric references
+  const invalid = '&#0; &#x08; &#x0B; &#x0C; &#x1F; &#xD800; &#xDFFF; &#xFFFE; &#xFFFF; &#x110000;';
+  assert.equal(decodeXmlEntities(invalid), invalid);
+});
+
+test('17. inspectIdmlBuffer parses XML-wrapped stories and rich constructs with ordered AST and marks them unsupported-read-only', async () => {
+  const base = await buildSyntheticIdmlBuffer('minimal-valid');
+
+  // XML-wrapped story: <Story><XMLElement><ParagraphStyleRange>...
+  const xmlWrappedZip = await JSZip.loadAsync(base);
+  xmlWrappedZip.file(
+    'Stories/Story_u201.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u201" StoryTitle="XML &amp; &#x130;çerik">
+    <XMLElement Self="xml_root" MarkupTag="XMLTag/Article">
+      <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana">
+        <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+          <Content>&#x130;stanbul &amp; Ankara</Content>
+          <Br/>
+          <Content>İkinci satır</Content>
+        </CharacterStyleRange>
+      </ParagraphStyleRange>
+    </XMLElement>
+  </Story>
+</idPkg:Story>`
+  );
+  const xmlWrappedReport = await inspectIdmlBuffer(await xmlWrappedZip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'xml-wrapped',
+    fileName: 'xml-wrapped.idml',
+  });
+  const xmlStory = xmlWrappedReport.stories.find((s) => s.storyId === 'u201')!;
+  assert.equal(xmlStory.storyTitle, 'XML & İçerik');
+  assert.equal(xmlStory.sampleExcerpt, 'İstanbul & Ankara\nİkinci satır');
+  assert.equal(xmlStory.characterCount, 'İstanbul & Ankara\nİkinci satır'.length);
+  assert.equal(xmlStory.wordCount, 5);
+  assert.equal(xmlStory.paragraphCount, 2);
+  assert.equal(xmlStory.editSafety, 'unsupported-read-only');
+  assert.ok(xmlStory.unsupportedConstructs.includes('XMLElement'));
+  assert.ok(
+    xmlWrappedReport.findings.some((f) => f.code === 'UNSUPPORTED_CONSTRUCT' && f.targetId === 'u201')
+  );
+
+  // All newly guarded rich constructs must mark story as unsupported-read-only
+  const richTags = [
+    ['TextVariable', '<TextVariable Self="tv1"/>'],
+    ['TextVariableInstance', '<TextVariableInstance Self="tvi1" Name="Page"/>'],
+    ['Change', '<Change Self="ch1" ChangeType="InsertedText"><CharacterStyleRange><Content>degisiklik</Content></CharacterStyleRange></Change>'],
+    ['HiddenText', '<HiddenText Self="ht1"><CharacterStyleRange><Content>gizli</Content></CharacterStyleRange></HiddenText>'],
+    ['Oval', '<Oval Self="ov1"/>'],
+    ['Polygon', '<Polygon Self="pg1"/>'],
+    ['GraphicLine', '<GraphicLine Self="gl1"/>'],
+    ['Group', '<Group Self="gr1"/>'],
+    ['CrossReferenceSource', '<CrossReferenceSource Self="xr1"/>'],
+  ] as const;
+
+  for (const [tagName, snippet] of richTags) {
+    const zip = await JSZip.loadAsync(base);
+    zip.file(
+      'Stories/Story_u201.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
+  <Story Self="u201">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana">
+      <CharacterStyleRange><Content>Metin</Content>${snippet}</CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+    );
+    const report = await inspectIdmlBuffer(await zip.generateAsync({ type: 'nodebuffer' }), {
+      fileId: `rich-${tagName}`,
+      fileName: `rich-${tagName}.idml`,
+    });
+    const story = report.stories.find((s) => s.storyId === 'u201')!;
+    assert.equal(story.editSafety, 'unsupported-read-only', `${tagName} must mark story unsupported-read-only`);
+    assert.ok(story.unsupportedConstructs.includes(tagName), `${tagName} must appear in unsupportedConstructs`);
+    assert.ok(
+      report.findings.some((f) => f.code === 'UNSUPPORTED_CONSTRUCT' && f.targetId === 'u201'),
+      `${tagName} must emit UNSUPPORTED_CONSTRUCT finding`
+    );
+  }
+});
+
+test('18. inspectIdmlBuffer preserves Br order across interleaved Content and direct ParagraphStyleRange Br children and decodes resource XML entities', async () => {
+  const base = await buildSyntheticIdmlBuffer('minimal-valid');
+  const zip = await JSZip.loadAsync(base);
+
+  // Interleaved Content/Br and direct ParagraphStyleRange > Br
+  zip.file(
+    'Stories/Story_u201.xml',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
+  <Story Self="u201">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Q&amp;A">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/Vurgu&amp;1">
+        <Content>Alpha</Content><Br/><Content>Beta</Content>
+      </CharacterStyleRange>
+      <Br/>
+    </ParagraphStyleRange>
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Q&amp;A">
+      <CharacterStyleRange><Content>&#x130;stanbul &amp; Ankara</Content></CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+  );
+
+  // Entity-encoded designmap @src (Stories/Story_u201.xml encoded with &#x75; for 'u')
+  const designmap = await zip.file('designmap.xml')!.async('string');
+  zip.file(
+    'designmap.xml',
+    designmap.replace('Stories/Story_u201.xml', 'Stories/Story_&#x75;201.xml')
+  );
+
+  // Entity-encoded Styles.xml, Graphic.xml, Fonts.xml
+  const stylesXml = await zip.file('Resources/Styles.xml')!.async('string');
+  zip.file(
+    'Resources/Styles.xml',
+    stylesXml.replace(
+      '</RootParagraphStyleGroup>',
+      `  <ParagraphStyle Self="ParagraphStyle/Q&amp;A" Name="Soru &amp; Cevap &#x130;çin" PointSize="11"><Properties><BasedOn type="object">ParagraphStyle/Baslik_Ana</BasedOn><AppliedFont type="string">Fraunces &amp; Sans</AppliedFont><Leading type="unit">14</Leading></Properties></ParagraphStyle>\n  </RootParagraphStyleGroup>`
+    )
+  );
+  zip.file(
+    'Resources/Graphic.xml',
+    `<?xml version="1.0" encoding="UTF-8"?><idPkg:Graphic xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging"><Color Self="Color/Black&amp;Gold" Name="Siyah &amp; Alt&#x131;n"/></idPkg:Graphic>`
+  );
+  zip.file(
+    'Resources/Fonts.xml',
+    `<?xml version="1.0" encoding="UTF-8"?><idPkg:Fonts xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging"><FontFamily Self="ff1" Name="Source Serif &amp; &#x130;talik"/></idPkg:Fonts>`
+  );
+
+  const report = await inspectIdmlBuffer(await zip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'ordered-entities',
+    fileName: 'ordered-entities.idml',
+  });
+
+  // designmap.xml @_src decoded cleanly with no MISSING_DESIGNMAP_TARGET
+  assert.equal(
+    report.findings.some((f) => f.code === 'MISSING_DESIGNMAP_TARGET'),
+    false
+  );
+
+  const story = report.stories.find((s) => s.storyId === 'u201')!;
+  assert.equal(story.editSafety, 'safe-editable');
+  assert.equal(story.sampleExcerpt, 'Alpha\nBeta\nİstanbul & Ankara');
+  assert.equal(story.wordCount, 5);
+  assert.equal(story.paragraphCount, 3);
+  assert.ok(story.appliedParagraphStyles.includes('ParagraphStyle/Q&A'));
+  assert.ok(story.appliedCharacterStyles.includes('CharacterStyle/Vurgu&1'));
+
+  const qaStyle = report.styles.find((s) => s.styleId === 'ParagraphStyle/Q&A');
+  assert.ok(qaStyle, 'Entity-encoded ParagraphStyle/Q&amp;A must decode to ParagraphStyle/Q&A');
+  assert.equal(qaStyle.name, 'Soru & Cevap İçin');
+  assert.equal(qaStyle.fontFamily, 'Fraunces & Sans');
+  assert.ok(report.swatches.includes('Siyah & Altın'));
+  assert.ok(report.fonts.includes('Source Serif & İtalik'));
+
+  // Direct <ParagraphStyleRange><Br/></ParagraphStyleRange> case
+  const directBrZip = await JSZip.loadAsync(base);
+  directBrZip.file(
+    'Stories/Story_u201.xml',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
+  <Story Self="u201">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana"><CharacterStyleRange><Content>Alpha</Content></CharacterStyleRange></ParagraphStyleRange>
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana"><Br/></ParagraphStyleRange>
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana"><CharacterStyleRange><Content>Beta</Content></CharacterStyleRange></ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`
+  );
+  const directBrReport = await inspectIdmlBuffer(await directBrZip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'direct-br',
+    fileName: 'direct-br.idml',
+  });
+  const directBrStory = directBrReport.stories.find((s) => s.storyId === 'u201')!;
+  assert.equal(directBrStory.sampleExcerpt, 'Alpha\nBeta');
+  assert.equal(directBrStory.wordCount, 2);
+  assert.equal(directBrStory.paragraphCount, 2);
+
+  // DOCTYPE and <!ENTITY> payloads continue to fail closed via assertXmlSafeNoEntities
+  const xxeZip = await JSZip.loadAsync(base);
+  const storyXml = await xxeZip.file('Stories/Story_u201.xml')!.async('string');
+  xxeZip.file('Stories/Story_u201.xml', `<!DOCTYPE Story [<!ENTITY xxe "boom">]>${storyXml}`);
+  const xxeBuf = await xxeZip.generateAsync({ type: 'nodebuffer' });
+  await assert.rejects(
+    () => inspectIdmlBuffer(xxeBuf, { fileId: 'xxe', fileName: 'xxe.idml' }),
+    /GUVENLIK_IHLALI_XXE/
   );
 });

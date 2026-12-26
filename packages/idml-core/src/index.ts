@@ -23,8 +23,19 @@ import {
   type Point2D,
   type TransformResolution,
 } from './geometry.ts';
+import {
+  UNSUPPORTED_STORY_LOCAL_TAGS,
+  createOrderedStoryXmlParser,
+  getLocalName,
+  getOrderedChildren,
+  getOrderedTagName,
+  type OrderedXmlNode,
+} from './story-ast.ts';
+import { decodeXmlEntities } from './xml-entities.ts';
 export * from './geometry.ts';
 export * from './geometry/comparison.ts';
+export { UNSUPPORTED_STORY_LOCAL_TAGS } from './story-ast.ts';
+export { decodeXmlEntities } from './xml-entities.ts';
 
 export interface IdmlParseOptions {
   fileId: string;
@@ -536,21 +547,53 @@ function resolveNodeBoundsInSpread(
   }
 }
 
-function extractTextFromContentNode(contentNode: unknown): string {
-  if (contentNode === undefined || contentNode === null) return '';
-  if (typeof contentNode === 'string' || typeof contentNode === 'number') {
-    return String(contentNode);
-  }
-  if (Array.isArray(contentNode)) {
-    return contentNode.map(extractTextFromContentNode).join('');
-  }
-  if (typeof contentNode === 'object') {
-    const obj = contentNode as Record<string, unknown>;
-    if ('#text' in obj) {
-      return String(obj['#text'] ?? '');
+function findOrderedStoryNode(
+  ast: OrderedXmlNode[]
+): { storyNode: OrderedXmlNode; storyTagName: string } | null {
+  for (const node of ast) {
+    const tagName = getOrderedTagName(node);
+    if (!tagName || tagName.startsWith('?')) continue;
+    const localName = getLocalName(tagName);
+    if (localName === 'Story') {
+      if (tagName === 'idPkg:Story') {
+        const nested = findOrderedStoryNode(getOrderedChildren(node, tagName));
+        if (nested) return nested;
+      } else {
+        return { storyNode: node, storyTagName: tagName };
+      }
     }
   }
-  return '';
+  return null;
+}
+
+function extractOrderedContentText(
+  nodes: OrderedXmlNode[],
+  unsupportedSet: Set<string>
+): string {
+  let out = '';
+  for (const child of nodes) {
+    if ('#text' in child && child['#text'] !== undefined && child['#text'] !== null) {
+      out += decodeXmlEntities(String(child['#text']));
+      continue;
+    }
+    if ('__cdata' in child && Array.isArray(child['__cdata'])) {
+      for (const cdataPart of child['__cdata'] as OrderedXmlNode[]) {
+        if ('#text' in cdataPart && cdataPart['#text'] !== undefined && cdataPart['#text'] !== null) {
+          out += String(cdataPart['#text']);
+        }
+      }
+      continue;
+    }
+    if ('__comment' in child) continue;
+    const childTag = getOrderedTagName(child);
+    if (!childTag || childTag.startsWith('?')) continue;
+    const localName = getLocalName(childTag);
+    if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
+      unsupportedSet.add(localName);
+    }
+    out += extractOrderedContentText(getOrderedChildren(child, childTag), unsupportedSet);
+  }
+  return out;
 }
 
 interface DiscoveredFrameItem {
@@ -718,10 +761,18 @@ export async function inspectIdmlBuffer(
 
   const idmlVersion = typeof docNode['@_DOMVersion'] === 'string' ? docNode['@_DOMVersion'] : null;
 
-  const declaredStoryRefs = toArray(docNode['idPkg:Story']).map((n: any) => n?.['@_src']).filter(Boolean);
-  const declaredSpreadRefs = toArray(docNode['idPkg:Spread']).map((n: any) => n?.['@_src']).filter(Boolean);
-  const declaredMasterRefs = toArray(docNode['idPkg:MasterSpread']).map((n: any) => n?.['@_src']).filter(Boolean);
-  const declaredLayerRefs = toArray(docNode['idPkg:Layer']).map((n: any) => n?.['@_src']).filter(Boolean);
+  const declaredStoryRefs = toArray(docNode['idPkg:Story'])
+    .map((n: any) => (n?.['@_src'] ? decodeXmlEntities(String(n['@_src'])) : ''))
+    .filter(Boolean);
+  const declaredSpreadRefs = toArray(docNode['idPkg:Spread'])
+    .map((n: any) => (n?.['@_src'] ? decodeXmlEntities(String(n['@_src'])) : ''))
+    .filter(Boolean);
+  const declaredMasterRefs = toArray(docNode['idPkg:MasterSpread'])
+    .map((n: any) => (n?.['@_src'] ? decodeXmlEntities(String(n['@_src'])) : ''))
+    .filter(Boolean);
+  const declaredLayerRefs = toArray(docNode['idPkg:Layer'])
+    .map((n: any) => (n?.['@_src'] ? decodeXmlEntities(String(n['@_src'])) : ''))
+    .filter(Boolean);
   const layerVisibility = new Map<string, boolean>();
   for (const layer of toArray(docNode.Layer)) {
     const layerId = typeof layer?.['@_Self'] === 'string' ? layer['@_Self'] : undefined;
@@ -1038,7 +1089,9 @@ export async function inspectIdmlBuffer(
     });
   }
 
-  // Parse Stories/*.xml
+  // Parse Stories/*.xml using an order-preserving AST so interleaved Content/Br
+  // nodes never fuse and nested rich/XML-wrapped constructs are never missed.
+  const storyXmlParser = createOrderedStoryXmlParser();
   const stories: IdmlStoryRecord[] = [];
   const storyMap = new Map<string, IdmlStoryRecord>();
   const storyEntries = zipManifest.filter((e) => e.category === 'story');
@@ -1047,58 +1100,81 @@ export async function inspectIdmlBuffer(
     const xmlText = rawFiles.get(entry.path);
     if (!xmlText) continue;
 
-    let parsed: any;
+    let parsedAst: OrderedXmlNode[];
     try {
-      parsed = xmlParser.parse(xmlText);
+      parsedAst = storyXmlParser.parse(xmlText) as OrderedXmlNode[];
     } catch (err) {
       throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${(err as Error).message}).`);
     }
 
-    const pkgNode = parsed['idPkg:Story'] || parsed;
-    const storyNode = pkgNode?.Story;
-    if (!storyNode) continue;
+    const located = findOrderedStoryNode(parsedAst);
+    if (!located) continue;
+    const { storyNode, storyTagName } = located;
 
-    const storyId = String(storyNode['@_Self'] || '');
+    const storyAttrs = storyNode[':@'] ?? {};
+    const storyId = storyAttrs['@_Self'] ? decodeXmlEntities(String(storyAttrs['@_Self'])) : '';
     if (!storyId) continue;
 
-    const pRanges = toArray(storyNode.ParagraphStyleRange);
     const appliedPStyles = new Set<string>();
     const appliedCStyles = new Set<string>();
     const unsupportedSet = new Set<string>();
     const textChunks: string[] = [];
+    let paragraphRangeCount = 0;
     let paragraphMarkCount = 0;
 
-    for (const pr of pRanges) {
-      if (pr['@_AppliedParagraphStyle']) {
-        appliedPStyles.add(String(pr['@_AppliedParagraphStyle']));
-      }
-      if (pr.Table) unsupportedSet.add('Table');
-      if (pr.Footnote) unsupportedSet.add('Footnote');
-      if (pr.Note) unsupportedSet.add('Note');
-      if (pr.AnchoredObjectSetting) unsupportedSet.add('AnchoredObject');
+    const walkStoryNodes = (nodes: OrderedXmlNode[], inProperties: boolean): void => {
+      for (const node of nodes) {
+        if ('#text' in node || '__cdata' in node || '__comment' in node) continue;
+        const tagName = getOrderedTagName(node);
+        if (!tagName || tagName.startsWith('?')) continue;
+        const localName = getLocalName(tagName);
+        const attrs = node[':@'] ?? {};
+        const children = getOrderedChildren(node, tagName);
 
-      const cRanges = toArray(pr.CharacterStyleRange);
-      for (const cr of cRanges) {
-        if (cr['@_AppliedCharacterStyle']) {
-          appliedCStyles.add(String(cr['@_AppliedCharacterStyle']));
-        }
-        if (cr.Table) unsupportedSet.add('Table');
-        if (cr.Footnote) unsupportedSet.add('Footnote');
-        if (cr.Note) unsupportedSet.add('Note');
-        if (cr.HyperlinkTextSource) unsupportedSet.add('HyperlinkTextSource');
-        if (cr.AnchoredObjectSetting || cr.TextFrame || cr.Rectangle) {
-          unsupportedSet.add('AnchoredObject');
+        if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
+          unsupportedSet.add(localName);
         }
 
-        const contentText = extractTextFromContentNode(cr.Content);
-        if (contentText) textChunks.push(contentText);
-        if (cr.Br !== undefined) {
-          const marks = toArray(cr.Br);
-          paragraphMarkCount += marks.length;
-          textChunks.push('\n'.repeat(marks.length));
+        if (inProperties || localName === 'Properties') {
+          walkStoryNodes(children, true);
+          continue;
         }
+
+        if (localName === 'ParagraphStyleRange') {
+          paragraphRangeCount++;
+          if (attrs['@_AppliedParagraphStyle']) {
+            appliedPStyles.add(decodeXmlEntities(String(attrs['@_AppliedParagraphStyle'])));
+          }
+          walkStoryNodes(children, false);
+          continue;
+        }
+
+        if (localName === 'CharacterStyleRange') {
+          if (attrs['@_AppliedCharacterStyle']) {
+            appliedCStyles.add(decodeXmlEntities(String(attrs['@_AppliedCharacterStyle'])));
+          }
+          walkStoryNodes(children, false);
+          continue;
+        }
+
+        if (localName === 'Content') {
+          const contentText = extractOrderedContentText(children, unsupportedSet);
+          if (contentText) textChunks.push(contentText);
+          continue;
+        }
+
+        if (localName === 'Br') {
+          paragraphMarkCount++;
+          textChunks.push('\n');
+          walkStoryNodes(children, false);
+          continue;
+        }
+
+        walkStoryNodes(children, false);
       }
-    }
+    };
+
+    walkStoryNodes(getOrderedChildren(storyNode, storyTagName), false);
 
     const fullText = textChunks.join('');
     const words = fullText ? fullText.split(/\s+/).filter(Boolean) : [];
@@ -1165,10 +1241,10 @@ export async function inspectIdmlBuffer(
     const record: IdmlStoryRecord = {
       storyId,
       filePath: entry.path,
-      storyTitle: storyNode['@_StoryTitle'] ? String(storyNode['@_StoryTitle']) : undefined,
+      storyTitle: storyAttrs['@_StoryTitle'] ? decodeXmlEntities(String(storyAttrs['@_StoryTitle'])) : undefined,
       characterCount: fullText.length,
       wordCount: words.length,
-      paragraphCount: pRanges.length === 0 ? 0 : paragraphMarkCount + 1,
+      paragraphCount: paragraphRangeCount === 0 ? 0 : paragraphMarkCount + 1,
       sampleExcerpt: fullText.slice(0, 260),
       appliedParagraphStyles: Array.from(appliedPStyles),
       appliedCharacterStyles: Array.from(appliedCStyles),
@@ -1402,34 +1478,37 @@ export async function inspectIdmlBuffer(
         if (!groupNode) return;
         const direct = toArray(groupNode[tagName]);
         for (const s of direct) {
-          const styleId = String(s['@_Self'] || '');
+          const styleId = decodeXmlEntities(String(s['@_Self'] || ''));
           if (!styleId) continue;
           const fontProp = s.Properties?.AppliedFont;
-          const fontFamily =
+          const rawFontFamily =
             typeof fontProp === 'string'
               ? fontProp
               : fontProp?.['#text']
               ? String(fontProp['#text'])
               : null;
+          const fontFamily = rawFontFamily !== null ? decodeXmlEntities(rawFontFamily) : null;
           const pointSize = s['@_PointSize'] ? Number(s['@_PointSize']) : null;
           const leadingProp = s.Properties?.Leading;
-          const leading =
+          const rawLeading =
             typeof leadingProp === 'string' || typeof leadingProp === 'number'
               ? String(leadingProp)
               : leadingProp?.['#text']
               ? String(leadingProp['#text'])
               : null;
+          const leading = rawLeading !== null ? decodeXmlEntities(rawLeading) : null;
           const basedOnProp = s.Properties?.BasedOn;
-          const basedOn =
+          const rawBasedOn =
             typeof basedOnProp === 'string'
               ? basedOnProp
               : basedOnProp?.['#text']
               ? String(basedOnProp['#text'])
               : null;
+          const basedOn = rawBasedOn !== null ? decodeXmlEntities(rawBasedOn) : null;
 
           styles.push({
             styleId,
-            name: String(s['@_Name'] || styleId),
+            name: s['@_Name'] ? decodeXmlEntities(String(s['@_Name'])) : styleId,
             kind,
             basedOn,
             fontFamily,
@@ -1459,7 +1538,7 @@ export async function inspectIdmlBuffer(
       const root = graphicDoc['idPkg:Graphic'] || graphicDoc;
       for (const c of toArray(root.Color)) {
         if (c['@_Self'] || c['@_Name']) {
-          swatches.push(String(c['@_Name'] || c['@_Self']));
+          swatches.push(decodeXmlEntities(String(c['@_Name'] || c['@_Self'])));
         }
       }
     } catch {
@@ -1475,7 +1554,7 @@ export async function inspectIdmlBuffer(
       const root = fontsDoc['idPkg:Fonts'] || fontsDoc;
       for (const ff of toArray(root.FontFamily)) {
         if (ff['@_Name']) {
-          fonts.push(String(ff['@_Name']));
+          fonts.push(decodeXmlEntities(String(ff['@_Name'])));
         }
       }
     } catch {
