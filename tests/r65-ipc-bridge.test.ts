@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
+import { runInNewContext } from 'node:vm';
+import { DEFAULT_HOST_RUNTIME_JSX_PATH } from '../packages/native-bridge/src/appleevent-runner.ts';
 import { forwardReadIpcStdio } from '../src/server/mcp/read-ipc-bridge.ts';
 import { READ_IPC_MAX_FRAME, type ReadIpcFrameChannel } from '../src/server/mcp/read-ipc-contract.ts';
 
@@ -78,4 +81,60 @@ test('forwards notifications and ends without waiting for a reply', async () => 
   await running;
   assert.deepEqual(c.sent, [notification]);
   assert.equal(c.closed(), true);
+});
+
+test('preserves raw U+2028, U+2029, surrogate pairs, and Turkish text across stdio IPC and ExtendScript ES3 JSON parser', async () => {
+  const c = channel(), input = new PassThrough(), output = new PassThrough();
+  let received = '';
+  output.on('data', b => { received += b.toString(); });
+  const running = forwardReadIpcStdio(c.port, input, output);
+  const request = {
+    jsonrpc: '2.0',
+    id: 'tr-ipc-1',
+    method: 'tools/call',
+    params: {
+      text: 'Satır\u2028sonu ve Paragraf\u2029ayırıcı — Çğıİöşü 😀',
+    },
+  };
+  input.end(JSON.stringify(request) + '\n');
+  await tick();
+  assert.deepEqual(c.sent, [request]);
+  const response = {
+    jsonrpc: '2.0',
+    id: 'tr-ipc-1',
+    result: { text: 'İstanbul\u2028ılık\u2029öğle 😀' },
+  };
+  c.reply(response);
+  await running;
+  assert.equal(received, JSON.stringify(response) + '\n');
+
+  // Verify the ExtendScript host runtime ES3 JSON parser in an isolated VM context without global JSON.
+  const jsxSource = readFileSync(DEFAULT_HOST_RUNTIME_JSX_PATH, 'utf8');
+  const maxDepthMatch = jsxSource.match(/var MAX_JSON_DEPTH = \d+;/);
+  const isFiniteMatch = jsxSource.match(/function isFiniteNum\(v\) \{[\s\S]*?\n  \}/);
+  const parserStart = jsxSource.indexOf('  function parseJsonEs3(text) {');
+  const parserEnd = jsxSource.indexOf('  function readUtf8File(filePath) {');
+  assert.ok(maxDepthMatch && isFiniteMatch && parserStart >= 0 && parserEnd > parserStart);
+
+  const es3JsonParse = runInNewContext(
+    ['(function () {', maxDepthMatch[0], isFiniteMatch[0], jsxSource.slice(parserStart, parserEnd), 'return jsonParse;', '})();'].join('\n'),
+    {
+      JSON: undefined,
+      eval: () => { throw new Error('eval-must-not-be-called'); },
+      Number,
+      String,
+      Array,
+      Object,
+      Error,
+      isNaN,
+      isFinite,
+    },
+    { timeout: 2000 },
+  ) as (text: string) => unknown;
+
+  const decoded = structuredClone(es3JsonParse(received.trim())) as typeof response;
+  assert.deepEqual(decoded, response);
+  assert.equal(es3JsonParse('"\\uD83D\\uDE00 Çğıİöşü\u2028\u2029"'), '😀 Çğıİöşü\u2028\u2029');
+  assert.throws(() => es3JsonParse('{"bad": [1, 2,]}'), /json-/);
+  assert.throws(() => es3JsonParse('{"a":'.repeat(33) + '1' + '}'.repeat(33)), /json-max-depth-exceeded/);
 });

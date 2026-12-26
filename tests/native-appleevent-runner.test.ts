@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import {
+  createOsascriptAppleEventRunner,
   createSingleFlightQueue,
   DEFAULT_HOST_RUNTIME_JSX_PATH,
+  escapeExtendScriptString,
   executeGoalATask02NativeExperiment,
   type AppleEventDispatchInput,
   type AppleEventDispatchOutput,
@@ -343,5 +347,330 @@ test('executeGoalATask02NativeExperiment refuses output directories outside .loc
   } finally {
     host.cleanup();
     await rm(outsideDir, { recursive: true, force: true });
+  }
+});
+
+function loadEs3JsonParseWithoutGlobalJson(): (text: string) => unknown {
+  const maxDepthMatch = jsxSource.match(/var MAX_JSON_DEPTH = \d+;/);
+  const isFiniteMatch = jsxSource.match(/function isFiniteNum\(v\) \{[\s\S]*?\n  \}/);
+  const parserStart = jsxSource.indexOf('  function parseJsonEs3(text) {');
+  const parserEnd = jsxSource.indexOf('  function readUtf8File(filePath) {');
+  assert.ok(maxDepthMatch, 'MAX_JSON_DEPTH constant must exist in host runtime');
+  assert.ok(isFiniteMatch, 'isFiniteNum helper must exist in host runtime');
+  assert.ok(parserStart >= 0 && parserEnd > parserStart, 'parseJsonEs3 and jsonParse must exist in host runtime');
+
+  const snippet = [
+    '(function () {',
+    maxDepthMatch[0],
+    isFiniteMatch[0],
+    jsxSource.slice(parserStart, parserEnd),
+    'return jsonParse;',
+    '})();',
+  ].join('\n');
+
+  const sandbox = {
+    JSON: undefined,
+    eval: () => {
+      throw new Error('eval-must-not-be-called');
+    },
+    Number,
+    String,
+    Array,
+    Object,
+    Error,
+    isNaN,
+    isFinite,
+  };
+
+  const fn = runInNewContext(snippet, sandbox, { timeout: 2000 });
+  assert.equal(typeof fn, 'function');
+  return fn as (text: string) => unknown;
+}
+
+test('folioweave-host-runtime.jsx removes eval() and pure ES3 jsonParse decodes RFC 8259 payloads including raw U+2028, U+2029, surrogate pairs, and Turkish text without global JSON', () => {
+  assert.equal(/\beval\s*\(/.test(jsxSource), false, 'host runtime must not contain eval(...)');
+  const jsonParse = loadEs3JsonParseWithoutGlobalJson();
+
+  const rawPayload =
+    '{' +
+    '"lineSep":"Satır\u2028sonu",' +
+    '"paraSep":"Paragraf\u2029ayırıcı",' +
+    '"turkish":"ÇğıİöşüçĞIİÖŞÜ — İstanbul\'da ılık öğle",' +
+    '"surrogate":"\\uD83D\\uDE00\\uD83C\\uDDF9\\uD83C\\uDDF7",' +
+    '"escapes":"\\"\\\\\\/\\b\\f\\n\\r\\t",' +
+    '"numbers":[0,-0,42,-17.25,1e5,-2.5E-3],' +
+    '"bools":[true,false,null],' +
+    '"emptyObj":{},' +
+    '"emptyArr":[]' +
+    '}';
+
+  const decoded = structuredClone(jsonParse(rawPayload)) as Record<string, unknown>;
+  assert.equal(decoded.lineSep, 'Satır\u2028sonu');
+  assert.equal(decoded.paraSep, 'Paragraf\u2029ayırıcı');
+  assert.equal(decoded.turkish, "ÇğıİöşüçĞIİÖŞÜ — İstanbul'da ılık öğle");
+  assert.equal(decoded.surrogate, '😀🇹🇷');
+  assert.equal(decoded.escapes, '"\\/\b\f\n\r\t');
+  assert.deepEqual(decoded.numbers, [0, -0, 42, -17.25, 100000, -0.0025]);
+  assert.deepEqual(decoded.bools, [true, false, null]);
+  assert.deepEqual(decoded.emptyObj, {});
+  assert.deepEqual(decoded.emptyArr, []);
+});
+
+test('pure ES3 jsonParse enforces max nesting depth 32 and rejects malformed JSON and JS expressions without global JSON', () => {
+  const jsonParse = loadEs3JsonParseWithoutGlobalJson();
+
+  // Exact boundary matching appleevent-runner.ts (depth 0..32 allowed, depth 33 rejected)
+  const depth32 = '['.repeat(32) + '1' + ']'.repeat(32);
+  const parsed32 = jsonParse(depth32);
+  assert.ok(Array.isArray(parsed32));
+
+  const depth33 = '['.repeat(33) + '1' + ']'.repeat(33);
+  assert.throws(() => jsonParse(depth33), /json-max-depth-exceeded/);
+
+  const malformedCases: Array<[string, string]> = [
+    ['empty string', ''],
+    ['whitespace only', '   \t\r\n  '],
+    ['trailing comma in array', '[1, 2,]'],
+    ['trailing comma in object', '{"a": 1,}'],
+    ['single-quoted string', "{'a': 'b'}"],
+    ['unquoted object key', '{a: 1}'],
+    ['leading zero positive', '01'],
+    ['leading zero negative', '-01'],
+    ['leading plus', '+1'],
+    ['trailing decimal point', '1.'],
+    ['leading decimal point', '.5'],
+    ['incomplete exponent', '1e+'],
+    ['unescaped newline control char', '"hello\nworld"'],
+    ['unescaped NUL control char', '"hello\u0000world"'],
+    ['invalid escape sequence', '"\\x20"'],
+    ['truncated unicode escape', '"\\u123"'],
+    ['non-hex unicode escape', '"\\u123g"'],
+    ['unterminated string', '"unterminated'],
+    ['unterminated array', '[1, 2'],
+    ['unterminated object', '{"a": 1'],
+    ['non-JSON whitespace U+2028 outside string', '\u2028{}'],
+    ['BOM prefix', '\uFEFF{}'],
+    ['trailing garbage', '{} []'],
+    ['forbidden __proto__ key', '{"__proto__": {"polluted": true}}'],
+    ['arbitrary JS IIFE', '(function(){ return 1; })()'],
+    ['JS arithmetic expression', '1 + 1'],
+  ];
+
+  for (const [label, input] of malformedCases) {
+    assert.throws(() => jsonParse(input), `expected malformed JSON (${label}) to throw`);
+  }
+});
+
+test('folioweave-host-runtime.jsx executes place-docx-target-story without global JSON and preserves raw U+2028, U+2029, Turkish text, and surrogate pairs', () => {
+  const files = new Map<string, string>();
+  const paramsPath = '/tmp/fw-es3-place-params.json';
+  const resultPath = '/tmp/fw-es3-place-result.json';
+  const heartbeatPath = '/tmp/fw-es3-place-heartbeat.json';
+
+  class InMemoryFile {
+    readonly fsName: string;
+    encoding = 'UTF-8';
+    lineFeed = 'Unix';
+    constructor(inputPath: string | InMemoryFile) {
+      this.fsName = typeof inputPath === 'string' ? inputPath : inputPath.fsName;
+    }
+    get exists(): boolean {
+      return files.has(this.fsName);
+    }
+    open(_mode: 'r' | 'w'): boolean {
+      return true;
+    }
+    read(): string {
+      return files.get(this.fsName) ?? '';
+    }
+    write(content: string): void {
+      files.set(this.fsName, content);
+    }
+    close(): void {}
+  }
+
+  let storyContents = '';
+  const story = {
+    id: 401,
+    isValid: true,
+    overflows: false,
+    textContainers: { length: 1 },
+    get contents() {
+      return storyContents;
+    },
+    set contents(val: string) {
+      storyContents = val;
+    },
+    insertionPoints: {
+      item(_idx: number) {
+        return {
+          set contents(val: string) {
+            storyContents += val;
+          },
+        };
+      },
+    },
+    get characters() {
+      return { length: storyContents.length };
+    },
+    get paragraphs() {
+      const parts = storyContents.split('\r');
+      return {
+        length: parts.length,
+        item(_idx: number) {
+          return { appliedParagraphStyle: null };
+        },
+      };
+    },
+  };
+
+  const doc = {
+    id: 42,
+    name: 'manuscript.indd',
+    fullName: new InMemoryFile('/tmp/manuscript.indd'),
+    saved: true,
+    modified: false,
+    textPreferences: { typographersQuotes: true },
+    stories: {
+      length: 1,
+      itemByID(id: number) {
+        return id === 401 ? story : null;
+      },
+      item(i: number) {
+        return i === 0 ? story : null;
+      },
+    },
+    paragraphStyles: {
+      itemByName(_name: string) {
+        return { isValid: false };
+      },
+    },
+  };
+
+  const app = {
+    modalState: false,
+    scriptPreferences: { userInteractionLevel: 'INTERACT_WITH_ALL' },
+    documents: {
+      length: 1,
+      item(i: number) {
+        return i === 0 ? doc : null;
+      },
+    },
+  };
+
+  const block1Text = 'İlk satır\u2028ikinci satır — Çğıİöşü';
+  const block2Text = 'Paragraf\u2029ayırıcı ve emoji 😀';
+  const rawParams = JSON.stringify(
+    {
+      operation: 'place-docx-target-story',
+      expectedNativeDocumentId: '42',
+      expectedPath: '/tmp/manuscript.indd',
+      targetStoryId: '401',
+      blocks: [
+        { text: block1Text, styleName: 'Body' },
+        { text: block2Text, styleName: 'Body' },
+      ],
+    },
+    null,
+    2,
+  );
+  // Confirm JSON.stringify emits raw U+2028 and U+2029 (the original failure trigger).
+  assert.ok(rawParams.includes('\u2028'));
+  assert.ok(rawParams.includes('\u2029'));
+  files.set(paramsPath, rawParams);
+
+  const runRuntime = () =>
+    String(
+      runInNewContext(
+        jsxSource,
+        {
+          __FW_PARAMS_PATH: paramsPath,
+          __FW_RESULT_PATH: resultPath,
+          __FW_HEARTBEAT_PATH: heartbeatPath,
+          JSON: undefined,
+          eval: () => {
+            throw new Error('eval-must-not-be-called');
+          },
+          app,
+          File: InMemoryFile,
+          UserInteractionLevels: { NEVER_INTERACT: 'NEVER_INTERACT' },
+          NothingEnum: { NOTHING: Symbol('NOTHING') },
+          Date,
+          Math,
+          String,
+          Number,
+          Boolean,
+          Array,
+          Object,
+          RegExp,
+          Error,
+          isNaN,
+          isFinite,
+        },
+        { timeout: 2000 },
+      ),
+    );
+
+  const stdout = runRuntime();
+  assert.equal(stdout, 'OK');
+  assert.equal(storyContents, `${block1Text}\r${block2Text}`);
+  const result = JSON.parse(files.get(resultPath) ?? '{}') as Record<string, unknown>;
+  assert.equal(result.ok, true);
+  assert.equal(result.storyContents, `${block1Text}\r${block2Text}`);
+
+  // Excessive nesting depth in params fails cleanly with ok: false.
+  files.set(paramsPath, '['.repeat(33) + '1' + ']'.repeat(33));
+  const depthOut = runRuntime();
+  assert.match(depthOut, /^ERR:json-max-depth-exceeded/);
+  const depthResult = JSON.parse(files.get(resultPath) ?? '{}') as Record<string, unknown>;
+  assert.equal(depthResult.ok, false);
+  assert.equal(depthResult.error, 'json-max-depth-exceeded');
+});
+
+test('escapeExtendScriptString escapes U+2028 and U+2029 and bootstrap.jsx emits valid ES3 string literals', async () => {
+  const input = '/tmp/sayı\u2028bölüm\u2029dosya.json';
+  const escaped = escapeExtendScriptString(input);
+  assert.equal(escaped.includes('\u2028'), false, 'raw U+2028 must be escaped');
+  assert.equal(escaped.includes('\u2029'), false, 'raw U+2029 must be escaped');
+  assert.ok(escaped.includes('\\u2028'));
+  assert.ok(escaped.includes('\\u2029'));
+  assert.equal(runInNewContext(escaped), input);
+
+  // Verify bootstrap.jsx generated by createOsascriptAppleEventRunner escapes U+2028/U+2029 in paths.
+  const baseTemp = mkdtempSync(path.join(tmpdir(), 'fw-es3-bootstrap-'));
+  const runDirWithSeps = path.join(baseTemp, 'run\u2028sep\u2029dir');
+  try {
+    await mkdir(runDirWithSeps, { mode: 0o700 });
+    const mockSpawn = (() => {
+      const child = new EventEmitter() as any;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.pid = 99999;
+      child.kill = () => true;
+      setImmediate(async () => {
+        child.emit('spawn');
+        const resultPath = path.join(runDirWithSeps, 'step_1-result.json');
+        await writeFile(resultPath, JSON.stringify({ ok: true }), 'utf8');
+        child.stdout.end('OK\n');
+        child.stderr.end();
+        child.emit('close', 0, null);
+      });
+      return child;
+    }) as any;
+
+    const runner = createOsascriptAppleEventRunner({ spawn: mockSpawn });
+    const out = await runner({
+      runDir: runDirWithSeps,
+      stepName: 'step_1',
+      params: { operation: 'preflight-host', note: 'a\u2028b\u2029c' },
+    });
+
+    const bootstrapContent = await readFile(out.bootstrapPath, 'utf8');
+    assert.equal(bootstrapContent.includes('\u2028'), false, 'bootstrap.jsx must not contain raw U+2028');
+    assert.equal(bootstrapContent.includes('\u2029'), false, 'bootstrap.jsx must not contain raw U+2029');
+    assert.ok(bootstrapContent.includes('\\u2028'));
+    assert.ok(bootstrapContent.includes('\\u2029'));
+  } finally {
+    rmSync(baseTemp, { recursive: true, force: true });
   }
 });

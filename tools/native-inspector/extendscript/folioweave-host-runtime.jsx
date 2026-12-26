@@ -13,6 +13,7 @@
   var MAX_TEXT = 256;
   var MAX_PATH_CHARS = 2048;
   var MAX_STORY_CHARS = 262144;
+  var MAX_JSON_DEPTH = 32;
   var FIXTURE_TEXT = "FolioWeave synthetic inspection fixture.";
 
   function pad2(n) {
@@ -107,13 +108,254 @@
     return "null";
   }
 
+  function parseJsonEs3(text) {
+    var s = String(text);
+    var len = s.length;
+    var pos = 0;
+
+    function isDigit(code) {
+      return code >= 0x30 && code <= 0x39;
+    }
+
+    function skipWs() {
+      while (pos < len) {
+        var c = s.charCodeAt(pos);
+        if (c === 0x20 || c === 0x09 || c === 0x0A || c === 0x0D) {
+          pos++;
+        } else {
+          break;
+        }
+      }
+    }
+
+    function parseHex4() {
+      if (pos + 4 > len) {
+        throw new Error("json-invalid-unicode-escape");
+      }
+      var val = 0;
+      for (var i = 0; i < 4; i++) {
+        var c = s.charCodeAt(pos);
+        var digit;
+        if (c >= 0x30 && c <= 0x39) digit = c - 0x30;
+        else if (c >= 0x41 && c <= 0x46) digit = c - 0x41 + 10;
+        else if (c >= 0x61 && c <= 0x66) digit = c - 0x61 + 10;
+        else throw new Error("json-invalid-unicode-escape");
+        val = (val << 4) | digit;
+        pos++;
+      }
+      return String.fromCharCode(val);
+    }
+
+    function parseString() {
+      if (s.charCodeAt(pos) !== 0x22) {
+        throw new Error("json-expected-string");
+      }
+      pos++;
+      var parts = null;
+      var chunkStart = pos;
+      while (pos < len) {
+        var code = s.charCodeAt(pos);
+        if (code === 0x22) {
+          var tail = s.slice(chunkStart, pos);
+          pos++;
+          if (parts === null) return tail;
+          if (tail.length > 0) parts.push(tail);
+          return parts.join("");
+        }
+        if (code === 0x5C) {
+          if (parts === null) parts = [];
+          if (pos > chunkStart) parts.push(s.slice(chunkStart, pos));
+          pos++;
+          if (pos >= len) throw new Error("json-unterminated-escape");
+          var esc = s.charAt(pos);
+          pos++;
+          if (esc === '"') parts.push('"');
+          else if (esc === "\\") parts.push("\\");
+          else if (esc === "/") parts.push("/");
+          else if (esc === "b") parts.push("\b");
+          else if (esc === "f") parts.push("\f");
+          else if (esc === "n") parts.push("\n");
+          else if (esc === "r") parts.push("\r");
+          else if (esc === "t") parts.push("\t");
+          else if (esc === "u") parts.push(parseHex4());
+          else throw new Error("json-invalid-escape");
+          chunkStart = pos;
+        } else if (code < 0x20) {
+          throw new Error("json-unescaped-control-char");
+        } else {
+          // Raw U+2028, U+2029, Turkish/Unicode BMP and surrogate code units are legal in RFC 8259 strings.
+          pos++;
+        }
+      }
+      throw new Error("json-unterminated-string");
+    }
+
+    function parseNumber() {
+      var start = pos;
+      if (s.charCodeAt(pos) === 0x2D) {
+        pos++;
+      }
+      if (pos >= len || !isDigit(s.charCodeAt(pos))) {
+        throw new Error("json-invalid-number");
+      }
+      if (s.charCodeAt(pos) === 0x30) {
+        pos++;
+        if (pos < len && isDigit(s.charCodeAt(pos))) {
+          throw new Error("json-leading-zero");
+        }
+      } else {
+        pos++;
+        while (pos < len && isDigit(s.charCodeAt(pos))) {
+          pos++;
+        }
+      }
+      if (pos < len && s.charCodeAt(pos) === 0x2E) {
+        pos++;
+        if (pos >= len || !isDigit(s.charCodeAt(pos))) {
+          throw new Error("json-invalid-fraction");
+        }
+        while (pos < len && isDigit(s.charCodeAt(pos))) {
+          pos++;
+        }
+      }
+      if (pos < len && (s.charCodeAt(pos) === 0x65 || s.charCodeAt(pos) === 0x45)) {
+        pos++;
+        if (pos < len && (s.charCodeAt(pos) === 0x2B || s.charCodeAt(pos) === 0x2D)) {
+          pos++;
+        }
+        if (pos >= len || !isDigit(s.charCodeAt(pos))) {
+          throw new Error("json-invalid-exponent");
+        }
+        while (pos < len && isDigit(s.charCodeAt(pos))) {
+          pos++;
+        }
+      }
+      var num = Number(s.slice(start, pos));
+      if (!isFiniteNum(num)) {
+        throw new Error("json-number-out-of-range");
+      }
+      return num;
+    }
+
+    function parseArray(depth) {
+      pos++; // consume '['
+      skipWs();
+      var arr = [];
+      if (pos < len && s.charCodeAt(pos) === 0x5D) {
+        pos++;
+        return arr;
+      }
+      while (true) {
+        arr.push(parseValue(depth + 1));
+        skipWs();
+        if (pos >= len) throw new Error("json-unterminated-array");
+        var c = s.charCodeAt(pos);
+        if (c === 0x2C) {
+          pos++;
+          skipWs();
+        } else if (c === 0x5D) {
+          pos++;
+          return arr;
+        } else {
+          throw new Error("json-expected-comma-or-bracket");
+        }
+      }
+    }
+
+    function parseObject(depth) {
+      pos++; // consume '{'
+      skipWs();
+      var obj = {};
+      if (pos < len && s.charCodeAt(pos) === 0x7D) {
+        pos++;
+        return obj;
+      }
+      while (true) {
+        if (pos >= len || s.charCodeAt(pos) !== 0x22) {
+          throw new Error("json-expected-property-name");
+        }
+        var key = parseString();
+        if (key === "__proto__") {
+          throw new Error("json-forbidden-key:__proto__");
+        }
+        skipWs();
+        if (pos >= len || s.charCodeAt(pos) !== 0x3A) {
+          throw new Error("json-expected-colon");
+        }
+        pos++;
+        skipWs();
+        obj[key] = parseValue(depth + 1);
+        skipWs();
+        if (pos >= len) throw new Error("json-unterminated-object");
+        var c = s.charCodeAt(pos);
+        if (c === 0x2C) {
+          pos++;
+          skipWs();
+        } else if (c === 0x7D) {
+          pos++;
+          return obj;
+        } else {
+          throw new Error("json-expected-comma-or-brace");
+        }
+      }
+    }
+
+    function parseValue(depth) {
+      if (depth > MAX_JSON_DEPTH) {
+        throw new Error("json-max-depth-exceeded");
+      }
+      skipWs();
+      if (pos >= len) {
+        throw new Error("json-unexpected-end");
+      }
+      var c = s.charCodeAt(pos);
+      if (c === 0x7B) return parseObject(depth);
+      if (c === 0x5B) return parseArray(depth);
+      if (c === 0x22) return parseString();
+      if (c === 0x74) {
+        if (s.slice(pos, pos + 4) === "true") {
+          pos += 4;
+          return true;
+        }
+        throw new Error("json-invalid-literal");
+      }
+      if (c === 0x66) {
+        if (s.slice(pos, pos + 5) === "false") {
+          pos += 5;
+          return false;
+        }
+        throw new Error("json-invalid-literal");
+      }
+      if (c === 0x6E) {
+        if (s.slice(pos, pos + 4) === "null") {
+          pos += 4;
+          return null;
+        }
+        throw new Error("json-invalid-literal");
+      }
+      if (c === 0x2D || isDigit(c)) {
+        return parseNumber();
+      }
+      throw new Error("json-unexpected-token");
+    }
+
+    skipWs();
+    if (pos >= len) {
+      throw new Error("empty-json-input");
+    }
+    var result = parseValue(0);
+    skipWs();
+    if (pos !== len) {
+      throw new Error("json-unexpected-trailing-content");
+    }
+    return result;
+  }
+
   function jsonParse(text) {
     if (typeof JSON !== "undefined" && typeof JSON.parse === "function") {
       return JSON.parse(text);
     }
-    var trimmed = String(text).replace(/^\s+|\s+$/g, "");
-    if (!trimmed) throw new Error("empty-json-input");
-    return eval("(" + trimmed + ")");
+    return parseJsonEs3(text);
   }
 
   function readUtf8File(filePath) {
