@@ -112,16 +112,53 @@ export async function composeOverflowSafeV1(input: {
   const profile = resolveOverflowSafeProfile(reference);
   if (request.mode !== 'single' || request.articles.length !== 1) throw new CompositionRefusalError('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
   const item = request.articles[0]!;
-  if (item.articleId !== article.articleId || item.docxFileId !== article.sourceFileId || item.docxSha256 !== article.sourceSha256) {
+  const sourceDocxSha256 = sha256(sourceDocxBytes);
+  if (
+    item.articleId !== article.articleId ||
+    item.docxFileId !== article.sourceFileId ||
+    item.docxSha256 !== article.sourceSha256 ||
+    sourceDocxSha256 !== article.sourceSha256 ||
+    sourceDocxSha256 !== item.docxSha256
+  ) {
     throw new CompositionRefusalError('OVERFLOW_SOURCE_ARTICLE_IDENTITY_MISMATCH');
   }
   const ledger = await buildDocxContentLedger(sourceDocxBytes, {
     articleId: article.articleId, sourceFileId: article.sourceFileId, fileName: 'composition-source.docx',
   });
+  const hasEndnoteContent =
+    ledger.notes.some((note) => note.kind === 'endnote') ||
+    ledger.blocks.some((block) => block.noteReferences.some((ref) => ref.kind === 'endnote')) ||
+    article.segments.some(
+      (segment) =>
+        segment.role === 'endnote' ||
+        segment.noteKind === 'endnote' ||
+        segment.inlineFormatting.hasEndnoteRefs ||
+        (segment.referencedEndnoteIds?.length ?? 0) > 0
+    ) ||
+    (article.lossAccounting.endnotesDetected ?? 0) > 0 ||
+    (article.lossAccounting.unlinkedEndnotesCount ?? 0) > 0;
+  if (hasEndnoteContent) {
+    throw new CompositionRefusalError('OVERFLOW_UNSUPPORTED_DOCX_CONTENT:endnote');
+  }
   if (ledger.accounting.unsupportedConstructCount > 0 || ledger.blocks.some((block) => block.kind !== 'paragraph')) {
     throw new CompositionRefusalError('OVERFLOW_UNSUPPORTED_DOCX_CONTENT');
   }
   const projection = projectDocxLedgerParagraphs(ledger.blocks);
+  if (
+    projection.blocks.length !== article.segments.length ||
+    projection.blocks.some((projected, index) => {
+      const segment = article.segments[index];
+      return (
+        !segment ||
+        projected.segmentBlockId !== segment.sourceBlockId ||
+        projected.orderIndex !== segment.orderIndex ||
+        projected.role !== segment.role ||
+        projected.text !== segment.text
+      );
+    })
+  ) {
+    throw new CompositionRefusalError('OVERFLOW_SOURCE_BLOCK_BINDING_MISMATCH');
+  }
   if (
     projection.blocks.length !== item.blocks.length ||
     projection.blocks.some(
