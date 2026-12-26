@@ -1,17 +1,23 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Download, FileText, Layers, Loader2, ShieldCheck } from 'lucide-react';
+import React, { useState } from 'react';
 import {
-  ContentSegment,
-  digestIssueCompositionProposal,
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  FileText,
+  Layers,
+  Loader2,
+  SlidersHorizontal,
+} from 'lucide-react';
+import type {
   IdmlStoryRecord,
   IdmlStyleRecord,
   IssueCompositionRequest,
-  IssueCompositionRequestSchema,
-  SCHEMA_VERSION,
   StructuredArticle,
   UploadedFileRecord,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
+import { useIssueComposerState } from '../hooks/useIssueComposerState.ts';
+import { VirtualizedBlockInspectorDrawer } from './VirtualizedBlockInspectorDrawer.tsx';
 
 export interface ComposerMapping {
   articleId: string;
@@ -30,10 +36,6 @@ export interface EditableIssueComposerPanelProps {
   articles: StructuredArticle[];
   activeStories: IdmlStoryRecord[];
   styles: IdmlStyleRecord[];
-  mappings: ComposerMapping[];
-  onMappingsChange: (mappings: ComposerMapping[]) => void;
-  confirmed: boolean;
-  onConfirmationChange: (confirmed: boolean) => void;
   onCompose: (payload: IssueCompositionRequest) => Promise<void> | void;
   status?: 'idle' | 'loading' | 'refused' | 'success' | 'error';
   statusMessage?: string;
@@ -43,286 +45,713 @@ export interface EditableIssueComposerPanelProps {
   disabled?: boolean;
 }
 
-const inputClass = 'w-full min-w-0 rounded border border-[#D6CEBE] bg-white px-2.5 py-2 text-sm text-[#1C1917] focus:outline-none focus:ring-2 focus:ring-[#9A3412]';
-const panelClass = 'rounded-md border border-[#E7E2D8] bg-[#FBF9F5]';
-
-function blockIsBlocked(block: ContentSegment): boolean {
-  return block.preservationStatus !== 'preserved' || block.unsupportedFormattingFlags.length > 0 ||
-    block.inlineFormatting.isPartialRunFormatting || block.inlineFormatting.hasLinks || block.inlineFormatting.hasFootnoteRefs ||
-    block.role === 'table' || block.role === 'footnote' || block.role === 'endnote' || block.role === 'unsupported' || block.revisions.length > 0;
-}
-
-function blockNeedsCharacterStyle(block: ContentSegment): boolean {
-  return block.inlineFormatting.hasBold || block.inlineFormatting.hasItalic || block.inlineFormatting.hasUnderline ||
-    block.paragraphFormatting?.hasParagraphDefaultBold === true || block.paragraphFormatting?.hasParagraphDefaultItalic === true;
-}
+const selectClass =
+  'rounded-md border border-[#D6CEBE] bg-white px-2.5 py-1.5 text-xs text-[#1C1917] focus:border-[#9A3412] focus:outline-none focus:ring-2 focus:ring-[#9A3412]/25 disabled:cursor-not-allowed disabled:opacity-60';
 
 export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProps> = (props) => {
   const {
-    projectId, plan, idmlSources, sourceIdmlFileId, onSourceIdmlFileIdChange,
-    articles, activeStories, styles, mappings, onMappingsChange, confirmed, onConfirmationChange,
-    onCompose, status = 'idle', statusMessage, structuralDownloadUrl, qcDownloadUrl,
-    nativeDownloadUrl, disabled = false,
+    projectId,
+    plan,
+    idmlSources,
+    sourceIdmlFileId,
+    onSourceIdmlFileIdChange,
+    articles,
+    activeStories,
+    styles,
+    onCompose,
+    status = 'idle',
+    statusMessage,
+    structuralDownloadUrl,
+    qcDownloadUrl,
+    nativeDownloadUrl,
+    disabled = false,
   } = props;
-  const defaultArticleIds = useMemo(() => {
-    const planned = plan.articles.filter((item) => !item.reviewRequired).map((item) => item.articleId);
-    return planned.filter((id) => articles.some((article) => article.articleId === id && !article.isSampleData));
-  }, [articles, plan]);
-  const [mode, setMode] = useState<'single' | 'issue'>('issue');
-  const [selectedArticleIds, setSelectedArticleIds] = useState<string[]>(defaultArticleIds.length ? defaultArticleIds : plan.articles.map((item) => item.articleId).filter((id) => articles.some((article) => article.articleId === id && !article.isSampleData)).slice(0, 1));
-  const [viewArticleId, setViewArticleId] = useState(selectedArticleIds[0] ?? '');
-  const [proposalDigest, setProposalDigest] = useState('');
-  const [confirmedProposal, setConfirmedProposal] = useState<IssueCompositionRequest | null>(null);
-  const [confirmedProposalInputsKey, setConfirmedProposalInputsKey] = useState('');
-  const [digestPending, setDigestPending] = useState(false);
-  const sourceIdml = idmlSources.find((file) => file.fileId === sourceIdmlFileId);
-  const plannedArticleIds = new Set(plan.articles.map((item) => item.articleId));
-  const selectedArticles = selectedArticleIds.map((id) => articles.find((article) => article.articleId === id)).filter((article): article is StructuredArticle => Boolean(article));
-  const currentArticle = selectedArticles.find((article) => article.articleId === viewArticleId) ?? selectedArticles[0];
-  const currentBlocks = useMemo(() => [...(currentArticle?.segments ?? [])].sort((a, b) => a.orderIndex - b.orderIndex), [currentArticle]);
-  const activeEditableStories = activeStories.filter((story) => story.isActive && story.editSafety === 'safe-editable' && story.unsupportedConstructs.length === 0);
-  const busy = status === 'loading';
 
-  const proposalInputsKey = useMemo(() => JSON.stringify({
-    mode, selectedArticleIds, sourceIdmlFileId, sourceHash: sourceIdml?.sha256, projectId,
-    planId: plan.planId, planVersion: plan.version,
-    articles: selectedArticles.map((article) => ({ id: article.articleId, docxId: article.sourceFileId, hash: article.sourceSha256,
-      blocks: [...article.segments].sort((a, b) => a.orderIndex - b.orderIndex).map((block) => block.sourceBlockId),
-    })),
-    mappings: mappings.filter((mapping) => selectedArticleIds.includes(mapping.articleId)).slice().sort((a, b) => `${a.articleId}/${a.sourceBlockId}`.localeCompare(`${b.articleId}/${b.sourceBlockId}`)),
-  }), [mode, selectedArticleIds, sourceIdmlFileId, sourceIdml?.sha256, projectId, plan.planId, plan.version, selectedArticles, mappings]);
-
-  useEffect(() => {
-    setProposalDigest('');
-    setConfirmedProposal(null);
-    setConfirmedProposalInputsKey('');
-    onConfirmationChange(false);
-  }, [proposalInputsKey, onConfirmationChange]);
-
-  useEffect(() => {
-    const allowed = new Set(articles.filter((article) => !article.isSampleData && plannedArticleIds.has(article.articleId)).map((article) => article.articleId));
-    setSelectedArticleIds((previous) => previous.filter((articleId) => allowed.has(articleId)));
-  }, [articles, plan]);
-
-  const articleReadiness = selectedArticles.map((article) => {
-    const blocks = [...article.segments].sort((a, b) => a.orderIndex - b.orderIndex);
-    const articleMappings = blocks.map((block) => mappings.find((mapping) => mapping.articleId === article.articleId && mapping.sourceBlockId === block.sourceBlockId));
-    const storyIds = new Set(articleMappings.map((mapping) => mapping?.storyId).filter(Boolean));
-    const blockedCount = blocks.filter(blockIsBlocked).length;
-    const allMapped = articleMappings.every((mapping) => mapping?.storyId && mapping.styleId && (!blockNeedsCharacterStyle(blocks.find((block) => block.sourceBlockId === mapping.sourceBlockId)!) || mapping.characterStyleId));
-    const byRole = new Map<string, string>();
-    let roleStylesConsistent = true;
-    for (const mapping of articleMappings) {
-      const block = blocks.find((candidate) => candidate.sourceBlockId === mapping?.sourceBlockId);
-      if (!block || !mapping?.styleId) continue;
-      const signature = `${mapping.styleId}/${mapping.characterStyleId ?? ''}`;
-      if (byRole.has(block.role) && byRole.get(block.role) !== signature) roleStylesConsistent = false;
-      byRole.set(block.role, signature);
-    }
-    return { article, blocks, articleMappings, targetStoryId: [...storyIds][0] ?? '', ready: blocks.length > 0 && !blockedCount && storyIds.size === 1 && allMapped && roleStylesConsistent, blockedCount, roleStylesConsistent };
+  const composer = useIssueComposerState({
+    projectId,
+    plan,
+    idmlSources,
+    sourceIdmlFileId,
+    articles,
+    activeStories,
+    styles,
+    status,
+    disabled,
+    onCompose,
   });
-  const allTargetsDistinct = new Set(articleReadiness.map((item) => item.targetStoryId).filter(Boolean)).size === articleReadiness.length;
-  const modeCountValid = mode === 'single' ? selectedArticles.length === 1 : selectedArticles.length >= 2;
-  const allReady = articleReadiness.length > 0 && articleReadiness.every((item) => item.ready) && allTargetsDistinct;
-  const canCompose = Boolean(sourceIdml && modeCountValid && allReady && confirmed && proposalDigest && confirmedProposalInputsKey === proposalInputsKey && !digestPending && !busy && !disabled);
 
-  const updateMapping = (article: StructuredArticle, block: ContentSegment, field: 'storyId' | 'styleId' | 'characterStyleId', value: string) => {
-    const current = mappings.find((mapping) => mapping.articleId === article.articleId && mapping.sourceBlockId === block.sourceBlockId);
-    const next: ComposerMapping = {
-      articleId: article.articleId,
-      sourceBlockId: block.sourceBlockId,
-      storyId: field === 'storyId' ? value : current?.storyId ?? '',
-      styleId: field === 'styleId' ? value || null : current?.styleId ?? null,
-      characterStyleId: field === 'characterStyleId' ? value || null : current?.characterStyleId ?? null,
-    };
-    onMappingsChange([...mappings.filter((mapping) => mapping.articleId !== article.articleId || mapping.sourceBlockId !== block.sourceBlockId), next]);
-  };
-
-  const toggleArticle = (articleId: string, checked: boolean) => {
-    const next = checked ? [...selectedArticleIds, articleId] : selectedArticleIds.filter((id) => id !== articleId);
-    setSelectedArticleIds(next);
-    if (!next.includes(viewArticleId)) setViewArticleId(next[0] ?? '');
-  };
-
-  const createProposalRequest = async () => {
-    if (!sourceIdml || !modeCountValid || !allReady) return;
-    const idempotencyKey = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    const proposal = {
-      schemaVersion: SCHEMA_VERSION,
-      projectId,
-      idmlSourceFileId: sourceIdml.fileId,
-      idmlSourceSha256: sourceIdml.sha256,
-      planId: plan.planId,
-      planVersion: plan.version,
-      mode,
-      articles: articleReadiness.map(({ article, blocks, articleMappings, targetStoryId }) => {
-        const roleMappings = new Map<string, { role: string; paragraphStyleId: string; characterStyleId?: string }>();
-        for (const mapping of articleMappings) {
-          const block = blocks.find((candidate) => candidate.sourceBlockId === mapping?.sourceBlockId)!;
-          const value = { role: block.role, paragraphStyleId: mapping!.styleId!, ...(mapping!.characterStyleId ? { characterStyleId: mapping!.characterStyleId } : {}) };
-          roleMappings.set(block.role, value);
-        }
-        return {
-          articleId: article.articleId,
-          docxFileId: article.sourceFileId,
-          docxSha256: article.sourceSha256,
-          targetStoryId,
-          roleStyleMappings: [...roleMappings.values()],
-          blocks: blocks.map((block) => ({ sourceBlockId: block.sourceBlockId, orderIndex: block.orderIndex, role: block.role, preservationStatus: block.preservationStatus })),
-        };
-      }),
-      idempotencyKey,
-    };
-    const digest = await digestIssueCompositionProposal(proposal);
-    const request = IssueCompositionRequestSchema.parse({ ...proposal, proposalDigest: digest }) as IssueCompositionRequest;
-    return { digest, request };
-  };
-
-  const buildProposal = async () => {
-    if (!canCompose || !confirmedProposal || confirmedProposal.proposalDigest !== proposalDigest || confirmedProposalInputsKey !== proposalInputsKey) return;
-    await onCompose(confirmedProposal);
-  };
-
-  const handleConfirm = async (checked: boolean) => {
-    if (!checked) { setProposalDigest(''); setConfirmedProposal(null); setConfirmedProposalInputsKey(''); onConfirmationChange(false); return; }
-    if (!sourceIdml || !modeCountValid || !allReady) return;
-    setDigestPending(true);
-    try {
-      // Store the exact proposal that this checkbox confirms; submit reuses its digest and idempotency key.
-      const created = await createProposalRequest();
-      if (!created) throw new Error('Teklif oluşturulamadı.');
-      setConfirmedProposal(created.request);
-      setConfirmedProposalInputsKey(proposalInputsKey);
-      setProposalDigest(created.digest);
-      onConfirmationChange(true);
-    } catch {
-      setProposalDigest('');
-      setConfirmedProposal(null);
-      setConfirmedProposalInputsKey('');
-      onConfirmationChange(false);
-    } finally { setDigestPending(false); }
-  };
-
+  const [overrideArticleId, setOverrideArticleId] = useState<string | null>(null);
   const statusIsSuccess = status === 'success';
+  const controlsDisabled = composer.busy || disabled;
+
+  const inspectedStoryId = composer.inspectedArticleConfig?.targetStoryId ?? '';
+  const inspectedStory = inspectedStoryId ? composer.storiesById.get(inspectedStoryId) : undefined;
+  const inspectedStoryLabel = inspectedStory
+    ? `${inspectedStory.storyTitle || inspectedStory.storyId} (${inspectedStory.storyId})`
+    : 'atanmadı';
+
   return (
     <section className="space-y-4" aria-labelledby="editable-composer-title">
-      <header className="flex flex-col gap-2 border-b border-[#E7E2D8] pb-4 sm:flex-row sm:items-end sm:justify-between">
+      {/* Header */}
+      <header className="flex flex-col gap-3 border-b border-[#E7E2D8] pb-4 lg:flex-row lg:items-end lg:justify-between">
         <div>
-          <p className="mb-1 text-xs uppercase tracking-widest text-[#625C56]">Düzenlenebilir sayı oluşturucu</p>
-          <h2 id="editable-composer-title" className="font-serif-editorial text-xl font-semibold text-[#1C1917]">Tek kaynak IDML içinde çoklu makale eşlemesi</h2>
-          <p className="mt-1 max-w-3xl text-sm text-[#57534E]">Özgün IDML ve DOCX dosyaları değişmeden kalır. Her makale ayrı etkin Story'ye atanır; tüm seçimler tek yapısal çıktı olarak doğrulanır.</p>
+          <p className="mb-1 text-xs font-semibold uppercase tracking-widest text-[#9A3412]">
+            Düzenlenebilir sayı oluşturucu
+          </p>
+          <h2
+            id="editable-composer-title"
+            className="font-serif-editorial text-xl font-semibold text-[#1C1917] sm:text-2xl"
+          >
+            Tek kaynak IDML içinde çoklu makale eşlemesi
+          </h2>
+          <p className="mt-1 max-w-3xl text-sm text-[#57534E]">
+            Özgün IDML ve DOCX dosyaları değişmeden kalır. Her makale ayrı etkin Story&apos;ye atanır; tüm seçimler tek yapısal çıktı olarak doğrulanır.
+          </p>
         </div>
-        <div className="flex flex-wrap gap-2 text-xs">
-          <span className="rounded border border-[#E7E2D8] bg-white px-2.5 py-1.5 font-medium text-[#57534E]">Yaklaşık yapısal IDML · Adobe InDesign renderı değildir</span>
-          <span className="rounded border border-[#E7E2D8] bg-white px-2.5 py-1.5 font-medium text-[#57534E]">Native InDesign: {nativeDownloadUrl ? 'çıktı mevcut; doğrulanmış render değil' : 'NOT TESTED'}</span>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#D6CEBE] bg-[#FBF9F5] px-3 py-1 font-medium text-[#57534E]">
+            <FileText className="h-3.5 w-3.5 text-[#57534E]" aria-hidden="true" />
+            Yaklaşık yapısal IDML · Adobe InDesign renderı değildir
+          </span>
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#F59E0B]/40 bg-[#FEF3C7] px-3 py-1 font-medium text-[#92400E]">
+            <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+            Native InDesign: {nativeDownloadUrl ? 'çıktı mevcut; doğrulanmış render değil' : 'NOT TESTED'}
+          </span>
         </div>
       </header>
-      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-3">
-        <section className={`${panelClass} space-y-3 p-4`} aria-labelledby="composer-source-heading">
-          <h3 id="composer-source-heading" className="flex items-center gap-2 text-sm font-semibold text-[#1C1917]"><FileText className="h-4 w-4 text-[#9A3412]" />1. Kaynak seçimi</h3>
-          <label className="block text-xs font-semibold text-[#57534E]" htmlFor="composer-idml">Tek kaynak IDML</label>
-          <select id="composer-idml" className={inputClass} value={sourceIdmlFileId} onChange={(event) => onSourceIdmlFileIdChange(event.target.value)} disabled={busy || disabled}>
-            {idmlSources.map((file) => <option key={file.fileId} value={file.fileId}>{file.originalName} · {file.sha256.slice(0, 12)}</option>)}
-          </select>
-          <p className="break-all text-xs text-[#625C56]">Kaynak SHA-256: <code className="font-mono-tabular">{sourceIdml?.sha256 ?? 'kaynak seçilmedi'}</code></p>
-          <fieldset className="space-y-2" disabled={busy || disabled}>
-            <legend className="mb-2 text-xs font-semibold text-[#57534E]">Oluşturma kapsamı</legend>
-            <label className="flex items-center gap-2 text-sm text-[#1C1917]"><input type="radio" name="composer-mode" checked={mode === 'single'} onChange={() => { setMode('single'); setSelectedArticleIds((ids) => ids.slice(0, 1)); }} className="accent-[#9A3412]" />Tek makale</label>
-            <label className="flex items-center gap-2 text-sm text-[#1C1917]"><input type="radio" name="composer-mode" checked={mode === 'issue'} onChange={() => setMode('issue')} className="accent-[#9A3412]" />Sayı oluşturma (en az iki makale)</label>
-          </fieldset>
-          <fieldset className="max-h-64 space-y-1 overflow-y-auto rounded border border-[#E7E2D8] bg-white p-3" disabled={busy || disabled}>
-            <legend className="px-1 text-xs font-semibold text-[#57534E]">Sayı planındaki makaleler</legend>
-            {articles.filter((article) => !article.isSampleData && plannedArticleIds.has(article.articleId)).map((article) => {
-              return <label key={article.articleId} className="flex items-start gap-2 py-1 text-sm text-[#1C1917]">
-                <input type="checkbox" className="mt-1 accent-[#9A3412]" checked={selectedArticleIds.includes(article.articleId)} onChange={(event) => toggleArticle(article.articleId, event.target.checked)} />
-                <span className="min-w-0 [overflow-wrap:anywhere]">{article.title}<span className="block text-xs text-[#625C56]">{article.sourceFileName} · sayı planında</span></span>
-              </label>;
+
+      {/* Zone 1: Top Horizontal Control Bar (Source & Issue-Wide Role Defaults) */}
+      <section
+        aria-label="Kaynak seçimi ve sayı geneli varsayılan rol stilleri"
+        className="flex flex-col gap-4 rounded-lg border border-[#D6CEBE] bg-[#FBF9F5] p-4 xl:flex-row xl:items-center xl:justify-between"
+      >
+        {/* Left: IDML Source & Scope Toggle */}
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:gap-2">
+            <label
+              className="whitespace-nowrap text-xs font-semibold text-[#57534E]"
+              htmlFor="composer-idml"
+            >
+              Tek kaynak IDML
+            </label>
+            <select
+              id="composer-idml"
+              className={`${selectClass} font-mono-tabular`}
+              value={sourceIdmlFileId}
+              onChange={(event) => onSourceIdmlFileIdChange(event.target.value)}
+              disabled={controlsDisabled}
+            >
+              {idmlSources.map((file) => (
+                <option key={file.fileId} value={file.fileId}>
+                  {file.originalName} · {file.sha256.slice(0, 12)}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="hidden h-6 w-px bg-[#D6CEBE] sm:block" aria-hidden="true" />
+
+          <div
+            role="group"
+            aria-label="Oluşturma kapsamı"
+            className="inline-flex items-center rounded-md border border-[#D6CEBE] bg-[#F3EFE8] p-0.5"
+          >
+            <button
+              type="button"
+              aria-pressed={composer.mode === 'single'}
+              disabled={controlsDisabled}
+              onClick={() => composer.setMode('single')}
+              className={`rounded px-3 py-1 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] ${
+                composer.mode === 'single'
+                  ? 'bg-[#9A3412] text-white'
+                  : 'text-[#57534E] hover:text-[#1C1917]'
+              }`}
+            >
+              Tek makale
+            </button>
+            <button
+              type="button"
+              aria-pressed={composer.mode === 'issue'}
+              disabled={controlsDisabled}
+              onClick={() => composer.setMode('issue')}
+              className={`rounded px-3 py-1 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] ${
+                composer.mode === 'issue'
+                  ? 'bg-[#9A3412] text-white'
+                  : 'text-[#57534E] hover:text-[#1C1917]'
+              }`}
+            >
+              Sayı oluşturma
+            </button>
+          </div>
+
+          <span className="text-[11px] text-[#57534E]">
+            SHA-256:{' '}
+            <code className="font-mono-tabular text-[#1C1917]">
+              {composer.sourceIdml?.sha256.slice(0, 12) ?? 'seçilmedi'}
+            </code>
+          </span>
+        </div>
+
+        {/* Right: Issue-Wide Default Role Styles */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span className="text-xs font-semibold text-[#57534E]">
+            Sayı Geneli Varsayılan Rol Stilleri
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {composer.issueRoles.map((role) => {
+              const roleDefault = composer.issueRoleDefaults[role];
+              const needsChar = composer.issueRolesNeedingCharStyle.has(role);
+              return (
+                <div
+                  key={role}
+                  className="flex flex-wrap items-center gap-1.5 rounded-md border border-[#D6CEBE] bg-white px-2 py-1"
+                >
+                  <label
+                    htmlFor={`issue-default-para-${role}`}
+                    className="font-mono-tabular text-[11px] font-medium text-[#57534E]"
+                  >
+                    {role} →
+                  </label>
+                  <select
+                    id={`issue-default-para-${role}`}
+                    aria-label={`${role} varsayılan paragraf stili`}
+                    value={roleDefault?.paragraphStyleId ?? ''}
+                    onChange={(event) =>
+                      composer.setIssueRoleDefault(role, 'paragraphStyleId', event.target.value)
+                    }
+                    disabled={controlsDisabled}
+                    className="rounded border-0 bg-transparent py-0.5 pr-4 font-mono-tabular text-[11px] text-[#1C1917] focus:outline-none focus:ring-2 focus:ring-[#9A3412]/30"
+                  >
+                    <option value="">Paragraf stili</option>
+                    {composer.paragraphStyles.map((style) => (
+                      <option key={style.styleId} value={style.styleId}>
+                        {style.name}
+                      </option>
+                    ))}
+                  </select>
+                  {needsChar && (
+                    <select
+                      id={`issue-default-char-${role}`}
+                      aria-label={`${role} varsayılan karakter stili`}
+                      value={roleDefault?.characterStyleId ?? ''}
+                      onChange={(event) =>
+                        composer.setIssueRoleDefault(role, 'characterStyleId', event.target.value)
+                      }
+                      disabled={controlsDisabled}
+                      className="rounded border-l border-[#E7E2D8] bg-transparent py-0.5 pl-2 pr-4 font-mono-tabular text-[11px] text-[#1C1917] focus:outline-none focus:ring-2 focus:ring-[#9A3412]/30"
+                    >
+                      <option value="">Karakter stili</option>
+                      {composer.characterStyles.map((style) => (
+                        <option key={style.styleId} value={style.styleId}>
+                          {style.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              );
             })}
-            {!articles.some((article) => !article.isSampleData && plannedArticleIds.has(article.articleId)) && <p className="text-sm text-[#625C56]">Sayı planında gerçek makale yok.</p>}
-          </fieldset>
-          {!modeCountValid && <p className="text-sm text-[#9A3412]">{mode === 'issue' ? 'Sayı oluşturmak için en az iki makale seçin.' : 'Tek makale modunda bir makale seçin.'}</p>}
-          {selectedArticles.length > 0 && <label className="block text-xs font-semibold text-[#57534E]" htmlFor="composer-current-article">Bloklarını incele</label>}
-          {selectedArticles.length > 0 && <select id="composer-current-article" className={inputClass} value={currentArticle?.articleId ?? ''} onChange={(event) => setViewArticleId(event.target.value)}>
-            {selectedArticles.map((article) => <option key={article.articleId} value={article.articleId}>{article.title}</option>)}
-          </select>}
-          {currentArticle && <div className="space-y-2" aria-label={`${currentArticle.title} kaynak blokları`}>
-            <p className="break-all text-xs text-[#625C56]">{currentBlocks.length} sıralı blok · DOCX SHA-256 <code className="font-mono-tabular">{currentArticle.sourceSha256}</code></p>
-            {currentBlocks.map((block) => <article key={block.sourceBlockId} className={`rounded border p-3 ${blockIsBlocked(block) ? 'border-[#F59E0B] bg-[#FFFBEB]' : 'border-[#E7E2D8] bg-white'}`}>
-              <div className="flex flex-wrap justify-between gap-2"><code className="font-mono-tabular text-xs text-[#57534E]">{block.sourceBlockId} · sıralama {block.orderIndex + 1}</code><span className="text-xs font-medium text-[#57534E]">{blockIsBlocked(block) ? 'Engelli: desteklenmiyor/inceleme gerekli' : 'Kaynak korunuyor'}</span></div>
-              <p className="mt-2 whitespace-pre-wrap break-words text-sm text-[#1C1917]">{block.text || '(Boş kaynak bloğu)'}</p>
-              {(block.unsupportedFormattingFlags.length || block.revisions.length || block.referencedFootnoteIds.length || block.inlineFormatting.hasLinks) ? <p className="mt-2 text-xs text-[#9A3412]">Biçim bulguları: {block.unsupportedFormattingFlags.join(', ') || 'yok'} · değişiklik: {block.revisions.length} · dipnot: {block.referencedFootnoteIds.length} · bağlantı: {block.inlineFormatting.hasLinks ? 'var' : 'yok'}</p> : null}
-            </article>)}
-          </div>}
-        </section>
-
-        <section className={`${panelClass} space-y-3 p-4`} aria-labelledby="composer-mapping-heading">
-          <h3 id="composer-mapping-heading" className="flex items-center gap-2 text-sm font-semibold text-[#1C1917]"><Layers className="h-4 w-4 text-[#9A3412]" />2. Story ve stil eşlemeleri</h3>
-          <p className="text-xs leading-5 text-[#57534E]">Her makalenin blokları aynı Story'ye gider; iki makale aynı Story'yi paylaşamaz. Yalnızca etkin ve güvenli belge Story'leri sunulur.</p>
-          {currentArticle && currentBlocks.map((block) => {
-            const mapping = mappings.find((item) => item.articleId === currentArticle.articleId && item.sourceBlockId === block.sourceBlockId);
-            const otherArticleStoryIds = new Set(mappings.filter((item) => item.articleId !== currentArticle.articleId && selectedArticleIds.includes(item.articleId)).map((item) => item.storyId).filter(Boolean));
-            return <fieldset key={block.sourceBlockId} className="space-y-2 rounded border border-[#E7E2D8] bg-white p-3" disabled={blockIsBlocked(block) || busy || disabled}>
-              <legend className="px-1 font-mono-tabular text-xs text-[#57534E]">{block.sourceBlockId} · {block.role}</legend>
-              <label className="block text-xs font-medium text-[#57534E]" htmlFor={`story-${currentArticle.articleId}-${block.sourceBlockId}`}>Etkin Story</label>
-              <select id={`story-${currentArticle.articleId}-${block.sourceBlockId}`} className={inputClass} value={mapping?.storyId ?? ''} onChange={(event) => updateMapping(currentArticle, block, 'storyId', event.target.value)}>
-                <option value="">Öykü seçin</option>
-                {activeEditableStories.filter((story) => !otherArticleStoryIds.has(story.storyId)).map((story) => <option key={story.storyId} value={story.storyId}>{story.storyTitle || story.storyId} · {story.storyId}</option>)}
-              </select>
-              <label className="block text-xs font-medium text-[#57534E]" htmlFor={`style-${currentArticle.articleId}-${block.sourceBlockId}`}>Mevcut paragraf stili</label>
-              <select id={`style-${currentArticle.articleId}-${block.sourceBlockId}`} className={inputClass} value={mapping?.styleId ?? ''} onChange={(event) => updateMapping(currentArticle, block, 'styleId', event.target.value)}>
-                <option value="">Stil seçilmedi</option>{styles.filter((style) => style.kind === 'paragraph').map((style) => <option key={style.styleId} value={style.styleId}>{style.name}</option>)}
-              </select>
-              {blockNeedsCharacterStyle(block) && <><label className="block text-xs font-medium text-[#57534E]" htmlFor={`char-${currentArticle.articleId}-${block.sourceBlockId}`}>Mevcut karakter stili</label>
-                <select id={`char-${currentArticle.articleId}-${block.sourceBlockId}`} className={inputClass} value={mapping?.characterStyleId ?? ''} onChange={(event) => updateMapping(currentArticle, block, 'characterStyleId', event.target.value)}>
-                  <option value="">Stil seçilmedi</option>{styles.filter((style) => style.kind === 'character').map((style) => <option key={style.styleId} value={style.styleId}>{style.name}</option>)}
-                </select></>}
-              {blockIsBlocked(block) && <p className="text-xs font-medium text-[#9A3412]">Bu blok desteklenmiyor veya editoryal inceleme bekliyor. Oluşturma reddedilir.</p>}
-            </fieldset>;
-          })}
-          {!activeEditableStories.length && <p className="rounded border border-[#F59E0B] bg-[#FFFBEB] p-3 text-sm text-[#57534E]">Etkin, güvenle düzenlenebilir Story bulunamadı.</p>}
-        </section>
-
-        <section className={`${panelClass} space-y-3 p-4`} aria-labelledby="composer-review-heading">
-          <h3 id="composer-review-heading" className="flex items-center gap-2 text-sm font-semibold text-[#1C1917]"><ShieldCheck className="h-4 w-4 text-[#9A3412]" />3. Tam teklif incelemesi</h3>
-          <p className="rounded border border-[#E7E2D8] bg-white p-3 text-sm leading-6 text-[#57534E]">{mode === 'single' ? 'Tek makale taslağı' : 'Sayı düzeyinde çoklu makale taslağı'} · plan sürümü {plan.version} · {selectedArticles.length} makale. Her blok aşağıda hedef Story ve mevcut stilleriyle listelenir.</p>
-          <div className="max-h-[34rem] space-y-3 overflow-y-auto" role="region" aria-label="Tüm blok ve stil eşlemeleri" tabIndex={0}>
-            {articleReadiness.map(({ article, blocks, articleMappings, targetStoryId, ready, blockedCount: blocked }) => <article key={article.articleId} className="rounded border border-[#E7E2D8] bg-white p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-semibold text-[#1C1917]">{article.title}</h4><span className={`text-xs font-semibold ${ready ? 'text-[#15803D]' : 'text-[#9A3412]'}`}>{ready ? 'Eşleme hazır' : `${blocked} engelli blok / eksik eşleme`}</span></div>
-              <p className="mt-1 break-all text-xs text-[#625C56]">DOCX {article.sourceFileId} · SHA-256 {article.sourceSha256} · hedef Story <code className="font-mono-tabular">{targetStoryId || 'seçilmedi'}</code></p>
-              <ol className="mt-2 space-y-2">{blocks.map((block) => {
-                const mapping = articleMappings.find((item) => item?.sourceBlockId === block.sourceBlockId);
-                const story = activeStories.find((item) => item.storyId === mapping?.storyId);
-                const style = styles.find((item) => item.styleId === mapping?.styleId);
-                const charStyle = styles.find((item) => item.styleId === mapping?.characterStyleId);
-                return <li key={block.sourceBlockId} className="border-t border-[#E7E2D8] pt-2 text-xs">
-                  <p className="font-mono-tabular text-[#57534E]">{block.orderIndex + 1}. {block.sourceBlockId} · {block.role} · {block.preservationStatus}</p>
-                  <p className="mt-1 whitespace-pre-wrap break-words text-sm text-[#1C1917]">{block.text || '(Boş blok)'}</p>
-                  <p className="mt-1 text-[#57534E]">Story: {story?.storyTitle || story?.storyId || 'atanmadı'} · paragraf stili: {style?.name || 'atanmadı'}{blockNeedsCharacterStyle(block) ? ` · karakter stili: ${charStyle?.name || 'atanmadı'}` : ''}</p>
-                </li>;
-              })}</ol>
-            </article>)}
           </div>
-          {!allTargetsDistinct && articleReadiness.length > 1 && <p className="text-sm font-medium text-[#9A3412]">Her makaleye farklı etkin Story atanmalıdır.</p>}
-          {!articleReadiness.every((item) => item.roleStylesConsistent) && <p className="text-sm font-medium text-[#9A3412]">Aynı editoryal rol için her makalede tek tutarlı stil eşlemesi kullanın.</p>}
-          <label className="flex cursor-pointer items-start gap-2 rounded border border-[#E7E2D8] bg-white p-3 text-sm text-[#1C1917]">
-            <input type="checkbox" className="mt-0.5 h-4 w-4 accent-[#9A3412] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]" checked={confirmed} onChange={(event) => void handleConfirm(event.target.checked)} disabled={!allReady || !modeCountValid || !sourceIdml || disabled || busy || digestPending} />
-            <span>{digestPending ? 'Teklif özeti hazırlanıyor…' : 'Yukarıdaki tüm kaynakları, sıralı blokları, Story ve stil eşlemelerini inceledim; tam teklifi onaylıyorum.'}</span>
-          </label>
-          {proposalDigest && confirmed && <p className="break-all text-xs text-[#57534E]">Onaylanan teklif SHA-256: <code className="font-mono-tabular">{proposalDigest}</code></p>}
-          <button type="button" onClick={() => void buildProposal()} disabled={!canCompose} className="flex w-full items-center justify-center gap-2 rounded bg-[#1C1917] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#292524] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] disabled:cursor-not-allowed disabled:opacity-50">
-            {busy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Layers className="h-4 w-4" aria-hidden="true" />}{busy ? 'Tek yapısal çıktı hazırlanıyor…' : mode === 'single' ? 'Tek makale taslağı oluştur' : 'Tek sayı çıktısı oluştur'}
+          <button
+            type="button"
+            disabled={controlsDisabled || composer.selectedArticleIds.length === 0 || composer.issueRoles.length === 0}
+            onClick={composer.applyDefaultsToSelected}
+            className="whitespace-nowrap rounded-md bg-[#9A3412] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#7C2D12] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Seçili makalelere uygula
           </button>
-          <div role="status" aria-live="polite" aria-busy={busy} className="min-h-6 text-sm [overflow-wrap:anywhere]">
-            {status === 'loading' && <span className="text-[#57534E]">Tek işlem ve tek yapısal çıktı hazırlanıyor.</span>}
-            {status === 'refused' && <span className="flex gap-2 text-[#9A3412]"><AlertTriangle className="h-4 w-4 shrink-0" />İşlem reddedildi{statusMessage ? `: ${statusMessage}` : '.'}</span>}
-            {status === 'error' && <span className="flex gap-2 text-[#9A3412]"><AlertTriangle className="h-4 w-4 shrink-0" />Oluşturma başarısız{statusMessage ? `: ${statusMessage}` : '.'}</span>}
-            {statusIsSuccess && <span className="flex gap-2 text-[#15803D]"><CheckCircle2 className="h-4 w-4 shrink-0" />{mode === 'single' ? 'Tek makale yapısal taslağı' : 'Sayı düzeyinde yapısal taslak'} ve QC tamamlandı{statusMessage ? `: ${statusMessage}` : '.'} Native InDesign durumu: doğrulanmadı.</span>}
+        </div>
+      </section>
+
+      {!composer.activeEditableStories.length && (
+        <p className="rounded-md border border-[#F59E0B] bg-[#FFFBEB] p-3 text-sm text-[#92400E]">
+          Etkin, güvenle düzenlenebilir Story bulunamadı.
+        </p>
+      )}
+
+      {/* Zone 2: Main Two-Zone Workspace (Matrix + Footer on left, Virtualized Drawer on right) */}
+      <div className="flex flex-col items-start gap-4 lg:flex-row">
+        {/* Left/Center Zone: Sayı Eşleme Matrisi + Proposal Confirmation Footer */}
+        <div
+          className={`flex w-full min-w-0 flex-col gap-4 ${
+            composer.inspectedArticleMeta ? 'lg:w-[64%]' : 'lg:w-full'
+          }`}
+        >
+          {/* Issue Mapping Matrix */}
+          <div className="overflow-hidden rounded-lg border border-[#D6CEBE] bg-white">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E7E2D8] bg-[#FBF9F5] px-4 py-3">
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-[#1C1917]">Sayı Eşleme Matrisi</h3>
+                <span className="rounded border border-[#D6CEBE] bg-white px-2 py-0.5 font-mono-tabular text-[11px] text-[#57534E]">
+                  {composer.plannedArticles.length} makale
+                </span>
+              </div>
+              <span className="text-xs text-[#57534E]">
+                Toplam {composer.totalBlocks} blok · {composer.totalBlockedBlocks} engelli blok
+              </span>
+            </div>
+
+            {composer.plannedArticles.length === 0 ? (
+              <p className="p-5 text-sm text-[#57534E]">Sayı planında gerçek makale yok.</p>
+            ) : (
+              <div className="divide-y divide-[#E7E2D8]" role="list" aria-label="Sayı eşleme matrisi satırları">
+                {composer.plannedArticles.map((article) => {
+                  const meta = composer.articleMetadataById.get(article.articleId)!;
+                  const isSelected = composer.selectedArticleIdSet.has(article.articleId);
+                  const config = composer.articleConfigs[article.articleId] ?? {
+                    targetStoryId: '',
+                    roleStyles: {},
+                  };
+                  const readiness = composer.readinessById.get(article.articleId);
+                  const isInspected = composer.inspectedArticleId === article.articleId;
+                  const isOverrideOpen = overrideArticleId === article.articleId;
+
+                  const availableStoriesForRow = composer.activeEditableStories.filter((story) => {
+                    const owner = composer.claimedStoryOwnerByStoryId.get(story.storyId);
+                    return !owner || owner === article.articleId;
+                  });
+
+                  let badgeClass =
+                    'border-[#D6CEBE] bg-[#F3EFE8] text-[#57534E]';
+                  let badgeLabel = 'Seçilmedi';
+                  if (isSelected) {
+                    if (meta.blockedCount > 0) {
+                      badgeClass = 'border-[#F59E0B]/40 bg-[#FEF3C7] text-[#92400E]';
+                      badgeLabel = `${meta.blockedCount} engelli`;
+                    } else if (readiness?.ready) {
+                      badgeClass = 'border-[#15803D]/25 bg-[#DCFCE7] text-[#166534]';
+                      badgeLabel = 'Hazır';
+                    } else {
+                      badgeClass = 'border-[#9A3412]/30 bg-[#FFF7ED] text-[#9A3412]';
+                      badgeLabel = readiness?.missingStory ? 'Story gerekli' : 'Stil eksik';
+                    }
+                  }
+
+                  return (
+                    <div
+                      key={article.articleId}
+                      role="listitem"
+                      data-testid={`matrix-row-${article.articleId}`}
+                      className={`transition-colors ${
+                        isInspected
+                          ? 'border-l-4 border-l-[#9A3412] bg-[#FFF7ED]/60'
+                          : 'hover:bg-[#FBF9F5]/80'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 xl:flex-nowrap">
+                        {/* Selection & Article Info */}
+                        <div className="flex min-w-[210px] flex-1 items-start gap-3">
+                          <input
+                            type="checkbox"
+                            aria-label={`${article.title} makalesini seç`}
+                            checked={isSelected}
+                            disabled={controlsDisabled}
+                            onChange={(event) =>
+                              composer.toggleArticle(article.articleId, event.target.checked)
+                            }
+                            className="mt-1 h-4 w-4 shrink-0 rounded border-[#D6CEBE] accent-[#9A3412]"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-[#1C1917] [overflow-wrap:anywhere]">
+                              {article.title}
+                            </p>
+                            <p className="text-xs text-[#57534E]">
+                              {meta.sortedBlocks.length} blok ·{' '}
+                              <span className="font-mono-tabular">{article.sourceFileName}</span>
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* Story Selector, Role Chips, Readiness, Inspect */}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select
+                            id={`matrix-story-${article.articleId}`}
+                            aria-label={`${article.title} etkin Story`}
+                            value={config.targetStoryId}
+                            disabled={controlsDisabled || !isSelected}
+                            onChange={(event) =>
+                              composer.setArticleStory(article.articleId, event.target.value)
+                            }
+                            className={`${selectClass} max-w-[200px] font-mono-tabular`}
+                          >
+                            <option value="">Story seçin</option>
+                            {availableStoriesForRow.map((story) => (
+                              <option key={story.storyId} value={story.storyId}>
+                                {story.storyTitle || story.storyId} · {story.storyId}
+                              </option>
+                            ))}
+                          </select>
+
+                          <div className="hidden items-center gap-1 sm:flex">
+                            {meta.roles.map((role) => {
+                              const assigned = config.roleStyles[role];
+                              const hasStyle = Boolean(assigned?.paragraphStyleId);
+                              return (
+                                <span
+                                  key={role}
+                                  title={
+                                    hasStyle
+                                      ? `${role}: ${composer.stylesById.get(assigned!.paragraphStyleId)?.name ?? assigned!.paragraphStyleId}`
+                                      : `${role}: atanmadı`
+                                  }
+                                  className={`rounded px-1.5 py-0.5 font-mono-tabular text-[11px] ${
+                                    hasStyle
+                                      ? 'bg-[#EBE6DF] text-[#1C1917]'
+                                      : 'border border-dashed border-[#D6CEBE] bg-white text-[#625C56]'
+                                  }`}
+                                >
+                                  {role}
+                                </span>
+                              );
+                            })}
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={controlsDisabled || !isSelected}
+                            aria-expanded={isOverrideOpen}
+                            aria-controls={`role-overrides-${article.articleId}`}
+                            aria-label={`Roller — ${article.title}`}
+                            onClick={() =>
+                              setOverrideArticleId((prev) =>
+                                prev === article.articleId ? null : article.articleId,
+                              )
+                            }
+                            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] disabled:cursor-not-allowed disabled:opacity-50 ${
+                              isOverrideOpen
+                                ? 'border-[#9A3412] bg-[#FFF7ED] text-[#9A3412]'
+                                : 'border-[#D6CEBE] bg-white text-[#57534E] hover:bg-[#F3EFE8] hover:text-[#1C1917]'
+                            }`}
+                          >
+                            <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Roller</span>
+                          </button>
+
+                          <span
+                            className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${badgeClass}`}
+                          >
+                            {badgeLabel}
+                          </span>
+
+                          <button
+                            type="button"
+                            aria-expanded={isInspected}
+                            aria-controls="composer-block-inspector-drawer"
+                            aria-label={`Blokları incele — ${article.title}`}
+                            onClick={() =>
+                              composer.setInspectedArticleId(
+                                isInspected ? null : article.articleId,
+                              )
+                            }
+                            className={`rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] ${
+                              isInspected
+                                ? 'border-[#9A3412] bg-[#9A3412] text-white'
+                                : 'border-[#D6CEBE] bg-white text-[#1C1917] hover:bg-[#F3EFE8]'
+                            }`}
+                          >
+                            Blokları incele
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Inline Per-Article Role Style Override Panel */}
+                      {isOverrideOpen && isSelected && (
+                        <div
+                          id={`role-overrides-${article.articleId}`}
+                          role="region"
+                          aria-label={`${article.title} makalesi için rol stili geçersiz kılma`}
+                          className="border-t border-[#E7E2D8] bg-[#FBF9F5] px-4 py-3"
+                        >
+                          <p className="mb-2 text-xs font-semibold text-[#57534E]">
+                            Makale özelinde rol stili geçersiz kılma ({article.title})
+                          </p>
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                            {meta.roles.map((role) => {
+                              const assigned = config.roleStyles[role];
+                              const needsChar = meta.rolesNeedingCharStyle.has(role);
+                              return (
+                                <div
+                                  key={role}
+                                  className="flex flex-col gap-1.5 rounded border border-[#E7E2D8] bg-white p-2.5"
+                                >
+                                  <span className="font-mono-tabular text-xs font-semibold text-[#1C1917]">
+                                    {role}
+                                  </span>
+                                  <label
+                                    htmlFor={`override-para-${article.articleId}-${role}`}
+                                    className="text-[11px] font-medium text-[#57534E]"
+                                  >
+                                    Paragraf stili
+                                  </label>
+                                  <select
+                                    id={`override-para-${article.articleId}-${role}`}
+                                    value={assigned?.paragraphStyleId ?? ''}
+                                    disabled={controlsDisabled}
+                                    onChange={(event) =>
+                                      composer.setArticleRoleStyle(
+                                        article.articleId,
+                                        role,
+                                        'paragraphStyleId',
+                                        event.target.value,
+                                      )
+                                    }
+                                    className={selectClass}
+                                  >
+                                    <option value="">Stil seçilmedi</option>
+                                    {composer.paragraphStyles.map((style) => (
+                                      <option key={style.styleId} value={style.styleId}>
+                                        {style.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  {needsChar && (
+                                    <>
+                                      <label
+                                        htmlFor={`override-char-${article.articleId}-${role}`}
+                                        className="text-[11px] font-medium text-[#57534E]"
+                                      >
+                                        Karakter stili
+                                      </label>
+                                      <select
+                                        id={`override-char-${article.articleId}-${role}`}
+                                        value={assigned?.characterStyleId ?? ''}
+                                        disabled={controlsDisabled}
+                                        onChange={(event) =>
+                                          composer.setArticleRoleStyle(
+                                            article.articleId,
+                                            role,
+                                            'characterStyleId',
+                                            event.target.value,
+                                          )
+                                        }
+                                        className={selectClass}
+                                      >
+                                        <option value="">Stil seçilmedi</option>
+                                        {composer.characterStyles.map((style) => (
+                                          <option key={style.styleId} value={style.styleId}>
+                                            {style.name}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
-          {statusIsSuccess && structuralDownloadUrl && <a className="inline-flex items-center gap-2 rounded border border-[#D6CEBE] bg-white px-3 py-2 text-sm font-medium text-[#1C1917] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]" href={structuralDownloadUrl} download><Download className="h-4 w-4" />Tek IDML çıktısını indir</a>}
-          {statusIsSuccess && qcDownloadUrl && <a className="ml-2 inline-flex items-center gap-2 rounded border border-[#D6CEBE] bg-white px-3 py-2 text-sm font-medium text-[#1C1917] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]" href={qcDownloadUrl} download>Tek QC raporunu indir</a>}
-          {statusIsSuccess && nativeDownloadUrl && <a className="ml-2 inline-flex items-center gap-2 rounded border border-[#D6CEBE] bg-white px-3 py-2 text-sm font-medium text-[#1C1917] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]" href={nativeDownloadUrl} download>Native çıktı indir</a>}
-          {statusIsSuccess && !nativeDownloadUrl && <p className="text-xs text-[#625C56]">Native InDesign renderı: NOT TESTED. İndirilebilir dosya yaklaşık yapısal IDML taslağıdır.</p>}
-        </section>
+
+          {/* Persistent Proposal Summary & Confirmation Footer */}
+          <section
+            aria-label="Teklif özeti ve onay"
+            className="space-y-3 rounded-lg border border-[#D6CEBE] bg-[#FBF9F5] p-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#57534E]">
+              <span>
+                {composer.mode === 'single'
+                  ? 'Tek makale taslağı'
+                  : 'Sayı düzeyinde çoklu makale taslağı'}{' '}
+                · plan sürümü <strong className="text-[#1C1917]">v{plan.version}</strong> ·{' '}
+                <strong className="text-[#1C1917]">{composer.readinessList.length}</strong> seçili makale
+              </span>
+              {composer.proposalDigest && composer.confirmed && (
+                <span
+                  data-testid="composer-proposal-digest"
+                  className="rounded border border-[#D6CEBE] bg-white px-2.5 py-1 font-mono-tabular text-xs text-[#1C1917]"
+                  title={composer.proposalDigest}
+                >
+                  SHA-256: {composer.proposalDigest.slice(0, 8)}…{composer.proposalDigest.slice(-8)}
+                </span>
+              )}
+            </div>
+
+            {composer.readinessList.length > 0 && (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {composer.readinessList.map((item) => {
+                  const story = item.targetStoryId
+                    ? composer.storiesById.get(item.targetStoryId)
+                    : undefined;
+                  return (
+                    <div
+                      key={item.article.articleId}
+                      className="rounded border border-[#E7E2D8] bg-white px-3 py-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-semibold text-[#1C1917]">
+                          {item.article.title}
+                        </span>
+                        <span
+                          className={`shrink-0 font-semibold ${
+                            item.ready ? 'text-[#166534]' : 'text-[#9A3412]'
+                          }`}
+                        >
+                          {item.ready ? 'Hazır' : 'Eksik'}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 truncate text-[11px] text-[#57534E]">
+                        Story:{' '}
+                        <code className="font-mono-tabular">
+                          {story?.storyTitle || story?.storyId || 'seçilmedi'}
+                        </code>{' '}
+                        · DOCX:{' '}
+                        <code className="font-mono-tabular">
+                          {item.article.sourceSha256.slice(0, 8)}
+                        </code>{' '}
+                        · {item.sortedBlocks.length} blok
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {!composer.modeCountValid && (
+              <p className="text-xs font-medium text-[#9A3412]">
+                {composer.mode === 'issue'
+                  ? 'Sayı oluşturmak için en az iki makale seçin.'
+                  : 'Tek makale modunda bir makale seçin.'}
+              </p>
+            )}
+            {!composer.allTargetsDistinct && composer.readinessList.length > 1 && (
+              <p className="text-xs font-medium text-[#9A3412]">
+                Her makaleye farklı etkin Story atanmalıdır.
+              </p>
+            )}
+
+            <div className="flex flex-col gap-3 border-t border-[#E7E2D8] pt-3 sm:flex-row sm:items-center sm:justify-between">
+              <label className="flex cursor-pointer items-start gap-2.5 text-sm text-[#1C1917]">
+                <input
+                  id="composer-confirm-checkbox"
+                  type="checkbox"
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-[#9A3412] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
+                  checked={composer.confirmed}
+                  onChange={(event) => void composer.handleConfirm(event.target.checked)}
+                  disabled={
+                    !composer.allReady ||
+                    !composer.modeCountValid ||
+                    !composer.sourceIdml ||
+                    controlsDisabled ||
+                    composer.digestPending
+                  }
+                />
+                <span>
+                  {composer.digestPending
+                    ? 'Teklif özeti hazırlanıyor…'
+                    : 'Tüm makale eşlemelerini ve yapısal IDML önizlemesini onaylıyorum.'}
+                </span>
+              </label>
+
+              <button
+                type="button"
+                onClick={() => void composer.submitProposal()}
+                disabled={!composer.canCompose}
+                className="inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-md bg-[#9A3412] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#7C2D12] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {composer.busy ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Layers className="h-4 w-4" aria-hidden="true" />
+                )}
+                {composer.busy
+                  ? 'Tek yapısal çıktı hazırlanıyor…'
+                  : composer.mode === 'single'
+                    ? 'Tek makale taslağı oluştur'
+                    : 'Tek sayı çıktısı oluştur'}
+              </button>
+            </div>
+
+            <div
+              role="status"
+              aria-live="polite"
+              aria-busy={composer.busy}
+              className="min-h-5 text-sm [overflow-wrap:anywhere]"
+            >
+              {status === 'loading' && (
+                <span className="text-[#57534E]">Tek işlem ve tek yapısal çıktı hazırlanıyor.</span>
+              )}
+              {status === 'refused' && (
+                <span className="flex gap-2 text-[#9A3412]">
+                  <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  İşlem reddedildi{statusMessage ? `: ${statusMessage}` : '.'}
+                </span>
+              )}
+              {status === 'error' && (
+                <span className="flex gap-2 text-[#9A3412]">
+                  <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  Oluşturma başarısız{statusMessage ? `: ${statusMessage}` : '.'}
+                </span>
+              )}
+              {statusIsSuccess && (
+                <span className="flex gap-2 text-[#166534]">
+                  <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  {composer.mode === 'single'
+                    ? 'Tek makale yapısal taslağı'
+                    : 'Sayı düzeyinde yapısal taslak'}{' '}
+                  ve QC tamamlandı{statusMessage ? `: ${statusMessage}` : '.'} Native InDesign durumu: doğrulanmadı.
+                </span>
+              )}
+            </div>
+
+            {statusIsSuccess && (structuralDownloadUrl || qcDownloadUrl || nativeDownloadUrl) && (
+              <div className="flex flex-wrap items-center gap-2">
+                {structuralDownloadUrl && (
+                  <a
+                    className="inline-flex items-center gap-2 rounded-md border border-[#D6CEBE] bg-white px-3 py-1.5 text-xs font-medium text-[#1C1917] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
+                    href={structuralDownloadUrl}
+                    download
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    Tek IDML çıktısını indir
+                  </a>
+                )}
+                {qcDownloadUrl && (
+                  <a
+                    className="inline-flex items-center gap-2 rounded-md border border-[#D6CEBE] bg-white px-3 py-1.5 text-xs font-medium text-[#1C1917] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
+                    href={qcDownloadUrl}
+                    download
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    Tek QC raporunu indir
+                  </a>
+                )}
+                {nativeDownloadUrl && (
+                  <a
+                    className="inline-flex items-center gap-2 rounded-md border border-[#D6CEBE] bg-white px-3 py-1.5 text-xs font-medium text-[#1C1917] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
+                    href={nativeDownloadUrl}
+                    download
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    Native çıktı indir
+                  </a>
+                )}
+              </div>
+            )}
+
+            {statusIsSuccess && !nativeDownloadUrl && (
+              <p className="text-xs text-[#57534E]">
+                Native InDesign renderı: NOT TESTED. İndirilebilir dosya yaklaşık yapısal IDML taslağıdır.
+              </p>
+            )}
+          </section>
+        </div>
+
+        {/* Right Slide-Over Panel: Virtualized Block Inspector Drawer */}
+        {composer.inspectedArticleMeta && (
+          <VirtualizedBlockInspectorDrawer
+            articleMeta={composer.inspectedArticleMeta}
+            roleStyles={composer.inspectedArticleConfig?.roleStyles ?? {}}
+            stylesById={composer.stylesById}
+            targetStoryLabel={inspectedStoryLabel}
+            onClose={() => composer.setInspectedArticleId(null)}
+          />
+        )}
       </div>
     </section>
   );

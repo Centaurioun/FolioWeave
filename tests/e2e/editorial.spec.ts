@@ -427,24 +427,23 @@ test('composes a synthetic output, reports its status, and reopens the completed
   expect(await readOnlySnapshot()).toBe(beforeStoryFlow);
 
   await openSection(page, /Mizanpaj Çalışma Alanı/);
-  await page.getByRole('radio', { name: 'Tek makale' }).check();
-  const storyMappings = page.getByLabel('Etkin Story');
-  const styleMappings = page.getByLabel('Mevcut paragraf stili');
-  const characterMappings = page.getByLabel('Mevcut karakter stili');
-  const blockCount = await storyMappings.count();
-  expect(blockCount).toBeGreaterThan(0);
-  expect(await styleMappings.count()).toBe(blockCount);
-  for (let index = 0; index < blockCount; index += 1) {
-    const storyOption = await storyMappings.nth(index).locator('option').evaluateAll((options) => options.find((option) => /u310/.test(option.textContent ?? ''))?.getAttribute('value'));
-    expect(storyOption).toBeTruthy();
-    await storyMappings.nth(index).selectOption(storyOption!);
-    await styleMappings.nth(index).selectOption({ index: 1 });
+  const composerRegion = page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' });
+  await composerRegion.getByRole('button', { name: 'Tek makale' }).click();
+  const storySelect = composerRegion.locator('select[id^="matrix-story-"]').first();
+  await expect(storySelect).toHaveValue('u310');
+  const defaultParaSelects = composerRegion.locator('select[id^="issue-default-para-"]');
+  const defaultParaCount = await defaultParaSelects.count();
+  expect(defaultParaCount).toBeGreaterThan(0);
+  for (let index = 0; index < defaultParaCount; index += 1) {
+    await defaultParaSelects.nth(index).selectOption({ index: 1 });
   }
-  for (let index = 0; index < await characterMappings.count(); index += 1) {
-    await characterMappings.nth(index).selectOption({ index: 1 });
+  const defaultCharSelects = composerRegion.locator('select[id^="issue-default-char-"]');
+  for (let index = 0; index < await defaultCharSelects.count(); index += 1) {
+    await defaultCharSelects.nth(index).selectOption({ index: 1 });
   }
-  await page.getByRole('checkbox', { name: /Yukarıdaki tüm kaynakları/ }).check();
-  await page.getByRole('button', { name: 'Tek makale taslağı oluştur' }).click();
+  await composerRegion.getByRole('button', { name: 'Seçili makalelere uygula' }).click();
+  await composerRegion.locator('#composer-confirm-checkbox').check();
+  await composerRegion.getByRole('button', { name: 'Tek makale taslağı oluştur' }).click();
   const compositionStatus = page.getByRole('status').filter({ hasText: /Native InDesign durumu/ });
   await expect(compositionStatus).toContainText('Native InDesign durumu: doğrulanmadı');
   await expect(page.getByText('Native InDesign renderı: NOT TESTED.')).toBeVisible();
@@ -1095,3 +1094,159 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
   await expect(page.getByRole('heading', { name: projectAName, exact: true })).toBeVisible();
 });
+
+test('configures multi-article issue composer matrix, inspects virtualized block drawer accessibly, and submits structural composition', async ({ page }) => {
+  const projectName = `[Composer Matrix E2E] ${Date.now()}`;
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+  await page.getByLabel('Proje Çalışma Adı *').fill(projectName);
+  await page.getByLabel('Dergi / Yayın Adı *').fill('Synthetic Composer Matrix Press');
+  await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+  await expect(page.getByRole('heading', { name: projectName })).toBeVisible();
+
+  const upload = async (file: { name: string; buffer: Buffer }) => {
+    const chooserPromise = page.waitForEvent('filechooser');
+    await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+    const chooser = await chooserPromise;
+    await chooser.setFiles({ name: file.name, mimeType: 'application/octet-stream', buffer: file.buffer });
+    await expect(page.getByRole('status')).toContainText(file.name);
+  };
+
+  await upload({ name: 'composer-three-stories.idml', buffer: await buildSyntheticIdmlBuffer('three-active-stories') });
+  await openSection(page, /Kontrol Merkezi/);
+  await upload({ name: 'composer-article-one.docx', buffer: await buildSyntheticDocxBuffer('plain-article') });
+  await openSection(page, /Kontrol Merkezi/);
+  await upload({ name: 'composer-article-two.docx', buffer: await buildSyntheticDocxBuffer('plain-article') });
+
+  // Save confirmed plan bindings with distinct targetStoryId values so plan seeding and composition are both verified
+  const projectsRes = await page.request.get('/api/projects');
+  const projectList = (await projectsRes.json()).projects as Array<{ projectId: string; name: string }>;
+  const project = projectList.find((candidate) => candidate.name === projectName);
+  expect(project).toBeTruthy();
+  const snap = await (await page.request.get(`/api/projects/${project!.projectId}`)).json();
+  const idmlFile = snap.files.find((f: { kind: string }) => f.kind === 'idml');
+  const currentPlan = snap.issuePlans[0];
+  expect(idmlFile).toBeTruthy();
+  expect(currentPlan).toBeTruthy();
+  const archetypeId = snap.archetypes?.[0]?.archetypeId ?? 'editorial-feature';
+  const patchRes = await page.request.patch(`/api/issue-plans/${currentPlan.planId}`, {
+    headers: { origin: new URL(page.url()).origin },
+    data: {
+      expectedVersion: currentPlan.version,
+      articles: [
+        {
+          articleId: snap.articles[0].articleId,
+          position: 1,
+          sectionLabel: 'Dosya',
+          archetypeCandidates: [archetypeId],
+          estimatedPages: { min: 2, max: 4, source: 'heuristic-unmeasured' },
+          targetIssueFileId: idmlFile.fileId,
+          targetStoryId: 'batch_a',
+          bindingStatus: 'confirmed',
+          locked: false,
+          reviewRequired: false,
+        },
+        {
+          articleId: snap.articles[1].articleId,
+          position: 2,
+          sectionLabel: 'Söyleşi',
+          archetypeCandidates: [archetypeId],
+          estimatedPages: { min: 2, max: 4, source: 'heuristic-unmeasured' },
+          targetIssueFileId: idmlFile.fileId,
+          targetStoryId: 'batch_b',
+          bindingStatus: 'confirmed',
+          locked: false,
+          reviewRequired: false,
+        },
+      ],
+    },
+  });
+  expect(patchRes.ok(), await patchRes.text()).toBeTruthy();
+
+  await page.reload();
+  await page.getByLabel(projectSelect).selectOption(project!.projectId);
+  await expect(page.getByRole('heading', { name: projectName })).toBeVisible();
+
+  // Open Layout Workspace and verify two-zone composer matrix with pre-seeded Story targets
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  const composerRegion = page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' });
+  await expect(composerRegion).toBeVisible();
+  await expect(composerRegion).toContainText('Yaklaşık yapısal IDML · Adobe InDesign renderı değildir');
+  await expect(composerRegion).toContainText('Native InDesign: NOT TESTED');
+  await expect(composerRegion.getByRole('heading', { name: 'Sayı Eşleme Matrisi' })).toBeVisible();
+
+  // Verify both planned articles are auto-selected and pre-seeded from plan.articles[].targetStoryId
+  const storySelects = composerRegion.locator('select[id^="matrix-story-"]');
+  await expect(storySelects).toHaveCount(2);
+  await expect(storySelects.nth(0)).toHaveValue('batch_a');
+  await expect(storySelects.nth(1)).toHaveValue('batch_b');
+
+  // Verify duplicate Story prevention: batch_a is excluded from row 2's Story options
+  const secondStoryOptions = await storySelects.nth(1).locator('option').evaluateAll((opts) =>
+    opts.map((opt) => (opt as HTMLOptionElement).value),
+  );
+  expect(secondStoryOptions).not.toContain('batch_a');
+  expect(secondStoryOptions).toContain('batch_c');
+
+  // Select issue-wide default paragraph styles for each role and apply to selected articles
+  const defaultParaSelects = composerRegion.locator('select[id^="issue-default-para-"]');
+  const defaultCount = await defaultParaSelects.count();
+  expect(defaultCount).toBeGreaterThan(0);
+  for (let i = 0; i < defaultCount; i += 1) {
+    const select = defaultParaSelects.nth(i);
+    const firstStyleValue = await select.locator('option').nth(1).getAttribute('value');
+    expect(firstStyleValue).toBeTruthy();
+    await select.selectOption(firstStyleValue!);
+  }
+  await composerRegion.getByRole('button', { name: 'Seçili makalelere uygula' }).click();
+
+  // Open per-article role overrides on the second article and close it
+  const roleButtons = composerRegion.getByRole('button', { name: /^Roller —/ });
+  await roleButtons.nth(1).click();
+  const overridePanel = composerRegion.locator('[id^="role-overrides-"]').first();
+  await expect(overridePanel).toBeVisible();
+  await roleButtons.nth(1).click();
+  await expect(overridePanel).toHaveCount(0);
+
+  // Open virtualized Block Inspector drawer on the first article
+  const inspectButtons = composerRegion.getByRole('button', { name: /^Blokları incele —/ });
+  await inspectButtons.first().click();
+  const drawer = composerRegion.locator('#composer-block-inspector-drawer');
+  await expect(drawer).toBeVisible();
+  await expect(drawer.getByTestId('virtualized-block-row').first()).toBeVisible();
+
+  // Filter by search query and role, then clear
+  const searchInput = drawer.getByLabel('Blok ara');
+  await searchInput.fill('block-1');
+  await expect(drawer.getByTestId('virtualized-block-row')).toHaveCount(1);
+  await searchInput.fill('');
+  await drawer.getByLabel('Yalnızca engelli').check();
+  await expect(drawer).toContainText('Filtreyle eşleşen blok bulunamadı.');
+  await drawer.getByLabel('Yalnızca engelli').uncheck();
+
+  // Accessibility audit on populated composer matrix + open virtualized drawer
+  const composerAudit = await new AxeBuilder({ page })
+    .include('[aria-labelledby="editable-composer-title"]')
+    .analyze();
+  expect(composerAudit.violations).toEqual([]);
+
+  // Keyboard Escape closes the drawer
+  await searchInput.focus();
+  await page.keyboard.press('Escape');
+  await expect(drawer).toHaveCount(0);
+
+  // Confirm proposal digest and submit structural issue composition
+  const confirmCheckbox = composerRegion.locator('#composer-confirm-checkbox');
+  await expect(confirmCheckbox).toBeEnabled();
+  await confirmCheckbox.check();
+  await expect(composerRegion.getByTestId('composer-proposal-digest')).toContainText('SHA-256:');
+
+  const composeResponse = page.waitForResponse(
+    (res) => res.url().includes('/compose-idml') && res.request().method() === 'POST',
+  );
+  await composerRegion.getByRole('button', { name: 'Tek sayı çıktısı oluştur' }).click();
+  expect((await composeResponse).ok()).toBeTruthy();
+  await expect(composerRegion.getByRole('link', { name: 'Tek IDML çıktısını indir' })).toBeVisible();
+  await expect(composerRegion.getByRole('link', { name: 'Tek QC raporunu indir' })).toBeVisible();
+});
+

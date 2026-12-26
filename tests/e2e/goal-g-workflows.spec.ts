@@ -58,23 +58,23 @@ test('synthetic browser file-picker upload reaches IDML inspection and DOCX libr
   await expect(page.getByText(/Sayı planı doğrulandı ve v\d+ olarak kaydedildi/)).toBeVisible();
 
   await openSection(page, /Mizanpaj Çalışma Alanı/);
-  await page.getByRole('radio', { name: 'Tek makale' }).check();
-  const storyMappings = page.getByLabel('Etkin Story');
-  const styleMappings = page.getByLabel('Mevcut paragraf stili');
-  const characterMappings = page.getByLabel('Mevcut karakter stili');
-  const blockCount = await storyMappings.count();
-  expect(blockCount).toBeGreaterThan(0);
-  for (let index = 0; index < blockCount; index += 1) {
-    const storyOption = await storyMappings.nth(index).locator('option').evaluateAll((options) => options.find((option) => /u310/.test(option.textContent ?? ''))?.getAttribute('value'));
-    expect(storyOption).toBeTruthy();
-    await storyMappings.nth(index).selectOption(storyOption!);
-    await styleMappings.nth(index).selectOption({ index: 1 });
+  const composerRegion = page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' });
+  await composerRegion.getByRole('button', { name: 'Tek makale' }).click();
+  const storySelect = composerRegion.locator('select[id^="matrix-story-"]').first();
+  await expect(storySelect).toHaveValue('u310');
+  const defaultParaSelects = composerRegion.locator('select[id^="issue-default-para-"]');
+  const defaultParaCount = await defaultParaSelects.count();
+  expect(defaultParaCount).toBeGreaterThan(0);
+  for (let index = 0; index < defaultParaCount; index += 1) {
+    await defaultParaSelects.nth(index).selectOption({ index: 1 });
   }
-  for (let index = 0; index < await characterMappings.count(); index += 1) {
-    await characterMappings.nth(index).selectOption({ index: 1 });
+  const defaultCharSelects = composerRegion.locator('select[id^="issue-default-char-"]');
+  for (let index = 0; index < await defaultCharSelects.count(); index += 1) {
+    await defaultCharSelects.nth(index).selectOption({ index: 1 });
   }
-  await page.getByRole('checkbox', { name: /Yukarıdaki tüm kaynakları/ }).check();
-  await page.getByRole('button', { name: 'Tek makale taslağı oluştur' }).click();
+  await composerRegion.getByRole('button', { name: 'Seçili makalelere uygula' }).click();
+  await composerRegion.locator('#composer-confirm-checkbox').check();
+  await composerRegion.getByRole('button', { name: 'Tek makale taslağı oluştur' }).click();
   await expect(page.getByText('Native InDesign renderı: NOT TESTED.')).toBeVisible();
   const derivativeDownload = page.getByRole('link', { name: 'Tek IDML çıktısını indir' });
   await expect(derivativeDownload).toBeVisible();
