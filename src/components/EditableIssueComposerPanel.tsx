@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, FileText, Layers, Loader2, ShieldCheck } from 'lucide-react';
-import { api } from '../lib/api.ts';
+import { api, type CompiledManuscriptResponse } from '../lib/api.ts';
 import {
   ContentSegment,
   digestIssueCompositionProposal,
@@ -76,7 +76,8 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
   const [confirmedProposal, setConfirmedProposal] = useState<IssueCompositionRequest | null>(null);
   const [confirmedProposalInputsKey, setConfirmedProposalInputsKey] = useState('');
   const [digestPending, setDigestPending] = useState(false);
-  const [compiledDigestsByKey, setCompiledDigestsByKey] = useState<Record<string, string>>({});
+  const [compiledReportsByKey, setCompiledReportsByKey] = useState<Record<string, CompiledManuscriptResponse>>({});
+  const [compiledErrorsByKey, setCompiledErrorsByKey] = useState<Record<string, string>>({});
   const sourceIdml = idmlSources.find((file) => file.fileId === sourceIdmlFileId);
   const plannedArticleIds = new Set(plan.articles.map((item) => item.articleId));
   const selectedArticles = selectedArticleIds.map((id) => articles.find((article) => article.articleId === id)).filter((article): article is StructuredArticle => Boolean(article));
@@ -88,11 +89,19 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
   const proposalInputsKey = useMemo(() => JSON.stringify({
     mode, selectedArticleIds, sourceIdmlFileId, sourceHash: sourceIdml?.sha256, projectId,
     planId: plan.planId, planVersion: plan.version,
-    articles: selectedArticles.map((article) => ({ id: article.articleId, docxId: article.sourceFileId, hash: article.sourceSha256,
-      blocks: [...article.segments].sort((a, b) => a.orderIndex - b.orderIndex).map((block) => block.sourceBlockId),
-    })),
+    articles: selectedArticles.map((article) => {
+      const cacheKey = `${projectId}:${article.articleId}:${article.sourceSha256}`;
+      const compiledEntry = compiledReportsByKey[cacheKey];
+      return {
+        id: article.articleId,
+        docxId: article.sourceFileId,
+        hash: article.sourceSha256,
+        lossReportDigest: compiledEntry?.lossReportDigest ?? null,
+        blocks: [...article.segments].sort((a, b) => a.orderIndex - b.orderIndex).map((block) => block.sourceBlockId),
+      };
+    }),
     mappings: mappings.filter((mapping) => selectedArticleIds.includes(mapping.articleId)).slice().sort((a, b) => `${a.articleId}/${a.sourceBlockId}`.localeCompare(`${b.articleId}/${b.sourceBlockId}`)),
-  }), [mode, selectedArticleIds, sourceIdmlFileId, sourceIdml?.sha256, projectId, plan.planId, plan.version, selectedArticles, mappings]);
+  }), [mode, selectedArticleIds, sourceIdmlFileId, sourceIdml?.sha256, projectId, plan.planId, plan.version, selectedArticles, compiledReportsByKey, mappings]);
 
   useEffect(() => {
     setProposalDigest('');
@@ -107,31 +116,51 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
   }, [articles, plan]);
 
   const selectedArticleKeys = selectedArticles
-    .map((article) => `${article.articleId}:${article.sourceSha256}`)
+    .map((article) => `${projectId}:${article.articleId}:${article.sourceSha256}`)
     .join('|');
 
   useEffect(() => {
     let cancelled = false;
     const missing = selectedArticles.filter(
-      (article) => !compiledDigestsByKey[`${article.articleId}:${article.sourceSha256}`],
+      (article) => !compiledReportsByKey[`${projectId}:${article.articleId}:${article.sourceSha256}`],
     );
     if (missing.length === 0) return;
     void Promise.all(
       missing.map(async (article) => {
+        const cacheKey = `${projectId}:${article.articleId}:${article.sourceSha256}`;
         try {
           const compiled = await api.getCompiledManuscript(projectId, article.articleId);
-          return [`${article.articleId}:${article.sourceSha256}` as string, compiled.lossReportDigest] as const;
-        } catch {
-          return null;
+          return { cacheKey, compiled, error: null as string | null };
+        } catch (err) {
+          return {
+            cacheKey,
+            compiled: null as CompiledManuscriptResponse | null,
+            error: err instanceof Error ? err.message : 'Kayıp muhasebesi raporu alınamadı.',
+          };
         }
       }),
-    ).then((entries) => {
+    ).then((results) => {
       if (cancelled) return;
-      const validEntries = entries.filter((entry): entry is readonly [string, string] => entry !== null);
-      if (validEntries.length === 0) return;
-      setCompiledDigestsByKey((previous) => {
+      setCompiledReportsByKey((previous) => {
+        let changed = false;
         const next = { ...previous };
-        for (const [key, digest] of validEntries) next[key] = digest;
+        for (const item of results) {
+          if (item.compiled) {
+            next[item.cacheKey] = item.compiled;
+            changed = true;
+          }
+        }
+        return changed ? next : previous;
+      });
+      setCompiledErrorsByKey((previous) => {
+        const next = { ...previous };
+        for (const item of results) {
+          if (item.compiled) {
+            delete next[item.cacheKey];
+          } else if (item.error) {
+            next[item.cacheKey] = item.error;
+          }
+        }
         return next;
       });
     });
@@ -139,10 +168,14 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
   }, [projectId, selectedArticleKeys]);
 
   const articleReadiness = selectedArticles.map((article) => {
+    const cacheKey = `${projectId}:${article.articleId}:${article.sourceSha256}`;
+    const compiledEntry = compiledReportsByKey[cacheKey] ?? null;
+    const compiledError = compiledErrorsByKey[cacheKey] ?? null;
     const blocks = [...article.segments].sort((a, b) => a.orderIndex - b.orderIndex);
     const articleMappings = blocks.map((block) => mappings.find((mapping) => mapping.articleId === article.articleId && mapping.sourceBlockId === block.sourceBlockId));
     const storyIds = new Set(articleMappings.map((mapping) => mapping?.storyId).filter(Boolean));
     const blockedCount = blocks.filter(blockIsBlocked).length;
+    const lossReportUnsupported = compiledEntry?.lossReport.overallDisposition === 'unsupported';
     const allMapped = articleMappings.every((mapping) => mapping?.storyId && mapping.styleId && (!blockNeedsCharacterStyle(blocks.find((block) => block.sourceBlockId === mapping.sourceBlockId)!) || mapping.characterStyleId));
     const byRole = new Map<string, string>();
     let roleStylesConsistent = true;
@@ -153,11 +186,23 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
       if (byRole.has(block.role) && byRole.get(block.role) !== signature) roleStylesConsistent = false;
       byRole.set(block.role, signature);
     }
-    return { article, blocks, articleMappings, targetStoryId: [...storyIds][0] ?? '', ready: blocks.length > 0 && !blockedCount && storyIds.size === 1 && allMapped && roleStylesConsistent, blockedCount, roleStylesConsistent };
+    return {
+      article,
+      compiledEntry,
+      compiledError,
+      lossReportUnsupported,
+      blocks,
+      articleMappings,
+      targetStoryId: [...storyIds][0] ?? '',
+      ready: blocks.length > 0 && !blockedCount && !lossReportUnsupported && Boolean(compiledEntry) && storyIds.size === 1 && allMapped && roleStylesConsistent,
+      blockedCount,
+      roleStylesConsistent,
+    };
   });
   const allTargetsDistinct = new Set(articleReadiness.map((item) => item.targetStoryId).filter(Boolean)).size === articleReadiness.length;
   const modeCountValid = mode === 'single' ? selectedArticles.length === 1 : selectedArticles.length >= 2;
-  const allReady = articleReadiness.length > 0 && articleReadiness.every((item) => item.ready) && allTargetsDistinct;
+  const allLossReportsLoaded = articleReadiness.length > 0 && articleReadiness.every((item) => Boolean(item.compiledEntry));
+  const allReady = articleReadiness.length > 0 && articleReadiness.every((item) => item.ready) && allTargetsDistinct && allLossReportsLoaded;
   const canCompose = Boolean(sourceIdml && modeCountValid && allReady && confirmed && proposalDigest && confirmedProposalInputsKey === proposalInputsKey && !digestPending && !busy && !disabled);
 
   const updateMapping = (article: StructuredArticle, block: ContentSegment, field: 'storyId' | 'styleId' | 'characterStyleId', value: string) => {
@@ -181,19 +226,15 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
   const createProposalRequest = async () => {
     if (!sourceIdml || !modeCountValid || !allReady) return;
     const idempotencyKey = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    const compiledByArticleId = new Map(
-      await Promise.all(
-        articleReadiness.map(async ({ article }) => {
-          const cacheKey = `${article.articleId}:${article.sourceSha256}`;
-          const cachedDigest = compiledDigestsByKey[cacheKey];
-          if (cachedDigest) {
-            return [article.articleId, cachedDigest] as const;
-          }
-          const compiled = await api.getCompiledManuscript(projectId, article.articleId);
-          return [article.articleId, compiled.lossReportDigest] as const;
-        })
-      )
-    );
+    // Bind strictly to the exact lossReportDigest already displayed for user review;
+    // never silently fetch an unseen digest during confirmation.
+    const compiledByArticleId = new Map<string, string>();
+    for (const { article, compiledEntry } of articleReadiness) {
+      if (!compiledEntry?.lossReportDigest) {
+        throw new Error('Kayıp muhasebesi raporu görüntülenmeden onaylanamaz.');
+      }
+      compiledByArticleId.set(article.articleId, compiledEntry.lossReportDigest);
+    }
     const proposal = {
       schemaVersion: SCHEMA_VERSION,
       projectId,
@@ -338,9 +379,50 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
           <h3 id="composer-review-heading" className="flex items-center gap-2 text-sm font-semibold text-[#1C1917]"><ShieldCheck className="h-4 w-4 text-[#9A3412]" />3. Tam teklif incelemesi</h3>
           <p className="rounded border border-[#E7E2D8] bg-white p-3 text-sm leading-6 text-[#57534E]">{mode === 'single' ? 'Tek makale taslağı' : 'Sayı düzeyinde çoklu makale taslağı'} · plan sürümü {plan.version} · {selectedArticles.length} makale. Her blok aşağıda hedef Story ve mevcut stilleriyle listelenir.</p>
           <div className="max-h-[34rem] space-y-3 overflow-y-auto" role="region" aria-label="Tüm blok ve stil eşlemeleri" tabIndex={0}>
-            {articleReadiness.map(({ article, blocks, articleMappings, targetStoryId, ready, blockedCount: blocked }) => <article key={article.articleId} className="rounded border border-[#E7E2D8] bg-white p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-semibold text-[#1C1917]">{article.title}</h4><span className={`text-xs font-semibold ${ready ? 'text-[#15803D]' : 'text-[#9A3412]'}`}>{ready ? 'Eşleme hazır' : `${blocked} engelli blok / eksik eşleme`}</span></div>
+            {articleReadiness.map(({ article, compiledEntry, compiledError, lossReportUnsupported, blocks, articleMappings, targetStoryId, ready, blockedCount: blocked }) => {
+              const lossReport = compiledEntry?.lossReport;
+              const lossDigest = compiledEntry?.lossReportDigest;
+              return <article key={article.articleId} className="rounded border border-[#E7E2D8] bg-white p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-semibold text-[#1C1917]">{article.title}</h4><span className={`text-xs font-semibold ${ready ? 'text-[#15803D]' : 'text-[#9A3412]'}`}>{ready ? 'Eşleme hazır' : lossReportUnsupported ? 'Desteklenmeyen DOCX yapısı' : !compiledEntry ? 'Kayıp raporu bekleniyor' : `${blocked} engelli blok / eksik eşleme`}</span></div>
               <p className="mt-1 break-all text-xs text-[#625C56]">DOCX {article.sourceFileId} · SHA-256 {article.sourceSha256} · hedef Story <code className="font-mono-tabular">{targetStoryId || 'seçilmedi'}</code></p>
+              <div className={`mt-2 rounded border p-2.5 text-xs ${lossReportUnsupported || compiledError ? 'border-[#F59E0B] bg-[#FFFBEB]' : 'border-[#E7E2D8] bg-[#FBF9F5]'}`} aria-label={`${article.title} kayıp muhasebesi raporu`}>
+                <p className="font-semibold text-[#1C1917]">Kayıp muhasebesi raporu</p>
+                {compiledError ? (
+                  <p className="mt-1 text-[#9A3412]">Kayıp raporu yüklenemedi: {compiledError}</p>
+                ) : !lossReport || !lossDigest ? (
+                  <p className="mt-1 text-[#57534E]">Derlenmiş kayıp muhasebesi raporu yükleniyor…</p>
+                ) : (
+                  <>
+                    <p className="mt-1 text-[#57534E]">
+                      Genel durum: <strong className="font-mono-tabular text-[#1C1917]">{lossReport.overallDisposition}</strong>
+                      {' · '}Bloklar: {lossReport.summary.supportedBlocks}/{lossReport.summary.totalSourceBlocks} desteklenen
+                      {lossReport.summary.reviewRequiredBlocks > 0 ? `, ${lossReport.summary.reviewRequiredBlocks} inceleme gerekli` : ''}
+                      {lossReport.summary.unsupportedBlocks > 0 ? `, ${lossReport.summary.unsupportedBlocks} desteklenmeyen` : ''}
+                      {' · '}Karakterler: {lossReport.summary.preservedCharacters}/{lossReport.summary.totalCharacters} korunan
+                    </p>
+                    <p className="mt-1 text-[#57534E]">
+                      Yapılar: tablo {lossReport.summary.tableCount} · dipnot {lossReport.summary.footnoteCount} · sonnot {lossReport.summary.endnoteCount} · medya {lossReport.summary.mediaAssetCount} · alan {lossReport.summary.fieldReferenceCount}
+                    </p>
+                    <p className="mt-1 break-all text-[#57534E]">
+                      Kayıp raporu SHA-256: <code className="font-mono-tabular text-[#1C1917]">{lossDigest}</code>
+                    </p>
+                    {lossReport.findings.length === 0 ? (
+                      <p className="mt-1 text-[#15803D]">Kayıp veya inceleme bulgusu yok (0 bulgu).</p>
+                    ) : (
+                      <ul className="mt-1.5 space-y-1 border-t border-[#E7E2D8] pt-1.5">
+                        {lossReport.findings.map((finding, findingIndex) => (
+                          <li key={`${finding.sourcePath}:${finding.blockId ?? 'doc'}:${finding.construct}:${findingIndex}`} className="text-[#57534E]">
+                            <span className="font-mono-tabular font-semibold text-[#9A3412]">[{finding.disposition}]</span>{' '}
+                            <code className="font-mono-tabular text-[#1C1917]">{finding.construct}</code>
+                            {finding.blockId ? ` (${finding.blockId})` : ''}: {finding.reason}
+                            {finding.evidenceText ? ` — "${finding.evidenceText}"` : ''}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </>
+                )}
+              </div>
               <ol className="mt-2 space-y-2">{blocks.map((block) => {
                 const mapping = articleMappings.find((item) => item?.sourceBlockId === block.sourceBlockId);
                 const story = activeStories.find((item) => item.storyId === mapping?.storyId);
@@ -352,13 +434,14 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
                   <p className="mt-1 text-[#57534E]">Story: {story?.storyTitle || story?.storyId || 'atanmadı'} · paragraf stili: {style?.name || 'atanmadı'}{blockNeedsCharacterStyle(block) ? ` · karakter stili: ${charStyle?.name || 'atanmadı'}` : ''}</p>
                 </li>;
               })}</ol>
-            </article>)}
+            </article>;
+            })}
           </div>
           {!allTargetsDistinct && articleReadiness.length > 1 && <p className="text-sm font-medium text-[#9A3412]">Her makaleye farklı etkin Story atanmalıdır.</p>}
           {!articleReadiness.every((item) => item.roleStylesConsistent) && <p className="text-sm font-medium text-[#9A3412]">Aynı editoryal rol için her makalede tek tutarlı stil eşlemesi kullanın.</p>}
           <label className="flex cursor-pointer items-start gap-2 rounded border border-[#E7E2D8] bg-white p-3 text-sm text-[#1C1917]">
             <input type="checkbox" className="mt-0.5 h-4 w-4 accent-[#9A3412] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]" checked={confirmed} onChange={(event) => void handleConfirm(event.target.checked)} disabled={!allReady || !modeCountValid || !sourceIdml || disabled || busy || digestPending} />
-            <span>{digestPending ? 'Teklif özeti hazırlanıyor…' : 'Yukarıdaki tüm kaynakları, sıralı blokları, Story ve stil eşlemelerini inceledim; tam teklifi onaylıyorum.'}</span>
+            <span>{digestPending ? 'Teklif özeti hazırlanıyor…' : 'Yukarıdaki tüm kaynakları, kayıp muhasebesi raporlarını ve SHA-256 özetlerini, sıralı blokları, Story ve stil eşlemelerini inceledim; tam teklifi onaylıyorum.'}</span>
           </label>
           {proposalDigest && confirmed && <p className="break-all text-xs text-[#57534E]">Onaylanan teklif SHA-256: <code className="font-mono-tabular">{proposalDigest}</code></p>}
           <button type="button" onClick={() => void buildProposal()} disabled={!canCompose} className="flex w-full items-center justify-center gap-2 rounded bg-[#1C1917] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#292524] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] disabled:cursor-not-allowed disabled:opacity-50">
