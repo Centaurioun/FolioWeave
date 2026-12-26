@@ -115,7 +115,7 @@ export interface AdmissionClaimBinding {
   readonly planVersion: number;
   readonly outputScope: string;
   readonly nativePublishScope?: {
-    readonly producer?: 'existing-story-v1' | 'overflow-safe-v1';
+    readonly producer?: 'existing-story-v1' | 'overflow-safe-v1' | 'overflow-safe-v2';
     readonly nativeAuthorityContract?: {
       readonly contractId: string;
       readonly contractVersion: number;
@@ -296,7 +296,7 @@ export interface NativePublishingApproval {
     readonly contractVersion: number;
     readonly schemaFingerprint: string;
   };
-  readonly producer?: 'existing-story-v1' | 'overflow-safe-v1';
+  readonly producer?: 'existing-story-v1' | 'overflow-safe-v1' | 'overflow-safe-v2';
   readonly producerBindingSha256?: string;
   readonly approvedAt: string;
   readonly expiresAt: string;
@@ -507,7 +507,7 @@ async function verifyAdmissionClaimBinding(
       nativeScope.composedIdmlSha256 !== context.composedIdmlSha256 ||
       (nativeScope.producerBindingSha256 ?? null) !== (approval.producerBindingSha256 ?? null) ||
       producer !== (approval.producer ?? 'existing-story-v1') ||
-      (producer === 'overflow-safe-v1' && (!nativeScope.nativeAuthorityContract ||
+      ((producer === 'overflow-safe-v1' || producer === 'overflow-safe-v2') && (!nativeScope.nativeAuthorityContract ||
         nativeScope.nativeAuthorityContract.contractId !== NATIVE_AUTHORITY_CONTRACT_ID ||
         nativeScope.nativeAuthorityContract.contractVersion !== NATIVE_AUTHORITY_CONTRACT_VERSION ||
         nativeScope.nativeAuthorityContract.schemaFingerprint !== NATIVE_AUTHORITY_SCHEMA_FINGERPRINT ||

@@ -1307,6 +1307,12 @@ export interface ComposeFromOverflowLayoutOptions extends OverflowLayoutExpected
     paragraphStyleId: string;
     characterStyleId?: string;
   };
+  /**
+   * When true, existing (non-generated) frames omit `geometricBounds` and
+   * `itemTransform` so their source XML `ItemTransform` and `PathGeometry` are
+   * preserved verbatim while threading links are updated.
+   */
+  preserveExistingFrameGeometry?: boolean;
 }
 
 export interface ComposeMultiFrameFromOverflowLayoutResult extends ComposeMultiFrameIdmlResult {
@@ -1668,14 +1674,15 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
       }
     }
 
+    const preserveExisting = options.preserveExistingFrameGeometry === true && !assignment.isGenerated;
     return {
       frameId: assignment.frameId,
       spreadId: assignment.spreadId,
       pageId: assignment.pageId,
       pageName: String(assignment.pageIndex + 1),
-      ...(geomBounds ? { geometricBounds: geomBounds } : {}),
+      ...(!preserveExisting && geomBounds ? { geometricBounds: geomBounds } : {}),
       ...(pageBounds ? { pageBounds } : {}),
-      itemTransform: '1 0 0 1 0 0',
+      ...(!preserveExisting ? { itemTransform: '1 0 0 1 0 0' } : {}),
       columnCount: assignment.capacity.columnCount,
       name: assignment.isGenerated ? `FW Continuation Frame ${idx + 1}` : assignment.frameId,
     };

@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CompositionProducerBindingSchema,
   IssueCompositionRequestSchema,
   IssueCompositionRecordSchema,
   IssueCompositionRecordV2Schema,
+  NATIVE_AUTHORITY_CONTRACT_ID,
+  NATIVE_AUTHORITY_CONTRACT_VERSION,
+  NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
   canonicalizeIssueCompositionProposal,
   digestIssueCompositionProposal,
   isIssueCompositionRecordComplete,
+  isValidNativeProducerAuthority,
   SCHEMA_VERSION,
 } from '../packages/contracts/src/index.ts';
 
@@ -92,4 +97,93 @@ test('legacy records remain readable but only complete V2 records can satisfy co
   assert.equal(isIssueCompositionRecordComplete(complete), true);
   assert.equal(isIssueCompositionRecordComplete({ ...complete, derivativeArtifactId: undefined }), false);
   assert.equal(isIssueCompositionRecordComplete({ ...complete, lifecycleStatus: 'reconciliation-required' }), false);
+});
+
+test('accepts overflow-safe-v2 alongside overflow-safe-v1 across request, binding, record, and native authority contracts', () => {
+  const v2ProfileRef = {
+    profileId: 'overflow-safe-v2',
+    profileVersion: 2,
+    profileContentSha256: hash('2'),
+  };
+  const v1ProfileRef = {
+    profileId: 'overflow-safe-v1',
+    profileVersion: 1,
+    profileContentSha256: hash('1'),
+  };
+  const singleBase = { ...proposal, mode: 'single' as const, articles: [article(1)] };
+
+  assert.equal(IssueCompositionRequestSchema.safeParse({
+    ...singleBase, producer: 'overflow-safe-v2', profileRef: v2ProfileRef,
+  }).success, true);
+  assert.equal(IssueCompositionRequestSchema.safeParse({
+    ...singleBase, producer: 'overflow-safe-v1', profileRef: v1ProfileRef,
+  }).success, true);
+  assert.equal(IssueCompositionRequestSchema.safeParse({
+    ...singleBase, producer: 'overflow-safe-v2',
+  }).success, false);
+  assert.equal(IssueCompositionRequestSchema.safeParse({
+    ...singleBase, producer: 'existing-story-v1', profileRef: v2ProfileRef,
+  }).success, false);
+
+  const v2Binding = {
+    producer: 'overflow-safe-v2' as const,
+    implementationId: 'story-flow-solver-v1+idml-multi-frame-composer-v2',
+    profileRef: v2ProfileRef,
+    sourceTextHash: hash('a'),
+    frameAssignmentsHash: hash('b'),
+    typographyHash: hash('c'),
+    overflowLayoutSha256: hash('d'),
+    orderedFrameIds: ['tf_1', 'cont-frame-1'],
+    totalPagesUsed: 2,
+    totalFramesUsed: 2,
+    paragraphCount: 4,
+    characterCount: 1200,
+  };
+  assert.equal(CompositionProducerBindingSchema.safeParse(v2Binding).success, true);
+
+  const recordBase = {
+    schemaVersion: SCHEMA_VERSION,
+    compositionId: 'comp-v2',
+    jobId: 'job-v2',
+    projectId: 'project-1',
+    planId: 'plan-1',
+    planVersion: 4,
+    idmlSourceFileId: 'idml',
+    idmlSourceSha256: hash('a'),
+    articles: [{
+      articleId: 'article-1',
+      docxFileId: 'docx-1',
+      docxSha256: hash('b'),
+      targetStoryId: 'story-1',
+      blocks: [block('block-1', 0)],
+    }],
+    requestDigest: hash('c'),
+    producer: 'overflow-safe-v2' as const,
+    producerBinding: v2Binding,
+    lifecycleStatus: 'completed' as const,
+    derivativeArtifactId: 'derivative',
+    derivativeSha256: hash('d'),
+    qcArtifactId: 'qc',
+    classification: 'structurally-composed' as const,
+    warnings: [],
+    overset: 'not-measured' as const,
+    nativeLayoutVerified: false as const,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  assert.equal(IssueCompositionRecordV2Schema.safeParse(recordBase).success, true);
+  assert.equal(IssueCompositionRecordV2Schema.safeParse({ ...recordBase, producerBinding: undefined }).success, false);
+  assert.equal(IssueCompositionRecordV2Schema.safeParse({
+    ...recordBase,
+    producer: 'overflow-safe-v1' as const,
+    producerBinding: v2Binding,
+  }).success, false);
+
+  const contract = {
+    contractId: NATIVE_AUTHORITY_CONTRACT_ID,
+    contractVersion: NATIVE_AUTHORITY_CONTRACT_VERSION,
+    schemaFingerprint: NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
+  };
+  assert.equal(isValidNativeProducerAuthority({ contract, producer: 'overflow-safe-v2', producerBindingSha256: hash('e') }), true);
+  assert.equal(isValidNativeProducerAuthority({ contract, producer: 'overflow-safe-v2' }), false);
 });

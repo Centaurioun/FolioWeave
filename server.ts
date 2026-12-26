@@ -63,7 +63,7 @@ import {
   buildSyntheticIdmlBuffer,
 } from './packages/fixtures/src/index.ts';
 import { ProjectRepository, projectRepository } from './src/server/repository.ts';
-import { CompositionRefusalError, composeOverflowSafeV1, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
+import { CompositionRefusalError, composeOverflowSafe, isOverflowSafeProducer, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
 import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
 import {
   admitApprovedNativeOperation,
@@ -375,9 +375,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
     artifacts: artifactStore,
     jobs: jobStore,
     compose: async ({ request, sourceIdmlBytes, articles }) => {
-      if (request.producer === 'overflow-safe-v1') {
+      if (isOverflowSafeProducer(request.producer)) {
         if (articles.length !== 1) throw new Error('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
-        const result = await composeOverflowSafeV1({ request, sourceIdmlBytes,
+        const result = await composeOverflowSafe({ request, sourceIdmlBytes,
           article: articles[0]!.article, sourceDocxBytes: articles[0]!.sourceDocxBytes });
         return {
           bytes: result.buffer, warnings: result.warnings, overset: 'not-measured',
@@ -1366,12 +1366,16 @@ export async function createAppServer(options: AppServerOptions = {}) {
       throw new Error('NATIVE_PUBLISH_COMPOSITION_IDENTITY_MISMATCH');
     }
     let nativeProducerBindingSha256: string | undefined;
-    if (nativeProducer === 'overflow-safe-v1') {
+    if (isOverflowSafeProducer(nativeProducer)) {
       if (!candidate.producerBinding || !plan.compositionProfileRef ||
+          candidate.producerBinding.producer !== nativeProducer ||
           JSON.stringify(candidate.producerBinding.profileRef) !== JSON.stringify(plan.compositionProfileRef)) {
         throw new Error('NATIVE_PUBLISH_PRODUCER_BINDING_MISSING_OR_STALE');
       }
-      resolveOverflowSafeProfile(candidate.producerBinding.profileRef);
+      const resolvedProfile = resolveOverflowSafeProfile(candidate.producerBinding.profileRef);
+      if (resolvedProfile.profileId !== nativeProducer) {
+        throw new Error('NATIVE_PUBLISH_PRODUCER_BINDING_MISSING_OR_STALE');
+      }
       nativeProducerBindingSha256 = crypto.createHash('sha256')
         .update(canonicalizeIssueCompositionProposal(candidate.producerBinding), 'utf8').digest('hex');
     } else if (candidate.producerBinding !== undefined) {
@@ -1520,7 +1524,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     }
     const native = await resolveNativePublishingScope(descriptor.compositionId, operation, productionRunId);
     let overflowLayout: ReturnType<typeof validateOverflowLayoutBinding>['layout'] | undefined;
-    if (native.nativeProducer === 'overflow-safe-v1') {
+    if (isOverflowSafeProducer(native.nativeProducer)) {
       const binding = native.nativeComposition.producerBinding;
       const json = descriptor.overflowLayoutJson;
       if (!binding || !json || crypto.createHash('sha256').update(json, 'utf8').digest('hex') !== binding.overflowLayoutSha256) {

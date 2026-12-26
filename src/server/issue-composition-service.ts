@@ -21,7 +21,7 @@ import type {
 } from '../../packages/contracts/src/index.ts';
 import { IdempotencyConflictError } from './native-job-store.ts';
 import { buildDocxFidelityLedger } from '../../packages/docx-core/src/fidelity.ts';
-import { CompositionRefusalError, resolveOverflowSafeProfile } from './overflow-composition-profile.ts';
+import { CompositionRefusalError, isOverflowSafeProducer, resolveOverflowSafeProfile } from './overflow-composition-profile.ts';
 
 type CompleteCompositionRecord = ReturnType<typeof IssueCompositionRecordV2Schema.parse>;
 
@@ -222,10 +222,11 @@ export class IssueCompositionService {
         sourceIdmlBytes: Buffer.from(context.sourceIdmlBytes),
         articles: context.articles.map(({ article, sourceDocxBytes }) => ({ article, sourceDocxBytes: Buffer.from(sourceDocxBytes) })),
       });
-      if (request.producer === 'overflow-safe-v1') {
+      if (isOverflowSafeProducer(request.producer)) {
         if (!output.producerBinding) throw new CompositionRefusalError('OVERFLOW_PRODUCER_BINDING_MISSING');
         CompositionProducerBindingSchema.parse(output.producerBinding);
-        if (JSON.stringify(output.producerBinding.profileRef) !== JSON.stringify(request.profileRef)) {
+        if (output.producerBinding.producer !== request.producer ||
+            JSON.stringify(output.producerBinding.profileRef) !== JSON.stringify(request.profileRef)) {
           throw new CompositionRefusalError('OVERFLOW_PRODUCER_BINDING_MISMATCH');
         }
       } else if (output.producerBinding) {
@@ -387,13 +388,16 @@ export class IssueCompositionService {
         sourceIdml.status !== 'parsed' || sourceIdmlBytes.byteLength !== sourceIdml.sizeBytes || sha256(sourceIdmlBytes) !== sourceIdml.sha256) {
       throw new Error('COMPOSITION_SOURCE_OR_PLAN_IDENTITY_MISMATCH');
     }
-    if (request.producer === 'overflow-safe-v1') {
+    if (isOverflowSafeProducer(request.producer)) {
       if (request.mode !== 'single' || request.articles.length !== 1 || !request.profileRef ||
           JSON.stringify(plan.compositionProfileRef) !== JSON.stringify(request.profileRef)) {
         throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:PLAN_BINDING_MISMATCH');
       }
       try {
-        resolveOverflowSafeProfile(request.profileRef);
+        const resolved = resolveOverflowSafeProfile(request.profileRef);
+        if (resolved.profileId !== request.producer) {
+          throw new CompositionRefusalError('COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED');
+        }
       } catch (error) {
         throw new Error(`COMPOSITION_PROFILE_PREFLIGHT_INVALID:${(error as CompositionRefusalError).refusalCode ?? 'UNKNOWN'}`);
       }

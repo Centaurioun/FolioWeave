@@ -2376,3 +2376,98 @@ test('R11-02: frameAssignmentsHash binds storyId, frameId, order, pageIndex, pag
     );
   }
 });
+
+test('overflow-safe-v2 composer: preserveExistingFrameGeometry keeps centered initial frame XML untouched while linking continuation frames', async () => {
+  const sourceZip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('minimal-valid'));
+  const spreadPath = 'Spreads/Spread_u101.xml';
+  const spreadXml = await sourceZip.file(spreadPath)!.async('string');
+  const centeredPageXml =
+    '<Page Self="p12" Name="12" AppliedMaster="u_master_A" GeometricBounds="0 0 792 612" ItemTransform="1 0 0 1 -306 -396"/>';
+  const centeredFramePathXml =
+    '<Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray>' +
+    '<PathPointType Anchor="-270 -360" LeftDirection="-270 -360" RightDirection="-270 -360"/>' +
+    '<PathPointType Anchor="-270 360" LeftDirection="-270 360" RightDirection="-270 360"/>' +
+    '<PathPointType Anchor="270 360" LeftDirection="270 360" RightDirection="270 360"/>' +
+    '<PathPointType Anchor="270 -360" LeftDirection="270 -360" RightDirection="270 -360"/>' +
+    '</PathPointArray></GeometryPathType></PathGeometry></Properties>';
+  const centeredFrameXml =
+    `<TextFrame Self="tf_headline_12" ParentStory="u201" PreviousTextFrame="n" NextTextFrame="n" ItemTransform="1 0 0 1 0 0" AppliedObjectStyle="ObjectStyle/TextFrame_Baslik">${centeredFramePathXml}<TextFramePreference TextColumnCount="1"/></TextFrame>`;
+
+  const updatedSpreadXml = spreadXml
+    .replace(/<Page Self="p12"[^>]*\/>/, centeredPageXml)
+    .replace(/<TextFrame Self="tf_headline_12"[\s\S]*?<\/TextFrame>/, centeredFrameXml);
+  assert.notEqual(updatedSpreadXml, spreadXml);
+  sourceZip.file(spreadPath, updatedSpreadXml);
+  const centeredIdml = await sourceZip.generateAsync({ type: 'nodebuffer' });
+  const centeredSha = crypto.createHash('sha256').update(centeredIdml).digest('hex');
+
+  const longParagraph = 'İstanbul kıyısında uzun dergi metni '.repeat(180).trim();
+  const blocks: EditorialFlowBlock[] = [
+    { sourceBlockId: 'block-1', orderIndex: 0, role: 'body', text: longParagraph, styleName: 'Normal', headingLevel: null },
+    { sourceBlockId: 'block-2', orderIndex: 1, role: 'body', text: longParagraph, styleName: 'Normal', headingLevel: null },
+  ];
+
+  const layout = solveOverflowLayout({
+    storyId: 'u201',
+    blocks,
+    initialFrames: [{
+      frameId: 'tf_headline_12',
+      pageIndex: 0,
+      pageId: 'p12',
+      spreadId: 'u101',
+      widthPt: 540,
+      heightPt: 720,
+      columnCount: 1,
+      columnGutterPt: 0,
+      topPt: 36,
+      leftPt: 36,
+      pageBoundsPt: { top: 0, left: 0, bottom: 792, right: 612 },
+    }],
+    typography: {
+      ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+      marginsPt: { top: 36, right: 36, bottom: 36, left: 36 },
+    },
+    existingTotalPageCount: 2,
+    pageBoundsPt: { top: 0, left: 0, bottom: 792, right: 612 },
+    planRevision: 1,
+    sourceDocumentSha256: centeredSha,
+    policy: {
+      allowFrameExpansion: false,
+      allowPageExpansion: true,
+      maxContinuationFrames: 0,
+      maxContinuationPages: 5,
+      targetPageBudget: 7,
+      templatePageGeometry: {
+        pageWidthPt: 612,
+        pageHeightPt: 792,
+        frameWidthPt: 540,
+        frameHeightPt: 720,
+        columnCount: 1,
+        columnGutterPt: 0,
+      },
+    },
+  });
+
+  assert.equal(layout.status, 'fit');
+  assert.ok(layout.totalPagesUsed >= 2, 'should expand to at least one continuation page');
+
+  const composed = await composeMultiFrameIdmlFromOverflowLayout(centeredIdml, layout, {
+    paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+    preserveExistingFrameGeometry: true,
+  });
+
+  const outZip = await JSZip.loadAsync(composed.buffer);
+  const outSpreadXml = await outZip.file(spreadPath)!.async('string');
+  const outInitialFrame = outSpreadXml.match(/<TextFrame Self="tf_headline_12"[\s\S]*?<\/TextFrame>/)?.[0];
+  assert.ok(outInitialFrame, 'initial frame must exist in output spread');
+  assert.ok(outInitialFrame.includes('ItemTransform="1 0 0 1 0 0"'), 'initial frame ItemTransform must be preserved');
+  assert.ok(outInitialFrame.includes('Anchor="-270 -360"'), 'initial frame centered PathGeometry must be preserved');
+  assert.ok(outInitialFrame.includes('Anchor="270 360"'), 'initial frame centered PathGeometry must be preserved');
+  assert.ok(outInitialFrame.includes(`NextTextFrame="${layout.binding.orderedFrameIds[1]}"`), 'initial frame must link to continuation frame');
+
+  const outReport = await inspectIdmlBuffer(composed.buffer, { fileId: 'centered-out', fileName: 'centered-out.idml' });
+  const flow = analyzeStoryFlows(outReport).find((f) => f.storyId === 'u201');
+  assert.ok(flow && flow.status === 'verified-structural-chain');
+  assert.deepEqual(flow.orderedFrameIds, layout.binding.orderedFrameIds);
+});
+

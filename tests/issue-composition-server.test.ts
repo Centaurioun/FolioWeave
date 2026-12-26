@@ -17,7 +17,16 @@ import { analyzeStoryFlows, solveOverflowLayout, type EditorialFlowBlock } from 
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/multi-frame.ts';
 import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
-import { OVERFLOW_SAFE_V1_PROFILE_CONTENT, OVERFLOW_SAFE_V1_PROFILE_REF } from '../src/server/overflow-composition-profile.ts';
+import {
+  CompositionRefusalError,
+  OVERFLOW_SAFE_V1_PROFILE_CONTENT,
+  OVERFLOW_SAFE_V1_PROFILE_REF,
+  OVERFLOW_SAFE_V2_PROFILE_CONTENT,
+  OVERFLOW_SAFE_V2_PROFILE_REF,
+  composeOverflowSafe,
+  composeOverflowSafeV2,
+  resolveOverflowSafeProfile,
+} from '../src/server/overflow-composition-profile.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
@@ -715,3 +724,269 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   assert.equal(repository.getIssueComposition(barrierRecord.compositionId)?.lifecycleStatus, 'reconciliation-required');
   assert.equal((await jobs.get(barrierRecord.jobId))?.state, 'reconciliation-required');
 });
+
+async function buildCenteredMarginTemplateIdml(marginPt: number): Promise<Buffer> {
+  const zip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('minimal-valid'));
+  const spreadPath = 'Spreads/Spread_u101.xml';
+  const spreadXml = await zip.file(spreadPath)!.async('string');
+  const pageWidth = 612;
+  const pageHeight = 792;
+  const halfPageW = pageWidth / 2;
+  const halfPageH = pageHeight / 2;
+  const halfFrameW = halfPageW - marginPt;
+  const halfFrameH = halfPageH - marginPt;
+
+  const centeredPageXml =
+    `<Page Self="p12" Name="12" AppliedMaster="u_master_A" GeometricBounds="0 0 ${pageHeight} ${pageWidth}" ItemTransform="1 0 0 1 -${halfPageW} -${halfPageH}"/>`;
+  const centeredFrameXml =
+    `<TextFrame Self="tf_headline_12" ParentStory="u201" PreviousTextFrame="n" NextTextFrame="n" ItemTransform="1 0 0 1 0 0" AppliedObjectStyle="ObjectStyle/TextFrame_Baslik">` +
+    `<Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray>` +
+    `<PathPointType Anchor="-${halfFrameW} -${halfFrameH}" LeftDirection="-${halfFrameW} -${halfFrameH}" RightDirection="-${halfFrameW} -${halfFrameH}"/>` +
+    `<PathPointType Anchor="-${halfFrameW} ${halfFrameH}" LeftDirection="-${halfFrameW} ${halfFrameH}" RightDirection="-${halfFrameW} ${halfFrameH}"/>` +
+    `<PathPointType Anchor="${halfFrameW} ${halfFrameH}" LeftDirection="${halfFrameW} ${halfFrameH}" RightDirection="${halfFrameW} ${halfFrameH}"/>` +
+    `<PathPointType Anchor="${halfFrameW} -${halfFrameH}" LeftDirection="${halfFrameW} -${halfFrameH}" RightDirection="${halfFrameW} -${halfFrameH}"/>` +
+    `</PathPointArray></GeometryPathType></PathGeometry></Properties>` +
+    `<TextFramePreference TextColumnCount="1"/></TextFrame>`;
+
+  const nextSpreadXml = spreadXml
+    .replace(/<Page Self="p12"[^>]*\/>/, centeredPageXml)
+    .replace(/<TextFrame Self="tf_headline_12"[\s\S]*?<\/TextFrame>/, centeredFrameXml);
+  assert.notEqual(nextSpreadXml, spreadXml);
+  zip.file(spreadPath, nextSpreadXml);
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+async function buildForcedBreakOverflowDocx(): Promise<Buffer> {
+  const zip = await JSZip.loadAsync(await buildSyntheticDocxBuffer('plain-article'));
+  const repeatedBody = 'İstanbul dergi sayfa düzeni için uzun paragraf metni. '.repeat(12).trim();
+  const paragraphsXml = [
+    `<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Başlık Satırı</w:t><w:br/><w:t>İkinci Satır</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>İlk satır metni</w:t><w:cr/><w:t>Zorunlu satır sonu sonrası ${repeatedBody}</w:t></w:r></w:p>`,
+    ...Array.from({ length: 14 }, (_, idx) =>
+      `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Paragraf ${idx + 3}: ${repeatedBody}</w:t></w:r></w:p>`
+    ),
+  ].join('');
+  const documentXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
+    paragraphsXml +
+    '</w:body></w:document>';
+  zip.file('word/document.xml', documentXml);
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+test('overflow-safe-v1 hash remains frozen from main while overflow-safe-v2 preserves centered geometry, expands 36pt/48pt templates, and accepts forced line breaks', async (t) => {
+  // 1. Freeze guarantee: v1 SHA-256 must remain byte-for-byte identical to main.
+  assert.equal(
+    OVERFLOW_SAFE_V1_PROFILE_REF.profileContentSha256,
+    '51caf9d55ec363950dad656c51b9388a7293f444ebbb6988dc76bf074113dd85',
+    'OVERFLOW_SAFE_V1_PROFILE_REF.profileContentSha256 must remain unchanged from main'
+  );
+  assert.equal(OVERFLOW_SAFE_V2_PROFILE_CONTENT.profileId, 'overflow-safe-v2');
+  assert.equal(OVERFLOW_SAFE_V2_PROFILE_CONTENT.profileVersion, 2);
+  assert.equal(OVERFLOW_SAFE_V2_PROFILE_CONTENT.marginPolicy, 'derive-from-inspected-initial-frame-v2');
+  assert.ok(Object.isFrozen(OVERFLOW_SAFE_V2_PROFILE_CONTENT));
+  assert.ok(Object.isFrozen(OVERFLOW_SAFE_V2_PROFILE_CONTENT.typography));
+  assert.ok(Object.isFrozen(OVERFLOW_SAFE_V2_PROFILE_CONTENT.typography.marginsPt));
+  assert.ok(Object.isFrozen(OVERFLOW_SAFE_V2_PROFILE_CONTENT.typography.insetPt));
+  assert.ok(Object.isFrozen(OVERFLOW_SAFE_V2_PROFILE_CONTENT.geometry));
+  assert.equal(await sha256Utf8NfcJson(OVERFLOW_SAFE_V2_PROFILE_CONTENT), OVERFLOW_SAFE_V2_PROFILE_REF.profileContentSha256);
+
+  // 2. Strict fail-closed validation on mismatched/tampered v1 and v2 profile refs.
+  assert.equal(resolveOverflowSafeProfile(OVERFLOW_SAFE_V1_PROFILE_REF), OVERFLOW_SAFE_V1_PROFILE_CONTENT);
+  assert.equal(resolveOverflowSafeProfile(OVERFLOW_SAFE_V2_PROFILE_REF), OVERFLOW_SAFE_V2_PROFILE_CONTENT);
+  for (const invalidRef of [
+    { ...OVERFLOW_SAFE_V1_PROFILE_REF, profileContentSha256: OVERFLOW_SAFE_V2_PROFILE_REF.profileContentSha256 },
+    { ...OVERFLOW_SAFE_V2_PROFILE_REF, profileContentSha256: OVERFLOW_SAFE_V1_PROFILE_REF.profileContentSha256 },
+    { ...OVERFLOW_SAFE_V2_PROFILE_REF, profileVersion: 1 },
+    { ...OVERFLOW_SAFE_V1_PROFILE_REF, profileVersion: 2 },
+    { ...OVERFLOW_SAFE_V2_PROFILE_REF, profileContentSha256: '0'.repeat(64) },
+  ]) {
+    assert.throws(
+      () => resolveOverflowSafeProfile(invalidRef),
+      (error: unknown) => error instanceof CompositionRefusalError && error.refusalCode === 'COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED'
+    );
+  }
+
+  // 3. Test 36pt and 48pt centered-origin templates with forced line breaks (<w:br/> and <w:cr/>).
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-overflow-v2-')));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = new ProjectRepository(path.join(root, 'repo'));
+  const project = repository.createProject({ name: 'Overflow V2 Test', publicationTitle: 'Overflow V2 Test' });
+  const forcedBreakDocxBytes = await buildForcedBreakOverflowDocx();
+  const docx = await repository.ingestBuffer(project.projectId, 'forced-breaks.docx', forcedBreakDocxBytes, false);
+  assert.ok(docx.article);
+
+  for (const marginPt of [36, 48] as const) {
+    const templateBytes = await buildCenteredMarginTemplateIdml(marginPt);
+    const layoutFile = await repository.ingestBuffer(project.projectId, `centered-${marginPt}pt.idml`, templateBytes, false);
+    assert.ok(layoutFile.idmlReport);
+
+    const roleStyleMappings = [...new Set(docx.article.segments.map((segment) => segment.role))].map((role) => ({
+      role,
+      paragraphStyleId: role === 'headline' || role === 'heading' ? 'ParagraphStyle/Baslik_Ana' : 'ParagraphStyle/Govde_Metin',
+    }));
+
+    const unsignedV2 = {
+      schemaVersion: SCHEMA_VERSION,
+      projectId: project.projectId,
+      idmlSourceFileId: layoutFile.file.fileId,
+      idmlSourceSha256: layoutFile.file.sha256,
+      planId: `plan-v2-${marginPt}`,
+      planVersion: 1,
+      mode: 'single' as const,
+      producer: 'overflow-safe-v2' as const,
+      profileRef: OVERFLOW_SAFE_V2_PROFILE_REF,
+      articles: [{
+        articleId: docx.article.articleId,
+        docxFileId: docx.file.fileId,
+        docxSha256: docx.file.sha256,
+        targetStoryId: 'u201',
+        roleStyleMappings,
+        blocks: docx.article.segments.map((segment, orderIndex) => ({
+          sourceBlockId: segment.sourceBlockId,
+          orderIndex,
+          role: segment.role,
+          preservationStatus: segment.preservationStatus,
+        })),
+      }],
+      idempotencyKey: `v2-centered-${marginPt}pt-001`,
+    };
+    const requestV2 = { ...unsignedV2, proposalDigest: await digestIssueCompositionProposal(unsignedV2) };
+
+    // Cross-profile producer/profileRef mismatch must fail closed with COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED.
+    await assert.rejects(
+      () => composeOverflowSafe({
+        request: { ...requestV2, profileRef: OVERFLOW_SAFE_V1_PROFILE_REF },
+        sourceIdmlBytes: templateBytes,
+        article: docx.article!,
+        sourceDocxBytes: forcedBreakDocxBytes,
+      }),
+      (error: unknown) => error instanceof CompositionRefusalError && error.refusalCode === 'COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED'
+    );
+
+    const result = await composeOverflowSafeV2({
+      request: requestV2,
+      sourceIdmlBytes: templateBytes,
+      article: docx.article,
+      sourceDocxBytes: forcedBreakDocxBytes,
+    });
+
+    assert.equal(result.producerBinding.producer, 'overflow-safe-v2');
+    assert.deepEqual(result.producerBinding.profileRef, OVERFLOW_SAFE_V2_PROFILE_REF);
+    assert.ok(result.totalPagesUsed >= 2, `${marginPt}pt template must expand across continuation pages`);
+    assert.ok(result.totalFramesUsed >= 2, `${marginPt}pt template must create continuation frames`);
+
+    // Verify centered initial frame XML geometry is preserved verbatim.
+    const outZip = await JSZip.loadAsync(result.buffer);
+    const outSpreadXml = await outZip.file('Spreads/Spread_u101.xml')!.async('string');
+    const outInitialFrame = outSpreadXml.match(/<TextFrame Self="tf_headline_12"[\s\S]*?<\/TextFrame>/)?.[0];
+    assert.ok(outInitialFrame, 'initial frame must exist in output spread');
+    const halfFrameW = 306 - marginPt;
+    const halfFrameH = 396 - marginPt;
+    assert.ok(outInitialFrame.includes('ItemTransform="1 0 0 1 0 0"'), 'initial frame ItemTransform must remain untouched');
+    assert.ok(
+      outInitialFrame.includes(`Anchor="-${halfFrameW} -${halfFrameH}"`),
+      `initial frame centered PathGeometry (-${halfFrameW}, -${halfFrameH}) must remain untouched`
+    );
+    assert.ok(
+      outInitialFrame.includes(`Anchor="${halfFrameW} ${halfFrameH}"`),
+      `initial frame centered PathGeometry (${halfFrameW}, ${halfFrameH}) must remain untouched`
+    );
+
+    // Verify forced line breaks (<w:br/> and <w:cr/>) survive as U+2028 in output Story XML.
+    const outStoryXml = await outZip.file('Stories/Story_u201.xml')!.async('string');
+    const paragraphs = extractStoryParagraphsFromXml(outStoryXml);
+    assert.equal(paragraphs[0]!.text, 'Başlık Satırı\u2028İkinci Satır');
+    assert.ok(paragraphs[1]!.text.startsWith('İlk satır metni\u2028Zorunlu satır sonu sonrası '));
+  }
+
+  // 4. Verify overflow-safe-v2 end-to-end through the HTTP compose-idml route.
+  const template36Bytes = await buildCenteredMarginTemplateIdml(36);
+  const layout36 = await repository.ingestBuffer(project.projectId, 'route-centered-36pt.idml', template36Bytes, false);
+  const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;
+  const basePlan = snapshot.issuePlans[0]!;
+  const planV2 = {
+    ...basePlan,
+    version: basePlan.version + 1,
+    updatedAt: new Date().toISOString(),
+    compositionProfileRef: OVERFLOW_SAFE_V2_PROFILE_REF,
+    articles: [{
+      articleId: docx.article.articleId,
+      position: 1,
+      sectionLabel: 'Overflow V2 Route',
+      archetypeCandidates: ['synthetic-source-grounded'],
+      estimatedPages: { min: 1, max: 4, source: 'heuristic-unmeasured' as const },
+      targetIssueFileId: layout36.file.fileId,
+      targetStoryId: 'u201',
+      bindingStatus: 'confirmed' as const,
+      locked: false,
+      reviewRequired: false,
+    }],
+  };
+  repository.saveIssuePlan(planV2);
+
+  const jobs = new NativeJobStore(path.join(root, 'jobs'));
+  const approvals = new LocalApprovalStore(path.join(root, 'runtime', 'approval-records.json'));
+  const claimJournal = new ApprovalClaimJournal(path.join(root, 'runtime', 'approval-claims'), { approvalStorePath: approvals.getStoragePath() });
+  const compositionArtifacts = new LocalArtifactStore(path.join(root, 'artifacts'));
+  const executionAuthorityRoot = await initializeAuthority(root);
+  const app = await createAppServer({
+    projectRepository: repository,
+    artifactStore: compositionArtifacts,
+    jobStore: jobs,
+    approvalStore: approvals,
+    claimJournal,
+    executionAuthorityRoot,
+    dataRoot: path.join(root, 'runtime'),
+    pairingSecret: PAIRING_SECRET,
+    approvalHmacKey: APPROVAL_KEY,
+  });
+  const target = await listen(app);
+  t.after(async () => new Promise<void>((resolve, reject) => target.server.close((error) => error ? reject(error) : resolve())));
+
+  const roleStyleMappings = [...new Set(docx.article.segments.map((segment) => segment.role))].map((role) => ({
+    role,
+    paragraphStyleId: role === 'headline' || role === 'heading' ? 'ParagraphStyle/Baslik_Ana' : 'ParagraphStyle/Govde_Metin',
+  }));
+  const routeUnsigned = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: project.projectId,
+    idmlSourceFileId: layout36.file.fileId,
+    idmlSourceSha256: layout36.file.sha256,
+    planId: planV2.planId,
+    planVersion: planV2.version,
+    mode: 'single' as const,
+    producer: 'overflow-safe-v2' as const,
+    profileRef: OVERFLOW_SAFE_V2_PROFILE_REF,
+    articles: [{
+      articleId: docx.article.articleId,
+      docxFileId: docx.file.fileId,
+      docxSha256: docx.file.sha256,
+      targetStoryId: 'u201',
+      roleStyleMappings,
+      blocks: docx.article.segments.map((segment, orderIndex) => ({
+        sourceBlockId: segment.sourceBlockId,
+        orderIndex,
+        role: segment.role,
+        preservationStatus: segment.preservationStatus,
+      })),
+    }],
+    idempotencyKey: 'v2-route-36pt-001',
+  };
+  const routeRequest = { ...routeUnsigned, proposalDigest: await digestIssueCompositionProposal(routeUnsigned) };
+  const routeResponse = await fetch(`${target.baseUrl}/api/issue-plans/${encodeURIComponent(planV2.planId)}/compose-idml`, {
+    method: 'POST',
+    headers: { Origin: target.baseUrl, 'Content-Type': 'application/json' },
+    body: JSON.stringify(routeRequest),
+  });
+  assert.equal(routeResponse.status, 201, await routeResponse.clone().text());
+  const routeBody = await routeResponse.json() as {
+    composition: { producer: string; producerBinding: { producer: string; profileRef: typeof OVERFLOW_SAFE_V2_PROFILE_REF; totalPagesUsed: number } };
+  };
+  assert.equal(routeBody.composition.producer, 'overflow-safe-v2');
+  assert.equal(routeBody.composition.producerBinding.producer, 'overflow-safe-v2');
+  assert.deepEqual(routeBody.composition.producerBinding.profileRef, OVERFLOW_SAFE_V2_PROFILE_REF);
+  assert.ok(routeBody.composition.producerBinding.totalPagesUsed >= 2);
+});
+

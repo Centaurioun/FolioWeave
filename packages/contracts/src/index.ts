@@ -2288,16 +2288,17 @@ export const IssueCompositionRequestSchema = z.object({
   planVersion: z.number().int().positive(),
   mode: z.enum(['single', 'issue']),
   /** Omitted requests retain the original existing-story producer. */
-  producer: z.enum(['existing-story-v1', 'overflow-safe-v1']).optional(),
+  producer: z.enum(['existing-story-v1', 'overflow-safe-v1', 'overflow-safe-v2']).optional(),
   profileRef: CompositionProfileRefSchema.optional(),
   articles: z.array(IssueCompositionArticleSchema).min(1),
   proposalDigest: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
   idempotencyKey: z.string().min(1),
 }).superRefine((request, ctx) => {
-  if (request.producer === 'overflow-safe-v1' && !request.profileRef) {
+  const isOverflowProducer = request.producer === 'overflow-safe-v1' || request.producer === 'overflow-safe-v2';
+  if (isOverflowProducer && !request.profileRef) {
     ctx.addIssue({ code: 'custom', path: ['profileRef'], message: 'OVERFLOW_PROFILE_REFERENCE_REQUIRED' });
   }
-  if (request.producer !== 'overflow-safe-v1' && request.profileRef) {
+  if (!isOverflowProducer && request.profileRef) {
     ctx.addIssue({ code: 'custom', path: ['profileRef'], message: 'PROFILE_REFERENCE_REQUIRES_OVERFLOW_PRODUCER' });
   }
   const unique = (values: string[], label: string) => {
@@ -2345,7 +2346,7 @@ export const IssueCompositionLifecycleSchema = z.enum([
 ]);
 
 export const CompositionProducerBindingSchema = z.object({
-  producer: z.literal('overflow-safe-v1'),
+  producer: z.enum(['overflow-safe-v1', 'overflow-safe-v2']),
   implementationId: z.string().min(1),
   profileRef: CompositionProfileRefSchema,
   sourceTextHash: z.string().regex(/^[a-f0-9]{64}$/),
@@ -2377,7 +2378,7 @@ export const IssueCompositionRecordV2Schema = z.object({
     blocks: z.array(IssueCompositionBlockSchema),
   }).strict()).min(1),
   requestDigest: z.string().regex(/^[0-9a-f]{64}$/i),
-  producer: z.enum(['existing-story-v1', 'overflow-safe-v1']).optional(),
+  producer: z.enum(['existing-story-v1', 'overflow-safe-v1', 'overflow-safe-v2']).optional(),
   producerBinding: CompositionProducerBindingSchema.optional(),
   lifecycleStatus: IssueCompositionLifecycleSchema,
   derivativeArtifactId: z.string().min(1).optional(),
@@ -2399,10 +2400,11 @@ export const IssueCompositionRecordV2Schema = z.object({
       (!record.derivativeArtifactId || !record.derivativeSha256 || !record.qcArtifactId || record.classification !== 'structurally-composed')) {
     ctx.addIssue({ code: 'custom', path: ['lifecycleStatus'], message: 'Completed records require verified derivative/QC identities and structural QC.' });
   }
-  if (record.lifecycleStatus === 'completed' && record.producer === 'overflow-safe-v1' && !record.producerBinding) {
+  const isOverflowProducer = record.producer === 'overflow-safe-v1' || record.producer === 'overflow-safe-v2';
+  if (record.lifecycleStatus === 'completed' && isOverflowProducer && !record.producerBinding) {
     ctx.addIssue({ code: 'custom', path: ['producerBinding'], message: 'Overflow-safe completion requires immutable producer and layout provenance.' });
   }
-  if (record.producerBinding && record.producerBinding.producer !== 'overflow-safe-v1') {
+  if (record.producerBinding && record.producerBinding.producer !== record.producer) {
     ctx.addIssue({ code: 'custom', path: ['producerBinding'], message: 'Unsupported producer binding.' });
   }
   if (record.lifecycleStatus === 'failed' && record.refusalCode &&
@@ -2919,7 +2921,7 @@ export type NativeAuthorityContractReference = {
   contractVersion: number;
   schemaFingerprint: string;
 };
-export type NativePublishingProducer = 'existing-story-v1' | 'overflow-safe-v1';
+export type NativePublishingProducer = 'existing-story-v1' | 'overflow-safe-v1' | 'overflow-safe-v2';
 export function haveMatchingNativeAuthorityContractReferences(
   left?: NativeAuthorityContractReference,
   right?: NativeAuthorityContractReference,
@@ -2939,7 +2941,7 @@ export function isValidNativeProducerAuthority(input: {
   if (input.contract?.contractId !== NATIVE_AUTHORITY_CONTRACT_ID ||
       input.contract.contractVersion !== NATIVE_AUTHORITY_CONTRACT_VERSION ||
       input.contract.schemaFingerprint !== NATIVE_AUTHORITY_SCHEMA_FINGERPRINT) return false;
-  if (input.producer === 'overflow-safe-v1') return /^[a-f0-9]{64}$/.test(input.producerBindingSha256 ?? '');
+  if (input.producer === 'overflow-safe-v1' || input.producer === 'overflow-safe-v2') return /^[a-f0-9]{64}$/.test(input.producerBindingSha256 ?? '');
   if (input.producer === 'existing-story-v1') return input.producerBindingSha256 === undefined;
   return false;
 }

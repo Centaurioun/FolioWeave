@@ -9,6 +9,9 @@ import { analyzeStoryFlows, DEFAULT_TURKISH_TYPOGRAPHY_LOCK, solveOverflowLayout
 import { canonicalizeIssueCompositionProposal, type CompositionProfileRef, type IssueCompositionRequest } from '../../packages/contracts/src/index.ts';
 import type { StructuredArticle } from '../../packages/contracts/src/index.ts';
 import JSZip from 'jszip';
+import { adaptWorldGeometryToPageLocal } from './overflow-geometry-adapter.ts';
+
+export { adaptWorldGeometryToPageLocal, type AdaptedPageLocalFrameGeometry } from './overflow-geometry-adapter.ts';
 
 const sha256 = (value: Buffer | string) => crypto.createHash('sha256').update(value).digest('hex');
 
@@ -44,6 +47,49 @@ export const OVERFLOW_SAFE_V1_PROFILE_REF: CompositionProfileRef = Object.freeze
   profileContentSha256: sha256(canonicalizeIssueCompositionProposal(OVERFLOW_SAFE_V1_PROFILE_CONTENT)),
 });
 
+/** Versioned v2 profile using explicit world-to-page geometry adaptation and canonical U+2028 accounting. */
+export const OVERFLOW_SAFE_V2_PROFILE_CONTENT = Object.freeze({
+  profileId: 'overflow-safe-v2',
+  profileVersion: 2,
+  policyVersion: 'folioweave-overflow-policy-v2',
+  implementationId: 'story-flow-solver-v1+idml-multi-frame-composer-v2',
+  marginPolicy: 'derive-from-inspected-initial-frame-v2',
+  typography: Object.freeze({
+    ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    insetPt: Object.freeze({ ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK.insetPt }),
+    fontSizePt: 10,
+    leadingPt: 14,
+    marginsPt: Object.freeze({ top: 56, right: 56, bottom: 56, left: 56 }),
+    paragraphSpaceAfterPt: 6,
+    avgCharWidthRatio: 0.56,
+  }),
+  geometry: Object.freeze({
+    continuationPage: 'match-inspected-initial-page-v2',
+    preserveExistingFrameGeometry: true,
+    allowFrameExpansion: false,
+    allowPageExpansion: true,
+    maxContinuationFrames: 0,
+    maxContinuationPages: 5,
+    targetPageBudget: 6,
+    columnGutterPt: 0,
+  }),
+} as const);
+
+export const OVERFLOW_SAFE_V2_PROFILE_REF: CompositionProfileRef = Object.freeze({
+  profileId: OVERFLOW_SAFE_V2_PROFILE_CONTENT.profileId,
+  profileVersion: OVERFLOW_SAFE_V2_PROFILE_CONTENT.profileVersion,
+  profileContentSha256: sha256(canonicalizeIssueCompositionProposal(OVERFLOW_SAFE_V2_PROFILE_CONTENT)),
+});
+
+export type OverflowSafeProducer = 'overflow-safe-v1' | 'overflow-safe-v2';
+export type OverflowSafeProfileContent =
+  | typeof OVERFLOW_SAFE_V1_PROFILE_CONTENT
+  | typeof OVERFLOW_SAFE_V2_PROFILE_CONTENT;
+
+export function isOverflowSafeProducer(producer: string | undefined): producer is OverflowSafeProducer {
+  return producer === 'overflow-safe-v1' || producer === 'overflow-safe-v2';
+}
+
 export class CompositionRefusalError extends Error {
   readonly refusalCode: string;
   constructor(refusalCode: string) {
@@ -53,13 +99,18 @@ export class CompositionRefusalError extends Error {
   }
 }
 
-export function resolveOverflowSafeProfile(reference: CompositionProfileRef): typeof OVERFLOW_SAFE_V1_PROFILE_CONTENT {
-  if (reference.profileId !== OVERFLOW_SAFE_V1_PROFILE_REF.profileId ||
-      reference.profileVersion !== OVERFLOW_SAFE_V1_PROFILE_REF.profileVersion ||
-      reference.profileContentSha256 !== OVERFLOW_SAFE_V1_PROFILE_REF.profileContentSha256) {
-    throw new CompositionRefusalError('COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED');
+export function resolveOverflowSafeProfile(reference: CompositionProfileRef): OverflowSafeProfileContent {
+  if (reference.profileId === OVERFLOW_SAFE_V1_PROFILE_REF.profileId &&
+      reference.profileVersion === OVERFLOW_SAFE_V1_PROFILE_REF.profileVersion &&
+      reference.profileContentSha256 === OVERFLOW_SAFE_V1_PROFILE_REF.profileContentSha256) {
+    return OVERFLOW_SAFE_V1_PROFILE_CONTENT;
   }
-  return OVERFLOW_SAFE_V1_PROFILE_CONTENT;
+  if (reference.profileId === OVERFLOW_SAFE_V2_PROFILE_REF.profileId &&
+      reference.profileVersion === OVERFLOW_SAFE_V2_PROFILE_REF.profileVersion &&
+      reference.profileContentSha256 === OVERFLOW_SAFE_V2_PROFILE_REF.profileContentSha256) {
+    return OVERFLOW_SAFE_V2_PROFILE_CONTENT;
+  }
+  throw new CompositionRefusalError('COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED');
 }
 
 function mapLedgerBlock(block: Awaited<ReturnType<typeof buildDocxContentLedger>>['blocks'][number]): EditorialFlowBlock {
@@ -93,7 +144,7 @@ export interface OverflowSafeCompositionResult {
   paragraphCount: number;
   characterCount: number;
   producerBinding: {
-    producer: 'overflow-safe-v1';
+    producer: OverflowSafeProducer;
     implementationId: string;
     profileRef: CompositionProfileRef;
     sourceTextHash: string;
@@ -118,7 +169,7 @@ export interface OverflowSafeCompositionResult {
   };
 }
 
-export async function composeOverflowSafeV1(input: {
+export async function composeOverflowSafe(input: {
   request: IssueCompositionRequest;
   sourceIdmlBytes: Buffer;
   article: StructuredArticle;
@@ -126,8 +177,14 @@ export async function composeOverflowSafeV1(input: {
 }): Promise<OverflowSafeCompositionResult> {
   const { request, sourceIdmlBytes, article, sourceDocxBytes } = input;
   const reference = request.profileRef;
-  if (request.producer !== 'overflow-safe-v1' || !reference) throw new CompositionRefusalError('COMPOSITION_PRODUCER_PROFILE_MISSING');
+  if (!isOverflowSafeProducer(request.producer) || !reference) {
+    throw new CompositionRefusalError('COMPOSITION_PRODUCER_PROFILE_MISSING');
+  }
   const profile = resolveOverflowSafeProfile(reference);
+  if (profile.profileId !== request.producer) {
+    throw new CompositionRefusalError('COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED');
+  }
+  const isV2 = profile.profileId === 'overflow-safe-v2';
   if (request.mode !== 'single' || request.articles.length !== 1) throw new CompositionRefusalError('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
   const item = request.articles[0]!;
   if (item.articleId !== article.articleId || item.docxFileId !== article.sourceFileId || item.docxSha256 !== article.sourceSha256) {
@@ -153,18 +210,49 @@ export async function composeOverflowSafeV1(input: {
   const spread = report.spreads.find((candidate) => candidate.spreadId === initialFrame.spreadId);
   const page = spread?.pages.find((candidate) => candidate.pageId === initialFrame.pageId);
   if (!page?.rawBounds) throw new CompositionRefusalError('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
-  const frameWidthPt = Number((initialFrame.bounds.right - initialFrame.bounds.left).toFixed(4));
-  const frameHeightPt = Number((initialFrame.bounds.bottom - initialFrame.bounds.top).toFixed(4));
-  const pageWidthPt = Number((page.rawBounds.right - page.rawBounds.left).toFixed(4));
-  const pageHeightPt = Number((page.rawBounds.bottom - page.rawBounds.top).toFixed(4));
-  const typography = { ...profile.typography, marginsPt: { ...profile.typography.marginsPt }, insetPt: { ...profile.typography.insetPt } };
+
+  let frameWidthPt: number;
+  let frameHeightPt: number;
+  let pageWidthPt: number;
+  let pageHeightPt: number;
+  let topPt: number;
+  let leftPt: number;
+  let pageBoundsPt: { top: number; left: number; bottom: number; right: number };
+  let marginsPt: { top: number; right: number; bottom: number; left: number };
+
+  if (isV2) {
+    const adapted = adaptWorldGeometryToPageLocal({
+      frameWorldBounds: initialFrame.worldBounds,
+      pageWorldBounds: page.worldBounds,
+      onRefusal: (code) => new CompositionRefusalError(code),
+    });
+    frameWidthPt = adapted.frameWidthPt;
+    frameHeightPt = adapted.frameHeightPt;
+    pageWidthPt = adapted.pageWidthPt;
+    pageHeightPt = adapted.pageHeightPt;
+    topPt = adapted.topPt;
+    leftPt = adapted.leftPt;
+    pageBoundsPt = adapted.pageBoundsPt;
+    marginsPt = adapted.marginsPt;
+  } else {
+    frameWidthPt = Number((initialFrame.bounds.right - initialFrame.bounds.left).toFixed(4));
+    frameHeightPt = Number((initialFrame.bounds.bottom - initialFrame.bounds.top).toFixed(4));
+    pageWidthPt = Number((page.rawBounds.right - page.rawBounds.left).toFixed(4));
+    pageHeightPt = Number((page.rawBounds.bottom - page.rawBounds.top).toFixed(4));
+    topPt = initialFrame.bounds.top;
+    leftPt = initialFrame.bounds.left;
+    pageBoundsPt = page.rawBounds;
+    marginsPt = { ...profile.typography.marginsPt };
+  }
+
+  const typography = { ...profile.typography, marginsPt, insetPt: { ...profile.typography.insetPt } };
   const layout = solveOverflowLayout({
     storyId: item.targetStoryId, blocks,
     initialFrames: [{ frameId: initialFrame.frameId, pageIndex: 0, pageId: initialFrame.pageId, spreadId: initialFrame.spreadId,
       widthPt: frameWidthPt, heightPt: frameHeightPt, columnCount: initialFrame.columnCount ?? 1,
-      columnGutterPt: profile.geometry.columnGutterPt, topPt: initialFrame.bounds.top, leftPt: initialFrame.bounds.left,
-      pageBoundsPt: page.rawBounds }],
-    typography, existingTotalPageCount: report.counts.pages, pageBoundsPt: page.rawBounds,
+      columnGutterPt: profile.geometry.columnGutterPt, topPt, leftPt,
+      pageBoundsPt }],
+    typography, existingTotalPageCount: report.counts.pages, pageBoundsPt,
     planRevision: request.planVersion, sourceDocumentSha256: request.idmlSourceSha256,
     policy: { allowFrameExpansion: profile.geometry.allowFrameExpansion, allowPageExpansion: profile.geometry.allowPageExpansion,
       maxContinuationFrames: profile.geometry.maxContinuationFrames, maxContinuationPages: profile.geometry.maxContinuationPages,
@@ -193,6 +281,7 @@ export async function composeOverflowSafeV1(input: {
     expectedStoryId: item.targetStoryId, expectedSourceTextHash: layout.binding.sourceTextHash,
     expectedPlanRevision: request.planVersion, expectedSourceDocumentSha256: request.idmlSourceSha256,
     expectedFrameAssignmentsHash: layout.binding.frameAssignmentsHash,
+    ...(isV2 ? { preserveExistingFrameGeometry: profile.geometry.preserveExistingFrameGeometry } : {}),
     resolveBlockStyle: (block) => {
       const mapping = mappings.get(block.role);
       if (!mapping?.paragraphStyleId) throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_MISSING:${block.role}`);
@@ -210,7 +299,9 @@ export async function composeOverflowSafeV1(input: {
   const outputStoryXml = await outputZip.file(outStory[0]!.filePath)?.async('string');
   if (outputStoryXml === undefined) throw new CompositionRefusalError('OVERFLOW_OUTPUT_STORY_ENTRY_MISSING');
   const paragraphs = extractStoryParagraphsFromXml(outputStoryXml);
-  const expectedText = blocks.map((block) => block.text).join('');
+  const expectedText = isV2
+    ? blocks.map((block) => block.text.replace(/\r\n?|\n/g, '\u2028')).join('')
+    : blocks.map((block) => block.text).join('');
   const actualText = paragraphs.map((paragraph) => paragraph.text).join('');
   const expectedStyles = blocks.map((block) => mappings.get(block.role)?.paragraphStyleId);
   if (paragraphs.length !== blocks.length || actualText !== expectedText ||
@@ -229,7 +320,7 @@ export async function composeOverflowSafeV1(input: {
   const paragraphCount = paragraphs.length;
   const characterCount = actualText.length;
   const producerBinding: OverflowSafeCompositionResult['producerBinding'] = {
-    producer: 'overflow-safe-v1', implementationId: profile.implementationId, profileRef: { ...reference },
+    producer: profile.profileId, implementationId: profile.implementationId, profileRef: { ...reference },
     sourceTextHash: layout.binding.sourceTextHash, frameAssignmentsHash: layout.binding.frameAssignmentsHash,
     typographyHash: layout.binding.typographyHash, overflowLayoutSha256, orderedFrameIds: [...layout.binding.orderedFrameIds],
     totalPagesUsed: layout.totalPagesUsed, totalFramesUsed: layout.totalFramesUsed, paragraphCount, characterCount,
@@ -245,4 +336,28 @@ export async function composeOverflowSafeV1(input: {
       sourceBytesPreserved: true, verifiedStories: [item.targetStoryId], unchangedEntryCount,
       nativeLayoutVerified: false },
   };
+}
+
+export async function composeOverflowSafeV1(input: {
+  request: IssueCompositionRequest;
+  sourceIdmlBytes: Buffer;
+  article: StructuredArticle;
+  sourceDocxBytes: Buffer;
+}): Promise<OverflowSafeCompositionResult> {
+  if (input.request.producer !== 'overflow-safe-v1') {
+    throw new CompositionRefusalError('COMPOSITION_PRODUCER_PROFILE_MISSING');
+  }
+  return composeOverflowSafe(input);
+}
+
+export async function composeOverflowSafeV2(input: {
+  request: IssueCompositionRequest;
+  sourceIdmlBytes: Buffer;
+  article: StructuredArticle;
+  sourceDocxBytes: Buffer;
+}): Promise<OverflowSafeCompositionResult> {
+  if (input.request.producer !== 'overflow-safe-v2') {
+    throw new CompositionRefusalError('COMPOSITION_PRODUCER_PROFILE_MISSING');
+  }
+  return composeOverflowSafe(input);
 }

@@ -176,7 +176,7 @@ export interface AdmitApprovedNativeOperationInput {
   nativePublish?: boolean;
   nativePublishScope?: {
     compositionId: string;
-    producer?: 'existing-story-v1' | 'overflow-safe-v1';
+    producer?: 'existing-story-v1' | 'overflow-safe-v1' | 'overflow-safe-v2';
     sourceDocxSha256: string;
     composedIdmlSha256: string;
     producerBindingSha256?: string;
