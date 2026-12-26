@@ -24,6 +24,10 @@ function isValidXml10CodePoint(codePoint: number): boolean {
  * Decodes the five predefined XML 1.0 entities and valid XML 1.0 numeric
  * character references in a single pass while keeping parser entity expansion
  * disabled (`processEntities: false`).
+ *
+ * Invalid XML 1.0 code points (NUL, disallowed C0 controls, UTF-16 surrogates,
+ * U+FFFE/U+FFFF, out-of-range or overflowing values) and malformed/undeclared
+ * entity syntax are preserved literally without throwing or silent loss.
  */
 export function decodeXmlEntities(value: string): string {
   if (!value.includes('&')) return value;

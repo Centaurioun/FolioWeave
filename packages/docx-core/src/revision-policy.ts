@@ -124,7 +124,7 @@ function getChildren(node: XmlNode): XmlNode[] {
 function getAttr(node: XmlNode, localName: string): string | null {
   for (const [key, value] of Object.entries(node[':@'] ?? {})) {
     if (key === `@_${localName}` || key.endsWith(`:${localName}`)) {
-      return String(value);
+      return decodeXmlEntities(String(value));
     }
   }
   return null;
@@ -164,10 +164,9 @@ async function scanDocxComments(sourceDocxBytes: Buffer): Promise<CommentSummary
     if (getLocalName(getTagName(root) ?? '') !== 'comments') continue;
     for (const child of getChildren(root)) {
       if (getLocalName(getTagName(child) ?? '') !== 'comment') continue;
-      const rawAuthor = getAttr(child, 'author');
       results.push({
         id: getAttr(child, 'id') ?? `comment-${results.length + 1}`,
-        author: rawAuthor === null ? null : decodeXmlEntities(rawAuthor),
+        author: getAttr(child, 'author'),
         date: getAttr(child, 'date'),
         text: collectText(getChildren(child)),
       });
