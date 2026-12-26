@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import { UploadedFileProofKindSchema } from '../../../packages/contracts/src/index.ts';
 import type { ProjectRepository } from '../repository.ts';
 
 const ProjectId = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/);
@@ -13,7 +14,7 @@ const ProjectListOutput = z.array(z.object({
 }).strict());
 const OverviewOutput = z.object({
   project: z.object({ projectId: BoundedId, name: ShortText, publicationTitle: LongText, createdAt: Timestamp, isSampleData: z.boolean() }).strict(),
-  files: z.array(z.object({ fileId: BoundedId, projectId: BoundedId, kind: z.enum(['idml', 'docx', 'pdf', 'image', 'unsupported']), sizeBytes: z.number().int().nonnegative(), sha256: z.string().regex(/^[a-f0-9]{64}$/i), status: z.enum(['importing', 'parsed', 'partially-parsed', 'unsupported', 'rejected']), proofKind: z.enum(['source-proof-pdf', 'approximate-idml-preview', 'none']), isSampleData: z.boolean() }).strict()),
+  files: z.array(z.object({ fileId: BoundedId, projectId: BoundedId, kind: z.enum(['idml', 'docx', 'pdf', 'image', 'unsupported']), sizeBytes: z.number().int().nonnegative(), sha256: z.string().regex(/^[a-f0-9]{64}$/i), status: z.enum(['importing', 'parsed', 'partially-parsed', 'unsupported', 'rejected']), proofKind: UploadedFileProofKindSchema, isSampleData: z.boolean() }).strict()),
   issuePlans: z.array(z.object({ planId: BoundedId, projectId: BoundedId, issueTitle: LongText, issueNumber: z.string().min(1).max(32), version: z.number().int().nonnegative(), status: z.enum(['proposed', 'approved', 'processing', 'structurally-validated', 'native-verified', 'failed']), targetPageBudget: z.number().int().nonnegative(), nativeLayoutVerified: z.boolean(), isSampleData: z.boolean() }).strict()),
   counts: z.object({ idmlReports: z.number(), articles: z.number(), compositions: z.number() }).strict(),
 }).strict();
@@ -40,20 +41,20 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository): McpSer
     description: 'Return bounded project, file identity, and issue-plan metadata. Never returns manuscript text, source bytes, or binary assets.',
     inputSchema: z.object({ projectId: ProjectId }).strict(),
   }, async ({ projectId }) => {
-    const snapshot = repository.getWorkspaceSnapshot(projectId);
-    if (!snapshot) return { isError: true, content: [{ type: 'text', text: 'Project not found' }] };
-    if (snapshot.files.length > MCP_OUTPUT_LIMITS.filesPerProject || snapshot.issuePlans.length > MCP_OUTPUT_LIMITS.plansPerProject) {
+    const overview = repository.getProjectOverview(projectId);
+    if (!overview) return { isError: true, content: [{ type: 'text', text: 'Project not found' }] };
+    if (overview.files.length > MCP_OUTPUT_LIMITS.filesPerProject || overview.issuePlans.length > MCP_OUTPUT_LIMITS.plansPerProject) {
       return { isError: true, content: [{ type: 'text', text: `Project overview exceeds result limits (files ${MCP_OUTPUT_LIMITS.filesPerProject}, plans ${MCP_OUTPUT_LIMITS.plansPerProject})` }] };
     }
     const result = {
-      project: (({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({ projectId, name, publicationTitle, createdAt, isSampleData }))(snapshot.project),
-      files: snapshot.files.map(({ fileId, projectId: owner, kind, sizeBytes, sha256, status, proofKind, isSampleData }) => ({
+      project: (({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({ projectId, name, publicationTitle, createdAt, isSampleData }))(overview.project),
+      files: overview.files.map(({ fileId, projectId: owner, kind, sizeBytes, sha256, status, proofKind, isSampleData }) => ({
         fileId, projectId: owner, kind, sizeBytes, sha256, status, proofKind, isSampleData,
       })),
-      issuePlans: snapshot.issuePlans.map(({ planId, projectId: owner, issueTitle, issueNumber, version, status, targetPageBudget, nativeLayoutVerified, isSampleData }) => ({
+      issuePlans: overview.issuePlans.map(({ planId, projectId: owner, issueTitle, issueNumber, version, status, targetPageBudget, nativeLayoutVerified, isSampleData }) => ({
         planId, projectId: owner, issueTitle, issueNumber, version, status, targetPageBudget, nativeLayoutVerified, isSampleData,
       })),
-      counts: { idmlReports: Object.keys(snapshot.idmlReports).length, articles: snapshot.articles.length, compositions: snapshot.issueCompositions.length },
+      counts: overview.counts,
     };
     return { content: [{ type: 'text', text: JSON.stringify(OverviewOutput.parse(result)) }] };
   });

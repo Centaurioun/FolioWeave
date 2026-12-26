@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
+import { CanonicalProofKindSchema } from '../../contracts/src/index.ts';
 import {
   NativeProofAttestationSchema,
   evaluateProofAttestation,
@@ -60,11 +61,7 @@ export const HumanEditorialReviewDecisionSchema = z.enum([
 ]);
 export type HumanEditorialReviewDecision = z.infer<typeof HumanEditorialReviewDecisionSchema>;
 
-export const OfflineProofKindSchema = z.enum([
-  'approximate-structural-idml',
-  'source-proof-pdf',
-  'native-app-verified',
-]);
+export const OfflineProofKindSchema = CanonicalProofKindSchema;
 export type OfflineProofKind = z.infer<typeof OfflineProofKindSchema>;
 
 export const HumanEditorialReviewRecordSchema = z
@@ -686,12 +683,19 @@ function refineOfflineProofBundle(
     seenPaths.add(entry.path);
   }
 
-  // Honest proof classification: never allow forged native-app-verified on structural/source-pdf/mock outputs.
+  // Honest proof classification: never allow forged native claims on structural/source-pdf/mock outputs.
   if (bundle.proofKind === 'native-app-verified' && bundle.rendererKind !== 'native-indesign') {
     ctx.addIssue({
       code: 'custom',
       path: ['proofKind'],
       message: `Forged native-app-verified claim rejected for rendererKind="${bundle.rendererKind}".`,
+    });
+  }
+  if (bundle.proofKind === 'native-produced-unreviewed' && bundle.rendererKind !== 'native-indesign') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['proofKind'],
+      message: `Forged native-produced-unreviewed claim rejected for rendererKind="${bundle.rendererKind}".`,
     });
   }
   if (bundle.proofKind === 'source-proof-pdf' && bundle.rendererKind !== 'source-pdf') {

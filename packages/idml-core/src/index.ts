@@ -23,6 +23,7 @@ import {
   type Point2D,
   type TransformResolution,
 } from './geometry.ts';
+import { analyzeStoryXml } from './composer/index.ts';
 export * from './geometry.ts';
 export * from './geometry/comparison.ts';
 
@@ -54,8 +55,30 @@ export interface ValidatedZipEntry {
   buffer: Buffer;
 }
 
+export interface ValidatedArchiveSession {
+  readonly sha256: string;
+  readonly totalUncompressedBytes: number;
+  readonly entries: ReadonlyMap<string, ValidatedZipEntry>;
+  readonly report: IdmlInspectionReport;
+  readonly storiesById: ReadonlyMap<string, readonly IdmlStoryRecord[]>;
+  readonly storyIdByPath: ReadonlyMap<string, string>;
+  readonly paragraphStyleIds: ReadonlySet<string>;
+  readonly characterStyleIds: ReadonlySet<string>;
+  readonly objectStyleIds: ReadonlySet<string>;
+  readonly tableStyleIds: ReadonlySet<string>;
+  readonly spreadsById: ReadonlyMap<string, IdmlSpreadRecord>;
+  readonly textFramesById: ReadonlyMap<string, IdmlTextFrameRecord>;
+  readonly pagesById: ReadonlyMap<
+    string,
+    { readonly page: IdmlSpreadRecord['pages'][number]; readonly spreadId: string }
+  >;
+  readonly spreadPageTransforms: ReadonlyMap<string, string>;
+  readonly duplicateSpreadPageIds: ReadonlySet<string>;
+}
+
 export { buildIdmlSpreadPreview } from './structural-preview.ts';
 export type { IdmlStructuralPreviewItem, IdmlStructuralSpreadPreview } from './structural-preview.ts';
+export { STORY_METADATA_LOCAL_TAGS } from './composer/index.ts';
 
 const DEFAULT_MAX_COMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MB
 const DEFAULT_MAX_UNCOMPRESSED_BYTES = 80 * 1024 * 1024; // 80 MB
@@ -121,9 +144,38 @@ export function inspectRawZipCentralDirectory(
     );
   }
 
+  const diskNumber = buffer.readUInt16LE(eocdOffset + 4);
+  const cdStartDisk = buffer.readUInt16LE(eocdOffset + 6);
+  const entriesOnDisk = buffer.readUInt16LE(eocdOffset + 8);
   const totalEntriesDeclared = buffer.readUInt16LE(eocdOffset + 10);
   const cdSize = buffer.readUInt32LE(eocdOffset + 12);
   const cdOffset = buffer.readUInt32LE(eocdOffset + 16);
+
+  if (
+    diskNumber === 0xffff ||
+    cdStartDisk === 0xffff ||
+    entriesOnDisk === 0xffff ||
+    totalEntriesDeclared === 0xffff ||
+    cdSize === 0xffffffff ||
+    cdOffset === 0xffffffff
+  ) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP64 merkezi dizin başlıkları desteklenmiyor.`
+    );
+  }
+
+  // Supported archive policy: single-disk ZIP archives only (disk numbers 0 and matching EOCD entry counts).
+  if (diskNumber !== 0 || cdStartDisk !== 0) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: Çok diskli ZIP arşivleri desteklenmiyor (disk: ${diskNumber}, merkezi dizin diski: ${cdStartDisk}).`
+    );
+  }
+
+  if (entriesOnDisk !== totalEntriesDeclared) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP EOCD girdi sayıları tutarsız (bu diskte: ${entriesOnDisk}, toplam: ${totalEntriesDeclared}).`
+    );
+  }
 
   if (totalEntriesDeclared === 0) {
     throw new Error(`BOS_${limits.archiveLabel}_ARSIVI: ZIP arşivi hiçbir girdi içermiyor.`);
@@ -134,7 +186,8 @@ export function inspectRawZipCentralDirectory(
     );
   }
 
-  if (cdOffset + cdSize > buffer.byteLength) {
+  const cdEnd = cdOffset + cdSize;
+  if (cdEnd > buffer.byteLength) {
     throw new Error(
       `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin sınırları dosya boyutunu aşıyor.`
     );
@@ -143,11 +196,14 @@ export function inspectRawZipCentralDirectory(
   let offset = cdOffset;
   let declaredTotalUncompressed = 0;
   let entriesInspected = 0;
+  const seenEntryNames = new Set<string>();
 
-  while (offset + 46 <= cdOffset + cdSize && entriesInspected < totalEntriesDeclared) {
+  while (offset + 46 <= cdEnd && entriesInspected < totalEntriesDeclared) {
     const sig = buffer.readUInt32LE(offset);
     if (sig !== 0x02014b50) {
-      break;
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin başlık imzası geçersiz (0x${sig.toString(16)}).`
+      );
     }
 
     const compressedSize = buffer.readUInt32LE(offset + 20);
@@ -156,7 +212,8 @@ export function inspectRawZipCentralDirectory(
     const extraLen = buffer.readUInt16LE(offset + 30);
     const commentLen = buffer.readUInt16LE(offset + 32);
 
-    if (offset + 46 + fileNameLen > buffer.byteLength) {
+    const nextOffset = offset + 46 + fileNameLen + extraLen + commentLen;
+    if (offset + 46 + fileNameLen > cdEnd || nextOffset > cdEnd) {
       throw new Error(`BOZUK_${limits.archiveLabel}_ARSIVI: Bozuk ZIP dosya adı alanı.`);
     }
 
@@ -166,6 +223,12 @@ export function inspectRawZipCentralDirectory(
         `GUVENSIZ_ARSIV_YOLU: Arşiv içinde geçersiz veya dizin aşımı (Zip-Slip) içeren yol tespit edildi: "${rawEntryName}".`
       );
     }
+    if (seenEntryNames.has(rawEntryName)) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: Arşiv içinde yinelenen girdi yolu tespit edildi: "${rawEntryName}".`
+      );
+    }
+    seenEntryNames.add(rawEntryName);
 
     if (uncompressedSize > limits.maxSingleEntryUncompressedBytes) {
       throw new Error(
@@ -187,8 +250,14 @@ export function inspectRawZipCentralDirectory(
       );
     }
 
-    offset += 46 + fileNameLen + extraLen + commentLen;
+    offset = nextOffset;
     entriesInspected++;
+  }
+
+  if (entriesInspected !== totalEntriesDeclared || offset !== cdEnd) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin bütünlüğü bozuk (incelenen girdi: ${entriesInspected}/${totalEntriesDeclared}).`
+    );
   }
 }
 
@@ -490,23 +559,6 @@ function resolveNodeBoundsInSpread(
   }
 }
 
-function extractTextFromContentNode(contentNode: unknown): string {
-  if (contentNode === undefined || contentNode === null) return '';
-  if (typeof contentNode === 'string' || typeof contentNode === 'number') {
-    return String(contentNode);
-  }
-  if (Array.isArray(contentNode)) {
-    return contentNode.map(extractTextFromContentNode).join('');
-  }
-  if (typeof contentNode === 'object') {
-    const obj = contentNode as Record<string, unknown>;
-    if ('#text' in obj) {
-      return String(obj['#text'] ?? '');
-    }
-  }
-  return '';
-}
-
 interface DiscoveredFrameItem {
   kind: 'textFrame' | 'graphicFrame';
   node: Record<string, any>;
@@ -583,10 +635,10 @@ function collectFramesRecursively(
   return acc;
 }
 
-export async function inspectIdmlBuffer(
+export async function inspectIdmlArchiveSession(
   buffer: Buffer,
   options: IdmlParseOptions
-): Promise<IdmlInspectionReport> {
+): Promise<ValidatedArchiveSession> {
   const limits: ZipSecurityLimits = {
     archiveLabel: 'IDML',
     maxCompressedBytes: options.maxCompressedBytes ?? DEFAULT_MAX_COMPRESSED_BYTES,
@@ -613,12 +665,16 @@ export async function inspectIdmlBuffer(
       category: classifyZipEntry(name),
     });
 
-    if (name.endsWith('.xml') || name === 'mimetype') {
+    const lowerName = name.toLowerCase();
+    const isXmlOrRels = lowerName.endsWith('.xml') || lowerName.endsWith('.rels');
+    if (isXmlOrRels || name === 'mimetype') {
       const text = entry.buffer.toString('utf8');
-      if (name.endsWith('.xml')) {
+      if (isXmlOrRels) {
         assertXmlSafeNoEntities(text, name);
       }
-      rawFiles.set(name, text);
+      if (name.endsWith('.xml') || name === 'mimetype') {
+        rawFiles.set(name, text);
+      }
     }
   }
 
@@ -712,6 +768,8 @@ export async function inspectIdmlBuffer(
   const spreads: IdmlSpreadRecord[] = [];
   const textFrames: IdmlTextFrameRecord[] = [];
   const imageFrames: IdmlImageFrameRecord[] = [];
+  const spreadPageTransforms = new Map<string, string>();
+  const duplicateSpreadPageIds = new Set<string>();
 
   const docStoryToFramesMap = new Map<string, Set<string>>();
   const docStoryToSpreadsMap = new Map<string, Set<string>>();
@@ -744,6 +802,23 @@ export async function inspectIdmlBuffer(
     const spreadId = String(spreadNode['@_Self'] || entry.path);
 
     const pageNodes = toArray(spreadNode.Page);
+    if (
+      spreadType === 'document-spread' &&
+      entry.path.endsWith('.xml') &&
+      parsed['idPkg:Spread']?.Spread
+    ) {
+      for (const p of pageNodes) {
+        const pageId = p?.['@_Self'];
+        const pageTransform = p?.['@_ItemTransform'];
+        if (typeof pageId === 'string' && typeof pageTransform === 'string') {
+          if (spreadPageTransforms.has(pageId)) {
+            duplicateSpreadPageIds.add(pageId);
+          } else {
+            spreadPageTransforms.set(pageId, pageTransform);
+          }
+        }
+      }
+    }
     const pageGeometries = pageNodes.map((p: any) => {
       const localBounds = parseBoundsAttribute(p['@_GeometricBounds']);
       const transform = parseAffineTransform(p['@_ItemTransform']);
@@ -999,60 +1074,30 @@ export async function inspectIdmlBuffer(
     const xmlText = rawFiles.get(entry.path);
     if (!xmlText) continue;
 
-    let parsed: any;
+    let analysis: ReturnType<typeof analyzeStoryXml>;
     try {
-      parsed = xmlParser.parse(xmlText);
+      analysis = analyzeStoryXml(xmlText, entry.path);
     } catch (err) {
-      throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${(err as Error).message}).`);
+      const message = (err as Error).message;
+      if (message.includes('GUVENLIK_IHLALI_XXE')) {
+        throw err;
+      }
+      throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${message}).`);
     }
 
-    const pkgNode = parsed['idPkg:Story'] || parsed;
-    const storyNode = pkgNode?.Story;
-    if (!storyNode) continue;
+    if (!analysis) continue;
 
-    const storyId = String(storyNode['@_Self'] || '');
-    if (!storyId) continue;
+    const {
+      storyId,
+      storyTitle,
+      fullText,
+      paragraphRangeCount,
+      paragraphMarkCount,
+      appliedParagraphStyles,
+      appliedCharacterStyles,
+      unsupportedConstructs,
+    } = analysis;
 
-    const pRanges = toArray(storyNode.ParagraphStyleRange);
-    const appliedPStyles = new Set<string>();
-    const appliedCStyles = new Set<string>();
-    const unsupportedSet = new Set<string>();
-    const textChunks: string[] = [];
-    let paragraphMarkCount = 0;
-
-    for (const pr of pRanges) {
-      if (pr['@_AppliedParagraphStyle']) {
-        appliedPStyles.add(String(pr['@_AppliedParagraphStyle']));
-      }
-      if (pr.Table) unsupportedSet.add('Table');
-      if (pr.Footnote) unsupportedSet.add('Footnote');
-      if (pr.Note) unsupportedSet.add('Note');
-      if (pr.AnchoredObjectSetting) unsupportedSet.add('AnchoredObject');
-
-      const cRanges = toArray(pr.CharacterStyleRange);
-      for (const cr of cRanges) {
-        if (cr['@_AppliedCharacterStyle']) {
-          appliedCStyles.add(String(cr['@_AppliedCharacterStyle']));
-        }
-        if (cr.Table) unsupportedSet.add('Table');
-        if (cr.Footnote) unsupportedSet.add('Footnote');
-        if (cr.Note) unsupportedSet.add('Note');
-        if (cr.HyperlinkTextSource) unsupportedSet.add('HyperlinkTextSource');
-        if (cr.AnchoredObjectSetting || cr.TextFrame || cr.Rectangle) {
-          unsupportedSet.add('AnchoredObject');
-        }
-
-        const contentText = extractTextFromContentNode(cr.Content);
-        if (contentText) textChunks.push(contentText);
-        if (cr.Br !== undefined) {
-          const marks = toArray(cr.Br);
-          paragraphMarkCount += marks.length;
-          textChunks.push('\n'.repeat(marks.length));
-        }
-      }
-    }
-
-    const fullText = textChunks.join('');
     const words = fullText ? fullText.split(/\s+/).filter(Boolean) : [];
     const referencedByFrameIds = Array.from(docStoryToFramesMap.get(storyId) ?? []);
     const referencedOnSpreadIds = Array.from(docStoryToSpreadsMap.get(storyId) ?? []);
@@ -1070,8 +1115,6 @@ export async function inspectIdmlBuffer(
       : isHiddenOnly
       ? 'hidden-only'
       : 'orphan';
-
-    const unsupportedConstructs = Array.from(unsupportedSet);
 
     if (storyContext === 'master-spread-only') {
       addFinding(
@@ -1117,13 +1160,13 @@ export async function inspectIdmlBuffer(
     const record: IdmlStoryRecord = {
       storyId,
       filePath: entry.path,
-      storyTitle: storyNode['@_StoryTitle'] ? String(storyNode['@_StoryTitle']) : undefined,
+      storyTitle,
       characterCount: fullText.length,
       wordCount: words.length,
-      paragraphCount: pRanges.length === 0 ? 0 : paragraphMarkCount + 1,
+      paragraphCount: paragraphRangeCount === 0 ? 0 : paragraphMarkCount + 1,
       sampleExcerpt: fullText.slice(0, 260),
-      appliedParagraphStyles: Array.from(appliedPStyles),
-      appliedCharacterStyles: Array.from(appliedCStyles),
+      appliedParagraphStyles,
+      appliedCharacterStyles,
       referencedByFrameIds,
       referencedOnSpreadIds,
       referencedByMasterFrameIds,
@@ -1501,5 +1544,71 @@ export async function inspectIdmlBuffer(
     isSampleData: Boolean(options.isSampleData),
   };
 
-  return IdmlInspectionReportSchema.parse(report);
+  const validatedReport = IdmlInspectionReportSchema.parse(report);
+
+  const storiesById = new Map<string, IdmlStoryRecord[]>();
+  const storyIdByPath = new Map<string, string>();
+  for (const story of validatedReport.stories) {
+    const bucket = storiesById.get(story.storyId);
+    if (bucket) {
+      bucket.push(story);
+    } else {
+      storiesById.set(story.storyId, [story]);
+    }
+    storyIdByPath.set(story.filePath, story.storyId);
+  }
+
+  const paragraphStyleIds = new Set<string>();
+  const characterStyleIds = new Set<string>();
+  const objectStyleIds = new Set<string>();
+  const tableStyleIds = new Set<string>();
+  for (const style of validatedReport.styles) {
+    if (style.kind === 'paragraph') paragraphStyleIds.add(style.styleId);
+    else if (style.kind === 'character') characterStyleIds.add(style.styleId);
+    else if (style.kind === 'object') objectStyleIds.add(style.styleId);
+    else if (style.kind === 'table') tableStyleIds.add(style.styleId);
+  }
+
+  const spreadsById = new Map<string, IdmlSpreadRecord>();
+  const pagesById = new Map<
+    string,
+    { readonly page: IdmlSpreadRecord['pages'][number]; readonly spreadId: string }
+  >();
+  for (const spread of validatedReport.spreads) {
+    spreadsById.set(spread.spreadId, spread);
+    for (const page of spread.pages) {
+      pagesById.set(page.pageId, Object.freeze({ page, spreadId: spread.spreadId }));
+    }
+  }
+
+  const textFramesById = new Map<string, IdmlTextFrameRecord>();
+  for (const frame of validatedReport.textFrames) {
+    textFramesById.set(frame.frameId, frame);
+  }
+
+  return Object.freeze({
+    sha256,
+    totalUncompressedBytes,
+    entries,
+    report: validatedReport,
+    storiesById,
+    storyIdByPath,
+    paragraphStyleIds,
+    characterStyleIds,
+    objectStyleIds,
+    tableStyleIds,
+    spreadsById,
+    textFramesById,
+    pagesById,
+    spreadPageTransforms,
+    duplicateSpreadPageIds,
+  });
+}
+
+export async function inspectIdmlBuffer(
+  buffer: Buffer,
+  options: IdmlParseOptions
+): Promise<IdmlInspectionReport> {
+  const session = await inspectIdmlArchiveSession(buffer, options);
+  return session.report;
 }
