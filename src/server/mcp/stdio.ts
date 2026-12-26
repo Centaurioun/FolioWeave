@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { ProjectRepository } from '../repository.ts';
+import { ProjectRepository, WorkspaceNotInitializedError } from '../repository.ts';
 import { createFolioWeaveMcpServer } from './server.ts';
 
 export type McpPreflightErrorCode =
@@ -15,7 +15,8 @@ export type McpPreflightErrorCode =
   | 'DATA_DIR_NOT_DIRECTORY'
   | 'DATA_DIR_SYMLINK'
   | 'DATA_DIR_UNOWNED'
-  | 'DATA_DIR_NOT_WRITABLE';
+  | 'DATA_DIR_NOT_WRITABLE'
+  | 'WORKSPACE_NOT_INITIALIZED';
 
 export type McpDataDirSource = 'env' | 'default';
 
@@ -288,8 +289,15 @@ export async function startStdioMcpServer(
   options: StartStdioMcpServerOptions = {},
 ): Promise<{ server: McpServer; repository: ProjectRepository; preflight: ValidatedMcpDataDir }> {
   const preflight = preflightMcpDataDir({ env: options.env, homeDir: options.homeDir });
-  const repository = new ProjectRepository(preflight.projectsRoot);
-  await repository.ensureInitialized();
+  const repository = new ProjectRepository(preflight.projectsRoot, undefined, { accessMode: 'read-only' });
+  try {
+    await repository.ensureInitialized();
+  } catch (error) {
+    if (error instanceof WorkspaceNotInitializedError) {
+      throw new McpPreflightError('WORKSPACE_NOT_INITIALIZED', error.message, preflight.source);
+    }
+    throw error;
+  }
   const server = createFolioWeaveMcpServer(repository);
   const transport = options.transport ?? (options.createTransport ? options.createTransport() : new StdioServerTransport());
   await server.connect(transport);
