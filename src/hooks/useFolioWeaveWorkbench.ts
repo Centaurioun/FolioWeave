@@ -1190,6 +1190,138 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const loadJobHistory = async (projectId: string) =>
     (await apiClient.listRenderJobs(projectId)).jobs;
 
+  const handleExtractDesignDna = async (options?: { eraId?: string; eraLabel?: string }) => {
+    if (!selectedProjectId) return;
+    const op = sessionController.beginOperation({ trackBusy: true });
+    setStatusBanner(null);
+    try {
+      const res = await apiClient.extractDesignDna(op.session.projectId, options ?? {});
+      if (!op.isCurrent()) return;
+      await refreshWorkspace(op.session.projectId, op.session);
+      if (!op.isCurrent()) return;
+      setStatusBanner({
+        type: 'success',
+        text: `Tasarım DNA'sı çıkarıldı (${res.designDna.rules.length} kural · ${res.designDna.archetypes.length} arketip · dönem: ${res.designDna.activeEraId}).`,
+      });
+    } catch (err) {
+      if (!op.isCurrent()) return;
+      setStatusBanner({
+        type: 'error',
+        text: (err as Error).message,
+      });
+    } finally {
+      op.finish();
+    }
+  };
+
+  const handleReviewDesignDnaRule = async (
+    ruleId: string,
+    payload: {
+      decision: 'approved' | 'rejected';
+      actorId: string;
+      reason: string;
+      expectedEraId?: string;
+      expectedStateVersion: number;
+    }
+  ) => {
+    if (!selectedProjectId) return;
+    const op = sessionController.beginOperation({ trackBusy: true });
+    setStatusBanner(null);
+    try {
+      await apiClient.reviewDesignDnaRule(op.session.projectId, ruleId, payload);
+      if (!op.isCurrent()) return;
+      await refreshWorkspace(op.session.projectId, op.session);
+      if (!op.isCurrent()) return;
+      setStatusBanner({
+        type: 'success',
+        text:
+          payload.decision === 'approved'
+            ? `Tasarım kuralı (${ruleId}) onaylandı.`
+            : `Tasarım kuralı (${ruleId}) reddedildi.`,
+      });
+    } catch (err) {
+      if (!op.isCurrent()) return;
+      setStatusBanner({
+        type: 'error',
+        text: (err as Error).message,
+      });
+    } finally {
+      op.finish();
+    }
+  };
+
+  const handleReviewDesignDnaArchetype = async (
+    archetypeId: string,
+    payload: {
+      decision: 'approved' | 'rejected';
+      actorId: string;
+      reason: string;
+      expectedEraId?: string;
+      expectedStateVersion: number;
+    }
+  ) => {
+    if (!selectedProjectId) return;
+    const op = sessionController.beginOperation({ trackBusy: true });
+    setStatusBanner(null);
+    try {
+      await apiClient.reviewDesignDnaArchetype(op.session.projectId, archetypeId, payload);
+      if (!op.isCurrent()) return;
+      await refreshWorkspace(op.session.projectId, op.session);
+      if (!op.isCurrent()) return;
+      setStatusBanner({
+        type: 'success',
+        text:
+          payload.decision === 'approved'
+            ? `Mizanpaj arketipi (${archetypeId}) onaylandı.`
+            : `Mizanpaj arketipi (${archetypeId}) reddedildi.`,
+      });
+    } catch (err) {
+      if (!op.isCurrent()) return;
+      setStatusBanner({
+        type: 'error',
+        text: (err as Error).message,
+      });
+    } finally {
+      op.finish();
+    }
+  };
+
+  const handleRecordDesignDnaOverride = async (payload: {
+    articleId?: string;
+    targetDesignEraId: string;
+    selectedDesignEraId: string;
+    selectedArchetypeId: string;
+    actorId: string;
+    reason: string;
+    overrideKind?: 're-rank-selection' | 'manual-replacement' | 'reject-recommendation';
+    expectedStateVersion: number;
+  }) => {
+    if (!selectedProjectId) return;
+    const op = sessionController.beginOperation({ trackBusy: true });
+    setStatusBanner(null);
+    try {
+      const res = await apiClient.recordDesignDnaOverride(op.session.projectId, payload);
+      if (!op.isCurrent()) return res;
+      await refreshWorkspace(op.session.projectId, op.session);
+      if (!op.isCurrent()) return res;
+      setStatusBanner({
+        type: 'success',
+        text: `Editoryal değişiklik kaydı oluşturuldu (#${res.trace.auditSha256.slice(0, 10)} · zincir: ${res.chainVerification.valid ? 'doğrulandı' : 'hatalı'}).`,
+      });
+      return res;
+    } catch (err) {
+      if (op.isCurrent()) {
+        setStatusBanner({
+          type: 'error',
+          text: (err as Error).message,
+        });
+      }
+      throw err;
+    } finally {
+      op.finish();
+    }
+  };
+
   return {
     activeNav,
     hasUnsavedIssuePlanChanges,
@@ -1238,5 +1370,9 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,
+    handleExtractDesignDna,
+    handleReviewDesignDnaRule,
+    handleReviewDesignDnaArchetype,
+    handleRecordDesignDnaOverride,
   };
 }
