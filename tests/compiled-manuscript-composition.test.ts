@@ -26,7 +26,7 @@ import {
   composeOverflowSafeV1,
   OVERFLOW_SAFE_V1_PROFILE_REF,
 } from '../src/server/overflow-composition-profile.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
@@ -97,7 +97,8 @@ test('existing-story-v1 compiles DOCX IR, signs off loss report, preserves inlin
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-compiled-ir-existing-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
 
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const dataRoot = path.join(root, 'runtime');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Compiled IR Test', publicationTitle: 'Dergi' });
   const sourceIdml = await buildSyntheticIdmlBuffer('three-active-stories');
@@ -129,7 +130,6 @@ test('existing-story-v1 compiles DOCX IR, signs off loss report, preserves inlin
   };
   repository.saveIssuePlan(plan);
 
-  const dataRoot = path.join(root, 'runtime');
   const artifactStore = new LocalArtifactStore(path.join(root, 'artifacts'));
   const jobStore = new NativeJobStore(path.join(root, 'jobs'));
   const approvalStore = new LocalApprovalStore(path.join(dataRoot, 'approval-records-v1.json'));
@@ -298,7 +298,7 @@ test('overflow-safe-v1 consumes compiled DOCX IR runs and passes per-run output 
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-compiled-ir-overflow-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
 
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Overflow Runs', publicationTitle: 'Dergi' });
   const sourceIdml = await buildSyntheticIdmlBuffer('turkish-multipage-base');
@@ -384,7 +384,7 @@ test('compiled IR pipeline fails closed with deterministic refusal codes for mis
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-compiled-ir-refusals-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
 
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Refusal Tests', publicationTitle: 'Dergi' });
 
@@ -550,7 +550,7 @@ test('compiled IR pipeline fails closed with deterministic refusal codes for mis
 test('R66: same-role same-source-style blocks differing in direct whole-paragraph bold vs plain preserve per-block formatting and fail closed on ambiguous multi-emphasis', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-r66-mixed-bold-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'R66 Mixed Bold', publicationTitle: 'FolioWeave' });
 
