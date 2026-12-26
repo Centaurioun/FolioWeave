@@ -5,12 +5,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createAppServer } from '../server.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { SCHEMA_VERSION, VersionedIssuePlanSchema } from '../packages/contracts/src/index.ts';
 
 test('structural plan confirmation works unpaired while native mutation remains gated', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-r60-trail-'));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   const app = await createAppServer({ projectRepository: repository, dataRoot: root, pairingSecret: '' });
   const server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -28,8 +28,9 @@ test('structural plan confirmation works unpaired while native mutation remains 
       report.stories.some((story) => story.storyId === item.targetStoryId && story.isActive && story.editSafety === 'safe-editable')
     )!;
     assert.ok(article);
+    const localToken = String(app.locals.localApiToken);
     const patch = await fetch(`${origin}/api/issue-plans/${plan.planId}`, {
-      method: 'PATCH', headers: { 'content-type': 'application/json' },
+      method: 'PATCH', headers: { 'content-type': 'application/json', 'X-FolioWeave-Local-Token': localToken },
       body: JSON.stringify({ expectedVersion: plan.version, articles: plan.articles.map((item) =>
         item.articleId === article.articleId ? { ...item, bindingStatus: 'confirmed' } : item) }),
     });
@@ -39,7 +40,7 @@ test('structural plan confirmation works unpaired while native mutation remains 
     assert.equal(updated.articles.find((item) => item.articleId === article.articleId)?.bindingStatus, 'confirmed');
     assert.equal(updated.nativeLayoutVerified, false);
     const validation = await fetch(`${origin}/api/operations/validate`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
+      method: 'POST', headers: { 'content-type': 'application/json', 'X-FolioWeave-Local-Token': localToken },
       body: JSON.stringify({ fileId: file.fileId, planId: plan.planId, expectedVersion: updated.version,
         operation: { schemaVersion: SCHEMA_VERSION, operationId: 'r60-unpaired',
           documentFingerprint: report.documentFingerprint, operation: 'replace_story_content',
@@ -66,6 +67,7 @@ test('structural plan confirmation works unpaired while native mutation remains 
     }
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    await releaseLeasedTestProjectRepository(repository);
     await rm(root, { recursive: true, force: true });
   }
 });

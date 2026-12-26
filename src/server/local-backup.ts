@@ -291,8 +291,11 @@ export async function acquireLocalDataLease(dataRoot: string, options: { createR
  * - Before publishing `backup-manifest-v1.json`, a final callback-free pass verifies the
  *   on-disk file set, `(dev, ino)` identity, and exact persisted-byte SHA-256 digest of every
  *   manifest entry in O(1) memory, failing closed on any pre-publication mutation or replacement.
- * - This does not claim immunity to arbitrary hostile same-OS-account mutation after publication
- *   (which is checked at restore time) or sub-atomic kernel TOCTOU during the manifest write itself.
+ * - The integrity guarantee assumes the documented coordinated-writer model throughout backup
+ *   creation and publication. Arbitrary non-cooperating mutation after final verification,
+ *   including before completion-manifest publication, is outside that guarantee; subsequent
+ *   restore verification remains responsible for detecting persisted-content mismatches. This
+ *   does not claim immunity to sub-atomic kernel TOCTOU during the manifest write itself.
  * - Mid-flight cooperative cancellation (`AbortSignal`) is unsupported; thrown errors fail closed
  *   without creating a completion manifest.
  */

@@ -7,7 +7,7 @@ import type { Express } from 'express';
 import test from 'node:test';
 import { AIConsentGrants, AI_CONSENT_TTL_MS } from '../src/server/ai-consent.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createAppServer } from '../server.ts';
 import { suggestArticleArchetypeWithGemini } from '../packages/ai-provider/src/index.ts';
 import { getSampleArchetypes } from '../packages/fixtures/src/index.ts';
@@ -33,7 +33,7 @@ test('AI consent grants bind source digest, expire, revoke, and consume once', (
 test('AI endpoint denies by default, requires disclosure, and consumes explicit consent once', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-consent-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(path.join(root, 'runtime'));
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic only', publicationTitle: 'Synthetic only' });
   const imported = await repository.ingestBuffer(project.projectId, 'synthetic.docx', await buildSyntheticDocxBuffer('simple-article'), false);
@@ -45,7 +45,7 @@ test('AI endpoint denies by default, requires disclosure, and consumes explicit 
   const address = server.address(); assert.ok(address && typeof address !== 'string');
   const base = `http://127.0.0.1:${address.port}`;
   t.after(async () => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())));
-  const headers = { Origin: base, 'Content-Type': 'application/json' };
+  const headers = { Origin: base, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) };
   const article = imported.article;
   const request = (url: string, body: unknown) => fetch(`${base}${url}`, { method: 'POST', headers, body: JSON.stringify(body) });
   const denied = await request('/api/ai/suggest-article', { projectId: project.projectId, articleId: article.articleId });
@@ -70,7 +70,7 @@ test('AI endpoint denies by default, requires disclosure, and consumes explicit 
   const errorAddress = errorServer.address(); assert.ok(errorAddress && typeof errorAddress !== 'string');
   t.after(async () => new Promise<void>((resolve, reject) => errorServer.close((error) => error ? reject(error) : resolve())));
   const errorBase = `http://127.0.0.1:${errorAddress.port}`;
-  const errorHeaders = { Origin: errorBase, 'Content-Type': 'application/json' };
+  const errorHeaders = { Origin: errorBase, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': String(errorApp.locals.localApiToken) };
   const errorConsent = await fetch(`${errorBase}/api/ai/consent`, { method: 'POST', headers: errorHeaders, body: JSON.stringify({ projectId: project.projectId, articleId: article.articleId, confirmed: true, disclosureVersion: 'gemini-minimized-v1' }) });
   const { grant: errorGrant } = await errorConsent.json() as { grant: string };
   const failed = await fetch(`${errorBase}/api/ai/suggest-article`, { method: 'POST', headers: errorHeaders, body: JSON.stringify({ projectId: project.projectId, articleId: article.articleId, grant: errorGrant }) });
@@ -80,7 +80,7 @@ test('AI endpoint denies by default, requires disclosure, and consumes explicit 
 test('Gemini request contains only disclosed structural counts and no identifying or editorial text', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-minimized-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic privacy fixture', publicationTitle: 'Synthetic only' });
   const result = await repository.ingestBuffer(project.projectId, 'private-filename-synthetic.docx', await buildSyntheticDocxBuffer('simple-article'), false);
@@ -113,7 +113,7 @@ test('Gemini request contains only disclosed structural counts and no identifyin
 test('Gemini empty or invalid choices produce explicit no-match and never select the first archetype', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-no-match-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const article = repository.getWorkspaceSnapshot(repository.listProjects()[0].projectId)!.articles[0];
   const oldKey = process.env.GEMINI_API_KEY;

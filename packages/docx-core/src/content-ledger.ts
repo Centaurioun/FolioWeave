@@ -4,6 +4,8 @@ import {
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
+import { hasLedgerBlockContent } from './paragraph-projection.ts';
+import { parseSafeDocxXml } from './safe-xml-parser.ts';
 import {
   collectAcceptedText,
   collectAllText,
@@ -18,7 +20,6 @@ import {
   isTag as is,
   isTogglePropertyOn as isOn,
   isUnsupportedConstructFlag,
-  ORDERED_XML_PARSER as parser,
   parseRelationships,
   resolvePartTarget,
   selectAlternateContentBranch,
@@ -163,7 +164,7 @@ export interface DocxContentLedger {
   blocks: ContentLedgerBlock[];
   notes: ContentLedgerNote[];
   unsupportedConstructs: Array<{ sourcePath: string; construct: string; disposition: 'review-required' | 'unsupported'; evidenceText: string | null }>;
-  accounting: { blockCount: number; runCount: number; topLevelRunCount: number; tableRunCount: number; noteRunCount: number; hyperlinkCount: number; noteReferenceCount: number; mediaReferenceCount: number; revisionCount: number; unsupportedConstructCount: number; reviewRequiredBlocks: number; unsupportedBlocks: number };
+  accounting: { blockCount: number; emptyParagraphCount?: number; runCount: number; topLevelRunCount: number; tableRunCount: number; noteRunCount: number; hyperlinkCount: number; noteReferenceCount: number; mediaReferenceCount: number; revisionCount: number; unsupportedConstructCount: number; reviewRequiredBlocks: number; unsupportedBlocks: number };
 }
 
 function digest(value: string | Buffer): string { return crypto.createHash('sha256').update(value).digest('hex'); }
@@ -410,20 +411,29 @@ function parseNotes(entries: ArchiveEntries, partPath: 'word/footnotes.xml' | 'w
   return output;
 }
 
-/** Extracts a source-ordered fidelity ledger without changing source bytes or legacy Composer projections. */
-export async function buildDocxContentLedger(buffer: Buffer, options: ContentLedgerOptions = {}): Promise<DocxContentLedger> {
-  const maxUncompressed = options.maxUncompressedBytes ?? 60 * 1024 * 1024;
-  const limits: ZipSecurityLimits = {
-    archiveLabel: 'DOCX', maxCompressedBytes: options.maxCompressedBytes ?? 25 * 1024 * 1024,
-    maxUncompressedBytes: maxUncompressed,
-    maxSingleEntryUncompressedBytes: options.maxSingleEntryUncompressedBytes ?? Math.min(maxUncompressed, 25 * 1024 * 1024),
-    maxEntries: options.maxEntries ?? 1000, maxCompressionRatio: options.maxCompressionRatio ?? 120,
-  };
-  const { entries } = await loadAndValidateZipArchive(buffer, limits);
-  if (!entries.has('word/document.xml')) throw new Error('Invalid DOCX: word/document.xml is missing.');
-  for (const [name, entry] of entries) if (name.endsWith('.xml') || name.endsWith('.rels')) assertXmlSafeNoEntities(entry.buffer.toString('utf8'), name);
-  const partPath = 'word/document.xml'; const rels = parseRelationships(entries, partPath);
-  const document = parser.parse(entries.get(partPath)!.buffer.toString('utf8')) as XmlNode[];
+export interface PreUnpackedDocxArchive {
+  readonly entries: ReadonlyMap<string, { readonly buffer: Buffer }>;
+  readonly sourceBytesSha256: string;
+  readonly byteLength: number;
+  readonly parsedDocumentXml?: readonly XmlNode[];
+}
+
+/**
+ * Internal pre-unpacked entry point for callers (such as `compileDocxFidelity`)
+ * that have already validated the DOCX ZIP archive, run `assertXmlSafeNoEntities`
+ * across all `.xml`/`.rels` entries, and optionally parsed `word/document.xml`
+ * via `parseSafeDocxXml`.
+ */
+export function buildDocxContentLedgerFromEntries(
+  archive: PreUnpackedDocxArchive,
+  options: ContentLedgerOptions = {}
+): DocxContentLedger {
+  const entries = archive.entries as ArchiveEntries;
+  const partPath = 'word/document.xml';
+  if (!entries.has(partPath)) throw new Error('Invalid DOCX: word/document.xml is missing.');
+  const rels = parseRelationships(entries, partPath);
+  const document = (archive.parsedDocumentXml ??
+    parseSafeDocxXml<XmlNode[]>(entries.get(partPath)!.buffer.toString('utf8'), partPath)) as XmlNode[];
   let body: XmlNode | undefined;
   for (const root of document) for (const child of children(root)) if (is(child, 'body')) body = child;
   if (!body) throw new Error('Invalid DOCX: w:body is missing.');
@@ -472,8 +482,13 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
     ...parseNotes(entries, 'word/footnotes.xml', 'footnote', unsupported),
     ...parseNotes(entries, 'word/endnotes.xml', 'endnote', unsupported),
   ];
+  const notesByKey = new Map<string, ContentLedgerNote>();
+  for (const note of notes) {
+    const key = `${note.kind}:${note.id}`;
+    if (!notesByKey.has(key)) notesByKey.set(key, note);
+  }
   for (const block of blocks) for (const ref of block.noteReferences) {
-    const note = notes.find((item) => item.kind === ref.kind && item.id === ref.noteId);
+    const note = notesByKey.get(`${ref.kind}:${ref.noteId}`);
     if (note && !note.referencedBy.includes(block.id)) note.referencedBy.push(block.id);
     if (!note) mark(block.sourcePath, `missing-${ref.kind}:${ref.noteId}`, 'review-required', unsupported, block.unsupportedConstructs);
   }
@@ -487,7 +502,7 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
   const modeledParts = new Set(['word/document.xml', 'word/footnotes.xml', 'word/endnotes.xml']);
   for (const [name, entry] of [...entries.entries()].sort(([left], [right]) => left.localeCompare(right))) {
     if (!name.startsWith('word/') || !name.endsWith('.xml') || modeledParts.has(name)) continue;
-    const partTree = parser.parse(entry.buffer.toString('utf8')) as XmlNode[];
+    const partTree = parseSafeDocxXml<XmlNode[]>(entry.buffer.toString('utf8'), name);
     const evidenceText = collectAllText(partTree);
     if (!evidenceText) continue;
     textIdentityBlocks.push(collectAcceptedText(partTree));
@@ -510,12 +525,13 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
   const representationSha256 = digest(JSON.stringify(representation));
   return {
     format: 'folioweave-docx-content-ledger', version: 1,
-    source: { articleId: options.articleId ?? null, fileId: options.sourceFileId ?? null, fileName: options.fileName ?? null, sha256: digest(buffer), byteLength: buffer.length },
+    source: { articleId: options.articleId ?? null, fileId: options.sourceFileId ?? null, fileName: options.fileName ?? null, sha256: archive.sourceBytesSha256, byteLength: archive.byteLength },
     normalization,
-    fingerprints: { sourceBytesSha256: digest(buffer), sourceTextSha256, representationSha256 },
+    fingerprints: { sourceBytesSha256: archive.sourceBytesSha256, sourceTextSha256, representationSha256 },
     blocks, notes, unsupportedConstructs: unsupported,
     accounting: {
       blockCount: blocks.length,
+      emptyParagraphCount: blocks.filter((block) => block.kind === 'paragraph' && !hasLedgerBlockContent(block)).length,
       runCount: blocks.reduce((sum, block) => sum + block.runs.length + (block.table ? tableParagraphs(block.table).reduce((count, paragraph) => count + paragraph.runs.length, 0) : 0), 0) + notes.reduce((sum, note) => sum + note.runs.length, 0),
       topLevelRunCount: blocks.reduce((sum, block) => sum + block.runs.length, 0),
       tableRunCount: blocks.reduce((sum, block) => sum + (block.table ? tableParagraphs(block.table).reduce((count, paragraph) => count + paragraph.runs.length, 0) : 0), 0),
@@ -529,4 +545,26 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
       unsupportedBlocks: blocks.filter((block) => block.classification === 'unsupported').length,
     },
   };
+}
+
+/** Extracts a source-ordered fidelity ledger without changing source bytes or legacy Composer projections. */
+export async function buildDocxContentLedger(buffer: Buffer, options: ContentLedgerOptions = {}): Promise<DocxContentLedger> {
+  const maxUncompressed = options.maxUncompressedBytes ?? 60 * 1024 * 1024;
+  const limits: ZipSecurityLimits = {
+    archiveLabel: 'DOCX', maxCompressedBytes: options.maxCompressedBytes ?? 25 * 1024 * 1024,
+    maxUncompressedBytes: maxUncompressed,
+    maxSingleEntryUncompressedBytes: options.maxSingleEntryUncompressedBytes ?? Math.min(maxUncompressed, 25 * 1024 * 1024),
+    maxEntries: options.maxEntries ?? 1000, maxCompressionRatio: options.maxCompressionRatio ?? 120,
+  };
+  const { entries } = await loadAndValidateZipArchive(buffer, limits);
+  if (!entries.has('word/document.xml')) throw new Error('Invalid DOCX: word/document.xml is missing.');
+  for (const [name, entry] of entries) if (name.endsWith('.xml') || name.endsWith('.rels')) assertXmlSafeNoEntities(entry.buffer.toString('utf8'), name);
+  return buildDocxContentLedgerFromEntries(
+    {
+      entries,
+      sourceBytesSha256: digest(buffer),
+      byteLength: buffer.length,
+    },
+    options
+  );
 }

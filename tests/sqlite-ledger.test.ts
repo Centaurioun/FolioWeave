@@ -30,7 +30,7 @@ import { executionAdmissionRequestDigest, openExecutionAuthority } from '../src/
 import { createApplicationBackup, restoreApplicationBackup } from '../src/server/local-backup.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import { IdempotencyConflictError, NativeJobStore } from '../src/server/native-job-store.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import {
   importLegacyLedgersIntoSqlite,
   LEDGER_FILENAME,
@@ -81,7 +81,8 @@ async function createAdmissionFixture(t: test.TestContext, options: { useSqlite:
   let nowMs = Date.parse('2026-12-24T12:00:00.000Z');
   const now = () => nowMs;
 
-  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(root);
+  t.after(() => releaseLeasedTestProjectRepository(repository));
   await repository.ensureInitialized();
   const project = repository.listProjects()[0]!;
   const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;
@@ -519,7 +520,7 @@ test('createApplicationBackup and restoreApplicationBackup checkpoint SQLite WAL
   const restored = path.join(root, 'restored');
   await mkdir(dataRoot, { mode: 0o700 });
 
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'SQLite Backup', publicationTitle: 'WAL Journal' });
 
@@ -573,6 +574,7 @@ test('createApplicationBackup and restoreApplicationBackup checkpoint SQLite WAL
     new Date(Date.now() + 300_000).toISOString(),
   );
   ledger.close();
+  await releaseLeasedTestProjectRepository(repository);
 
   const backup = await createApplicationBackup(dataRoot, bundle);
   const manifest = JSON.parse(await readFile(backup.manifestPath, 'utf8')) as {

@@ -33,7 +33,7 @@ Use isolated worktrees and dependency directories for qualification. Preserve th
 
 ## Integration executor and historical blocker
 
-`FW-STITCH-BLOCKER-001` records the earlier GitHub connector merge HTTP 403. FW-STITCH-R19 historically qualified the authenticated GitHub CLI through the exact-head #113 merge and successful post-merge CI. The current R15 directive says the blocker remains active and no alternate executor has been established. Treat the current state as `AUTHORITY_RECONCILIATION_REQUIRED — INTEGRATIONS PAUSED` until the Co-Owner reconciles the executor conflict. Preserve R19 and the connector error as dated historical evidence. If the hold is lifted, use exact-head guards, target and expected-tree checks, normal repository permissions, and post-merge verification. Never use alternate accounts, unauthorized credentials, admin bypass, force-push, or weakened protections.
+`FW-STITCH-BLOCKER-001` records the earlier GitHub connector merge HTTP 403. The R15-era pause was superseded by R19/R20 and reaffirmed by R32/R38: the authenticated GitHub CLI is the canonical, qualified integration executor. #146 was integrated through that lane at `62c131c738e5f9d39917b06ed365877385ff0659` and its post-merge CI passed. There is no current global integration hold. Preserve the connector error and temporary pause as dated historical evidence. For each integration, use exact-head guards, current-target and expected-tree checks, normal repository permissions, and post-merge verification. If the canonical CLI encounters a new permission failure, record it as a new operational blocker with exact evidence. Never use alternate accounts, unauthorized credentials, admin bypass, force-push, or weakened protections.
 
 ## Governance incident control
 
@@ -158,3 +158,38 @@ Refresh full paginated all-state PR inventory at each consolidated checkpoint. R
 R32 resolves the R15/R19/R20/R27–R30 chronology: `FW-STITCH-BLOCKER-001` is resolved and the authenticated GitHub CLI is the canonical executor. Routine qualified integrations resume under standing authority; no further Owner action is required for the executor. Keep the historical #226 merge-method question separate from executor authority. Repository settings allow squash, branch protection was absent, no rulesets were returned, and no mandatory merge-method clause was found in the searched repository instructions or campaign records. Until the preferred method is clarified, use the previously qualified standard merge-commit command for future integrations. Do not revert, reset, rewrite history, or create a compensating merge for #226 based only on the method question.
 
 For each checkpoint, maintain a compact effective-authority register with the current rule, governing ruling, superseded status, scope, restrictions, and escalation trigger. Historical rulings remain immutable evidence; a later explicit ruling may change their effective status. Do not create a competing authority hierarchy.
+
+## Forward operating amendment — FW-STITCH-R41 (2026-12-26)
+
+R41 explicitly authorizes bounded independent-agent delegation and supersedes the prior restriction on delegation absent later authorization. Codex remains accountable; give each agent a bounded role and exclusive file/worktree ownership. Independent critics must not modify the candidate. Agents cannot expand campaign authority, merge candidates, alter repository protections, access private user data, or perform protected native, production, provisioning, restore, or approval operations. Keep the canonical integration executor serialized.
+
+For #236, distinguish same-origin request-context checks from authentication and project authorization. The current API is documented as a private local single-user development surface and has no caller principal or project ACL. Do not introduce an authentication system or claim tenant isolation in this download patch. Require route-level request-context precedence, rejected-file denial, constrained inline content, filename/header safety, conservative attachment MIME behavior, and supported-browser-path evidence. Record the missing principal/project authorization as a residual, and reopen the scope decision if supported deployment documentation no longer describes a single-user local trust domain.
+
+After a second unsuccessful refinement, reassess whether to narrow, change architecture, implement directly, consolidate, defer, or reject. Further refinement needs a bounded expected benefit and acceptance criteria. For experiments, preserve initial checkpoints and advance by forward commits; label synthetic observations as such and do not infer product bounds or production architecture choices from them.
+
+
+### FW-STITCH-R42 forward operating amendment — candidate branches and integration
+
+Candidate branch updates and canonical integrations are distinct operations. For a candidate update, record the exact predecessor head and resulting remote head, use only a legitimately authorized existing mechanism, and disallow force updates. Do not claim atomic compare-and-swap unless the mechanism's contract proves it. For integration, use the serialized authenticated CLI lane, exact candidate and target pins, expected merge-tree scope checks, and post-merge parent/tree verification. A branch-update workaround does not authorize changing token scopes, branch protections, repository settings, or the integration executor.
+
+At each consolidated checkpoint, refresh the all-state PR portfolio with a complete paginated or sufficiently high-limit query and record actor classification using the observed author identities. Candidate CI on an old base is historical evidence, not current-target qualification. Merge overlapping PRs by contribution and contract identity; retain unique value through a focused successor when broad changes are redundant or regress current behavior.
+
+### FW-STITCH-R42 orchestration observation baseline (2026-12-26T11:28Z–12:04Z)
+
+- Portfolio discovery: one new PR (#237) entered the observed inventory; all-state count increased from 235 to 236.
+- Integration throughput: four standard merge commits (#236, #170, #121, #237) landed in 36 minutes. Exact-head candidate CI passed for each. Post-merge CI passed for #236, #170, and #121; #237 remained in progress at the observation boundary.
+- Regression interception: #236 had two pre-merge CI failures (TypeScript callback annotations and Chromium setup order); both were corrected before integration. #171's current candidate failed one approval test and remains unaccepted.
+- Refinement turnaround, avoided duplicate verification, and time-to-technical-acceptance have no comparable baseline in this interval. No Stitch refinement was submitted during this observation window.
+
+These are observed counts for one short campaign window, not evidence of improvement. Continue recording the same measures at later checkpoints before making trend claims.
+
+
+## FW-STITCH-R45 adaptive operating amendment (2026-12-26)
+
+Allocate active verification capacity by risk and current evidence, not by candidate count. Current planning allocation: about 50% editorial integrity and composition, 25% writer/revision architecture, 15% security and recovery residuals, 10% governance and portfolio maintenance. Rebalance when returned revisions, shared-file intersections, risk or verification backlog change. Do not open parallel workstreams that contend on the same parser, authority contract, or durable-state boundary.
+
+After two unsuccessful revisions, reassess scope and expected benefit. Further refinement needs a credible bounded path; otherwise narrow the request, consolidate, directly implement a successor, defer with prerequisites, or reject with evidence. No indefinite loop. Routine acceptance and integration remain separate. For high-risk changes, require exact head and target, changed-file/semantic scope, baseline and candidate behavior, adversarial and regression evidence, hosted CI as applicable, independent final review, expected-tree comparison, exact parents and post-merge verification.
+
+For storage writer architecture, compare (1) enforced single writer with every writable entrypoint covered by the existing data lease, (2) generation-fenced filesystem publication, and (3) transactional metadata storage with coordinated blob migration. The existing runtime lease is real evidence, but `ProjectRepository` instances and exported `createAppServer()` can be constructed without acquiring it; inventory supported writable entrypoints, backup/recovery behavior, lock recovery, and independently constructed instances before scoring. Apply R45 rubric: correctness/recovery 30%, writer authority 20%, compatibility/migration 20%, resource/operations 15%, maintainability/evidence 15%. Record alternatives and evidence; do not select a production architecture from synthetic EXP-02 alone.
+
+Never restore over user data during qualification. Use synthetic isolated roots and verify source identity and expected state. Native InDesign execution, real approval issuance/replay, production mutation, and protected recovery remain outside campaign authority.
