@@ -7,9 +7,12 @@ import {
   createWorkspaceSessionController,
   reconcileWorkspaceFileSelection,
   resolveArchiveFileSelection,
+  workspaceSnapshotForProject,
 } from '../src/hooks/useFolioWeaveWorkbench.ts';
 import { LayoutWorkspaceView } from '../src/components/LayoutWorkspaceView.tsx';
 import type { IdmlInspectionReport, UploadedFileRecord } from '../packages/contracts/src/index.ts';
+import type { WorkspaceSnapshot } from '../src/lib/api.ts';
+import { api } from '../src/lib/api.ts';
 
 function makeFile(
   fileId: string,
@@ -292,4 +295,29 @@ test('createWorkspaceSessionController handles overlapping busy operations and s
 
   op1.finish();
   assert.equal(controller.isBusy(), false);
+});
+
+test('workspace snapshot ownership hides retained project data immediately after a project switch', () => {
+  const projectASnapshot = { project: { projectId: 'proj-a' } } as WorkspaceSnapshot;
+  assert.equal(workspaceSnapshotForProject(projectASnapshot, 'proj-a'), projectASnapshot);
+  assert.equal(workspaceSnapshotForProject(projectASnapshot, 'proj-b'), null);
+  assert.equal(workspaceSnapshotForProject(null, 'proj-b'), null);
+});
+
+test('snapshot and project-list reads forward the owning session AbortSignal', async () => {
+  const originalFetch = globalThis.fetch;
+  const controller = new AbortController();
+  const receivedSignals: Array<AbortSignal | null | undefined> = [];
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    receivedSignals.push(init?.signal);
+    return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  try {
+    await api.getHealth(controller.signal);
+    await api.listProjects(controller.signal);
+    await api.getProjectSnapshot('proj-a', controller.signal);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.deepEqual(receivedSignals, [controller.signal, controller.signal, controller.signal]);
 });
