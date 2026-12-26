@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { SCHEMA_VERSION } from './common.ts';
+import { CanonicalProofKindSchema, SCHEMA_VERSION } from './common.ts';
 
 // ---------------------------------------------------------------------------
 // 4. VERSIONED ISSUE PLAN CONTRACTS (Section 6.3 & 7)
@@ -348,9 +348,7 @@ export type ArticleClassificationReport = z.infer<typeof ArticleClassificationRe
  */
 export const PageFitEvidenceClassificationSchema = z.enum([
   'heuristic-unmeasured',
-  'approximate-structural-idml',
-  'source-proof-pdf',
-  'native-app-verified',
+  ...CanonicalProofKindSchema.options,
 ]);
 export type PageFitEvidenceClassification = z.infer<typeof PageFitEvidenceClassificationSchema>;
 

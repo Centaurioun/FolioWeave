@@ -1,0 +1,794 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { SCHEMA_VERSION, type UploadedFileRecord } from '../packages/contracts/src/common.ts';
+import {
+  digestIssueCompositionProposal,
+  IssueCompositionRequestSchema,
+  resolveIssueCompositionStyleMapping,
+} from '../packages/contracts/src/composition.ts';
+import type { ContentSegment, StructuredArticle } from '../packages/contracts/src/docx.ts';
+import type { IdmlStoryRecord, IdmlStyleRecord } from '../packages/contracts/src/idml.ts';
+import type { VersionedIssuePlan } from '../packages/contracts/src/issue-plan.ts';
+import {
+  COMPOSER_BLOCKS_PER_PAGE,
+  computeOtherArticleStoryIds,
+  createSignedIssueCompositionRequest,
+  evaluateArticleReadiness,
+  filterArticleBlocks,
+  getActiveEditableStories,
+  getStyleGroupKey,
+  seedArticleMappings,
+  summarizeArticleRoles,
+  summarizeArticleStyleGroups,
+} from '../src/components/composerModel.ts';
+import { EditableIssueComposerPanel } from '../src/components/EditableIssueComposerPanel.tsx';
+
+const SHA_A = 'a'.repeat(64);
+const SHA_B = 'b'.repeat(64);
+const SHA_IDML = 'c'.repeat(64);
+
+function makeBlock(
+  index: number,
+  overrides: Partial<ContentSegment> = {}
+): ContentSegment {
+  const text = overrides.text ?? `Blok metni ${index + 1}`;
+  return {
+    sourceBlockId: `block-${index + 1}`,
+    orderIndex: index,
+    role: 'body',
+    styleName: 'Normal',
+    headingLevel: null,
+    text,
+    charCount: text.length,
+    wordCount: text.split(/\s+/).filter(Boolean).length,
+    inlineFormatting: {
+      hasBold: false,
+      hasItalic: false,
+      hasUnderline: false,
+      hasLinks: false,
+      hasFootnoteRefs: false,
+      isPartialRunFormatting: false,
+    },
+    unsupportedFormattingFlags: [],
+    revisions: [],
+    referencedFootnoteIds: [],
+    preservationStatus: 'preserved',
+    notes: [],
+    ...overrides,
+  };
+}
+
+function makeArticle(
+  articleId: string,
+  title: string,
+  segments: ContentSegment[],
+  sourceSha256 = SHA_A
+): StructuredArticle {
+  const totalWords = segments.reduce((sum, seg) => sum + seg.wordCount, 0);
+  const totalChars = segments.reduce((sum, seg) => sum + seg.charCount, 0);
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    articleId,
+    sourceFileId: `file-${articleId}`,
+    sourceFileName: `${articleId}.docx`,
+    sourceSha256,
+    importedAt: '2026-10-01T10:00:00.000Z',
+    editorialType: 'dossier',
+    title,
+    bylineCandidate: null,
+    subtitleCandidate: null,
+    segments,
+    images: [],
+    lossAccounting: {
+      totalSourceBlocks: segments.length,
+      preservedBlocks: segments.length,
+      reviewRequiredBlocks: 0,
+      unsupportedBlocks: 0,
+      totalCharactersExtracted: totalChars,
+      totalWordsExtracted: totalWords,
+      footnotesDetected: 0,
+      unlinkedFootnotesCount: 0,
+      trackedInsertionsCount: 0,
+      trackedDeletionsCount: 0,
+      tablesDetected: 0,
+      embeddedMediaCount: 0,
+      warnings: [],
+    },
+    classificationMethod: 'deterministic-heuristic',
+    classificationReviewRequired: false,
+    isSampleData: false,
+  };
+}
+
+function makeStory(
+  storyId: string,
+  overrides: Partial<IdmlStoryRecord> = {}
+): IdmlStoryRecord {
+  return {
+    storyId,
+    storyTitle: `Story_${storyId}`,
+    filePath: `Stories/Story_${storyId}.xml`,
+    characterCount: 200,
+    wordCount: 30,
+    paragraphCount: 2,
+    sampleExcerpt: 'Örnek metin',
+    appliedParagraphStyles: ['ParagraphStyle/Body'],
+    appliedCharacterStyles: [],
+    referencedByFrameIds: [`tf-${storyId}`],
+    referencedOnSpreadIds: ['spread-1'],
+    referencedByMasterFrameIds: [],
+    referencedOnMasterSpreadIds: [],
+    isActive: true,
+    storyContext: 'document-active',
+    editSafety: 'safe-editable',
+    unsupportedConstructs: [],
+    ...overrides,
+  };
+}
+
+const STYLES: IdmlStyleRecord[] = [
+  { styleId: 'ParagraphStyle/H1', name: 'H1_Editorial_Serif', kind: 'paragraph', basedOn: null, fontFamily: null, pointSize: null, leading: null },
+  { styleId: 'ParagraphStyle/H2', name: 'H2_Deck_Sans', kind: 'paragraph', basedOn: null, fontFamily: null, pointSize: null, leading: null },
+  { styleId: 'ParagraphStyle/Body', name: 'Body_10pt_Regular', kind: 'paragraph', basedOn: null, fontFamily: null, pointSize: null, leading: null },
+  { styleId: 'ParagraphStyle/Quote', name: 'PullQuote_Terracotta', kind: 'paragraph', basedOn: null, fontFamily: null, pointSize: null, leading: null },
+  { styleId: 'CharacterStyle/Italic', name: 'Italic_Emphasis', kind: 'character', basedOn: null, fontFamily: null, pointSize: null, leading: null },
+];
+
+const IDML_SOURCES: UploadedFileRecord[] = [
+  {
+    fileId: 'idml-1',
+    projectId: 'proj-1',
+    originalName: 'sayi-2026-sonbahar.idml',
+    sanitizedName: 'sayi-2026-sonbahar.idml',
+    kind: 'idml',
+    mimeType: 'application/octet-stream',
+    sizeBytes: 4096,
+    sha256: SHA_IDML,
+    uploadedAt: '2026-10-01T10:00:00.000Z',
+    status: 'parsed',
+    proofKind: 'approximate-idml-preview',
+    isSampleData: false,
+  },
+];
+
+function makePlan(articleItems: Array<{ articleId: string; targetStoryId?: string | null; targetIssueFileId?: string | null }>): VersionedIssuePlan {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    planId: 'plan-1',
+    projectId: 'proj-1',
+    publicationId: 'pub-1',
+    issueTitle: 'Sonbahar Sayısı',
+    issueNumber: '42',
+    version: 3,
+    updatedAt: '2026-10-01T10:00:00.000Z',
+    status: 'proposed',
+    targetPageBudget: 16,
+    createdBy: 'user-authored',
+    nativeLayoutVerified: false,
+    isSampleData: false,
+    articles: articleItems.map((item, index) => ({
+      articleId: item.articleId,
+      position: index + 1,
+      sectionLabel: 'Dosya',
+      archetypeCandidates: ['feature-spread'],
+      estimatedPages: { min: 2, max: 4, source: 'heuristic-unmeasured' },
+      targetIssueFileId: item.targetIssueFileId ?? 'idml-1',
+      targetStoryId: item.targetStoryId ?? null,
+      bindingStatus: item.targetStoryId ? 'confirmed' : 'unassigned',
+      locked: false,
+      reviewRequired: false,
+    })),
+  };
+}
+
+test('seedArticleMappings pre-seeds valid active plan stories and prevents duplicate or unsafe claims', () => {
+  const stories = [
+    makeStory('u1a4'),
+    makeStory('u2b8'),
+    makeStory('uc29', { isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only' }),
+  ];
+  const activeEditableStoryIds = new Set(getActiveEditableStories(stories).map((s) => s.storyId));
+  const plan = makePlan([
+    { articleId: 'art-1', targetStoryId: 'u1a4', targetIssueFileId: 'idml-1' },
+    { articleId: 'art-2', targetStoryId: 'u1a4', targetIssueFileId: 'idml-1' }, // duplicate of art-1
+    { articleId: 'art-3', targetStoryId: 'uc29', targetIssueFileId: 'idml-1' }, // orphan story
+    { articleId: 'art-4', targetStoryId: 'u2b8', targetIssueFileId: 'idml-other' }, // different IDML file
+  ]);
+
+  const seeded = seedArticleMappings({
+    selectedArticleIds: ['art-1', 'art-2', 'art-3', 'art-4'],
+    plan,
+    sourceIdmlFileId: 'idml-1',
+    activeEditableStoryIds,
+  });
+
+  assert.equal(seeded['art-1']?.targetStoryId, 'u1a4');
+  assert.equal(seeded['art-1']?.seededFromPlan, true);
+  assert.equal(seeded['art-2']?.targetStoryId, '');
+  assert.equal(seeded['art-2']?.seededFromPlan, false);
+  assert.equal(seeded['art-3']?.targetStoryId, '');
+  assert.equal(seeded['art-4']?.targetStoryId, '');
+});
+
+test('computeOtherArticleStoryIds excludes only stories claimed by other selected articles', () => {
+  const mappings = {
+    'art-1': { targetStoryId: 'u1a4', seededFromPlan: true, roleStyles: {} },
+    'art-2': { targetStoryId: 'u2b8', seededFromPlan: true, roleStyles: {} },
+    'art-3': { targetStoryId: 'u3c1', seededFromPlan: false, roleStyles: {} },
+  };
+  const excludedForArt1 = computeOtherArticleStoryIds(['art-1', 'art-2'], 'art-1', mappings);
+  assert.deepEqual([...excludedForArt1], ['u2b8']);
+});
+
+test('evaluateArticleReadiness enforces character style only for roles with inline formatting and blocks unsafe blocks', async () => {
+  const art1 = makeArticle(
+    'art-1',
+    'Kapak Dosyası',
+    [
+      makeBlock(0, { role: 'headline', text: 'Başlık' }),
+      makeBlock(1, {
+        role: 'body',
+        text: 'Vurgulu paragraf',
+        inlineFormatting: {
+          hasBold: false,
+          hasItalic: true,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: false,
+        },
+      }),
+    ],
+    SHA_A
+  );
+  const art2 = makeArticle(
+    'art-2',
+    'Kent Belleği',
+    [
+      makeBlock(0, { role: 'headline', text: 'İkinci Başlık' }),
+      makeBlock(1, { role: 'body', text: 'Düz gövde metni' }),
+    ],
+    SHA_B
+  );
+
+  const selectedArticles = [art1, art2];
+  const sortedBlocksByArticleId = new Map(selectedArticles.map((a) => [a.articleId, a.segments]));
+  const roleSummariesByArticleId = new Map(
+    selectedArticles.map((a) => [a.articleId, summarizeArticleRoles(a.segments)])
+  );
+  const activeEditableStoryIds = new Set(['u1a4', 'u2b8']);
+
+  // Missing character style on art-1 body role => not ready
+  const incompleteMappings = {
+    'art-1': {
+      targetStoryId: 'u1a4',
+      seededFromPlan: true,
+      roleStyles: {
+        headline: { paragraphStyleId: 'ParagraphStyle/H1', characterStyleId: null },
+        body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: null },
+      },
+    },
+    'art-2': {
+      targetStoryId: 'u2b8',
+      seededFromPlan: true,
+      roleStyles: {
+        headline: { paragraphStyleId: 'ParagraphStyle/H1', characterStyleId: null },
+        body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: null },
+      },
+    },
+  };
+
+  const incompleteReadiness = evaluateArticleReadiness({
+    selectedArticles,
+    sortedBlocksByArticleId,
+    roleSummariesByArticleId,
+    articleMappings: incompleteMappings,
+    activeEditableStoryIds,
+  });
+  assert.equal(incompleteReadiness[0]?.ready, false);
+  assert.equal(incompleteReadiness[0]?.missingRolesCount, 1);
+  assert.equal(incompleteReadiness[1]?.ready, true);
+
+  // Add character style for art-1 body role => both ready & valid IssueCompositionRequest
+  const completeMappings = {
+    ...incompleteMappings,
+    'art-1': {
+      ...incompleteMappings['art-1'],
+      roleStyles: {
+        ...incompleteMappings['art-1'].roleStyles,
+        body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: 'CharacterStyle/Italic' },
+      },
+    },
+  };
+  const completeReadiness = evaluateArticleReadiness({
+    selectedArticles,
+    sortedBlocksByArticleId,
+    roleSummariesByArticleId,
+    articleMappings: completeMappings,
+    activeEditableStoryIds,
+  });
+  assert.equal(completeReadiness.every((item) => item.ready), true);
+
+  const plan = makePlan([
+    { articleId: 'art-1', targetStoryId: 'u1a4' },
+    { articleId: 'art-2', targetStoryId: 'u2b8' },
+  ]);
+  const { digest, request } = await createSignedIssueCompositionRequest({
+    projectId: 'proj-1',
+    sourceIdml: IDML_SOURCES[0]!,
+    plan,
+    mode: 'issue',
+    articleReadiness: completeReadiness,
+    articleMappings: completeMappings,
+    idempotencyKey: 'fixed-idempotency-key',
+  });
+
+  const parsed = IssueCompositionRequestSchema.parse(request);
+  assert.equal(parsed.articles.length, 2);
+  assert.equal(parsed.articles[0]?.targetStoryId, 'u1a4');
+  assert.deepEqual(parsed.articles[0]?.roleStyleMappings, [
+    { role: 'headline', paragraphStyleId: 'ParagraphStyle/H1' },
+    { role: 'body', paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: 'CharacterStyle/Italic' },
+  ]);
+  assert.deepEqual(parsed.articles[1]?.roleStyleMappings, [
+    { role: 'headline', paragraphStyleId: 'ParagraphStyle/H1' },
+    { role: 'body', paragraphStyleId: 'ParagraphStyle/Body' },
+  ]);
+
+  const { proposalDigest: _, ...proposalWithoutDigest } = parsed;
+  const expectedDigest = await digestIssueCompositionProposal(proposalWithoutDigest);
+  assert.equal(digest, expectedDigest);
+  assert.equal(parsed.proposalDigest, expectedDigest);
+});
+
+test('filterArticleBlocks supports Turkish case-insensitive search, role filter, and blocked-only toggle', () => {
+  const blocks = [
+    makeBlock(0, { role: 'headline', text: 'İSTANBUL MODERNİZMİ' }),
+    makeBlock(1, { role: 'body', text: 'Işık ve mekan ilişkisi' }),
+    makeBlock(2, {
+      role: 'body',
+      text: 'İç içe tablo uyarısı',
+      unsupportedFormattingFlags: ['nested-table'],
+    }),
+  ];
+
+  assert.equal(
+    filterArticleBlocks(blocks, { searchQuery: 'istanbul', roleFilter: 'all', blockedOnly: false }).length,
+    1
+  );
+  assert.equal(
+    filterArticleBlocks(blocks, { searchQuery: 'ışık', roleFilter: 'body', blockedOnly: false }).length,
+    1
+  );
+  assert.equal(
+    filterArticleBlocks(blocks, { searchQuery: '', roleFilter: 'all', blockedOnly: true }).length,
+    1
+  );
+});
+
+test('EditableIssueComposerPanel renders 1 Story selector, role-level cards, paginated Column 1, and collapsed Column 3 at scale', () => {
+  const buildLargeArticle = (id: string, title: string, count: number, sha: string) => {
+    const blocks: ContentSegment[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const role: ContentSegment['role'] =
+        i === 0 ? 'headline' : i === 1 ? 'subtitle' : i % 15 === 0 ? 'pullQuote' : 'body';
+      blocks.push(
+        makeBlock(i, {
+          role,
+          text: `${title} paragraf ${i + 1}`,
+          inlineFormatting: {
+            hasBold: role === 'body' && i === 2,
+            hasItalic: false,
+            hasUnderline: false,
+            hasLinks: false,
+            hasFootnoteRefs: false,
+            isPartialRunFormatting: false,
+          },
+        })
+      );
+    }
+    return makeArticle(id, title, blocks, sha);
+  };
+
+  const articles = [
+    buildLargeArticle('art-1', 'Kapak Dosyası', 100, SHA_A),
+    buildLargeArticle('art-2', 'Kent Belleği', 100, SHA_B),
+    buildLargeArticle('art-3', 'Söyleşi', 100, 'd'.repeat(64)),
+    buildLargeArticle('art-4', 'Tipografi', 100, 'e'.repeat(64)),
+    buildLargeArticle('art-5', 'Arşiv', 100, 'f'.repeat(64)),
+  ];
+  const stories = ['u1a4', 'u2b8', 'u3c1', 'u4d9', 'u5e2'].map((id) => makeStory(id));
+  const plan = makePlan(articles.map((art, index) => ({ articleId: art.articleId, targetStoryId: stories[index]!.storyId })));
+
+  const start = performance.now();
+  const html = renderToStaticMarkup(
+    React.createElement(EditableIssueComposerPanel, {
+      projectId: 'proj-1',
+      plan,
+      idmlSources: IDML_SOURCES,
+      sourceIdmlFileId: 'idml-1',
+      onSourceIdmlFileIdChange: () => {},
+      articles,
+      activeStories: stories,
+      styles: STYLES,
+      confirmed: false,
+      onConfirmationChange: () => {},
+      onCompose: () => {},
+    })
+  );
+  const elapsedMs = performance.now() - start;
+
+  // Honest proof labels remain visible
+  assert.match(html, /Yaklaşık yapısal IDML · Adobe InDesign renderı değildir/);
+  assert.match(html, /Native InDesign: NOT TESTED/);
+
+  // Plan-seeded badge and single article Story selector
+  assert.match(html, /Plandan dolduruldu/);
+  assert.match(html, /id="story-art-1"/);
+  assert.doesNotMatch(html, /id="story-art-1-block-1"/);
+
+  // Column 2 has 4 role cards (headline, subtitle, body, pullQuote), NOT 100 per-block fieldsets
+  assert.match(html, /Rol bazlı stil eşlemesi \(4 benzersiz rol\)/);
+  assert.match(html, /id="style-art-1-headline"/);
+  assert.match(html, /id="style-art-1-body"/);
+  assert.match(html, /id="char-art-1-body"/);
+  assert.doesNotMatch(html, /id="char-art-1-headline"/);
+
+  // Column 1 is paginated to COMPOSER_BLOCKS_PER_PAGE (50) of 100 blocks
+  assert.match(html, new RegExp(`${COMPOSER_BLOCKS_PER_PAGE} / 100 blok gösteriliyor`));
+  assert.match(html, /Daha fazla yükle/);
+  assert.doesNotMatch(html, /block-51/);
+
+  // Column 3 renders collapsible summaries without mounting 500 block rows
+  assert.match(html, /Blokları genişlet \(100\)/);
+  assert.doesNotMatch(html, /block-100/);
+
+  // Duplicate story exclusion: u2b8..u5e2 claimed by art-2..art-5 are excluded from art-1's Story select
+  const storySelectMatch = html.match(/<select[^>]*id="story-art-1"[^>]*>([\s\S]*?)<\/select>/);
+  assert.ok(storySelectMatch, 'Expected story-art-1 select');
+  assert.match(storySelectMatch[1]!, /value="u1a4"/);
+  assert.doesNotMatch(storySelectMatch[1]!, /value="u2b8"/);
+
+  // 500 blocks across 5 articles renders linearly and swiftly
+  assert.ok(elapsedMs < 1000, `Expected 500-block render under 1000ms, got ${elapsedMs.toFixed(1)}ms`);
+});
+
+test('LayoutWorkspaceView owns no lifted composerMappings state and memoizes composer props', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const workspaceSource = await readFile(
+    new URL('../src/components/LayoutWorkspaceView.tsx', import.meta.url),
+    'utf8'
+  );
+  assert.doesNotMatch(workspaceSource, /composerMappings/);
+  assert.doesNotMatch(workspaceSource, /onMappingsChange/);
+  assert.match(workspaceSource, /nonSampleIdmlSources\s*=\s*useMemo/);
+  assert.match(workspaceSource, /nonSampleArticles\s*=\s*useMemo/);
+  assert.equal((EditableIssueComposerPanel as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for('react.memo'));
+});
+
+test('summarizeArticleRoles and evaluateArticleReadiness scale linearly on 1000-block issues', () => {
+  const articles = Array.from({ length: 5 }, (_, articleIndex) => {
+    const blocks = Array.from({ length: 200 }, (_, blockIndex) =>
+      makeBlock(blockIndex, {
+        role: blockIndex === 0 ? 'headline' : blockIndex % 25 === 0 ? 'pullQuote' : 'body',
+      })
+    );
+    return makeArticle(`scale-art-${articleIndex}`, `Makale ${articleIndex + 1}`, blocks, SHA_A);
+  });
+  const sortedBlocksByArticleId = new Map(articles.map((a) => [a.articleId, a.segments]));
+  const stories = new Set(['s1', 's2', 's3', 's4', 's5']);
+  const mappings = Object.fromEntries(
+    articles.map((a, idx) => [
+      a.articleId,
+      {
+        targetStoryId: `s${idx + 1}`,
+        seededFromPlan: true,
+        roleStyles: {
+          headline: { paragraphStyleId: 'ParagraphStyle/H1', characterStyleId: null },
+          pullQuote: { paragraphStyleId: 'ParagraphStyle/Quote', characterStyleId: null },
+          body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: null },
+        },
+      },
+    ])
+  );
+
+  const start = performance.now();
+  const roleSummariesByArticleId = new Map(
+    articles.map((a) => [a.articleId, summarizeArticleRoles(a.segments)])
+  );
+  const readiness = evaluateArticleReadiness({
+    selectedArticles: articles,
+    sortedBlocksByArticleId,
+    roleSummariesByArticleId,
+    articleMappings: mappings,
+    activeEditableStoryIds: stories,
+  });
+  const elapsedMs = performance.now() - start;
+
+  assert.equal(readiness.length, 5);
+  assert.equal(readiness.every((item) => item.ready), true);
+  assert.ok(elapsedMs < 100, `Expected 1000-block readiness evaluation under 100ms, got ${elapsedMs.toFixed(2)}ms`);
+});
+
+test('same-role distinct source styles stay separate through style groups, conditional character styles, and IssueCompositionRequest', async () => {
+  const mixedBodyArticle = makeArticle(
+    'art-mixed-body',
+    'Aynı Rolde İki Kaynak Stili',
+    [
+      makeBlock(0, { sourceBlockId: 'block-1', role: 'headline', styleName: 'Title', text: 'Kapak Başlığı' }),
+      makeBlock(1, {
+        sourceBlockId: 'block-2',
+        role: 'body',
+        styleName: 'BodyIntro',
+        text: 'Vurgulu giriş gövdesi',
+        inlineFormatting: {
+          hasBold: false,
+          hasItalic: true,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: false,
+        },
+      }),
+      makeBlock(2, {
+        sourceBlockId: 'block-3',
+        role: 'body',
+        styleName: 'BodyStandard',
+        text: 'Düz standart gövde metni',
+      }),
+      makeBlock(3, {
+        sourceBlockId: 'block-4',
+        role: 'body',
+        styleName: 'BodyIntro',
+        text: 'İkinci vurgulu giriş paragrafı',
+        inlineFormatting: {
+          hasBold: false,
+          hasItalic: true,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: false,
+        },
+      }),
+      makeBlock(4, {
+        sourceBlockId: 'block-5',
+        role: 'body',
+        styleName: 'BodyStandard',
+        text: 'Son standart gövde paragrafı',
+      }),
+    ],
+    SHA_A
+  );
+
+  const styleGroups = summarizeArticleStyleGroups(mixedBodyArticle.segments);
+  assert.equal(styleGroups.length, 3);
+  assert.equal(styleGroups[0]?.role, 'headline');
+  assert.equal(styleGroups[0]?.sourceStyleName, 'Title');
+  assert.equal(styleGroups[0]?.hasSiblingSourceStyles, false);
+  assert.equal(styleGroups[0]?.needsCharacterStyle, false);
+
+  assert.equal(styleGroups[1]?.role, 'body');
+  assert.equal(styleGroups[1]?.sourceStyleName, 'BodyIntro');
+  assert.equal(styleGroups[1]?.hasSiblingSourceStyles, true);
+  assert.equal(styleGroups[1]?.blockCount, 2);
+  assert.equal(styleGroups[1]?.needsCharacterStyle, true);
+
+  assert.equal(styleGroups[2]?.role, 'body');
+  assert.equal(styleGroups[2]?.sourceStyleName, 'BodyStandard');
+  assert.equal(styleGroups[2]?.hasSiblingSourceStyles, true);
+  assert.equal(styleGroups[2]?.blockCount, 2);
+  assert.equal(styleGroups[2]?.needsCharacterStyle, false);
+
+  const sortedBlocksByArticleId = new Map([[mixedBodyArticle.articleId, mixedBodyArticle.segments]]);
+  const roleSummariesByArticleId = new Map([
+    [mixedBodyArticle.articleId, summarizeArticleRoles(mixedBodyArticle.segments)],
+  ]);
+  const styleGroupsByArticleId = new Map([[mixedBodyArticle.articleId, styleGroups]]);
+  const activeEditableStoryIds = new Set(['u1a4']);
+
+  // An unscoped role-level `body` default MUST NOT silently satisfy distinguishable source styles.
+  const roleDefaultOnly = {
+    [mixedBodyArticle.articleId]: {
+      targetStoryId: 'u1a4',
+      seededFromPlan: true,
+      roleStyles: {
+        headline: { paragraphStyleId: 'ParagraphStyle/H1', characterStyleId: null },
+        body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: 'CharacterStyle/Italic' },
+      },
+    },
+  };
+  const roleDefaultReadiness = evaluateArticleReadiness({
+    selectedArticles: [mixedBodyArticle],
+    sortedBlocksByArticleId,
+    roleSummariesByArticleId,
+    styleGroupsByArticleId,
+    articleMappings: roleDefaultOnly,
+    activeEditableStoryIds,
+  });
+  assert.equal(roleDefaultReadiness[0]?.ready, false);
+  assert.equal(roleDefaultReadiness[0]?.missingRolesCount, 2);
+
+  // Missing character style on italic BodyIntro (while plain BodyStandard has none) => still not ready.
+  const missingCharOnIntro = {
+    [mixedBodyArticle.articleId]: {
+      targetStoryId: 'u1a4',
+      seededFromPlan: true,
+      roleStyles: {
+        [getStyleGroupKey('headline', 'Title')]: {
+          paragraphStyleId: 'ParagraphStyle/H1',
+          characterStyleId: null,
+        },
+        [getStyleGroupKey('body', 'BodyIntro')]: {
+          paragraphStyleId: 'ParagraphStyle/H2',
+          characterStyleId: null,
+        },
+        [getStyleGroupKey('body', 'BodyStandard')]: {
+          paragraphStyleId: 'ParagraphStyle/Body',
+          characterStyleId: null,
+        },
+      },
+    },
+  };
+  const missingCharReadiness = evaluateArticleReadiness({
+    selectedArticles: [mixedBodyArticle],
+    sortedBlocksByArticleId,
+    roleSummariesByArticleId,
+    styleGroupsByArticleId,
+    articleMappings: missingCharOnIntro,
+    activeEditableStoryIds,
+  });
+  assert.equal(missingCharReadiness[0]?.ready, false);
+  assert.equal(missingCharReadiness[0]?.missingRolesCount, 1);
+
+  // Distinct paragraph & character style for BodyIntro, distinct paragraph style (no char style) for BodyStandard => ready.
+  const distinctMappings = {
+    [mixedBodyArticle.articleId]: {
+      targetStoryId: 'u1a4',
+      seededFromPlan: true,
+      roleStyles: {
+        [getStyleGroupKey('headline', 'Title')]: {
+          paragraphStyleId: 'ParagraphStyle/H1',
+          characterStyleId: null,
+        },
+        [getStyleGroupKey('body', 'BodyIntro')]: {
+          paragraphStyleId: 'ParagraphStyle/H2',
+          characterStyleId: 'CharacterStyle/Italic',
+        },
+        [getStyleGroupKey('body', 'BodyStandard')]: {
+          paragraphStyleId: 'ParagraphStyle/Body',
+          characterStyleId: null,
+        },
+      },
+    },
+  };
+  const readyState = evaluateArticleReadiness({
+    selectedArticles: [mixedBodyArticle],
+    sortedBlocksByArticleId,
+    roleSummariesByArticleId,
+    styleGroupsByArticleId,
+    articleMappings: distinctMappings,
+    activeEditableStoryIds,
+  });
+  assert.equal(readyState[0]?.ready, true);
+  assert.equal(readyState[0]?.missingRolesCount, 0);
+
+  const plan = makePlan([{ articleId: mixedBodyArticle.articleId, targetStoryId: 'u1a4' }]);
+  const { digest, request } = await createSignedIssueCompositionRequest({
+    projectId: 'proj-1',
+    sourceIdml: IDML_SOURCES[0]!,
+    plan,
+    mode: 'single',
+    articleReadiness: readyState,
+    articleMappings: distinctMappings,
+    idempotencyKey: 'same-role-distinct-styles-key',
+  });
+
+  const parsed = IssueCompositionRequestSchema.parse(request);
+  assert.equal(parsed.articles.length, 1);
+  assert.deepEqual(parsed.articles[0]?.roleStyleMappings, [
+    { role: 'headline', paragraphStyleId: 'ParagraphStyle/H1' },
+    {
+      role: 'body',
+      sourceStyleName: 'BodyIntro',
+      paragraphStyleId: 'ParagraphStyle/H2',
+      characterStyleId: 'CharacterStyle/Italic',
+    },
+    {
+      role: 'body',
+      sourceStyleName: 'BodyStandard',
+      paragraphStyleId: 'ParagraphStyle/Body',
+    },
+  ]);
+
+  // Exact sourceBlockIds and contiguous orderIndex preserved
+  assert.deepEqual(
+    parsed.articles[0]?.blocks.map((b) => ({ id: b.sourceBlockId, order: b.orderIndex, role: b.role })),
+    [
+      { id: 'block-1', order: 0, role: 'headline' },
+      { id: 'block-2', order: 1, role: 'body' },
+      { id: 'block-3', order: 2, role: 'body' },
+      { id: 'block-4', order: 3, role: 'body' },
+      { id: 'block-5', order: 4, role: 'body' },
+    ]
+  );
+
+  // Per-segment resolution preserves each source style without cross-bleed
+  const resolvedIntro = resolveIssueCompositionStyleMapping(
+    parsed.articles[0]!.roleStyleMappings,
+    mixedBodyArticle.segments[1]!
+  );
+  const resolvedStandard = resolveIssueCompositionStyleMapping(
+    parsed.articles[0]!.roleStyleMappings,
+    mixedBodyArticle.segments[2]!
+  );
+  assert.equal(resolvedIntro?.paragraphStyleId, 'ParagraphStyle/H2');
+  assert.equal(resolvedIntro?.characterStyleId, 'CharacterStyle/Italic');
+  assert.equal(resolvedStandard?.paragraphStyleId, 'ParagraphStyle/Body');
+  assert.equal(resolvedStandard?.characterStyleId, undefined);
+
+  const { proposalDigest: _, ...proposalWithoutDigest } = parsed;
+  assert.equal(digest, await digestIssueCompositionProposal(proposalWithoutDigest));
+});
+
+test('EditableIssueComposerPanel renders separate Column 2 controls and Column 3 summary rows for same-role source styles', () => {
+  const article = makeArticle(
+    'art-same-role-ui',
+    'İki Gövde Stili Makalesi',
+    [
+      makeBlock(0, { role: 'headline', styleName: 'Title', text: 'Başlık' }),
+      makeBlock(1, {
+        role: 'body',
+        styleName: 'BodyIntro',
+        text: 'İtalik giriş paragrafı',
+        inlineFormatting: {
+          hasBold: false,
+          hasItalic: true,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: false,
+        },
+      }),
+      makeBlock(2, {
+        role: 'body',
+        styleName: 'BodyStandard',
+        text: 'Düz gövde paragrafı',
+      }),
+    ],
+    SHA_A
+  );
+  const stories = [makeStory('u1a4')];
+  const plan = makePlan([{ articleId: article.articleId, targetStoryId: 'u1a4' }]);
+
+  const html = renderToStaticMarkup(
+    React.createElement(EditableIssueComposerPanel, {
+      projectId: 'proj-1',
+      plan,
+      idmlSources: IDML_SOURCES,
+      sourceIdmlFileId: 'idml-1',
+      onSourceIdmlFileIdChange: () => {},
+      articles: [article],
+      activeStories: stories,
+      styles: STYLES,
+      confirmed: false,
+      onConfirmationChange: () => {},
+      onCompose: () => {},
+    })
+  );
+
+  // Column 2 header indicates 3 source styles across 2 semantic roles
+  assert.match(html, /Stil ve rol bazlı eşleme \(3 kaynak stili · 2 rol\)/);
+  assert.match(html, /Kaynak stili: BodyIntro/);
+  assert.match(html, /Kaynak stili: BodyStandard/);
+
+  // Conditional character style selector appears ONLY for BodyIntro, not BodyStandard
+  assert.match(html, /id="char-art-same-role-ui-body-1"[^>]*data-source-style="BodyIntro"/);
+  assert.doesNotMatch(html, /id="char-art-same-role-ui-body-2"/);
+
+  // Column 3 summary table lists both same-role source styles separately
+  assert.match(html, /body · BodyIntro \(1\)/);
+  assert.match(html, /body · BodyStandard \(1\)/);
+});
+

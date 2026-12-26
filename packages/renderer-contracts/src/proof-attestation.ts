@@ -1,4 +1,8 @@
 import { z } from 'zod';
+import {
+  type CanonicalProofKind,
+  normalizeProofKind,
+} from '../../contracts/src/common.ts';
 import { NativeAuditReportSchema, evaluateNativeAuditReport } from './native-audit.ts';
 
 const IdSchema = z.string().min(1).max(128);
@@ -6,6 +10,16 @@ const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 
 export const PROOF_ATTESTATION_SCHEMA_VERSION = '1.0.0' as const;
 export const ProofClassificationSchema = z.enum(['source-proof', 'structural-approximation', 'native-produced-unreviewed', 'native-app-verified']);
+
+export function toCanonicalProofKind(classification: z.infer<typeof ProofClassificationSchema>): CanonicalProofKind {
+  return normalizeProofKind(classification);
+}
+
+export function fromCanonicalProofKind(proofKind: CanonicalProofKind): z.infer<typeof ProofClassificationSchema> {
+  if (proofKind === 'source-proof-pdf') return 'source-proof';
+  if (proofKind === 'approximate-structural-idml') return 'structural-approximation';
+  return proofKind;
+}
 
 const ProofArtifactIdentitySchema = z.object({
   artifactId: IdSchema,

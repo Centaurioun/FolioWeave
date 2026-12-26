@@ -6,7 +6,11 @@ import {
 } from '../../packages/idml-core/src/composer/multi-frame.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { analyzeStoryFlows, DEFAULT_TURKISH_TYPOGRAPHY_LOCK, solveOverflowLayout } from '../../packages/story-flow/src/index.ts';
-import { canonicalizeIssueCompositionProposal, type IssueCompositionRequest } from '../../packages/contracts/src/composition.ts';
+import {
+  canonicalizeIssueCompositionProposal,
+  resolveIssueCompositionStyleMapping,
+  type IssueCompositionRequest,
+} from '../../packages/contracts/src/composition.ts';
 import type { CompositionProfileRef } from '../../packages/contracts/src/issue-plan.ts';
 import type { StructuredArticle } from '../../packages/contracts/src/docx.ts';
 import JSZip from 'jszip';
@@ -209,14 +213,13 @@ export async function composeOverflowSafeV1(input: {
   if (!sourceFlow || sourceFlow.status !== 'verified-structural-chain' || sourceFlow.orderedFrameIds.length !== 1 || sourceFlow.pageIds.length !== 1) {
     throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
   }
-  const mappings = new Map<string, (typeof item.roleStyleMappings)[number]>(item.roleStyleMappings.map((mapping) => [mapping.role, mapping]));
   const paragraphStyleIds = new Set(report.styles.filter((style) => style.kind === 'paragraph').map((style) => style.styleId));
   const characterStyleIds = new Set(report.styles.filter((style) => style.kind === 'character').map((style) => style.styleId));
-  for (const role of new Set(blocks.map((block) => block.role))) {
-    const mapping = mappings.get(role);
+  for (const block of blocks) {
+    const mapping = resolveIssueCompositionStyleMapping(item.roleStyleMappings, block);
     if (!mapping?.paragraphStyleId || !paragraphStyleIds.has(mapping.paragraphStyleId) ||
         (mapping.characterStyleId !== undefined && !characterStyleIds.has(mapping.characterStyleId))) {
-      throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_UNRESOLVED:${role}`);
+      throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_UNRESOLVED:${block.role}`);
     }
   }
   const composed = await composeMultiFrameIdmlFromOverflowLayout(sourceIdmlBytes, layout, {
@@ -224,7 +227,7 @@ export async function composeOverflowSafeV1(input: {
     expectedPlanRevision: request.planVersion, expectedSourceDocumentSha256: request.idmlSourceSha256,
     expectedFrameAssignmentsHash: layout.binding.frameAssignmentsHash,
     resolveBlockStyle: (block) => {
-      const mapping = mappings.get(block.role);
+      const mapping = resolveIssueCompositionStyleMapping(item.roleStyleMappings, block);
       if (!mapping?.paragraphStyleId) throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_MISSING:${block.role}`);
       return { paragraphStyleId: mapping.paragraphStyleId, ...(mapping.characterStyleId ? { characterStyleId: mapping.characterStyleId } : {}) };
     },
@@ -242,7 +245,7 @@ export async function composeOverflowSafeV1(input: {
   const paragraphs = extractStoryParagraphsFromXml(outputStoryXml);
   const expectedText = blocks.map((block) => block.text).join('');
   const actualText = paragraphs.map((paragraph) => paragraph.text).join('');
-  const expectedStyles = blocks.map((block) => mappings.get(block.role)?.paragraphStyleId);
+  const expectedStyles = blocks.map((block) => resolveIssueCompositionStyleMapping(item.roleStyleMappings, block)?.paragraphStyleId);
   if (paragraphs.length !== blocks.length || actualText !== expectedText ||
       paragraphs.some((paragraph, index) => paragraph.paragraphStyleId !== expectedStyles[index])) {
     throw new CompositionRefusalError('OVERFLOW_OUTPUT_TEXT_ACCOUNTING_FAILED');

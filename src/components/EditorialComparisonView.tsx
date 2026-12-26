@@ -21,7 +21,7 @@ export function EditorialComparisonView({ mode, files, report, selectedPdfFileId
   const showPdf = mode !== 'idml-schematic';
   const paneScroll = mode === 'comparison' ? 'max-h-[80vh] overflow-y-auto overscroll-contain' : '';
   const sourcePane = <section className={`space-y-3 min-w-0 ${paneScroll}`} aria-label="Kaynak PDF provası">
-    <div className="p-3 bg-[#EFF6FF] border border-[#BFDBFE] rounded text-xs text-[#1E3A8A">
+    <div className="p-3 bg-[#EFF6FF] border border-[#BFDBFE] rounded text-xs text-[#1E3A8A]">
       <strong>KAYNAK PDF PROVASI (source-proof-pdf)</strong> — Yüklenen özgün PDF.
     </div>
     {pdfs.length > 1 && <label className="flex items-center gap-2 text-xs">PDF kaynağı seçin
@@ -40,7 +40,7 @@ export function EditorialComparisonView({ mode, files, report, selectedPdfFileId
     </> : <p className="p-8 text-center text-sm border border-dashed rounded">Henüz yüklenmiş bir kaynak PDF provası yok.</p>}
   </section>;
   const idmlPane = <section className={`space-y-3 min-w-0 ${paneScroll}`} aria-label="Yaklaşık yapısal IDML önizlemesi">
-    <div className="p-3 bg-[#FEF3C7] border border-[#F59E0B] rounded text-xs text-[#92400E"><strong>YAKLAŞIK YAPISAL IDML ÖNİZLEMESİ (approximate-structural-idml)</strong> — InDesign tarafından oluşturulmuş prova değildir.</div>
+    <div className="p-3 bg-[#FEF3C7] border border-[#F59E0B] rounded text-xs text-[#92400E]"><strong>YAKLAŞIK YAPISAL IDML ÖNİZLEMESİ (approximate-structural-idml)</strong> — InDesign tarafından oluşturulmuş prova değildir.</div>
     {idml ? <><p className="[overflow-wrap:anywhere] text-xs">{idml.originalName} · IDML · SHA-256: <code className="break-all">{idml.sha256}</code></p><div className={mode === 'comparison' ? 'overflow-auto' : ''}>{children}</div></> : <p className="p-8 text-center text-sm border border-dashed rounded">Görüntülenecek IDML forması bulunamadı.</p>}
   </section>;
   return <div className={mode === 'comparison' ? 'grid grid-cols-1 gap-4 lg:grid-cols-2' : ''}>
