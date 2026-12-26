@@ -13,6 +13,7 @@ import {
   loadAndValidateZipArchive,
   ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
+import { parseSafeDocxXml } from './safe-xml-parser.ts';
 import {
   formatDocxSourceBlockId,
   hasParagraphContent,
@@ -27,7 +28,6 @@ import {
   getTagName,
   isUnsupportedConstructFlag,
   matchesTag,
-  ORDERED_XML_PARSER,
   parseRelationships,
   selectAlternateContentBranch,
   traverseTableNode,
@@ -40,6 +40,13 @@ export * from './bookmark-sidecar.ts';
 export * from './fidelity.ts';
 export * from './revision-policy.ts';
 export * from './rich-objects.ts';
+export {
+  parseSafeDocxXml,
+  createBoundedXmlEntityDecoder,
+  SAFE_DOCX_XML_ENTITY_LIMITS,
+} from './safe-xml-parser.ts';
+export type { SafeDocxXmlParserOptions } from './safe-xml-parser.ts';
+
 export { decodeXmlEntities } from './xml-entities.ts';
 export { buildDocxContentLedger } from './content-ledger.ts';
 export {
@@ -746,7 +753,7 @@ export async function parseDocxBuffer(
   const footnoteDataById = loadNoteMap('word/footnotes.xml', 'footnote');
   const endnoteDataById = loadNoteMap('word/endnotes.xml', 'endnote');
 
-  const docTree = ORDERED_XML_PARSER.parse(docXmlText) as OrderedXmlNode[];
+  const docTree = parseSafeDocxXml<OrderedXmlNode[]>(docXmlText, 'word/document.xml');
   let bodyChildren: OrderedXmlNode[] = [];
   for (const rootNode of docTree) {
     if (matchesTag(getTagName(rootNode), 'document')) {
