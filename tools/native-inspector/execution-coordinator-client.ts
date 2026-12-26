@@ -4,6 +4,7 @@ import { request } from 'node:http';
 import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDirectEntrypoint } from '../../src/server/direct-entrypoint.ts';
+import { localApiTokenHeader } from './local-api-token.ts';
 
 export type CoordinatorAction = 'execute' | 'status' | 'retire' | 'recover-reservation' | 'revoke-approval' | 'expire-approval' | 'recovery-binding' | 'pre-intent-recovery';
 export type CoordinatorInput = {
@@ -14,10 +15,12 @@ export type CoordinatorInput = {
   admissionId?: string;
   approvalId?: string;
   reservationId?: string;
+  /** Test-only isolated data root; normal CLI use follows FOLIOWEAVE_DATA_DIR. */
+  dataRoot?: string;
 };
 
 type RequestBody = Record<string, string>;
-type Transport = (origin: string, action: CoordinatorAction, cookie: string, body: RequestBody) => Promise<unknown>;
+type Transport = (origin: string, action: CoordinatorAction, cookie: string, body: RequestBody, dataRoot?: string) => Promise<unknown>;
 
 function validId(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(value);
@@ -76,19 +79,20 @@ export async function readCoordinatorCookie(sessionFile: string): Promise<string
 }
 
 /** Native HTTP to the exact address avoids proxy configuration and redirect following. */
-export const postCoordinatorRequest: Transport = async (origin, action, cookie, body) => {
+export const postCoordinatorRequest: Transport = async (origin, action, cookie, body, dataRoot) => {
   const port = validateCoordinatorOrigin(origin);
   if (!['execute', 'status', 'retire', 'recover-reservation', 'revoke-approval', 'expire-approval', 'recovery-binding', 'pre-intent-recovery'].includes(action) ||
       !/^folio_local_session=[A-Za-z0-9_%.-]{16,512}$/.test(cookie)) throw new Error('Invalid coordinator request.');
   if (!body || Object.keys(body).some((key) => !['runId', 'admissionId', 'reservationId', 'approvalId'].includes(key))) {
     throw new Error('Invalid coordinator request body.');
   }
+  const tokenHeader = await localApiTokenHeader(dataRoot);
   const payload = JSON.stringify(coordinatorBody({ action, origin, sessionFile: '', ...body } as CoordinatorInput));
   return new Promise((resolveResponse, reject) => {
     const req = request({
       hostname: '127.0.0.1', port, method: 'POST',
       path: `/api/operations/execution-authority/${action}`,
-      headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+      headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), ...tokenHeader },
       agent: false,
     }, (res) => {
       const chunks: Buffer[] = [];
@@ -124,7 +128,7 @@ export async function runCoordinatorClient(input: CoordinatorInput, transport: T
   validateCoordinatorOrigin(input.origin);
   const body = coordinatorBody(input);
   const cookie = await readCoordinatorCookie(input.sessionFile);
-  return transport(input.origin, input.action, cookie, body);
+  return transport(input.origin, input.action, cookie, body, input.dataRoot);
 }
 
 export function parseCoordinatorArgs(args: string[]): CoordinatorInput {
