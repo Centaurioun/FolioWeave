@@ -318,7 +318,10 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   const [composerConfirmed, setComposerConfirmed] = useState(false);
   const [composerStatus, setComposerStatus] = useState<'idle' | 'loading' | 'refused' | 'success' | 'error'>('idle');
   const [composerMessage, setComposerMessage] = useState('');
-  const [composedRecord, setComposedRecord] = useState<IssueCompositionRecord | null>(null);
+  const [composedRecord, setComposedRecord] = useState<{
+    projectId: string;
+    record: IssueCompositionRecord;
+  } | null>(null);
   const [selectedCompositionId, setSelectedCompositionId] = useState('');
 
   // Semantic EditOperation tester state
@@ -495,7 +498,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     try {
       const result = await onComposeIssue(request);
       if (operationEpoch !== workspaceContextEpochRef.current) return;
-      setComposedRecord(result.composition);
+      setComposedRecord({ projectId, record: result.composition });
       setSelectedCompositionId(result.composition.compositionId);
       setComposerStatus('success');
       setComposerMessage(`Tamamlanmış kayıt ${result.composition.compositionId} olarak kaydedildi.`);
@@ -511,7 +514,8 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     .filter((record) => record.idmlSourceFileId === (activeReport?.fileId ?? ''))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const selectedPersistedComposition = completedCompositions.find((record) => record.compositionId === selectedCompositionId);
-  const shownComposition = composedRecord ?? selectedPersistedComposition ?? completedCompositions[0];
+  const activeComposedRecord = composedRecord?.projectId === projectId ? composedRecord.record : null;
+  const shownComposition = activeComposedRecord ?? selectedPersistedComposition ?? completedCompositions[0];
   const shownCompositionArticleCount = shownComposition && Array.isArray(shownComposition.articles) ? shownComposition.articles.length : 1;
 
   return (
