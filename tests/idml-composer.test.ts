@@ -2,9 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
-import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { composeIdmlStories, composeIdmlStory, extractStoryParagraphsFromXml } from '../packages/idml-core/src/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
+import {
+  composeIdmlStories,
+  composeIdmlStory,
+  extractStoryParagraphsFromXml,
+  inspectIdmlBuffer,
+} from '../packages/idml-core/src/index.ts';
 
 test('composes a single active simple Story and labels structural-only proof', async () => {
   const source = await buildSyntheticIdmlBuffer('minimal-valid');
@@ -208,4 +213,45 @@ test('prevalidates duplicate and unsafe batch targets', async () => {
   await assert.rejects(() => composeIdmlStories({ source, replacements: [
     { storyId: '../u310', paragraphs: ['a'], paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
   ] }), /Duplicate or unsafe/);
+});
+
+test('round-trips DOCX XML entities through parseDocxBuffer and composeIdmlStories without double-escaping', async () => {
+  const docxBuffer = await buildSyntheticDocxBuffer('complex-article');
+  const article = await parseDocxBuffer(docxBuffer, {
+    articleId: 'article-roundtrip',
+    sourceFileId: 'docx-roundtrip',
+    fileName: 'complex.docx',
+  });
+  const tableSegment = article.segments.find((segment) => segment.role === 'table')!;
+  const tableRows = tableSegment.text.split('\n');
+  const linotypeCell = tableRows[1].split(' | ')[1];
+  const indesignCell = tableRows[2].split(' | ')[1];
+  assert.equal(linotypeCell, 'Linotype & Tipo');
+  assert.equal(indesignCell, 'InDesign & Ofset');
+
+  const idmlSource = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const composed = await composeIdmlStories({
+    source: idmlSource,
+    replacements: [
+      {
+        storyId: 'u310',
+        paragraphs: [linotypeCell],
+        paragraphStyleId: 'ParagraphStyle/Baslik_Ana',
+      },
+      {
+        storyId: 'u320',
+        paragraphs: [indesignCell],
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+      },
+    ],
+  });
+
+  const outZip = await JSZip.loadAsync(composed.buffer);
+  const story310Xml = await outZip.file('Stories/Story_u310.xml')!.async('string');
+  const story320Xml = await outZip.file('Stories/Story_u320.xml')!.async('string');
+
+  assert.ok(story310Xml.includes('<Content>Linotype &amp; Tipo</Content>'));
+  assert.ok(!story310Xml.includes('&amp;amp;'));
+  assert.ok(story320Xml.includes('<Content>InDesign &amp; Ofset</Content>'));
+  assert.ok(!story320Xml.includes('&amp;amp;'));
 });
