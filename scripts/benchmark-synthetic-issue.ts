@@ -43,6 +43,7 @@ import {
 } from '../src/server/issue-composition-qc.ts';
 import { buildIssueProductionOutput } from '../src/server/production-output.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { acquireProjectWriterLease, bindProjectRepository } from '../src/server/writer-authority.ts';
 
 export interface SummaryStats {
   sampleCount: number;
@@ -60,8 +61,8 @@ export type StageSummaryStats = Omit<SummaryStats, 'sampleCount' | 'p95DistinctF
 export interface StageMemoryStats {
   coldRssBytes: number;
   coldHeapUsedBytes: number;
-  peakRssBytes: number;
-  peakHeapUsedBytes: number;
+  maxObservedAfterStageRssBytes: number;
+  maxObservedAfterStageHeapUsedBytes: number;
 }
 
 export interface StageBenchmarkSummary {
@@ -294,29 +295,28 @@ export interface MultiArticleBenchmarkResult {
   warmRuns: number;
   fixtureBuildMs: number;
   stages: Record<MultiArticleStageName, StageBenchmarkSummary>;
-  nestedZipRecompressionSharePct: {
+  hypotheticalNestedZipRecompressionSharePct: {
     coldPct: number;
     warmMedianPct: number;
     warmP95Pct: number;
     samplesPct: number[];
   };
-  peakRssBytes: number;
-  peakHeapUsedBytes: number;
+  maxObservedAfterStageRssBytes: number;
+  maxObservedAfterStageHeapUsedBytes: number;
   thresholds: {
     composePlusQcP95Ms: number;
-    peakRssBytes: number;
-    nestedZipRecompressionSharePct: number;
+    maxObservedAfterStageRssBytes: number;
+    hypotheticalNestedZipRecompressionSharePct: number;
   };
   thresholdStatus: {
     composePlusQcP95Exceeded: boolean;
-    peakRssExceeded: boolean;
-    nestedZipRecompressionShareExceeded: boolean;
+    maxObservedAfterStageRssExceeded: boolean;
     anyThresholdExceeded: boolean;
   };
 }
 export interface MultiArticleOption1PromotionBreach {
   activeStoryCount: number;
-  metric: 'composePlusQcP95Ms' | 'peakRssBytes' | 'nestedZipRecompressionSharePct';
+  metric: 'composePlusQcP95Ms' | 'maxObservedAfterStageRssBytes';
   observed: number;
   threshold: number;
   unit: 'ms' | 'bytes' | 'percent';
@@ -327,13 +327,16 @@ export interface Option1PromotionDecision {
   evaluatedStoryCounts: number[];
   thresholds: {
     composePlusQcP95Ms: number;
-    peakRssBytes: number;
-    peakRssMiB: number;
-    nestedZipRecompressionSharePct: number;
+    maxObservedAfterStageRssBytes: number;
+    maxObservedAfterStageRssMiB: number;
+    hypotheticalNestedZipRecompressionSharePct: number;
   };
   breaches: MultiArticleOption1PromotionBreach[];
-  shouldPromoteOption1: boolean;
-  recommendedOption: 'option_1_validated_archive_session_reuse' | 'keep_current_pipelines';
+  candidateComparisonRequired: boolean;
+  recommendedOption:
+    | 'candidate_comparison_required'
+    | 'no_synthetic_trigger_observed'
+    | 'inconclusive_missing_required_corpus';
 }
 
 export interface MultiArticleBenchmarkOptions {
@@ -352,9 +355,9 @@ export const DEFAULT_MULTI_ARTICLE_STORY_COUNTS = [20, 50, 100] as const;
 
 export const OPTION_1_PROMOTION_THRESHOLDS = {
   composePlusQcP95Ms: TARGET_INGEST_PLUS_COMPOSE_P95_MS,
-  peakRssMiB: 512,
-  peakRssBytes: 512 * 1024 * 1024,
-  nestedZipRecompressionSharePct: 25,
+  maxObservedAfterStageRssMiB: 512,
+  maxObservedAfterStageRssBytes: 512 * 1024 * 1024,
+  hypotheticalNestedZipRecompressionSharePct: 25,
   evaluatedStoryCounts: [50, 100] as readonly number[],
 } as const;
 
@@ -1046,8 +1049,14 @@ export async function benchmarkWorkspaceSnapshot(
   warmRuns = WARM_RUNS
 ): Promise<WorkspaceSnapshotBenchmarkResult> {
   const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-snapshot-bench-'));
+  let writerLease: Awaited<ReturnType<typeof acquireProjectWriterLease>> | undefined;
   try {
-    const repo = new ProjectRepository(tempRoot);
+    const repo = new ProjectRepository(path.join(tempRoot, 'projects-v1'));
+    writerLease = await acquireProjectWriterLease(tempRoot, {
+      createRoot: false,
+      adjustRootPermissions: false,
+    });
+    bindProjectRepository(writerLease, repo);
     await repo.ensureInitialized();
     const project = repo.createProject({
       name: 'Sentetik 1-Sayı Anlık Görüntü Ölçümü',
@@ -1098,7 +1107,11 @@ export async function benchmarkWorkspaceSnapshot(
       meetsGzipReductionTarget: gzipReductionPct >= 90,
     };
   } finally {
-    rmSync(tempRoot, { recursive: true, force: true });
+    try {
+      await writerLease?.release();
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
   }
 }
 
@@ -1143,8 +1156,8 @@ interface MultiArticleIterationSample {
   stageMs: Record<MultiArticleStageName, number>;
   stageMemory: Record<MultiArticleStageName, { rssBytes: number; heapUsedBytes: number }>;
   nestedZipRecompressionSharePct: number;
-  peakRssBytes: number;
-  peakHeapUsedBytes: number;
+  maxObservedAfterStageRssBytes: number;
+  maxObservedAfterStageHeapUsedBytes: number;
 }
 
 function captureMemory(): { rssBytes: number; heapUsedBytes: number } {
@@ -1160,15 +1173,17 @@ async function runMultiArticleIteration(
 ): Promise<MultiArticleIterationSample> {
   const stageMs = {} as Record<MultiArticleStageName, number>;
   const stageMemory = {} as Record<MultiArticleStageName, { rssBytes: number; heapUsedBytes: number }>;
-  let peakRssBytes = 0;
-  let peakHeapUsedBytes = 0;
+  let maxObservedAfterStageRssBytes = 0;
+  let maxObservedAfterStageHeapUsedBytes = 0;
 
   const recordStage = (name: MultiArticleStageName, elapsedMs: number) => {
     const mem = captureMemory();
     stageMs[name] = elapsedMs;
     stageMemory[name] = mem;
-    if (mem.rssBytes > peakRssBytes) peakRssBytes = mem.rssBytes;
-    if (mem.heapUsedBytes > peakHeapUsedBytes) peakHeapUsedBytes = mem.heapUsedBytes;
+    if (mem.rssBytes > maxObservedAfterStageRssBytes) maxObservedAfterStageRssBytes = mem.rssBytes;
+    if (mem.heapUsedBytes > maxObservedAfterStageHeapUsedBytes) {
+      maxObservedAfterStageHeapUsedBytes = mem.heapUsedBytes;
+    }
   };
 
   const projectId = `bench-project-${activeStoryCount}`;
@@ -1362,8 +1377,8 @@ async function runMultiArticleIteration(
     stageMs,
     stageMemory,
     nestedZipRecompressionSharePct,
-    peakRssBytes,
-    peakHeapUsedBytes,
+    maxObservedAfterStageRssBytes,
+    maxObservedAfterStageHeapUsedBytes,
   };
 }
 
@@ -1409,28 +1424,27 @@ export async function benchmarkMultiArticleCorpus(
       memory: {
         coldRssBytes: coldSample.stageMemory[name].rssBytes,
         coldHeapUsedBytes: coldSample.stageMemory[name].heapUsedBytes,
-        peakRssBytes: Math.max(...allSamples.map((s) => s.stageMemory[name].rssBytes)),
-        peakHeapUsedBytes: Math.max(...allSamples.map((s) => s.stageMemory[name].heapUsedBytes)),
+        maxObservedAfterStageRssBytes: Math.max(...allSamples.map((s) => s.stageMemory[name].rssBytes)),
+        maxObservedAfterStageHeapUsedBytes: Math.max(...allSamples.map((s) => s.stageMemory[name].heapUsedBytes)),
       },
     };
   }
 
   const warmShareSamples = warmSamples.map((s) => s.nestedZipRecompressionSharePct);
   const warmShareStats = summarize(warmShareSamples);
-  const peakRssBytes = Math.max(
-    coldSample.peakRssBytes,
-    ...warmSamples.map((s) => s.peakRssBytes)
+  const maxObservedAfterStageRssBytes = Math.max(
+    coldSample.maxObservedAfterStageRssBytes,
+    ...warmSamples.map((s) => s.maxObservedAfterStageRssBytes)
   );
-  const peakHeapUsedBytes = Math.max(
-    coldSample.peakHeapUsedBytes,
-    ...warmSamples.map((s) => s.peakHeapUsedBytes)
+  const maxObservedAfterStageHeapUsedBytes = Math.max(
+    coldSample.maxObservedAfterStageHeapUsedBytes,
+    ...warmSamples.map((s) => s.maxObservedAfterStageHeapUsedBytes)
   );
 
   const composePlusQcP95Exceeded =
     stages.multiArticleComposePlusQc.warm.p95Ms > OPTION_1_PROMOTION_THRESHOLDS.composePlusQcP95Ms;
-  const peakRssExceeded = peakRssBytes > OPTION_1_PROMOTION_THRESHOLDS.peakRssBytes;
-  const nestedZipRecompressionShareExceeded =
-    warmShareStats.medianMs > OPTION_1_PROMOTION_THRESHOLDS.nestedZipRecompressionSharePct;
+  const maxObservedAfterStageRssExceeded =
+    maxObservedAfterStageRssBytes > OPTION_1_PROMOTION_THRESHOLDS.maxObservedAfterStageRssBytes;
 
   return {
     activeStoryCount,
@@ -1443,32 +1457,31 @@ export async function benchmarkMultiArticleCorpus(
     warmRuns,
     fixtureBuildMs,
     stages,
-    nestedZipRecompressionSharePct: {
+    hypotheticalNestedZipRecompressionSharePct: {
       coldPct: coldSample.nestedZipRecompressionSharePct,
       warmMedianPct: warmShareStats.medianMs,
       warmP95Pct: warmShareStats.p95Ms,
       samplesPct: warmShareStats.samplesMs,
     },
-    peakRssBytes,
-    peakHeapUsedBytes,
+    maxObservedAfterStageRssBytes,
+    maxObservedAfterStageHeapUsedBytes,
     thresholds: {
       composePlusQcP95Ms: OPTION_1_PROMOTION_THRESHOLDS.composePlusQcP95Ms,
-      peakRssBytes: OPTION_1_PROMOTION_THRESHOLDS.peakRssBytes,
-      nestedZipRecompressionSharePct: OPTION_1_PROMOTION_THRESHOLDS.nestedZipRecompressionSharePct,
+      maxObservedAfterStageRssBytes: OPTION_1_PROMOTION_THRESHOLDS.maxObservedAfterStageRssBytes,
+      hypotheticalNestedZipRecompressionSharePct:
+        OPTION_1_PROMOTION_THRESHOLDS.hypotheticalNestedZipRecompressionSharePct,
     },
     thresholdStatus: {
       composePlusQcP95Exceeded,
-      peakRssExceeded,
-      nestedZipRecompressionShareExceeded,
-      anyThresholdExceeded:
-        composePlusQcP95Exceeded || peakRssExceeded || nestedZipRecompressionShareExceeded,
+      maxObservedAfterStageRssExceeded,
+      anyThresholdExceeded: composePlusQcP95Exceeded || maxObservedAfterStageRssExceeded,
     },
   };
 }
 
 /**
- * Evaluates empirical trigger thresholds on the 50-story and 100-story synthetic corpora
- * to decide whether to promote Option 1 (`option_1_validated_archive_session_reuse`).
+ * Evaluates provisional synthetic thresholds on the required 50-story and 100-story corpora.
+ * A breach requests a measured candidate comparison; it does not validate Option 1.
  */
 export function evaluateOption1PromotionTriggers(
   results: readonly MultiArticleBenchmarkResult[]
@@ -1489,42 +1502,39 @@ export function evaluateOption1PromotionTriggers(
         unit: 'ms',
       });
     }
-    if (result.peakRssBytes > OPTION_1_PROMOTION_THRESHOLDS.peakRssBytes) {
+    if (result.maxObservedAfterStageRssBytes > OPTION_1_PROMOTION_THRESHOLDS.maxObservedAfterStageRssBytes) {
       breaches.push({
         activeStoryCount: result.activeStoryCount,
-        metric: 'peakRssBytes',
-        observed: result.peakRssBytes,
-        threshold: OPTION_1_PROMOTION_THRESHOLDS.peakRssBytes,
+        metric: 'maxObservedAfterStageRssBytes',
+        observed: result.maxObservedAfterStageRssBytes,
+        threshold: OPTION_1_PROMOTION_THRESHOLDS.maxObservedAfterStageRssBytes,
         unit: 'bytes',
-      });
-    }
-    const sharePct = result.nestedZipRecompressionSharePct.warmMedianPct;
-    if (sharePct > OPTION_1_PROMOTION_THRESHOLDS.nestedZipRecompressionSharePct) {
-      breaches.push({
-        activeStoryCount: result.activeStoryCount,
-        metric: 'nestedZipRecompressionSharePct',
-        observed: sharePct,
-        threshold: OPTION_1_PROMOTION_THRESHOLDS.nestedZipRecompressionSharePct,
-        unit: 'percent',
       });
     }
   }
 
-  const shouldPromoteOption1 = breaches.length > 0;
+  const requiredStoryCounts = OPTION_1_PROMOTION_THRESHOLDS.evaluatedStoryCounts;
+  const hasRequiredCorpus = requiredStoryCounts.every((count) =>
+    evaluated.some((result) => result.activeStoryCount === count)
+  );
+  const candidateComparisonRequired = hasRequiredCorpus && breaches.length > 0;
   return {
     baselineSha: BASELINE_SHA,
     evaluatedStoryCounts: evaluated.map((r) => r.activeStoryCount),
     thresholds: {
       composePlusQcP95Ms: OPTION_1_PROMOTION_THRESHOLDS.composePlusQcP95Ms,
-      peakRssBytes: OPTION_1_PROMOTION_THRESHOLDS.peakRssBytes,
-      peakRssMiB: OPTION_1_PROMOTION_THRESHOLDS.peakRssMiB,
-      nestedZipRecompressionSharePct: OPTION_1_PROMOTION_THRESHOLDS.nestedZipRecompressionSharePct,
+      maxObservedAfterStageRssBytes: OPTION_1_PROMOTION_THRESHOLDS.maxObservedAfterStageRssBytes,
+      maxObservedAfterStageRssMiB: OPTION_1_PROMOTION_THRESHOLDS.maxObservedAfterStageRssMiB,
+      hypotheticalNestedZipRecompressionSharePct:
+        OPTION_1_PROMOTION_THRESHOLDS.hypotheticalNestedZipRecompressionSharePct,
     },
     breaches,
-    shouldPromoteOption1,
-    recommendedOption: shouldPromoteOption1
-      ? 'option_1_validated_archive_session_reuse'
-      : 'keep_current_pipelines',
+    candidateComparisonRequired,
+    recommendedOption: !hasRequiredCorpus
+      ? 'inconclusive_missing_required_corpus'
+      : candidateComparisonRequired
+        ? 'candidate_comparison_required'
+        : 'no_synthetic_trigger_observed',
   };
 }
 

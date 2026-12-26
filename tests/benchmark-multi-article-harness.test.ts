@@ -7,6 +7,7 @@ import {
   OPTION_1_PROMOTION_THRESHOLDS,
   TARGET_INGEST_PLUS_COMPOSE_P95_MS,
   benchmarkMultiArticleCorpus,
+  benchmarkWorkspaceSnapshot,
   buildScaledSyntheticIdml,
   evaluateOption1PromotionTriggers,
   parseCliArgs,
@@ -28,8 +29,8 @@ function makeStageSummary(p95Ms: number): StageBenchmarkSummary {
     memory: {
       coldRssBytes: 100 * 1024 * 1024,
       coldHeapUsedBytes: 30 * 1024 * 1024,
-      peakRssBytes: 120 * 1024 * 1024,
-      peakHeapUsedBytes: 40 * 1024 * 1024,
+      maxObservedAfterStageRssBytes: 120 * 1024 * 1024,
+      maxObservedAfterStageHeapUsedBytes: 40 * 1024 * 1024,
     },
   };
 }
@@ -38,12 +39,12 @@ function makeMockCorpusResult(
   activeStoryCount: number,
   overrides: {
     composePlusQcP95Ms?: number;
-    peakRssBytes?: number;
+    maxObservedAfterStageRssBytes?: number;
     nestedZipShareWarmMedianPct?: number;
   } = {}
 ): MultiArticleBenchmarkResult {
   const composePlusQcP95Ms = overrides.composePlusQcP95Ms ?? 1000;
-  const peakRssBytes = overrides.peakRssBytes ?? 200 * 1024 * 1024;
+  const maxObservedAfterStageRssBytes = overrides.maxObservedAfterStageRssBytes ?? 200 * 1024 * 1024;
   const sharePct = overrides.nestedZipShareWarmMedianPct ?? 10;
 
   const stages: Record<MultiArticleStageName, StageBenchmarkSummary> = {
@@ -61,9 +62,8 @@ function makeMockCorpusResult(
 
   const composePlusQcP95Exceeded =
     composePlusQcP95Ms > OPTION_1_PROMOTION_THRESHOLDS.composePlusQcP95Ms;
-  const peakRssExceeded = peakRssBytes > OPTION_1_PROMOTION_THRESHOLDS.peakRssBytes;
-  const nestedZipRecompressionShareExceeded =
-    sharePct > OPTION_1_PROMOTION_THRESHOLDS.nestedZipRecompressionSharePct;
+  const maxObservedAfterStageRssExceeded =
+    maxObservedAfterStageRssBytes > OPTION_1_PROMOTION_THRESHOLDS.maxObservedAfterStageRssBytes;
 
   return {
     activeStoryCount,
@@ -76,25 +76,24 @@ function makeMockCorpusResult(
     warmRuns: 5,
     fixtureBuildMs: 10,
     stages,
-    nestedZipRecompressionSharePct: {
+    hypotheticalNestedZipRecompressionSharePct: {
       coldPct: sharePct,
       warmMedianPct: sharePct,
       warmP95Pct: sharePct,
       samplesPct: [sharePct],
     },
-    peakRssBytes,
-    peakHeapUsedBytes: 80 * 1024 * 1024,
+    maxObservedAfterStageRssBytes,
+    maxObservedAfterStageHeapUsedBytes: 80 * 1024 * 1024,
     thresholds: {
       composePlusQcP95Ms: OPTION_1_PROMOTION_THRESHOLDS.composePlusQcP95Ms,
-      peakRssBytes: OPTION_1_PROMOTION_THRESHOLDS.peakRssBytes,
-      nestedZipRecompressionSharePct: OPTION_1_PROMOTION_THRESHOLDS.nestedZipRecompressionSharePct,
+      maxObservedAfterStageRssBytes: OPTION_1_PROMOTION_THRESHOLDS.maxObservedAfterStageRssBytes,
+      hypotheticalNestedZipRecompressionSharePct:
+        OPTION_1_PROMOTION_THRESHOLDS.hypotheticalNestedZipRecompressionSharePct,
     },
     thresholdStatus: {
       composePlusQcP95Exceeded,
-      peakRssExceeded,
-      nestedZipRecompressionShareExceeded,
-      anyThresholdExceeded:
-        composePlusQcP95Exceeded || peakRssExceeded || nestedZipRecompressionShareExceeded,
+      maxObservedAfterStageRssExceeded,
+      anyThresholdExceeded: composePlusQcP95Exceeded || maxObservedAfterStageRssExceeded,
     },
   };
 }
@@ -152,30 +151,39 @@ test('benchmarkMultiArticleCorpus runs all multi-article pipeline stages end-to-
     assert.ok(stage.warm.medianMs >= 0, `${stageName} warm.medianMs >= 0`);
     assert.ok(stage.warm.p95Ms >= 0, `${stageName} warm.p95Ms >= 0`);
     assert.ok(stage.memory.coldRssBytes > 0, `${stageName} coldRssBytes > 0`);
-    assert.ok(stage.memory.peakRssBytes >= stage.memory.coldRssBytes);
+    assert.ok(stage.memory.maxObservedAfterStageRssBytes >= stage.memory.coldRssBytes);
     assert.ok(stage.memory.coldHeapUsedBytes > 0, `${stageName} coldHeapUsedBytes > 0`);
-    assert.ok(stage.memory.peakHeapUsedBytes >= stage.memory.coldHeapUsedBytes);
+    assert.ok(stage.memory.maxObservedAfterStageHeapUsedBytes >= stage.memory.coldHeapUsedBytes);
   }
 
-  assert.ok(result.peakRssBytes > 0);
-  assert.ok(result.peakHeapUsedBytes > 0);
-  assert.ok(result.nestedZipRecompressionSharePct.coldPct >= 0);
-  assert.ok(result.nestedZipRecompressionSharePct.warmMedianPct >= 0);
+  assert.ok(result.maxObservedAfterStageRssBytes > 0);
+  assert.ok(result.maxObservedAfterStageHeapUsedBytes > 0);
+  assert.ok(result.hypotheticalNestedZipRecompressionSharePct.coldPct >= 0);
+  assert.ok(result.hypotheticalNestedZipRecompressionSharePct.warmMedianPct >= 0);
 });
 
-test('evaluateOption1PromotionTriggers evaluates only 50-story and 100-story corpora against all three thresholds', () => {
+test('benchmarkWorkspaceSnapshot runs with the current leased-writer repository contract', async () => {
+  const result = await benchmarkWorkspaceSnapshot(1);
+
+  assert.equal(result.idmlCount, 2);
+  assert.equal(result.articleCount, 20);
+  assert.ok(result.rawJsonBytes > 0);
+  assert.ok(result.gzipBytes > 0);
+});
+
+test('evaluateOption1PromotionTriggers requires complete tiers and only requests a candidate comparison', () => {
   assert.equal(BASELINE_SHA, 'c6e644f');
   assert.equal(TARGET_INGEST_PLUS_COMPOSE_P95_MS, 5000);
   assert.deepEqual([...DEFAULT_MULTI_ARTICLE_STORY_COUNTS], [20, 50, 100]);
 
-  // 1. All below threshold (even if 20-story breached, only 50 & 100 trigger Option 1)
+  // 1. All below the provisional latency/RSS triggers; the hypothetical ZIP metric does not validate a design.
   const noTrigger = evaluateOption1PromotionTriggers([
-    makeMockCorpusResult(20, { composePlusQcP95Ms: 9000, peakRssBytes: 700 * 1024 * 1024, nestedZipShareWarmMedianPct: 60 }),
-    makeMockCorpusResult(50, { composePlusQcP95Ms: 5000, peakRssBytes: 512 * 1024 * 1024, nestedZipShareWarmMedianPct: 25 }),
-    makeMockCorpusResult(100, { composePlusQcP95Ms: 4999.99, peakRssBytes: 512 * 1024 * 1024, nestedZipShareWarmMedianPct: 25 }),
+    makeMockCorpusResult(20, { composePlusQcP95Ms: 9000, maxObservedAfterStageRssBytes: 700 * 1024 * 1024, nestedZipShareWarmMedianPct: 60 }),
+    makeMockCorpusResult(50, { composePlusQcP95Ms: 5000, maxObservedAfterStageRssBytes: 512 * 1024 * 1024, nestedZipShareWarmMedianPct: 25 }),
+    makeMockCorpusResult(100, { composePlusQcP95Ms: 4999.99, maxObservedAfterStageRssBytes: 512 * 1024 * 1024, nestedZipShareWarmMedianPct: 25 }),
   ]);
-  assert.equal(noTrigger.shouldPromoteOption1, false);
-  assert.equal(noTrigger.recommendedOption, 'keep_current_pipelines');
+  assert.equal(noTrigger.candidateComparisonRequired, false);
+  assert.equal(noTrigger.recommendedOption, 'no_synthetic_trigger_observed');
   assert.deepEqual(noTrigger.evaluatedStoryCounts, [50, 100]);
   assert.equal(noTrigger.breaches.length, 0);
 
@@ -184,8 +192,8 @@ test('evaluateOption1PromotionTriggers evaluates only 50-story and 100-story cor
     makeMockCorpusResult(50, { composePlusQcP95Ms: 5000.01 }),
     makeMockCorpusResult(100),
   ]);
-  assert.equal(p95Trigger.shouldPromoteOption1, true);
-  assert.equal(p95Trigger.recommendedOption, 'option_1_validated_archive_session_reuse');
+  assert.equal(p95Trigger.candidateComparisonRequired, true);
+  assert.equal(p95Trigger.recommendedOption, 'candidate_comparison_required');
   assert.equal(p95Trigger.breaches.length, 1);
   assert.equal(p95Trigger.breaches[0]!.metric, 'composePlusQcP95Ms');
   assert.equal(p95Trigger.breaches[0]!.activeStoryCount, 50);
@@ -193,22 +201,28 @@ test('evaluateOption1PromotionTriggers evaluates only 50-story and 100-story cor
   // 3. Peak RSS breach on 100-story corpus
   const rssTrigger = evaluateOption1PromotionTriggers([
     makeMockCorpusResult(50),
-    makeMockCorpusResult(100, { peakRssBytes: 512 * 1024 * 1024 + 1 }),
+    makeMockCorpusResult(100, { maxObservedAfterStageRssBytes: 512 * 1024 * 1024 + 1 }),
   ]);
-  assert.equal(rssTrigger.shouldPromoteOption1, true);
+  assert.equal(rssTrigger.candidateComparisonRequired, true);
   assert.equal(rssTrigger.breaches.length, 1);
-  assert.equal(rssTrigger.breaches[0]!.metric, 'peakRssBytes');
+  assert.equal(rssTrigger.breaches[0]!.metric, 'maxObservedAfterStageRssBytes');
   assert.equal(rssTrigger.breaches[0]!.activeStoryCount, 100);
 
-  // 4. Nested-ZIP re-compression share breach on 100-story corpus
+  // 4. A hypothetical nested-ZIP recompression share is reported but is not an observed pipeline trigger.
   const zipTrigger = evaluateOption1PromotionTriggers([
     makeMockCorpusResult(50),
     makeMockCorpusResult(100, { nestedZipShareWarmMedianPct: 25.5 }),
   ]);
-  assert.equal(zipTrigger.shouldPromoteOption1, true);
-  assert.equal(zipTrigger.breaches.length, 1);
-  assert.equal(zipTrigger.breaches[0]!.metric, 'nestedZipRecompressionSharePct');
-  assert.equal(zipTrigger.breaches[0]!.activeStoryCount, 100);
+  assert.equal(zipTrigger.candidateComparisonRequired, false);
+  assert.equal(zipTrigger.breaches.length, 0);
+  assert.equal(zipTrigger.recommendedOption, 'no_synthetic_trigger_observed');
+  const zipOnly = makeMockCorpusResult(100, { nestedZipShareWarmMedianPct: 80 });
+  assert.equal(zipOnly.thresholdStatus.anyThresholdExceeded, false);
+  assert.equal(zipOnly.thresholdStatus.maxObservedAfterStageRssExceeded, false);
+
+  const incomplete = evaluateOption1PromotionTriggers([makeMockCorpusResult(20)]);
+  assert.equal(incomplete.candidateComparisonRequired, false);
+  assert.equal(incomplete.recommendedOption, 'inconclusive_missing_required_corpus');
 });
 
 test('parseCliArgs parses defaults and custom flags and rejects invalid arguments', () => {
