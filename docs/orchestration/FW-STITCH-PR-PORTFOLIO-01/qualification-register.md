@@ -522,3 +522,10 @@ Candidate head `3516eb504873a455c072627abfad6faf2b0ab7e8`, pre-merge current tar
 ### FW-STITCH-R42 #171 exact-head disposition update (2026-12-26T12:04Z)
 
 Independent review of #171 head `aa4541687eb68beda53a907c97548b2c060c9117` against current main `e9d29ec...` confirms the #236 source-download safeguards remain, but the candidate deletes #121 strict-preflight code/tests and replaces rather than reuses #170's shared Host/Origin policy. CI `51943633922` fails one duplicate-key approval test (1,350 tests, one failure, three skipped) because the test does not send the required new token. Keep #171 unaccepted; consider only a narrow token successor on current main with #121 and #170 semantics preserved. The boot token is not a project ACL and does not authenticate another process under the same OS user.
+
+
+### FW-STITCH-R42 #237 and governance closeout (2026-12-26T12:09Z)
+
+#237 post-merge CI `51945056452` succeeded on merge `28ec74081be9644ca8a83d783701ba05d7688c33`; #126 closed as superseded at `2026-12-26T12:08:41Z`. #237 is `INTEGRATED_VERIFIED — CLI_HMAC_KEY_REMAINS_IN_MEMORY`.
+
+Governance documentation commit `a483fc877fd2a9b46ddef2ba7d9ce0bb8189c79d` is pushed to `codex/fw-stitch-r41-governance-01`; draft PR #238 targets main `28ec740...`, exact expected tree `6899833adccf38e4da3ceeb463cb02f79729793`, exactly four changed docs, hosted CI `51945473345` in progress. Independent review passed and `git diff --check`/`trail check` are clear of conflicts. This PR remains a draft pending its CI and review; no integration is implied.

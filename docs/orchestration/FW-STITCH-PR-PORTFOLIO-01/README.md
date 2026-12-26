@@ -211,3 +211,8 @@ Current `main` is `e9d29ec7e9e9b9f43949d31c536942fe05bb9d58`; #121 post-merge CI
 ## Current integration update — FW-STITCH-R42 (2026-12-26T12:04Z)
 
 #237 is merged with exact tree verified; its post-merge CI is still in progress. #171 remains unaccepted after a current-head review found a failing approval test and deletion of #121 preflight files. Current `main` is `28ec74081be9644ca8a83d783701ba05d7688c33`. The latest inventory is 236 total PRs: 122 open, 105 merged, 9 closed, and 25 open drafts. See the [latest portfolio amendment](portfolio-ledger.md).
+
+
+## FW-STITCH-R42 current state — 2026-12-26T12:09Z
+
+`main` is `28ec74081be9644ca8a83d783701ba05d7688c33`. #237 post-merge CI passed and #126 is closed as superseded. The reviewed governance batch is draft PR #238 at `a483fc877fd2a9b46ddef2ba7d9ce0bb8189c79d`; its CI remains in progress. The latest complete inventory is 237 total PRs: 122 open, 105 merged, 10 closed, 26 open drafts, 90 Stitch and 32 other open.

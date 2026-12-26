@@ -280,3 +280,12 @@ A fresh complete all-state inventory returned 236 PRs: 123 open, 104 merged, 9 c
 **#171 current-head review:** Exact open head `aa4541687eb68beda53a907c97548b2c060c9117` remains based on `a6f298bf542cc3ef08a7ab4844d33bbb37fd4a10`. The independent review confirms #236 download route checks are present at this head, but #170's guard implementation is not included as the same shared policy; #171 supplies a comparable Host/Origin guard plus a per-boot API token. The latest hosted CI `51943633922` fails one approval duplicate-key test because the test lacks the new token expected by #171 (1,350 tests, 1 failure, 3 skipped). Its tree removes the merged #121 strict-preflight middleware and tests. Do not accept or integrate this head. If the token remains desired, produce a narrow current-main successor that retains #121 and one shared Host/Origin guard. The token does not authenticate other processes under the same OS user or protect against same-origin script compromise; it is not a project ACL.
 
 A fresh all-state inventory after #237 returned 236 PRs: 122 open, 105 merged, 9 closed, 25 open drafts; open authors were 91 `app/google-labs-stitch` and 31 `Centaurioun`. Current main is `28ec74081be9644ca8a83d783701ba05d7688c33`.
+
+
+## FW-STITCH-R42 closeout update (2026-12-26T12:09Z)
+
+#237 post-merge CI `51945056452` succeeded on `28ec74081be9644ca8a83d783701ba05d7688c33`; its status is now `INTEGRATED_VERIFIED — CLI_HMAC_KEY_REMAINS_IN_MEMORY`. Original #126 was closed at 12:08:41Z as superseded by #237, with the unique CLI contribution integrated and remaining overlapping worker/server changes not selected.
+
+The durable governance batch is committed and pushed at `a483fc877fd2a9b46ddef2ba7d9ce0bb8189c79d` on `codex/fw-stitch-r41-governance-01`. Draft PR [#238](https://github.com/Centaurioun/FolioWeave/pull/238) is based on current main `28ec74081be9644ca8a83d783701ba05d7688c33`, changes exactly the four governance files, and has expected merge tree `6899833adccf38e4da3ceeb463cb02f79729793`. Its hosted CI `51945473345` was in progress at observation. It remains a draft for review.
+
+Current complete inventory: 237 total, 122 open, 105 merged, 10 closed, 26 open drafts; 90 open `app/google-labs-stitch` and 32 open `Centaurioun`. `main` remains `28ec74081be9644ca8a83d783701ba05d7688c33`.
