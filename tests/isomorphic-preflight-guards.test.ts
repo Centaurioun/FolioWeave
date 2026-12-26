@@ -53,6 +53,7 @@ async function makeApiContext(t: test.TestContext) {
   );
   assert.ok(idml.idmlReport && docx.article);
   const app = await createAppServer({ projectRepository: repository, dataRoot: path.join(root, 'runtime') });
+  const localApiToken = typeof app.locals.localApiToken === 'string' ? app.locals.localApiToken : '';
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -60,6 +61,7 @@ async function makeApiContext(t: test.TestContext) {
   t.after(async () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))));
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
+    localApiToken,
     project,
     repository,
     idml,
@@ -67,10 +69,20 @@ async function makeApiContext(t: test.TestContext) {
   };
 }
 
-async function apiJson(baseUrl: string, method: 'POST' | 'PATCH' | 'GET', route: string, body?: unknown) {
+async function apiJson(
+  baseUrl: string,
+  method: 'POST' | 'PATCH' | 'GET',
+  route: string,
+  body?: unknown,
+  localApiToken?: string
+) {
   const response = await fetch(`${baseUrl}${route}`, {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: baseUrl,
+      ...(localApiToken ? { 'X-FolioWeave-Local-Token': localApiToken } : {}),
+    },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   return { response, json: (await response.json()) as Record<string, any> };
@@ -141,7 +153,7 @@ test('packages/issue-planner barrel exports computeLayoutConstraintHash with bro
 });
 
 test('POST and PATCH /api/issue-plans enforce guardPaginationPlanProposal and return canonical LayoutConstraintContract hashes', async (t) => {
-  const { baseUrl, project, idml, article, repository } = await makeApiContext(t);
+  const { baseUrl, localApiToken, project, idml, article, repository } = await makeApiContext(t);
   const story = idml.idmlReport!.stories.find((candidate) => candidate.isActive)!;
   const articleItem = {
     articleId: article.articleId,
@@ -164,7 +176,7 @@ test('POST and PATCH /api/issue-plans enforce guardPaginationPlanProposal and re
     issueNumber: '10',
     targetPageBudget: 2,
     articles: [articleItem],
-  });
+  }, localApiToken);
   assert.equal(created.response.status, 201, JSON.stringify(created.json));
   assert.equal(created.json.paginationGuard.valid, true);
   assert.equal(created.json.paginationGuard.oversetDetected, true);
@@ -181,7 +193,7 @@ test('POST and PATCH /api/issue-plans enforce guardPaginationPlanProposal and re
   const patched = await apiJson(baseUrl, 'PATCH', '/api/issue-plans/plan-guarded-1', {
     expectedVersion: created.json.plan.version,
     targetPageBudget: 12,
-  });
+  }, localApiToken);
   assert.equal(patched.response.status, 200, JSON.stringify(patched.json));
   assert.equal(patched.json.paginationGuard.oversetDetected, false);
   assert.equal(patched.json.paginationGuard.planVersion, 2);
@@ -201,7 +213,7 @@ test('POST and PATCH /api/issue-plans enforce guardPaginationPlanProposal and re
         wordCount: article.lossAccounting.totalWordsExtracted,
       },
     ],
-  });
+  }, localApiToken);
   assert.equal(proseLoss.response.status, 422);
   assert.match(String(proseLoss.json.error), /METIN_KAYBI_ENGELLENDI/);
   assert.equal(repository.getIssuePlan('plan-guarded-1')!.version, 2);
@@ -210,7 +222,7 @@ test('POST and PATCH /api/issue-plans enforce guardPaginationPlanProposal and re
   const stale = await apiJson(baseUrl, 'PATCH', '/api/issue-plans/plan-guarded-1', {
     expectedVersion: 1,
     issueTitle: 'Stale',
-  });
+  }, localApiToken);
   assert.equal(stale.response.status, 409);
   assert.equal(repository.getIssuePlan('plan-guarded-1')!.version, 2);
 });
