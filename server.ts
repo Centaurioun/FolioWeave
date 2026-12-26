@@ -25,10 +25,12 @@ import {
   EditOperation,
   EditOperationSchema,
   IssuePlanArticleItemSchema,
+  IssuePlanTransitionAuditRecord,
   IssueSectionConstraintSchema,
   IssueCompositionRequestSchema,
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
+  ReviewedSectionTransitionSchema,
   resolveIssueCompositionStyleMapping,
   SAFE_ISSUE_PLAN_ID_PATTERN,
   SafeIssuePlanIdSchema,
@@ -100,6 +102,11 @@ import {
 } from './src/server/local-api-token.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
+import {
+  IssuePlanOptimizePreviewError,
+  previewIssuePlanOptimization,
+  type PreviewIssuePlanOptimizationOptions,
+} from './src/server/issue-plan-optimizer-preview.ts';
 import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
 import { composeIdmlStoriesWithSessions } from './packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
@@ -157,6 +164,7 @@ const IssuePlanPatchRequestSchema = z.object({
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
+  reviewedTransition: ReviewedSectionTransitionSchema.optional(),
 }).strict();
 
 const DesignDnaExtractRequestSchema = z.object({
@@ -221,6 +229,8 @@ export interface AppServerOptions {
   nativeDiscoveryEndpointOrigin?: string;
   /** Test seam; never configured by production callers. */
   aiSuggestionProvider?: typeof suggestArticleArchetypeWithGemini;
+  /** Test seam; never configured by production callers. */
+  inspectIdmlForPreview?: PreviewIssuePlanOptimizationOptions['inspectIdml'];
 }
 
 function getDefaultDataRoot(): string {
@@ -1536,6 +1546,41 @@ export async function createAppServer(options: AppServerOptions = {}) {
     return res.json({ plan });
   });
 
+  // 11b. GET /api/issue-plans/:id/transitions (read-only audit history)
+  app.get('/api/issue-plans/:id/transitions', (req, res) => {
+    const plan = repository.getIssuePlan(req.params.id);
+    if (!plan) {
+      return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
+    }
+    return res.json({ transitions: repository.listIssuePlanTransitions(plan.planId) });
+  });
+
+  // 11c. POST /api/projects/:id/issue-plans/optimize-preview (read-only dry-run schedule & budget optimization)
+  app.post('/api/projects/:id/issue-plans/optimize-preview', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const result = await previewIssuePlanOptimization(
+        repository,
+        req.params.id,
+        req.body,
+        options.inspectIdmlForPreview ? { inspectIdml: options.inspectIdmlForPreview } : undefined
+      );
+      return res.json(result);
+    } catch (error) {
+      if (error instanceof IssuePlanOptimizePreviewError) {
+        return res.status(error.status).json({
+          error: error.code,
+          message: error.message,
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        });
+      }
+      return res.status(422).json({
+        error: 'OPTIMIZE_PREVIEW_FAILED',
+        message: (error as Error).message || 'Optimizasyon önizlemesi hesaplanamadı.',
+      });
+    }
+  });
+
   // 12. PATCH /api/issue-plans/:id
   app.patch('/api/issue-plans/:id', (req, res) => {
     try {
@@ -1554,7 +1599,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       }
 
       const context = repository.getValidationContextForProject(existing.projectId);
-      const { plan, warnings } = applyIssuePlanUpdate(
+      const { plan, warnings, reviewedTransition } = applyIssuePlanUpdate(
         existing,
         payload.expectedVersion,
         {
@@ -1565,12 +1610,31 @@ export async function createAppServer(options: AppServerOptions = {}) {
           articles: payload.articles,
           sectionConstraints: payload.sectionConstraints,
           compositionProfileRef: payload.compositionProfileRef,
+          reviewedTransition: payload.reviewedTransition,
         },
         context
       );
 
-      repository.saveIssuePlan(plan);
-      return res.json({ plan, warnings });
+      const transitionRecord: IssuePlanTransitionAuditRecord | undefined = reviewedTransition
+        ? {
+            transitionId: `transition-${crypto.randomUUID()}`,
+            planId: plan.planId,
+            projectId: plan.projectId,
+            priorVersion: existing.version,
+            nextVersion: plan.version,
+            transitionType: reviewedTransition.transitionType,
+            affectedSectionIds: reviewedTransition.affectedSectionIds,
+            reason: reviewedTransition.reason,
+            recordedAt: plan.updatedAt,
+          }
+        : undefined;
+
+      repository.saveIssuePlan(plan, transitionRecord);
+      return res.json({
+        plan,
+        warnings,
+        ...(transitionRecord ? { transitionRecord } : {}),
+      });
     } catch (err) {
       const msg = (err as Error).message;
       const status = msg.includes('SURUM_CAKISMASI') ? 409 : 422;

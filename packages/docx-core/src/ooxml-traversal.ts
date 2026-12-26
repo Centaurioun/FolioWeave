@@ -1,5 +1,4 @@
-import { XMLParser } from 'fast-xml-parser';
-import { decodeXmlEntities } from './xml-entities.ts';
+import { parseSafeDocxXml } from './safe-xml-parser.ts';
 
 export interface OrderedXmlNode {
   [tagName: string]: OrderedXmlNode[] | Record<string, string> | string | undefined;
@@ -22,15 +21,6 @@ export const HYPERLINK_RELATIONSHIP_TYPE =
 export const IMAGE_RELATIONSHIP_TYPE =
   'http://schemas.openxmlformats.org/officeDocument/2006/relationships/image';
 
-export const ORDERED_XML_PARSER = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  preserveOrder: true,
-  processEntities: false,
-  trimValues: false,
-  parseTagValue: false,
-});
-
 export function getTagName(node: OrderedXmlNode): string | null {
   for (const key of Object.keys(node)) {
     if (key !== ':@' && key !== '#text') return key;
@@ -49,11 +39,11 @@ export function getAttr(node: OrderedXmlNode, attrName: string): string | null {
   const attrs = node[':@'];
   if (!attrs) return null;
   if (attrs[`@_${attrName}`] !== undefined) {
-    return decodeXmlEntities(String(attrs[`@_${attrName}`]));
+    return String(attrs[`@_${attrName}`]);
   }
   for (const [k, v] of Object.entries(attrs)) {
     if (k.endsWith(`:${attrName}`) || k === `@_${attrName}`) {
-      return decodeXmlEntities(String(v));
+      return String(v);
     }
   }
   return null;
@@ -72,7 +62,7 @@ export function extractDirectText(nodes: OrderedXmlNode[]): string {
   let out = '';
   for (const n of nodes) {
     if ('#text' in n && n['#text'] !== undefined) {
-      out += decodeXmlEntities(String(n['#text']));
+      out += String(n['#text']);
     }
   }
   return out;
@@ -129,7 +119,7 @@ export function parseRelationships(entries: ArchiveEntries, partPath: string): R
   const relPath = `${partPath.slice(0, slash)}/_rels/${partPath.slice(slash + 1)}.rels`;
   const entry = entries.get(relPath);
   if (!entry) return new Map();
-  const tree = ORDERED_XML_PARSER.parse(entry.buffer.toString('utf8')) as OrderedXmlNode[];
+  const tree = parseSafeDocxXml<OrderedXmlNode[]>(entry.buffer.toString('utf8'), relPath);
   const output: RelationshipMap = new Map();
   for (const root of tree) {
     for (const relationship of getChildren(root)) {
@@ -296,7 +286,7 @@ export function extractRawNotes(
   const entry = entries.get(partPath);
   if (!entry) return [];
   const rels = parseRelationships(entries, partPath);
-  const tree = ORDERED_XML_PARSER.parse(entry.buffer.toString('utf8')) as OrderedXmlNode[];
+  const tree = parseSafeDocxXml<OrderedXmlNode[]>(entry.buffer.toString('utf8'), partPath);
   const output: RawNoteEntry[] = [];
   for (const root of tree) {
     for (const note of getChildren(root)) {
@@ -383,7 +373,7 @@ export function traverseTableNode<TParagraph>(
 
       for (const item of getChildren(cell)) {
         if ('#text' in item) {
-          const directText = decodeXmlEntities(String(item['#text'] ?? ''));
+          const directText = String(item['#text'] ?? '');
           if (directText.trim()) {
             const construct = 'table-cell-child-unsupported:#text';
             localUnsupported.push(construct);
