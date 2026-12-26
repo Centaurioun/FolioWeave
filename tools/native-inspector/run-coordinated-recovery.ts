@@ -71,11 +71,11 @@ export async function runCoordinatedRecovery(args: string[]): Promise<unknown> {
   if (!key) throw new Error('Existing approval key is required.');
   const preIntent = args[8] === '--confirm-pre-intent-retirement' || args[8] === '--complete-pre-intent-recovery';
   const fetchBinding = async (): Promise<RecoveryBinding> => bindingSchema.parse(
-    await postCoordinatorRequest(origin!, 'recovery-binding', cookie, { runId: runId!, reservationId: reservationId! }),
+    await postCoordinatorRequest(origin!, 'recovery-binding', cookie, { runId: runId!, reservationId: reservationId! }, dataRoot),
   );
   // The authenticated route fences dispatch before returning a pre-intent binding.
   const preBinding = preIntent ? preIntentSchema.parse(await postCoordinatorRequest(
-    origin!, 'pre-intent-recovery', cookie, { runId: runId!, reservationId: reservationId! },
+    origin!, 'pre-intent-recovery', cookie, { runId: runId!, reservationId: reservationId! }, dataRoot,
   )) : undefined;
   const binding = preBinding ?? await fetchBinding();
   const receipts = createCoordinatedRecoveryReceipts({ directory: path.join(root, 'recovery-receipts'), key: Buffer.from(key, 'utf8') });
