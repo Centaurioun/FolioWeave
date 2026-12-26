@@ -4,6 +4,8 @@ import {
   IssuePlanArticleItem,
   LayoutArchetype,
   PageRangeEstimate,
+  ReviewedSectionTransition,
+  ReviewedSectionTransitionSchema,
   SCHEMA_VERSION,
   StructuredArticle,
   VersionedIssuePlan,
@@ -330,23 +332,82 @@ function sectionMembers(plan: VersionedIssuePlan, sectionId: string): string[] {
 
 function validateSectionConstraintTransition(
   existing: VersionedIssuePlan,
-  updated: VersionedIssuePlan
-): void {
+  updated: VersionedIssuePlan,
+  reviewedTransition?: ReviewedSectionTransition
+): ReviewedSectionTransition | undefined {
   const nextById = new Map((updated.sectionConstraints ?? []).map((section) => [section.sectionId, section]));
+  const removedPersistedSectionIds: string[] = [];
+  const membershipChangedPersistedSectionIds: string[] = [];
+  const lockedViolations: string[] = [];
+
   for (const previous of existing.sectionConstraints ?? []) {
     const next = nextById.get(previous.sectionId);
     if (!next) {
-      throw new Error(`SECTION_IDENTITY_REMOVAL_REQUIRES_REVIEW:${previous.sectionId}`);
+      removedPersistedSectionIds.push(previous.sectionId);
+      if (previous.locked) {
+        lockedViolations.push(previous.sectionId);
+      }
+      continue;
     }
     const beforeMembers = sectionMembers(existing, previous.sectionId);
     const afterMembers = sectionMembers(updated, previous.sectionId);
-    if (beforeMembers.length !== afterMembers.length || beforeMembers.some((id, index) => id !== afterMembers[index])) {
-      throw new Error(`SECTION_MEMBERSHIP_TRANSITION_REQUIRES_REVIEW:${previous.sectionId}`);
+    const membershipChanged =
+      beforeMembers.length !== afterMembers.length ||
+      beforeMembers.some((id, index) => id !== afterMembers[index]);
+    if (membershipChanged) {
+      membershipChangedPersistedSectionIds.push(previous.sectionId);
+      if (previous.locked || next.locked) {
+        lockedViolations.push(previous.sectionId);
+      }
     }
     if (previous.locked && next.locked && !sameConstraintExceptLabel(previous, next)) {
       throw new Error(`LOCKED_SECTION_MUST_BE_UNLOCKED_BEFORE_EDIT:${previous.sectionId}`);
     }
   }
+
+  const allAffectedSectionIds = new Set([
+    ...removedPersistedSectionIds,
+    ...membershipChangedPersistedSectionIds,
+  ]);
+
+  if (allAffectedSectionIds.size === 0) {
+    if (reviewedTransition !== undefined) {
+      throw new Error('REVIEWED_TRANSITION_NO_PERSISTED_CHANGE');
+    }
+    return undefined;
+  }
+
+  if (!reviewedTransition) {
+    if (removedPersistedSectionIds.length > 0) {
+      throw new Error(`SECTION_IDENTITY_REMOVAL_REQUIRES_REVIEW:${removedPersistedSectionIds[0]}`);
+    }
+    throw new Error(`SECTION_MEMBERSHIP_TRANSITION_REQUIRES_REVIEW:${membershipChangedPersistedSectionIds[0]}`);
+  }
+
+  if (lockedViolations.length > 0) {
+    throw new Error(`LOCKED_SECTION_MUST_BE_UNLOCKED_BEFORE_EDIT:${lockedViolations[0]}`);
+  }
+
+  const parsedTransition = ReviewedSectionTransitionSchema.parse(reviewedTransition);
+  const expectedType: ReviewedSectionTransition['transitionType'] =
+    removedPersistedSectionIds.length > 0 ? 'remove-section' : 'reassign-membership';
+  if (parsedTransition.transitionType !== expectedType) {
+    throw new Error(`REVIEWED_TRANSITION_TYPE_MISMATCH:expected=${expectedType}`);
+  }
+
+  const declaredIds = new Set(parsedTransition.affectedSectionIds);
+  const exactMatch =
+    declaredIds.size === allAffectedSectionIds.size &&
+    [...allAffectedSectionIds].every((id) => declaredIds.has(id));
+  if (!exactMatch) {
+    const expectedList = [...allAffectedSectionIds].sort().join(',');
+    throw new Error(`REVIEWED_TRANSITION_AFFECTED_SECTIONS_MISMATCH:expected=${expectedList}`);
+  }
+
+  return {
+    ...parsedTransition,
+    affectedSectionIds: [...declaredIds].sort(),
+  };
 }
 
 function sameConstraintExceptLabel(a: IssueSectionConstraint, b: IssueSectionConstraint): boolean {
@@ -375,9 +436,10 @@ export function applyIssuePlanUpdate(
     articles?: IssuePlanArticleItem[];
     sectionConstraints?: IssueSectionConstraint[];
     compositionProfileRef?: VersionedIssuePlan['compositionProfileRef'] | null;
+    reviewedTransition?: ReviewedSectionTransition;
   },
   context: IssuePlanValidationContext
-): { plan: VersionedIssuePlan; warnings: string[] } {
+): { plan: VersionedIssuePlan; warnings: string[]; reviewedTransition?: ReviewedSectionTransition } {
   if (existing.version !== expectedVersion) {
     throw new Error(
       `SURUM_CAKISMASI (VERSION_CONFLICT): Plan sürümü değişmiş (beklenen: v${expectedVersion}, mevcut: v${existing.version}). Üzerine yazma engellendi.`
@@ -412,7 +474,7 @@ export function applyIssuePlanUpdate(
     nativeLayoutVerified: false,
   };
 
-  validateSectionConstraintTransition(existing, candidate);
+  const validatedTransition = validateSectionConstraintTransition(existing, candidate, patch.reviewedTransition);
   const sectionChanged = hasMaterialSectionChange(existing, candidate);
   if (sectionChanged && patch.status === 'approved') {
     throw new Error('APPROVAL_CANNOT_SURVIVE_CONSTRAINT_CHANGE');
@@ -423,7 +485,11 @@ export function applyIssuePlanUpdate(
     : candidate;
 
   const { warnings } = validateIssuePlanProposal(updated, context);
-  return { plan: updated, warnings };
+  return {
+    plan: updated,
+    warnings,
+    ...(validatedTransition ? { reviewedTransition: validatedTransition } : {}),
+  };
 }
 
 export {
