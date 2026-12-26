@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { RestorePostPublishSyncError, acquireLocalDataLease, createLocalBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
+import { verifyProjectStore } from '../src/server/backup-verifier.ts';
 import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
 
 async function tempRoot(prefix: string) {
@@ -183,6 +185,264 @@ test('restore rejects a backup with no completion manifest and manifest path tra
   manifest.files[0]!.path = '../../outside.txt';
   await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
   await assert.rejects(restoreLocalBackup(traversed, path.join(root, 'traversal-restore')), /unsafe path/i);
+});
+
+test('verifyProjectStore enforces strict parity with ProjectRepository for corruption, hash mismatch, foreign references, and orphan blobs', async (t) => {
+  const root = await tempRoot('folioweave-verifier-parity-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  const projectA = repository.createProject({ name: 'Project A', publicationTitle: 'Journal A' });
+  const projectB = repository.createProject({ name: 'Project B', publicationTitle: 'Journal B' });
+  const docxA = await buildSyntheticDocxBuffer('simple-article');
+  const docxB = await buildSyntheticDocxBuffer('complex-article');
+  const fileA = await repository.ingestBuffer(projectA.projectId, 'a.docx', docxA, false);
+  const fileB = await repository.ingestBuffer(projectB.projectId, 'b.docx', docxB, false);
+  const planA = repository.getWorkspaceSnapshot(projectA.projectId)!.issuePlans[0]!;
+  repository.saveIssuePlan({
+    ...planA,
+    version: planA.version + 1,
+    articles: [{
+      articleId: fileA.article!.articleId,
+      position: 1,
+      sectionId: 'section-parity',
+      sectionLabel: 'Parity Section',
+      archetypeCandidates: ['unassigned'],
+      estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' as const },
+      bindingStatus: 'unassigned' as const,
+      locked: false,
+      reviewRequired: true,
+    }],
+    sectionConstraints: [{ sectionId: 'section-parity', sectionLabel: 'Parity Section', locked: false, orderIndex: 0 }],
+  });
+
+  // Valid store passes standalone streaming verification.
+  const verified = await verifyProjectStore(sourceRoot);
+  assert.ok(verified.projectIds.has(projectA.projectId));
+  assert.ok(verified.projectIds.has(projectB.projectId));
+
+  const cloneStore = async (name: string): Promise<string> => {
+    const dest = path.join(root, name);
+    await cp(sourceRoot, dest, { recursive: true });
+    await chmod(dest, 0o700);
+    await chmod(path.join(dest, 'source-bytes'), 0o700);
+    await chmod(path.join(dest, 'workspace-v1.json'), 0o600);
+    for (const entry of await readdir(path.join(dest, 'source-bytes'))) {
+      await chmod(path.join(dest, 'source-bytes', entry), 0o600);
+    }
+    return dest;
+  };
+
+  // 1. Corrupted manifest (invalid schemaVersion)
+  const corruptManifestDir = await cloneStore('corrupt-manifest');
+  const manifestRaw = JSON.parse(await readFile(path.join(corruptManifestDir, 'workspace-v1.json'), 'utf8')) as Record<string, unknown>;
+  await writeFile(path.join(corruptManifestDir, 'workspace-v1.json'), JSON.stringify({ ...manifestRaw, schemaVersion: 2 }), { mode: 0o600 });
+  await assert.rejects(new ProjectRepository(corruptManifestDir).ensureInitialized(), /Invalid project workspace manifest/i);
+  await assert.rejects(verifyProjectStore(corruptManifestDir), /Invalid project workspace manifest/i);
+
+  // 2. Mismatched source blob SHA-256 hash (same byte length)
+  const hashMismatchDir = await cloneStore('hash-mismatch');
+  const blobPath = path.join(hashMismatchDir, 'source-bytes', `${fileA.file.fileId}.blob`);
+  await writeFile(blobPath, Buffer.alloc(fileA.file.sizeBytes, 0x41), { mode: 0o600 });
+  await assert.rejects(new ProjectRepository(hashMismatchDir).ensureInitialized(), /integrity check failed/i);
+  await assert.rejects(verifyProjectStore(hashMismatchDir), /integrity check failed/i);
+
+  // 3. Foreign project reference on uploaded file
+  const foreignFileDir = await cloneStore('foreign-file');
+  const foreignFileManifest = JSON.parse(await readFile(path.join(foreignFileDir, 'workspace-v1.json'), 'utf8')) as {
+    files: Array<{ fileId: string; projectId: string }>;
+  };
+  const targetFile = foreignFileManifest.files.find((f) => f.fileId === fileA.file.fileId)!;
+  targetFile.projectId = 'project-does-not-exist';
+  await writeFile(path.join(foreignFileDir, 'workspace-v1.json'), JSON.stringify(foreignFileManifest), { mode: 0o600 });
+  await assert.rejects(new ProjectRepository(foreignFileDir).ensureInitialized(), /project reference is invalid/i);
+  await assert.rejects(verifyProjectStore(foreignFileDir), /project reference is invalid/i);
+
+  // 4. Foreign article reference in issue plan
+  const foreignArticleDir = await cloneStore('foreign-article');
+  const foreignArticleManifest = JSON.parse(await readFile(path.join(foreignArticleDir, 'workspace-v1.json'), 'utf8')) as {
+    issuePlans: Array<[string, { planId: string; articles: Array<{ articleId: string; targetIssueFileId?: string }> }]>;
+  };
+  const targetPlan = foreignArticleManifest.issuePlans.find(([id]) => id === planA.planId)![1];
+  targetPlan.articles[0]!.articleId = fileB.article!.articleId;
+  await writeFile(path.join(foreignArticleDir, 'workspace-v1.json'), JSON.stringify(foreignArticleManifest), { mode: 0o600 });
+  await assert.rejects(new ProjectRepository(foreignArticleDir).ensureInitialized(), /foreign or missing article/i);
+  await assert.rejects(verifyProjectStore(foreignArticleDir), /foreign or missing article/i);
+
+  // 5. Foreign targetIssueFileId in issue plan
+  const foreignTargetDir = await cloneStore('foreign-target');
+  const foreignTargetManifest = JSON.parse(await readFile(path.join(foreignTargetDir, 'workspace-v1.json'), 'utf8')) as {
+    issuePlans: Array<[string, { planId: string; articles: Array<{ articleId: string; targetIssueFileId?: string }> }]>;
+  };
+  const targetPlan2 = foreignTargetManifest.issuePlans.find(([id]) => id === planA.planId)![1];
+  targetPlan2.articles[0]!.targetIssueFileId = fileB.file.fileId;
+  await writeFile(path.join(foreignTargetDir, 'workspace-v1.json'), JSON.stringify(foreignTargetManifest), { mode: 0o600 });
+  await assert.rejects(new ProjectRepository(foreignTargetDir).ensureInitialized(), /foreign layout target/i);
+  await assert.rejects(verifyProjectStore(foreignTargetDir), /foreign layout target/i);
+
+  // 6. Orphan source blob in source-bytes/
+  const orphanBlobDir = await cloneStore('orphan-blob');
+  await writeFile(path.join(orphanBlobDir, 'source-bytes', 'file-deadbeef.blob'), Buffer.from('orphan'), { mode: 0o600 });
+  await assert.rejects(verifyProjectStore(orphanBlobDir), /untracked source bytes/i);
+});
+
+test('createLocalBackup hashes source blobs during transfer and verification and fails closed on same-size post-transfer mutation', async (t) => {
+  const root = await tempRoot('folioweave-backup-verify-hash-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const backupPath = path.join(root, 'backup');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Verify Hash', publicationTitle: 'Journal' });
+  const input = await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+
+  const hashEvents: Array<{ path: string; phase: string }> = [];
+  const result = await createLocalBackup(sourceRoot, backupPath, {
+    onFileHashed: (event) => hashEvents.push(event),
+  });
+
+  const targetRelPath = `source-bytes/${input.file.fileId}.blob`;
+  const transferBlobs = hashEvents.filter((e) => e.phase === 'transfer' && e.path.endsWith('.blob'));
+  const verifyBlobs = hashEvents.filter((e) => e.phase === 'verify' && e.path.endsWith('.blob'));
+  assert.ok(transferBlobs.length >= 1);
+  assert.deepEqual(verifyBlobs.map((e) => e.path).sort(), transferBlobs.map((e) => e.path).sort());
+  assert.equal(hashEvents.some((e) => e.phase === 'delta-rehash'), false);
+  assert.ok(verifyBlobs.some((e) => e.path === targetRelPath));
+
+  // Verify manifest digests match exact persisted bytes on disk.
+  const manifest = JSON.parse(await readFile(result.manifestPath, 'utf8')) as { files: Array<{ path: string; sizeBytes: number; sha256: string }> };
+  for (const entry of manifest.files) {
+    const persisted = await readFile(path.join(backupPath, ...entry.path.split('/')));
+    assert.equal(persisted.length, entry.sizeBytes);
+    assert.equal(crypto.createHash('sha256').update(persisted).digest('hex'), entry.sha256);
+  }
+
+  // Same-size post-transfer mutation must fail closed before publishing the backup manifest.
+  const tamperedBackupPath = path.join(root, 'backup-tampered');
+  let mutated = false;
+  await assert.rejects(
+    createLocalBackup(sourceRoot, tamperedBackupPath, {
+      onFileHashed: (event) => {
+        if (event.phase === 'transfer' && event.path === targetRelPath && !mutated) {
+          const copiedPath = path.join(tamperedBackupPath, ...event.path.split('/'));
+          const original = readFileSync(copiedPath);
+          const tampered = Buffer.from(original);
+          tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+          assert.equal(tampered.length, original.length);
+          writeFileSync(copiedPath, tampered, { mode: 0o600 });
+          mutated = true;
+        }
+      },
+    }),
+    /Persisted source integrity check failed/i,
+  );
+  assert.equal(mutated, true);
+  await assert.rejects(lstat(path.join(tamperedBackupPath, 'backup-manifest-v1.json')), { code: 'ENOENT' });
+});
+
+test('createLocalBackup fails closed on post-verification same-size mutation, inode replacement, and symlink replacement before manifest publication', async (t) => {
+  const root = await tempRoot('folioweave-backup-post-verify-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Post Verify', publicationTitle: 'Journal' });
+  const input = await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  const blobRelPath = `source-bytes/${input.file.fileId}.blob`;
+
+  // 1. Same-size mutation on phase: 'verify' for source blob
+  {
+    const backupPath = path.join(root, 'backup-verify-blob');
+    let mutated = false;
+    await assert.rejects(
+      createLocalBackup(sourceRoot, backupPath, {
+        onFileHashed: (event) => {
+          if (event.phase === 'verify' && event.path === blobRelPath && !mutated) {
+            const copiedPath = path.join(backupPath, ...event.path.split('/'));
+            const original = readFileSync(copiedPath);
+            const tampered = Buffer.from(original);
+            tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+            assert.equal(tampered.length, original.length);
+            writeFileSync(copiedPath, tampered, { mode: 0o600 });
+            mutated = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(mutated, true);
+    await assert.rejects(lstat(path.join(backupPath, 'backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
+
+  // 2. Same-size mutation on phase: 'verify' for workspace-v1.json
+  {
+    const backupPath = path.join(root, 'backup-verify-workspace');
+    let mutated = false;
+    await assert.rejects(
+      createLocalBackup(sourceRoot, backupPath, {
+        onFileHashed: (event) => {
+          if (event.phase === 'verify' && event.path === 'workspace-v1.json' && !mutated) {
+            const copiedPath = path.join(backupPath, event.path);
+            const original = readFileSync(copiedPath, 'utf8');
+            assert.ok(original.includes('"Post Verify"'));
+            const tampered = original.replace('"Post Verify"', '"Post Verifx"');
+            assert.equal(Buffer.byteLength(tampered), Buffer.byteLength(original));
+            writeFileSync(copiedPath, tampered, { mode: 0o600 });
+            mutated = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(mutated, true);
+    await assert.rejects(lstat(path.join(backupPath, 'backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
+
+  // 3. Atomic inode replacement with identical bytes on phase: 'verify'
+  {
+    const backupPath = path.join(root, 'backup-verify-inode');
+    let replaced = false;
+    await assert.rejects(
+      createLocalBackup(sourceRoot, backupPath, {
+        onFileHashed: (event) => {
+          if (event.phase === 'verify' && event.path === blobRelPath && !replaced) {
+            const copiedPath = path.join(backupPath, ...event.path.split('/'));
+            const replacement = path.join(root, 'local-inode.tmp');
+            writeFileSync(replacement, readFileSync(copiedPath), { mode: 0o600 });
+            renameSync(replacement, copiedPath);
+            replaced = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(replaced, true);
+    await assert.rejects(lstat(path.join(backupPath, 'backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
+
+  // 4. Symlink replacement on phase: 'verify'
+  {
+    const backupPath = path.join(root, 'backup-verify-symlink');
+    const outside = path.join(root, 'local-outside.blob');
+    let replaced = false;
+    await assert.rejects(
+      createLocalBackup(sourceRoot, backupPath, {
+        onFileHashed: (event) => {
+          if (event.phase === 'verify' && event.path === blobRelPath && !replaced) {
+            const copiedPath = path.join(backupPath, ...event.path.split('/'));
+            writeFileSync(outside, readFileSync(copiedPath), { mode: 0o600 });
+            unlinkSync(copiedPath);
+            symlinkSync(outside, copiedPath);
+            replaced = true;
+          }
+        },
+      }),
+      /unsafe|symlink|final pre-publication integrity check failed/i,
+    );
+    assert.equal(replaced, true);
+    await assert.rejects(lstat(path.join(backupPath, 'backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
 });
 
 test('legacy restore cleans up completely on injected rename failure and retries cleanly', async (t) => {
