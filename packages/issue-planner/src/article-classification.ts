@@ -485,6 +485,8 @@ export function classifyArticleStructure(
 
     if (segment.footnoteId !== null && segment.footnoteId !== undefined) {
       semanticRole = 'footnote';
+    } else if (segment.endnoteId !== null && segment.endnoteId !== undefined) {
+      semanticRole = 'endnote';
     } else if (segment.tableMetadata !== null && segment.tableMetadata !== undefined) {
       semanticRole = 'table';
     } else if (segment.role === 'unsupported') {

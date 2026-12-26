@@ -206,6 +206,7 @@ export const ArticleRoleSchema = z.enum([
   'caption',
   'table',
   'footnote',
+  'endnote',
   'reference',
   'unsupported',
 ]);
