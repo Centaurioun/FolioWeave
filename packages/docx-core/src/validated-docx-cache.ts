@@ -1,4 +1,4 @@
-import { XMLParser } from 'fast-xml-parser';
+import { parseSafeDocxXml } from './safe-xml-parser.ts';
 import {
   assertXmlSafeNoEntities,
   BoundedLruByteCache,
@@ -23,15 +23,6 @@ export interface ValidatedDocxArchiveSnapshot {
   readonly totalUncompressedBytes: number;
   readonly estimatedBytes: number;
 }
-
-const docxOrderedParser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  preserveOrder: true,
-  processEntities: false,
-  trimValues: false,
-  parseTagValue: false,
-});
 
 export const DEFAULT_DOCX_CACHE_MAX_BYTES = 48 * 1024 * 1024; // 48 MB
 export const DEFAULT_DOCX_CACHE_MAX_ENTRIES = 256;
@@ -108,7 +99,9 @@ export async function getOrLoadValidatedDocx(
   }
 
   const docXml = entries.get('word/document.xml')!.buffer.toString('utf8');
-  const documentAst = deepFreeze(docxOrderedParser.parse(docXml) as DocxOrderedXmlNode[]);
+  const documentAst = deepFreeze(
+    parseSafeDocxXml<DocxOrderedXmlNode[]>(docXml, 'word/document.xml', { preserveOrder: true })
+  );
 
   // Store isolated entry copies internally and return fresh Buffer copies on every read so
   // mutating any returned entry.buffer or casting entries to Map cannot poison the cache.
