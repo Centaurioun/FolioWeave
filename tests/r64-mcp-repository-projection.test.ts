@@ -172,24 +172,28 @@ test('write paths enforce shared metadata bounds on createProject and HTTP proje
     try {
       const port = (server.address() as AddressInfo).port;
       const base = `http://127.0.0.1:${port}`;
+      const jsonHeaders = {
+        'content-type': 'application/json',
+        'X-FolioWeave-Local-Token': String(app.locals.localApiToken),
+      };
 
       const badNameRes = await fetch(`${base}/api/projects`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ name: 'x'.repeat(PROJECT_NAME_MAX_LENGTH + 1), publicationTitle: 'Valid' }),
       });
       assert.equal(badNameRes.status, 400);
 
       const badPubRes = await fetch(`${base}/api/projects`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ name: 'Valid', publicationTitle: 'y'.repeat(PUBLICATION_TITLE_MAX_LENGTH + 1) }),
       });
       assert.equal(badPubRes.status, 400);
 
       const okProjectRes = await fetch(`${base}/api/projects`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({
           name: 'n'.repeat(PROJECT_NAME_MAX_LENGTH),
           publicationTitle: 'p'.repeat(PUBLICATION_TITLE_MAX_LENGTH),
@@ -201,21 +205,21 @@ test('write paths enforce shared metadata bounds on createProject and HTTP proje
 
       const badPlanTitleRes = await fetch(`${base}/api/issue-plans`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ projectId, issueTitle: 't'.repeat(ISSUE_TITLE_MAX_LENGTH + 1), issueNumber: '2' }),
       });
       assert.equal(badPlanTitleRes.status, 400);
 
       const badPlanNumRes = await fetch(`${base}/api/issue-plans`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ projectId, issueTitle: 'Valid Issue', issueNumber: '1'.repeat(ISSUE_NUMBER_MAX_LENGTH + 1) }),
       });
       assert.equal(badPlanNumRes.status, 400);
 
       const okPlanRes = await fetch(`${base}/api/issue-plans`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({
           projectId,
           issueTitle: 't'.repeat(ISSUE_TITLE_MAX_LENGTH),
@@ -227,14 +231,14 @@ test('write paths enforce shared metadata bounds on createProject and HTTP proje
 
       const badPatchTitleRes = await fetch(`${base}/api/issue-plans/${planBody.plan.planId}`, {
         method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ expectedVersion: planBody.plan.version, issueTitle: 'u'.repeat(ISSUE_TITLE_MAX_LENGTH + 1) }),
       });
       assert.equal(badPatchTitleRes.status, 400);
 
       const badPatchNumRes = await fetch(`${base}/api/issue-plans/${planBody.plan.planId}`, {
         method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ expectedVersion: planBody.plan.version, issueNumber: '8'.repeat(ISSUE_NUMBER_MAX_LENGTH + 1) }),
       });
       assert.equal(badPatchNumRes.status, 400);
