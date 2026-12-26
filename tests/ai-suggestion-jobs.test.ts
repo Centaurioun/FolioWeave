@@ -19,14 +19,14 @@ import {
   buildSyntheticDocxBuffer,
   getSampleArchetypes,
 } from '../packages/fixtures/src/index.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { AISuggestionJobManager } from '../src/server/ai-suggestion-jobs.ts';
 import { createAppServer } from '../server.ts';
 
 async function createTestArticle(t: test.TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-jobs-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(path.join(root, 'runtime'));
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic AI Jobs', publicationTitle: 'Synthetic Mag' });
   const imported = await repository.ingestBuffer(
