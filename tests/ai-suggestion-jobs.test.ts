@@ -65,10 +65,18 @@ async function startTestServer(app: Awaited<ReturnType<typeof createAppServer>>,
   return `http://127.0.0.1:${address.port}`;
 }
 
-async function pollUntilTerminal(base: string, jobId: string, projectId: string, timeoutMs = 2000): Promise<AISuggestionJob> {
+async function pollUntilTerminal(
+  base: string,
+  jobId: string,
+  projectId: string,
+  localApiToken: string,
+  timeoutMs = 2000,
+): Promise<AISuggestionJob> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const res = await fetch(`${base}/api/ai/suggestion-jobs/${encodeURIComponent(jobId)}?projectId=${encodeURIComponent(projectId)}`);
+    const res = await fetch(`${base}/api/ai/suggestion-jobs/${encodeURIComponent(jobId)}?projectId=${encodeURIComponent(projectId)}`, {
+      headers: { 'X-FolioWeave-Local-Token': localApiToken },
+    });
     assert.equal(res.status, 200);
     const body = await res.json() as { job: AISuggestionJob };
     const parsed = AISuggestionJobSchema.parse(body.job);
@@ -200,7 +208,7 @@ test('POST /api/ai/consent returns 503 when offline and no test provider is inje
     dataRoot: path.join(root, 'runtime-offline'),
   });
   const base = await startTestServer(app, t);
-  const headers = { Origin: base, 'Content-Type': 'application/json' };
+  const headers = { Origin: base, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) };
 
   const consentRes = await fetch(`${base}/api/ai/consent`, {
     method: 'POST',
@@ -266,7 +274,8 @@ test('POST /api/ai/suggestion-jobs transitions running -> completed, supports mi
     },
   });
   const base1 = await startTestServer(completedApp, t);
-  const headers1 = { Origin: base1, 'Content-Type': 'application/json' };
+  const token1 = String(completedApp.locals.localApiToken);
+  const headers1 = { Origin: base1, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': token1 };
   const consent1 = await fetch(`${base1}/api/ai/consent`, {
     method: 'POST',
     headers: headers1,
@@ -286,7 +295,7 @@ test('POST /api/ai/suggestion-jobs transitions running -> completed, supports mi
   assert.equal(runningJob.cancellable, true);
 
   releaseProvider();
-  const doneJob = await pollUntilTerminal(base1, runningJob.jobId, project.projectId);
+  const doneJob = await pollUntilTerminal(base1, runningJob.jobId, project.projectId, token1);
   assert.equal(doneJob.state, 'completed');
   assert.equal(doneJob.proposal?.source, 'gemini');
   assert.equal(doneJob.proposal?.matchStatus, 'matched');
@@ -305,7 +314,7 @@ test('POST /api/ai/suggestion-jobs transitions running -> completed, supports mi
       }),
   });
   const base2 = await startTestServer(cancelApp, t);
-  const headers2 = { Origin: base2, 'Content-Type': 'application/json' };
+  const headers2 = { Origin: base2, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': String(cancelApp.locals.localApiToken) };
   const consent2 = await fetch(`${base2}/api/ai/consent`, {
     method: 'POST',
     headers: headers2,
@@ -340,7 +349,8 @@ test('POST /api/ai/suggestion-jobs transitions running -> completed, supports mi
     aiSuggestionProvider: async () => new Promise(() => undefined),
   });
   const base3 = await startTestServer(timeoutApp, t);
-  const headers3 = { Origin: base3, 'Content-Type': 'application/json' };
+  const token3 = String(timeoutApp.locals.localApiToken);
+  const headers3 = { Origin: base3, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': token3 };
   const consent3 = await fetch(`${base3}/api/ai/consent`, {
     method: 'POST',
     headers: headers3,
@@ -353,7 +363,7 @@ test('POST /api/ai/suggestion-jobs transitions running -> completed, supports mi
     body: JSON.stringify({ projectId: project.projectId, articleId: article.articleId, mode: 'gemini', grant: grant3, allowFallback: true }),
   });
   const { job: timeoutInitialJob } = await create3.json() as { job: AISuggestionJob };
-  const fallbackJob = await pollUntilTerminal(base3, timeoutInitialJob.jobId, project.projectId);
+  const fallbackJob = await pollUntilTerminal(base3, timeoutInitialJob.jobId, project.projectId, token3);
   assert.equal(fallbackJob.state, 'completed-fallback');
   assert.equal(fallbackJob.fallbackReason, 'timeout');
   assert.equal(fallbackJob.proposal?.source, 'deterministic-offline');
@@ -367,7 +377,8 @@ test('POST /api/ai/suggestion-jobs transitions running -> completed, supports mi
     },
   });
   const base4 = await startTestServer(errorApp, t);
-  const headers4 = { Origin: base4, 'Content-Type': 'application/json' };
+  const token4 = String(errorApp.locals.localApiToken);
+  const headers4 = { Origin: base4, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': token4 };
   const consent4 = await fetch(`${base4}/api/ai/consent`, {
     method: 'POST',
     headers: headers4,
@@ -380,7 +391,7 @@ test('POST /api/ai/suggestion-jobs transitions running -> completed, supports mi
     body: JSON.stringify({ projectId: project.projectId, articleId: article.articleId, mode: 'gemini', grant: grant4 }),
   });
   const { job: failingInitialJob } = await create4.json() as { job: AISuggestionJob };
-  const failedJob = await pollUntilTerminal(base4, failingInitialJob.jobId, project.projectId);
+  const failedJob = await pollUntilTerminal(base4, failingInitialJob.jobId, project.projectId, token4);
   assert.equal(failedJob.state, 'failed');
   assert.equal(failedJob.errorCode, 'AI_PROVIDER_REQUEST_FAILED');
   assert.doesNotMatch(JSON.stringify(failedJob), /SECRET_KEY_12345|private manuscript prose/);
