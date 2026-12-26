@@ -60,6 +60,11 @@ export function scoreCandidateArchetype(
       : `Mevcut ${imageSlots} görsel slotu, makaledeki ${manuscript.imageCount} görsel ile kısmen uyumlu.`;
 
   // 4. Structural Fit (weight: 0.15)
+  const tableSupportUnverified =
+    manuscript.tableCount > 0 && candidate.hardConstraints.supportsTables == null;
+  const footnoteSupportUnverified =
+    manuscript.footnoteCount > 0 && candidate.hardConstraints.supportsFootnotes == null;
+
   let structChecks = 0;
   let totalStructChecks = 0;
 
@@ -75,16 +80,33 @@ export function scoreCandidateArchetype(
     totalStructChecks++;
     if (candidate.slots.some((s) => s.role === 'pullquote')) structChecks++;
   }
+  if (manuscript.tableCount > 0) {
+    totalStructChecks++;
+    if (candidate.slots.some((s) => s.role === 'table-zone') || candidate.hardConstraints.supportsTables === true) {
+      structChecks++;
+    } else if (tableSupportUnverified) {
+      structChecks += 0.5;
+    }
+  }
   if (manuscript.footnoteCount > 0) {
     totalStructChecks++;
-    if (candidate.slots.some((s) => s.role === 'footnote-zone')) structChecks++;
+    if (candidate.slots.some((s) => s.role === 'footnote-zone')) {
+      structChecks++;
+    } else if (footnoteSupportUnverified) {
+      structChecks += 0.5;
+    }
   }
 
   const structScore = totalStructChecks > 0 ? Number((structChecks / totalStructChecks).toFixed(4)) : 1.0;
+  const unverifiedLabels: string[] = [];
+  if (tableSupportUnverified) unverifiedLabels.push('tablo');
+  if (footnoteSupportUnverified) unverifiedLabels.push('dipnot');
   const structRationale =
-    structScore >= 0.9
-      ? 'Tüm yapısal öğeler (başlık, spot, imza, dipnot) arketip slotlarıyla tam karşılanıyor.'
-      : 'Bazı yapısal öğeler için arketipte özel slot bulunmuyor.';
+    unverifiedLabels.length > 0
+      ? `Arketipte ${unverifiedLabels.join(' ve ')} desteği doğrulanmamış (unverified); tasarımcı incelemesi gerekir.`
+      : structScore >= 0.9
+        ? 'Tüm yapısal öğeler (başlık, spot, imza, dipnot) arketip slotlarıyla tam karşılanıyor.'
+        : 'Bazı yapısal öğeler için arketipte özel slot bulunmuyor.';
 
   // 5. Page Budget Fit (weight: 0.10)
   let budgetScore = 1.0;
@@ -117,6 +139,19 @@ export function scoreCandidateArchetype(
   if (manuscript.imageCount > imageSlots) {
     suggestedAdjustments.push(`${manuscript.imageCount - imageSlots} adet görsel için ek yan sütun çerçevesi açılması gerekir.`);
   }
+  if (tableSupportUnverified) {
+    suggestedAdjustments.push(
+      `İnceleme uyarısı: Makalede ${manuscript.tableCount} tablo bulunuyor ancak arketipin tablo desteği doğrulanmamış (unverified); tablo yerleşimi tasarımcı tarafından doğrulanmalıdır.`
+    );
+  }
+  if (footnoteSupportUnverified) {
+    suggestedAdjustments.push(
+      `İnceleme uyarısı: Makalede ${manuscript.footnoteCount} dipnot bulunuyor ancak arketipin dipnot desteği doğrulanmamış (unverified); dipnot alanı tasarımcı tarafından doğrulanmalıdır.`
+    );
+  }
+
+  const unverifiedCapabilityPenalty =
+    (tableSupportUnverified ? 0.85 : 1.0) * (footnoteSupportUnverified ? 0.85 : 1.0);
 
   return {
     rank,
@@ -124,7 +159,10 @@ export function scoreCandidateArchetype(
     label: candidate.label,
     overallScore,
     confidence: Number(
-      Math.min(1.0, overallScore * (candidate.provenance.measurementConfidence ?? 0)).toFixed(4)
+      Math.min(
+        1.0,
+        overallScore * (candidate.provenance.measurementConfidence ?? 0) * unverifiedCapabilityPenalty
+      ).toFixed(4)
     ),
     factorBreakdown: {
       roleFit: { score: roleScore, weight: 0.30, rationale: roleRationale },

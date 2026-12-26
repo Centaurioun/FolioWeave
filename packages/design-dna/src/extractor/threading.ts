@@ -1,5 +1,6 @@
 import { IdmlStoryRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
 import { ExtractedStoryThreading } from './types.ts';
+import { usableFrameBounds } from './geometry-evidence.ts';
 
 export function extractStoryThreading(
   stories: IdmlStoryRecord[],
@@ -81,18 +82,19 @@ export function extractStoryThreading(
       continuationType = 'intra-spread';
     }
 
-    // Compute estimated word and character capacity from frame geometry
+    // Compute estimated word and character capacity from usable frame geometry
     let totalAreaPt2 = 0;
     for (const f of orderedFrames) {
-      if (f.bounds) {
-        const w = Math.max(0, f.bounds.right - f.bounds.left);
-        const h = Math.max(0, f.bounds.bottom - f.bounds.top);
+      const bounds = usableFrameBounds(f);
+      if (bounds) {
+        const w = Math.max(0, bounds.right - bounds.left);
+        const h = Math.max(0, bounds.bottom - bounds.top);
         totalAreaPt2 += w * h;
       }
     }
 
     // Heuristic capacity: ~0.0042 words per pt^2 for 10pt text on 14pt leading
-    const estimatedWordCapacity = Math.max(50, Math.round(totalAreaPt2 * 0.0042));
+    const estimatedWordCapacity = Math.round(totalAreaPt2 * 0.0042);
     const estimatedCharacterCapacity = estimatedWordCapacity * 6;
 
     results.push({

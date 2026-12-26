@@ -24,7 +24,7 @@ import { createFolioWeaveMcpServer } from '../src/server/mcp/server.ts';
 
 function baselineDeriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutArchetype[] {
   if (report.status !== 'parsed' && report.status !== 'partially-parsed') return [];
-  const normalizeSlot = (value: string) => value.toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
+  const normalizeSlot = (value: string) => value.normalize('NFC').toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
   return report.spreads
     .filter((spread) => spread.spreadType === 'document-spread')
     .map((spread, pageIndex) => {
@@ -33,20 +33,52 @@ function baselineDeriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutA
       const storyIds = new Set(textFrames.map((frame) => frame.parentStoryId).filter((id): id is string => Boolean(id)));
       const stories = report.stories.filter((story) => storyIds.has(story.storyId) && story.isActive);
       const expectedSlots = new Set<string>();
+      const spreadStyleNames: string[] = [];
+      let hasBodyOrUnmatchedText = textFrames.some(
+        (frame) => !frame.parentStoryId || !report.stories.some((story) => story.storyId === frame.parentStoryId && story.isActive)
+      );
       for (const story of stories) {
+        if (story.appliedParagraphStyles.length === 0) hasBodyOrUnmatchedText = true;
         for (const styleName of story.appliedParagraphStyles) {
+          spreadStyleNames.push(styleName);
+          const lowered = styleName.normalize('NFC').toLocaleLowerCase('tr-TR');
           const normalized = normalizeSlot(styleName);
-          if (/headline|title|başlık/.test(normalized)) expectedSlots.add('headline');
-          else if (/subtitle|dek|spot|altbaşlık/.test(normalized)) expectedSlots.add('subtitle');
-          else if (/byline|author|yazar/.test(normalized)) expectedSlots.add('byline');
-          else if (/quote|alıntı/.test(normalized)) expectedSlots.add('pullQuote');
-          else if (/caption|altyazı/.test(normalized)) expectedSlots.add('caption');
-          else if (/heading|ara başlık/.test(normalized)) expectedSlots.add('heading');
+          if (/res[iı]malt[iı]|foto[gğ]rafalt[iı]|altyaz[iı]|capt[iı]on|cutl[iı]ne/.test(normalized)) expectedSlots.add('caption');
+          else if (/d[iı]pnot|footnote/.test(normalized)) expectedSlots.add('footnote');
+          else if (/pullquote|al[iı]nt[iı]|quote/.test(normalized)) expectedSlots.add('pullQuote');
+          else if (/byl[iı]ne|yazar|[iı]mza|author/.test(normalized)) expectedSlots.add('byline');
+          else if (/araba[şs]l[iı]k|sect[iı]onhead[iı]ng|subhead[iı]ng|head[iı]ng/.test(normalized) || /(?:^|[\s_-])h[2-6](?:$|[\s_-])/.test(lowered)) expectedSlots.add('heading');
+          else if (/subt[iı]tle|subhead|altba[şs]l[iı]k|spot|deck|dek/.test(normalized)) expectedSlots.add('subtitle');
+          else if (/headl[iı]ne|t[iı]tle|ba[şs]l[iı]k/.test(normalized) || /(?:^|[\s_-])head(?:$|[\s_-])/.test(lowered)) expectedSlots.add('headline');
+          else hasBodyOrUnmatchedText = true;
         }
       }
-      if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
+      if (hasBodyOrUnmatchedText) expectedSlots.add('body');
       if (imageFrames.length > 0) expectedSlots.add('image');
       if (expectedSlots.size === 0) expectedSlots.add('body');
+      const hasInterviewStyle = spreadStyleNames.some((styleName) =>
+        /soru|cevap|s[öo]yle[şs][iı]|r[öo]portaj|[iı]nterv[iı]ew|q&a/.test(normalizeSlot(styleName))
+      );
+      const hasPoetryStyle = spreadStyleNames.some((styleName) =>
+        /[şs][iı][iı]r|poetry|d[iı]ze|verse/.test(normalizeSlot(styleName))
+      );
+      const hasReviewStyle = spreadStyleNames.some((styleName) =>
+        /ele[şs]t[iı]r[iı]|[iı]nceleme|rev[iı]ew|kr[iı]t[iı]k/.test(normalizeSlot(styleName))
+      );
+      const spreadPages = spread.pages.length || spread.pageCount;
+      const contentRole: LayoutArchetype['contentRole'] = hasInterviewStyle
+        ? 'interview'
+        : hasPoetryStyle
+          ? 'poetry'
+          : hasReviewStyle
+            ? 'review'
+            : imageFrames.length > 0 && (textFrames.length === 0 || (imageFrames.length >= 2 && imageFrames.length > textFrames.length))
+              ? 'photo-essay'
+              : expectedSlots.has('body') && spreadPages === 1
+                ? 'column'
+                : expectedSlots.has('body') && spreadPages >= 2
+                  ? 'essay'
+                  : 'other';
       const columns = textFrames.map((frame) => frame.columnCount).filter((count): count is number => Number.isInteger(count) && count !== undefined && count > 0);
       const recommendedColumns = columns.length ? Math.max(1, Math.min(6, Math.round(columns.reduce((sum, count) => sum + count, 0) / columns.length))) : undefined;
       const archetypeId = `idml-${report.sha256.slice(0, 10)}-${spread.spreadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
@@ -56,7 +88,7 @@ function baselineDeriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutA
         label: `${report.fileName} · ${spread.spreadId} (${textFrames.length} metin ç.)`,
         description: `${textFrames.length} görünür metin ve ${imageFrames.length} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
         sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
-        contentRole: 'other' as const,
+        contentRole,
         expectedSlots: [...expectedSlots].sort(),
         hardConstraints: [],
         softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],

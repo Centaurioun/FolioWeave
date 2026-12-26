@@ -65,13 +65,15 @@ export function extractPublicationLayoutFeatures(
   const avgWidthMm = average(allPages.map((p) => p.widthMm));
   const avgHeightMm = average(allPages.map((p) => p.heightMm));
 
-  // Most frequent column count
-  const colCounts = spreadsFeatures.map((s) => s.grid.columnCount);
+  // Most frequent column count across spreads with observed grid columns
+  const observedColCounts = spreadsFeatures
+    .map((s) => s.grid.columnCount)
+    .filter((v): v is number => v !== null);
   const colCountMode =
-    colCounts.length > 0 && colCounts.every((value) => value !== null)
-      ? colCounts.filter((v): v is number => v !== null).sort(
+    observedColCounts.length > 0
+      ? [...observedColCounts].sort(
           (a, b) =>
-            colCounts.filter((v) => v === a).length - colCounts.filter((v) => v === b).length ||
+            observedColCounts.filter((v) => v === a).length - observedColCounts.filter((v) => v === b).length ||
             a - b
         ).pop() ?? null
       : null;
@@ -100,8 +102,14 @@ export function extractPublicationLayoutFeatures(
           appliedParagraphStyles: [],
           appliedCharacterStyles: [],
         };
-  const consistentString = (values: Array<string | null>) => values.length > 0 && values.every((value) => value !== null && value === values[0]) ? values[0] : null;
-  const consistentNumber = (values: Array<number | null>) => values.length > 0 && values.every((value) => value !== null && value === values[0]) ? values[0] : null;
+  const consistentString = (values: Array<string | null>) => {
+    const observed = values.filter((value): value is string => value !== null);
+    return observed.length > 0 && observed.every((value) => value === observed[0]) ? observed[0] : null;
+  };
+  const consistentNumber = (values: Array<number | null>) => {
+    const observed = values.filter((value): value is number => value !== null && Number.isFinite(value));
+    return observed.length > 0 && observed.every((value) => value === observed[0]) ? observed[0] : null;
+  };
 
   return {
     issueId: report.fileId,

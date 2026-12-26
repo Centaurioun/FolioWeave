@@ -11,7 +11,12 @@ export function deriveArchetypeFromSpread(spread:ExtractedSpreadFeatures,issueId
  const frameIds=[spread.titleZone.titleFrameId,...spread.threads.flatMap(t=>t.frameIdsOrdered),...spread.occupancy.frames.map(f=>f.frameId)].filter((id):id is string=>Boolean(id));
  const uniqueFrameIds=[...new Set(frameIds)].sort();
  if(!primary.pageBounds||uniqueFrameIds.length===0)return null;
- const contentRole:EditorialContentRole=spread.occupancy.imageOccupancyRatio!==null&&spread.occupancy.imageOccupancyRatio>=0.45?'photo-essay':spread.occupancy.hasHeroImage&&spread.threads.length>=2?'interview':!isSpread?'column':spread.threads.some(t=>t.estimatedWordCapacity>1500)?'dossier':'essay';
+ const hasInterviewEvidence = spread.typography.appliedParagraphStyles.some((styleName) =>
+  /soru|cevap|s[öo]yle[şs][iı]|r[öo]portaj|[iı]nterv[iı]ew|q&a/.test(
+   styleName.normalize('NFC').toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '')
+  )
+ );
+ const contentRole:EditorialContentRole=spread.occupancy.imageOccupancyRatio!==null&&spread.occupancy.imageOccupancyRatio>=0.45?'photo-essay':hasInterviewEvidence?'interview':!isSpread?'column':spread.threads.some(t=>t.estimatedWordCapacity>1500)?'dossier':'essay';
  const slots:ArchetypeSlot[]=[];
  if(spread.titleZone.availability==='observed'&&spread.titleZone.normalizedBounds){slots.push({slotId:`slot-title-${spread.spreadId}`,role:'headline',isRequired:true,relativeBounds:spread.titleZone.normalizedBounds,coordinateSpace:'page',columnSpan:spread.grid.columnCount??undefined,targetFrameId:spread.titleZone.titleFrameId??undefined,pageId:spread.titleZone.pageId??undefined});}
  const boundedPages=spread.pages.filter((page)=>page.pageBounds!==null);
@@ -24,6 +29,37 @@ export function deriveArchetypeFromSpread(spread:ExtractedSpreadFeatures,issueId
    const normalized={top:(image.bounds.top-top)/h,left:(image.bounds.left-left)/w,bottom:(image.bounds.bottom-top)/h,right:(image.bounds.right-left)/w};
    if(Object.values(normalized).every((n)=>n>=0&&n<=1))slots.push({slotId:`slot-image-${image.frameId}`,role:image.isHero?'hero-image':'secondary-image',isRequired:image.isHero,relativeBounds:{top:Number(normalized.top.toFixed(4)),left:Number(normalized.left.toFixed(4)),bottom:Number(normalized.bottom.toFixed(4)),right:Number(normalized.right.toFixed(4))},coordinateSpace:'page',targetFrameId:image.frameId,pageId:image.pageId});
   }
+ }
+ const emittedRoles=new Set<ArchetypeSlot['role']>(slots.map((slot)=>slot.role));
+ if(spread.threads.length>0||spread.typography.detectedRoles.some((entry)=>entry.role==='body')){
+  slots.push({
+   slotId:`slot-body-${spread.spreadId}`,
+   role:'body-flow',
+   isRequired:true,
+   relativeBounds:null,
+   columnSpan:spread.grid.columnCount??undefined,
+   targetFrameId:spread.threads[0]?.frameIdsOrdered[0],
+  });
+  emittedRoles.add('body-flow');
+ }
+ const roleToSlot:Record<string,ArchetypeSlot['role']>={
+  headline:'headline',
+  subtitle:'subtitle',
+  byline:'byline',
+  pullquote:'pullquote',
+  footnote:'footnote-zone',
+  caption:'caption',
+ };
+ for(const detected of spread.typography.detectedRoles){
+  const mappedRole=roleToSlot[detected.role];
+  if(!mappedRole||emittedRoles.has(mappedRole))continue;
+  slots.push({
+   slotId:`slot-${mappedRole}-${spread.spreadId}`,
+   role:mappedRole,
+   isRequired:mappedRole==='headline',
+   relativeBounds:null,
+  });
+  emittedRoles.add(mappedRole);
  }
  const capacity=spread.threads.reduce((sum,t)=>sum+t.estimatedWordCapacity,0);
  const wordCapacityEstimate=capacity>0?capacity:null;

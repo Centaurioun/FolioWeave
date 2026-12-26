@@ -79,12 +79,6 @@ export function evaluateHardConstraints(
   if (candidate.hardConstraints.maxWords == null || candidate.hardConstraints.minWords == null || candidate.softConstraints.optimalWords == null) {
     return { passed: false, reason: { code: 'HARD_CONSTRAINT_VIOLATION', message: 'Kelime kapasitesi kaynağa dayalı olarak ölçülmedi; planlama eşleşmesi yapılmadı.', candidateArchetypeId: candidate.archetypeId, disqualificationDetail: 'word capacity unknown' } };
   }
-  if (request.manuscriptMetrics.tableCount > 0 && candidate.hardConstraints.supportsTables == null) {
-    return { passed: false, reason: { code: 'HARD_CONSTRAINT_VIOLATION', message: 'Tablo desteği doğrulanmadı; eşleşme yapılmadı.', candidateArchetypeId: candidate.archetypeId, disqualificationDetail: 'table support unknown' } };
-  }
-  if (request.manuscriptMetrics.footnoteCount > 0 && candidate.hardConstraints.supportsFootnotes == null) {
-    return { passed: false, reason: { code: 'HARD_CONSTRAINT_VIOLATION', message: 'Dipnot desteği doğrulanmadı; eşleşme yapılmadı.', candidateArchetypeId: candidate.archetypeId, disqualificationDetail: 'footnote support unknown' } };
-  }
   if (words > candidate.hardConstraints.maxWords * 1.25) {
     return {
       passed: false,
