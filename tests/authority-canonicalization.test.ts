@@ -562,3 +562,50 @@ test('POST /api/operations/approvals and /api/operations/execution-authority/cre
   assert.equal(utf16AuthorityRes.body.error, 'API_REQUEST_INVALID');
   assert.equal(countSqliteRuns(h.authorityRoot), 0);
 });
+
+test('POST /api/operations/approvals accepts valid UTF-8 bytes EF BF BD (U+FFFD) in operation.operationId through the normal synthetic route path', async (t) => {
+  const h = await createApprovalHarness(t);
+
+  const approvalTemplate = JSON.stringify({
+    fileId: h.file.fileId,
+    operation: { ...h.operation, operationId: '__VALID_FFFD_SLOT__' },
+    planId: h.plan.planId,
+    expectedVersion: h.plan.version,
+    expiresInSeconds: 300,
+  });
+  const [approvalPrefix, approvalSuffix] = approvalTemplate.split('__VALID_FFFD_SLOT__');
+  assert.ok(approvalPrefix !== undefined && approvalSuffix !== undefined);
+
+  const validReplacementBytes = Buffer.from([0xef, 0xbf, 0xbd]);
+  assert.equal(validReplacementBytes.toString('utf8'), '\uFFFD');
+
+  const expectedOperationId = 'op-valid-fffd-\uFFFD-test';
+  const rawValidApprovalBytes = Buffer.concat([
+    Buffer.from(approvalPrefix, 'utf8'),
+    Buffer.from('op-valid-fffd-', 'utf8'),
+    validReplacementBytes,
+    Buffer.from('-test', 'utf8'),
+    Buffer.from(approvalSuffix, 'utf8'),
+  ]);
+
+  const res = await postRawBytes(h.baseUrl, '/api/operations/approvals', rawValidApprovalBytes, h.cookie);
+  assert.notEqual(res.body.error, 'API_REQUEST_INVALID');
+  assert.equal(res.response.status, 201);
+
+  const approval = res.body.approval as {
+    approvalId: string;
+    scope: { operationDigest: string };
+  };
+  assert.equal(typeof approval.approvalId, 'string');
+  assert.ok(approval.approvalId.length > 0);
+  const expectedOperationDigest = sha256Utf8NfcJson({
+    ...h.operation,
+    operationId: expectedOperationId,
+    requiresApproval: true,
+  });
+  assert.equal(approval.scope.operationDigest, expectedOperationDigest);
+
+  const persisted = await h.approvalStore.reload();
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0]!.scope.operationDigest, expectedOperationDigest);
+});
