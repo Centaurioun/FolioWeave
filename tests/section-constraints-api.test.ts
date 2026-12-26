@@ -9,18 +9,20 @@ import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/
 import { digestIssueCompositionProposal } from '../packages/contracts/src/index.ts';
 import { UNASSIGNED_ARCHETYPE_ID } from '../packages/issue-planner/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createAppServer } from '../server.ts';
 
 async function makeContext(t: test.TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-section-constraints-api-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const dataRoot = path.join(root, 'runtime');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic Sections', publicationTitle: 'Synthetic Review' });
   const idml = await repository.ingestBuffer(project.projectId, 'synthetic-layout.idml', await buildSyntheticIdmlBuffer('threaded-story'), false);
   const docx = await repository.ingestBuffer(project.projectId, 'synthetic-article.docx', await buildSyntheticDocxBuffer('plain-article'), false);
   assert.ok(idml.idmlReport && docx.article);
-  const app = await createAppServer({ projectRepository: repository, dataRoot: path.join(root, 'runtime') });
+  const app = await createAppServer({ projectRepository: repository, dataRoot });
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -30,7 +32,7 @@ async function makeContext(t: test.TestContext) {
   const localToken = String(app.locals.localApiToken);
   tokensByBaseUrl.set(baseUrl, localToken);
   t.after(() => tokensByBaseUrl.delete(baseUrl));
-  return { baseUrl, project, repository, repositoryRoot: path.join(root, 'projects'), idml, article: docx.article };
+  return { baseUrl, project, repository, repositoryRoot: path.join(dataRoot, 'projects-v1'), idml, article: docx.article };
 }
 
 const tokensByBaseUrl = new Map<string, string>();
@@ -112,7 +114,7 @@ test('issue-plan API persists explicit section constraints through create, parti
   assert.equal(Object.hasOwn(exportAfterRemoval.json.issuePlan.sectionConstraints[0], 'fixedPageCount'), false);
   assert.equal(Object.hasOwn(exportAfterRemoval.json.issuePlan.sectionConstraints[0], 'minPageBudget'), false);
   assert.equal(Object.hasOwn(exportAfterRemoval.json.issuePlan.sectionConstraints[0], 'maxPageBudget'), false);
-  const reopened = new ProjectRepository(repositoryRoot);
+  const reopened = new ProjectRepository(repositoryRoot, undefined, { accessMode: 'read-only' });
   await reopened.ensureInitialized();
   for (const field of ['lockedStartPage', 'fixedPageCount', 'minPageBudget', 'maxPageBudget']) {
     assert.equal(Object.hasOwn(reopened.getIssuePlan('section-plan-api')!.sectionConstraints![0]!, field), false, `${field} must remain absent after repository restart`);
