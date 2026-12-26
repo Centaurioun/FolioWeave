@@ -5,6 +5,13 @@ import { createServer, type Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import JSZip from 'jszip';
+import {
+  inspectIdmlBuffer,
+  inspectRawZipCentralDirectory,
+  loadAndValidateZipArchive,
+  type ZipSecurityLimits,
+} from '../packages/idml-core/src/index.ts';
 import { createAppServer } from '../server.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import {
@@ -534,4 +541,283 @@ test('POST /api/issue-plans restricts planId to safe ASCII and export sanitizes 
   assert.match(disposition, /^attachment; filename="issue-plan-[A-Za-z0-9._-]+-v1-[a-f0-9]{10}\.json"$/);
   const exportedBody = await exported.json() as { issuePlan: { planId: string } };
   assert.equal(exportedBody.issuePlan.planId, legacyMaliciousPlanId);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Shared ZIP Loader & IDML .rels XXE Hardening
+// ---------------------------------------------------------------------------
+
+function locateZipEocd(buffer: Buffer): { eocdOffset: number; cdOffset: number; cdSize: number; totalEntries: number } {
+  const minEocdOffset = Math.max(0, buffer.byteLength - 65557);
+  for (let i = buffer.byteLength - 22; i >= minEocdOffset; i--) {
+    if (buffer.readUInt32LE(i) === 0x06054b50) {
+      return {
+        eocdOffset: i,
+        totalEntries: buffer.readUInt16LE(i + 10),
+        cdSize: buffer.readUInt32LE(i + 12),
+        cdOffset: buffer.readUInt32LE(i + 16),
+      };
+    }
+  }
+  throw new Error('EOCD not found in test fixture');
+}
+
+const TEST_IDML_ZIP_LIMITS: ZipSecurityLimits = {
+  archiveLabel: 'IDML',
+  maxCompressedBytes: 10 * 1024 * 1024,
+  maxUncompressedBytes: 20 * 1024 * 1024,
+  maxSingleEntryUncompressedBytes: 10 * 1024 * 1024,
+  maxEntries: 500,
+  maxCompressionRatio: 120,
+};
+
+const TEST_DOCX_ZIP_LIMITS: ZipSecurityLimits = {
+  ...TEST_IDML_ZIP_LIMITS,
+  archiveLabel: 'DOCX',
+};
+
+test('ZIP loader rejects duplicate Central Directory entry names pre-decompression', async () => {
+  const zip = new JSZip();
+  zip.file('Stories/Story_1.xml', '<Story Self="s1">benign</Story>');
+  zip.file('Stories/Story_2.xml', '<Story Self="s1">tampered</Story>');
+  const baseBuffer = await zip.generateAsync({ type: 'nodebuffer' });
+
+  // Mutate the second Central Directory entry name to collide with the first
+  const duplicateBuffer = Buffer.from(baseBuffer);
+  const { cdOffset, cdSize } = locateZipEocd(duplicateBuffer);
+  const cdSlice = duplicateBuffer.subarray(cdOffset, cdOffset + cdSize);
+  const secondNameIdx = cdSlice.indexOf('Stories/Story_2.xml');
+  assert.ok(secondNameIdx >= 0, 'second entry name must exist in Central Directory');
+  duplicateBuffer.write('Stories/Story_1.xml', cdOffset + secondNameIdx, 'utf8');
+
+  assert.throws(
+    () => inspectRawZipCentralDirectory(duplicateBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(duplicateBuffer, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+});
+
+test('ZIP loader rejects corrupted Central Directory signatures, truncated counts, trailing bytes, out-of-bounds headers, and ZIP64 sentinels', async () => {
+  const zip = new JSZip();
+  zip.file('designmap.xml', '<Document DOMVersion="19.0" Self="d"/>');
+  zip.file('Stories/Story_a.xml', '<Story Self="a"/>');
+  const baseBuffer = await zip.generateAsync({ type: 'nodebuffer' });
+  const { eocdOffset, cdOffset, totalEntries } = locateZipEocd(baseBuffer);
+  assert.ok(totalEntries >= 2, 'fixture must contain at least 2 entries');
+
+  // 1. Bad Central Directory signature on second entry (previously silently broke out of loop)
+  const firstFileNameLen = baseBuffer.readUInt16LE(cdOffset + 28);
+  const firstExtraLen = baseBuffer.readUInt16LE(cdOffset + 30);
+  const firstCommentLen = baseBuffer.readUInt16LE(cdOffset + 32);
+  const secondHeaderOffset = cdOffset + 46 + firstFileNameLen + firstExtraLen + firstCommentLen;
+  const badSigBuffer = Buffer.from(baseBuffer);
+  badSigBuffer.writeUInt32LE(0xdeadbeef, secondHeaderOffset);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(badSigBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 2. Truncated entry count: EOCD declares more entries than present in Central Directory
+  const truncatedCountBuffer = Buffer.from(baseBuffer);
+  truncatedCountBuffer.writeUInt16LE(totalEntries + 1, eocdOffset + 10);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(truncatedCountBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 3. Trailing bytes / uninspected entries: EOCD declares fewer entries than Central Directory size holds
+  const trailingBytesBuffer = Buffer.from(baseBuffer);
+  trailingBytesBuffer.writeUInt16LE(totalEntries - 1, eocdOffset + 10);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(trailingBytesBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 4. Out-of-bounds entry length (extraLen pushes nextOffset past cdOffset + cdSize)
+  const badBoundsBuffer = Buffer.from(baseBuffer);
+  badBoundsBuffer.writeUInt16LE(0x0400, cdOffset + 30);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(badBoundsBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 5. ZIP64 sentinel headers (0xFFFF disk/entry counts and 0xFFFFFFFF directory bounds)
+  const zip64DiskNumberBuffer = Buffer.from(baseBuffer);
+  zip64DiskNumberBuffer.writeUInt16LE(0xffff, eocdOffset + 4);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(zip64DiskNumberBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI.*ZIP64/,
+  );
+
+  const zip64CdStartDiskBuffer = Buffer.from(baseBuffer);
+  zip64CdStartDiskBuffer.writeUInt16LE(0xffff, eocdOffset + 6);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(zip64CdStartDiskBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI.*ZIP64/,
+  );
+
+  const zip64EntriesOnDiskBuffer = Buffer.from(baseBuffer);
+  zip64EntriesOnDiskBuffer.writeUInt16LE(0xffff, eocdOffset + 8);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(zip64EntriesOnDiskBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI.*ZIP64/,
+  );
+
+  const zip64EntriesBuffer = Buffer.from(baseBuffer);
+  zip64EntriesBuffer.writeUInt16LE(0xffff, eocdOffset + 10);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(zip64EntriesBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI.*ZIP64/,
+  );
+
+  const zip64CdSizeBuffer = Buffer.from(baseBuffer);
+  zip64CdSizeBuffer.writeUInt32LE(0xffffffff, eocdOffset + 12);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(zip64CdSizeBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI.*ZIP64/,
+  );
+
+  const zip64CdOffsetBuffer = Buffer.from(baseBuffer);
+  zip64CdOffsetBuffer.writeUInt32LE(0xffffffff, eocdOffset + 16);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(zip64CdOffsetBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI.*ZIP64/,
+  );
+});
+
+test('FW-STITCH-REF-001: ZIP loader enforces single-disk EOCD policy (zero disk numbers and matching entry counts) before JSZip loading', async () => {
+  const validIdml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const validDocx = await buildSyntheticDocxBuffer('simple-article');
+  const { eocdOffset: idmlEocdOffset, totalEntries: idmlTotalEntries } = locateZipEocd(validIdml);
+  const { eocdOffset: docxEocdOffset, totalEntries: docxTotalEntries } = locateZipEocd(validDocx);
+  assert.ok(idmlTotalEntries >= 2, 'valid IDML fixture must contain at least 2 entries');
+  assert.ok(docxTotalEntries >= 2, 'valid DOCX fixture must contain at least 2 entries');
+
+  // 1. Nonzero EOCD disk number (offset +4)
+  const nonzeroDiskIdml = Buffer.from(validIdml);
+  nonzeroDiskIdml.writeUInt16LE(1, idmlEocdOffset + 4);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(nonzeroDiskIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(nonzeroDiskIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  const nonzeroDiskDocx = Buffer.from(validDocx);
+  nonzeroDiskDocx.writeUInt16LE(2, docxEocdOffset + 4);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(nonzeroDiskDocx, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(nonzeroDiskDocx, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+
+  // 2. Nonzero Central Directory start disk number (offset +6)
+  const nonzeroCdStartDiskIdml = Buffer.from(validIdml);
+  nonzeroCdStartDiskIdml.writeUInt16LE(1, idmlEocdOffset + 6);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(nonzeroCdStartDiskIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(nonzeroCdStartDiskIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  const nonzeroCdStartDiskDocx = Buffer.from(validDocx);
+  nonzeroCdStartDiskDocx.writeUInt16LE(3, docxEocdOffset + 6);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(nonzeroCdStartDiskDocx, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(nonzeroCdStartDiskDocx, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+
+  // 3. Inconsistent entries-on-this-disk (offset +8) < declared total entries (offset +10)
+  const fewerEntriesOnDiskIdml = Buffer.from(validIdml);
+  fewerEntriesOnDiskIdml.writeUInt16LE(idmlTotalEntries - 1, idmlEocdOffset + 8);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(fewerEntriesOnDiskIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(fewerEntriesOnDiskIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 4. Inconsistent entries-on-this-disk (offset +8) > declared total entries (offset +10)
+  const moreEntriesOnDiskDocx = Buffer.from(validDocx);
+  moreEntriesOnDiskDocx.writeUInt16LE(docxTotalEntries + 1, docxEocdOffset + 8);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(moreEntriesOnDiskDocx, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(moreEntriesOnDiskDocx, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+
+  // 5. Post-loop Central Directory integrity still rejects when both EOCD counts match each other but disagree with actual CD records
+  const matchingMismatchIdml = Buffer.from(validIdml);
+  matchingMismatchIdml.writeUInt16LE(idmlTotalEntries - 1, idmlEocdOffset + 8);
+  matchingMismatchIdml.writeUInt16LE(idmlTotalEntries - 1, idmlEocdOffset + 10);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(matchingMismatchIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 6. Positive: ordinary single-disk IDML and DOCX archives remain accepted
+  const multipageIdml = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const multipageDocx = await buildSyntheticDocxBuffer('turkish-multipage-article');
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(validIdml, TEST_IDML_ZIP_LIMITS));
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(validDocx, TEST_DOCX_ZIP_LIMITS));
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(multipageIdml, TEST_IDML_ZIP_LIMITS));
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(multipageDocx, TEST_DOCX_ZIP_LIMITS));
+  const loadedMultipageIdml = await loadAndValidateZipArchive(multipageIdml, TEST_IDML_ZIP_LIMITS);
+  const loadedMultipageDocx = await loadAndValidateZipArchive(multipageDocx, TEST_DOCX_ZIP_LIMITS);
+  assert.ok(loadedMultipageIdml.entries.has('designmap.xml'));
+  assert.ok(loadedMultipageDocx.entries.has('word/document.xml'));
+});
+
+test('inspectIdmlBuffer rejects DOCTYPE/ENTITY declarations in .rels and case-variant .RELS/.XML entries while accepting valid IDML/DOCX fixtures', async () => {
+  const validIdml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const validDocx = await buildSyntheticDocxBuffer('simple-article');
+
+  // Positive: valid IDML and DOCX fixtures pass Central Directory, loader, and IDML inspector
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(validIdml, TEST_IDML_ZIP_LIMITS));
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(validDocx, TEST_DOCX_ZIP_LIMITS));
+  const loadedIdml = await loadAndValidateZipArchive(validIdml, TEST_IDML_ZIP_LIMITS);
+  const loadedDocx = await loadAndValidateZipArchive(validDocx, TEST_DOCX_ZIP_LIMITS);
+  assert.ok(loadedIdml.entries.has('designmap.xml'));
+  assert.ok(loadedDocx.entries.has('word/document.xml'));
+
+  // Positive: benign .rels entry inside an IDML archive is accepted
+  const benignRelsZip = await JSZip.loadAsync(validIdml);
+  benignRelsZip.file('Resources/links.rels', '<?xml version="1.0"?><Relationships/>');
+  const benignReport = await inspectIdmlBuffer(await benignRelsZip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'benign-rels',
+    fileName: 'benign-rels.idml',
+  });
+  assert.equal(benignReport.status, 'parsed');
+
+  // Negative: DOCTYPE / ENTITY declarations in .rels, uppercase .RELS, and uppercase .XML must fail with GUVENLIK_IHLALI_XXE
+  const xxePayload = '<!DOCTYPE Relationships [<!ENTITY unsafe "synthetic">]><Relationships/>';
+  for (const entryPath of ['Resources/links.rels', 'Resources/LINKS.RELS', 'Resources/CUSTOM.XML']) {
+    const evilZip = await JSZip.loadAsync(validIdml);
+    evilZip.file(entryPath, xxePayload);
+    const evilBuffer = await evilZip.generateAsync({ type: 'nodebuffer' });
+    await assert.rejects(
+      () => inspectIdmlBuffer(evilBuffer, { fileId: `xxe-${entryPath}`, fileName: 'xxe.idml' }),
+      /GUVENLIK_IHLALI_XXE/,
+    );
+  }
 });
