@@ -29,6 +29,8 @@ import {
   IssueCompositionRequestSchema,
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
+  SAFE_ISSUE_PLAN_ID_PATTERN,
+  SafeIssuePlanIdSchema,
   SCHEMA_VERSION,
   type StructuredArticle,
   validateStoryTarget,
@@ -83,6 +85,7 @@ import { runSyntheticReadinessWorker } from './packages/native-bridge/src/synthe
 import { NativeHostChannelService, MAX_CHANNEL_REPORT_BYTES } from './src/server/native-channel-service.ts';
 import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
 import { UxpRuntimeVersionSchema } from './packages/native-bridge/src/host-discovery-protocol.ts';
+import { captureRawBodyText, strictJsonPreflightMiddleware } from './src/server/strict-json-preflight.ts';
 import { isSafeLocalLoopbackRequest, parseCanonicalLoopbackOrigin } from './src/server/request-origin.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
@@ -111,9 +114,19 @@ const upload = multer({
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
 const indesignAdapter = new AdobeInDesignUxpRendererAdapter();
 
+const DOWNLOAD_CSP_HEADER = "default-src 'none'; sandbox";
+
+function sanitizeExportPlanIdToken(planId: string): string {
+  const sanitized = planId.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '_').slice(0, 80);
+  return sanitized || 'plan';
+}
+
 const IssuePlanCreateRequestSchema = z.object({
   projectId: z.string().min(1),
-  planId: z.string().optional(),
+  planId: z.preprocess(
+    (value) => (typeof value === 'string' ? value.trim() : value),
+    z.union([z.literal(''), SafeIssuePlanIdSchema]).optional(),
+  ),
   publicationId: z.string().optional(),
   issueTitle: z.string().optional(),
   issueNumber: z.string().optional(),
@@ -526,16 +539,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
   app.use(express.json({
     limit: '5mb',
-    verify: (req, _res, buf, encoding) => {
-      const normalizedEncoding = (encoding || 'utf-8').toLowerCase();
-      if (normalizedEncoding !== 'utf-8' && normalizedEncoding !== 'utf8') {
-        throw new Error('INVALID_UTF8_ENCODING');
-      }
-      (req as express.Request & { rawBodyText?: string }).rawBodyText = new TextDecoder('utf-8', {
-        fatal: true,
-        ignoreBOM: true,
-      }).decode(buf);
-    },
+    verify: captureRawBodyText,
   }));
   app.get('/api/ai/disclosure', (_req, res) => res.json({ provider: 'Google Gemini API', purpose: AI_CONSENT_PURPOSE, scope: AI_CONSENT_SCOPE, retention: AI_CONSENT_RETENTION, disclosureVersion: 'gemini-minimized-v1' }));
   app.post('/api/native-discovery/activation', async (req, res) => {
@@ -1052,7 +1056,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const safeFilename = sanitizeFilename(file.sanitizedName);
     res.setHeader('Content-Type', trustedAttachmentMetadata ? file.mimeType : 'application/octet-stream');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Content-Security-Policy', DOWNLOAD_CSP_HEADER);
     res.setHeader('X-Source-SHA256', file.sha256);
     res.setHeader(
       'Content-Disposition',
@@ -1078,6 +1082,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const extension = isIdml ? 'idml' : isZip ? 'zip' : isJson ? 'json' : 'bin';
       res.setHeader('Content-Type', isIdml ? 'application/vnd.adobe.indesign-idml-package' : isZip ? 'application/zip' : isJson ? 'application/json; charset=utf-8' : 'application/octet-stream');
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', DOWNLOAD_CSP_HEADER);
       res.setHeader('X-Artifact-SHA256', metadata.sha256);
       res.setHeader('X-Validation-Status', metadata.validationStatus);
       const fileName = metadata.kind === 'report' ? `folio-${metadata.artifactId}-qc.${extension}` : `folio-${metadata.artifactId}.${extension}`;
@@ -1153,6 +1158,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const projectId = payload.projectId;
       const context = repository.getValidationContextForProject(projectId);
       const requestedPlanId = typeof payload?.planId === 'string' ? payload.planId.trim() : '';
+      if (requestedPlanId && !SAFE_ISSUE_PLAN_ID_PATTERN.test(requestedPlanId)) {
+        return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_ID' });
+      }
       const planId = requestedPlanId || `plan-${crypto.randomUUID().slice(0, 8)}`;
       if (repository.getIssuePlan(planId)) return res.status(409).json({ error: 'ISSUE_PLAN_ID_ALREADY_EXISTS' });
 
@@ -1252,9 +1260,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
     };
     const jsonBytes = Buffer.from(JSON.stringify(exportPayload, null, 2), 'utf8');
     const exportHash = crypto.createHash('sha256').update(jsonBytes).digest('hex').slice(0, 10);
-    const filename = `issue-plan-${plan.planId}-v${plan.version}-${exportHash}.json`;
+    const safePlanId = sanitizeExportPlanIdToken(plan.planId);
+    const filename = `issue-plan-${safePlanId}-v${plan.version}-${exportHash}.json`;
 
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', DOWNLOAD_CSP_HEADER);
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     return res.send(jsonBytes);
   });
@@ -1803,7 +1814,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     ...(options.now ? { now: options.now } : {}),
   });
 
-  app.post('/api/operations/approvals', async (req, res) => {
+  app.post('/api/operations/approvals', strictJsonPreflightMiddleware, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED', nativeMutationEnabled: false });
