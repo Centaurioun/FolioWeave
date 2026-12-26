@@ -23,14 +23,7 @@ import {
   type Point2D,
   type TransformResolution,
 } from './geometry.ts';
-import {
-  UNSUPPORTED_STORY_LOCAL_TAGS,
-  createOrderedStoryXmlParser,
-  getLocalName,
-  getOrderedChildren,
-  getOrderedTagName,
-  type OrderedXmlNode,
-} from './story-ast.ts';
+import { analyzeStoryXml } from './composer/index.ts';
 import { decodeXmlEntities } from './xml-entities.ts';
 export * from './geometry.ts';
 export * from './geometry/comparison.ts';
@@ -569,55 +562,6 @@ function resolveNodeBoundsInSpread(
   }
 }
 
-function findOrderedStoryNode(
-  ast: OrderedXmlNode[]
-): { storyNode: OrderedXmlNode; storyTagName: string } | null {
-  for (const node of ast) {
-    const tagName = getOrderedTagName(node);
-    if (!tagName || tagName.startsWith('?')) continue;
-    const localName = getLocalName(tagName);
-    if (localName === 'Story') {
-      if (tagName === 'idPkg:Story') {
-        const nested = findOrderedStoryNode(getOrderedChildren(node, tagName));
-        if (nested) return nested;
-      } else {
-        return { storyNode: node, storyTagName: tagName };
-      }
-    }
-  }
-  return null;
-}
-
-function extractOrderedContentText(
-  nodes: OrderedXmlNode[],
-  unsupportedSet: Set<string>
-): string {
-  let out = '';
-  for (const child of nodes) {
-    if ('#text' in child && child['#text'] !== undefined && child['#text'] !== null) {
-      out += decodeXmlEntities(String(child['#text']));
-      continue;
-    }
-    if ('__cdata' in child && Array.isArray(child['__cdata'])) {
-      for (const cdataPart of child['__cdata'] as OrderedXmlNode[]) {
-        if ('#text' in cdataPart && cdataPart['#text'] !== undefined && cdataPart['#text'] !== null) {
-          out += String(cdataPart['#text']);
-        }
-      }
-      continue;
-    }
-    if ('__comment' in child) continue;
-    const childTag = getOrderedTagName(child);
-    if (!childTag || childTag.startsWith('?')) continue;
-    const localName = getLocalName(childTag);
-    if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
-      unsupportedSet.add(localName);
-    }
-    out += extractOrderedContentText(getOrderedChildren(child, childTag), unsupportedSet);
-  }
-  return out;
-}
-
 interface DiscoveredFrameItem {
   kind: 'textFrame' | 'graphicFrame';
   node: Record<string, any>;
@@ -1134,7 +1078,6 @@ export async function inspectIdmlArchiveSession(
 
   // Parse Stories/*.xml using an order-preserving AST so interleaved Content/Br
   // nodes never fuse and nested rich/XML-wrapped constructs are never missed.
-  const storyXmlParser = createOrderedStoryXmlParser();
   const stories: IdmlStoryRecord[] = [];
   const storyMap = new Map<string, IdmlStoryRecord>();
   const storyEntries = zipManifest.filter((e) => e.category === 'story');
@@ -1143,83 +1086,29 @@ export async function inspectIdmlArchiveSession(
     const xmlText = rawFiles.get(entry.path);
     if (!xmlText) continue;
 
-    let parsedAst: OrderedXmlNode[];
+    let analysis: ReturnType<typeof analyzeStoryXml>;
     try {
-      parsedAst = storyXmlParser.parse(xmlText) as OrderedXmlNode[];
+      analysis = analyzeStoryXml(xmlText, entry.path);
     } catch (err) {
-      throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${(err as Error).message}).`);
+      const message = (err as Error).message;
+      if (message.includes('GUVENLIK_IHLALI_XXE')) {
+        throw err;
+      }
+      throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${message}).`);
     }
 
-    const located = findOrderedStoryNode(parsedAst);
-    if (!located) continue;
-    const { storyNode, storyTagName } = located;
+    if (!analysis) continue;
 
-    const storyAttrs = storyNode[':@'] ?? {};
-    const storyId = storyAttrs['@_Self'] ? decodeXmlEntities(String(storyAttrs['@_Self'])) : '';
-    if (!storyId) continue;
-
-    const appliedPStyles = new Set<string>();
-    const appliedCStyles = new Set<string>();
-    const unsupportedSet = new Set<string>();
-    const textChunks: string[] = [];
-    let paragraphRangeCount = 0;
-    let paragraphMarkCount = 0;
-
-    const walkStoryNodes = (nodes: OrderedXmlNode[], inProperties: boolean): void => {
-      for (const node of nodes) {
-        if ('#text' in node || '__cdata' in node || '__comment' in node) continue;
-        const tagName = getOrderedTagName(node);
-        if (!tagName || tagName.startsWith('?')) continue;
-        const localName = getLocalName(tagName);
-        const attrs = node[':@'] ?? {};
-        const children = getOrderedChildren(node, tagName);
-
-        if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
-          unsupportedSet.add(localName);
-        }
-
-        if (inProperties || localName === 'Properties') {
-          walkStoryNodes(children, true);
-          continue;
-        }
-
-        if (localName === 'ParagraphStyleRange') {
-          paragraphRangeCount++;
-          if (attrs['@_AppliedParagraphStyle']) {
-            appliedPStyles.add(decodeXmlEntities(String(attrs['@_AppliedParagraphStyle'])));
-          }
-          walkStoryNodes(children, false);
-          continue;
-        }
-
-        if (localName === 'CharacterStyleRange') {
-          if (attrs['@_AppliedCharacterStyle']) {
-            appliedCStyles.add(decodeXmlEntities(String(attrs['@_AppliedCharacterStyle'])));
-          }
-          walkStoryNodes(children, false);
-          continue;
-        }
-
-        if (localName === 'Content') {
-          const contentText = extractOrderedContentText(children, unsupportedSet);
-          if (contentText) textChunks.push(contentText);
-          continue;
-        }
-
-        if (localName === 'Br') {
-          paragraphMarkCount++;
-          textChunks.push('\n');
-          walkStoryNodes(children, false);
-          continue;
-        }
-
-        walkStoryNodes(children, false);
-      }
-    };
-
-    walkStoryNodes(getOrderedChildren(storyNode, storyTagName), false);
-
-    const fullText = textChunks.join('');
+    const {
+      storyId,
+      storyTitle,
+      fullText,
+      paragraphRangeCount,
+      paragraphMarkCount,
+      appliedParagraphStyles,
+      appliedCharacterStyles,
+      unsupportedConstructs,
+    } = analysis;
     const words = fullText ? fullText.split(/\s+/).filter(Boolean) : [];
     const referencedByFrameIds = Array.from(docStoryToFramesMap.get(storyId) ?? []);
     const referencedOnSpreadIds = Array.from(docStoryToSpreadsMap.get(storyId) ?? []);
@@ -1237,8 +1126,6 @@ export async function inspectIdmlArchiveSession(
       : isHiddenOnly
       ? 'hidden-only'
       : 'orphan';
-
-    const unsupportedConstructs = Array.from(unsupportedSet);
 
     if (storyContext === 'master-spread-only') {
       addFinding(
@@ -1284,13 +1171,13 @@ export async function inspectIdmlArchiveSession(
     const record: IdmlStoryRecord = {
       storyId,
       filePath: entry.path,
-      storyTitle: storyAttrs['@_StoryTitle'] ? decodeXmlEntities(String(storyAttrs['@_StoryTitle'])) : undefined,
+      storyTitle,
       characterCount: fullText.length,
       wordCount: words.length,
       paragraphCount: paragraphRangeCount === 0 ? 0 : paragraphMarkCount + 1,
       sampleExcerpt: fullText.slice(0, 260),
-      appliedParagraphStyles: Array.from(appliedPStyles),
-      appliedCharacterStyles: Array.from(appliedCStyles),
+      appliedParagraphStyles,
+      appliedCharacterStyles,
       referencedByFrameIds,
       referencedOnSpreadIds,
       referencedByMasterFrameIds,

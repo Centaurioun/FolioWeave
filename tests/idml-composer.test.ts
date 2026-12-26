@@ -261,6 +261,47 @@ test('round-trips entity-encoded style IDs (ParagraphStyle/Q&amp;A) and Turkish 
   assert.ok(outStory.appliedCharacterStyles.includes('CharacterStyle/Vurgu&1'));
 });
 
+test('inspectIdmlBuffer preserves interleaved Content/Br order, direct ParagraphStyleRange Br, and decodes Turkish XML entities', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  const zip = await JSZip.loadAsync(source);
+  zip.file(
+    'Stories/Story_u201.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u201">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+        <Content>&#x130;stanbul &amp; &#x131;zmir</Content>
+        <Br/>
+        <Content>D&#xFC;nya &lt;2026&gt;</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <Br/>
+    </ParagraphStyleRange>
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+        <Content>Son &quot;paragraf&quot; &apos;ok&apos;</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`,
+  );
+
+  const report = await inspectIdmlBuffer(await zip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'ordered-entities',
+    fileName: 'ordered-entities.idml',
+  });
+  const story = report.stories.find((item) => item.storyId === 'u201')!;
+  const expectedText = 'İstanbul & ızmir\nDünya <2026>\nSon "paragraf" \'ok\'';
+  assert.equal(story.editSafety, 'safe-editable');
+  assert.deepEqual(story.unsupportedConstructs, []);
+  assert.equal(story.sampleExcerpt, expectedText);
+  assert.equal(story.characterCount, expectedText.length);
+  assert.equal(story.wordCount, 8);
+  assert.equal(story.paragraphCount, 3);
+});
+
 test('round-trips DOCX XML entities through parseDocxBuffer and composeIdmlStories without double-escaping', async () => {
   const docxBuffer = await buildSyntheticDocxBuffer('complex-article');
   const article = await parseDocxBuffer(docxBuffer, {

@@ -29,6 +29,7 @@ import {
   IssueCompositionRequestSchema,
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
+  resolveIssueCompositionStyleMapping,
   SAFE_ISSUE_PLAN_ID_PATTERN,
   SafeIssuePlanIdSchema,
   SCHEMA_VERSION,
@@ -440,8 +441,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
           entry.orderIndex !== requested.blocks[entryIndex]?.orderIndex || entry.role !== requested.blocks[entryIndex]?.role)) {
           throw new Error(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
         }
-        const paragraphs = ledger.entries.map((entry) => {
-          const mapping = requested.roleStyleMappings.find((item) => item.role === entry.role);
+        const paragraphs = ledger.entries.map((entry, entryIndex) => {
+          const segment = article.segments[entryIndex];
+          const mapping = resolveIssueCompositionStyleMapping(requested.roleStyleMappings, {
+            role: entry.role,
+            styleName: segment?.styleName ?? null,
+          });
           if (!mapping?.paragraphStyleId) throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${entry.role}`);
           return { text: entry.text, paragraphStyleId: mapping.paragraphStyleId, characterStyleId: mapping.characterStyleId };
         });
@@ -486,13 +491,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
       : undefined;
   };
   const isBearerNativeCallbackRoute = (req: express.Request): boolean =>
-    (req.path === '/api/native-channel/report' && req.method === 'POST') ||
-    (req.path === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'));
+    (req.path.toLowerCase() === '/api/native-channel/report' && req.method === 'POST') ||
+    (req.path.toLowerCase() === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'));
   const isBrowserNavigableDownloadRoute = (req: express.Request): boolean =>
     req.method === 'GET' && (
-      /^\/api\/files\/[^/]+\/download$/.test(req.path) ||
-      /^\/api\/artifacts\/[^/]+\/download$/.test(req.path) ||
-      /^\/api\/issue-plans\/[^/]+\/export$/.test(req.path)
+      /^\/api\/files\/[^/]+\/download$/i.test(req.path) ||
+      /^\/api\/artifacts\/[^/]+\/download$/i.test(req.path) ||
+      /^\/api\/issue-plans\/[^/]+\/export$/i.test(req.path)
     );
   const isStandardLoopbackApiRequest = (req: express.Request): boolean => {
     const expectedOrigin = resolveExpectedOrigin(req);
@@ -531,7 +536,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.locals.localApiToken = localApiToken;
   app.locals.resolveExpectedOrigin = resolveExpectedOrigin;
   app.use((req, res, next) => {
-    if (req.path !== '/api' && !req.path.startsWith('/api/')) return next();
+    const normalizedPath = req.path.toLowerCase();
+    if (normalizedPath !== '/api' && !normalizedPath.startsWith('/api/')) return next();
     res.setHeader('Cache-Control', 'no-store');
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });

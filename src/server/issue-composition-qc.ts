@@ -261,8 +261,11 @@ export async function validateIssueCompositionOutput(
         outputSession.characterStyleIds.has(styleId));
       if (!allMapped || !characterStyleExists) throw new Error(`QC_CHARACTER_STYLE_MISMATCH:${expected.storyId}:${i}`);
     }
-    const outputStory = (outputSession.storiesById.get(expected.storyId) ?? [])[0];
-    if (!outputStory || outputStory.editSafety !== 'safe-editable') {
+    const outputStory = outputSession.storiesById.get(expected.storyId)?.[0];
+    if (!outputStory || outputStory.unsupportedConstructs.length > 0) {
+      throw new Error(`QC_UNSUPPORTED_STORY_STRUCTURE:${expected.storyId}`);
+    }
+    if (outputStory.editSafety !== 'safe-editable') {
       throw new Error(`QC_OUTPUT_STORY_NOT_ACTIVE_OR_SAFE:${expected.storyId}`);
     }
   }
