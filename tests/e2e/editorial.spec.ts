@@ -1,5 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from './fixtures.ts';
+import JSZip from 'jszip';
 import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
@@ -452,13 +453,13 @@ test('composes a synthetic output, reports its status, and reopens the completed
   const storyMappings = page.getByLabel('Etkin Story');
   const styleMappings = page.getByLabel('Mevcut paragraf stili');
   const characterMappings = page.getByLabel('Mevcut karakter stili');
-  const blockCount = await storyMappings.count();
-  expect(blockCount).toBeGreaterThan(0);
-  expect(await styleMappings.count()).toBe(blockCount);
-  for (let index = 0; index < blockCount; index += 1) {
-    const storyOption = await storyMappings.nth(index).locator('option').evaluateAll((options) => options.find((option) => /u310/.test(option.textContent ?? ''))?.getAttribute('value'));
-    expect(storyOption).toBeTruthy();
-    await storyMappings.nth(index).selectOption(storyOption!);
+  await expect(storyMappings).toHaveCount(1);
+  const storyOption = await storyMappings.first().locator('option').evaluateAll((options) => options.find((option) => /u310/.test(option.textContent ?? ''))?.getAttribute('value'));
+  expect(storyOption).toBeTruthy();
+  await storyMappings.first().selectOption(storyOption!);
+  const roleCount = await styleMappings.count();
+  expect(roleCount).toBeGreaterThan(0);
+  for (let index = 0; index < roleCount; index += 1) {
     await styleMappings.nth(index).selectOption({ index: 1 });
   }
   for (let index = 0; index < await characterMappings.count(); index += 1) {
@@ -1382,3 +1383,180 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
   await expect(page.getByRole('heading', { name: projectAName, exact: true })).toBeVisible();
 });
+
+async function buildMultiBlockSyntheticDocx(title: string, bodyParagraphCount: number): Promise<Buffer> {
+  const zip = await JSZip.loadAsync(await buildSyntheticDocxBuffer('plain-article'));
+  const paragraphs: string[] = [
+    `<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>${title}</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:pStyle w:val="Quote"/></w:pPr><w:r><w:t>${title} öne çıkan alıntı bloğu</w:t></w:r></w:p>`,
+  ];
+  for (let i = 1; i <= bodyParagraphCount; i += 1) {
+    paragraphs.push(
+      `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>${title} gövde paragraf ${i}: İstanbul ve Anadolu mimarisi üzerine notlar.</w:t></w:r></w:p>`
+    );
+  }
+  const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    ${paragraphs.join('\n    ')}
+    <w:sectPr/>
+  </w:body>
+</w:document>`;
+  zip.file('word/document.xml', documentXml);
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+test('composes a populated multi-article 120+ block issue with article Story seeding, role mapping, pagination, and proposal digest', async ({ page }) => {
+  const apiHeaders = await getLocalApiHeaders(page);
+  const projectName = `[Multi-Article Composer E2E] ${Date.now()}`;
+  const createRes = await page.request.post('/api/projects', {
+    headers: apiHeaders,
+    data: { name: projectName, publicationTitle: 'Synthetic Magazine Press' },
+  });
+  expect(createRes.status()).toBe(201);
+  const { project } = (await createRes.json()) as { project: { projectId: string } };
+
+  const uploadFile = async (filename: string, buffer: Buffer) => {
+    const res = await page.request.post(`/api/projects/${project.projectId}/files`, {
+      headers: apiHeaders,
+      multipart: {
+        file: {
+          name: filename,
+          mimeType: 'application/octet-stream',
+          buffer,
+        },
+      },
+    });
+    expect(res.status()).toBe(201);
+    return res.json();
+  };
+
+  await uploadFile('issue-three-stories.idml', await buildSyntheticIdmlBuffer('three-active-stories'));
+  await uploadFile('kapak-dosyasi.docx', await buildMultiBlockSyntheticDocx('Kapak Dosyası Modernizm', 60));
+  await uploadFile('kent-bellegi.docx', await buildMultiBlockSyntheticDocx('Kent Belleği Söyleşisi', 60));
+
+  const snapshotRes = await page.request.get(`/api/projects/${project.projectId}`, {
+    headers: apiHeaders,
+  });
+  expect(snapshotRes.status()).toBe(200);
+  const snapshot = await snapshotRes.json();
+  const idmlFile = snapshot.files.find((f: { kind: string }) => f.kind === 'idml');
+  const idmlReport = snapshot.idmlReports[idmlFile.fileId];
+  const editableStories = idmlReport.stories.filter(
+    (s: { isActive: boolean; editSafety: string; unsupportedConstructs: string[] }) =>
+      s.isActive && s.editSafety === 'safe-editable' && s.unsupportedConstructs.length === 0
+  );
+  expect(editableStories.length).toBeGreaterThanOrEqual(2);
+  expect(snapshot.articles.length).toBe(2);
+
+  // Seed plan with both articles and pre-seed article 1's targetStoryId
+  const plan = snapshot.issuePlans[0];
+  const fallbackArchetype = snapshot.archetypes?.[0]?.archetypeId ?? 'synthetic-source-grounded';
+  const patchPlanRes = await page.request.patch(`/api/issue-plans/${plan.planId}`, {
+    headers: apiHeaders,
+    data: {
+      expectedVersion: plan.version,
+      articles: [
+        {
+          articleId: snapshot.articles[0].articleId,
+          position: 1,
+          sectionLabel: 'Dosya',
+          archetypeCandidates: [fallbackArchetype],
+          estimatedPages: { min: 2, max: 4, source: 'heuristic-unmeasured' },
+          targetIssueFileId: idmlFile.fileId,
+          targetStoryId: editableStories[0].storyId,
+          bindingStatus: 'confirmed',
+          locked: false,
+          reviewRequired: false,
+        },
+        {
+          articleId: snapshot.articles[1].articleId,
+          position: 2,
+          sectionLabel: 'Söyleşi',
+          archetypeCandidates: [fallbackArchetype],
+          estimatedPages: { min: 2, max: 4, source: 'heuristic-unmeasured' },
+          targetIssueFileId: idmlFile.fileId,
+          targetStoryId: editableStories[1].storyId,
+          bindingStatus: 'confirmed',
+          locked: false,
+          reviewRequired: false,
+        },
+      ],
+    },
+  });
+  expect(patchPlanRes.status(), await patchPlanRes.text()).toBe(200);
+
+  await page.goto('/');
+  await page.getByLabel(projectSelect).selectOption(project.projectId);
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+
+  const composer = page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' });
+  await expect(composer).toBeVisible();
+  await expect(composer).toContainText('Yaklaşık yapısal IDML · Adobe InDesign renderı değildir');
+  await expect(composer).toContainText('Native InDesign: NOT TESTED');
+
+  // Column 1: pagination on 62-block article (124 total blocks across 2 articles)
+  await expect(composer).toContainText('50 / 62 blok gösteriliyor');
+  await composer.getByRole('button', { name: 'Daha fazla yükle' }).click();
+  await expect(composer).toContainText('62 / 62 blok gösteriliyor');
+
+  // Column 1: role filter & Turkish search
+  await composer.getByLabel('Rol filtresi').selectOption('pullQuote');
+  await expect(composer).toContainText('1 / 1 blok gösteriliyor');
+  await composer.getByLabel('Rol filtresi').selectOption('all');
+  await composer.getByLabel('Blok ara').fill('istanbul');
+  await expect(composer).toContainText('50 / 60 blok gösteriliyor');
+  await composer.getByLabel('Blok ara').fill('');
+
+  // Column 2: article 1 Story pre-seeded from plan + role-level style cards (3 roles, not 62 block selects)
+  await expect(composer).toContainText('Plandan dolduruldu');
+  await expect(composer).toContainText('Rol bazlı stil eşlemesi (3 benzersiz rol)');
+  const art1Id = snapshot.articles[0].articleId;
+  const art2Id = snapshot.articles[1].articleId;
+  await expect(composer.locator(`#story-${art1Id}`)).toHaveValue(editableStories[0].storyId);
+
+  const paragraphStyleId = idmlReport.styles.find((s: { kind: string }) => s.kind === 'paragraph').styleId;
+  for (const role of ['headline', 'pullQuote', 'body']) {
+    await composer.locator(`#style-${art1Id}-${role}`).selectOption(paragraphStyleId);
+  }
+
+  // Switch active article to article 2; article 1's Story must be excluded
+  await composer.locator('#composer-current-article').selectOption(art2Id);
+  await expect(composer.locator(`#story-${art2Id} option[value="${editableStories[0].storyId}"]`)).toHaveCount(0);
+  await composer.locator(`#story-${art2Id}`).selectOption(editableStories[1].storyId);
+  for (const role of ['headline', 'pullQuote', 'body']) {
+    await composer.locator(`#style-${art2Id}-${role}`).selectOption(paragraphStyleId);
+  }
+
+  // Column 3: 2 / 2 hazır, collapsible block inspector expands on demand
+  await expect(composer).toContainText('2 / 2 hazır');
+  const expandBtn = composer.getByRole('button', { name: /Blokları genişlet \(62\)/ }).first();
+  await expandBtn.click();
+  await expect(composer.getByRole('button', { name: 'Blokları daralt' })).toBeVisible();
+  await expect(composer).toContainText('50 / 62 blok');
+
+  // Confirm proposal digest and submit composition
+  const confirmCheckbox = composer.getByRole('checkbox', {
+    name: /Yukarıdaki tüm kaynakları/,
+  });
+  await confirmCheckbox.check();
+  await expect(composer).toContainText('Onaylanan teklif SHA-256:');
+
+  if (process.env.CAPTURE_COMPOSER_SCREENSHOT) {
+    await composer.screenshot({ path: '/tmp/composer-populated-ready.png' });
+  }
+
+  const composeBtn = composer.getByRole('button', { name: 'Tek sayı çıktısı oluştur' });
+  await expect(composeBtn).toBeEnabled();
+  await composeBtn.click();
+
+  await expect(composer.getByRole('status')).toContainText('Sayı düzeyinde yapısal taslak ve QC tamamlandı');
+  await expect(composer.getByRole('link', { name: 'Tek IDML çıktısını indir' })).toBeVisible();
+  await expect(composer.getByRole('link', { name: 'Tek QC raporunu indir' })).toBeVisible();
+
+  const axeAudit = await new AxeBuilder({ page })
+    .include('[aria-label="Düzenlenebilir sayı oluşturucu"]')
+    .analyze();
+  expect(axeAudit.violations).toEqual([]);
+});
+

@@ -62,12 +62,13 @@ test('synthetic browser file-picker upload reaches IDML inspection and DOCX libr
   const storyMappings = page.getByLabel('Etkin Story');
   const styleMappings = page.getByLabel('Mevcut paragraf stili');
   const characterMappings = page.getByLabel('Mevcut karakter stili');
-  const blockCount = await storyMappings.count();
-  expect(blockCount).toBeGreaterThan(0);
-  for (let index = 0; index < blockCount; index += 1) {
-    const storyOption = await storyMappings.nth(index).locator('option').evaluateAll((options) => options.find((option) => /u310/.test(option.textContent ?? ''))?.getAttribute('value'));
-    expect(storyOption).toBeTruthy();
-    await storyMappings.nth(index).selectOption(storyOption!);
+  await expect(storyMappings).toHaveCount(1);
+  const storyOption = await storyMappings.first().locator('option').evaluateAll((options) => options.find((option) => /u310/.test(option.textContent ?? ''))?.getAttribute('value'));
+  expect(storyOption).toBeTruthy();
+  await storyMappings.first().selectOption(storyOption!);
+  const roleCount = await styleMappings.count();
+  expect(roleCount).toBeGreaterThan(0);
+  for (let index = 0; index < roleCount; index += 1) {
     await styleMappings.nth(index).selectOption({ index: 1 });
   }
   for (let index = 0; index < await characterMappings.count(); index += 1) {
