@@ -86,12 +86,12 @@ test('package.json scripts target existing files, omit retired/misleading script
   assert.equal(scripts.preview, undefined, 'misleading backend-less preview script must be omitted');
   assert.equal(scripts['native:publish'], undefined, 'retired native:publish script must be omitted');
   assert.equal(scripts.clean, 'rm -rf dist dist-server');
-  assert.equal(scripts['backup:local'], 'tsx tools/local-backup.ts');
+  assert.equal(scripts['backup:local'], 'node dist-server/local-backup.js');
   assert.equal(
     scripts['authority:provision'],
-    'node --import tsx tools/native-inspector/provision-execution-authority.ts',
+    'node dist-server/provision-execution-authority.js',
   );
-  assert.equal(scripts['native:recover'], 'tsx tools/native-inspector/run-coordinated-recovery.ts');
+  assert.equal(scripts['native:recover'], 'node dist-server/run-coordinated-recovery.js');
 
   const buildOutputs = new Set<string>();
   for (const buildScript of [scripts.build, scripts['build:server']]) {
@@ -163,6 +163,16 @@ test('package.json and bun.lock omit unused motion/autoprefixer, keep lockfileVe
 
   const rootWorkspace = lockfile.workspaces?.[''];
   assert.ok(rootWorkspace, 'bun.lock must contain root workspace entry');
+  assert.deepEqual(
+    rootWorkspace.dependencies ?? {},
+    manifest.dependencies ?? {},
+    'bun.lock root workspace dependencies must stay synchronized with package.json',
+  );
+  assert.deepEqual(
+    rootWorkspace.devDependencies ?? {},
+    manifest.devDependencies ?? {},
+    'bun.lock root workspace devDependencies must stay synchronized with package.json',
+  );
   assert.equal(rootWorkspace.dependencies?.motion, undefined, 'bun.lock workspace must not list motion');
   assert.equal(rootWorkspace.devDependencies?.autoprefixer, undefined, 'bun.lock workspace must not list autoprefixer');
   assert.equal(rootWorkspace.devDependencies?.esbuild, '^0.28.0', 'bun.lock workspace must list esbuild ^0.28.0');

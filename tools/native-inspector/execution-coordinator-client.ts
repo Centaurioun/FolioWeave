@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { request } from 'node:http';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export type CoordinatorAction = 'execute' | 'status' | 'retire' | 'recover-reservation' | 'revoke-approval' | 'expire-approval' | 'recovery-binding' | 'pre-intent-recovery';
@@ -161,4 +161,8 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) void main();
+if (
+  process.argv[1] &&
+  basename(resolve(process.argv[1])) === 'execution-coordinator-client.ts' &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) void main();

@@ -20,6 +20,9 @@ test('package.json runs scripts.start on compiled dist-server bundle with tsx an
 
   assert.equal(pkg.scripts?.start, 'NODE_ENV=production node dist-server/server.js');
   assert.equal(pkg.scripts?.['mcp:stdio'], 'node dist-server/mcp-stdio.js');
+  assert.equal(pkg.scripts?.['backup:local'], 'node dist-server/local-backup.js');
+  assert.equal(pkg.scripts?.['authority:provision'], 'node dist-server/provision-execution-authority.js');
+  assert.equal(pkg.scripts?.['native:recover'], 'node dist-server/run-coordinated-recovery.js');
   assert.equal(pkg.scripts?.dev, 'tsx server.ts');
 
   assert.equal(pkg.dependencies?.tsx, undefined, 'tsx must not be required in production dependencies when using compiled bundles');

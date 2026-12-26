@@ -44,12 +44,12 @@ test('every file path referenced in package.json scripts exists and stale/retire
   assert.equal(scripts['preview'], undefined, 'backend-less preview script must remain removed');
   assert.equal(scripts['native:publish'], undefined, 'retired native:publish script must remain removed');
   assert.equal(scripts['clean'], 'rm -rf dist dist-server');
-  assert.equal(scripts['backup:local'], 'tsx tools/local-backup.ts');
+  assert.equal(scripts['backup:local'], 'node dist-server/local-backup.js');
   assert.equal(
     scripts['authority:provision'],
-    'node --import tsx tools/native-inspector/provision-execution-authority.ts',
+    'node dist-server/provision-execution-authority.js',
   );
-  assert.equal(scripts['native:recover'], 'tsx tools/native-inspector/run-coordinated-recovery.ts');
+  assert.equal(scripts['native:recover'], 'node dist-server/run-coordinated-recovery.js');
 
   const buildOutputs = new Set<string>();
   for (const buildScript of [scripts['build'], scripts['build:server']]) {

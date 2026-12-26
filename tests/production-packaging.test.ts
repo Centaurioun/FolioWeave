@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +12,7 @@ function readRepoFile(relativePath: string): string {
   return readFileSync(path.join(repoRoot, relativePath), 'utf8');
 }
 
-test('package.json compiles server bundles with esbuild and excludes build tools from production dependencies', () => {
+test('package.json compiles all five production/operator bundles with esbuild and excludes build tools from production dependencies', () => {
   const pkg = JSON.parse(readRepoFile('package.json')) as {
     scripts: Record<string, string>;
     dependencies: Record<string, string>;
@@ -20,15 +22,129 @@ test('package.json compiles server bundles with esbuild and excludes build tools
   assert.equal(pkg.scripts.start, 'NODE_ENV=production node dist-server/server.js');
   assert.equal(pkg.scripts['mcp:stdio'], 'node dist-server/mcp-stdio.js');
   assert.equal(pkg.scripts['mcp:stdio:dev'], 'tsx src/server/mcp/stdio.ts');
+  assert.equal(pkg.scripts['backup:local'], 'node dist-server/local-backup.js');
+  assert.equal(pkg.scripts['authority:provision'], 'node dist-server/provision-execution-authority.js');
+  assert.equal(pkg.scripts['native:recover'], 'node dist-server/run-coordinated-recovery.js');
   assert.match(pkg.scripts.build, /vite build/);
-  assert.match(pkg.scripts.build, /esbuild server\.ts .*--packages=external .*--outfile=dist-server\/server\.js/);
-  assert.match(pkg.scripts.build, /esbuild src\/server\/mcp\/stdio\.ts .*--packages=external .*--outfile=dist-server\/mcp-stdio\.js/);
+
+  const expectedBundles: ReadonlyArray<readonly [string, string]> = [
+    ['server.ts', 'dist-server/server.js'],
+    ['src/server/mcp/stdio.ts', 'dist-server/mcp-stdio.js'],
+    ['tools/local-backup.ts', 'dist-server/local-backup.js'],
+    ['tools/native-inspector/provision-execution-authority.ts', 'dist-server/provision-execution-authority.js'],
+    ['tools/native-inspector/run-coordinated-recovery.ts', 'dist-server/run-coordinated-recovery.js'],
+  ];
+
+  for (const [entry, outfile] of expectedBundles) {
+    const escapedEntry = entry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escapedOutfile = outfile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp(`esbuild ${escapedEntry} .*--packages=external .*--outfile=${escapedOutfile}`);
+    assert.match(pkg.scripts['build:server'], pattern, `build:server must compile ${entry} to ${outfile}`);
+    assert.match(pkg.scripts.build, pattern, `build must compile ${entry} to ${outfile}`);
+  }
+
   assert.match(pkg.scripts.clean, /dist/);
   assert.match(pkg.scripts.clean, /dist-server/);
 
   for (const devOnlyPkg of ['tsx', 'vite', '@vitejs/plugin-react', '@tailwindcss/vite', 'esbuild']) {
     assert.equal(pkg.dependencies[devOnlyPkg], undefined, `${devOnlyPkg} must not be in production dependencies`);
     assert.ok(pkg.devDependencies[devOnlyPkg], `${devOnlyPkg} must remain in devDependencies`);
+  }
+});
+
+test('bundled operator modules preserve asset path resolution and prevent spurious helper CLI execution', () => {
+  const coordinatorClient = readRepoFile('tools/native-inspector/execution-coordinator-client.ts');
+  assert.match(
+    coordinatorClient,
+    /basename\(resolve\(process\.argv\[1\]\)\)\s*===\s*['"]execution-coordinator-client\.ts['"]/,
+    'execution-coordinator-client.ts must guard its CLI main() by filename so bundling into run-coordinated-recovery.js does not trigger it',
+  );
+
+  const appleEventRunner = readRepoFile('packages/native-bridge/src/appleevent-runner.ts');
+  assert.match(
+    appleEventRunner,
+    /path\.basename\(PACKAGE_DIR\)\s*===\s*['"]dist-server['"]/,
+    'appleevent-runner.ts must resolve DEFAULT_WORKSPACE_ROOT cleanly when bundled into dist-server/',
+  );
+
+  const nativeChannelService = readRepoFile('src/server/native-channel-service.ts');
+  assert.match(
+    nativeChannelService,
+    /path\.basename\(MODULE_DIR\)\s*===\s*['"]dist-server['"]/,
+    'native-channel-service.ts must resolve CHANNEL_PLUGIN_PATH cleanly when bundled into dist-server/',
+  );
+});
+
+test('compiled operator and mcp:stdio bundles run on plain node, forward arguments, preserve exit status, and enforce non-mutating guards', () => {
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-prod-cli-'));
+  const esbuildBin = path.join(repoRoot, 'node_modules', '.bin', 'esbuild');
+
+  try {
+    writeFileSync(path.join(tempRoot, 'package.json'), '{"type":"module"}\n', 'utf8');
+    symlinkSync(path.join(repoRoot, 'node_modules'), path.join(tempRoot, 'node_modules'));
+
+    const targets: ReadonlyArray<readonly [string, string]> = [
+      ['src/server/mcp/stdio.ts', 'mcp-stdio.js'],
+      ['tools/local-backup.ts', 'local-backup.js'],
+      ['tools/native-inspector/provision-execution-authority.ts', 'provision-execution-authority.js'],
+      ['tools/native-inspector/run-coordinated-recovery.ts', 'run-coordinated-recovery.js'],
+    ];
+
+    for (const [entry, outName] of targets) {
+      execFileSync(
+        esbuildBin,
+        [
+          path.join(repoRoot, entry),
+          '--bundle',
+          '--platform=node',
+          '--format=esm',
+          '--packages=external',
+          `--outfile=${path.join(tempRoot, outName)}`,
+        ],
+        { cwd: repoRoot, stdio: 'pipe' },
+      );
+    }
+
+    // 1. backup:local rejects invalid arguments with usage error and exit code 1 (no filesystem mutation)
+    const backupProbe = spawnSync(process.execPath, [path.join(tempRoot, 'local-backup.js'), '--invalid-arg'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    });
+    assert.equal(backupProbe.status, 1);
+    assert.match(backupProbe.stderr, /Usage:/);
+
+    // 2. authority:provision rejects missing explicit confirmation flag with exit code 1 (no directory mutation)
+    const provisionProbe = spawnSync(
+      process.execPath,
+      [path.join(tempRoot, 'provision-execution-authority.js'), '--data-root', tempRoot],
+      { cwd: repoRoot, encoding: 'utf8' },
+    );
+    assert.equal(provisionProbe.status, 1);
+    assert.match(provisionProbe.stderr, /--confirm-initialize-execution-authority/);
+
+    // 3. native:recover refuses missing explicit confirmation with exit code 1 and does not trigger execution-coordinator-client main()
+    const recoverProbe = spawnSync(
+      process.execPath,
+      [path.join(tempRoot, 'run-coordinated-recovery.js'), '--origin', 'http://127.0.0.1:3000'],
+      { cwd: repoRoot, encoding: 'utf8' },
+    );
+    assert.equal(recoverProbe.status, 1);
+    assert.match(recoverProbe.stderr, /Coordinated recovery refused or remains uncertain/);
+    assert.doesNotMatch(recoverProbe.stderr, /Usage: <execute\|status\|retire\|recover-reservation>/);
+
+    // 4. mcp:stdio fails preflight cleanly with structured JSON and exit code 1 on non-existent data dir (no live MCP session)
+    const missingDataDir = path.join(tempRoot, 'does-not-exist');
+    const mcpProbe = spawnSync(process.execPath, [path.join(tempRoot, 'mcp-stdio.js')], {
+      cwd: repoRoot,
+      env: { ...process.env, FOLIOWEAVE_DATA_DIR: missingDataDir },
+      encoding: 'utf8',
+    });
+    assert.equal(mcpProbe.status, 1);
+    const mcpPayload = JSON.parse(mcpProbe.stderr.trim()) as { error: string; code: string };
+    assert.equal(mcpPayload.error, 'MCP_STDIO_PREFLIGHT_FAILED');
+    assert.equal(mcpPayload.code, 'DATA_DIR_NOT_FOUND');
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
   }
 });
 
