@@ -292,4 +292,31 @@ export class EditorialOverrideTraceLedger {
     }
     return { valid: true, count: this.traces.length };
   }
+
+  static fromJSON(rawTraces: unknown): EditorialOverrideTraceLedger {
+    if (!Array.isArray(rawTraces)) {
+      throw new Error('INVALID_OVERRIDE_TRACE_LEDGER: Expected an array of override traces.');
+    }
+    const ledger = new EditorialOverrideTraceLedger();
+    for (let i = 0; i < rawTraces.length; i++) {
+      const check = verifyEditorialOverrideTrace(rawTraces[i]);
+      if (!check.valid) {
+        throw new Error(`INVALID_OVERRIDE_TRACE_LEDGER[${i}]: ${check.errors.join(' | ')}`);
+      }
+      ledger.traces.push(
+        Object.freeze({
+          ...check.trace,
+          originalRecommendation: Object.freeze({
+            ...check.trace.originalRecommendation,
+            rankedArchetypeIds: [...check.trace.originalRecommendation.rankedArchetypeIds],
+          }),
+        })
+      );
+    }
+    const verification = ledger.verifyChain();
+    if (!verification.valid) {
+      throw new Error(`OVERRIDE_TRACE_CHAIN_INVALID: ${verification.error}`);
+    }
+    return ledger;
+  }
 }
