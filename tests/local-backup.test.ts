@@ -5,7 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ProjectRepository } from '../src/server/repository.ts';
-import { acquireLocalDataLease, createLocalBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
+import {
+  RestoreTransactionJournalSchema,
+  acquireLocalDataLease,
+  createLocalBackup,
+  restoreLocalBackup,
+  setRestoreRenameForTest,
+} from '../src/server/local-backup.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 
 async function tempRoot(prefix: string) {
@@ -183,4 +189,209 @@ test('restore rejects a backup with no completion manifest and manifest path tra
   manifest.files[0]!.path = '../../outside.txt';
   await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
   await assert.rejects(restoreLocalBackup(traversed, path.join(root, 'traversal-restore')), /unsafe path/i);
+});
+
+test('local restore cleans up staged dir and transaction journal on failed rename without leaking empty target', async (t) => {
+  const root = await tempRoot('folioweave-backup-rename-fail-');
+  t.after(async () => {
+    setRestoreRenameForTest(null);
+    await rm(root, { recursive: true, force: true });
+  });
+  const sourceRoot = path.join(root, 'source');
+  const backupPath = path.join(root, 'backup');
+  const target = path.join(root, 'restored');
+  const journalPath = path.join(root, '.restored.folioweave-restore-tx.json');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  await createLocalBackup(sourceRoot, backupPath);
+
+  let observedStagedMode = 0;
+  let observedJournalMode = 0;
+  let observedJournalPhase = '';
+  let targetExistedBeforeRename = true;
+  setRestoreRenameForTest(async (from, to) => {
+    observedStagedMode = (await lstat(String(from))).mode & 0o777;
+    const journalStat = await lstat(journalPath);
+    observedJournalMode = journalStat.mode & 0o777;
+    const journal = RestoreTransactionJournalSchema.parse(JSON.parse(await readFile(journalPath, 'utf8')));
+    observedJournalPhase = journal.phase;
+    assert.equal(journal.targetName, path.basename(String(to)));
+    assert.equal(journal.stagedName, path.basename(String(from)));
+    try {
+      await lstat(String(to));
+      targetExistedBeforeRename = true;
+    } catch (error) {
+      targetExistedBeforeRename = (error as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+    const err = Object.assign(new Error('synthetic rename failure'), { code: 'EIO' });
+    throw err;
+  });
+
+  await assert.rejects(restoreLocalBackup(backupPath, target), /synthetic rename failure/);
+  assert.equal(observedStagedMode, 0o700, 'staged directory must be chmod 0o700 before rename');
+  assert.equal(observedJournalMode, 0o600, 'transaction journal must be mode 0o600');
+  assert.equal(observedJournalPhase, 'publishing', 'transaction journal must be in publishing phase before rename');
+  assert.equal(targetExistedBeforeRename, false, 'target must not be pre-created before rename');
+
+  await assert.rejects(lstat(target), { code: 'ENOENT' });
+  await assert.rejects(lstat(journalPath), { code: 'ENOENT' });
+  const entries = await readdir(root);
+  assert.equal(entries.some((entry) => entry.startsWith('.restored.restore-')), false);
+
+  // Immediate retry succeeds cleanly after clearing fault injection
+  setRestoreRenameForTest(null);
+  await restoreLocalBackup(backupPath, target);
+  assert.equal((await lstat(target)).mode & 0o777, 0o700);
+  await assert.rejects(lstat(journalPath), { code: 'ENOENT' });
+});
+
+test('local restore reconciles valid crash journals (staging residue and matching empty reserved target) and preserves non-matching targets', async (t) => {
+  const root = await tempRoot('folioweave-backup-crash-reconcile-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const backupPath = path.join(root, 'backup');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  await createLocalBackup(sourceRoot, backupPath);
+
+  // 1. Simulated crash during staging with leftover staging dir and valid journal
+  const target1 = path.join(root, 'restored-staging');
+  const staged1Name = `.restored-staging.restore-${crypto.randomUUID()}`;
+  const staged1 = path.join(root, staged1Name);
+  const journal1 = path.join(root, '.restored-staging.folioweave-restore-tx.json');
+  await mkdir(staged1, { mode: 0o700 });
+  await writeFile(path.join(staged1, 'partial.tmp'), 'leftover', { mode: 0o600 });
+  await writeFile(journal1, JSON.stringify({
+    schemaVersion: 1,
+    format: 'folioweave-restore-tx-v1',
+    targetName: 'restored-staging',
+    stagedName: staged1Name,
+    phase: 'staging',
+    createdAt: new Date().toISOString(),
+  }), { mode: 0o600 });
+
+  await restoreLocalBackup(backupPath, target1);
+  await assert.rejects(lstat(staged1), { code: 'ENOENT' });
+  await assert.rejects(lstat(journal1), { code: 'ENOENT' });
+  assert.ok((await lstat(target1)).isDirectory());
+
+  // 2. Simulated crash with empty reserved target matching (dev, ino)
+  const target2 = path.join(root, 'restored-reserved');
+  const staged2Name = `.restored-reserved.restore-${crypto.randomUUID()}`;
+  const staged2 = path.join(root, staged2Name);
+  const journal2 = path.join(root, '.restored-reserved.folioweave-restore-tx.json');
+  await mkdir(staged2, { mode: 0o700 });
+  await mkdir(target2, { mode: 0o700 });
+  const target2Stat = await lstat(target2);
+  await writeFile(journal2, JSON.stringify({
+    schemaVersion: 1,
+    format: 'folioweave-restore-tx-v1',
+    targetName: 'restored-reserved',
+    stagedName: staged2Name,
+    phase: 'publishing',
+    reservedTarget: { dev: target2Stat.dev, ino: target2Stat.ino },
+    createdAt: new Date().toISOString(),
+  }), { mode: 0o600 });
+
+  await restoreLocalBackup(backupPath, target2);
+  await assert.rejects(lstat(staged2), { code: 'ENOENT' });
+  await assert.rejects(lstat(journal2), { code: 'ENOENT' });
+  assert.ok((await lstat(target2)).isDirectory());
+
+  // 3. Journal referencing a non-empty target (or mismatched inode) must NEVER delete target
+  const target3 = path.join(root, 'restored-preserve');
+  const staged3Name = `.restored-preserve.restore-${crypto.randomUUID()}`;
+  const journal3 = path.join(root, '.restored-preserve.folioweave-restore-tx.json');
+  await mkdir(target3, { mode: 0o700 });
+  await writeFile(path.join(target3, 'user-file.txt'), 'do-not-delete', { mode: 0o600 });
+  const target3Stat = await lstat(target3);
+  await writeFile(journal3, JSON.stringify({
+    schemaVersion: 1,
+    format: 'folioweave-restore-tx-v1',
+    targetName: 'restored-preserve',
+    stagedName: staged3Name,
+    phase: 'publishing',
+    reservedTarget: { dev: target3Stat.dev, ino: target3Stat.ino },
+    createdAt: new Date().toISOString(),
+  }), { mode: 0o600 });
+
+  await assert.rejects(restoreLocalBackup(backupPath, target3), /already exist/i);
+  assert.equal(await readFile(path.join(target3, 'user-file.txt'), 'utf8'), 'do-not-delete');
+});
+
+test('local restore rejects malformed, oversized, loose-permission, and symlinked transaction journals fail-closed', async (t) => {
+  const root = await tempRoot('folioweave-backup-bad-journal-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const backupPath = path.join(root, 'backup');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  await createLocalBackup(sourceRoot, backupPath);
+
+  const siblingKeep = path.join(root, 'sibling-keep');
+  await mkdir(siblingKeep, { mode: 0o700 });
+  await writeFile(path.join(siblingKeep, 'important.txt'), 'keep', { mode: 0o600 });
+
+  const target = path.join(root, 'restored');
+  const journalPath = path.join(root, '.restored.folioweave-restore-tx.json');
+
+  // Malformed JSON
+  await writeFile(journalPath, '{not-valid-json', { mode: 0o600 });
+  await assert.rejects(restoreLocalBackup(backupPath, target), /journal is malformed/i);
+  assert.ok((await lstat(journalPath)).isFile());
+  assert.equal(await readFile(path.join(siblingKeep, 'important.txt'), 'utf8'), 'keep');
+  await rm(journalPath);
+
+  // Oversized journal (>4096 bytes)
+  await writeFile(journalPath, 'x'.repeat(5000), { mode: 0o600 });
+  await assert.rejects(restoreLocalBackup(backupPath, target), /unsafe or exceeds size limit/i);
+  await rm(journalPath);
+
+  // Loose permissions (0o644)
+  await writeFile(journalPath, JSON.stringify({
+    schemaVersion: 1,
+    format: 'folioweave-restore-tx-v1',
+    targetName: 'restored',
+    stagedName: `.restored.restore-${crypto.randomUUID()}`,
+    phase: 'staging',
+    createdAt: new Date().toISOString(),
+  }), { mode: 0o600 });
+  await chmod(journalPath, 0o644);
+  await assert.rejects(restoreLocalBackup(backupPath, target), /unsafe or exceeds size limit/i);
+  await rm(journalPath);
+
+  // Traversal / non-staging sibling name in stagedName
+  await writeFile(journalPath, JSON.stringify({
+    schemaVersion: 1,
+    format: 'folioweave-restore-tx-v1',
+    targetName: 'restored',
+    stagedName: 'sibling-keep',
+    phase: 'staging',
+    createdAt: new Date().toISOString(),
+  }), { mode: 0o600 });
+  await assert.rejects(restoreLocalBackup(backupPath, target), /journal is malformed/i);
+  assert.equal(await readFile(path.join(siblingKeep, 'important.txt'), 'utf8'), 'keep');
+  await rm(journalPath);
+
+  // Symlinked journal
+  const decoy = path.join(root, 'decoy-journal.json');
+  await writeFile(decoy, JSON.stringify({
+    schemaVersion: 1,
+    format: 'folioweave-restore-tx-v1',
+    targetName: 'restored',
+    stagedName: `.restored.restore-${crypto.randomUUID()}`,
+    phase: 'staging',
+    createdAt: new Date().toISOString(),
+  }), { mode: 0o600 });
+  await symlink(decoy, journalPath);
+  await assert.rejects(restoreLocalBackup(backupPath, target), /unsafe or exceeds size limit/i);
+  assert.ok((await lstat(decoy)).isFile());
+  assert.equal(await readFile(path.join(siblingKeep, 'important.txt'), 'utf8'), 'keep');
+  await rm(journalPath);
+
+  // Unrecorded existing empty directory is preserved
+  const unrecordedEmpty = path.join(root, 'unrecorded-empty');
+  await mkdir(unrecordedEmpty, { mode: 0o700 });
+  await assert.rejects(restoreLocalBackup(backupPath, unrecordedEmpty), /already exist/i);
+  assert.ok((await lstat(unrecordedEmpty)).isDirectory());
 });

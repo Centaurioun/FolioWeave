@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { link, lstat, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { acquireLocalDataLease, createApplicationBackup, restoreApplicationBackup } from '../src/server/local-backup.ts';
+import {
+  RestoreTransactionJournalSchema,
+  acquireLocalDataLease,
+  createApplicationBackup,
+  restoreApplicationBackup,
+  setRestoreRenameForTest,
+} from '../src/server/local-backup.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
@@ -394,4 +400,112 @@ test('application backup refuses a terminal job with a missing result artifact',
   await jobs.transition(job.jobId, 'running');
   await jobs.transition(job.jobId, 'succeeded', { resultArtifactIds: ['art_00000000-0000-0000-0000-000000000000'] });
   await assert.rejects(createApplicationBackup(dataRoot, path.join(root, 'backup')), /result artifact lineage is inconsistent/);
+});
+
+test('application restore cleans up staged dir, journal, and lease on failed rename without leaking empty target', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-rename-fail-'));
+  t.after(async () => {
+    setRestoreRenameForTest(null);
+    await rm(root, { recursive: true, force: true });
+  });
+  const { bundle } = await applicationBackupWithReport(root);
+  const target = path.join(root, 'restored');
+  const journalPath = path.join(root, '.restored.folioweave-restore-tx.json');
+
+  let observedStagedMode = 0;
+  let observedJournalPhase = '';
+  let targetExistedBeforeRename = true;
+  setRestoreRenameForTest(async (from, to) => {
+    observedStagedMode = (await lstat(String(from))).mode & 0o777;
+    const journal = RestoreTransactionJournalSchema.parse(JSON.parse(await readFile(journalPath, 'utf8')));
+    observedJournalPhase = journal.phase;
+    assert.equal(journal.targetName, path.basename(String(to)));
+    assert.equal(journal.stagedName, path.basename(String(from)));
+    try {
+      await lstat(String(to));
+      targetExistedBeforeRename = true;
+    } catch (error) {
+      targetExistedBeforeRename = (error as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+    throw Object.assign(new Error('synthetic application rename failure'), { code: 'EIO' });
+  });
+
+  await assert.rejects(restoreApplicationBackup(bundle, target), /synthetic application rename failure/);
+  assert.equal(observedStagedMode, 0o700);
+  assert.equal(observedJournalPhase, 'publishing');
+  assert.equal(targetExistedBeforeRename, false);
+  await assertRestoreFailureLeavesNoResidue(root, target);
+  await assert.rejects(lstat(journalPath), { code: 'ENOENT' });
+
+  // Retry succeeds cleanly once rename works
+  setRestoreRenameForTest(null);
+  await restoreApplicationBackup(bundle, target);
+  assert.equal((await lstat(target)).mode & 0o777, 0o700);
+  await assert.rejects(lstat(journalPath), { code: 'ENOENT' });
+});
+
+test('application restore reconciles valid crash journals and rejects malformed or symlinked journals fail-closed', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-crash-journal-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle } = await applicationBackupWithReport(root);
+
+  // 1. Valid crash journal with leftover staging dir + empty reserved target self-heals
+  const target = path.join(root, 'restored');
+  const stagedName = `.restored.restore-${randomUUID()}`;
+  const staged = path.join(root, stagedName);
+  const journalPath = path.join(root, '.restored.folioweave-restore-tx.json');
+  await mkdir(staged, { mode: 0o700 });
+  await writeFile(path.join(staged, 'stale.tmp'), 'crash residue', { mode: 0o600 });
+  await mkdir(target, { mode: 0o700 });
+  const reservedStat = await lstat(target);
+  await writeFile(journalPath, JSON.stringify({
+    schemaVersion: 1,
+    format: 'folioweave-restore-tx-v1',
+    targetName: 'restored',
+    stagedName,
+    phase: 'publishing',
+    reservedTarget: { dev: reservedStat.dev, ino: reservedStat.ino },
+    createdAt: new Date().toISOString(),
+  }), { mode: 0o600 });
+
+  await restoreApplicationBackup(bundle, target);
+  await assert.rejects(lstat(staged), { code: 'ENOENT' });
+  await assert.rejects(lstat(journalPath), { code: 'ENOENT' });
+  assert.ok((await lstat(path.join(target, 'application-restore-state-v1.json'))).isFile());
+
+  // 2. Malformed journal fails closed without touching sibling files
+  const target2 = path.join(root, 'restored-malformed');
+  const journal2 = path.join(root, '.restored-malformed.folioweave-restore-tx.json');
+  const sibling = path.join(root, 'keep-sibling');
+  await mkdir(sibling, { mode: 0o700 });
+  await writeFile(path.join(sibling, 'keep.txt'), 'intact', { mode: 0o600 });
+  await writeFile(journal2, '{"bad":true}', { mode: 0o600 });
+  await assert.rejects(restoreApplicationBackup(bundle, target2), /journal is malformed/i);
+  await assert.rejects(lstat(target2), { code: 'ENOENT' });
+  assert.equal(await readFile(path.join(sibling, 'keep.txt'), 'utf8'), 'intact');
+  await rm(journal2);
+
+  // 3. Symlinked journal fails closed without following or removing decoy
+  const decoy = path.join(root, 'decoy.json');
+  await writeFile(decoy, JSON.stringify({
+    schemaVersion: 1,
+    format: 'folioweave-restore-tx-v1',
+    targetName: 'restored-malformed',
+    stagedName: `.restored-malformed.restore-${randomUUID()}`,
+    phase: 'staging',
+    createdAt: new Date().toISOString(),
+  }), { mode: 0o600 });
+  await symlink(decoy, journal2);
+  await assert.rejects(restoreApplicationBackup(bundle, target2), /unsafe or exceeds size limit/i);
+  assert.ok((await lstat(decoy)).isFile());
+  await assert.rejects(lstat(target2), { code: 'ENOENT' });
+  await rm(journal2);
+
+  // 4. Unrecorded existing empty directory is preserved without altering its permissions
+  const unrecordedEmpty = path.join(root, 'unrecorded-empty');
+  await mkdir(unrecordedEmpty);
+  await chmod(unrecordedEmpty, 0o755);
+  await assert.rejects(restoreApplicationBackup(bundle, unrecordedEmpty), /already exist/i);
+  assert.ok((await lstat(unrecordedEmpty)).isDirectory());
+  assert.equal((await lstat(unrecordedEmpty)).mode & 0o777, 0o755);
 });

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, unlinkSync, writeSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
-import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, unlink } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, rmdir, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { ProjectRepository } from './repository.ts';
@@ -19,6 +19,10 @@ const DEFAULT_MAX_BYTES = 1024 * 1024 * 1024;
 const DEFAULT_MAX_FILES = 20_000;
 const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 const MAX_LEASE_LOCK_BYTES = 4096;
+const MAX_RESTORE_TX_JOURNAL_BYTES = 4096;
+const RESTORE_TX_JOURNAL_SUFFIX = '.folioweave-restore-tx.json';
+const RESTORE_TX_JOURNAL_FORMAT = 'folioweave-restore-tx-v1';
+const RESTORE_STAGED_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const APPLICATION_MANIFEST = 'application-backup-manifest-v1.json';
 const APPLICATION_FORMAT = 'folioweave-application-backup-v1';
 const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
@@ -64,6 +68,41 @@ export const ApplicationManifestSchema = z.object({
   stores: z.array(z.object({ id: z.string().min(1).max(64), disposition: z.string().min(1).max(64) }).strict()).length(APP_DISPOSITIONS.length),
   files: z.array(BackupFileSchema).min(1).max(DEFAULT_MAX_FILES),
 }).strict();
+
+const SafeBasenameSchema = z.string().min(1).max(255).refine(
+  (value) => value !== '.' && value !== '..' && !value.includes('/') && !value.includes('\\') && !value.includes('\0'),
+  { message: 'Entry name must be a single safe path segment' },
+);
+
+export const RestoreTransactionJournalSchema = z.object({
+  schemaVersion: z.literal(1),
+  format: z.literal(RESTORE_TX_JOURNAL_FORMAT),
+  targetName: SafeBasenameSchema,
+  stagedName: SafeBasenameSchema,
+  phase: z.enum(['staging', 'publishing']),
+  reservedTarget: z.object({
+    dev: z.number().int().nonnegative(),
+    ino: z.number().int().nonnegative(),
+  }).strict().optional(),
+  createdAt: z.string().datetime(),
+}).strict().superRefine((value, ctx) => {
+  if (!isValidRestoreStagedName(value.stagedName, value.targetName)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['stagedName'],
+      message: 'stagedName must match the target restore staging naming pattern',
+    });
+  }
+});
+
+export type RestoreTransactionJournal = z.infer<typeof RestoreTransactionJournalSchema>;
+
+let restoreRenameImpl: typeof rename = rename;
+
+/** @internal Test hook for deterministic rename fault injection. */
+export function setRestoreRenameForTest(fn: typeof rename | null): void {
+  restoreRenameImpl = fn ?? rename;
+}
 
 export interface LocalBackupOptions {
   maxBytes?: number;
@@ -343,7 +382,7 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
   const parent = await requireDirectory(dirname(targetInput), 'restore parent');
   const target = join(parent, basename(targetInput));
   if (isWithin(backup, target) || isWithin(target, backup)) throw new Error('Restore destination must be outside the backup');
-  if (await exists(target)) throw new Error('Restore destination must not already exist');
+  if (await realpath(parent) !== parent) throw new Error('Restore destination changed or already exists');
 
   const manifestBytes = await readPrivateFile(join(backup, BACKUP_MANIFEST), MAX_MANIFEST_BYTES, 'backup manifest');
   let manifest: z.infer<typeof BackupManifestSchema>;
@@ -375,9 +414,7 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
   const directoryEntries = await readdir(backupSourceDir);
   if (directoryEntries.length !== expectedSourcePaths.size || directoryEntries.some(name => !expectedSourcePaths.has(`${SOURCES}/${name}`))) throw new Error('Backup source directory is incomplete or contains unexpected files');
 
-  const staged = join(parent, `.${target.split(sep).at(-1)}.restore-${randomUUID()}`);
-  await mkdir(staged, { mode: 0o700 });
-  try {
+  await publishStagedRestore(parent, target, async (staged) => {
     await mkdir(join(staged, SOURCES), { mode: 0o700 });
     for (const item of manifest.files) {
       const sourcePath = item.path === WORKSPACE ? join(backup, WORKSPACE) : join(backup, SOURCES, item.path.slice(SOURCES.length + 1));
@@ -387,20 +424,9 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
       await writePrivateFile(destinationPath, bytes);
     }
     await syncDirectory(join(staged, SOURCES));
-    await syncDirectory(staged);
     await new ProjectRepository(staged).ensureInitialized();
-    const finalParent = await realpath(parent);
-    if (finalParent !== parent || await exists(target)) throw new Error('Restore destination changed or already exists');
-    const reservation = await reserveNewDirectory(target);
-    try { await rename(staged, target); }
-    catch (error) { await removeOwnedEmptyDirectory(target, reservation).catch(() => undefined); throw error; }
-    await chmod(target, 0o700);
-    await syncDirectory(parent);
-    return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes: manifest.totalBytes, manifestPath: join(backup, BACKUP_MANIFEST) };
-  } catch (error) {
-    await rm(staged, { recursive: true, force: true }).catch(() => undefined);
-    throw error;
-  }
+  }, options.now);
+  return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes: manifest.totalBytes, manifestPath: join(backup, BACKUP_MANIFEST) };
 }
 
 export async function restoreLocalBackup(backupRoot: string, destination: string, options: LocalBackupOptions = {}): Promise<LocalBackupResult> {
@@ -469,7 +495,6 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
   const parent = await requireDirectory(dirname(targetInput), 'restore parent');
   const target = join(parent, basename(targetInput));
   if (isWithin(backup, target) || isWithin(target, backup)) throw new Error('Restore destination must be outside the backup');
-  if (await exists(target)) throw new Error('Restore destination already exists');
   const manifestPath = join(backup, APPLICATION_MANIFEST);
   const manifestBytes = await readPrivateFile(manifestPath, MAX_MANIFEST_BYTES, 'application backup manifest');
   let manifest: z.infer<typeof ApplicationManifestSchema>;
@@ -511,33 +536,25 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
       throw new Error(`Application backup payload integrity check failed: ${file.path}`);
     }
   }
-  const lease = await acquireLocalDataLease(target);
-  const staged = join(parent, `.${basename(target)}.restore-${randomUUID()}`);
+  const lease = await acquireLocalDataLease(target, { adjustRootPermissions: false });
   try {
-    await mkdir(staged, { mode: 0o700 });
-    for (const storeRoot of APP_STORE_ROOTS) await mkdir(join(staged, storeRoot), { mode: 0o700 });
-    for (const file of actualFiles) {
-      const destinationPath = join(staged, ...file.path.split('/'));
-      await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });
-      await writePrivateFile(destinationPath, file.bytes);
-    }
-    await normalizeAndValidateApplicationPayload(staged);
-    await writePrivateFile(join(staged, APPLICATION_RESTORE_STATE), Buffer.from(JSON.stringify({
-      schemaVersion: 1,
-      format: 'folioweave-restore-state-v1',
-      approvalStoreId: randomUUID(),
-      authorizationResetRequired: true,
-    })));
-    await syncTreeDirectories(staged);
-    const reservation = await reserveNewDirectory(target);
-    try { await rename(staged, target); }
-    catch (error) { await removeOwnedEmptyDirectory(target, reservation).catch(() => undefined); throw error; }
-    await chmod(target, 0o700);
-    await syncDirectory(parent);
+    await publishStagedRestore(parent, target, async (staged) => {
+      for (const storeRoot of APP_STORE_ROOTS) await mkdir(join(staged, storeRoot), { mode: 0o700 });
+      for (const file of actualFiles) {
+        const destinationPath = join(staged, ...file.path.split('/'));
+        await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });
+        await writePrivateFile(destinationPath, file.bytes);
+      }
+      await normalizeAndValidateApplicationPayload(staged);
+      await writePrivateFile(join(staged, APPLICATION_RESTORE_STATE), Buffer.from(JSON.stringify({
+        schemaVersion: 1,
+        format: 'folioweave-restore-state-v1',
+        approvalStoreId: randomUUID(),
+        authorizationResetRequired: true,
+      })));
+      await syncTreeDirectories(staged);
+    }, options.now);
     return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes, manifestPath };
-  } catch (error) {
-    await rm(staged, { recursive: true, force: true }).catch(() => undefined);
-    throw error;
   } finally { await lease.release(); }
 }
 
@@ -675,16 +692,262 @@ async function syncTreeDirectories(root: string): Promise<void> {
   await syncDirectory(root);
 }
 
-async function reserveNewDirectory(target: string): Promise<{ dev: number; ino: number }> {
-  await mkdir(target, { mode: 0o700 });
-  const stat = await lstat(target);
-  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Restore destination reservation is unsafe');
-  return { dev: stat.dev, ino: stat.ino };
+function isValidRestoreStagedName(stagedName: string, targetName: string): boolean {
+  const prefix = `.${targetName}.restore-`;
+  if (!stagedName.startsWith(prefix)) return false;
+  return RESTORE_STAGED_UUID.test(stagedName.slice(prefix.length));
+}
+
+function restoreTransactionJournalPath(parent: string, targetName: string): string {
+  return join(parent, `.${targetName}${RESTORE_TX_JOURNAL_SUFFIX}`);
+}
+
+async function createRestoreTransactionJournal(
+  journalPath: string,
+  journal: RestoreTransactionJournal,
+): Promise<{ dev: number; ino: number }> {
+  const bytes = Buffer.from(`${JSON.stringify(RestoreTransactionJournalSchema.parse(journal))}\n`);
+  if (bytes.length > MAX_RESTORE_TX_JOURNAL_BYTES) {
+    throw new Error('Restore transaction journal exceeds size limit');
+  }
+  const handle = await open(
+    journalPath,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+    0o600,
+  );
+  let identity: { dev: number; ino: number };
+  try {
+    await handle.writeFile(bytes);
+    await handle.sync();
+    const stat = await handle.stat();
+    identity = { dev: stat.dev, ino: stat.ino };
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await unlink(journalPath).catch(() => undefined);
+    throw error;
+  }
+  await handle.close();
+  await chmod(journalPath, 0o600);
+  await syncDirectory(dirname(journalPath));
+  return identity;
+}
+
+async function updateRestoreTransactionJournal(
+  journalPath: string,
+  journal: RestoreTransactionJournal,
+): Promise<{ dev: number; ino: number }> {
+  const bytes = Buffer.from(`${JSON.stringify(RestoreTransactionJournalSchema.parse(journal))}\n`);
+  if (bytes.length > MAX_RESTORE_TX_JOURNAL_BYTES) {
+    throw new Error('Restore transaction journal exceeds size limit');
+  }
+  const temporary = `${journalPath}.${randomUUID()}.tmp`;
+  const handle = await open(
+    temporary,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+    0o600,
+  );
+  let identity: { dev: number; ino: number };
+  try {
+    await handle.writeFile(bytes);
+    await handle.sync();
+    const stat = await handle.stat();
+    identity = { dev: stat.dev, ino: stat.ino };
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await unlink(temporary).catch(() => undefined);
+    throw error;
+  }
+  await handle.close();
+  try {
+    await chmod(temporary, 0o600);
+    await rename(temporary, journalPath);
+    await syncDirectory(dirname(journalPath));
+  } catch (error) {
+    await unlink(temporary).catch(() => undefined);
+    throw error;
+  }
+  return identity;
+}
+
+async function unlinkRestoreTransactionJournal(
+  journalPath: string,
+  identity: { dev: number; ino: number },
+): Promise<void> {
+  let current: Stats;
+  try {
+    current = await lstat(journalPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  if (
+    current.isFile() &&
+    !current.isSymbolicLink() &&
+    ownedByCurrentUser(current.uid) &&
+    current.dev === identity.dev &&
+    current.ino === identity.ino
+  ) {
+    await unlink(journalPath);
+  }
+}
+
+async function reconcileRestoreTransactionJournal(parent: string, target: string): Promise<void> {
+  const targetName = basename(target);
+  const journalPath = restoreTransactionJournalPath(parent, targetName);
+  let before: Stats;
+  try {
+    before = await lstat(journalPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  if (
+    !before.isFile() ||
+    before.isSymbolicLink() ||
+    before.nlink !== 1 ||
+    !ownedByCurrentUser(before.uid) ||
+    (before.mode & 0o077) !== 0 ||
+    before.size > MAX_RESTORE_TX_JOURNAL_BYTES
+  ) {
+    throw new Error('Restore transaction journal is unsafe or exceeds size limit');
+  }
+  const handle = await open(journalPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  let bytes: Buffer;
+  try {
+    const after = await handle.stat();
+    if (
+      !after.isFile() ||
+      after.nlink !== 1 ||
+      !ownedByCurrentUser(after.uid) ||
+      after.dev !== before.dev ||
+      after.ino !== before.ino ||
+      after.size > MAX_RESTORE_TX_JOURNAL_BYTES
+    ) {
+      throw new Error('Restore transaction journal changed while being read');
+    }
+    bytes = await handle.readFile();
+    if (bytes.length > MAX_RESTORE_TX_JOURNAL_BYTES) {
+      throw new Error('Restore transaction journal exceeds size limit');
+    }
+  } finally {
+    await handle.close();
+  }
+  let journal: RestoreTransactionJournal;
+  try {
+    journal = RestoreTransactionJournalSchema.parse(JSON.parse(bytes.toString('utf8')));
+  } catch {
+    throw new Error('Restore transaction journal is malformed');
+  }
+  if (journal.targetName !== targetName || !isValidRestoreStagedName(journal.stagedName, targetName)) {
+    throw new Error('Restore transaction journal does not match restore target');
+  }
+  if (await realpath(parent) !== parent) {
+    throw new Error('Restore destination changed or already exists');
+  }
+
+  const recordedStaged = join(parent, journal.stagedName);
+  let stagedStat: Stats | undefined;
+  try {
+    stagedStat = await lstat(recordedStaged);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  if (stagedStat) {
+    if (!stagedStat.isDirectory() || stagedStat.isSymbolicLink() || !ownedByCurrentUser(stagedStat.uid)) {
+      throw new Error('Restore transaction journal staging path is unsafe');
+    }
+    await rm(recordedStaged, { recursive: true, force: false });
+  }
+
+  if (journal.reservedTarget) {
+    await removeOwnedEmptyDirectory(target, journal.reservedTarget);
+  }
+
+  await unlinkRestoreTransactionJournal(journalPath, { dev: before.dev, ino: before.ino });
+  await syncDirectory(parent);
+}
+
+async function publishStagedRestore(
+  parent: string,
+  target: string,
+  populateStaged: (staged: string) => Promise<void>,
+  now: () => Date = () => new Date(),
+): Promise<void> {
+  if (await realpath(parent) !== parent) throw new Error('Restore destination changed or already exists');
+  await reconcileRestoreTransactionJournal(parent, target);
+  if (await exists(target)) throw new Error('Restore destination already exists');
+
+  const targetName = basename(target);
+  const stagedName = `.${targetName}.restore-${randomUUID()}`;
+  const staged = join(parent, stagedName);
+  const journalPath = restoreTransactionJournalPath(parent, targetName);
+  const createdAt = now().toISOString();
+
+  let journalIdentity = await createRestoreTransactionJournal(journalPath, {
+    schemaVersion: 1,
+    format: RESTORE_TX_JOURNAL_FORMAT,
+    targetName,
+    stagedName,
+    phase: 'staging',
+    createdAt,
+  });
+
+  let stagedCreated = false;
+  let published = false;
+  try {
+    await mkdir(staged, { mode: 0o700 });
+    stagedCreated = true;
+    await populateStaged(staged);
+    await chmod(staged, 0o700);
+    await syncDirectory(staged);
+
+    journalIdentity = await updateRestoreTransactionJournal(journalPath, {
+      schemaVersion: 1,
+      format: RESTORE_TX_JOURNAL_FORMAT,
+      targetName,
+      stagedName,
+      phase: 'publishing',
+      createdAt,
+    });
+
+    const finalParent = await realpath(parent);
+    if (finalParent !== parent || await exists(target)) {
+      throw new Error('Restore destination changed or already exists');
+    }
+    await restoreRenameImpl(staged, target);
+    published = true;
+    await unlinkRestoreTransactionJournal(journalPath, journalIdentity);
+    await syncDirectory(parent);
+  } catch (error) {
+    if (!published) {
+      if (stagedCreated) {
+        await rm(staged, { recursive: true, force: true }).catch(() => undefined);
+      }
+      await unlinkRestoreTransactionJournal(journalPath, journalIdentity).catch(() => undefined);
+      await syncDirectory(parent).catch(() => undefined);
+    }
+    throw error;
+  }
 }
 
 async function removeOwnedEmptyDirectory(target: string, identity: { dev: number; ino: number }): Promise<void> {
-  const current = await lstat(target);
-  if (current.isDirectory() && !current.isSymbolicLink() && current.dev === identity.dev && current.ino === identity.ino && (await readdir(target)).length === 0) await rm(target);
+  let current: Stats;
+  try {
+    current = await lstat(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  if (
+    current.isDirectory() &&
+    !current.isSymbolicLink() &&
+    ownedByCurrentUser(current.uid) &&
+    current.dev === identity.dev &&
+    current.ino === identity.ino &&
+    (await readdir(target)).length === 0
+  ) {
+    await rmdir(target);
+  }
 }
 
 function validateApplicationFilePath(value: string): void {
