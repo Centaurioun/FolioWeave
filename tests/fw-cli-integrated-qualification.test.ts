@@ -29,7 +29,7 @@ import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { createDurableJobLifecycleHooks } from '../src/server/native-admission-verifier.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import {
   assertAllowedPilotHostIdentity,
   PILOT_REQUIRED_INDESIGN_HOST_IDENTITY,
@@ -134,7 +134,7 @@ async function setupCliQualificationHarness(t: test.TestContext) {
   });
 
   const now = () => Date.now();
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.listProjects()[0]!;
   const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;
