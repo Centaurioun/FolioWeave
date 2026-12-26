@@ -69,6 +69,8 @@ export const IssuePlanArticleItemSchema = z.object({
 
 export type IssuePlanArticleItem = z.infer<typeof IssuePlanArticleItemSchema>;
 
+export const SAFE_ISSUE_PLAN_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+export const SafeIssuePlanIdSchema = z.string().regex(SAFE_ISSUE_PLAN_ID_PATTERN, 'INVALID_ISSUE_PLAN_ID');
 
 export const VersionedIssuePlanSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),

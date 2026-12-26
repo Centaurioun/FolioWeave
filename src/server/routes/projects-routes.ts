@@ -18,7 +18,7 @@ import type { LocalPairing } from '../local-pairing.ts';
 import type { NativeJobStore } from '../native-job-store.ts';
 import { type ProjectRepository, sanitizeFilename } from '../repository.ts';
 import { StoryFlowServiceError, type StoryFlowReviewService } from '../story-flow-service.ts';
-import type { LoopbackRequestGuards } from './shared.ts';
+import { DOWNLOAD_CSP_HEADER, type LoopbackRequestGuards } from './shared.ts';
 
 function expectedSourceMimeType(kind: string): string | undefined {
   switch (kind) {
@@ -352,7 +352,7 @@ export function registerProjectRoutes(
     const safeFilename = sanitizeFilename(file.sanitizedName);
     res.setHeader('Content-Type', trustedAttachmentMetadata ? file.mimeType : 'application/octet-stream');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Content-Security-Policy', DOWNLOAD_CSP_HEADER);
     res.setHeader('X-Source-SHA256', file.sha256);
     res.setHeader(
       'Content-Disposition',
@@ -378,6 +378,7 @@ export function registerProjectRoutes(
       const extension = isIdml ? 'idml' : isZip ? 'zip' : isJson ? 'json' : 'bin';
       res.setHeader('Content-Type', isIdml ? 'application/vnd.adobe.indesign-idml-package' : isZip ? 'application/zip' : isJson ? 'application/json; charset=utf-8' : 'application/octet-stream');
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', DOWNLOAD_CSP_HEADER);
       res.setHeader('X-Artifact-SHA256', metadata.sha256);
       res.setHeader('X-Validation-Status', metadata.validationStatus);
       const fileName = metadata.kind === 'report' ? `folio-${metadata.artifactId}-qc.${extension}` : `folio-${metadata.artifactId}.${extension}`;

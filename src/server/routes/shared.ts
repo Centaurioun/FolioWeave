@@ -4,6 +4,8 @@ import type { EditOperation } from '../../../packages/contracts/src/index.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { isSafeLocalLoopbackRequest, parseCanonicalLoopbackOrigin } from '../request-origin.ts';
 
+export const DOWNLOAD_CSP_HEADER = "default-src 'none'; sandbox";
+
 export interface LoopbackRequestGuards {
   discoveryEndpointOrigin: string;
   isStandardLoopbackApiRequest: (req: express.Request) => boolean;
