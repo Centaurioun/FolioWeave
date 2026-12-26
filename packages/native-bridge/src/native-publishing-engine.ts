@@ -56,6 +56,7 @@ import {
 import {
   acquireDurableHostLock,
   COORDINATED_HOST_LOCK_PATH,
+  HostRecoveryBarrierError,
   resolveMachineWideLockFilePath,
   validateHostIdentity,
   withDurableHostLock,
@@ -2005,13 +2006,51 @@ async function executeNativePublishingPipelineInternal(
         }
       }
 
+      const failWithRecoveryBarrier = async (params: {
+        stage: string;
+        reason: string;
+        message: string;
+        workingInddPath?: string;
+        details?: Record<string, unknown>;
+      }): Promise<never> => {
+        await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
+          nativeDocId,
+          workingInddPath: params.workingInddPath ?? workingInddPath ?? plannedWorkingIdmlPath,
+          ...(derivativeReceipt?.derivativeInddPath ? { destinationInddPath: derivativeReceipt.derivativeInddPath } : {}),
+          ...(pdfReceipt?.pdfPath ? { destinationPdfPath: pdfReceipt.pdfPath } : {}),
+          details: {
+            error: params.reason,
+            step: params.stage,
+            ...(params.details ?? {}),
+          },
+        });
+        await jobLifecycleHooks?.onUnknownOutcome?.({
+          jobId: request.jobId,
+          error: params.reason,
+          stage: params.stage,
+        });
+        throw new HostRecoveryBarrierError(params.message, {
+          stage: params.stage,
+          reason: params.reason,
+          details: params.details,
+        });
+      };
+
       // Verify original template / composed IDML / source DOCX bytes after close
       if (templateStatBefore && request.templateInddPath) {
         const templateStatAfter = await verifyAndHashRegularFile(request.templateInddPath);
         if (templateStatAfter.sha256 !== templateStatBefore.sha256) {
-          throw new Error(
-            `TEMPLATE MUTATION DETECTED: Source template ${request.templateInddPath} was modified!`,
-          );
+          await failWithRecoveryBarrier({
+            stage: 'source-immutability-check',
+            reason: 'Source template mutated during run.',
+            message: `TEMPLATE MUTATION DETECTED: Source template ${request.templateInddPath} was modified!`,
+            workingInddPath: workingInddPath ?? plannedWorkingInddPath,
+            details: {
+              templateInddPath: request.templateInddPath,
+              beforeSha256: templateStatBefore.sha256,
+              afterSha256: templateStatAfter.sha256,
+            },
+          });
         }
       }
 
@@ -2020,50 +2059,42 @@ async function executeNativePublishingPipelineInternal(
       if (composedIdmlStatBefore && request.composedIdmlPath) {
         docxStatAfter = await verifyAndHashRegularFile(request.docxPath);
         if (docxStatAfter.sha256 !== docxStat.sha256) {
-          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-            nativeDocId,
-            workingInddPath: plannedWorkingIdmlPath,
-            details: { error: 'Source DOCX mutated during composed IDML run.', step: 'source-immutability-check' },
-          });
-          await jobLifecycleHooks?.onUnknownOutcome?.({
-            jobId: request.jobId,
-            error: 'Source DOCX mutated during composed IDML run.',
+          await failWithRecoveryBarrier({
             stage: 'source-immutability-check',
+            reason: 'Source DOCX mutated during composed IDML run.',
+            message: `SOURCE MUTATION DETECTED: Source DOCX ${request.docxPath} was modified! (before=${docxStat.sha256}, after=${docxStatAfter.sha256})`,
+            workingInddPath: plannedWorkingIdmlPath,
+            details: {
+              docxPath: request.docxPath,
+              beforeSha256: docxStat.sha256,
+              afterSha256: docxStatAfter.sha256,
+            },
           });
-          throw new Error(
-            `SOURCE MUTATION DETECTED: Source DOCX ${request.docxPath} was modified! (before=${docxStat.sha256}, after=${docxStatAfter.sha256})`,
-          );
         }
         composedStatAfter = await verifyAndHashRegularFile(request.composedIdmlPath);
         if (composedStatAfter.sha256 !== composedIdmlStatBefore.sha256) {
-          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-            nativeDocId,
-            workingInddPath: plannedWorkingIdmlPath,
-            details: { error: 'Composed IDML mutated during run.', step: 'source-immutability-check' },
-          });
-          await jobLifecycleHooks?.onUnknownOutcome?.({
-            jobId: request.jobId,
-            error: 'Composed IDML mutated during run.',
+          await failWithRecoveryBarrier({
             stage: 'source-immutability-check',
+            reason: 'Composed IDML mutated during run.',
+            message: `SOURCE MUTATION DETECTED: Composed IDML ${request.composedIdmlPath} was modified! (before=${composedIdmlStatBefore.sha256}, after=${composedStatAfter.sha256})`,
+            workingInddPath: plannedWorkingIdmlPath,
+            details: {
+              composedIdmlPath: request.composedIdmlPath,
+              beforeSha256: composedIdmlStatBefore.sha256,
+              afterSha256: composedStatAfter.sha256,
+            },
           });
-          throw new Error(
-            `SOURCE MUTATION DETECTED: Composed IDML ${request.composedIdmlPath} was modified! (before=${composedIdmlStatBefore.sha256}, after=${composedStatAfter.sha256})`,
-          );
         }
       }
 
       if (postCloseCount !== 0) {
-        await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-          nativeDocId,
-          workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
-          details: { error: `${postCloseCount} document(s) remained open after close.`, step: 'target-cleanup-incomplete' },
-        });
-        await jobLifecycleHooks?.onUnknownOutcome?.({
-          jobId: request.jobId,
-          error: `${postCloseCount} document(s) remained open after close.`,
+        await failWithRecoveryBarrier({
           stage: 'target-cleanup-incomplete',
+          reason: `${postCloseCount} document(s) remained open after close.`,
+          message: `Host cleanup failed: ${postCloseCount} document(s) remained open after close.`,
+          workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
+          details: { postCloseCount },
         });
-        throw new Error(`Host cleanup failed: ${postCloseCount} document(s) remained open after close.`);
       }
 
       const composedReady =

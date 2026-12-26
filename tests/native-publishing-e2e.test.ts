@@ -17,6 +17,10 @@ import {
   type NativeJobLifecycleHooks,
   type NativePublishingApproval,
 } from '../packages/native-bridge/src/native-publishing-engine.ts';
+import {
+  HostRecoveryBarrierError,
+  type HostLockPayload,
+} from '../packages/native-bridge/src/durable-host-lock.ts';
 import { DurableRecoveryStore, reconcileJob, releaseReconciledHostLock } from '../packages/native-bridge/src/recovery-engine.ts';
 import { runSyntheticNativePublishingCli as syntheticCli } from '../tools/native-inspector/run-native-publishing-engine.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
@@ -1423,6 +1427,250 @@ test('R04: claim store rejects arbitrary symlink ancestors while allowing macOS 
       });
       assert.equal(receipt.ok, true);
     }
+  } finally {
+    if (prevLockPath === undefined) {
+      delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+    } else {
+      process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
+    }
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Native Publishing Engine: post-close template mutation records UNKNOWN_RECOVERY_BARRIER, invokes onUnknownOutcome, throws HostRecoveryBarrierError, and retains host lock', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-template-mut-')));
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  const lockFilePath = path.join(lockDir, 'template-mut-host.lock');
+  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+  const templatePath = path.join(tempDir, 'source-template.indd');
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+
+    const initialTemplateBytes = Buffer.from('IMMUTABLE-TEMPLATE-BYTES-ORIGINAL', 'utf8');
+    await writeFile(templatePath, initialTemplateBytes, { mode: 0o600 });
+    const templateSha256Before = sha256Hex(initialTemplateBytes);
+
+    const runId = 'template-mutation-barrier-run';
+    const outputDir = publishingOutputDir(tempDir, runId);
+    const opId = 'op-template-mut-001';
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-template-mut-001',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(['uc29']),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+    const claim = makeAdmissionClaim({
+      jobId: 'job-template-mut-001',
+      operationId: opId,
+      sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint,
+      targetStoryId: '401',
+      expectedVersion: 1,
+      planVersion: 1,
+      outputScope: outputDir,
+    });
+
+    const unknownEvents: Array<{ jobId: string; error: string; stage: string }> = [];
+    const baseHooks = makeTestJobLifecycleHooks();
+    const mutatingRunner: typeof host.runDispatch = async (input) => {
+      const output = await host.runDispatch(input);
+      if (input.stepName === 'safe-close-target-document') {
+        await writeFile(templatePath, Buffer.from('CORRUPTED-TEMPLATE-BYTES-AFTER-CLOSE', 'utf8'), { mode: 0o600 });
+      }
+      return output;
+    };
+
+    const recoveryStore = new DurableRecoveryStore(tempDir);
+
+    await assert.rejects(
+      () => executeNativePublishingPipeline({
+        jobId: 'job-template-mut-001',
+        docxPath: sourceDocxPath,
+        targetStoryId: '401',
+        semanticContext,
+        templateInddPath: templatePath,
+        expectedVersion: 1,
+        currentPlanVersion: 1,
+        approvedOperationId: opId,
+        approval: signApproval({
+          jobId: 'job-template-mut-001',
+          operationId: opId,
+          sourceDocxSha256: docxSha,
+          templateInddSha256: templateSha256Before,
+          documentFingerprint: semanticContext.fingerprint,
+          targetStoryId: '401',
+          expectedVersion: 1,
+          planVersion: 1,
+          outputScope: outputDir,
+        }),
+        admissionClaim: claim,
+        options: {
+          workspaceRoot: tempDir,
+          outputDir,
+          runId,
+          runner: mutatingRunner,
+          recoveryStore,
+          admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+          jobLifecycleHooks: {
+            ...baseHooks,
+            onUnknownOutcome: async (ev) => {
+              unknownEvents.push(ev);
+            },
+          },
+          durableLockOptions: { lockFilePath, heartbeatIntervalMs: 0 },
+        },
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof HostRecoveryBarrierError);
+        assert.match(err.message, /TEMPLATE MUTATION DETECTED/);
+        assert.equal(err.stage, 'source-immutability-check');
+        return true;
+      },
+    );
+
+    assert.equal(unknownEvents.length, 1);
+    assert.equal(unknownEvents[0]!.jobId, 'job-template-mut-001');
+    assert.equal(unknownEvents[0]!.stage, 'source-immutability-check');
+
+    const rec = await recoveryStore.getJobRecord('job-template-mut-001');
+    assert.ok(rec);
+    assert.equal(rec.state, 'UNKNOWN_RECOVERY_BARRIER');
+
+    const lockOnDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(lockOnDisk.jobId, 'job-template-mut-001');
+    assert.equal(lockOnDisk.state, 'reconciliation-required');
+  } finally {
+    if (prevLockPath === undefined) {
+      delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+    } else {
+      process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
+    }
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Native Publishing Engine: postCloseCount !== 0 throws HostRecoveryBarrierError, records UNKNOWN_RECOVERY_BARRIER, invokes onUnknownOutcome, and retains host lock', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-postclose-count-')));
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  const lockFilePath = path.join(lockDir, 'postclose-host.lock');
+  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+
+    const runId = 'postclose-count-barrier-run';
+    const outputDir = publishingOutputDir(tempDir, runId);
+    const opId = 'op-postclose-001';
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-postclose-001',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(['uc29']),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+    const claim = makeAdmissionClaim({
+      jobId: 'job-postclose-001',
+      operationId: opId,
+      sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint,
+      targetStoryId: '401',
+      expectedVersion: 1,
+      planVersion: 1,
+      outputScope: outputDir,
+    });
+
+    const unknownEvents: Array<{ jobId: string; error: string; stage: string }> = [];
+    const baseHooks = makeTestJobLifecycleHooks();
+    const leftoverDocRunner: typeof host.runDispatch = async (input) => {
+      const output = await host.runDispatch(input);
+      if (input.stepName === 'safe-close-target-document') {
+        const patchedResult = { ...output.parsedResult, remainingDocumentCount: 1 };
+        return {
+          ...output,
+          parsedResult: patchedResult,
+          resultJson: JSON.stringify(patchedResult),
+        };
+      }
+      return output;
+    };
+
+    const recoveryStore = new DurableRecoveryStore(tempDir);
+
+    await assert.rejects(
+      () => executeNativePublishingPipeline({
+        jobId: 'job-postclose-001',
+        docxPath: sourceDocxPath,
+        targetStoryId: '401',
+        semanticContext,
+        expectedVersion: 1,
+        currentPlanVersion: 1,
+        approvedOperationId: opId,
+        approval: signApproval({
+          jobId: 'job-postclose-001',
+          operationId: opId,
+          sourceDocxSha256: docxSha,
+          documentFingerprint: semanticContext.fingerprint,
+          targetStoryId: '401',
+          expectedVersion: 1,
+          planVersion: 1,
+          outputScope: outputDir,
+        }),
+        admissionClaim: claim,
+        options: {
+          workspaceRoot: tempDir,
+          outputDir,
+          runId,
+          runner: leftoverDocRunner,
+          recoveryStore,
+          admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+          jobLifecycleHooks: {
+            ...baseHooks,
+            onUnknownOutcome: async (ev) => {
+              unknownEvents.push(ev);
+            },
+          },
+          durableLockOptions: { lockFilePath, heartbeatIntervalMs: 0 },
+        },
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof HostRecoveryBarrierError);
+        assert.match(err.message, /Host cleanup failed: 1 document\(s\) remained open after close\./);
+        assert.equal(err.stage, 'target-cleanup-incomplete');
+        return true;
+      },
+    );
+
+    assert.equal(unknownEvents.length, 1);
+    assert.equal(unknownEvents[0]!.jobId, 'job-postclose-001');
+    assert.equal(unknownEvents[0]!.stage, 'target-cleanup-incomplete');
+
+    const rec = await recoveryStore.getJobRecord('job-postclose-001');
+    assert.ok(rec);
+    assert.equal(rec.state, 'UNKNOWN_RECOVERY_BARRIER');
+
+    const lockOnDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(lockOnDisk.jobId, 'job-postclose-001');
+    assert.equal(lockOnDisk.state, 'reconciliation-required');
   } finally {
     if (prevLockPath === undefined) {
       delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;

@@ -115,6 +115,26 @@ export class HostLockStateError extends Error {
   }
 }
 
+export interface HostRecoveryBarrierErrorOptions {
+  readonly stage: string;
+  readonly reason: string;
+  readonly details?: Record<string, unknown>;
+}
+
+export class HostRecoveryBarrierError extends Error {
+  readonly stage: string;
+  readonly reason: string;
+  readonly details?: Record<string, unknown>;
+
+  constructor(message: string, options: HostRecoveryBarrierErrorOptions) {
+    super(message);
+    this.name = 'HostRecoveryBarrierError';
+    this.stage = options.stage;
+    this.reason = options.reason;
+    this.details = options.details;
+  }
+}
+
 // Internal handoff. Reconciliation callbacks run outside the mutation guard,
 // and their decisions are checked against the original file identity on return.
 class StaleLockDecisionRequired extends Error {
@@ -138,7 +158,7 @@ const VALID_TRANSITIONS: Record<ReservationState, readonly ReservationState[]> =
   unreserved: ['reserved'],
   reserved: ['dispatched', 'released'],
   dispatched: ['response-received', 'unknown-outcome'],
-  'response-received': ['dispatched', 'released'],
+  'response-received': ['dispatched', 'unknown-outcome', 'released'],
   'unknown-outcome': ['reconciliation-required'],
   'reconciliation-required': ['reconciled'],
   reconciled: ['released'],
@@ -852,14 +872,29 @@ export async function withDurableHostLock<T>(
 ): Promise<T> {
   const lock = await acquireDurableHostLock(jobId, options, reservedLockId);
   let hasPrimaryError = false;
+  let retainLockForBarrier = false;
   try {
     return await fn(lock);
   } catch (err) {
     hasPrimaryError = true;
-    if (lock.state === 'dispatched') {
+    const isBarrierError = err instanceof HostRecoveryBarrierError;
+    if (isBarrierError || lock.state === 'dispatched') {
+      retainLockForBarrier = true;
+      const transitionDetails: Record<string, unknown> = isBarrierError
+        ? {
+            error: err.message,
+            stage: err.stage,
+            reason: err.reason,
+            ...(err.details ? { barrierDetails: err.details } : {}),
+          }
+        : { error: String(err) };
       try {
-        await lock.transitionState('unknown-outcome', { error: String(err) });
-        await lock.transitionState('reconciliation-required');
+        if (lock.state === 'dispatched' || lock.state === 'response-received') {
+          await lock.transitionState('unknown-outcome', transitionDetails);
+        }
+        if (lock.state === 'unknown-outcome') {
+          await lock.transitionState('reconciliation-required');
+        }
       } catch (_transErr) {
         // preserve original error
       }
@@ -867,6 +902,7 @@ export async function withDurableHostLock<T>(
     throw err;
   } finally {
     if (
+      !retainLockForBarrier &&
       lock.state !== 'dispatched' &&
       lock.state !== 'unknown-outcome' &&
       lock.state !== 'reconciliation-required'

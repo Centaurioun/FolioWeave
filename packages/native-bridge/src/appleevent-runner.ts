@@ -420,6 +420,7 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
         throw new RunnerSandboxError('RUNNER_ABORTED_PRE_DISPATCH', 'Runner request aborted before dispatch.');
       }
 
+      let dispatched = false;
       try {
         const appName = assertSafeIdentifierString(rawAppName, 'appName', 128);
         if (!Number.isSafeInteger(maxStdoutBytes) || maxStdoutBytes < 1024 || maxStdoutBytes > 4 * 1024 * 1024) {
@@ -529,7 +530,6 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
         }
 
         let child: ChildProcess | undefined;
-        let dispatched = false;
         let stdoutBytes = Buffer.alloc(0);
         let stderrBytes = Buffer.alloc(0);
         let outputLimitError: RunnerSandboxError | undefined;
@@ -671,15 +671,28 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
 
           await chmod(resultPath, 0o600).catch(() => undefined);
           await chmod(heartbeatPath, 0o600).catch(() => undefined);
-          const resultStat = await verifyAndHashRegularFile(resultPath);
-          if (resultStat.sizeBytes === 0 || resultStat.sizeBytes > MAX_IPC_RESULT_BYTES) {
+          let resultStat: FileDigestAndStat;
+          let resultJson: string;
+          let parsedResult: Record<string, any>;
+          try {
+            resultStat = await verifyAndHashRegularFile(resultPath);
+            if (resultStat.sizeBytes === 0 || resultStat.sizeBytes > MAX_IPC_RESULT_BYTES) {
+              throw new RunnerSandboxError(
+                'RUNNER_OUTPUT_LIMIT_EXCEEDED',
+                `Invalid IPC result file size (${resultStat.sizeBytes} bytes) at ${resultPath}`,
+              );
+            }
+            resultJson = await readFile(resultPath, 'utf8');
+            parsedResult = JSON.parse(resultJson) as Record<string, any>;
+          } catch (resultError) {
+            if (resultError instanceof RunnerSandboxError) {
+              throw resultError;
+            }
             throw new RunnerSandboxError(
-              'RUNNER_OUTPUT_LIMIT_EXCEEDED',
-              `Invalid IPC result file size (${resultStat.sizeBytes} bytes) at ${resultPath}`,
+              'RUNNER_PROCESS_FAILED',
+              `Failed to verify, read, or parse IPC result file (${resultPath}): ${resultError instanceof Error ? resultError.message : String(resultError)}`,
             );
           }
-          const resultJson = await readFile(resultPath, 'utf8');
-          const parsedResult = JSON.parse(resultJson) as Record<string, any>;
           if (!parsedResult || typeof parsedResult !== 'object' || Array.isArray(parsedResult)) {
             throw new RunnerSandboxError('RUNNER_PROCESS_FAILED', 'IPC result file did not contain a JSON object.');
           }
@@ -762,9 +775,12 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
           throw error;
         }
       } catch (outerError) {
-        if (!(outerError instanceof RunnerSandboxError) || outerError.code === 'RUNNER_INVALID_INPUT' ||
+        if (
+          !dispatched &&
+          (!(outerError instanceof RunnerSandboxError) || outerError.code === 'RUNNER_INVALID_INPUT' ||
             outerError.code === 'RUNNER_INVALID_PATH' || outerError.code === 'RUNNER_INVALID_BINARY' ||
-            outerError.code === 'RUNNER_INVALID_TIMEOUT') {
+            outerError.code === 'RUNNER_INVALID_TIMEOUT')
+        ) {
           await emit('refused', {
             reason: outerError instanceof Error ? outerError.message : String(outerError),
           }).catch(() => undefined);

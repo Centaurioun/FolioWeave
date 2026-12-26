@@ -1,17 +1,23 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import {
+  createOsascriptAppleEventRunner,
   createSingleFlightQueue,
   DEFAULT_HOST_RUNTIME_JSX_PATH,
   executeGoalATask02NativeExperiment,
+  RunnerSandboxError,
   type AppleEventDispatchInput,
   type AppleEventDispatchOutput,
+  type RunnerLifecycleEvent,
 } from '../packages/native-bridge/src/appleevent-runner.ts';
+import { acquireDurableHostLock } from '../packages/native-bridge/src/durable-host-lock.ts';
 
 const jsxSource = readFileSync(DEFAULT_HOST_RUNTIME_JSX_PATH, 'utf8');
 
@@ -343,5 +349,147 @@ test('executeGoalATask02NativeExperiment refuses output directories outside .loc
   } finally {
     host.cleanup();
     await rm(outsideDir, { recursive: true, force: true });
+  }
+});
+
+async function createPostDispatchRunnerHarness(prefix: string) {
+  const base = realpathSync(await mkdtemp(path.join(tmpdir(), prefix)));
+  const runDir = path.join(base, 'run');
+  const scriptDir = path.join(base, 'scripts');
+  const binDir = path.join(base, 'bin');
+  await mkdir(runDir, { mode: 0o700 });
+  await mkdir(scriptDir, { mode: 0o700 });
+  await mkdir(binDir, { mode: 0o700 });
+  const scriptPath = path.join(scriptDir, 'stub-runtime.jsx');
+  await writeFile(scriptPath, '// stub runtime\n', { mode: 0o600 });
+  const stubBin = path.join(binDir, 'stub-osascript');
+  await writeFile(stubBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await chmod(stubBin, 0o755);
+  return {
+    base,
+    runDir,
+    scriptDir,
+    scriptPath,
+    stubBin,
+    cleanup: () => rm(base, { recursive: true, force: true }),
+  };
+}
+
+function makeFakeOsascriptChild(onSpawned: () => Promise<void>) {
+  const child = new EventEmitter() as EventEmitter & {
+    stdin: PassThrough;
+    stdout: PassThrough;
+    stderr: PassThrough;
+    pid: number;
+    exitCode: number | null;
+    signalCode: NodeJS.Signals | null;
+    kill: () => boolean;
+  };
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.pid = 52345;
+  child.exitCode = null;
+  child.signalCode = null;
+  child.kill = () => true;
+
+  setImmediate(async () => {
+    child.emit('spawn');
+    await onSpawned();
+    child.stdout.end('OK\n');
+    child.stderr.end();
+    child.exitCode = 0;
+    child.emit('close', 0, null);
+  });
+
+  return child;
+}
+
+test('createOsascriptAppleEventRunner wraps corrupt IPC result JSON as RUNNER_PROCESS_FAILED and never emits refused after dispatch', async () => {
+  const fx = await createPostDispatchRunnerHarness('fw-runner-corrupt-json-');
+  try {
+    const lockPath = path.join(fx.base, 'host.lock');
+    const lock = await acquireDurableHostLock('job-corrupt-json', { lockFilePath: lockPath, heartbeatIntervalMs: 0 });
+    const events: RunnerLifecycleEvent[] = [];
+
+    const stubSpawn = (() =>
+      makeFakeOsascriptChild(async () => {
+        const resultPath = path.join(fx.runDir, '01-corrupt-result.json');
+        await writeFile(resultPath, '{not-valid-json', { mode: 0o600 });
+      })) as unknown as typeof import('node:child_process').spawn;
+
+    const runner = createOsascriptAppleEventRunner({
+      executablePath: fx.stubBin,
+      allowedBinaries: [fx.stubBin],
+      hostRuntimeJsxPath: fx.scriptPath,
+      allowedScriptRoot: fx.scriptDir,
+      durableLock: lock,
+      spawn: stubSpawn,
+      onLifecycle: (ev) => {
+        events.push(ev);
+      },
+    });
+
+    await assert.rejects(
+      () => runner({ runDir: fx.runDir, stepName: '01-corrupt', params: { operation: 'preflight-host' }, timeoutMs: 2500 }),
+      (err: unknown) => {
+        assert.ok(err instanceof RunnerSandboxError);
+        assert.equal(err.code, 'RUNNER_PROCESS_FAILED');
+        assert.match(err.message, /Failed to verify, read, or parse IPC result file/);
+        return true;
+      },
+    );
+
+    assert.equal(lock.state, 'unknown-outcome');
+    const states = events.map((e) => e.state);
+    assert.ok(states.includes('dispatched'));
+    assert.ok(states.includes('unknown-outcome'));
+    assert.equal(states.includes('refused'), false, 'post-dispatch parse failure must never emit refused');
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('createOsascriptAppleEventRunner wraps missing IPC result file after exit 0 as RUNNER_PROCESS_FAILED and never emits refused', async () => {
+  const fx = await createPostDispatchRunnerHarness('fw-runner-missing-result-');
+  try {
+    const lockPath = path.join(fx.base, 'host.lock');
+    const lock = await acquireDurableHostLock('job-missing-result', { lockFilePath: lockPath, heartbeatIntervalMs: 0 });
+    const events: RunnerLifecycleEvent[] = [];
+
+    const stubSpawn = (() =>
+      makeFakeOsascriptChild(async () => {
+        const resultPath = path.join(fx.runDir, '02-missing-result.json');
+        await unlink(resultPath);
+      })) as unknown as typeof import('node:child_process').spawn;
+
+    const runner = createOsascriptAppleEventRunner({
+      executablePath: fx.stubBin,
+      allowedBinaries: [fx.stubBin],
+      hostRuntimeJsxPath: fx.scriptPath,
+      allowedScriptRoot: fx.scriptDir,
+      durableLock: lock,
+      spawn: stubSpawn,
+      onLifecycle: (ev) => {
+        events.push(ev);
+      },
+    });
+
+    await assert.rejects(
+      () => runner({ runDir: fx.runDir, stepName: '02-missing', params: { operation: 'preflight-host' }, timeoutMs: 2500 }),
+      (err: unknown) => {
+        assert.ok(err instanceof RunnerSandboxError);
+        assert.equal(err.code, 'RUNNER_PROCESS_FAILED');
+        return true;
+      },
+    );
+
+    assert.equal(lock.state, 'unknown-outcome');
+    const states = events.map((e) => e.state);
+    assert.ok(states.includes('dispatched'));
+    assert.ok(states.includes('unknown-outcome'));
+    assert.equal(states.includes('refused'), false, 'post-dispatch missing result must never emit refused');
+  } finally {
+    await fx.cleanup();
   }
 });

@@ -7,6 +7,7 @@ import {
   acquireDurableHostLock,
   HostLockConflictError,
   HostLockStateError,
+  HostRecoveryBarrierError,
   isProcessRunning,
   withDurableHostLock,
   resolveDefaultLockFilePath,
@@ -561,6 +562,156 @@ test('Durable Host Lock: withDurableHostLock preserves primary error when dispat
     const onDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
     assert.equal(onDisk.jobId, 'err-preserve-job');
     assert.equal(onDisk.state, 'dispatched');
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: HostRecoveryBarrierError from response-received escalates to reconciliation-required and retains lock', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-barrier-resp-'));
+  const lockFilePath = path.join(tempDir, 'host.lock');
+  try {
+    const barrierErr = new HostRecoveryBarrierError(
+      'TEMPLATE MUTATION DETECTED: Source template /tmp/t.indd was modified!',
+      {
+        stage: 'source-immutability-check',
+        reason: 'Source template mutated during run.',
+        details: { templateInddPath: '/tmp/t.indd' },
+      },
+    );
+    assert.ok(barrierErr instanceof Error);
+    assert.ok(barrierErr instanceof HostRecoveryBarrierError);
+    assert.equal(barrierErr.name, 'HostRecoveryBarrierError');
+    assert.equal(barrierErr.stage, 'source-immutability-check');
+    assert.equal(barrierErr.reason, 'Source template mutated during run.');
+    assert.deepEqual(barrierErr.details, { templateInddPath: '/tmp/t.indd' });
+
+    await assert.rejects(
+      () => withDurableHostLock(
+        'barrier-from-response-received',
+        async (lock) => {
+          await lock.transitionState('dispatched');
+          await lock.transitionState('response-received');
+          throw barrierErr;
+        },
+        { lockFilePath, heartbeatIntervalMs: 0 },
+      ),
+      (err: unknown) => {
+        assert.equal(err, barrierErr);
+        return true;
+      },
+    );
+
+    const onDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(onDisk.jobId, 'barrier-from-response-received');
+    assert.equal(onDisk.state, 'reconciliation-required');
+    assert.equal((onDisk.details as any)?.stage, 'source-immutability-check');
+    assert.equal((onDisk.details as any)?.reason, 'Source template mutated during run.');
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: HostRecoveryBarrierError from dispatched escalates to reconciliation-required and retains lock', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-barrier-disp-'));
+  const lockFilePath = path.join(tempDir, 'host.lock');
+  try {
+    const barrierErr = new HostRecoveryBarrierError(
+      'Host cleanup failed: 1 document(s) remained open after close.',
+      {
+        stage: 'target-cleanup-incomplete',
+        reason: '1 document(s) remained open after close.',
+        details: { postCloseCount: 1 },
+      },
+    );
+
+    await assert.rejects(
+      () => withDurableHostLock(
+        'barrier-from-dispatched',
+        async (lock) => {
+          await lock.transitionState('dispatched');
+          throw barrierErr;
+        },
+        { lockFilePath, heartbeatIntervalMs: 0 },
+      ),
+      (err: unknown) => {
+        assert.equal(err, barrierErr);
+        return true;
+      },
+    );
+
+    const onDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(onDisk.jobId, 'barrier-from-dispatched');
+    assert.equal(onDisk.state, 'reconciliation-required');
+    assert.equal((onDisk.details as any)?.stage, 'target-cleanup-incomplete');
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: HostRecoveryBarrierError from response-received retains lock even if transitionState throws', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-barrier-failtrans-'));
+  const lockFilePath = path.join(tempDir, 'host.lock');
+  try {
+    const barrierErr = new HostRecoveryBarrierError(
+      'SOURCE MUTATION DETECTED: Source DOCX was modified!',
+      {
+        stage: 'source-immutability-check',
+        reason: 'Source DOCX mutated during composed IDML run.',
+      },
+    );
+
+    await assert.rejects(
+      () => withDurableHostLock(
+        'barrier-trans-fail-job',
+        async (lock) => {
+          await lock.transitionState('dispatched');
+          await lock.transitionState('response-received');
+          const originalTransition = lock.transitionState.bind(lock);
+          lock.transitionState = async (nextState, details) => {
+            if (nextState === 'unknown-outcome') {
+              throw new Error('SECONDARY_DISK_ERROR');
+            }
+            return originalTransition(nextState, details);
+          };
+          throw barrierErr;
+        },
+        { lockFilePath, heartbeatIntervalMs: 0 },
+      ),
+      (err: unknown) => {
+        assert.equal(err, barrierErr);
+        return true;
+      },
+    );
+
+    // Lock must NOT be released even though state remained response-received after transition failure.
+    const onDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(onDisk.jobId, 'barrier-trans-fail-job');
+    assert.equal(onDisk.state, 'response-received');
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: non-barrier Error from response-received still releases the lock cleanly', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-nonbarrier-resp-'));
+  const lockFilePath = path.join(tempDir, 'host.lock');
+  try {
+    await assert.rejects(
+      () => withDurableHostLock(
+        'non-barrier-response-received',
+        async (lock) => {
+          await lock.transitionState('dispatched');
+          await lock.transitionState('response-received');
+          throw new Error('POST_RESPONSE_NON_BARRIER_ERROR');
+        },
+        { lockFilePath, heartbeatIntervalMs: 0 },
+      ),
+      /POST_RESPONSE_NON_BARRIER_ERROR/,
+    );
+
+    const existsAfter = await readFile(lockFilePath, 'utf8').catch(() => null);
+    assert.equal(existsAfter, null);
   } finally {
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
