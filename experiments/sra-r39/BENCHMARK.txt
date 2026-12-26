@@ -1,0 +1,21 @@
+scan       selected=  100 unrelated=     0 total=   100 visited=   100 init=0.1ms read p50/p95=0.0389/0.0816ms insert p50/p95=0.0007/0.0022ms heapDelta=0MiB rssDelta=0MiB bytes=4601
+scan       selected=  100 unrelated=  1000 total=  1100 visited=  1100 init=1.3ms read p50/p95=0.0298/0.0461ms insert p50/p95=0.0007/0.001ms heapDelta=0MiB rssDelta=2MiB bytes=4601
+scan       selected=  100 unrelated= 10000 total= 10100 visited= 10100 init=7.7ms read p50/p95=0.0586/0.068ms insert p50/p95=0.0008/0.0015ms heapDelta=3MiB rssDelta=13MiB bytes=4601
+scan       selected=  100 unrelated=100000 total=100100 visited=100100 init=72.9ms read p50/p95=0.4495/0.5423ms insert p50/p95=0.0009/0.0013ms heapDelta=33MiB rssDelta=48MiB bytes=4601
+scan       selected=  100 unrelated=  1000 total=  1100 visited=  1100 init=1.2ms read p50/p95=0.03/0.0472ms insert p50/p95=0.0007/0.001ms heapDelta=0MiB rssDelta=2MiB bytes=4601
+scan       selected= 1000 unrelated=  1000 total=  2000 visited=  2000 init=2.1ms read p50/p95=0.049/0.0615ms insert p50/p95=0.0007/0.0014ms heapDelta=1MiB rssDelta=4MiB bytes=4651
+scan       selected=10000 unrelated=  1000 total= 11000 visited= 11000 init=7.8ms read p50/p95=0.238/0.2665ms insert p50/p95=0.0008/0.0017ms heapDelta=4MiB rssDelta=14MiB bytes=4651
+sorted     selected=  100 unrelated=     0 total=   100 visited=    50 init=5.9ms read p50/p95=0.0268/0.0447ms insert p50/p95=0.001/0.0013ms heapDelta=0MiB rssDelta=3MiB bytes=4601
+sorted     selected=  100 unrelated=  1000 total=  1100 visited=    50 init=5.4ms read p50/p95=0.0267/0.0335ms insert p50/p95=0.0009/0.001ms heapDelta=0MiB rssDelta=8MiB bytes=4601
+sorted     selected=  100 unrelated= 10000 total= 10100 visited=    50 init=13.0ms read p50/p95=0.0271/0.0361ms insert p50/p95=0.0007/0.0026ms heapDelta=3MiB rssDelta=15MiB bytes=4601
+sorted     selected=  100 unrelated=100000 total=100100 visited=    50 init=89.8ms read p50/p95=0.0275/0.0299ms insert p50/p95=0.0007/0.0011ms heapDelta=18MiB rssDelta=42MiB bytes=4601
+sorted     selected=  100 unrelated=  1000 total=  1100 visited=    50 init=5.5ms read p50/p95=0.0265/0.0329ms insert p50/p95=0.0009/0.0012ms heapDelta=0MiB rssDelta=8MiB bytes=4601
+sorted     selected= 1000 unrelated=  1000 total=  2000 visited=    50 init=6.2ms read p50/p95=0.0278/0.0327ms insert p50/p95=0.0013/0.0016ms heapDelta=1MiB rssDelta=9MiB bytes=4651
+sorted     selected=10000 unrelated=  1000 total= 11000 visited=    50 init=15.1ms read p50/p95=0.029/0.0328ms insert p50/p95=0.002/0.0069ms heapDelta=4MiB rssDelta=17MiB bytes=4651
+sortOnRead selected=  100 unrelated=     0 total=   100 visited=   100 init=0.1ms read p50/p95=0.0282/0.0409ms insert p50/p95=0.0006/0.0011ms heapDelta=0MiB rssDelta=0MiB bytes=4601
+sortOnRead selected=  100 unrelated=  1000 total=  1100 visited=   100 init=1.3ms read p50/p95=0.0278/0.0379ms insert p50/p95=0.0007/0.0009ms heapDelta=0MiB rssDelta=2MiB bytes=4601
+sortOnRead selected=  100 unrelated= 10000 total= 10100 visited=   100 init=7.6ms read p50/p95=0.0277/0.0309ms insert p50/p95=0.0006/0.001ms heapDelta=2MiB rssDelta=13MiB bytes=4601
+sortOnRead selected=  100 unrelated=100000 total=100100 visited=   100 init=73.3ms read p50/p95=0.0286/0.035ms insert p50/p95=0.0006/0.0008ms heapDelta=21MiB rssDelta=37MiB bytes=4601
+sortOnRead selected=  100 unrelated=  1000 total=  1100 visited=   100 init=1.2ms read p50/p95=0.0284/0.0439ms insert p50/p95=0.0006/0.0009ms heapDelta=0MiB rssDelta=2MiB bytes=4601
+sortOnRead selected= 1000 unrelated=  1000 total=  2000 visited=  1000 init=2.0ms read p50/p95=0.0443/0.0535ms insert p50/p95=0.0008/0.001ms heapDelta=0MiB rssDelta=4MiB bytes=4651
+sortOnRead selected=10000 unrelated=  1000 total= 11000 visited= 10000 init=8.3ms read p50/p95=0.209/0.234ms insert p50/p95=0.0008/0.001ms heapDelta=3MiB rssDelta=14MiB bytes=4651
