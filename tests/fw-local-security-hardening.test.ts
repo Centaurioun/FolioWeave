@@ -40,6 +40,7 @@ import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { buildSampleSourceProofPdfBuffer, buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import {
+  createBoundedXmlEntityDecoder,
   parseSafeDocxXml,
   SAFE_DOCX_XML_ENTITY_LIMITS,
 } from '../packages/docx-core/src/safe-xml-parser.ts';
@@ -890,9 +891,88 @@ test('parseSafeDocxXml rejects DOCTYPE/ENTITY/ELEMENT/ATTLIST with GUVENLIK_IHLA
 
   // Valid bounded payload decodes predefined XML entities and numeric refs, leaves HTML entities raw
   const parsed = parseSafeDocxXml<Array<Record<string, unknown>>>(
-    '<w:t>Linotype &amp; Tipo &#8212; &nbsp;</w:t>',
+    '<w:t>Linotype &amp; Tipo &#8212; &#000000065; &#x00000041; &nbsp;</w:t>',
     'word/document.xml',
   );
   const children = parsed[0]['w:t'] as Array<Record<string, unknown>>;
-  assert.equal(children[0]['#text'], 'Linotype & Tipo — &nbsp;');
+  assert.equal(children[0]['#text'], 'Linotype & Tipo — A A &nbsp;');
+});
+
+test('createBoundedXmlEntityDecoder supports leading zeroes, enforces limits, preserves single-pass/HTML entities, and fails closed on invalid numeric references', () => {
+  const decoder = createBoundedXmlEntityDecoder();
+
+  // Long zero-padded decimal and hexadecimal references beyond 7/6 digits
+  assert.equal(decoder.decode('&#000000065;'), 'A');
+  assert.equal(decoder.decode('&#x00000041;'), 'A');
+  assert.equal(decoder.decode(`&#${'0'.repeat(64)}8212;`), '—');
+  assert.equal(decoder.decode(`&#x${'0'.repeat(64)}1F4D6;`), '📖');
+  assert.equal(decoder.decode('&#0000001114111;'), String.fromCodePoint(0x10ffff));
+  assert.equal(decoder.decode('&#x00000010FFFF;'), String.fromCodePoint(0x10ffff));
+  assert.equal(decoder.decode('&#000000009;&#000000010;&#x0000000d;'), '\t\n\r');
+
+  // HTML named entities stay untouched and single-pass decoding never re-parses &amp;#...;
+  assert.equal(
+    decoder.decode('&nbsp; &mdash; &amp;#000000065; &amp;#x00000041; &amp;#x110000; &amp;#; &amp;amp;'),
+    '&nbsp; &mdash; &#000000065; &#x00000041; &#x110000; &#; &amp;',
+  );
+
+  // Malformed, out-of-range, oversized, surrogate, and XML 1.0-illegal numeric references fail closed
+  const invalidNumericRefs = [
+    '&#;',
+    '&#x;',
+    '&#xZZ;',
+    '&#X41;',
+    '&#-65;',
+    '&#12a;',
+    '&#65',
+    '&#x41',
+    '&#0;',
+    '&#00000000;',
+    '&#x0;',
+    '&#x00000000;',
+    '&#x0B;',
+    '&#x0C;',
+    '&#x1F;',
+    '&#xD800;',
+    '&#x000000D800;',
+    '&#xDFFF;',
+    '&#55296;',
+    '&#xFFFE;',
+    '&#xFFFF;',
+    '&#1114112;',
+    '&#000000001114112;',
+    '&#x110000;',
+    '&#x000000110000;',
+    '&#99999999;',
+    `&#${'9'.repeat(128)};`,
+    `&#x${'F'.repeat(128)};`,
+  ];
+
+  for (const invalidRef of invalidNumericRefs) {
+    assert.throws(
+      () => createBoundedXmlEntityDecoder().decode(`metin ${invalidRef} son`),
+      /GUVENLIK_IHLALI_XML_NUMERIC_ENTITY/,
+      `expected decoder to fail closed for ${invalidRef}`,
+    );
+    assert.throws(
+      () => parseSafeDocxXml(`<w:t>${invalidRef}</w:t>`, 'word/document.xml'),
+      /GUVENLIK_IHLALI_XML_NUMERIC_ENTITY/,
+      `expected parseSafeDocxXml to fail closed for ${invalidRef}`,
+    );
+  }
+
+  // Expansion-count and expanded-length limits still apply to zero-padded numeric references
+  const countBounded = createBoundedXmlEntityDecoder({ maxTotalExpansions: 2 });
+  assert.equal(countBounded.decode('&#000000065;&#x00000042;'), 'AB');
+  assert.throws(
+    () => countBounded.decode('&#000000067;'),
+    /GUVENLIK_IHLALI_XML_ENTITY_LIMIT/,
+  );
+
+  const lengthBounded = createBoundedXmlEntityDecoder({ maxExpandedLength: 3 });
+  assert.equal(lengthBounded.decode('&#x0000001F4D6;'), '📖'); // UTF-16 length 2
+  assert.throws(
+    () => lengthBounded.decode('&#x0000001F4D6;'), // cumulative length 4 > 3
+    /GUVENLIK_IHLALI_XML_ENTITY_LIMIT/,
+  );
 });

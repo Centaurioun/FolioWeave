@@ -389,7 +389,7 @@ test('parseDocxBuffer, buildDocxContentLedger, revision-policy, and rich-objects
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
   <w:body>
     <w:p>
-      <w:r><w:t>Metin: &amp; &lt; &gt; &quot; &apos; &#38; &#x26; &#x1F4D6; &amp;lt; &#x110000;</w:t></w:r>
+      <w:r><w:t>Metin: &amp; &lt; &gt; &quot; &apos; &#38; &#x26; &#000000065; &#x00000041; &#x1F4D6; &amp;lt; &amp;#000000065;</w:t></w:r>
       <w:del w:id="1" w:author="Ali &amp; Veli" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>Eski &amp; silinen</w:delText></w:r></w:del>
       <w:hyperlink r:id="rIdLink1"><w:r><w:t>Kaynak &amp; Bağ</w:t></w:r></w:hyperlink>
       <w:fldSimple w:instr="REF &quot;A &amp; B&quot; &#x26;"><w:r><w:t>Alan &amp; 1</w:t></w:r></w:fldSimple>
@@ -409,7 +409,7 @@ test('parseDocxBuffer, buildDocxContentLedger, revision-policy, and rich-objects
   });
   assert.equal(
     entityArticle.segments[0].text,
-    'Metin: & < > " \' & & 📖 &lt; &#x110000;Kaynak & BağAlan & 1',
+    'Metin: & < > " \' & & A A 📖 &lt; &#000000065;Kaynak & BağAlan & 1',
   );
   assert.equal(entityArticle.segments[0].revisions[0].author, 'Ali & Veli');
   assert.equal(entityArticle.segments[0].revisions[0].text, 'Eski & silinen');
@@ -417,7 +417,7 @@ test('parseDocxBuffer, buildDocxContentLedger, revision-policy, and rich-objects
   const entityLedger = await buildDocxContentLedger(entityDocx);
   assert.equal(
     entityLedger.blocks[0].text,
-    'Metin: & < > " \' & & 📖 &lt; &#x110000;Kaynak & BağAlan & 1',
+    'Metin: & < > " \' & & A A 📖 &lt; &#000000065;Kaynak & BağAlan & 1',
   );
   assert.equal(entityLedger.blocks[0].revisions[0].author, 'Ali & Veli');
   assert.equal(entityLedger.blocks[0].revisions[0].text, 'Eski & silinen');
@@ -439,6 +439,32 @@ test('parseDocxBuffer, buildDocxContentLedger, revision-policy, and rich-objects
   const equationEntry = richInventory.entries.find((entry) => entry.kind === 'equation');
   assert.ok(equationEntry);
   assert.equal(equationEntry.metadata.textPreview, 'x < y & z > 0');
+
+  // Invalid, surrogate, malformed, and oversized numeric references fail closed in DOCX parsing
+  for (const invalidRef of ['&#x110000;', '&#xD800;', '&#0;', '&#xZZ;', '&#99999999999999999999999;']) {
+    const badZip = new JSZip();
+    badZip.file(
+      'word/document.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>Metin ${invalidRef}</w:t></w:r></w:p></w:body>
+</w:document>`,
+    );
+    const badDocx = await badZip.generateAsync({ type: 'nodebuffer' });
+    await assert.rejects(
+      () =>
+        parseDocxBuffer(badDocx, {
+          articleId: 'article-bad-numeric',
+          sourceFileId: 'docx-bad-numeric',
+          fileName: 'bad-numeric.docx',
+        }),
+      /GUVENLIK_IHLALI_XML_NUMERIC_ENTITY/,
+    );
+    await assert.rejects(
+      () => buildDocxContentLedger(badDocx),
+      /GUVENLIK_IHLALI_XML_NUMERIC_ENTITY/,
+    );
+  }
 });
 
 test('parseDocxBuffer infers roles accurately for accented Turkish styles and uppercase English styles', async () => {

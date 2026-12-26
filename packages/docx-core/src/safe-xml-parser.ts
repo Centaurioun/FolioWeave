@@ -20,7 +20,9 @@ const PREDEFINED_XML_ENTITIES: Record<string, string> = {
   apos: "'",
 };
 
-const XML_ENTITY_PATTERN = /&(?:(amp|lt|gt|quot|apos)|#([0-9]{1,7})|#x([0-9a-fA-F]{1,6}));/g;
+const XML_ENTITY_PATTERN = /&(?:(amp|lt|gt|quot|apos);|#([^;&]*)(;?))/g;
+const DECIMAL_DIGITS_PATTERN = /^[0-9]+$/;
+const HEX_DIGITS_PATTERN = /^[0-9a-fA-F]+$/;
 
 function isLegalXml10CodePoint(codePoint: number): boolean {
   return (
@@ -33,11 +35,62 @@ function isLegalXml10CodePoint(codePoint: number): boolean {
   );
 }
 
+function formatInvalidEntitySnippet(raw: string): string {
+  return raw.length > 32 ? `${raw.slice(0, 32)}...` : raw;
+}
+
+function parseNumericXmlCharacterReference(
+  rawMatch: string,
+  body: string,
+  semicolon: string,
+): string {
+  if (semicolon !== ';') {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_NUMERIC_ENTITY: Unterminated numeric XML character reference: ${formatInvalidEntitySnippet(rawMatch)}`,
+    );
+  }
+
+  const isHex = body.startsWith('x');
+  const digits = isHex ? body.slice(1) : body;
+  const isWellFormed = isHex
+    ? HEX_DIGITS_PATTERN.test(digits)
+    : DECIMAL_DIGITS_PATTERN.test(digits);
+
+  if (!isWellFormed) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_NUMERIC_ENTITY: Malformed numeric XML character reference: ${formatInvalidEntitySnippet(rawMatch)}`,
+    );
+  }
+
+  let firstNonZero = 0;
+  while (firstNonZero < digits.length && digits.charCodeAt(firstNonZero) === 0x30) {
+    firstNonZero += 1;
+  }
+
+  const significant = digits.slice(firstNonZero);
+  const maxSignificantDigits = isHex ? 6 : 7;
+  if (significant.length === 0 || significant.length > maxSignificantDigits) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_NUMERIC_ENTITY: Out-of-range or illegal XML 1.0 numeric character reference: ${formatInvalidEntitySnippet(rawMatch)}`,
+    );
+  }
+
+  const codePoint = Number.parseInt(significant, isHex ? 16 : 10);
+  if (!isLegalXml10CodePoint(codePoint)) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_NUMERIC_ENTITY: Illegal XML 1.0 numeric character reference: ${formatInvalidEntitySnippet(rawMatch)}`,
+    );
+  }
+
+  return String.fromCodePoint(codePoint);
+}
+
 /**
  * Single-pass XML 1.0 entity decoder limited to the 5 predefined XML entities
- * and valid decimal/hex numeric character references, bounded by expansion count
- * and expanded character length. HTML named entities and external/DTD entities
- * are never registered or decoded.
+ * and valid decimal/hex numeric character references (including leading zeroes),
+ * bounded by expansion count and expanded character length. Malformed,
+ * out-of-range, surrogate, and XML 1.0-illegal numeric references fail closed.
+ * HTML named entities and external/DTD entities are never registered or decoded.
  */
 export function createBoundedXmlEntityDecoder(limits?: {
   maxTotalExpansions?: number;
@@ -73,23 +126,18 @@ export function createBoundedXmlEntityDecoder(limits?: {
       if (!text.includes('&')) return text;
       return text.replace(
         XML_ENTITY_PATTERN,
-        (match, named: string | undefined, dec: string | undefined, hex: string | undefined) => {
-          let replacement: string | null = null;
-          if (named !== undefined) {
-            replacement = PREDEFINED_XML_ENTITIES[named] ?? null;
-          } else if (dec !== undefined) {
-            const codePoint = Number.parseInt(dec, 10);
-            if (isLegalXml10CodePoint(codePoint)) {
-              replacement = String.fromCodePoint(codePoint);
-            }
-          } else if (hex !== undefined) {
-            const codePoint = Number.parseInt(hex, 16);
-            if (isLegalXml10CodePoint(codePoint)) {
-              replacement = String.fromCodePoint(codePoint);
-            }
-          }
+        (
+          match,
+          named: string | undefined,
+          numericBody: string | undefined,
+          semicolon: string | undefined,
+        ) => {
+          const replacement =
+            named !== undefined
+              ? PREDEFINED_XML_ENTITIES[named]
+              : parseNumericXmlCharacterReference(match, numericBody ?? '', semicolon ?? '');
 
-          if (replacement === null) {
+          if (replacement === undefined) {
             return match;
           }
 
