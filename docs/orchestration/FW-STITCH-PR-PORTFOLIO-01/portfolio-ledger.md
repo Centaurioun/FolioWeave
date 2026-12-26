@@ -322,7 +322,6 @@ Live target: `main` `4c6b14c091939b73d2706c726d3e9ba87f23fa58`, tree `4c453ac5e5
 
 PR categories can overlap by author and contribution. Do not assume one family has mutually exclusive candidates. Recompute inventory and target before each consequential disposition.
 
-
 ## FW-STITCH-R46 execution amendment (2026-12-26T13:42Z)
 
 Current `main`: `e8dc8b3254a9c29d82496faafe472f21b10c640a`, tree `6e1c369c9697b5b3b1f4519823971afef4e6c304`. #240 merged from exact head `6faceef27c8307afdf5f00f3fb130021f687b575`; expected merge tree matched, four added paths only under `research/sra-exp-02/`, with exact parents current target `4c6b14c...` and candidate head. Post-merge CI run `51955337727` completed successfully. State: `INTEGRATED_VERIFIED`; the research artifact does not authorize production migration.
@@ -347,3 +346,9 @@ Current `main`: `d33890f53825a2e92938c5b576e31cd5042d415a`, tree `63b3b00bf109db
 | #171 security contract reconciliation | Integrated at `8c3b38b444b3a1bbc39acf64e31f916f5806d159`; cross-candidate contract review and post-merge CI `51961690824` passed. | `INTEGRATED_VERIFIED` for reconciled #121/#154/#170/#236/#237/#171 contracts; not general user authentication. |
 
 The full current target-based evidence, writer-entrypoint matrix, weighted criterion comparison, receipt-retention boundary, and unresolved prerequisites are recorded in the [qualification register](qualification-register.md). Screening and local test passage do not imply integration. Recompute the target and portfolio before the next consequential disposition.
+
+## FW-STITCH-R53 execution amendment (2026-12-26)
+
+R53 historical reconciliation corrects the R52 stale statuses for #163/#152/#131/#123; see the dated integration receipts in the qualification register. #246 writer feasibility exact head `324fce5f75ca46b7ada1930413cd08fa0cb58f2a` passed hosted CI `51972959628`; its current-target merge tree was recomputed as `cc0060dee191dddd5319916d96bae1ae7469c9b2`. It remains a draft research publication candidate, not production implementation.
+
+FW-STORAGE-WRITER-ENFORCEMENT-DESIGN-01 is proposed on current main `dad6d80e608f33cfea4598352938695884ff93d2` in `research/sra-exp-03/WRITER-ENFORCEMENT-DESIGN.md`. Scope is design only: one active lease binds one exact repository; initialization and durable publication check live authority; release/invalidation fail closed; existing manifests remain migration-free. No production source, tests, or data changed for the design.
