@@ -282,7 +282,11 @@ test('POST /api/ai/consent and /api/ai/suggest-article return 503 AI_PROVIDER_UN
   assert.ok(offlineAddress && typeof offlineAddress !== 'string');
   t.after(async () => new Promise<void>((resolve, reject) => offlineServer.close((err) => (err ? reject(err) : resolve()))));
   const offlineBase = `http://127.0.0.1:${offlineAddress.port}`;
-  const offlineHeaders = { Origin: offlineBase, 'Content-Type': 'application/json' };
+  const offlineHeaders = {
+    Origin: offlineBase,
+    'Content-Type': 'application/json',
+    'X-FolioWeave-Local-Token': String(offlineApp.locals.localApiToken),
+  };
 
   const consentRes = await fetch(`${offlineBase}/api/ai/consent`, {
     method: 'POST',
@@ -323,7 +327,11 @@ test('POST /api/ai/consent and /api/ai/suggest-article return 503 AI_PROVIDER_UN
   assert.ok(timeoutAddress && typeof timeoutAddress !== 'string');
   t.after(async () => new Promise<void>((resolve, reject) => timeoutServer.close((err) => (err ? reject(err) : resolve()))));
   const timeoutBase = `http://127.0.0.1:${timeoutAddress.port}`;
-  const timeoutHeaders = { Origin: timeoutBase, 'Content-Type': 'application/json' };
+  const timeoutHeaders = {
+    Origin: timeoutBase,
+    'Content-Type': 'application/json',
+    'X-FolioWeave-Local-Token': String(timeoutApp.locals.localApiToken),
+  };
 
   const timeoutConsent = await fetch(`${timeoutBase}/api/ai/consent`, {
     method: 'POST',
