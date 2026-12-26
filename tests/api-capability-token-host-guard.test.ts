@@ -3,7 +3,7 @@ import { createServer, request as httpRequest, type IncomingHttpHeaders, type Se
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import test from 'node:test';
 import { attachSpaFrontend, createAppServer } from '../server.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
@@ -11,6 +11,9 @@ import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LOCAL_API_TOKEN_HEADER, LOCAL_API_TOKEN_META_NAME } from '../src/server/local-api-token.ts';
 import { buildSampleSourceProofPdfBuffer, buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { activateSyntheticPilot, PILOT_ACTIVATION_CONFIRMATION } from '../tools/native-inspector/activate-synthetic-pilot.ts';
+import { prepareSyntheticPilot } from '../tools/native-inspector/prepare-synthetic-pilot.ts';
+import { postCoordinatorRequest } from '../tools/native-inspector/execution-coordinator-client.ts';
 
 interface RawResponse {
   status: number;
@@ -139,8 +142,65 @@ async function startFixture(t: test.TestContext, options: {
 
   const token = app.locals.localApiToken as string;
   assert.ok(typeof token === 'string' && token.length >= 32);
-  return { root, repository, artifacts, jobs, app, server, port, host: `127.0.0.1:${port}`, origin: `http://127.0.0.1:${port}`, token };
+  return { root, repository, artifacts, jobs, app, server, port, host: `127.0.0.1:${port}`, origin: `http://127.0.0.1:${port}`, token, dataRoot };
 }
+
+test('synthetic pilot preparation and activation read the active token and complete through real guarded middleware', async (t) => {
+  const f = await startFixture(t, { port: 3000, pairingSecret: 'capability-token-test-pairing-secret-0123456789' });
+  await writeFile(path.join(f.dataRoot, 'local-api-token'), `${f.token}\n`, { mode: 0o600, flag: 'wx' });
+  const outputDir = path.join(f.root, '.local', 'artifacts', 'g1-live-pilot', 'run-one');
+
+  const result = await prepareSyntheticPilot({
+    baseUrl: 'http://127.0.0.1:3000',
+    pairingSecret: 'capability-token-test-pairing-secret-0123456789',
+    outputDir,
+    workspaceRoot: f.root,
+    dataRoot: f.dataRoot,
+  });
+
+  assert.equal(result.classification, 'synthetic-structural-idml-not-native-validated');
+  assert.match(result.readinessJobId, /^[A-Za-z0-9._:-]+$/);
+  const manifest = JSON.parse(await readFile(result.manifestPath, 'utf8')) as Record<string, any>;
+  assert.equal(manifest.readinessJobId, result.readinessJobId);
+  assert.equal(manifest.worker?.hostContacted, false);
+  const ticketPath = path.join(f.root, '.local', 'artifacts', 'g1-live-pilot', 'run-one', 'ticket.json');
+  const activation = await activateSyntheticPilot({
+    baseUrl: 'http://127.0.0.1:3000',
+    evidencePath: result.manifestPath,
+    ticketPath,
+    expectedHostVersion: '21.6.0.57',
+    expectedUxpVersion: '8.0.0',
+    confirmation: PILOT_ACTIVATION_CONFIRMATION,
+    pairingSecret: 'capability-token-test-pairing-secret-0123456789',
+    workspaceRoot: f.root,
+    dataRoot: f.dataRoot,
+  });
+  assert.equal(activation.jobId, result.readinessJobId);
+  assert.equal(activation.classification, 'owner-issued-one-use-channel-ticket');
+  assert.equal(JSON.stringify(activation).includes(f.token), false);
+  assert.equal(JSON.stringify(result).includes(f.token), false);
+  assert.equal(JSON.stringify(manifest).includes(f.token), false);
+});
+
+test('coordinator transport reads the active token and passes the real guarded authenticated route', async (t) => {
+  const secret = 'coordinator-token-test-pairing-secret-0123456789';
+  const f = await startFixture(t, { pairingSecret: secret });
+  await writeFile(path.join(f.dataRoot, 'local-api-token'), `${f.token}\n`, { mode: 0o600, flag: 'wx' });
+  const pairing = await fetch(`${f.origin}/api/local-identity/pair`, {
+    method: 'POST',
+    headers: { Origin: f.origin, 'Content-Type': 'application/json', [LOCAL_API_TOKEN_HEADER]: f.token },
+    body: JSON.stringify({ pairingSecret: secret }),
+  });
+  assert.equal(pairing.status, 200);
+  const cookie = pairing.headers.get('set-cookie')?.split(';', 1)[0];
+  assert.ok(cookie?.startsWith('folio_local_session='));
+
+  await assert.rejects(
+    () => postCoordinatorRequest(f.origin, 'status', cookie!, { runId: 'synthetic-run' }, f.dataRoot),
+    /HTTP 503/,
+    'a 503 from the unprovisioned authority handler proves token and paired-session checks passed',
+  );
+});
 
 test('per-boot capability token is required on GET and POST API routes including AI consent and suggestion', async (t) => {
   const f = await startFixture(t);
@@ -149,6 +209,8 @@ test('per-boot capability token is required on GET and POST API routes including
   const articleId = ingested.article!.articleId;
 
   const wrongToken = 'wrong-token-value-that-has-plenty-of-length-123456';
+  const staleToken = 'b'.repeat(64);
+  assert.notEqual(staleToken, f.token);
   const cases: Array<{ method: string; path: string; body?: string }> = [
     { method: 'GET', path: '/api/projects' },
     { method: 'POST', path: '/api/projects', body: JSON.stringify({ name: 'No Token', publicationTitle: 'Pub' }) },
@@ -173,6 +235,13 @@ test('per-boot capability token is required on GET and POST API routes including
     });
     assert.equal(wrong.status, 403, `${item.method} ${item.path} with wrong token must be 403`);
     assert.equal(JSON.parse(wrong.body).error, 'LOCAL_API_TOKEN_REQUIRED');
+
+    const stale = await sendRawHttp(f.port, {
+      ...item,
+      headers: { ...baseHeaders, [LOCAL_API_TOKEN_HEADER]: staleToken },
+    });
+    assert.equal(stale.status, 403, `${item.method} ${item.path} with a stale-shaped token must be 403`);
+    assert.equal(JSON.parse(stale.body).error, 'LOCAL_API_TOKEN_REQUIRED');
   }
 
   // Positive verification with valid token

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { activateSyntheticPilot } from '../tools/native-inspector/activate-synthetic-pilot.ts';
+import { readLocalApiToken } from '../tools/native-inspector/local-api-token.ts';
 import { prepareSyntheticPilot } from '../tools/native-inspector/prepare-synthetic-pilot.ts';
 import { activationScopeDigest, HOST_CHANNEL_CAPABILITIES, targetScopeDigest } from '../packages/native-bridge/src/host-channel-protocol.ts';
 import { createHash } from 'node:crypto';
@@ -11,13 +12,37 @@ import { readFileSync } from 'node:fs';
 
 const SECRET = 'test-local-pairing-secret-that-is-not-printed';
 const BASE_URL = 'http://127.0.0.1:3000';
+const LOCAL_API_TOKEN = 'c'.repeat(64);
 
 async function workspace() {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-pilot-cli-'));
   const pilotRoot = path.join(root, '.local', 'artifacts', 'g1-live-pilot');
+  const dataRoot = path.join(root, 'data');
   await mkdirPrivate(pilotRoot);
-  return { root, pilotRoot };
+  await mkdirPrivate(dataRoot);
+  await writeFile(path.join(dataRoot, 'local-api-token'), `${LOCAL_API_TOKEN}\n`, { mode: 0o600, flag: 'wx' });
+  return { root, pilotRoot, dataRoot };
 }
+
+function assertTokenHeader(init?: RequestInit) {
+  assert.equal(new Headers(init?.headers).get('X-FolioWeave-Local-Token'), LOCAL_API_TOKEN);
+}
+
+test('CLI token reader accepts only a private active token file and does not disclose unsafe contents', async (t) => {
+  const { root, dataRoot } = await workspace();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  assert.equal(await readLocalApiToken(dataRoot), LOCAL_API_TOKEN);
+  const tokenPath = path.join(dataRoot, 'local-api-token');
+  await rm(tokenPath);
+  const unsafeToken = 'd'.repeat(64);
+  await writeFile(tokenPath, `${unsafeToken}\n`, { mode: 0o644, flag: 'wx' });
+  await assert.rejects(readLocalApiToken(dataRoot), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /unavailable or unsafe/);
+    assert.equal(error.message.includes(unsafeToken), false);
+    return true;
+  });
+});
 
 async function mkdirPrivate(directory: string) {
   const { mkdir } = await import('node:fs/promises');
@@ -43,7 +68,7 @@ function fixtureEvidence() {
 }
 
 test('prepare creates only the fixed synthetic IDML through the existing loopback APIs and writes a private evidence manifest', async (t) => {
-  const { root, pilotRoot } = await workspace();
+  const { root, pilotRoot, dataRoot } = await workspace();
   t.after(() => rm(root, { recursive: true, force: true }));
   const calls: Array<{ url: string; init?: RequestInit }> = [];
   const fetchImpl: typeof fetch = async (input, init) => {
@@ -62,6 +87,7 @@ test('prepare creates only the fixed synthetic IDML through the existing loopbac
     pairingSecret: SECRET,
     outputDir: path.join(pilotRoot, 'run-one'),
     workspaceRoot: root,
+    dataRoot,
     fetchImpl,
     now: () => Date.parse('2026-10-24T12:00:00.000Z'),
     idempotencyKey: 'pilot-readiness-once',
@@ -73,6 +99,7 @@ test('prepare creates only the fixed synthetic IDML through the existing loopbac
     '/api/local-identity/pair', '/api/native-readiness',
   ]);
   assert.ok(calls.every(({ url }) => new URL(url).origin === BASE_URL));
+  for (const call of calls) assertTokenHeader(call.init);
   const fixtureRequest = JSON.parse(String(calls[1]?.init?.body));
   assert.deepEqual(fixtureRequest, { fixtureKey: 'minimal-valid.idml' });
   assert.equal(calls.some(({ url }) => url.includes('/api/native-channel/report')), false);
@@ -91,7 +118,7 @@ test('prepare creates only the fixed synthetic IDML through the existing loopbac
 test('prepare rejects non-loopback destinations and missing secret before making a request', async () => {
   let calls = 0;
   const fetchImpl: typeof fetch = async () => { calls += 1; return new Response(); };
-  const { root, pilotRoot } = await workspace();
+  const { root, pilotRoot, dataRoot } = await workspace();
   try {
     await assert.rejects(() => prepareSyntheticPilot({ baseUrl: 'http://localhost:3000', pairingSecret: SECRET, outputDir: path.join(pilotRoot, 'bad-host'), workspaceRoot: root, fetchImpl }), /127\.0\.0\.1/);
     await assert.rejects(() => prepareSyntheticPilot({ baseUrl: BASE_URL, pairingSecret: '', outputDir: path.join(pilotRoot, 'no-secret'), workspaceRoot: root, fetchImpl }), /FOLIOWEAVE_LOCAL_PAIRING_SECRET/);
@@ -100,7 +127,7 @@ test('prepare rejects non-loopback destinations and missing secret before making
 });
 
 test('prepare does not retry an uncertain readiness request', async (t) => {
-  const { root, pilotRoot } = await workspace();
+  const { root, pilotRoot, dataRoot } = await workspace();
   t.after(() => rm(root, { recursive: true, force: true }));
   const calls: string[] = [];
   const fetchImpl: typeof fetch = async (input) => {
@@ -113,12 +140,12 @@ test('prepare does not retry an uncertain readiness request', async (t) => {
     if (url.endsWith('/api/native-readiness')) throw new Error('simulated disconnect');
     throw new Error(`Unexpected endpoint ${url}`);
   };
-  await assert.rejects(() => prepareSyntheticPilot({ baseUrl: BASE_URL, pairingSecret: SECRET, outputDir: path.join(pilotRoot, 'uncertain'), workspaceRoot: root, fetchImpl }), /unknown|reconciliation/i);
+  await assert.rejects(() => prepareSyntheticPilot({ baseUrl: BASE_URL, pairingSecret: SECRET, outputDir: path.join(pilotRoot, 'uncertain'), workspaceRoot: root, dataRoot, fetchImpl }), /unknown|reconciliation/i);
   assert.equal(calls.filter((url) => url.endsWith('/api/native-readiness')).length, 1);
 });
 
 test('activation requires typed authorization, scoped evidence and keeps the ticket only in a private one-use file', async (t) => {
-  const { root, pilotRoot } = await workspace();
+  const { root, pilotRoot, dataRoot } = await workspace();
   t.after(() => rm(root, { recursive: true, force: true }));
   const evidencePath = path.join(pilotRoot, 'evidence.json');
   await writeFile(evidencePath, JSON.stringify(fixtureEvidence()), { mode: 0o600, flag: 'wx' });
@@ -154,9 +181,11 @@ test('activation requires typed authorization, scoped evidence and keeps the tic
     confirmation: 'I_AUTHORIZE_ONE_READ_ONLY_REPORT',
     pairingSecret: SECRET,
     workspaceRoot: root,
+    dataRoot,
     fetchImpl,
   });
   assert.equal(calls.length, 2);
+  for (const call of calls) assertTokenHeader(call.init);
   const activation = JSON.parse(String(calls[1]?.init?.body));
   assert.deepEqual(activation, { jobId: 'job-synthetic-01', expectedHostVersion: '21.6.0.57', expectedUxpVersion: '8.0.0', confirmReadOnly: true });
   assert.match(String(calls[1]?.init?.headers && (calls[1]?.init?.headers as Record<string, string>).Cookie), /activation-cookie/);
@@ -167,7 +196,7 @@ test('activation requires typed authorization, scoped evidence and keeps the tic
 });
 
 test('activation refuses missing confirmation, mismatched job evidence and unsafe paths before pairing', async () => {
-  const { root, pilotRoot } = await workspace();
+  const { root, pilotRoot, dataRoot } = await workspace();
   const evidencePath = path.join(pilotRoot, 'evidence.json');
   await writeFile(evidencePath, JSON.stringify(fixtureEvidence()), { mode: 0o600, flag: 'wx' });
   let calls = 0;
@@ -180,7 +209,7 @@ test('activation refuses missing confirmation, mismatched job evidence and unsaf
 });
 
 test('activation rejects a ticket with a different host scope and does not write it', async (t) => {
-  const { root, pilotRoot } = await workspace();
+  const { root, pilotRoot, dataRoot } = await workspace();
   t.after(() => rm(root, { recursive: true, force: true }));
   const evidencePath = path.join(pilotRoot, 'evidence.json');
   await writeFile(evidencePath, JSON.stringify(fixtureEvidence()), { mode: 0o600, flag: 'wx' });
@@ -201,12 +230,12 @@ test('activation rejects a ticket with a different host scope and does not write
     ? jsonResponse({ paired: true }, { headers: { 'Set-Cookie': 'folio_local_session=cookie; HttpOnly' } })
     : jsonResponse({ ticket });
   const ticketPath = path.join(pilotRoot, 'run-three', 'ticket.json');
-  await assert.rejects(() => activateSyntheticPilot({ baseUrl: BASE_URL, evidencePath, ticketPath, expectedHostVersion: '21.6.0.57', expectedUxpVersion: '8.0.0', confirmation: 'I_AUTHORIZE_ONE_READ_ONLY_REPORT', pairingSecret: SECRET, workspaceRoot: root, fetchImpl }), /activation scope|exact.*scope/i);
+  await assert.rejects(() => activateSyntheticPilot({ baseUrl: BASE_URL, evidencePath, ticketPath, expectedHostVersion: '21.6.0.57', expectedUxpVersion: '8.0.0', confirmation: 'I_AUTHORIZE_ONE_READ_ONLY_REPORT', pairingSecret: SECRET, workspaceRoot: root, dataRoot, fetchImpl }), /activation scope|exact.*scope/i);
   await assert.rejects(() => stat(ticketPath));
 });
 
 test('activation never retries after an uncertain activation response', async (t) => {
-  const { root, pilotRoot } = await workspace();
+  const { root, pilotRoot, dataRoot } = await workspace();
   t.after(() => rm(root, { recursive: true, force: true }));
   const evidencePath = path.join(pilotRoot, 'evidence.json');
   await writeFile(evidencePath, JSON.stringify(fixtureEvidence()), { mode: 0o600, flag: 'wx' });
@@ -218,6 +247,6 @@ test('activation never retries after an uncertain activation response', async (t
     if (url.endsWith('/api/native-channel/pilot-activation')) throw new Error('simulated activation disconnect');
     throw new Error(`Unexpected endpoint ${url}`);
   };
-  await assert.rejects(() => activateSyntheticPilot({ baseUrl: BASE_URL, evidencePath, ticketPath: path.join(pilotRoot, 'run-two', 'ticket.json'), expectedHostVersion: '21.6.0.57', expectedUxpVersion: '8.0.0', confirmation: 'I_AUTHORIZE_ONE_READ_ONLY_REPORT', pairingSecret: SECRET, workspaceRoot: root, fetchImpl }), /unknown|reconcil/i);
+  await assert.rejects(() => activateSyntheticPilot({ baseUrl: BASE_URL, evidencePath, ticketPath: path.join(pilotRoot, 'run-two', 'ticket.json'), expectedHostVersion: '21.6.0.57', expectedUxpVersion: '8.0.0', confirmation: 'I_AUTHORIZE_ONE_READ_ONLY_REPORT', pairingSecret: SECRET, workspaceRoot: root, dataRoot, fetchImpl }), /unknown|reconcil/i);
   assert.equal(calls.filter((url) => url.endsWith('/api/native-channel/pilot-activation')).length, 1);
 });

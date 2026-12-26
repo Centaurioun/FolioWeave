@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { mkdir, open, lstat, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { localApiTokenHeader } from './local-api-token.ts';
 
 export const PILOT_BASE_URL = 'http://127.0.0.1:3000';
 export const PILOT_EVIDENCE_CLASSIFICATION = 'synthetic-structural-idml-not-native-validated';
@@ -13,6 +14,8 @@ export interface PrepareSyntheticPilotOptions {
   readonly pairingSecret: string;
   readonly outputDir: string;
   readonly workspaceRoot?: string;
+  /** Test-only isolated data root; normal CLI use follows FOLIOWEAVE_DATA_DIR. */
+  readonly dataRoot?: string;
   readonly fetchImpl?: typeof fetch;
   readonly now?: () => number;
   readonly idempotencyKey?: string;
@@ -39,24 +42,25 @@ export async function prepareSyntheticPilot(options: PrepareSyntheticPilotOption
   await ensureSafePilotDirectory(workspaceRoot, pilotRoot, outputDir);
   const fetchImpl = options.fetchImpl ?? fetch;
   const origin = options.baseUrl;
+  const tokenHeader = await localApiTokenHeader(options.dataRoot);
   const projectName = `Synthetic InDesign Pilot ${randomUUID()}`;
   const idempotencyKey = options.idempotencyKey ?? `pilot-readiness-${randomUUID()}`;
 
   const createdProject = await postJson(fetchImpl, `${origin}/api/projects`, {
     name: projectName,
     publicationTitle: 'FolioWeave Synthetic Pilot Fixture',
-  }, origin);
+  }, origin, undefined, tokenHeader);
   const projectId = stringAt(createdProject, ['project', 'projectId'], 'project ID');
 
   const ingested = await postJson(fetchImpl, `${origin}/api/projects/${encodeURIComponent(projectId)}/fixtures`, {
     fixtureKey: 'minimal-valid.idml',
-  }, origin);
+  }, origin, undefined, tokenHeader);
   const fileId = stringAt(ingested, ['file', 'fileId'], 'synthetic file ID');
   const sourceArtifactId = stringAt(ingested, ['artifact', 'artifactId'], 'source artifact ID');
   const sourceSha256 = stringAt(ingested, ['artifact', 'sha256'], 'source SHA-256');
   if (!/^[a-f0-9]{64}$/.test(sourceSha256)) throw new Error('Local app returned an invalid synthetic source hash; stop and inspect the local server.');
 
-  const snapshotResponse = await getJson(fetchImpl, `${origin}/api/projects/${encodeURIComponent(projectId)}`, origin);
+  const snapshotResponse = await getJson(fetchImpl, `${origin}/api/projects/${encodeURIComponent(projectId)}`, origin, tokenHeader);
   const plans = snapshotResponse.issuePlans;
   if (!Array.isArray(plans) || plans.length !== 1 || !isRecord(plans[0])) {
     throw new Error('The fresh synthetic project did not have exactly one issue plan; stop before readiness dispatch.');
@@ -64,7 +68,7 @@ export async function prepareSyntheticPilot(options: PrepareSyntheticPilotOption
   const issuePlanId = stringAt(plans[0], ['planId'], 'issue plan ID');
   const issuePlanVersion = numberAt(plans[0], ['version'], 'issue plan version');
 
-  const cookie = await pairLocalOwner(fetchImpl, origin, options.pairingSecret);
+  const cookie = await pairLocalOwner(fetchImpl, origin, options.pairingSecret, tokenHeader);
   let readiness: Record<string, any>;
   try {
     readiness = await postJson(fetchImpl, `${origin}/api/native-readiness`, {
@@ -74,7 +78,7 @@ export async function prepareSyntheticPilot(options: PrepareSyntheticPilotOption
       issuePlanId,
       expectedIssuePlanVersion: issuePlanVersion,
       idempotencyKey,
-    }, origin, cookie);
+    }, origin, cookie, tokenHeader);
   } catch {
     throw new Error(`Synthetic readiness outcome is unknown; do not retry this run or reuse its idempotency key. Reconcile the local job before creating a new fixture.`);
   }
@@ -130,10 +134,10 @@ function validateEvidence(value: unknown, expected: { projectId: string; fileId:
   }
 }
 
-async function pairLocalOwner(fetchImpl: typeof fetch, origin: string, secret: string): Promise<string> {
+async function pairLocalOwner(fetchImpl: typeof fetch, origin: string, secret: string, tokenHeader: Record<string, string>): Promise<string> {
   const response = await fetchImpl(`${origin}/api/local-identity/pair`, {
     method: 'POST',
-    headers: { Origin: origin, 'Content-Type': 'application/json' },
+    headers: { Origin: origin, 'Content-Type': 'application/json', ...tokenHeader },
     body: JSON.stringify({ pairingSecret: secret }),
   });
   if (!response.ok) throw new Error('Local pairing was refused; verify the configured secret and existing server before continuing.');
@@ -143,10 +147,10 @@ async function pairLocalOwner(fetchImpl: typeof fetch, origin: string, secret: s
   return cookie;
 }
 
-async function postJson(fetchImpl: typeof fetch, url: string, body: unknown, origin: string, cookie?: string): Promise<Record<string, any>> {
+async function postJson(fetchImpl: typeof fetch, url: string, body: unknown, origin: string, cookie?: string, tokenHeader: Record<string, string> = {}): Promise<Record<string, any>> {
   const response = await fetchImpl(url, {
     method: 'POST',
-    headers: { Origin: origin, 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) },
+    headers: { Origin: origin, 'Content-Type': 'application/json', ...tokenHeader, ...(cookie ? { Cookie: cookie } : {}) },
     body: JSON.stringify(body),
   });
   if (!response.ok) throw new Error(`Local endpoint refused the request (HTTP ${response.status}); stop and inspect the local server before trying another run.`);
@@ -155,8 +159,8 @@ async function postJson(fetchImpl: typeof fetch, url: string, body: unknown, ori
   return parsed;
 }
 
-async function getJson(fetchImpl: typeof fetch, url: string, origin: string): Promise<Record<string, any>> {
-  const response = await fetchImpl(url, { method: 'GET', headers: { Origin: origin } });
+async function getJson(fetchImpl: typeof fetch, url: string, origin: string, tokenHeader: Record<string, string>): Promise<Record<string, any>> {
+  const response = await fetchImpl(url, { method: 'GET', headers: { Origin: origin, ...tokenHeader } });
   if (!response.ok) throw new Error(`Local project lookup failed (HTTP ${response.status}); stop before readiness dispatch.`);
   const parsed: unknown = await response.json();
   if (!isRecord(parsed)) throw new Error('Local project lookup returned invalid JSON; stop before readiness dispatch.');
