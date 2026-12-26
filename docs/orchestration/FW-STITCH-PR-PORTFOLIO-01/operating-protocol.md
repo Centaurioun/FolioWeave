@@ -31,9 +31,9 @@ Keep independent work moving while asynchronous refinements are pending. Avoid c
 
 Use isolated worktrees and dependency directories for qualification. Preserve the Owner's existing work and never install dependencies into an unintended checkout. Use only synthetic keys and fixtures for security tests. Do not perform native InDesign execution, production writes, real approval consumption/replay, or destructive restore against user data under this campaign.
 
-## Integration blocker
+## Integration executor and historical blocker
 
-`FW-STITCH-BLOCKER-001`: a previous legitimate GitHub merge operation returned HTTP 403. Integration remains blocked until a supported permission or connection remediation is established. Do not use alternate accounts, credentials, endpoints, or mutation paths to bypass the restriction. If a supported repair requires a user-controlled login or permission action, provide one consolidated and specific handoff.
+`FW-STITCH-BLOCKER-001` records the earlier GitHub connector merge HTTP 403. Under FW-STITCH-R19, the existing authenticated GitHub CLI was qualified as the canonical integration executor by the exact-head #113 merge and successful post-merge CI. Retire the campaign integration hold after that verification; preserve the connector error and its unresolved cause as historical evidence. Continue using exact-head guards, target and expected-tree checks, normal repository permissions, and post-merge verification. Never use alternate accounts, unauthorized credentials, admin bypass, force-push, or weakened protections.
 
 ## Governance incident control
 
@@ -41,4 +41,4 @@ Use isolated worktrees and dependency directories for qualification. Preserve th
 
 ## Trail advisory disposition
 
-`trail check` reports no conflicts. An initial run surfaced three lexical matches to the prior paired-session learning; the latest run reports two non-blocking “worth a look” matches at operating-protocol.md:11 and qualification-register.md:9. The current matches are respectively a statement that required CI remains necessary and that target-specific checks remain required. They do not reintroduce the rejected paired-session gate for structural plan confirmation. Independent content review also found the prior matches were references to preserved history and section headings, not new gates. Preserve the learning as historical context without applying that rejected gate to this campaign.
+`trail check` reports no conflicts. Earlier runs surfaced three and then two lexical matches to a prior paired-session learning. The latest run reports one non-blocking match at operating-protocol.md:11 because it says CI is necessary when required. That is a CI evidence standard, not the unrelated versioned-plan failure described by the learning. These advisories do not establish a new structural-plan confirmation gate. Preserve the learning as historical context without applying that rejected gate to this campaign.

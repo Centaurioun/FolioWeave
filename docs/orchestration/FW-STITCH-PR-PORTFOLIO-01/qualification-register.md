@@ -48,11 +48,15 @@ All three exact candidate heads are based on `c6e644f7d07546173fe8bef41096795052
 
 ## Active lanes
 
-### #113 — CI trigger efficiency — accepted
+### #113 — CI trigger efficiency — integrated
 
-Accepted exact head `0aa12bd39ed6fba0f82fd57a63c892860573e598`, target `c6e644f7d07546173fe8bef410967950529b704a`; acceptance comment 8082480821. Hosted run 51883578132 was a `pull_request` event on the exact head and passed all required steps. It used the cache hit. The previous cold-cache run 51749087329 passed browser install, dependency install, and E2E on the same workflow except for the action reference. The v4.3.0 tag was verified to resolve directly to pinned commit `0057852bfaa89a56745cba8c7296529d2fc39830`. Static concurrency groups use distinct PR merge refs and `refs/heads/main`; actual cancellation behavior and cache speedup were not measured.
+Accepted exact head `0aa12bd39ed6fba0f82fd57a63c892860573e598`, target `c6e644f7d07546173fe8bef410967950529b704a`; acceptance comment 8082480821. Hosted run 51883578132 was a `pull_request` event on the exact head and passed all steps. The v4.3.0 action tag was verified to resolve directly to pinned commit `0057852bfaa89a56745cba8c7296529d2fc39830`. Static concurrency groups use distinct PR merge refs and `refs/heads/main`; actual cancellation behavior and cache speedup were not measured.
 
-Residual: no measured cache performance claim. Integration remains blocked by the shared executor restriction.
+FW-STITCH-R19 authorized qualification of the existing authenticated GitHub CLI as the canonical integration executor. `gh auth status` showed the active account `Centaurioun`, keyring authentication, and existing `repo` scope; no credential was printed. Immediately before merge, #113 was OPEN, non-draft, `MERGEABLE`/`clean`, at the exact accepted head above, with `main` at the exact accepted target. Its exact-head CI run passed. The repository API and rulesets query showed no branch protection/ruleset or required status checks; this existing repository setting was not changed. The passing exact-head CI was retained as the qualification evidence.
+
+Normal merge command: `gh pr merge 113 --merge --match-head-commit 0aa12bd39ed6fba0f82fd57a63c892860573e598`. GitHub reports merge SHA `262d4227b466be0bcf39206c970376fe6224547a`, parents `c6e644f7d07546173fe8bef410967950529b704a` and `0aa12bd39ed6fba0f82fd57a63c892860573e598`, and tree `e811c3e8d612b519ec2ad6f064594c1138154703`. Before the operation, an isolated scratch repository computed that same tree with `git merge-tree --write-tree`. The `main` ref and PR merge record were re-read after merge and matched.
+
+Post-merge Actions run 51890669572 on exact merge SHA `262d4227b466be0bcf39206c970376fe6224547a` passed typecheck, deterministic unit/security/contract tests, production build, Playwright version resolution, Chromium cache-miss installation, OS dependencies, and E2E. The normal CLI merge succeeded, demonstrating that the prior connector HTTP 403 was not a repository-wide prohibition on this operation. Its connector-specific cause remains unknown. `FW-STITCH-BLOCKER-001` is retired as a campaign integration hold after this verified path. No admin bypass, alternate credential, force-push, branch-protection change, or user-data operation was used. Residual: no measured cache performance claim, and actual concurrency cancellation behavior remains unmeasured.
 
 ### #126 / #129 — HMAC child-process isolation
 
@@ -81,8 +85,8 @@ This is a path-intersection inventory, not semantic compatibility proof. No comb
 
 ## Outstanding blockers and uncertainty
 
-- `FW-STITCH-BLOCKER-001`: GitHub merge executor returned HTTP 403; integration is not authorized through an alternate path.
-- Exact current portfolio total is dynamic; the reconciled query `gh pr list --state all --limit 500`, at 2026-12-26T03:09:30Z after #185 creation and #123 closure, returned 184 PRs (104 open, 77 merged, 3 closed), including 72 open Stitch PRs. #46 is an issue, not a PR.
+- `FW-STITCH-BLOCKER-001` is retired for this campaign after the verified #113 CLI merge and post-merge CI; the prior connector HTTP 403 remains an unresolved historical incident.
+- Exact current portfolio total is dynamic; the reconciled query `gh pr list --state all --limit 500`, at 2026-12-26T03:34Z after #113 merge, returned 184 PRs (103 open, 78 merged, 3 closed), including 71 open Stitch PRs. #46 is an issue, not a PR.
 - FW-STITCH-INCIDENT-001 was acknowledged by the Owner as `OWNER_ACKNOWLEDGED — CONTAINED — NO_REMEDIATION_REQUIRED`; no restoration is required. Candidate dependencies were installed in isolated environments.
-- Independent read-only critic reviews were completed for #126/#129, #121/#154, and #119. They found uncovered child launch-site tests and malformed UTF-8 ingress handling in the first two families; #119 review confirmed the read-only boundary, the inherited stale-writer limitation, and that a standalone MCP fix would require a newly scoped repository read path rather than a clean direct cherry-pick. No independent integration executor exists.
+- Independent read-only critic reviews were completed for #126/#129, #121/#154, and #119. They found uncovered child launch-site tests and malformed UTF-8 ingress handling in the first two families; #119 review confirmed the read-only boundary, the inherited stale-writer limitation, and that a standalone MCP fix would require a newly scoped repository read path rather than a clean direct cherry-pick. GitHub CLI is now the verified canonical integration executor under R19.
 - Documentation in this branch is a proposed durable record until the commit and draft PR are verified.
