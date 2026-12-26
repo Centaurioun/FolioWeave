@@ -28,7 +28,7 @@ import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { executionAdmissionRequestDigest, openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 const hex = (ch: string) => ch.repeat(64);
 const jobInput = (overrides: Record<string, unknown> = {}) => ({
@@ -186,7 +186,8 @@ test('ApprovalClaimJournal bounds claimHistories in RAM with lazy disk fallback 
   t.after(() => rm(root, { recursive: true, force: true }));
   const now = () => Date.parse('2026-12-24T00:00:00.000Z');
 
-  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(root);
+  t.after(() => releaseLeasedTestProjectRepository(repository));
   await repository.ensureInitialized();
   const project = repository.listProjects()[0]!;
   const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;
