@@ -316,8 +316,12 @@ async function makeApiContext(t: test.TestContext) {
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   t.after(async () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))));
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const localToken = String(app.locals.localApiToken);
+  tokensByBaseUrl.set(baseUrl, localToken);
+  t.after(() => tokensByBaseUrl.delete(baseUrl));
   return {
-    baseUrl: `http://127.0.0.1:${address.port}`,
+    baseUrl,
     project,
     repository,
     repositoryRoot,
@@ -327,10 +331,12 @@ async function makeApiContext(t: test.TestContext) {
   };
 }
 
+const tokensByBaseUrl = new Map<string, string>();
+
 async function apiRequest(baseUrl: string, method: 'POST' | 'PATCH' | 'GET', route: string, body?: unknown) {
   const response = await fetch(`${baseUrl}${route}`, {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': tokensByBaseUrl.get(baseUrl) ?? '' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   return { response, json: (await response.json()) as Record<string, any> };
@@ -941,6 +947,7 @@ test('PATCH /api/issue-plans/:id rolls back both plan and transition audit recor
   const seedAddr = seedServer.address();
   assert.ok(seedAddr && typeof seedAddr !== 'string');
   const seedBaseUrl = `http://127.0.0.1:${seedAddr.port}`;
+  tokensByBaseUrl.set(seedBaseUrl, String(seedApp.locals.localApiToken));
   try {
     const created = await apiRequest(seedBaseUrl, 'POST', '/api/issue-plans', {
       projectId: project.projectId,
@@ -959,6 +966,7 @@ test('PATCH /api/issue-plans/:id rolls back both plan and transition audit recor
     });
     assert.equal(created.response.status, 201, JSON.stringify(created.json));
   } finally {
+    tokensByBaseUrl.delete(seedBaseUrl);
     await new Promise<void>((resolve, reject) => seedServer.close((error) => (error ? reject(error) : resolve())));
   }
 
@@ -980,6 +988,8 @@ test('PATCH /api/issue-plans/:id rolls back both plan and transition audit recor
   assert.ok(boundedAddr && typeof boundedAddr !== 'string');
   t.after(async () => new Promise<void>((resolve, reject) => boundedServer.close((error) => (error ? reject(error) : resolve()))));
   const boundedBaseUrl = `http://127.0.0.1:${boundedAddr.port}`;
+  tokensByBaseUrl.set(boundedBaseUrl, String(boundedApp.locals.localApiToken));
+  t.after(() => tokensByBaseUrl.delete(boundedBaseUrl));
 
   // Attempt a reviewed section removal whose audit record exceeds maxManifestBytes
   const mergedArticles = planBefore.articles.map((item) => ({
