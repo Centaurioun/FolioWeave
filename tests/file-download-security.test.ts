@@ -40,12 +40,26 @@ test('source downloads block rejected files and apply safe browser headers and i
     await buildSyntheticDocxBuffer('simple-article'),
     false,
   );
-  const masqueradingImage = await repository.ingestBuffer(
+  const masqueradingSvgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+  await assert.rejects(repository.ingestBuffer(
     project.projectId,
     'not-really-an-image.png',
-    Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'),
+    masqueradingSvgBytes,
+    false,
+  ));
+  // Simulate a legacy persisted image record whose bytes do not carry a valid PNG signature
+  // so download-time defense-in-depth remains exercised even after ingest-time signature validation.
+  const legacyPngSeed = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(Math.max(0, masqueradingSvgBytes.length - 8)),
+  ]);
+  const masqueradingImage = await repository.ingestBuffer(
+    project.projectId,
+    'legacy-masquerading-image.png',
+    legacyPngSeed,
     false,
   );
+  masqueradingSvgBytes.copy(repository.getFileBuffer(masqueradingImage.file.fileId)!);
   const png = await repository.ingestBuffer(
     project.projectId,
     'pixel.png',
@@ -146,7 +160,7 @@ test('source downloads block rejected files and apply safe browser headers and i
   assert.equal(inlineDocx.status, 200);
   assert.match(inlineDocx.headers.get('content-disposition') ?? '', /^attachment; filename="[a-zA-Z0-9._-]+"$/);
 
-  assert.equal(masqueradingImage.file.status, 'parsed', 'current ingest labels image files from extension without decoding');
+  assert.equal(masqueradingImage.file.status, 'parsed', 'legacy persisted image record simulates pre-validation data');
   const inlineMasqueradingImage = await localFetch(`${target.baseUrl}/api/files/${masqueradingImage.file.fileId}/download?inline=1`);
   assert.equal(inlineMasqueradingImage.status, 200);
   assert.match(inlineMasqueradingImage.headers.get('content-disposition') ?? '', /^attachment; filename="[a-zA-Z0-9._-]+"$/, 'unvalidated SVG bytes must not enter an inline image path');
