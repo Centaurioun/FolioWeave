@@ -100,6 +100,12 @@ import { materializeExecutionInput } from './src/server/execution-input-material
 import { createExecutionDispatchFence } from './src/server/execution-dispatch-fence.ts';
 import { createCoordinatedRecoveryReceipts } from './src/server/coordinated-recovery-verifier.ts';
 import { validateOverflowLayoutBinding } from './packages/idml-core/src/composer/multi-frame.ts';
+import {
+  auditProjectTypography,
+  PreflightGuardError,
+  verifyIssuePlanGuards,
+  verifyOptionalPlanPatchGuards,
+} from './src/server/preflight-guard-service.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -134,6 +140,8 @@ const IssuePlanPatchRequestSchema = z.object({
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
+  expectedLayoutConstraintSha256: z.string().min(1).optional(),
+  enforcePaginationGuards: z.boolean().optional(),
 }).strict();
 
 function acceptsGzip(acceptEncoding: string | undefined): boolean {
@@ -842,6 +850,16 @@ export async function createAppServer(options: AppServerOptions = {}) {
     return res.json(snap);
   });
 
+  // 4b. GET /api/projects/:projectId/typography-audit (Read-only Turkish typography & BiDi preflight)
+  app.get('/api/projects/:projectId/typography-audit', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const report = auditProjectTypography(repository, req.params.projectId);
+    if (!report) {
+      return res.status(404).json({ error: 'Proje bulunamadı.' });
+    }
+    return res.json(report);
+  });
+
   // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.
   app.post('/api/projects/:projectId/story-flow/analysis', async (req, res) => {
     if (!isSafeLocalMutationRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
@@ -1148,6 +1166,30 @@ export async function createAppServer(options: AppServerOptions = {}) {
     return res.json({ plan });
   });
 
+  // 11b. POST /api/issue-plans/:id/verify-guards (Read-only pagination & layout constraint contract preflight)
+  app.post('/api/issue-plans/:id/verify-guards', (req, res) => {
+    if (!isSafeLocalMutationRequest(req)) {
+      return res.status(403).json({ error: 'PLAN_GUARD_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const report = verifyIssuePlanGuards(repository, req.params.id, req.body);
+      if (!report) {
+        return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
+      }
+      return res.json(report);
+    } catch (error) {
+      if (error instanceof PreflightGuardError) {
+        return res.status(error.status).json({
+          error: error.message,
+          code: error.code,
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        });
+      }
+      return res.status(422).json({ error: (error as Error).message });
+    }
+  });
+
   // 12. PATCH /api/issue-plans/:id
   app.patch('/api/issue-plans/:id', (req, res) => {
     try {
@@ -1181,8 +1223,29 @@ export async function createAppServer(options: AppServerOptions = {}) {
         context
       );
 
+      const hasOptInGuards =
+        payload.expectedLayoutConstraintSha256 !== undefined ||
+        payload.enforcePaginationGuards === true;
+      const optInResult = hasOptInGuards
+        ? verifyOptionalPlanPatchGuards({
+            existingPlan: existing,
+            updatedPlan: plan,
+            repository,
+            expectedLayoutConstraintSha256: payload.expectedLayoutConstraintSha256,
+            enforcePaginationGuards: payload.enforcePaginationGuards,
+          })
+        : null;
+
       repository.saveIssuePlan(plan);
-      return res.json({ plan, warnings });
+      const combinedWarnings = optInResult
+        ? Array.from(new Set([...warnings, ...optInResult.warnings]))
+        : warnings;
+      return res.json({
+        plan,
+        warnings: combinedWarnings,
+        ...(optInResult?.paginationGuard ? { paginationGuard: optInResult.paginationGuard } : {}),
+        ...(optInResult?.canonicalSha256 ? { canonicalSha256: optInResult.canonicalSha256 } : {}),
+      });
     } catch (err) {
       const msg = (err as Error).message;
       const status = msg.includes('SURUM_CAKISMASI') ? 409 : 422;

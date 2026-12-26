@@ -122,6 +122,135 @@ export interface StoryFlowRequestIdentity {
   expectedArticleSha256: string;
 }
 
+export interface TypographyAuditDiagnostic {
+  code: string;
+  severity: 'warning' | 'info';
+  detail: string;
+  offset?: number;
+}
+
+export interface TurkishTypographyAuditSummary {
+  schemaVersion: string;
+  locale: 'tr-TR';
+  sourceSha256: string;
+  isNfcNormalized: boolean;
+  nonNfcSequenceCount: number;
+  diacriticCounts: {
+    ç: number;
+    ğ: number;
+    ı: number;
+    İ: number;
+    ö: number;
+    ş: number;
+    ü: number;
+  };
+  caseFolding: {
+    turkishLowerDiffersFromDefault: boolean;
+    turkishUpperDiffersFromDefault: boolean;
+    trRoundTripPreserved: boolean;
+  };
+  hyphenation: {
+    softHyphenCount: number;
+    consecutiveSoftHyphenCount: number;
+    boundarySoftHyphenCount: number;
+    hardHyphenCount: number;
+  };
+  diagnostics: TypographyAuditDiagnostic[];
+  proseUnchanged: true;
+  nativeHyphenationVerified: false;
+}
+
+export interface ScriptDirectionalitySummary {
+  schemaVersion: string;
+  declaredDirection: 'ltr' | 'rtl' | 'auto' | 'mixed' | null;
+  detectedDirection: 'ltr' | 'rtl' | 'mixed' | 'neutral';
+  resolvedDirection: 'ltr' | 'rtl' | 'mixed';
+  counts: {
+    latinChars: number;
+    turkishSpecificChars: number;
+    arabicChars: number;
+    hebrewChars: number;
+    rtlTotalChars: number;
+  };
+  requiresExplicitDirectionMetadata: boolean;
+  reviewRequired: boolean;
+  diagnostics: Array<{
+    code: string;
+    severity: 'warning' | 'info';
+    detail: string;
+  }>;
+  proseUnchanged: true;
+  nativeLayoutVerified: false;
+}
+
+export interface ArticleTypographyAuditItem {
+  articleId: string;
+  title: string;
+  sourceFileId: string;
+  sourceFileName: string;
+  sourceSha256: string;
+  segmentCount: number;
+  wordCount: number;
+  turkishTypography: TurkishTypographyAuditSummary;
+  scriptDirectionality: ScriptDirectionalitySummary;
+}
+
+export interface ProjectTypographyAuditResponse {
+  schemaVersion: string;
+  projectId: string;
+  auditedAt: string;
+  articleCount: number;
+  summary: {
+    nonNfcArticleCount: number;
+    softHyphenWarningArticleCount: number;
+    bidiReviewRequiredCount: number;
+    totalTypographyDiagnostics: number;
+    totalDirectionDiagnostics: number;
+  };
+  articles: ArticleTypographyAuditItem[];
+  proseUnchanged: true;
+  nativeLayoutVerified: false;
+  nativeHyphenationVerified: false;
+}
+
+export interface IssuePlanGuardVerificationResponse {
+  schemaVersion: string;
+  planId: string;
+  projectId: string;
+  planVersion: number;
+  verifiedAt: string;
+  paginationGuard: {
+    valid: true;
+    planVersion: number;
+    oversetDetected: boolean;
+    totalEstimatedMinPages: number;
+    totalEstimatedMaxPages: number;
+    proseLossDetected: false;
+    warnings: string[];
+    nativeLayoutVerified: false;
+  };
+  layoutConstraintContract: {
+    schemaVersion: string;
+    planId: string;
+    projectId: string;
+    expectedPlanVersion: number;
+    targetPageBudget: number;
+    writingDirection: 'ltr' | 'rtl' | 'auto' | 'mixed';
+    typographyLocale: string;
+    evidenceClassification: string;
+    nativeLayoutVerified: false;
+    sourceDocumentFingerprints: Record<string, string>;
+    sectionConstraints: IssueSectionConstraint[];
+    lockedArticles: Array<Record<string, unknown>>;
+    notes: string[];
+  };
+  canonicalSha256: string;
+  contractIntegrityVerified: boolean;
+  proseUnchanged: true;
+  nativeLayoutVerified: false;
+  nativeHyphenationVerified: false;
+}
+
 async function handleJson<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -155,6 +284,33 @@ export const api = {
     return fetch(`/api/projects/${encodeURIComponent(projectId)}`, { signal }).then((r) =>
       handleJson<WorkspaceSnapshot>(r)
     );
+  },
+
+  getProjectTypographyAudit(
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<ProjectTypographyAuditResponse> {
+    return fetch(`/api/projects/${encodeURIComponent(projectId)}/typography-audit`, {
+      cache: 'no-store',
+      signal,
+    }).then((response) => handleJson<ProjectTypographyAuditResponse>(response));
+  },
+
+  verifyIssuePlanGuards(
+    planId: string,
+    payload: {
+      expectedVersion?: number;
+      expectedLayoutConstraintSha256?: string;
+    } = {},
+    signal?: AbortSignal
+  ): Promise<IssuePlanGuardVerificationResponse> {
+    return fetch(`/api/issue-plans/${encodeURIComponent(planId)}/verify-guards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      cache: 'no-store',
+      signal,
+    }).then((response) => handleJson<IssuePlanGuardVerificationResponse>(response));
   },
 
   analyzeStoryFlow(projectId: string, payload: StoryFlowRequestIdentity, signal?: AbortSignal): Promise<StoryFlowAnalysisResponse> {
@@ -230,13 +386,15 @@ export const api = {
       status?: VersionedIssuePlan['status'];
       articles?: IssuePlanArticleItem[];
       sectionConstraints?: IssueSectionConstraint[];
+      expectedLayoutConstraintSha256?: string;
+      enforcePaginationGuards?: boolean;
     }
-  ): Promise<{ plan: VersionedIssuePlan; warnings: string[] }> {
+  ): Promise<{ plan: VersionedIssuePlan; warnings: string[]; canonicalSha256?: string }> {
     return fetch(`/api/issue-plans/${encodeURIComponent(planId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }).then((r) => handleJson<{ plan: VersionedIssuePlan; warnings: string[] }>(r));
+    }).then((r) => handleJson<{ plan: VersionedIssuePlan; warnings: string[]; canonicalSha256?: string }>(r));
   },
 
   validateEditOperation(payload: {
