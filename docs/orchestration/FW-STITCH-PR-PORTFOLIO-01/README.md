@@ -14,7 +14,7 @@ The root [AGENTS.md](../../../AGENTS.md) and existing R67, #110, and #111 record
 
 Candidate acceptance is separate from integration. Integration uses one canonical lane, exact head and target guards, impact-based requalification, expected-tree checks, and post-integration verification. Under FW-STITCH-R19, the existing authenticated GitHub CLI was qualified as the canonical integration executor by the successful guarded #113 merge and post-merge CI. `FW-STITCH-BLOCKER-001` is retired for this campaign; the earlier connector HTTP 403 remains recorded as an unresolved connector-path incident, not a repository-wide restriction.
 
-Current governance artifact: [draft PR #185](https://github.com/Centaurioun/FolioWeave/pull/185), branch `codex/fw-adaptive-governance-v2`. Its published head `2baef9fac6f37b5610943577bf31fb5eafcdfc25` passed hosted CI `51904308141`; this local amendment is being prepared on a forward merge through current `main` and will require a new exact-head push and CI run. Current `main` is `50f7fa4be400bf1618113af244bd743f3e62651c` after #189 integration.
+Current governance artifact: [draft PR #185](https://github.com/Centaurioun/FolioWeave/pull/185), branch `codex/fw-adaptive-governance-v2`. Published head `ff853414e9e9ad6afeb8be3c4cefc78869b8803c` targets current `main` `50f7fa4be400bf1618113af244bd743f3e62651c`; exact-head hosted CI `51906781836` passed. The PR remains open and draft.
 
 ## Canonical records
 
@@ -90,4 +90,4 @@ R27 established `FW-SNAPSHOT-RESOURCE-ARCH-01` as a staged architecture program.
 
 R27 states that R22–R24 continuity reconciliation remains outstanding in the visible controller record. Repository summaries do not close that obligation. Carry it into the next controller checkpoint without inferring historical authority.
 
-PR #185 is still a draft. Its published head `2baef9fac6f37b5610943577bf31fb5eafcdfc25` passed hosted CI `51904308141`. The R27 documentation changes in this worktree are not yet committed or pushed.
+PR #185 remains open and draft at published head `ff853414e9e9ad6afeb8be3c4cefc78869b8803c`, based on `50f7fa4be400bf1618113af244bd743f3e62651c`; exact-head hosted CI `51906781836` passed. Follow-up evidence added after this amendment is recorded below when committed and pushed.

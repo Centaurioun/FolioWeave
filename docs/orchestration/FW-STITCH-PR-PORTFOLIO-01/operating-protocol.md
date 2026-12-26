@@ -124,3 +124,7 @@ R27 states R22–R24 continuity reconciliation remains outstanding in the visibl
 ### Measurement status
 
 The FW-SRA-01 synthetic matrix records 5 warm-up runs and 15 measured runs per scenario, runtime/hardware, dataset shape, response bytes, snapshot/JSON/gzip latency, process max RSS, sampled heap/RSS watermarks, event-loop delay, and content counts. Stage-boundary samples are not continuous peak heap. Process max RSS includes fixture construction. The eight-request burst serializes synchronously on one Node event loop and retains returned buffers; it does not establish a process-wide concurrency bound or network behavior. Keep FW-SRA-01 open for the missing memory, global-scan, persistence, mutation, navigation, and backpressure evidence.
+
+### PR identity reconciliation
+
+Before assigning a portfolio workstream from a controller label, verify the live PR title, exact head, target, and changed-file scope. At this checkpoint R27 labels #187 as MCP/resource-aware work, while live #187 is a production-packaging/offline-loading proposal and changes no MCP files. Preserve both records and request clarification; do not silently relabel an unrelated PR or infer MCP acceptance. R22–R24 controller continuity reconciliation also remains open until the controller provides the missing visible record.
