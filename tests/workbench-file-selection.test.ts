@@ -4,6 +4,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   createEmptyWorkspaceFileSelection,
+  createWorkspaceSessionController,
   reconcileWorkspaceFileSelection,
   resolveArchiveFileSelection,
 } from '../src/hooks/useFolioWeaveWorkbench.ts';
@@ -211,3 +212,85 @@ test('LayoutWorkspaceView falls back to active project IDML when passed a stale 
   assert.match(html, /project-b-layout\.idml/);
   assert.doesNotMatch(html, /Görüntülenecek IDML forması bulunamadı/);
 });
+
+test('createWorkspaceSessionController isolates delayed operations across A -> B and A -> B -> A transitions', () => {
+  const busyEvents: boolean[] = [];
+  const controller = createWorkspaceSessionController('proj-a', (busy) => busyEvents.push(busy));
+
+  const sessionA1 = controller.getCurrentSession();
+  assert.equal(sessionA1.projectId, 'proj-a');
+
+  // Start an upload operation in first session of Project A
+  const uploadA1 = controller.beginOperation({ trackBusy: true });
+  assert.equal(uploadA1.isCurrent(), true);
+  assert.equal(controller.isBusy(), true);
+
+  // Switch to Project B: clears old session busy ownership and invalidates uploadA1
+  const sessionB = controller.activateProject('proj-b');
+  assert.equal(sessionB.projectId, 'proj-b');
+  assert.notEqual(sessionB.sessionId, sessionA1.sessionId);
+  assert.equal(uploadA1.isCurrent(), false);
+  assert.equal(controller.isBusy(), false);
+
+  // Start a snapshot refresh in Project B
+  const refreshB = controller.beginSnapshotRefresh('proj-b');
+  assert.ok(refreshB);
+  assert.equal(refreshB.isCurrent(), true);
+  assert.equal(controller.isBusy(), true);
+
+  // Delayed uploadA1 finishes while refreshB is still in flight:
+  // must NOT be allowed to start a refresh for A, and must NOT clear B's busy state
+  assert.equal(controller.beginSnapshotRefresh('proj-a', { boundSession: uploadA1.session }), null);
+  uploadA1.finish();
+  assert.equal(controller.isBusy(), true);
+  assert.equal(refreshB.isCurrent(), true);
+
+  // Completing refreshB clears busy cleanly
+  refreshB.finish();
+  assert.equal(controller.isBusy(), false);
+
+  // Navigate back to Project A (A -> B -> A): new sessionId distinguishes A2 from A1
+  const sessionA2 = controller.activateProject('proj-a');
+  assert.equal(sessionA2.projectId, 'proj-a');
+  assert.notEqual(sessionA2.sessionId, sessionA1.sessionId);
+  assert.equal(uploadA1.isCurrent(), false);
+  assert.equal(controller.isSessionCurrent(sessionA1), false);
+  assert.equal(controller.isSessionCurrent(sessionA2), true);
+  assert.equal(controller.beginSnapshotRefresh('proj-a', { boundSession: sessionA1 }), null);
+
+  // A legitimate operation in A2 remains authoritative and tracks busy accurately
+  const refreshA2 = controller.beginSnapshotRefresh('proj-a', { boundSession: sessionA2 });
+  assert.ok(refreshA2);
+  assert.equal(refreshA2.isCurrent(), true);
+  assert.equal(controller.isBusy(), true);
+  refreshA2.finish();
+  assert.equal(controller.isBusy(), false);
+  assert.deepEqual(busyEvents, [true, false, true, false, true, false]);
+});
+
+test('createWorkspaceSessionController handles overlapping busy operations and supersedes older snapshot refreshes in the same session', () => {
+  const controller = createWorkspaceSessionController('proj-a');
+
+  const op1 = controller.beginOperation({ trackBusy: true });
+  const refresh1 = controller.beginSnapshotRefresh('proj-a', { boundSession: op1.session });
+  assert.ok(refresh1);
+  assert.equal(refresh1.isCurrent(), true);
+  assert.equal(controller.isBusy(), true);
+
+  // A newer refresh in the same session supersedes refresh1
+  const refresh2 = controller.beginSnapshotRefresh('proj-a', { boundSession: op1.session });
+  assert.ok(refresh2);
+  assert.equal(refresh1.isCurrent(), false);
+  assert.equal(refresh2.isCurrent(), true);
+
+  // Finishing refresh1 does not clear busy while op1 and refresh2 are still active
+  refresh1.finish();
+  assert.equal(controller.isBusy(), true);
+
+  refresh2.finish();
+  assert.equal(controller.isBusy(), true);
+
+  op1.finish();
+  assert.equal(controller.isBusy(), false);
+});
+

@@ -440,6 +440,7 @@ export const ExportView: React.FC<{
   const [isLoadingJobHistory, setIsLoadingJobHistory] = useState(false);
   const [jobHistoryError, setJobHistoryError] = useState<string | null>(null);
   const jobHistoryRequestId = useRef(0);
+  const projectEpochRef = useRef(0);
 
   const refreshJobHistory = async () => {
     const requestId = ++jobHistoryRequestId.current;
@@ -456,9 +457,16 @@ export const ExportView: React.FC<{
   };
 
   useEffect(() => {
+    projectEpochRef.current += 1;
+    setProductionResult(null);
+    setProductionError(null);
+    setIsGeneratingProduction(false);
     setJobHistory([]);
     void refreshJobHistory();
-    return () => { jobHistoryRequestId.current += 1; };
+    return () => {
+      jobHistoryRequestId.current += 1;
+      projectEpochRef.current += 1;
+    };
   }, [projectId]);
 
   const reportList = Object.values(idmlReports);
@@ -466,21 +474,30 @@ export const ExportView: React.FC<{
     files.find((file) => file.kind === 'idml')?.fileId;
   const handleGenerateProductionOutput = async () => {
     if (!sourceFileId) return;
+    const operationEpoch = projectEpochRef.current;
     setProductionError(null);
     setIsGeneratingProduction(true);
     try {
-      setProductionResult(await onGenerateProductionOutput(sourceFileId, globalThis.crypto.randomUUID()));
+      const result = await onGenerateProductionOutput(sourceFileId, globalThis.crypto.randomUUID());
+      if (operationEpoch !== projectEpochRef.current) return;
+      setProductionResult(result);
       await refreshJobHistory();
     } catch (error) {
+      if (operationEpoch !== projectEpochRef.current) return;
       setProductionError((error as Error).message);
     } finally {
-      setIsGeneratingProduction(false);
+      if (operationEpoch === projectEpochRef.current) {
+        setIsGeneratingProduction(false);
+      }
     }
   };
   const runDurableInspection = (adapterId: string) => {
     if (!sourceFileId) return Promise.reject(new Error('IDML kaynak dosyası bulunamadı.'));
+    const operationEpoch = projectEpochRef.current;
     return onRunRenderJob(adapterId, sourceFileId, globalThis.crypto.randomUUID()).then(async (result) => {
-      await refreshJobHistory();
+      if (operationEpoch === projectEpochRef.current) {
+        await refreshJobHistory();
+      }
       return result;
     });
   };

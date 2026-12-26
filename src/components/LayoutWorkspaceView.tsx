@@ -359,12 +359,14 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     projectId,
     idmlFileId: resolvedIdmlFileId,
   });
+  const workspaceContextEpochRef = useRef(0);
 
   useEffect(() => {
     const previous = previousWorkspaceContextRef.current;
     if (previous.projectId === projectId && previous.idmlFileId === resolvedIdmlFileId) {
       return;
     }
+    workspaceContextEpochRef.current += 1;
     previousWorkspaceContextRef.current = {
       projectId,
       idmlFileId: resolvedIdmlFileId,
@@ -447,6 +449,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
 
   const handleTestOperation = async (targetStoryId: string) => {
     if (!activeReport) return;
+    const operationEpoch = workspaceContextEpochRef.current;
     const preservedFrame = activeReport.textFrames.find((frame) => frame.parentStoryId === targetStoryId);
     const op: EditOperation = {
       schemaVersion: SCHEMA_VERSION,
@@ -474,6 +477,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
       fileId: activeReport.fileId,
       operation: op,
     });
+    if (operationEpoch !== workspaceContextEpochRef.current) return;
 
     setValidationResult({
       valid: res.valid,
@@ -490,15 +494,18 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
       setComposerConfirmed(false);
       return;
     }
+    const operationEpoch = workspaceContextEpochRef.current;
     setComposerStatus('loading');
     setComposerMessage('');
     try {
       const result = await onComposeIssue(request);
+      if (operationEpoch !== workspaceContextEpochRef.current) return;
       setComposedRecord(result.composition);
       setSelectedCompositionId(result.composition.compositionId);
       setComposerStatus('success');
       setComposerMessage(`Tamamlanmış kayıt ${result.composition.compositionId} olarak kaydedildi.`);
     } catch (error) {
+      if (operationEpoch !== workspaceContextEpochRef.current) return;
       setComposerStatus('error');
       setComposerMessage((error as Error).message);
     }
