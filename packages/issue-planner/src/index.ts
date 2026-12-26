@@ -36,9 +36,12 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
     else visibleImageFramesBySpread.set(frame.spreadId, [frame]);
   }
 
-  const activeStoriesById = new Map<string, IdmlStoryRecord>();
+  const activeStoriesById = new Map<string, IdmlStoryRecord[]>();
   for (const story of report.stories) {
-    if (story.isActive) activeStoriesById.set(story.storyId, story);
+    if (!story.isActive) continue;
+    const list = activeStoriesById.get(story.storyId);
+    if (list) list.push(story);
+    else activeStoriesById.set(story.storyId, [story]);
   }
 
   const archetypes: LayoutArchetype[] = [];
@@ -53,16 +56,18 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
       const storyId = frame.parentStoryId;
       if (!storyId || seenStoryIds.has(storyId)) continue;
       seenStoryIds.add(storyId);
-      const story = activeStoriesById.get(storyId);
-      if (!story) continue;
-      for (const styleName of story.appliedParagraphStyles) {
-        const normalized = normalizeSlot(styleName);
-        if (/headline|title|başlık/.test(normalized)) expectedSlots.add('headline');
-        else if (/subtitle|dek|spot|altbaşlık/.test(normalized)) expectedSlots.add('subtitle');
-        else if (/byline|author|yazar/.test(normalized)) expectedSlots.add('byline');
-        else if (/quote|alıntı/.test(normalized)) expectedSlots.add('pullQuote');
-        else if (/caption|altyazı/.test(normalized)) expectedSlots.add('caption');
-        else if (/heading|ara başlık/.test(normalized)) expectedSlots.add('heading');
+      const stories = activeStoriesById.get(storyId);
+      if (!stories) continue;
+      for (const story of stories) {
+        for (const styleName of story.appliedParagraphStyles) {
+          const normalized = normalizeSlot(styleName);
+          if (/headline|title|başlık/.test(normalized)) expectedSlots.add('headline');
+          else if (/subtitle|dek|spot|altbaşlık/.test(normalized)) expectedSlots.add('subtitle');
+          else if (/byline|author|yazar/.test(normalized)) expectedSlots.add('byline');
+          else if (/quote|alıntı/.test(normalized)) expectedSlots.add('pullQuote');
+          else if (/caption|altyazı/.test(normalized)) expectedSlots.add('caption');
+          else if (/heading|ara başlık/.test(normalized)) expectedSlots.add('heading');
+        }
       }
     }
     if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
