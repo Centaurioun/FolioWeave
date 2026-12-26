@@ -34,6 +34,7 @@ import {
   getActiveEditableStories,
   getMappingForStyleGroup,
   getStyleGroupKey,
+  resolveBlockStyleMapping,
   seedArticleMappings,
   summarizeArticleRoles,
   summarizeArticleStyleGroups,
@@ -1021,7 +1022,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
 
                 {currentStyleGroups.map((styleGroup, groupIndex) => {
                   const groupMapping = getMappingForStyleGroup(currentArticleMapping, styleGroup);
-                  const hasBlocked = styleGroup.blockedCount > 0;
+                  const hasBlocked = styleGroup.blockedCount > 0 || styleGroup.hasAmbiguousDirectEmphasis;
                   const controlSuffix = styleGroup.hasSiblingSourceStyles
                     ? `${styleGroup.role}-${groupIndex}`
                     : styleGroup.role;
@@ -1098,13 +1099,15 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                         </select>
                       </div>
 
-                      {styleGroup.needsCharacterStyle && (
+                      {styleGroup.needsCharacterStyle && !styleGroup.hasAmbiguousDirectEmphasis && (
                         <div className="border-t border-[#E7E2D8]/70 pt-2">
                           <label
                             className="mb-1 block text-xs font-medium text-[#57534E]"
                             htmlFor={`char-${currentArticle.articleId}-${controlSuffix}`}
                           >
-                            Mevcut karakter stili (satır içi vurgu)
+                            {styleGroup.mixedCharacterStyleBlocks
+                              ? `Mevcut karakter stili (yalnızca vurgulu ${styleGroup.characterStyleBlockCount}/${styleGroup.blockCount} blok)`
+                              : 'Mevcut karakter stili (satır içi vurgu)'}
                           </label>
                           <select
                             id={`char-${currentArticle.articleId}-${controlSuffix}`}
@@ -1131,7 +1134,14 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                         </div>
                       )}
 
-                      {hasBlocked && (
+                      {styleGroup.hasAmbiguousDirectEmphasis && (
+                        <p className="text-xs font-medium text-[#9A3412]">
+                          Aynı rol ve kaynak stilinde birden fazla farklı doğrudan vurgu (
+                          {styleGroup.distinctEmphasisKeys.join(', ')}) tek karakter stiline eşlenemez. Oluşturma reddedilir.
+                        </p>
+                      )}
+
+                      {styleGroup.blockedCount > 0 && (
                         <p className="text-xs font-medium text-[#9A3412]">
                           Bu rolde {styleGroup.blockedCount} desteklenmeyen veya inceleme bekleyen blok var. Oluşturma reddedilir.
                         </p>
@@ -1309,7 +1319,11 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                           const characterStyle = mapped?.characterStyleId
                             ? stylesById.get(mapped.characterStyleId)
                             : undefined;
-                          const styleSummary = styleGroup.needsCharacterStyle
+                          const styleSummary = styleGroup.hasAmbiguousDirectEmphasis
+                            ? `${paragraphStyle?.name ?? 'atanmadı'} · desteklenmeyen karışık vurgu (${styleGroup.distinctEmphasisKeys.join(', ')})`
+                            : styleGroup.mixedCharacterStyleBlocks
+                            ? `${paragraphStyle?.name ?? 'atanmadı'} (düz ${styleGroup.blockCount - styleGroup.characterStyleBlockCount} · vurgulu ${styleGroup.characterStyleBlockCount}: + ${characterStyle?.name ?? 'atanmadı'})`
+                            : styleGroup.needsCharacterStyle
                             ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? 'atanmadı'}`
                             : paragraphStyle?.name ?? 'atanmadı';
                           const rowLabel = styleGroup.hasSiblingSourceStyles
@@ -1359,13 +1373,14 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                             const mapped = blockGroup
                               ? getMappingForStyleGroup(articleMapping, blockGroup)
                               : undefined;
-                            const paragraphStyle = mapped?.paragraphStyleId
-                              ? stylesById.get(mapped.paragraphStyleId)
+                            const blockStyle = resolveBlockStyleMapping(block, mapped);
+                            const paragraphStyle = blockStyle.paragraphStyleId
+                              ? stylesById.get(blockStyle.paragraphStyleId)
                               : undefined;
-                            const characterStyle = mapped?.characterStyleId
-                              ? stylesById.get(mapped.characterStyleId)
+                            const characterStyle = blockStyle.characterStyleId
+                              ? stylesById.get(blockStyle.characterStyleId)
                               : undefined;
-                            const styleText = blockGroup?.needsCharacterStyle
+                            const styleText = blockStyle.characterStyleId
                               ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? 'atanmadı'}`
                               : paragraphStyle?.name ?? 'atanmadı';
                             const blocked = blockIsBlocked(block);

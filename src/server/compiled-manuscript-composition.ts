@@ -281,6 +281,25 @@ export async function validateAndResolveCompiledArticle(input: {
   }
 
   const paragraphs: ComposeIdmlParagraph[] = [];
+  const fallbackEmphasisByRoleMapping = new Map<object, string>();
+
+  const resolveRoleFallbackCharacterStyle = (
+    roleMapping: NonNullable<ReturnType<typeof resolveIssueCompositionStyleMapping<IssueCompositionRequest['articles'][number]['roleStyleMappings'][number]>>>,
+    emphasisKey: string,
+    role: string,
+  ): string | undefined => {
+    if (!roleMapping.characterStyleId) {
+      return undefined;
+    }
+    const previousEmphasis = fallbackEmphasisByRoleMapping.get(roleMapping);
+    if (previousEmphasis !== undefined && previousEmphasis !== emphasisKey) {
+      throw new CompositionRefusalError(
+        `COMPOSITION_CHARACTER_STYLE_MAPPING_AMBIGUOUS:${requested.articleId}:${role}`,
+      );
+    }
+    fallbackEmphasisByRoleMapping.set(roleMapping, emphasisKey);
+    return roleMapping.characterStyleId;
+  };
 
   for (let index = 0; index < projectedIrBlocks.length; index++) {
     const irBlock = projectedIrBlocks[index] as DocxFidelityParagraphBlock;
@@ -345,8 +364,11 @@ export async function validateAndResolveCompiledArticle(input: {
         if (mapped) {
           return { text: run.text, characterStyleId: mapped };
         }
-        if (!hasPartialInlineFormatting && roleMapping.characterStyleId) {
-          return { text: run.text, characterStyleId: roleMapping.characterStyleId };
+        if (!hasPartialInlineFormatting) {
+          const fallback = resolveRoleFallbackCharacterStyle(roleMapping, emphasisKey, segment.role);
+          if (fallback) {
+            return { text: run.text, characterStyleId: fallback };
+          }
         }
         throw new CompositionRefusalError(
           `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`,
@@ -362,7 +384,9 @@ export async function validateAndResolveCompiledArticle(input: {
         const pBold = Boolean(segment.paragraphFormatting?.hasParagraphDefaultBold);
         const pItalic = Boolean(segment.paragraphFormatting?.hasParagraphDefaultItalic);
         const pKey = pBold && pItalic ? 'boldItalic' : pBold ? 'bold' : 'italic';
-        const mapped = emphasisStyleMappings?.[pKey] ?? roleMapping.characterStyleId;
+        const mapped =
+          emphasisStyleMappings?.[pKey] ??
+          resolveRoleFallbackCharacterStyle(roleMapping, pKey, segment.role);
         if (!mapped) {
           throw new CompositionRefusalError(
             `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`,
@@ -371,9 +395,9 @@ export async function validateAndResolveCompiledArticle(input: {
         return { text: run.text, characterStyleId: mapped };
       }
 
-      if (!hasPartialInlineFormatting && roleMapping.characterStyleId) {
-        return { text: run.text, characterStyleId: roleMapping.characterStyleId };
-      }
+      // Plain runs inherit the paragraph style cleanly; never apply roleMapping.characterStyleId
+      // to an unemphasized block just because a sibling block in the same (role, sourceStyleName)
+      // group carries direct whole-paragraph emphasis.
       return { text: run.text };
     });
 
@@ -387,11 +411,23 @@ export async function validateAndResolveCompiledArticle(input: {
         characterRuns: resolvedRuns,
       });
     } else {
-      // Empty paragraph with no runs
+      // Empty paragraph with no runs: only attach characterStyleId if paragraph defaults carry emphasis
+      let emptyParagraphCharStyle: string | undefined;
+      if (
+        segment.paragraphFormatting?.hasParagraphDefaultBold ||
+        segment.paragraphFormatting?.hasParagraphDefaultItalic
+      ) {
+        const pBold = Boolean(segment.paragraphFormatting?.hasParagraphDefaultBold);
+        const pItalic = Boolean(segment.paragraphFormatting?.hasParagraphDefaultItalic);
+        const pKey = pBold && pItalic ? 'boldItalic' : pBold ? 'bold' : 'italic';
+        emptyParagraphCharStyle =
+          emphasisStyleMappings?.[pKey] ??
+          resolveRoleFallbackCharacterStyle(roleMapping, pKey, segment.role);
+      }
       paragraphs.push({
         text: irBlock.text,
         paragraphStyleId: roleMapping.paragraphStyleId,
-        ...(roleMapping.characterStyleId ? { characterStyleId: roleMapping.characterStyleId } : {}),
+        ...(emptyParagraphCharStyle ? { characterStyleId: emptyParagraphCharStyle } : {}),
       });
     }
   }

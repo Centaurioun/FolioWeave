@@ -546,3 +546,217 @@ test('compiled IR pipeline fails closed with deterministic refusal codes for mis
   // 9. Source bytes remain unchanged after all compilation attempts
   assert.equal(crypto.createHash('sha256').update(inlineDocx).digest('hex'), inline.article.sourceSha256);
 });
+
+test('R66: same-role same-source-style blocks differing in direct whole-paragraph bold vs plain preserve per-block formatting and fail closed on ambiguous multi-emphasis', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-r66-mixed-bold-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = new ProjectRepository(path.join(root, 'projects'));
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'R66 Mixed Bold', publicationTitle: 'FolioWeave' });
+
+  const sourceIdml = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const idml = await repository.ingestBuffer(project.projectId, 'r66-issue.idml', sourceIdml, false);
+  assert.ok(idml.idmlReport);
+  const targetStory = idml.idmlReport.stories.find((s) => s.isActive && s.editSafety === 'safe-editable')!;
+
+  // Opening headline + two body blocks sharing the exact same semantic role ('body') and
+  // source paragraph style ('Normal'): Block 1 is direct whole-paragraph bold; Block 2 is plain.
+  const mixedBoldPlainDocx = await buildCustomDocx(`
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>R66 Test Başlığı</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Normal"/></w:pPr>
+      <w:r><w:rPr><w:b/></w:rPr><w:t>Tamamen kalın gövde paragrafı olarak yazılan uzun editöryal cümle.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Normal"/></w:pPr>
+      <w:r><w:t>Aynı kaynak stilde düz gövde paragrafı olarak yazılan ikinci cümle.</w:t></w:r>
+    </w:p>
+  `);
+  const docx = await repository.ingestBuffer(project.projectId, 'r66-bold-plain.docx', mixedBoldPlainDocx, false);
+  assert.ok(docx.article);
+
+  assert.equal(docx.article.segments.length, 3);
+  assert.equal(docx.article.segments[0]!.role, 'headline');
+  assert.equal(docx.article.segments[1]!.role, 'body');
+  assert.equal(docx.article.segments[2]!.role, 'body');
+  assert.equal(docx.article.segments[1]!.styleName, docx.article.segments[2]!.styleName);
+
+  const compiled = await compileDocxFidelity(mixedBoldPlainDocx, {
+    articleId: docx.article.articleId,
+    sourceFileId: docx.file.fileId,
+    fileName: 'composition-source.docx',
+  });
+  const lossReportDigest = computeDocxLossReportDigest(compiled.lossReport);
+
+  // Single roleStyleMapping for body with characterStyleId (as emitted by style-group composer UI):
+  // MUST apply CharacterStyle/Konusmaci_Kalin ONLY to the direct-bold block, NOT to the plain block.
+  const unsigned = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: project.projectId,
+    idmlSourceFileId: idml.file.fileId,
+    idmlSourceSha256: idml.file.sha256,
+    planId: 'plan-r66-1',
+    planVersion: 1,
+    mode: 'single' as const,
+    producer: 'overflow-safe-v1' as const,
+    profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+    capabilities: DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
+    articles: [{
+      articleId: docx.article.articleId,
+      docxFileId: docx.file.fileId,
+      docxSha256: docx.file.sha256,
+      targetStoryId: targetStory.storyId,
+      lossReportDigest,
+      roleStyleMappings: [
+        {
+          role: 'headline' as const,
+          paragraphStyleId: 'ParagraphStyle/Baslik_Ana',
+        },
+        {
+          role: 'body' as const,
+          paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+          characterStyleId: 'CharacterStyle/Konusmaci_Kalin',
+        },
+      ],
+      blocks: docx.article.segments.map((segment, orderIndex) => ({
+        sourceBlockId: segment.sourceBlockId,
+        orderIndex,
+        role: segment.role,
+        preservationStatus: segment.preservationStatus,
+      })),
+    }],
+    idempotencyKey: 'r66-mixed-bold-plain-001',
+  };
+  const request = {
+    ...unsigned,
+    proposalDigest: await digestIssueCompositionProposal(unsigned),
+  } as IssueCompositionRequest;
+
+  // 1. Compiled-IR resolution preserves per-block formatting distinction, stable sourceBlockId, and order
+  const resolved = await validateAndResolveCompiledArticle({
+    article: docx.article,
+    sourceDocxBytes: mixedBoldPlainDocx,
+    requested: request.articles[0]!,
+    capabilities: request.capabilities,
+  });
+  assert.deepEqual(
+    resolved.contract.blocks.map((b) => ({ id: b.sourceBlockId, order: b.orderIndex, role: b.role })),
+    [
+      { id: docx.article.segments[0]!.sourceBlockId, order: 0, role: 'headline' },
+      { id: docx.article.segments[1]!.sourceBlockId, order: 1, role: 'body' },
+      { id: docx.article.segments[2]!.sourceBlockId, order: 2, role: 'body' },
+    ],
+  );
+  assert.equal(resolved.paragraphs.length, 3);
+  assert.equal(resolved.paragraphs[1]!.paragraphStyleId, 'ParagraphStyle/Govde_Metin');
+  assert.equal(resolved.paragraphs[1]!.characterStyleId, 'CharacterStyle/Konusmaci_Kalin');
+  assert.deepEqual(resolved.paragraphs[1]!.characterRuns, [
+    {
+      text: 'Tamamen kalın gövde paragrafı olarak yazılan uzun editöryal cümle.',
+      characterStyleId: 'CharacterStyle/Konusmaci_Kalin',
+    },
+  ]);
+  assert.equal(resolved.paragraphs[2]!.paragraphStyleId, 'ParagraphStyle/Govde_Metin');
+  assert.equal(resolved.paragraphs[2]!.characterStyleId, undefined);
+  assert.deepEqual(resolved.paragraphs[2]!.characterRuns, [
+    { text: 'Aynı kaynak stilde düz gövde paragrafı olarak yazılan ikinci cümle.' },
+  ]);
+
+  // 2. End-to-end overflow-safe-v1 preserves per-block distinction, #169 byte-hash/projection, and #153 QC
+  const overflowResult = await composeOverflowSafeV1({
+    request,
+    sourceIdmlBytes: sourceIdml,
+    article: docx.article,
+    sourceDocxBytes: mixedBoldPlainDocx,
+  });
+  assert.equal(overflowResult.structuralValidationReport.status, 'passed');
+  assert.equal(overflowResult.structuralValidationReport.nativeLayoutVerified, false);
+
+  const outZip = await JSZip.loadAsync(overflowResult.buffer);
+  const storyXml = await outZip.file(targetStory.filePath)!.async('string');
+  const extracted = extractStoryParagraphsFromXml(storyXml);
+  assert.equal(extracted.length, 3);
+  assert.equal(extracted[1]!.text, 'Tamamen kalın gövde paragrafı olarak yazılan uzun editöryal cümle.');
+  assert.equal(extracted[1]!.paragraphStyleId, 'ParagraphStyle/Govde_Metin');
+  assert.equal(extracted[1]!.characterStyleId, 'CharacterStyle/Konusmaci_Kalin');
+  assert.equal(extracted[2]!.text, 'Aynı kaynak stilde düz gövde paragrafı olarak yazılan ikinci cümle.');
+  assert.equal(extracted[2]!.paragraphStyleId, 'ParagraphStyle/Govde_Metin');
+  assert.equal(extracted[2]!.characterStyleId, undefined);
+  assert.equal(crypto.createHash('sha256').update(mixedBoldPlainDocx).digest('hex'), docx.article.sourceSha256);
+
+  // 3. Conflicting direct emphases (bold + italic) in same (role, sourceStyleName) without emphasisStyleMappings fail closed
+  const mixedBoldItalicDocx = await buildCustomDocx(`
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>R66 Çakışan Vurgu Başlığı</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Normal"/></w:pPr>
+      <w:r><w:rPr><w:b/></w:rPr><w:t>Kalın gövde paragrafı olarak yazılan uzun cümle.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Normal"/></w:pPr>
+      <w:r><w:rPr><w:i/></w:rPr><w:t>İtalik gövde paragrafı olarak yazılan uzun cümle.</w:t></w:r>
+    </w:p>
+  `);
+  const biDocx = await repository.ingestBuffer(project.projectId, 'r66-bold-italic.docx', mixedBoldItalicDocx, false);
+  assert.ok(biDocx.article);
+  assert.equal(biDocx.article.segments[1]!.role, 'body');
+  assert.equal(biDocx.article.segments[2]!.role, 'body');
+  const biCompiled = await compileDocxFidelity(mixedBoldItalicDocx, {
+    articleId: biDocx.article.articleId,
+    sourceFileId: biDocx.file.fileId,
+    fileName: 'composition-source.docx',
+  });
+  const biLossDigest = computeDocxLossReportDigest(biCompiled.lossReport);
+  const biRequestedBase: IssueCompositionRequest['articles'][number] = {
+    articleId: biDocx.article.articleId,
+    docxFileId: biDocx.file.fileId,
+    docxSha256: biDocx.file.sha256,
+    targetStoryId: targetStory.storyId,
+    lossReportDigest: biLossDigest,
+    roleStyleMappings: [
+      {
+        role: 'headline',
+        paragraphStyleId: 'ParagraphStyle/Baslik_Ana',
+      },
+      {
+        role: 'body',
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+        characterStyleId: 'CharacterStyle/Konusmaci_Kalin',
+      },
+    ],
+    blocks: biDocx.article.segments.map((segment, orderIndex) => ({
+      sourceBlockId: segment.sourceBlockId,
+      orderIndex,
+      role: segment.role,
+      preservationStatus: segment.preservationStatus,
+    })),
+  };
+  await assert.rejects(
+    validateAndResolveCompiledArticle({
+      article: biDocx.article,
+      sourceDocxBytes: mixedBoldItalicDocx,
+      requested: biRequestedBase,
+    }),
+    /COMPOSITION_CHARACTER_STYLE_MAPPING_AMBIGUOUS/,
+  );
+
+  // Explicit emphasisStyleMappings resolves both bold and italic cleanly without ambiguity
+  const biResolved = await validateAndResolveCompiledArticle({
+    article: biDocx.article,
+    sourceDocxBytes: mixedBoldItalicDocx,
+    requested: {
+      ...biRequestedBase,
+      emphasisStyleMappings: {
+        bold: 'CharacterStyle/Konusmaci_Kalin',
+        italic: 'CharacterStyle/Vurgu_Italik',
+      },
+    },
+  });
+  assert.equal(biResolved.paragraphs[1]!.characterStyleId, 'CharacterStyle/Konusmaci_Kalin');
+  assert.equal(biResolved.paragraphs[2]!.characterStyleId, 'CharacterStyle/Vurgu_Italik');
+});
