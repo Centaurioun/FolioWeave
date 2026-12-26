@@ -464,8 +464,25 @@ test('composes a synthetic output, reports its status, and reopens the completed
     await defaultCharSelects.nth(index).selectOption({ index: 1 });
   }
   await composerRegion.getByRole('button', { name: 'Seçili makalelere uygula' }).click();
-  await composerRegion.locator('#composer-confirm-checkbox').check();
-  await composerRegion.getByRole('button', { name: 'Tek makale taslağı oluştur' }).click();
+  const lossReportPanel = composerRegion.getByLabel(/kayıp muhasebesi raporu/i).first();
+  await expect(lossReportPanel).toBeVisible();
+  await expect(lossReportPanel).toContainText(/Genel durum:\s*supported/);
+  await expect(lossReportPanel).toContainText(/Kayıp raporu SHA-256:\s*[a-f0-9]{64}/);
+  const confirmCheckbox = composerRegion.getByRole('checkbox', { name: /Yukarıdaki tüm kaynakları, kayıp muhasebesi raporlarını/ });
+  const composeButton = composerRegion.getByRole('button', { name: 'Tek makale taslağı oluştur' });
+  await confirmCheckbox.check();
+  await expect(confirmCheckbox).toBeChecked();
+  await expect(composeButton).toBeEnabled();
+  // Changing an input must reset the explicit review confirmation and disable submission.
+  await defaultParaSelects.first().selectOption({ index: 2 });
+  await composerRegion.getByRole('button', { name: 'Seçili makalelere uygula' }).click();
+  await expect(confirmCheckbox).not.toBeChecked();
+  await expect(composeButton).toBeDisabled();
+  await defaultParaSelects.first().selectOption({ index: 1 });
+  await composerRegion.getByRole('button', { name: 'Seçili makalelere uygula' }).click();
+  await confirmCheckbox.check();
+  await expect(composeButton).toBeEnabled();
+  await composeButton.click();
   const compositionStatus = page.getByRole('status').filter({ hasText: /Native InDesign durumu/ });
   await expect(compositionStatus).toContainText('Native InDesign durumu: doğrulanmadı');
   await expect(page.getByText('Native InDesign renderı: NOT TESTED.')).toBeVisible();

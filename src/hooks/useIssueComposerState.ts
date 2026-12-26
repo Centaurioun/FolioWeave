@@ -11,6 +11,11 @@ import {
   type UploadedFileRecord,
   type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
+import {
+  summarizeArticleStyleGroups,
+  type ArticleStyleGroupSummary,
+} from '../components/composerModel.ts';
+import { api, type CompiledManuscriptResponse } from '../lib/api.ts';
 
 export interface RoleStyleAssignment {
   paragraphStyleId: string;
@@ -28,6 +33,9 @@ export interface ArticleMetadata {
   roles: string[];
   rolesNeedingCharStyle: Set<string>;
   blockedCount: number;
+  styleGroups: ArticleStyleGroupSummary[];
+  ambiguousEmphasisGroups: ArticleStyleGroupSummary[];
+  mixedEmphasisGroups: ArticleStyleGroupSummary[];
 }
 
 export interface ArticleReadiness {
@@ -38,10 +46,14 @@ export interface ArticleReadiness {
   targetStoryId: string;
   roleStyles: Record<string, RoleStyleAssignment>;
   blockedCount: number;
+  ambiguousEmphasisGroupsCount: number;
   missingStory: boolean;
   missingRoles: string[];
   duplicateStory: boolean;
   ready: boolean;
+  compiledEntry?: CompiledManuscriptResponse | null;
+  compiledError?: string | null;
+  lossReportUnsupported?: boolean;
 }
 
 export interface UseIssueComposerStateParams {
@@ -106,12 +118,21 @@ export function computeArticleMetadata(article: StructuredArticle): ArticleMetad
     }
   }
 
+  const styleGroups = summarizeArticleStyleGroups(sortedBlocks);
+  const ambiguousEmphasisGroups = styleGroups.filter((group) => group.hasAmbiguousDirectEmphasis);
+  const mixedEmphasisGroups = styleGroups.filter(
+    (group) => group.mixedCharacterStyleBlocks && !group.hasAmbiguousDirectEmphasis,
+  );
+
   return {
     article,
     sortedBlocks,
     roles: [...roleSet],
     rolesNeedingCharStyle,
     blockedCount,
+    styleGroups,
+    ambiguousEmphasisGroups,
+    mixedEmphasisGroups,
   };
 }
 
@@ -333,9 +354,11 @@ export function evaluateArticleReadiness(
       }
     }
 
+    const ambiguousEmphasisGroupsCount = meta.ambiguousEmphasisGroups.length;
     const ready =
       meta.sortedBlocks.length > 0 &&
       meta.blockedCount === 0 &&
+      ambiguousEmphasisGroupsCount === 0 &&
       !missingStory &&
       !duplicateStory &&
       missingRoles.length === 0;
@@ -350,6 +373,7 @@ export function evaluateArticleReadiness(
       targetStoryId,
       roleStyles: config.roleStyles,
       blockedCount: meta.blockedCount,
+      ambiguousEmphasisGroupsCount,
       missingStory,
       missingRoles,
       duplicateStory,
@@ -373,9 +397,10 @@ export async function buildIssueCompositionProposal(params: {
   sourceIdml: UploadedFileRecord;
   mode: 'single' | 'issue';
   readinessList: readonly ArticleReadiness[];
+  lossReportDigestsByArticleId?: ReadonlyMap<string, string>;
   idempotencyKey?: string;
 }): Promise<{ digest: string; request: IssueCompositionRequest }> {
-  const { projectId, plan, sourceIdml, mode, readinessList } = params;
+  const { projectId, plan, sourceIdml, mode, readinessList, lossReportDigestsByArticleId } = params;
   const idempotencyKey =
     params.idempotencyKey ??
     globalThis.crypto?.randomUUID?.() ??
@@ -389,27 +414,37 @@ export async function buildIssueCompositionProposal(params: {
     planId: plan.planId,
     planVersion: plan.version,
     mode,
-    articles: readinessList.map(({ article, sortedBlocks, roles, rolesNeedingCharStyle, targetStoryId, roleStyles }) => ({
-      articleId: article.articleId,
-      docxFileId: article.sourceFileId,
-      docxSha256: article.sourceSha256,
-      targetStoryId,
-      roleStyleMappings: roles.map((role) => {
-        const assigned = roleStyles[role]!;
-        const needsChar = rolesNeedingCharStyle.has(role);
-        return {
-          role,
-          paragraphStyleId: assigned.paragraphStyleId,
-          ...(needsChar && assigned.characterStyleId ? { characterStyleId: assigned.characterStyleId } : {}),
-        };
-      }),
-      blocks: sortedBlocks.map((block) => ({
-        sourceBlockId: block.sourceBlockId,
-        orderIndex: block.orderIndex,
-        role: block.role,
-        preservationStatus: block.preservationStatus,
-      })),
-    })),
+    articles: readinessList.map((item) => {
+      const { article, sortedBlocks, roles, rolesNeedingCharStyle, targetStoryId, roleStyles } = item;
+      if (item.ambiguousEmphasisGroupsCount > 0) {
+        throw new Error(`COMPOSITION_CHARACTER_STYLE_MAPPING_AMBIGUOUS:${article.articleId}`);
+      }
+      const lossReportDigest =
+        lossReportDigestsByArticleId?.get(article.articleId) ??
+        item.compiledEntry?.lossReportDigest;
+      return {
+        articleId: article.articleId,
+        docxFileId: article.sourceFileId,
+        docxSha256: article.sourceSha256,
+        targetStoryId,
+        ...(lossReportDigest ? { lossReportDigest } : {}),
+        roleStyleMappings: roles.map((role) => {
+          const assigned = roleStyles[role]!;
+          const needsChar = rolesNeedingCharStyle.has(role);
+          return {
+            role,
+            paragraphStyleId: assigned.paragraphStyleId,
+            ...(needsChar && assigned.characterStyleId ? { characterStyleId: assigned.characterStyleId } : {}),
+          };
+        }),
+        blocks: sortedBlocks.map((block) => ({
+          sourceBlockId: block.sourceBlockId,
+          orderIndex: block.orderIndex,
+          role: block.role,
+          preservationStatus: block.preservationStatus,
+        })),
+      };
+    }),
     idempotencyKey,
   };
 
@@ -549,6 +584,8 @@ export function useIssueComposerState(params: UseIssueComposerStateParams) {
   const [confirmedProposal, setConfirmedProposal] = useState<IssueCompositionRequest | null>(null);
   const [confirmedProposalInputsKey, setConfirmedProposalInputsKey] = useState('');
   const [digestPending, setDigestPending] = useState(false);
+  const [compiledReportsByKey, setCompiledReportsByKey] = useState<Record<string, CompiledManuscriptResponse>>({});
+  const [compiledErrorsByKey, setCompiledErrorsByKey] = useState<Record<string, string>>({});
 
   // Clean reset on (projectId, sourceIdmlFileId) changes
   const contextKey = `${projectId}::${sourceIdmlFileId}`;
@@ -579,25 +616,120 @@ export function useIssueComposerState(params: UseIssueComposerStateParams) {
 
   const selectedArticleIdSet = useMemo(() => new Set(selectedArticleIds), [selectedArticleIds]);
 
-  const { readinessList, readinessById, allTargetsDistinct, allReady } = useMemo(
+  const selectedArticles = useMemo(
     () =>
-      evaluateArticleReadiness(
-        selectedArticleIds,
-        articleMetadataById,
-        articleConfigs,
-        activeEditableStoryIds,
-        paragraphStyleIds,
-        characterStyleIds,
-      ),
-    [
+      selectedArticleIds
+        .map((articleId) => articlesById.get(articleId))
+        .filter((article): article is StructuredArticle => Boolean(article)),
+    [selectedArticleIds, articlesById],
+  );
+
+  const selectedArticleKeys = useMemo(
+    () =>
+      selectedArticles
+        .map((article) => `${projectId}:${article.articleId}:${article.sourceSha256}`)
+        .join('|'),
+    [projectId, selectedArticles],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const missing = selectedArticles.filter(
+      (article) => !compiledReportsByKey[`${projectId}:${article.articleId}:${article.sourceSha256}`],
+    );
+    if (missing.length === 0) return;
+    void Promise.all(
+      missing.map(async (article) => {
+        const cacheKey = `${projectId}:${article.articleId}:${article.sourceSha256}`;
+        try {
+          const compiled = await api.getCompiledManuscript(projectId, article.articleId);
+          return { cacheKey, compiled, error: null as string | null };
+        } catch (err) {
+          return {
+            cacheKey,
+            compiled: null as CompiledManuscriptResponse | null,
+            error: err instanceof Error ? err.message : 'Kayıp muhasebesi raporu alınamadı.',
+          };
+        }
+      }),
+    ).then((results) => {
+      if (cancelled) return;
+      setCompiledReportsByKey((previous) => {
+        let changed = false;
+        const next = { ...previous };
+        for (const item of results) {
+          if (item.compiled) {
+            next[item.cacheKey] = item.compiled;
+            changed = true;
+          }
+        }
+        return changed ? next : previous;
+      });
+      setCompiledErrorsByKey((previous) => {
+        const next = { ...previous };
+        for (const item of results) {
+          if (item.compiled) {
+            delete next[item.cacheKey];
+          } else if (item.error) {
+            next[item.cacheKey] = item.error;
+          }
+        }
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, selectedArticleKeys]);
+
+  const { readinessList, readinessById, allTargetsDistinct, allReady } = useMemo(() => {
+    const base = evaluateArticleReadiness(
       selectedArticleIds,
       articleMetadataById,
       articleConfigs,
       activeEditableStoryIds,
       paragraphStyleIds,
       characterStyleIds,
-    ],
-  );
+    );
+    const augmentedList: ArticleReadiness[] = [];
+    const augmentedById = new Map<string, ArticleReadiness>();
+    let augmentedAllReady = base.allReady && base.readinessList.length > 0;
+
+    for (const item of base.readinessList) {
+      const cacheKey = `${projectId}:${item.article.articleId}:${item.article.sourceSha256}`;
+      const compiledEntry = compiledReportsByKey[cacheKey] ?? null;
+      const compiledError = compiledErrorsByKey[cacheKey] ?? null;
+      const lossReportUnsupported = compiledEntry?.lossReport.overallDisposition === 'unsupported';
+      const ready = item.ready && !lossReportUnsupported && Boolean(compiledEntry);
+      if (!ready) augmentedAllReady = false;
+      const augmented: ArticleReadiness = {
+        ...item,
+        compiledEntry,
+        compiledError,
+        lossReportUnsupported,
+        ready,
+      };
+      augmentedList.push(augmented);
+      augmentedById.set(item.article.articleId, augmented);
+    }
+
+    return {
+      readinessList: augmentedList,
+      readinessById: augmentedById,
+      allTargetsDistinct: base.allTargetsDistinct,
+      allReady: augmentedAllReady,
+    };
+  }, [
+    selectedArticleIds,
+    articleMetadataById,
+    articleConfigs,
+    activeEditableStoryIds,
+    paragraphStyleIds,
+    characterStyleIds,
+    projectId,
+    compiledReportsByKey,
+    compiledErrorsByKey,
+  ]);
 
   // Selected story lookup map for O(1) duplicate filtering per row
   const claimedStoryOwnerByStoryId = useMemo(() => {
@@ -625,6 +757,7 @@ export function useIssueComposerState(params: UseIssueComposerStateParams) {
           id: item.article.articleId,
           docxId: item.article.sourceFileId,
           hash: item.article.sourceSha256,
+          lossReportDigest: item.compiledEntry?.lossReportDigest ?? null,
           targetStoryId: item.targetStoryId,
           roles: item.roles.map((role) => ({
             role,
@@ -733,12 +866,22 @@ export function useIssueComposerState(params: UseIssueComposerStateParams) {
       if (!sourceIdml || !modeCountValid || !allReady || !allTargetsDistinct) return;
       setDigestPending(true);
       try {
+        // Bind strictly to the exact lossReportDigest already displayed for user review;
+        // never silently fetch an unseen digest during confirmation.
+        const lossReportDigestsByArticleId = new Map<string, string>();
+        for (const item of readinessList) {
+          if (!item.compiledEntry?.lossReportDigest) {
+            throw new Error('Kayıp muhasebesi raporu görüntülenmeden onaylanamaz.');
+          }
+          lossReportDigestsByArticleId.set(item.article.articleId, item.compiledEntry.lossReportDigest);
+        }
         const created = await buildIssueCompositionProposal({
           projectId,
           plan,
           sourceIdml,
           mode,
           readinessList,
+          lossReportDigestsByArticleId,
         });
         setConfirmedProposal(created.request);
         setConfirmedProposalInputsKey(proposalInputsKey);

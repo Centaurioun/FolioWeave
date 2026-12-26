@@ -37,6 +37,10 @@ export interface EditableIssueComposerPanelProps {
   activeStories: IdmlStoryRecord[];
   styles: IdmlStyleRecord[];
   onCompose: (payload: IssueCompositionRequest) => Promise<void> | void;
+  /** Optional legacy prop retained for backwards-compatible test signatures; state is isolated internally. */
+  confirmed?: boolean;
+  /** Optional legacy prop retained for backwards-compatible test signatures; state is isolated internally. */
+  onConfirmationChange?: (confirmed: boolean) => void;
   status?: 'idle' | 'loading' | 'refused' | 'success' | 'error';
   statusMessage?: string;
   structuralDownloadUrl?: string | null;
@@ -315,12 +319,21 @@ export const EditableIssueComposerPanel: React.NamedExoticComponent<EditableIssu
                     'border-[#D6CEBE] bg-[#F3EFE8] text-[#57534E]';
                   let badgeLabel = 'Seçilmedi';
                   if (isSelected) {
-                    if (meta.blockedCount > 0) {
+                    if (readiness?.lossReportUnsupported) {
+                      badgeClass = 'border-[#F59E0B]/40 bg-[#FEF3C7] text-[#92400E]';
+                      badgeLabel = 'Desteklenmeyen DOCX yapısı';
+                    } else if (meta.blockedCount > 0) {
                       badgeClass = 'border-[#F59E0B]/40 bg-[#FEF3C7] text-[#92400E]';
                       badgeLabel = `${meta.blockedCount} engelli`;
+                    } else if (meta.ambiguousEmphasisGroups.length > 0) {
+                      badgeClass = 'border-[#F59E0B]/40 bg-[#FEF3C7] text-[#92400E]';
+                      badgeLabel = 'Karışık vurgu';
                     } else if (readiness?.ready) {
                       badgeClass = 'border-[#15803D]/25 bg-[#DCFCE7] text-[#166534]';
                       badgeLabel = 'Hazır';
+                    } else if (readiness && !readiness.missingStory && readiness.missingRoles.length === 0 && !readiness.compiledEntry) {
+                      badgeClass = 'border-[#D6CEBE] bg-[#F3EFE8] text-[#57534E]';
+                      badgeLabel = 'Kayıp raporu bekleniyor';
                     } else {
                       badgeClass = 'border-[#9A3412]/30 bg-[#FFF7ED] text-[#9A3412]';
                       badgeLabel = readiness?.missingStory ? 'Story gerekli' : 'Stil eksik';
@@ -469,6 +482,11 @@ export const EditableIssueComposerPanel: React.NamedExoticComponent<EditableIssu
                             {meta.roles.map((role) => {
                               const assigned = config.roleStyles[role];
                               const needsChar = meta.rolesNeedingCharStyle.has(role);
+                              const roleGroups = meta.styleGroups.filter((group) => group.role === role);
+                              const ambiguousGroup = roleGroups.find((group) => group.hasAmbiguousDirectEmphasis);
+                              const mixedGroup = roleGroups.find(
+                                (group) => group.mixedCharacterStyleBlocks && !group.hasAmbiguousDirectEmphasis,
+                              );
                               return (
                                 <div
                                   key={role}
@@ -504,13 +522,15 @@ export const EditableIssueComposerPanel: React.NamedExoticComponent<EditableIssu
                                       </option>
                                     ))}
                                   </select>
-                                  {needsChar && (
+                                  {needsChar && !ambiguousGroup && (
                                     <>
                                       <label
                                         htmlFor={`override-char-${article.articleId}-${role}`}
                                         className="text-[11px] font-medium text-[#57534E]"
                                       >
-                                        Karakter stili
+                                        {mixedGroup
+                                          ? `Karakter stili (yalnızca vurgulu ${mixedGroup.characterStyleBlockCount}/${mixedGroup.blockCount} blok)`
+                                          : 'Karakter stili'}
                                       </label>
                                       <select
                                         id={`override-char-${article.articleId}-${role}`}
@@ -534,6 +554,12 @@ export const EditableIssueComposerPanel: React.NamedExoticComponent<EditableIssu
                                         ))}
                                       </select>
                                     </>
+                                  )}
+                                  {ambiguousGroup && (
+                                    <p className="text-[11px] font-medium text-[#9A3412]">
+                                      Aynı rol ve kaynak stilinde birden fazla farklı doğrudan vurgu (
+                                      {ambiguousGroup.distinctEmphasisKeys.join(', ')}) tek karakter stiline eşlenemez. Oluşturma reddedilir.
+                                    </p>
                                   )}
                                 </div>
                               );
@@ -578,10 +604,13 @@ export const EditableIssueComposerPanel: React.NamedExoticComponent<EditableIssu
                   const story = item.targetStoryId
                     ? composer.storiesById.get(item.targetStoryId)
                     : undefined;
+                  const meta = composer.articleMetadataById.get(item.article.articleId);
+                  const lossReport = item.compiledEntry?.lossReport;
+                  const lossDigest = item.compiledEntry?.lossReportDigest;
                   return (
                     <div
                       key={item.article.articleId}
-                      className="rounded border border-[#E7E2D8] bg-white px-3 py-2 text-xs"
+                      className="space-y-2 rounded border border-[#E7E2D8] bg-white px-3 py-2.5 text-xs"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate font-semibold text-[#1C1917]">
@@ -592,10 +621,16 @@ export const EditableIssueComposerPanel: React.NamedExoticComponent<EditableIssu
                             item.ready ? 'text-[#166534]' : 'text-[#9A3412]'
                           }`}
                         >
-                          {item.ready ? 'Hazır' : 'Eksik'}
+                          {item.ready
+                            ? 'Hazır'
+                            : item.lossReportUnsupported
+                              ? 'Desteklenmeyen DOCX yapısı'
+                              : !item.compiledEntry
+                                ? 'Kayıp raporu bekleniyor'
+                                : 'Eksik'}
                         </span>
                       </div>
-                      <p className="mt-0.5 truncate text-[11px] text-[#57534E]">
+                      <p className="truncate text-[11px] text-[#57534E]">
                         Story:{' '}
                         <code className="font-mono-tabular">
                           {story?.storyTitle || story?.storyId || 'seçilmedi'}
@@ -606,6 +641,109 @@ export const EditableIssueComposerPanel: React.NamedExoticComponent<EditableIssu
                         </code>{' '}
                         · {item.sortedBlocks.length} blok
                       </p>
+
+                      {meta && meta.mixedEmphasisGroups.length > 0 && (
+                        <div className="space-y-1 rounded border border-[#E7E2D8] bg-[#FBF9F5] p-2 text-[11px] text-[#57534E]">
+                          {meta.mixedEmphasisGroups.map((group) => {
+                            const plainCount = group.blockCount - group.characterStyleBlockCount;
+                            const assigned = item.roleStyles[group.role];
+                            const paragraphStyle = assigned?.paragraphStyleId
+                              ? composer.stylesById.get(assigned.paragraphStyleId)
+                              : undefined;
+                            const characterStyle = assigned?.characterStyleId
+                              ? composer.stylesById.get(assigned.characterStyleId)
+                              : undefined;
+                            return (
+                              <p key={group.groupKey}>
+                                <span className="font-mono-tabular font-semibold text-[#1C1917]">
+                                  {group.role}
+                                </span>
+                                : {paragraphStyle?.name ?? 'atanmadı'} (düz {plainCount} · vurgulu{' '}
+                                {group.characterStyleBlockCount}: + {characterStyle?.name ?? 'atanmadı'}) —
+                                karakter stili yalnızca vurgulu {group.characterStyleBlockCount}/{group.blockCount} blok
+                                için uygulanır.
+                              </p>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {meta && meta.ambiguousEmphasisGroups.length > 0 && (
+                        <div className="space-y-1 rounded border border-[#F59E0B] bg-[#FFFBEB] p-2 text-[11px] text-[#9A3412]">
+                          {meta.ambiguousEmphasisGroups.map((group) => (
+                            <p key={group.groupKey} className="font-medium">
+                              <span className="font-mono-tabular font-semibold">{group.role}</span> · desteklenmeyen
+                              karışık vurgu ({group.distinctEmphasisKeys.join(', ')}): Aynı rol ve kaynak stilinde
+                              birden fazla farklı doğrudan vurgu ({group.distinctEmphasisKeys.join(', ')}) tek karakter
+                              stiline eşlenemez. Oluşturma reddedilir.
+                            </p>
+                          ))}
+                        </div>
+                      )}
+
+                      <div
+                        className={`rounded border p-2 text-[11px] ${
+                          item.lossReportUnsupported || item.compiledError
+                            ? 'border-[#F59E0B] bg-[#FFFBEB]'
+                            : 'border-[#E7E2D8] bg-[#FBF9F5]'
+                        }`}
+                        aria-label={`${item.article.title} kayıp muhasebesi raporu`}
+                      >
+                        <p className="font-semibold text-[#1C1917]">Kayıp muhasebesi raporu</p>
+                        {item.compiledError ? (
+                          <p className="mt-1 text-[#9A3412]">Kayıp raporu yüklenemedi: {item.compiledError}</p>
+                        ) : !lossReport || !lossDigest ? (
+                          <p className="mt-1 text-[#57534E]">Derlenmiş kayıp muhasebesi raporu yükleniyor…</p>
+                        ) : (
+                          <>
+                            <p className="mt-1 text-[#57534E]">
+                              Genel durum:{' '}
+                              <strong className="font-mono-tabular text-[#1C1917]">
+                                {lossReport.overallDisposition}
+                              </strong>
+                              {' · '}Bloklar: {lossReport.summary.supportedBlocks}/
+                              {lossReport.summary.totalSourceBlocks} desteklenen
+                              {lossReport.summary.reviewRequiredBlocks > 0
+                                ? `, ${lossReport.summary.reviewRequiredBlocks} inceleme gerekli`
+                                : ''}
+                              {lossReport.summary.unsupportedBlocks > 0
+                                ? `, ${lossReport.summary.unsupportedBlocks} desteklenmeyen`
+                                : ''}
+                              {' · '}Karakterler: {lossReport.summary.preservedCharacters}/
+                              {lossReport.summary.totalCharacters} korunan
+                            </p>
+                            <p className="mt-1 text-[#57534E]">
+                              Yapılar: tablo {lossReport.summary.tableCount} · dipnot{' '}
+                              {lossReport.summary.footnoteCount} · sonnot {lossReport.summary.endnoteCount} ·
+                              medya {lossReport.summary.mediaAssetCount} · alan{' '}
+                              {lossReport.summary.fieldReferenceCount}
+                            </p>
+                            <p className="mt-1 break-all text-[#57534E]">
+                              Kayıp raporu SHA-256:{' '}
+                              <code className="font-mono-tabular text-[#1C1917]">{lossDigest}</code>
+                            </p>
+                            {lossReport.findings.length === 0 ? (
+                              <p className="mt-1 text-[#15803D]">Kayıp veya inceleme bulgusu yok (0 bulgu).</p>
+                            ) : (
+                              <ul className="mt-1.5 space-y-1 border-t border-[#E7E2D8] pt-1.5">
+                                {lossReport.findings.map((finding, findingIndex) => (
+                                  <li
+                                    key={`${finding.sourcePath}:${finding.blockId ?? 'doc'}:${finding.construct}:${findingIndex}`}
+                                    className="text-[#57534E]"
+                                  >
+                                    <span className="font-mono-tabular font-semibold text-[#9A3412]">
+                                      [{finding.disposition}]
+                                    </span>{' '}
+                                    <code className="font-mono-tabular text-[#1C1917]">{finding.construct}</code>
+                                    {finding.blockId ? ` (${finding.blockId})` : ''}: {finding.reason}
+                                    {finding.evidenceText ? ` — "${finding.evidenceText}"` : ''}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -644,7 +782,7 @@ export const EditableIssueComposerPanel: React.NamedExoticComponent<EditableIssu
                 <span>
                   {composer.digestPending
                     ? 'Teklif özeti hazırlanıyor…'
-                    : 'Tüm makale eşlemelerini ve yapısal IDML önizlemesini onaylıyorum.'}
+                    : 'Yukarıdaki tüm kaynakları, kayıp muhasebesi raporlarını ve SHA-256 özetlerini, sıralı blokları, Story ve stil eşlemelerini inceledim; tam teklifi onaylıyorum.'}
                 </span>
               </label>
 

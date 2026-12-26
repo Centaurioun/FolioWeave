@@ -22,6 +22,7 @@ import {
   filterArticleBlocks,
   getActiveEditableStories,
   getStyleGroupKey,
+  resolveBlockStyleMapping,
   seedArticleMappings,
   summarizeArticleRoles,
   summarizeArticleStyleGroups,
@@ -779,3 +780,213 @@ test('EditableIssueComposerPanel renders matrix row and character style default 
   assert.doesNotMatch(html, /id="issue-default-char-headline"/);
 });
 
+test('R66: same-role same-source-style blocks differing in direct whole-paragraph bold preserve per-block character style distinction and fail closed on conflicting direct emphases', async () => {
+  const mixedBoldPlainArticle = makeArticle(
+    'art-r66-bold-plain',
+    'Aynı Rol ve Stilde Kalın ve Düz Bloklar',
+    [
+      makeBlock(0, {
+        sourceBlockId: 'block-bold-1',
+        role: 'body',
+        styleName: 'Normal',
+        text: 'Doğrudan kalın gövde paragrafı',
+        inlineFormatting: {
+          hasBold: true,
+          hasItalic: false,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: false,
+        },
+      }),
+      makeBlock(1, {
+        sourceBlockId: 'block-plain-2',
+        role: 'body',
+        styleName: 'Normal',
+        text: 'Aynı kaynak stilde düz gövde paragrafı',
+      }),
+    ],
+    SHA_A
+  );
+
+  const styleGroups = summarizeArticleStyleGroups(mixedBoldPlainArticle.segments);
+  assert.equal(styleGroups.length, 1);
+  assert.equal(styleGroups[0]?.role, 'body');
+  assert.equal(styleGroups[0]?.sourceStyleName, 'Normal');
+  assert.equal(styleGroups[0]?.blockCount, 2);
+  assert.equal(styleGroups[0]?.needsCharacterStyle, true);
+  assert.equal(styleGroups[0]?.characterStyleBlockCount, 1);
+  assert.equal(styleGroups[0]?.mixedCharacterStyleBlocks, true);
+  assert.deepEqual(styleGroups[0]?.distinctEmphasisKeys, ['bold']);
+  assert.equal(styleGroups[0]?.hasAmbiguousDirectEmphasis, false);
+
+  const groupMapping = {
+    paragraphStyleId: 'ParagraphStyle/Body',
+    characterStyleId: 'CharacterStyle/Bold',
+  };
+  // Per-block resolution applies character style ONLY to the direct-bold block, NOT the plain block
+  assert.deepEqual(resolveBlockStyleMapping(mixedBoldPlainArticle.segments[0]!, groupMapping), {
+    paragraphStyleId: 'ParagraphStyle/Body',
+    characterStyleId: 'CharacterStyle/Bold',
+  });
+  assert.deepEqual(resolveBlockStyleMapping(mixedBoldPlainArticle.segments[1]!, groupMapping), {
+    paragraphStyleId: 'ParagraphStyle/Body',
+    characterStyleId: null,
+  });
+
+  const mappings = {
+    [mixedBoldPlainArticle.articleId]: {
+      targetStoryId: 'u1a4',
+      seededFromPlan: true,
+      roleStyles: {
+        [getStyleGroupKey('body', 'Normal')]: groupMapping,
+      },
+    },
+  };
+  const readiness = evaluateArticleReadiness({
+    selectedArticles: [mixedBoldPlainArticle],
+    sortedBlocksByArticleId: new Map([[mixedBoldPlainArticle.articleId, mixedBoldPlainArticle.segments]]),
+    roleSummariesByArticleId: new Map([
+      [mixedBoldPlainArticle.articleId, summarizeArticleRoles(mixedBoldPlainArticle.segments)],
+    ]),
+    styleGroupsByArticleId: new Map([[mixedBoldPlainArticle.articleId, styleGroups]]),
+    articleMappings: mappings,
+    activeEditableStoryIds: new Set(['u1a4']),
+  });
+  assert.equal(readiness[0]?.ready, true);
+  assert.equal(readiness[0]?.ambiguousEmphasisGroupsCount, 0);
+
+  const plan = makePlan([{ articleId: mixedBoldPlainArticle.articleId, targetStoryId: 'u1a4' }]);
+  const { digest, request } = await createSignedIssueCompositionRequest({
+    projectId: 'proj-1',
+    sourceIdml: IDML_SOURCES[0]!,
+    plan,
+    mode: 'single',
+    articleReadiness: readiness,
+    articleMappings: mappings,
+    idempotencyKey: 'r66-composer-bold-plain-key',
+  });
+  const parsed = IssueCompositionRequestSchema.parse(request);
+  assert.deepEqual(
+    parsed.articles[0]?.blocks.map((b) => ({ id: b.sourceBlockId, order: b.orderIndex, role: b.role })),
+    [
+      { id: 'block-bold-1', order: 0, role: 'body' },
+      { id: 'block-plain-2', order: 1, role: 'body' },
+    ]
+  );
+  const { proposalDigest: _, ...proposalWithoutDigest } = parsed;
+  assert.equal(digest, await digestIssueCompositionProposal(proposalWithoutDigest));
+
+  // UI clarifies character style applies only to the emphasized 1/2 block, not the plain block
+  const html = renderToStaticMarkup(
+    React.createElement(EditableIssueComposerPanel, {
+      projectId: 'proj-1',
+      plan,
+      idmlSources: IDML_SOURCES,
+      sourceIdmlFileId: 'idml-1',
+      onSourceIdmlFileIdChange: () => {},
+      articles: [mixedBoldPlainArticle],
+      activeStories: [makeStory('u1a4')],
+      styles: STYLES,
+      confirmed: false,
+      onConfirmationChange: () => {},
+      onCompose: () => {},
+    })
+  );
+  assert.match(html, /yalnızca vurgulu 1\/2 blok/);
+  assert.match(html, /düz 1 · vurgulu 1/);
+
+  // Conflicting direct emphases (bold + italic) in same (role, sourceStyleName) fail closed
+  const ambiguousArticle = makeArticle(
+    'art-r66-ambiguous',
+    'Aynı Rol ve Stilde Kalın ve İtalik Bloklar',
+    [
+      makeBlock(0, {
+        sourceBlockId: 'block-bold-a',
+        role: 'body',
+        styleName: 'Normal',
+        text: 'Kalın gövde',
+        inlineFormatting: {
+          hasBold: true,
+          hasItalic: false,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: false,
+        },
+      }),
+      makeBlock(1, {
+        sourceBlockId: 'block-italic-b',
+        role: 'body',
+        styleName: 'Normal',
+        text: 'İtalik gövde',
+        inlineFormatting: {
+          hasBold: false,
+          hasItalic: true,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: false,
+        },
+      }),
+    ],
+    SHA_B
+  );
+  const ambiguousGroups = summarizeArticleStyleGroups(ambiguousArticle.segments);
+  assert.equal(ambiguousGroups.length, 1);
+  assert.equal(ambiguousGroups[0]?.hasAmbiguousDirectEmphasis, true);
+  assert.deepEqual(ambiguousGroups[0]?.distinctEmphasisKeys, ['bold', 'italic']);
+
+  const ambiguousMappings = {
+    [ambiguousArticle.articleId]: {
+      targetStoryId: 'u1a4',
+      seededFromPlan: true,
+      roleStyles: {
+        [getStyleGroupKey('body', 'Normal')]: groupMapping,
+      },
+    },
+  };
+  const ambiguousReadiness = evaluateArticleReadiness({
+    selectedArticles: [ambiguousArticle],
+    sortedBlocksByArticleId: new Map([[ambiguousArticle.articleId, ambiguousArticle.segments]]),
+    roleSummariesByArticleId: new Map([
+      [ambiguousArticle.articleId, summarizeArticleRoles(ambiguousArticle.segments)],
+    ]),
+    styleGroupsByArticleId: new Map([[ambiguousArticle.articleId, ambiguousGroups]]),
+    articleMappings: ambiguousMappings,
+    activeEditableStoryIds: new Set(['u1a4']),
+  });
+  assert.equal(ambiguousReadiness[0]?.ready, false);
+  assert.equal(ambiguousReadiness[0]?.ambiguousEmphasisGroupsCount, 1);
+
+  await assert.rejects(
+    createSignedIssueCompositionRequest({
+      projectId: 'proj-1',
+      sourceIdml: IDML_SOURCES[0]!,
+      plan: makePlan([{ articleId: ambiguousArticle.articleId, targetStoryId: 'u1a4' }]),
+      mode: 'single',
+      articleReadiness: ambiguousReadiness,
+      articleMappings: ambiguousMappings,
+      idempotencyKey: 'r66-ambiguous-key',
+    }),
+    /COMPOSITION_CHARACTER_STYLE_MAPPING_AMBIGUOUS/
+  );
+
+  const ambiguousHtml = renderToStaticMarkup(
+    React.createElement(EditableIssueComposerPanel, {
+      projectId: 'proj-1',
+      plan: makePlan([{ articleId: ambiguousArticle.articleId, targetStoryId: 'u1a4' }]),
+      idmlSources: IDML_SOURCES,
+      sourceIdmlFileId: 'idml-1',
+      onSourceIdmlFileIdChange: () => {},
+      articles: [ambiguousArticle],
+      activeStories: [makeStory('u1a4')],
+      styles: STYLES,
+      confirmed: false,
+      onConfirmationChange: () => {},
+      onCompose: () => {},
+    })
+  );
+  assert.match(ambiguousHtml, /birden fazla farklı doğrudan vurgu/);
+  assert.match(ambiguousHtml, /desteklenmeyen karışık vurgu/);
+});
