@@ -1146,8 +1146,10 @@ async function buildMultiBlockSyntheticDocx(title: string, bodyParagraphCount: n
 }
 
 test('composes a populated multi-article 120+ block issue with article Story seeding, role mapping, pagination, and proposal digest', async ({ page }) => {
+  const apiHeaders = await getLocalApiHeaders(page);
   const projectName = `[Multi-Article Composer E2E] ${Date.now()}`;
   const createRes = await page.request.post('/api/projects', {
+    headers: apiHeaders,
     data: { name: projectName, publicationTitle: 'Synthetic Magazine Press' },
   });
   expect(createRes.status()).toBe(201);
@@ -1155,6 +1157,7 @@ test('composes a populated multi-article 120+ block issue with article Story see
 
   const uploadFile = async (filename: string, buffer: Buffer) => {
     const res = await page.request.post(`/api/projects/${project.projectId}/files`, {
+      headers: apiHeaders,
       multipart: {
         file: {
           name: filename,
@@ -1171,7 +1174,9 @@ test('composes a populated multi-article 120+ block issue with article Story see
   await uploadFile('kapak-dosyasi.docx', await buildMultiBlockSyntheticDocx('Kapak Dosyası Modernizm', 60));
   await uploadFile('kent-bellegi.docx', await buildMultiBlockSyntheticDocx('Kent Belleği Söyleşisi', 60));
 
-  const snapshotRes = await page.request.get(`/api/projects/${project.projectId}`);
+  const snapshotRes = await page.request.get(`/api/projects/${project.projectId}`, {
+    headers: apiHeaders,
+  });
   expect(snapshotRes.status()).toBe(200);
   const snapshot = await snapshotRes.json();
   const idmlFile = snapshot.files.find((f: { kind: string }) => f.kind === 'idml');
@@ -1187,6 +1192,7 @@ test('composes a populated multi-article 120+ block issue with article Story see
   const plan = snapshot.issuePlans[0];
   const fallbackArchetype = snapshot.archetypes?.[0]?.archetypeId ?? 'synthetic-source-grounded';
   const patchPlanRes = await page.request.patch(`/api/issue-plans/${plan.planId}`, {
+    headers: apiHeaders,
     data: {
       expectedVersion: plan.version,
       articles: [
