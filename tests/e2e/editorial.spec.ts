@@ -791,6 +791,97 @@ test('FileUploadButton preserves visible keyboard focus, single-chooser activati
   }
 });
 
+test('recovers from draft deadlocks, previews optimization dry-run, and completes reviewed persisted section transitions', async ({ page }) => {
+  const projectName = `[Planner Full Workflow E2E] ${Date.now()}`;
+  await createSectionConstraintProject(page, projectName);
+
+  // Add second article so we can test membership reassignment and section removal
+  await openSection(page, /Kontrol Merkezi/);
+  const chooserPromise = page.waitForEvent('filechooser');
+  await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+  const chooser = await chooserPromise;
+  await chooser.setFiles({
+    name: 'second-article.docx',
+    mimeType: 'application/octet-stream',
+    buffer: await buildSyntheticDocxBuffer('simple-article'),
+  });
+  await expect(page.getByRole('status')).toContainText('second-article.docx');
+  await openSection(page, /Sayı Planlayıcı/);
+
+  // 1. Draft deadlock recovery: add draft section, remove it directly, re-select draft sectionId freely, and discard dirty draft via "Taslağı bırak"
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
+  await page.getByRole('button', { name: 'Bölüm kısıtı ekle' }).click();
+  const membership1 = page.getByLabel('Bölüm kimliği sıra 1');
+  const draftSectionId = await membership1.locator('option').nth(1).getAttribute('value');
+  expect(draftSectionId).toBeTruthy();
+  await membership1.selectOption(draftSectionId!);
+  // Baseline-gated: draft sectionId remains editable before save!
+  await expect(membership1).toBeEnabled();
+  await membership1.selectOption('');
+  await expect(membership1).toHaveValue('');
+  // Direct removal of draft-only section constraint
+  await page.getByRole('button', { name: /Taslak kısıtı kaldır/i }).click();
+  await expect(page.getByRole('button', { name: 'Taslağı bırak' })).toBeVisible();
+
+  // Dirty draft blocks navigation until "Taslağı bırak" is clicked
+  await openSection(page, /Kontrol Merkezi/);
+  await expect(page.getByRole('status').filter({ hasText: 'Kaydedilmemiş sayı planı taslağı' })).toBeVisible();
+  await page.getByRole('button', { name: 'Taslağı bırak' }).click();
+  await expect(page.getByRole('button', { name: 'Taslağı bırak' })).toHaveCount(0);
+  await openSection(page, /Kontrol Merkezi/);
+  await expect(page.getByRole('heading', { name: projectName })).toBeVisible();
+  await openSection(page, /Sayı Planlayıcı/);
+
+  // 2. Add two articles + two sections, preview dry-run optimization without saving
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
+  await page.getByRole('button', { name: 'Bölüm kısıtı ekle' }).click();
+  await page.getByRole('button', { name: 'Bölüm kısıtı ekle' }).click();
+  const sec1Id = await page.getByLabel('Bölüm kimliği sıra 1').locator('option').nth(1).getAttribute('value');
+  const sec2Id = await page.getByLabel('Bölüm kimliği sıra 2').locator('option').nth(2).getAttribute('value');
+  expect(sec1Id && sec2Id).toBeTruthy();
+  await page.getByLabel('Bölüm kimliği sıra 1').selectOption(sec1Id!);
+  await page.getByLabel('Bölüm kimliği sıra 2').selectOption(sec2Id!);
+
+  const previewResponse = page.waitForResponse((res) => res.url().includes('/issue-plans/optimize-preview') && res.request().method() === 'POST');
+  await page.getByRole('button', { name: 'Bütçe ve Yerleşim Önizle' }).click();
+  expect((await previewResponse).status()).toBe(200);
+  const previewRegion = page.locator('[aria-labelledby="optimization-preview-heading"]');
+  await expect(previewRegion).toBeVisible();
+  await expect(previewRegion).toContainText('heuristic-unmeasured');
+  await expect(previewRegion).toContainText('nativeLayoutVerified: false');
+
+  // Save initial two-section plan
+  const apiHeaders = await getLocalApiHeaders(page);
+  const projects = (await (await page.request.get('/api/projects', { headers: apiHeaders })).json()).projects as Array<{ projectId: string; name: string }>;
+  const project = projects.find((p) => p.name === projectName)!;
+  const planId = (await (await page.request.get(`/api/projects/${project.projectId}`, { headers: apiHeaders })).json()).issuePlans[0].planId as string;
+
+  const saveInitial = page.waitForResponse((res) => res.url().endsWith(`/api/issue-plans/${planId}`) && res.request().method() === 'PATCH');
+  await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
+  expect((await saveInitial).status()).toBe(200);
+
+  // 3. Persisted section transition dialog: remove second persisted section and merge its article into first section
+  await page.getByRole('button', { name: /Bölümü kaldır \(İncelemeli\)/i }).nth(1).click();
+  const dialog = page.getByRole('dialog', { name: 'İncelemeli Bölüm Kaldırma Onayı' });
+  await expect(dialog).toBeVisible();
+  await dialog.getByLabel('Kaldırılan bölümdeki makalelerin hedefi').selectOption(sec1Id!);
+  await dialog.getByLabel('İnceleme gerekçesi (zorunlu)').fill('İki bölüm tek dosya altında birleştirildi.');
+  await dialog.getByRole('checkbox').check();
+
+  const transitionSave = page.waitForResponse((res) => res.url().endsWith(`/api/issue-plans/${planId}`) && res.request().method() === 'PATCH');
+  await dialog.getByRole('button', { name: 'İncelemeli Geçişi Kaydet' }).click();
+  expect((await transitionSave).status()).toBe(200);
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole('status').filter({ hasText: 'İncelemeli bölüm geçişi kaydedildi' })).toBeVisible();
+
+  const transitions = (await (await page.request.get(`/api/issue-plans/${planId}/transitions`, { headers: apiHeaders })).json()).transitions;
+  expect(transitions).toHaveLength(1);
+  expect(transitions[0].transitionType).toBe('remove-section');
+  expect(transitions[0].reason).toBe('İki bölüm tek dosya altında birleştirildi.');
+});
+
 test('persists archive file selection into layout workspace and resets cleanly across project switches', async ({ page }) => {
   await openSyntheticProject(page);
 
