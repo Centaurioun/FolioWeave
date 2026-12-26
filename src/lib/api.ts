@@ -16,6 +16,7 @@ import {
   UploadedFileRecord,
   VersionedIssuePlan,
 } from '@folioweave/contracts';
+import { apiFetch } from './local-api-token.ts';
 
 export interface HealthResponse {
   status: string;
@@ -132,11 +133,11 @@ async function handleJson<T>(res: Response): Promise<T> {
 
 export const api = {
   getHealth(signal?: AbortSignal): Promise<HealthResponse> {
-    return fetch('/api/health', { signal }).then((r) => handleJson<HealthResponse>(r));
+    return apiFetch('/api/health', { signal }).then((r) => handleJson<HealthResponse>(r));
   },
 
   listProjects(signal?: AbortSignal): Promise<{ projects: ProjectRecord[] }> {
-    return fetch('/api/projects', { signal }).then((r) => handleJson<{ projects: ProjectRecord[] }>(r));
+    return apiFetch('/api/projects', { signal }).then((r) => handleJson<{ projects: ProjectRecord[] }>(r));
   },
 
   createProject(payload: {
@@ -144,7 +145,7 @@ export const api = {
     publicationTitle: string;
     issnOrCode?: string;
   }): Promise<{ project: ProjectRecord }> {
-    return fetch('/api/projects', {
+    return apiFetch('/api/projects', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -152,13 +153,13 @@ export const api = {
   },
 
   getProjectSnapshot(projectId: string, signal?: AbortSignal): Promise<WorkspaceSnapshot> {
-    return fetch(`/api/projects/${encodeURIComponent(projectId)}`, { signal }).then((r) =>
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}`, { signal }).then((r) =>
       handleJson<WorkspaceSnapshot>(r)
     );
   },
 
   analyzeStoryFlow(projectId: string, payload: StoryFlowRequestIdentity, signal?: AbortSignal): Promise<StoryFlowAnalysisResponse> {
-    return fetch(`/api/projects/${encodeURIComponent(projectId)}/story-flow/analysis`, {
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/story-flow/analysis`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -168,7 +169,7 @@ export const api = {
   },
 
   planStoryContinuation(projectId: string, payload: StoryFlowRequestIdentity & { expectedPlanDigest: string }, signal?: AbortSignal): Promise<StoryFlowContinuationResponse> {
-    return fetch(`/api/projects/${encodeURIComponent(projectId)}/story-flow/continuation`, {
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/story-flow/continuation`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -187,7 +188,7 @@ export const api = {
   }> {
     const form = new FormData();
     form.append('file', file);
-    return fetch(`/api/projects/${encodeURIComponent(projectId)}/files`, {
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/files`, {
       method: 'POST',
       body: form,
     }).then((r) =>
@@ -207,7 +208,7 @@ export const api = {
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
   }> {
-    return fetch(`/api/projects/${encodeURIComponent(projectId)}/fixtures`, {
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/fixtures`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ fixtureKey }),
@@ -232,7 +233,7 @@ export const api = {
       sectionConstraints?: IssueSectionConstraint[];
     }
   ): Promise<{ plan: VersionedIssuePlan; warnings: string[] }> {
-    return fetch(`/api/issue-plans/${encodeURIComponent(planId)}`, {
+    return apiFetch(`/api/issue-plans/${encodeURIComponent(planId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -243,7 +244,7 @@ export const api = {
     fileId: string;
     operation: EditOperation;
   }): Promise<ValidateEditOperationResponse> {
-    return fetch('/api/operations/validate', {
+    return apiFetch('/api/operations/validate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -260,7 +261,7 @@ export const api = {
     sourceFileId: string;
     idempotencyKey: string;
   }): Promise<ProductionJobResult> {
-    return fetch('/api/render-jobs', {
+    return apiFetch('/api/render-jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -269,7 +270,7 @@ export const api = {
 
   listRenderJobs(projectId: string): Promise<{ jobs: NativeJobSummary[] }> {
     const query = new URLSearchParams({ projectId });
-    return fetch(`/api/render-jobs?${query}`, { cache: 'no-store' }).then((r) => handleJson<{ jobs: NativeJobSummary[] }>(r));
+    return apiFetch(`/api/render-jobs?${query}`, { cache: 'no-store' }).then((r) => handleJson<{ jobs: NativeJobSummary[] }>(r));
   },
 
   generateProductionOutput(payload: {
@@ -278,7 +279,7 @@ export const api = {
     layoutFileId: string;
     idempotencyKey: string;
   }): Promise<ProductionJobResult> {
-    return fetch(`/api/issue-plans/${encodeURIComponent(payload.planId)}/production-output`, {
+    return apiFetch(`/api/issue-plans/${encodeURIComponent(payload.planId)}/production-output`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -292,7 +293,7 @@ export const api = {
     qcDownloadUrl: string;
     nativeLayoutVerified: false;
   }> {
-    return fetch(`/api/issue-plans/${encodeURIComponent(payload.planId)}/compose-idml`, {
+    return apiFetch(`/api/issue-plans/${encodeURIComponent(payload.planId)}/compose-idml`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -306,7 +307,7 @@ export const api = {
     qcDownloadUrl: string;
   }> {
     const query = new URLSearchParams({ projectId });
-    return fetch(`/api/compositions/${encodeURIComponent(compositionId)}?${query}`).then((response) => handleJson(response));
+    return apiFetch(`/api/compositions/${encodeURIComponent(compositionId)}?${query}`).then((response) => handleJson(response));
   },
 
   suggestArticleWithAI(payload: {
@@ -314,7 +315,7 @@ export const api = {
     articleId: string;
     grant: string;
   }): Promise<{ proposal: AIArticleProposal }> {
-    return fetch('/api/ai/suggest-article', {
+    return apiFetch('/api/ai/suggest-article', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -322,10 +323,10 @@ export const api = {
   },
 
   async consentToAISuggestion(payload: { projectId: string; articleId: string }): Promise<{ grant: string; expiresInMs: number }> {
-    const disclosure = await fetch('/api/ai/disclosure').then((r) => handleJson<{ provider: string; purpose: string; scope: string; retention: string; disclosureVersion: string }>(r));
+    const disclosure = await apiFetch('/api/ai/disclosure').then((r) => handleJson<{ provider: string; purpose: string; scope: string; retention: string; disclosureVersion: string }>(r));
     const approved = window.confirm(`${disclosure.provider} — açık onay\n\nAmaç: ${disclosure.purpose}\n\nGönderilecek veri: ${disclosure.scope}\n\nSaklama ve kullanım: ${disclosure.retention}\n\nDevam ederseniz bu makale için iki dakika içinde tek kullanımlık onay verilir.`);
     if (!approved) throw new Error('AI_CONSENT_CANCELLED');
-    return fetch('/api/ai/consent', {
+    return apiFetch('/api/ai/consent', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...payload, confirmed: true, disclosureVersion: disclosure.disclosureVersion }),
     }).then((r) => handleJson<{ grant: string; expiresInMs: number }>(r));

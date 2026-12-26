@@ -205,6 +205,7 @@ async function setupCliQualificationHarness(t: test.TestContext) {
       headers: {
         'Content-Type': 'application/json',
         Origin: baseUrl,
+        'X-FolioWeave-Local-Token': String(app.locals.localApiToken),
         ...(cookie ? { Cookie: cookie } : {}),
       },
       body: JSON.stringify(body),

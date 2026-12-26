@@ -102,6 +102,130 @@ test('wrapTextPreservingExactCharacters instantiates Intl.Segmenter at most once
   }
 });
 
+test('replacing Intl.Segmenter refreshes the cached grapheme segmenter instance', () => {
+  const intlRecord = Intl as unknown as {
+    Segmenter?: new (
+      locales?: string | string[],
+      options?: { granularity?: 'grapheme' | 'word' | 'sentence' }
+    ) => { segment: (input: string) => Iterable<{ segment: string }> };
+  };
+  const OriginalSegmenter = intlRecord.Segmenter;
+  assert.equal(typeof OriginalSegmenter, 'function', 'Node 22 should provide Intl.Segmenter');
+
+  let firstConstructions = 0;
+  let replacementConstructions = 0;
+  class FirstSegmenter {
+    private readonly inner: { segment: (input: string) => Iterable<{ segment: string }> };
+    constructor(
+      locales?: string | string[],
+      options?: { granularity?: 'grapheme' | 'word' | 'sentence' }
+    ) {
+      firstConstructions += 1;
+      this.inner = new OriginalSegmenter!(locales, options);
+    }
+    segment(input: string) {
+      return this.inner.segment(input);
+    }
+  }
+  class ReplacementSegmenter {
+    private readonly inner: { segment: (input: string) => Iterable<{ segment: string }> };
+    constructor(
+      locales?: string | string[],
+      options?: { granularity?: 'grapheme' | 'word' | 'sentence' }
+    ) {
+      replacementConstructions += 1;
+      this.inner = new OriginalSegmenter!(locales, options);
+    }
+    segment(input: string) {
+      return this.inner.segment(input);
+    }
+  }
+
+  try {
+    intlRecord.Segmenter = FirstSegmenter;
+    assert.deepEqual(segmentGraphemeClusters('i\u0307'), ['i\u0307']);
+    assert.equal(firstConstructions, 1);
+
+    intlRecord.Segmenter = ReplacementSegmenter;
+    assert.deepEqual(segmentGraphemeClusters('i\u0307'), ['i\u0307']);
+    assert.deepEqual(segmentGraphemeClusters('şğüöçıİ'), ['ş', 'ğ', 'ü', 'ö', 'ç', 'ı', 'İ']);
+    assert.equal(replacementConstructions, 1, 'a new constructor must replace the cached instance once');
+  } finally {
+    intlRecord.Segmenter = OriginalSegmenter;
+  }
+});
+
+test('solveOverflowLayout preserves source IDs and segment indexes for repeated identical paragraphs', () => {
+  const repeatedText = 'Aynı paragraf iki farklı kaynak kimliğini korur.';
+  const blocks: EditorialFlowBlock[] = [
+    {
+      sourceBlockId: 'repeat-a',
+      orderIndex: 0,
+      role: 'body',
+      text: repeatedText,
+      styleName: 'Govde_Metin',
+      headingLevel: null,
+    },
+    {
+      sourceBlockId: 'repeat-b',
+      orderIndex: 1,
+      role: 'body',
+      text: repeatedText,
+      styleName: 'Govde_Metin',
+      headingLevel: null,
+    },
+  ];
+  const result = solveOverflowLayout({
+    storyId: 'story_repeated_identity',
+    blocks,
+    initialFrames: [{
+      frameId: 'tf-repeated-identity',
+      pageIndex: 0,
+      pageId: 'pg-1',
+      spreadId: 'sp-1',
+      widthPt: 250,
+      heightPt: 180,
+      columnCount: 1,
+      columnGutterPt: 12,
+      topPt: 56,
+      leftPt: 48,
+      pageBoundsPt: { top: 0, left: 0, bottom: 842, right: 595 },
+    }],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    policy: {
+      allowFrameExpansion: false,
+      allowPageExpansion: false,
+      maxContinuationFrames: 0,
+      maxContinuationPages: 0,
+      targetPageBudget: 1,
+      templatePageGeometry: {
+        pageWidthPt: 595,
+        pageHeightPt: 842,
+        frameWidthPt: 250,
+        frameHeightPt: 180,
+        columnCount: 1,
+        columnGutterPt: 12,
+      },
+    },
+    existingTotalPageCount: 1,
+  });
+
+  assert.equal(result.status, 'fit');
+  assert.deepEqual(
+    result.frameAssignments.flatMap((frame) => frame.segments).map((segment) => ({
+      sourceBlockId: segment.sourceBlockId,
+      orderIndex: segment.orderIndex,
+      segmentIndex: segment.segmentIndex,
+      totalSegments: segment.totalSegments,
+      text: segment.text,
+    })),
+    [
+      { sourceBlockId: 'repeat-a', orderIndex: 0, segmentIndex: 0, totalSegments: 1, text: repeatedText },
+      { sourceBlockId: 'repeat-b', orderIndex: 1, segmentIndex: 0, totalSegments: 1, text: repeatedText },
+    ]
+  );
+});
+
 test('Golden regression: wrapTextPreservingExactCharacters and solveOverflowLayout preserve exact lines and slot coordinates under dense obstacles', () => {
   const wrapped = wrapTextPreservingExactCharacters(
     'I\u0307stanbul’un eski matbaalarında\u00A0tipografi — şğüöçı İ ve i\u0307nce işçilik\u00ADdeneyimi.',

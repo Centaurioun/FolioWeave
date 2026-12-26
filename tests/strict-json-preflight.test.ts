@@ -28,21 +28,32 @@ function createTempDir(t: test.TestContext, prefix: string): string {
   return dir;
 }
 
+const serverTokens = new Map<string, string>();
+
 async function serveApp(t: test.TestContext, app: express.Express): Promise<string> {
   const server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return `http://127.0.0.1:${address.port}`;
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  if (typeof app.locals.localApiToken === 'string' && app.locals.localApiToken.length > 0) {
+    serverTokens.set(baseUrl, app.locals.localApiToken);
+  }
+  t.after(() => {
+    serverTokens.delete(baseUrl);
+    return new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  });
+  return baseUrl;
 }
 
 async function postRawJson(baseUrl: string, route: string, rawBody: string, cookie?: string) {
+  const localApiToken = serverTokens.get(baseUrl);
   const response = await fetch(`${baseUrl}${route}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Origin: baseUrl,
+      ...(localApiToken ? { 'X-FolioWeave-Local-Token': localApiToken } : {}),
       ...(cookie ? { Cookie: cookie } : {}),
     },
     body: rawBody,

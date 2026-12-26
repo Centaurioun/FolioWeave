@@ -14,6 +14,7 @@ import {
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { isSafeLocalLoopbackRequest } from '../src/server/request-origin.ts';
+import { LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import { createAppServer } from '../server.ts';
 
 const PAIRING_SECRET = 'loopback-guard-integration-pairing-secret-0123456789';
@@ -128,8 +129,12 @@ async function createTestFixture(
   const srv = await listen(app);
   t.after(() => new Promise<void>((resolve, reject) => srv.server.close((err) => (err ? reject(err) : resolve()))));
 
+  const token = app.locals.localApiToken as string;
+  const tokenHeader = { [LOCAL_API_TOKEN_HEADER]: token };
   return {
     app,
+    token,
+    tokenHeader,
     ...srv,
     project,
     idmlFile: idmlIngested.file,
@@ -164,7 +169,7 @@ test('DNS rebinding: GET read, download, and export routes reject non-loopback a
     });
     assert.equal(crossSiteFetch.status, 403, `${route} must reject Sec-Fetch-Site: cross-site`);
 
-    const validCliRead = await httpCall(f.port, 'GET', route, { Host: f.host });
+    const validCliRead = await httpCall(f.port, 'GET', route, { Host: f.host, ...f.tokenHeader });
     if (route === `/api/files/${f.idmlFile.fileId}/download`) {
       assert.equal(validCliRead.status, 403, `${route} requires same-origin Origin or Sec-Fetch-Site: same-origin`);
     } else {
@@ -174,6 +179,7 @@ test('DNS rebinding: GET read, download, and export routes reject non-loopback a
     const validBrowserRead = await httpCall(f.port, 'GET', route, {
       Host: f.host,
       'Sec-Fetch-Site': 'same-origin',
+      ...f.tokenHeader,
     });
     assert.equal(validBrowserRead.status, 200, `${route} must allow same-origin browser request on ${f.host}`);
   }
@@ -193,6 +199,7 @@ test('CSRF and header spoofing: POST /api/projects, /api/ai/consent, and /api/ai
       Referer: `${f.baseUrl}/workbench`,
       'Sec-Fetch-Site': 'same-origin',
       'Content-Type': 'application/json',
+      ...f.tokenHeader,
     },
     JSON.stringify({
       projectId: f.project.projectId,
@@ -310,6 +317,7 @@ test('CSRF and header spoofing: POST /api/projects, /api/ai/consent, and /api/ai
       Referer: `${f.baseUrl}/workbench`,
       'Sec-Fetch-Site': 'same-origin',
       'Content-Type': 'application/json',
+      ...f.tokenHeader,
     },
     JSON.stringify({
       projectId: f.project.projectId,
@@ -327,17 +335,20 @@ test('custom port: createAppServer bound to http://127.0.0.1:4123 accepts 127.0.
     const allowed = await httpCall(f.port, 'GET', route, {
       Host: '127.0.0.1:4123',
       'Sec-Fetch-Site': 'same-origin',
+      ...f.tokenHeader,
     });
     assert.equal(allowed.status, 200, `${route} must accept configured custom port 127.0.0.1:4123`);
 
     const wrongPort = await httpCall(f.port, 'GET', route, {
       Host: '127.0.0.1:3000',
       'Sec-Fetch-Site': 'same-origin',
+      ...f.tokenHeader,
     });
     assert.equal(wrongPort.status, 403, `${route} must reject default port 127.0.0.1:3000 when configured for 4123`);
 
     const missingFetchSite = await httpCall(f.port, 'GET', route, {
       Host: '127.0.0.1:4123',
+      ...f.tokenHeader,
     });
     assert.equal(missingFetchSite.status, 403, `${route} must still require Sec-Fetch-Site: same-origin`);
   }
@@ -347,6 +358,7 @@ test('custom port: createAppServer bound to http://127.0.0.1:4123 accepts 127.0.
       await httpCall(f.port, 'GET', '/api/native-discovery/operator-status', {
         Host: '127.0.0.1:4123',
         'Sec-Fetch-Site': 'same-origin',
+        ...f.tokenHeader,
       })
     ).body,
   ) as { endpoint: string };
@@ -359,6 +371,7 @@ test('inline downloads include X-Content-Type-Options: nosniff and Content-Secur
   const inlineRes = await httpCall(f.port, 'GET', `/api/files/${f.pdfFile.fileId}/download?inline=1`, {
     Host: f.host,
     'Sec-Fetch-Site': 'same-origin',
+    ...f.tokenHeader,
   });
   assert.equal(inlineRes.status, 200);
   assert.equal(inlineRes.headers['x-content-type-options'], 'nosniff');
@@ -368,6 +381,7 @@ test('inline downloads include X-Content-Type-Options: nosniff and Content-Secur
   const attachmentRes = await httpCall(f.port, 'GET', `/api/files/${f.idmlFile.fileId}/download`, {
     Host: f.host,
     'Sec-Fetch-Site': 'same-origin',
+    ...f.tokenHeader,
   });
   assert.equal(attachmentRes.status, 200);
   assert.equal(attachmentRes.headers['x-content-type-options'], 'nosniff');
@@ -383,7 +397,7 @@ test('pairing and execution-authority routes reject localhost/origin-less reques
     f.port,
     'POST',
     '/api/projects',
-    { Host: f.host, 'Content-Type': 'application/json' },
+    { Host: f.host, 'Content-Type': 'application/json', ...f.tokenHeader },
     JSON.stringify({ name: 'CLI Project', publicationTitle: 'CLI Pub' }),
   );
   assert.equal(cliProject.status, 201);
@@ -393,7 +407,7 @@ test('pairing and execution-authority routes reject localhost/origin-less reques
     f.port,
     'POST',
     '/api/local-identity/pair',
-    { Host: f.host, 'Content-Type': 'application/json' },
+    { Host: f.host, 'Content-Type': 'application/json', ...f.tokenHeader },
     JSON.stringify({ pairingSecret: PAIRING_SECRET }),
   );
   assert.equal(originlessPair.status, 403);
@@ -407,6 +421,7 @@ test('pairing and execution-authority routes reject localhost/origin-less reques
       Host: `localhost:${f.port}`,
       Origin: `http://localhost:${f.port}`,
       'Content-Type': 'application/json',
+      ...f.tokenHeader,
     },
     JSON.stringify({ pairingSecret: PAIRING_SECRET }),
   );
@@ -422,6 +437,7 @@ test('pairing and execution-authority routes reject localhost/origin-less reques
       Origin: f.baseUrl,
       'Sec-Fetch-Site': 'same-origin',
       'Content-Type': 'application/json',
+      ...f.tokenHeader,
     },
     JSON.stringify({ pairingSecret: PAIRING_SECRET }),
   );

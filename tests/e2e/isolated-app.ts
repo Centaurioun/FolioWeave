@@ -1,8 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createServer as createViteServer } from 'vite';
-import { createAppServer } from '../../server.ts';
+import { attachSpaFrontend, createAppServer } from '../../server.ts';
 import { LocalApprovalStore } from '../../src/server/approval-store.ts';
 import { ProjectRepository } from '../../src/server/repository.ts';
 import {
@@ -19,6 +18,7 @@ async function start() {
   const app = await createAppServer({
     projectRepository: repository,
     dataRoot,
+    port,
     nativeDiscoveryEndpointOrigin: `http://127.0.0.1:${port}`,
     pairingSecret: 'e2e-only-synthetic-local-pairing-secret-123456',
     nativeDiscoveryEnabled: true,
@@ -42,13 +42,12 @@ async function start() {
   });
   await repository.ingestBuffer(legacyProject.projectId, 'G2-synthetic-legacy-layout.idml', await buildSyntheticIdmlBuffer('nested-groups-and-master'), false);
 
-  const vite = await createViteServer({ server: { middlewareMode: true, hmr: false }, appType: 'spa' });
-  app.use(vite.middlewares);
+  const spa = await attachSpaFrontend(app, { mode: 'vite', hmr: false });
   const listener = app.listen(port, '127.0.0.1');
 
   const shutdown = () => {
     listener.close(() => {
-      void vite.close().finally(() => rmSync(dataRoot, { recursive: true, force: true }));
+      void spa.close().finally(() => rmSync(dataRoot, { recursive: true, force: true }));
     });
   };
   process.once('SIGTERM', shutdown);

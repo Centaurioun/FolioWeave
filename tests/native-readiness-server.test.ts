@@ -17,7 +17,7 @@ async function listen(app: Express) {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return { server, baseUrl: `http://127.0.0.1:${address.port}` };
+  return { server, baseUrl: `http://127.0.0.1:${address.port}`, tokenHeader: { 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) } };
 }
 async function stop(server: Server) { await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())); }
 async function fixture(options: { now?: () => number; readinessSnapshotLookup?: typeof projectRepository.getWorkspaceSnapshot } = {}) {
@@ -34,8 +34,8 @@ async function fixture(options: { now?: () => number; readinessSnapshotLookup?: 
   const target = await listen(app);
   return { directory, artifacts, jobs, project, source, file: ingested.file, plan, ...target };
 }
-async function pair(baseUrl: string) {
-  const response = await fetch(`${baseUrl}/api/local-identity/pair`, { method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' }, body: JSON.stringify({ pairingSecret: SECRET }) });
+async function pair(f: Awaited<ReturnType<typeof fixture>>) {
+  const response = await fetch(`${f.baseUrl}/api/local-identity/pair`, { method: 'POST', headers: { Origin: f.baseUrl, 'Content-Type': 'application/json', ...f.tokenHeader }, body: JSON.stringify({ pairingSecret: SECRET }) });
   assert.equal(response.status, 200);
   const cookie = response.headers.get('set-cookie');
   assert.ok(cookie);
@@ -50,9 +50,9 @@ test('native readiness route refuses unpaired and cross-origin requests before c
   const f = await fixture();
   try {
     const body = request(f);
-    const unpaired = await fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const unpaired = await fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, 'Content-Type': 'application/json', ...f.tokenHeader }, body: JSON.stringify(body) });
     assert.equal(unpaired.status, 401);
-    const wrongOrigin = await fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: 'http://evil.example', Cookie: await pair(f.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const wrongOrigin = await fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: 'http://evil.example', Cookie: await pair(f), 'Content-Type': 'application/json', ...f.tokenHeader }, body: JSON.stringify(body) });
     assert.equal(wrongOrigin.status, 403);
     assert.deepEqual(await f.jobs.list(), []);
   } finally { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); }
@@ -61,9 +61,9 @@ test('native readiness route refuses unpaired and cross-origin requests before c
 test('synthetic readiness binds the child receipt to current project identity and idempotently prevents replay', async () => {
   const f = await fixture();
   try {
-    const cookie = await pair(f.baseUrl);
+    const cookie = await pair(f);
     const body = request(f);
-    const send = () => fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const send = () => fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json', ...f.tokenHeader }, body: JSON.stringify(body) });
     const first = await send();
     const result = await first.json() as { status: string; nativeInspectionAvailable: boolean; nativeMutationEnabled: boolean; job: { jobId: string; state: string; workerSession?: { hostContacted: false; phase: string } }; syntheticPilotEvidence?: Record<string, any> };
     assert.equal(first.status, 201, JSON.stringify(result));
@@ -89,7 +89,7 @@ test('synthetic readiness binds the child receipt to current project identity an
 test('client paths or forged evidence are rejected without dispatch', async () => {
   const f = await fixture();
   try {
-    const response = await fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: await pair(f.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request(f), absolutePath: '/etc/passwd', trustedEvidence: { verified: true } }) });
+    const response = await fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: await pair(f), 'Content-Type': 'application/json', ...f.tokenHeader }, body: JSON.stringify({ ...request(f), absolutePath: '/etc/passwd', trustedEvidence: { verified: true } }) });
     assert.equal(response.status, 409);
     const body = await response.json() as { error: string };
     assert.equal(body.error, 'NATIVE_READINESS_REFUSED');
@@ -107,8 +107,8 @@ test('catalog revalidation failure after running marks the readiness job failed 
     return lookupCount >= 3 ? null : originalLookup(projectId);
   } });
   try {
-    const cookie = await pair(f.baseUrl);
-    const send = () => fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify(request(f)) });
+    const cookie = await pair(f);
+    const send = () => fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json', ...f.tokenHeader }, body: JSON.stringify(request(f)) });
     const response = await send();
     assert.equal(response.status, 409);
     const readinessJob = (await f.jobs.list()).find(job => job.idempotencyKey === 'readiness-once');
@@ -144,7 +144,7 @@ test('failure to persist the pre-dispatch failed state is never reported as a te
     ? Promise.reject(new Error('SIMULATED_JOB_JOURNAL_FAILURE'))
     : originalTransition(jobId, state, details);
   try {
-    const response = await fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: await pair(f.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify(request(f)) });
+    const response = await fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: await pair(f), 'Content-Type': 'application/json', ...f.tokenHeader }, body: JSON.stringify(request(f)) });
     assert.equal(response.status, 409);
     assert.deepEqual(await response.json(), { error: 'NATIVE_READINESS_REFUSED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
     const readinessJob = (await f.jobs.list()).find(job => job.idempotencyKey === 'readiness-once');
@@ -170,7 +170,7 @@ test('dispatched route timeout persists unknown outcome and reconciliation witho
   };
   const f = await fixture({ now });
   try {
-    const response = await fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: await pair(f.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify(request(f)) });
+    const response = await fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: await pair(f), 'Content-Type': 'application/json', ...f.tokenHeader }, body: JSON.stringify(request(f)) });
     assert.equal(response.status, 409);
     const readinessJob = (await f.jobs.list()).find(job => job.idempotencyKey === 'readiness-once');
     assert.ok(readinessJob);
