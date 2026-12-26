@@ -219,7 +219,7 @@ test('useFolioWeaveWorkbench refreshes via getProjectSummary instead of monolith
     path.resolve('src/hooks/useFolioWeaveWorkbench.ts'),
     'utf8'
   );
-  assert.match(hookSource, /apiClient\.getProjectSummary\(projectId\)/);
+  assert.match(hookSource, /apiClient\.getProjectSummary\(projectId,\s*requestController\.signal\)/);
   assert.doesNotMatch(hookSource, /apiClient\.getProjectSnapshot\(/);
   assert.match(hookSource, /apiClient\.getProjectArticle\(/);
   assert.match(hookSource, /apiClient\.getProjectIdmlReport\(/);
