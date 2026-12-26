@@ -532,6 +532,67 @@ export function estimateFrameCapacity(
   };
 }
 
+type GraphemeSegmenter = {
+  segment: (input: string) => Iterable<{ segment: string }>;
+};
+
+type SegmenterConstructor = new (
+  locales?: string | string[],
+  options?: { granularity?: 'grapheme' | 'word' | 'sentence' }
+) => GraphemeSegmenter;
+
+let cachedSegmenterCtor: SegmenterConstructor | null = null;
+let cachedGraphemeSegmenter: GraphemeSegmenter | null = null;
+
+function getGraphemeSegmenter(): GraphemeSegmenter | null {
+  const SegmenterCtor = (
+    Intl as unknown as {
+      Segmenter?: SegmenterConstructor;
+    }
+  ).Segmenter;
+
+  if (typeof SegmenterCtor !== 'function') {
+    return null;
+  }
+
+  if (cachedSegmenterCtor !== SegmenterCtor || cachedGraphemeSegmenter === null) {
+    cachedGraphemeSegmenter = new SegmenterCtor('tr-TR', { granularity: 'grapheme' });
+    cachedSegmenterCtor = SegmenterCtor;
+  }
+
+  return cachedGraphemeSegmenter;
+}
+
+/**
+ * Browser-safe Unicode grapheme-cluster counter.
+ * Reuses the lazy Intl.Segmenter('tr-TR', { granularity: 'grapheme' }) singleton
+ * without allocating an intermediate string array, and matches
+ * `segmentGraphemeClusters(text).length` identically in both Intl.Segmenter
+ * and codepoint fallback modes.
+ * Never performs NFC/NFD normalization or drops code units.
+ */
+export function countGraphemeClusters(text: string): number {
+  if (text.length === 0) return 0;
+
+  const segmenter = getGraphemeSegmenter();
+  if (segmenter) {
+    let count = 0;
+    for (const _part of segmenter.segment(text)) {
+      count += 1;
+    }
+    return count;
+  }
+
+  let count = 0;
+  for (const cp of text) {
+    if (count > 0 && COMBINING_MARK_RE.test(cp)) {
+      continue;
+    }
+    count += 1;
+  }
+  return count;
+}
+
 /**
  * Browser-safe Unicode grapheme-cluster splitter.
  * Uses Intl.Segmenter('tr-TR', { granularity: 'grapheme' }) when available,
@@ -542,17 +603,8 @@ export function estimateFrameCapacity(
 export function segmentGraphemeClusters(text: string): string[] {
   if (text.length === 0) return [];
 
-  const SegmenterCtor = (
-    Intl as unknown as {
-      Segmenter?: new (
-        locales?: string | string[],
-        options?: { granularity?: 'grapheme' | 'word' | 'sentence' }
-      ) => { segment: (input: string) => Iterable<{ segment: string }> };
-    }
-  ).Segmenter;
-
-  if (typeof SegmenterCtor === 'function') {
-    const segmenter = new SegmenterCtor('tr-TR', { granularity: 'grapheme' });
+  const segmenter = getGraphemeSegmenter();
+  if (segmenter) {
     const result: string[] = [];
     for (const part of segmenter.segment(text)) {
       result.push(part.segment);
@@ -697,7 +749,7 @@ export function wrapTextPreservingExactCharacters(
     let currentWidth = 0;
 
     for (const token of tokens) {
-      const tokenWidth = segmentGraphemeClusters(token).length;
+      const tokenWidth = countGraphemeClusters(token);
       if (currentWidth === 0) {
         if (tokenWidth <= limit) {
           currentText = token;
@@ -1025,16 +1077,33 @@ function findNonOverlappingSlotOnPage(
 
   for (const y of ys) {
     const top = Math.max(safeBox.top, Math.min(maxTop, y));
+    const bottom = top + frameHeightPt;
+    if (top < safeBox.top - GEOMETRY_EPS || bottom > safeBox.bottom + GEOMETRY_EPS) {
+      continue;
+    }
+    const yBandObstacles: BoundsPt[] = [];
+    for (const obs of obstacles) {
+      if (top < obs.bottom - GEOMETRY_EPS && bottom > obs.top + GEOMETRY_EPS) {
+        yBandObstacles.push(obs);
+      }
+    }
     for (const x of xs) {
       const left = Math.max(safeBox.left, Math.min(maxLeft, x));
+      const right = left + frameWidthPt;
       const candidate: BoundsPt = {
         top,
         left,
-        bottom: top + frameHeightPt,
-        right: left + frameWidthPt,
+        bottom,
+        right,
       };
       if (!isInsideBounds(candidate, safeBox)) continue;
-      const collides = obstacles.some((obs) => hasAabbOverlap(candidate, obs));
+      let collides = false;
+      for (const obs of yBandObstacles) {
+        if (left < obs.right - GEOMETRY_EPS && right > obs.left + GEOMETRY_EPS) {
+          collides = true;
+          break;
+        }
+      }
       if (!collides) return candidate;
     }
   }
@@ -1474,53 +1543,67 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
   const occupiedFramesInput = input.occupiedFrames ?? [];
   const reservedRegionsInput = input.reservedRegions ?? [];
 
-  const getPageBoundsForPage = (pageIndex: number): BoundsPt => {
-    for (const f of frames) {
-      if (f.geometry.pageIndex === pageIndex && f.geometry.pageBoundsPt) {
-        return f.geometry.pageBoundsPt;
-      }
-    }
-    if (input.pageBoundsPt) {
-      return input.pageBoundsPt;
-    }
-    return {
-      top: 0,
-      left: 0,
-      bottom: input.policy.templatePageGeometry.pageHeightPt,
-      right: input.policy.templatePageGeometry.pageWidthPt,
-    };
+  const defaultPageBounds: BoundsPt = input.pageBoundsPt ?? {
+    top: 0,
+    left: 0,
+    bottom: input.policy.templatePageGeometry.pageHeightPt,
+    right: input.policy.templatePageGeometry.pageWidthPt,
   };
 
-  const getObstaclesOnPage = (pageIndex: number, safeBox: BoundsPt): BoundsPt[] => {
-    const obstacles: BoundsPt[] = [];
-    for (const f of frames) {
-      if (f.geometry.pageIndex !== pageIndex) continue;
-      const top =
-        f.geometry.topPt !== undefined && Number.isFinite(f.geometry.topPt)
-          ? f.geometry.topPt
-          : safeBox.top;
-      const left =
-        f.geometry.leftPt !== undefined && Number.isFinite(f.geometry.leftPt)
-          ? f.geometry.leftPt
-          : safeBox.left;
-      obstacles.push({
-        top,
-        left,
-        bottom: top + f.geometry.heightPt,
-        right: left + f.geometry.widthPt,
-      });
+  const pageBoundsByPage = new Map<number, BoundsPt>();
+  for (const f of frames) {
+    if (f.geometry.pageBoundsPt && !pageBoundsByPage.has(f.geometry.pageIndex)) {
+      pageBoundsByPage.set(f.geometry.pageIndex, f.geometry.pageBoundsPt);
     }
-    for (const occ of occupiedFramesInput) {
-      if (occ.pageIndex === pageIndex) {
-        obstacles.push(occ.boundsPt);
-      }
+  }
+
+  const getPageBoundsForPage = (pageIndex: number): BoundsPt => {
+    return pageBoundsByPage.get(pageIndex) ?? defaultPageBounds;
+  };
+
+  const obstaclesByPage = new Map<number, BoundsPt[]>();
+  const occupiedPageIndices = new Set<number>();
+
+  const recordObstacleOnPage = (pageIndex: number, bounds: BoundsPt): void => {
+    const list = obstaclesByPage.get(pageIndex);
+    if (list) {
+      list.push(bounds);
+    } else {
+      obstaclesByPage.set(pageIndex, [bounds]);
     }
-    for (const region of reservedRegionsInput) {
-      if (region.pageIndex === pageIndex) {
-        obstacles.push(region.boundsPt);
-      }
+    occupiedPageIndices.add(pageIndex);
+  };
+
+  for (const f of frames) {
+    const pageIndex = f.geometry.pageIndex;
+    const hasTop = f.geometry.topPt !== undefined && Number.isFinite(f.geometry.topPt);
+    const hasLeft = f.geometry.leftPt !== undefined && Number.isFinite(f.geometry.leftPt);
+    let top: number;
+    let left: number;
+    if (hasTop && hasLeft) {
+      top = f.geometry.topPt!;
+      left = f.geometry.leftPt!;
+    } else {
+      const safeBox = getSafeEditorialBox(getPageBoundsForPage(pageIndex), snapshot.marginsPt);
+      top = hasTop ? f.geometry.topPt! : safeBox.top;
+      left = hasLeft ? f.geometry.leftPt! : safeBox.left;
     }
-    return obstacles;
+    recordObstacleOnPage(pageIndex, {
+      top,
+      left,
+      bottom: top + f.geometry.heightPt,
+      right: left + f.geometry.widthPt,
+    });
+  }
+  for (const occ of occupiedFramesInput) {
+    recordObstacleOnPage(occ.pageIndex, occ.boundsPt);
+  }
+  for (const region of reservedRegionsInput) {
+    recordObstacleOnPage(region.pageIndex, region.boundsPt);
+  }
+
+  const getObstaclesOnPage = (pageIndex: number): readonly BoundsPt[] => {
+    return obstaclesByPage.get(pageIndex) ?? [];
   };
 
   const getFrameBoundsOrFallback = (f: ActiveFrameState): BoundsPt => {
@@ -1614,7 +1697,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
 
     const pageBounds = getPageBoundsForPage(pageIndex);
     const safeBox = getSafeEditorialBox(pageBounds, snapshot.marginsPt);
-    const obstacles = getObstaclesOnPage(pageIndex, safeBox);
+    const obstacles = getObstaclesOnPage(pageIndex);
     const slot = findNonOverlappingSlotOnPage(
       safeBox,
       input.policy.templatePageGeometry.frameWidthPt,
@@ -1656,16 +1739,14 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       usedLines: 0,
       segments: [],
     });
+    if (!pageBoundsByPage.has(pageIndex)) {
+      pageBoundsByPage.set(pageIndex, pageBounds);
+    }
+    recordObstacleOnPage(pageIndex, slot);
     return { expanded: true, exhaustedOnPage: false };
   };
 
-  const getOccupiedPageIndices = (): Set<number> => {
-    const occupied = new Set<number>();
-    for (const f of frames) occupied.add(f.geometry.pageIndex);
-    for (const occ of occupiedFramesInput) occupied.add(occ.pageIndex);
-    for (const region of reservedRegionsInput) occupied.add(region.pageIndex);
-    return occupied;
-  };
+  const getOccupiedPageIndices = (): ReadonlySet<number> => occupiedPageIndices;
 
   const tryExpandPage = (): boolean => {
     if (!input.policy.allowPageExpansion) return false;
@@ -1753,6 +1834,10 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       usedLines: 0,
       segments: [],
     });
+    if (!pageBoundsByPage.has(pageIndex)) {
+      pageBoundsByPage.set(pageIndex, pageBounds);
+    }
+    recordObstacleOnPage(pageIndex, slot);
     return true;
   };
 
