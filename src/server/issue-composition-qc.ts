@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { XMLParser } from 'fast-xml-parser';
 import {
   assertXmlSafeNoEntities,
   parseRawZipArchive,
   readRawZipEntryDecompressed,
+  STORY_METADATA_LOCAL_TAGS,
   ZipSecurityLimits,
 } from '../../packages/idml-core/src/index.ts';
 import { serverParsedArchiveCache } from './parsed-archive-cache.ts';
@@ -36,12 +38,93 @@ const LIMITS: ZipSecurityLimits = {
   maxEntries: 1500, maxCompressionRatio: 120,
 };
 const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', textNodeName: '#text', parseTagValue: false, trimValues: false });
+const orderedParser = new XMLParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  preserveOrder: true,
+  processEntities: false,
+  trimValues: false,
+  parseTagValue: false,
+  cdataPropName: '__cdata',
+  commentPropName: '__comment',
+  ignorePiTags: false,
+});
+type OrderedXmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
+const PARAGRAPH_BLOCK_SENTINEL = Symbol('PARAGRAPH_BLOCK');
 const list = <T>(value: T | T[] | undefined): T[] => value === undefined ? [] : Array.isArray(value) ? value : [value];
 const sha = (value: Buffer) => crypto.createHash('sha256').update(value).digest('hex');
 const attr = (node: any, name: string) => node?.[`@_${name}`] ?? node?.[`@_idPkg:${name}`];
+const getLocalName = (tagName: string): string => {
+  const colonIdx = tagName.indexOf(':');
+  return colonIdx >= 0 ? tagName.slice(colonIdx + 1) : tagName;
+};
+function getOrderedTagName(node: OrderedXmlNode): string | null {
+  for (const key of Object.keys(node)) {
+    if (key !== ':@' && key !== '#text' && key !== '__cdata' && key !== '__comment') {
+      return key;
+    }
+  }
+  return null;
+}
+function getOrderedChildren(node: OrderedXmlNode, tagName: string): OrderedXmlNode[] {
+  const value = node[tagName];
+  return Array.isArray(value) ? (value as OrderedXmlNode[]) : [];
+}
+function isOrderedTriviaNode(node: OrderedXmlNode): boolean {
+  if ('#text' in node && typeof node['#text'] === 'string' && node['#text'].trim() === '') return true;
+  if ('__comment' in node) return true;
+  const tagName = getOrderedTagName(node);
+  return tagName !== null && tagName.startsWith('?');
+}
+function extractStoryMetadataSkeleton(xmlText: string, storyId: string): Array<OrderedXmlNode | typeof PARAGRAPH_BLOCK_SENTINEL> {
+  const ast = orderedParser.parse(xmlText) as OrderedXmlNode[];
+  const rootElements = ast.filter((node) => !isOrderedTriviaNode(node));
+  if (rootElements.length !== 1) throw new Error(`QC_STORY_METADATA_CHANGED:${storyId}`);
+  const rootNode = rootElements[0]!;
+  const rootTag = getOrderedTagName(rootNode);
+  if (!rootTag) throw new Error(`QC_STORY_METADATA_CHANGED:${storyId}`);
+
+  let storyNode: OrderedXmlNode;
+  let storyTag: string;
+  if (rootTag === 'idPkg:Story') {
+    const pkgElements = getOrderedChildren(rootNode, rootTag).filter((child) => !isOrderedTriviaNode(child));
+    if (pkgElements.length !== 1) throw new Error(`QC_STORY_METADATA_CHANGED:${storyId}`);
+    storyNode = pkgElements[0]!;
+    const foundStoryTag = getOrderedTagName(storyNode);
+    if (foundStoryTag !== 'Story') throw new Error(`QC_STORY_METADATA_CHANGED:${storyId}`);
+    storyTag = foundStoryTag;
+  } else if (rootTag === 'Story') {
+    storyNode = rootNode;
+    storyTag = rootTag;
+  } else {
+    throw new Error(`QC_STORY_METADATA_CHANGED:${storyId}`);
+  }
+
+  const skeleton: Array<OrderedXmlNode | typeof PARAGRAPH_BLOCK_SENTINEL> = [];
+  for (const child of getOrderedChildren(storyNode, storyTag)) {
+    if (isOrderedTriviaNode(child)) continue;
+    const childTag = getOrderedTagName(child);
+    if (!childTag) throw new Error(`QC_STORY_METADATA_CHANGED:${storyId}`);
+    if (getLocalName(childTag) === 'ParagraphStyleRange') {
+      if (skeleton[skeleton.length - 1] !== PARAGRAPH_BLOCK_SENTINEL) {
+        skeleton.push(PARAGRAPH_BLOCK_SENTINEL);
+      }
+    } else {
+      skeleton.push(child);
+    }
+  }
+  return skeleton;
+}
 // Match the writer's supported Story/paragraph/run subset. Unaccounted child
 // elements or direct text must not disappear behind an otherwise matching ledger.
-function assertSupportedChildren(node: unknown, allowed: readonly string[], storyId: string, allowText = false, allowedAttributes?: readonly string[]): void {
+function assertSupportedChildren(
+  node: unknown,
+  allowed: readonly string[],
+  storyId: string,
+  allowText = false,
+  allowedAttributes?: readonly string[],
+  matchLocalNames = false
+): void {
   if (typeof node !== 'object' || node === null) return;
   for (const [key, value] of Object.entries(node)) {
     if (key.startsWith('@_')) {
@@ -50,7 +133,7 @@ function assertSupportedChildren(node: unknown, allowed: readonly string[], stor
       }
       continue;
     }
-    if (allowed.includes(key)) continue;
+    if (allowed.includes(key) || (matchLocalNames && allowed.includes(getLocalName(key)))) continue;
     if (key === '#text' && typeof value === 'string' && (allowText || value.trim() === '')) continue;
     throw new Error(`QC_UNSUPPORTED_STORY_STRUCTURE:${storyId}:${key}`);
   }
@@ -150,13 +233,39 @@ export async function validateIssueCompositionOutput(
     if (!outRaw) throw new Error(`QC_OUTPUT_STORY_MISSING:${expected.storyId}`);
     const outBuf = await readRawZipEntryDecompressed(outRaw, LIMITS, totalOutputDecompressed);
     totalOutputDecompressed += outBuf.byteLength;
-    const xmlText = outBuf.toString('utf8');
-    assertXmlSafeNoEntities(xmlText, path);
+    const outputXml = outBuf.toString('utf8');
+    assertXmlSafeNoEntities(outputXml, path);
 
-    const root = parser.parse(xmlText);
+    const srcMeta = sourceSnapshot.rawEntryMeta.get(path);
+    if (!srcMeta) throw new Error(`QC_TARGET_STORY_MISSING:${expected.storyId}`);
+    const srcBuf = await readRawZipEntryDecompressed(
+      {
+        path: srcMeta.path,
+        compressionMethod: srcMeta.compressionMethod,
+        generalPurposeBitFlag: 0,
+        crc32: srcMeta.crc32,
+        compressedSize: srcMeta.compressedSize,
+        uncompressedSize: srcMeta.uncompressedSize,
+        localHeaderOffset: srcMeta.localHeaderOffset,
+        dataOffset: srcMeta.dataOffset,
+        compressedData: sourceBytes.subarray(
+          srcMeta.dataOffset,
+          srcMeta.dataOffset + srcMeta.compressedSize
+        ),
+      },
+      LIMITS
+    );
+    const sourceXml = srcBuf.toString('utf8');
+
+    const root = parser.parse(outputXml);
     const story = root.Story ?? root['idPkg:Story']?.Story;
     if (attr(story, 'Self') !== expected.storyId) throw new Error(`QC_OUTPUT_STORY_ID_MISMATCH:${expected.storyId}`);
-    assertSupportedChildren(story, ['ParagraphStyleRange'], expected.storyId);
+    assertSupportedChildren(story, ['ParagraphStyleRange', ...STORY_METADATA_LOCAL_TAGS], expected.storyId, false, undefined, true);
+    const sourceMetadataSkeleton = extractStoryMetadataSkeleton(sourceXml, expected.storyId);
+    const outputMetadataSkeleton = extractStoryMetadataSkeleton(outputXml, expected.storyId);
+    if (!isDeepStrictEqual(sourceMetadataSkeleton, outputMetadataSkeleton)) {
+      throw new Error(`QC_STORY_METADATA_CHANGED:${expected.storyId}`);
+    }
     const ranges = list(story?.ParagraphStyleRange);
     if (ranges.length !== expected.paragraphs.length) throw new Error(`QC_PARAGRAPH_BOUNDARY_MISMATCH:${expected.storyId}`);
     const paragraphMarkCount = ranges.reduce((count: number, range: any) =>
