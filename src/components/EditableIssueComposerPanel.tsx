@@ -48,7 +48,7 @@ export interface EditableIssueComposerPanelProps {
 const selectClass =
   'rounded-md border border-[#D6CEBE] bg-white px-2.5 py-1.5 text-xs text-[#1C1917] focus:border-[#9A3412] focus:outline-none focus:ring-2 focus:ring-[#9A3412]/25 disabled:cursor-not-allowed disabled:opacity-60';
 
-export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProps> = (props) => {
+export const EditableIssueComposerPanel: React.NamedExoticComponent<EditableIssueComposerPanelProps> = React.memo((props) => {
   const {
     projectId,
     plan,
@@ -755,4 +755,5 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
       </div>
     </section>
   );
-};
+});
+EditableIssueComposerPanel.displayName = 'EditableIssueComposerPanel';

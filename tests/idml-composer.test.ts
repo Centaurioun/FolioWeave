@@ -211,6 +211,91 @@ test('prevalidates duplicate and unsafe batch targets', async () => {
   ] }), /Duplicate or unsafe/);
 });
 
+test('inspectIdmlBuffer preserves interleaved Content/Br order, direct ParagraphStyleRange Br, and decodes Turkish XML entities', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  const zip = await JSZip.loadAsync(source);
+  zip.file(
+    'Stories/Story_u201.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u201">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+        <Content>&#x130;stanbul &amp; &#x131;zmir</Content>
+        <Br/>
+        <Content>D&#xFC;nya &lt;2026&gt;</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <Br/>
+    </ParagraphStyleRange>
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde_Metin">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+        <Content>Son &quot;paragraf&quot; &apos;ok&apos;</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`,
+  );
+
+  const report = await inspectIdmlBuffer(await zip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'ordered-entities',
+    fileName: 'ordered-entities.idml',
+  });
+  const story = report.stories.find((item) => item.storyId === 'u201')!;
+  const expectedText = 'İstanbul & ızmir\nDünya <2026>\nSon "paragraf" \'ok\'';
+  assert.equal(story.editSafety, 'safe-editable');
+  assert.deepEqual(story.unsupportedConstructs, []);
+  assert.equal(story.sampleExcerpt, expectedText);
+  assert.equal(story.characterCount, expectedText.length);
+  assert.equal(story.wordCount, 8);
+  assert.equal(story.paragraphCount, 3);
+});
+
+test('composeIdmlStory does not double-escape pre-escaped style IDs from Resources/Styles.xml', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  const zip = await JSZip.loadAsync(source);
+  const stylesXml = await zip.file('Resources/Styles.xml')!.async('string');
+  zip.file(
+    'Resources/Styles.xml',
+    stylesXml.replace(
+      '</RootParagraphStyleGroup>',
+      '    <ParagraphStyle Self="ParagraphStyle/Q&amp;A" Name="Q&amp;A" PointSize="11"/>\n  </RootParagraphStyleGroup>',
+    ).replace(
+      '</RootCharacterStyleGroup>',
+      '    <CharacterStyle Self="CharacterStyle/R&amp;D" Name="R&amp;D"/>\n  </RootCharacterStyleGroup>',
+    ),
+  );
+  const modifiedSource = await zip.generateAsync({ type: 'nodebuffer' });
+
+  const inspected = await inspectIdmlBuffer(modifiedSource, {
+    fileId: 'qa-style-source',
+    fileName: 'qa-style-source.idml',
+  });
+  const qaStyle = inspected.styles.find((s) => s.styleId === 'ParagraphStyle/Q&amp;A');
+  const rdStyle = inspected.styles.find((s) => s.styleId === 'CharacterStyle/R&amp;D');
+  assert.ok(qaStyle, 'Resources/Styles.xml exposes pre-escaped ParagraphStyle/Q&amp;A');
+  assert.ok(rdStyle, 'Resources/Styles.xml exposes pre-escaped CharacterStyle/R&amp;D');
+
+  const composed = await composeIdmlStory({
+    source: modifiedSource,
+    storyId: 'u201',
+    paragraphs: [
+      {
+        text: 'Soru & Cevap',
+        paragraphStyleId: qaStyle.styleId,
+        characterStyleId: rdStyle.styleId,
+      },
+    ],
+  });
+
+  const outZip = await JSZip.loadAsync(composed.buffer);
+  const storyXml = await outZip.file('Stories/Story_u201.xml')!.async('string');
+  assert.ok(storyXml.includes('AppliedParagraphStyle="ParagraphStyle/Q&amp;A"'));
+  assert.ok(storyXml.includes('AppliedCharacterStyle="CharacterStyle/R&amp;D"'));
+  assert.equal(storyXml.includes('&amp;amp;'), false);
+});
+
 test('round-trips DOCX XML entities through parseDocxBuffer and composeIdmlStories without double-escaping', async () => {
   const docxBuffer = await buildSyntheticDocxBuffer('complex-article');
   const article = await parseDocxBuffer(docxBuffer, {
