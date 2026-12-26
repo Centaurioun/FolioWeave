@@ -231,12 +231,16 @@ function validateParamsValue(value: unknown, depth: number, seen: Set<object>): 
   seen.delete(value);
 }
 
+function escapeExtendScriptLineSeparators(serializedJson: string): string {
+  return serializedJson.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+}
+
 function validateAndSerializeParams(params: unknown): string {
   if (params === null || typeof params !== 'object' || Array.isArray(params)) {
     throw new RunnerSandboxError('RUNNER_INVALID_INPUT', 'Dispatch params must be a plain object.');
   }
   validateParamsValue(params, 0, new Set());
-  const serialized = `${JSON.stringify(params, null, 2)}\n`;
+  const serialized = `${escapeExtendScriptLineSeparators(JSON.stringify(params, null, 2))}\n`;
   if (Buffer.byteLength(serialized, 'utf8') > MAX_PARAMS_BYTES) {
     throw new RunnerSandboxError('RUNNER_INVALID_INPUT', `Dispatch params exceed ${MAX_PARAMS_BYTES} bytes.`);
   }
@@ -385,7 +389,7 @@ export async function writePrivateFileExclusive(filePath: string, content: strin
 }
 
 function escapeExtendScriptString(value: string): string {
-  return JSON.stringify(value);
+  return escapeExtendScriptLineSeparators(JSON.stringify(value));
 }
 
 export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerOptions): AppleEventScriptRunner {
