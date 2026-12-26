@@ -7,6 +7,7 @@ import {
 } from '../../contracts/src/index.ts';
 import {
   buildDocxContentLedger,
+  projectDocxLedgerParagraphs,
   type DocxContentLedger,
 } from '../../docx-core/src/index.ts';
 import { inspectIdmlBuffer } from '../../idml-core/src/index.ts';
@@ -18,7 +19,6 @@ import {
   DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
   solveOverflowLayout,
   type EditorialFlowBlock,
-  type EditorialFlowBlockRole,
   type OverflowLayoutResult,
   type TypographyLockSpec,
 } from '../../story-flow/src/index.ts';
@@ -1297,45 +1297,6 @@ export interface TurkishMultiPageSyntheticPair {
   expectedFontFamilies: readonly ['Georgia', 'Arial'];
 }
 
-function mapLedgerBlockToFlowBlock(
-  block: DocxContentLedger['blocks'][number]
-): EditorialFlowBlock {
-  const style = (block.styleName ?? '').toLowerCase();
-  let role: EditorialFlowBlockRole = 'body';
-  let headingLevel: number | null = null;
-
-  if (block.kind !== 'paragraph' || block.classification === 'unsupported') {
-    role = 'unsupported';
-  } else if (style === 'title' || style === 'baslik' || style === 'headline') {
-    role = 'headline';
-    headingLevel = 1;
-  } else if (style === 'subtitle' || style === 'altbaslik' || style === 'deck') {
-    role = 'subtitle';
-    headingLevel = 2;
-  } else if (style.includes('byline') || style.includes('author') || style.includes('yazar')) {
-    role = 'byline';
-  } else if (style.includes('lead') || style.includes('spot')) {
-    role = 'lead';
-  } else if (style.includes('quote') || style.includes('alinti') || style.includes('pullquote')) {
-    role = 'pullQuote';
-  } else {
-    const headingMatch = style.match(/heading\s*([1-6])/i) || style.match(/^h([1-6])$/i);
-    if (headingMatch) {
-      role = 'heading';
-      headingLevel = Number(headingMatch[1]);
-    }
-  }
-
-  return {
-    sourceBlockId: block.id,
-    orderIndex: block.sourceOrder,
-    role,
-    text: block.text,
-    styleName: block.styleName ?? null,
-    headingLevel,
-  };
-}
-
 function resolveTurkishMultipageParagraphStyle(block: { role: string }): {
   paragraphStyleId: string;
 } {
@@ -1399,7 +1360,7 @@ export async function buildTurkishMultiPageSyntheticPair(options?: {
   const pageWidthPt = Number((basePage.rawBounds.right - basePage.rawBounds.left).toFixed(4));
   const pageHeightPt = Number((basePage.rawBounds.bottom - basePage.rawBounds.top).toFixed(4));
 
-  const blocks = docxLedger.blocks.map(mapLedgerBlockToFlowBlock);
+  const blocks = projectDocxLedgerParagraphs(docxLedger.blocks).flowBlocks;
 
   const typography: TypographyLockSpec = {
     ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
