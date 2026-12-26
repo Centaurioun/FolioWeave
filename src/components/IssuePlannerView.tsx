@@ -12,7 +12,9 @@ import {
   Unlock,
 } from 'lucide-react';
 import {
+  ArticleSummary,
   IdmlInspectionReport,
+  IdmlInspectionReportSummary,
   IssuePlanArticleItem,
   IssueSectionConstraint,
   LayoutArchetype,
@@ -27,9 +29,9 @@ import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
 
 interface IssuePlannerViewProps {
   plan: VersionedIssuePlan | null;
-  articles: StructuredArticle[];
+  articles: Array<StructuredArticle | ArticleSummary>;
   archetypes: LayoutArchetype[];
-  idmlReports: Record<string, IdmlInspectionReport>;
+  idmlReports: Record<string, IdmlInspectionReport | IdmlInspectionReportSummary>;
   onSavePlan: (
     planId: string,
     payload: {
@@ -104,7 +106,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   }, [plan, isSaving, hasUnsavedPlanChanges]);
 
   const articleById = useMemo(() => {
-    const map = new Map<string, StructuredArticle>();
+    const map = new Map<string, StructuredArticle | ArticleSummary>();
     for (const a of articles) map.set(a.articleId, a);
     return map;
   }, [articles]);
@@ -257,7 +259,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     );
   };
 
-  const handleAddArticleToPlan = (article: StructuredArticle) => {
+  const handleAddArticleToPlan = (article: StructuredArticle | ArticleSummary) => {
     const defaultArch =
       archetypes.find((a) => a.contentRole === article.editorialType) ?? archetypes[0];
     const estimate = estimateHeuristicPageRange(article, defaultArch);
@@ -725,25 +727,28 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                           >
                             <option value="">— Bağlantı atanmadı —</option>
                             {idmlReportList.map((rep) =>
-                              rep.stories.map((st) => (
-                                <option
-                                  key={`${rep.fileId}::${st.storyId}`}
-                                  value={`${rep.fileId}::${st.storyId}`}
-                                >
-                                  {rep.fileName.slice(0, 16)} · Story {st.storyId}{' '}
-                                  {st.storyContext === 'master-spread-only'
-                                    ? '(KALIP SAYFA / Master - Reddedilir!)'
-                                    : !st.isActive
-                                    ? '(YETİM - Reddedilir!)'
-                                    : st.editSafety === 'unsupported-read-only'
-                                    ? '(SALT-OKUNUR - Reddedilir!)'
-                                    : '(Aktif · Güvenli)'}
-                                </option>
-                              ))
+                              'stories' in rep
+                                ? rep.stories.map((st) => (
+                                    <option
+                                      key={`${rep.fileId}::${st.storyId}`}
+                                      value={`${rep.fileId}::${st.storyId}`}
+                                    >
+                                      {rep.fileName.slice(0, 16)} · Story {st.storyId}{' '}
+                                      {st.storyContext === 'master-spread-only'
+                                        ? '(KALIP SAYFA / Master - Reddedilir!)'
+                                        : !st.isActive
+                                        ? '(YETİM - Reddedilir!)'
+                                        : st.editSafety === 'unsupported-read-only'
+                                        ? '(SALT-OKUNUR - Reddedilir!)'
+                                        : '(Aktif · Güvenli)'}
+                                    </option>
+                                  ))
+                                : null
                             )}
                           </select>
                           {item.targetIssueFileId && item.targetStoryId && (() => {
-                            const report = idmlReports[item.targetIssueFileId];
+                            const rawReport = idmlReports[item.targetIssueFileId];
+                            const report = rawReport && 'stories' in rawReport ? rawReport : undefined;
                             const story = report?.stories.find((candidate) => candidate.storyId === item.targetStoryId);
                             const confirmable = story?.isActive === true && story.storyContext === 'document-active' && story.editSafety === 'safe-editable';
                             const targetFrame = story?.referencedByFrameIds.map((frameId) => report?.textFrames.find((frame) => frame.frameId === frameId)).find((frame) => Boolean(frame && report?.spreads.some((spread) => spread.spreadId === frame.spreadId)));

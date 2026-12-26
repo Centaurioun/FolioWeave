@@ -9,11 +9,14 @@ import {
 } from 'lucide-react';
 import {
   AIArticleProposal,
+  ArticleSummary,
   StructuredArticle,
 } from '../../packages/contracts/src/index.ts';
 
 interface ManuscriptLibraryViewProps {
-  articles: StructuredArticle[];
+  articles: Array<StructuredArticle | ArticleSummary>;
+  selectedArticleDetail?: StructuredArticle | null;
+  isArticleLoading?: boolean;
   selectedArticleId: string | null;
   onSelectArticle: (articleId: string) => void;
   onUploadDocx: (file: File) => Promise<void>;
@@ -27,6 +30,8 @@ interface ManuscriptLibraryViewProps {
 
 export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
   articles,
+  selectedArticleDetail = null,
+  isArticleLoading = false,
   selectedArticleId,
   onSelectArticle,
   onUploadDocx,
@@ -45,9 +50,17 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
     [articles, selectedArticleId]
   );
 
+  const currentArticleWithSegments = useMemo<StructuredArticle | null>(() => {
+    if (!currentArticle) return null;
+    if (selectedArticleDetail && selectedArticleDetail.articleId === currentArticle.articleId) {
+      return selectedArticleDetail;
+    }
+    return 'segments' in currentArticle ? currentArticle : null;
+  }, [currentArticle, selectedArticleDetail]);
+
   const filteredSegments = useMemo(() => {
-    if (!currentArticle) return [];
-    return currentArticle.segments.filter((seg) => {
+    if (!currentArticleWithSegments) return [];
+    return currentArticleWithSegments.segments.filter((seg) => {
       if (roleFilter !== 'all' && seg.role !== roleFilter) return false;
       if (!blockSearch.trim()) return true;
       const q = blockSearch.toLowerCase();
@@ -57,7 +70,7 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
         (seg.styleName ?? '').toLowerCase().includes(q)
       );
     });
-  }, [currentArticle, blockSearch, roleFilter]);
+  }, [currentArticleWithSegments, blockSearch, roleFilter]);
 
   const currentProposal = currentArticle
     ? aiProposalsByArticleId[currentArticle.articleId]
@@ -313,7 +326,11 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
 
               {/* Ordered Segments List */}
               <div className="divide-y divide-[#E7E2D8] border border-[#E7E2D8] bg-white rounded-md">
-                {filteredSegments.map((seg) => (
+                {!currentArticleWithSegments && isArticleLoading ? (
+                  <p role="status" className="p-4 text-xs text-[#57534E]">
+                    Makale blokları sunucudan yükleniyor…
+                  </p>
+                ) : filteredSegments.map((seg) => (
                   <div key={seg.sourceBlockId} className="p-4 space-y-1.5 hover:bg-[#FBF9F5]">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums text-[#57534E]">
                       <div className="flex items-center gap-2">

@@ -13,8 +13,10 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import {
+  ArticleSummary,
   DesignProfile,
   IdmlInspectionReport,
+  IdmlInspectionReportSummary,
   StructuredArticle,
   UploadedFileRecord,
   VersionedIssuePlan,
@@ -23,8 +25,11 @@ import { HealthResponse } from '../lib/api.ts';
 import { recommendArchetypes } from '../../packages/issue-planner/src/index.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
 
-export function resolveFindingWorkspaceSelection(report: IdmlInspectionReport, targetId?: string): DesignerWorkspaceSelection | null {
-  if (!targetId) return null;
+export function resolveFindingWorkspaceSelection(
+  report: IdmlInspectionReport | IdmlInspectionReportSummary,
+  targetId?: string
+): DesignerWorkspaceSelection | null {
+  if (!targetId || !('textFrames' in report)) return null;
   const frame = report.textFrames.find((candidate) => candidate.frameId === targetId)
     ?? report.imageFrames.find((candidate) => candidate.frameId === targetId);
   if (frame) {
@@ -53,7 +58,7 @@ export function resolveFindingWorkspaceSelection(report: IdmlInspectionReport, t
 
 export const DesignDnaView: React.FC<{
   designProfile: DesignProfile;
-  articles?: StructuredArticle[];
+  articles?: Array<StructuredArticle | ArticleSummary>;
 }> = ({ designProfile, articles = [] }) => {
   const recommendations = articles.map((article) => ({
     article,
@@ -251,8 +256,8 @@ export const DesignDnaView: React.FC<{
 // ---------------------------------------------------------------------------
 
 export const QualityControlView: React.FC<{
-  idmlReports: Record<string, IdmlInspectionReport>;
-  articles: StructuredArticle[];
+  idmlReports: Record<string, IdmlInspectionReport | IdmlInspectionReportSummary>;
+  articles: Array<StructuredArticle | ArticleSummary>;
   plan: VersionedIssuePlan | null;
   onOpenFinding?: (selection: DesignerWorkspaceSelection) => void;
 }> = ({ idmlReports, articles, plan, onOpenFinding }) => {
@@ -409,7 +414,7 @@ type DurableInspectionResult = {
 export const ExportView: React.FC<{
   projectId: string;
   plan: VersionedIssuePlan | null;
-  idmlReports: Record<string, IdmlInspectionReport>;
+  idmlReports: Record<string, IdmlInspectionReport | IdmlInspectionReportSummary>;
   files: UploadedFileRecord[];
   onRunRenderJob: (adapterId: string, sourceFileId: string, idempotencyKey: string) => Promise<DurableInspectionResult>;
   onGenerateProductionOutput: (sourceFileId: string, idempotencyKey: string) => Promise<{
@@ -420,8 +425,9 @@ export const ExportView: React.FC<{
     warnings: string[];
   }>;
   onLoadJobHistory: (projectId: string) => Promise<NativeJobSummary[]>;
+  onDownloadIdmlReport?: (fileId: string) => Promise<IdmlInspectionReport | null>;
   isBusy: boolean;
-}> = ({ projectId, plan, idmlReports, files, onRunRenderJob, onGenerateProductionOutput, onLoadJobHistory, isBusy }) => {
+}> = ({ projectId, plan, idmlReports, files, onRunRenderJob, onGenerateProductionOutput, onLoadJobHistory, onDownloadIdmlReport, isBusy }) => {
   const [renderResult, setRenderResult] = useState<{
     projectId: string;
     result: DurableInspectionResult;
@@ -533,14 +539,21 @@ export const ExportView: React.FC<{
     }
   };
 
-  const handleDownloadReport = (rep: IdmlInspectionReport) => {
-    const blob = new Blob([JSON.stringify(rep, null, 2)], {
+  const handleDownloadReport = async (rep: IdmlInspectionReport | IdmlInspectionReportSummary) => {
+    const fullReport =
+      'spreads' in rep
+        ? rep
+        : onDownloadIdmlReport
+        ? await onDownloadIdmlReport(rep.fileId)
+        : rep;
+    if (!fullReport) return;
+    const blob = new Blob([JSON.stringify(fullReport, null, 2)], {
       type: 'application/json;charset=utf-8',
     });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `idml-inspection-${rep.fileName}-${rep.sha256.slice(0, 8)}.json`;
+    a.download = `idml-inspection-${fullReport.fileName}-${fullReport.sha256.slice(0, 8)}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };

@@ -3693,3 +3693,39 @@ export const APPROVAL_CONSUMPTION_SCHEMA_DESCRIPTOR = {
     'AC-CONSUME-12',
   ],
 } as const;
+
+// ---------------------------------------------------------------------------
+// WORKSPACE SUMMARY CONTRACTS (Additive — preserves schema 1.0.0 compatibility)
+// ---------------------------------------------------------------------------
+
+export const ArticleSummarySchema = StructuredArticleSchema.omit({
+  segments: true,
+}).extend({
+  segmentCount: z.number().int().nonnegative(),
+  segmentRoles: z.array(ContentSegmentRoleSchema),
+});
+
+export type ArticleSummary = z.infer<typeof ArticleSummarySchema>;
+
+export const IdmlInspectionReportSummarySchema = IdmlInspectionReportSchema.omit({
+  zipManifest: true,
+  spreads: true,
+  stories: true,
+  textFrames: true,
+  imageFrames: true,
+});
+
+export type IdmlInspectionReportSummary = z.infer<typeof IdmlInspectionReportSummarySchema>;
+
+export const WorkspaceSummarySchema = z.object({
+  project: ProjectRecordSchema,
+  files: z.array(UploadedFileRecordSchema),
+  idmlReports: z.record(z.string(), IdmlInspectionReportSummarySchema),
+  articles: z.array(ArticleSummarySchema),
+  issuePlans: z.array(VersionedIssuePlanSchema),
+  issueCompositions: z.array(IssueCompositionRecordSchema),
+  designProfile: DesignProfileSchema,
+});
+
+export type WorkspaceSummary = z.infer<typeof WorkspaceSummarySchema>;
+

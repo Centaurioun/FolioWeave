@@ -2,6 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
+import zlib from 'node:zlib';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, lstat, readFile } from 'node:fs/promises';
 import express from 'express';
@@ -793,13 +794,54 @@ export async function createAppServer(options: AppServerOptions = {}) {
     }
   });
 
-  // 4. GET /api/projects/:projectId
+  const sendJsonWithOptionalGzip = (req: express.Request, res: express.Response, payload: unknown) => {
+    const json = JSON.stringify(payload);
+    const acceptEncoding = String(req.headers['accept-encoding'] ?? '');
+    res.setHeader('Vary', 'Accept-Encoding');
+    if (/\bgzip\b/i.test(acceptEncoding)) {
+      const compressed = zlib.gzipSync(Buffer.from(json, 'utf8'));
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Content-Length', String(compressed.byteLength));
+      return res.status(200).send(compressed);
+    }
+    return res.type('application/json; charset=utf-8').status(200).send(json);
+  };
+
+  // 4. GET /api/projects/:projectId (full snapshot — preserved for backward compatibility)
   app.get('/api/projects/:projectId', (req, res) => {
     const snap = repository.getWorkspaceSnapshot(req.params.projectId);
     if (!snap) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
     }
     return res.json(snap);
+  });
+
+  // 4a. GET /api/projects/:projectId/summary (lightweight workspace summary with optional gzip)
+  app.get('/api/projects/:projectId/summary', (req, res) => {
+    const summary = repository.getWorkspaceSummary(req.params.projectId);
+    if (!summary) {
+      return res.status(404).json({ error: 'Proje bulunamadı.' });
+    }
+    return sendJsonWithOptionalGzip(req, res, summary);
+  });
+
+  // 4b. GET /api/projects/:projectId/articles/:articleId (on-demand full article detail)
+  app.get('/api/projects/:projectId/articles/:articleId', (req, res) => {
+    const article = repository.getProjectArticle(req.params.projectId, req.params.articleId);
+    if (!article) {
+      return res.status(404).json({ error: 'Makale bulunamadı.' });
+    }
+    return sendJsonWithOptionalGzip(req, res, article);
+  });
+
+  // 4c. GET /api/projects/:projectId/idml-reports/:fileId (on-demand full IDML inspection report)
+  app.get('/api/projects/:projectId/idml-reports/:fileId', (req, res) => {
+    const report = repository.getProjectIdmlReport(req.params.projectId, req.params.fileId);
+    if (!report) {
+      return res.status(404).json({ error: 'IDML inceleme raporu bulunamadı.' });
+    }
+    return sendJsonWithOptionalGzip(req, res, report);
   });
 
   // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.
@@ -2128,7 +2170,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     if (typeof projectId !== 'string' || !projectId.trim()) {
       return res.status(400).json({ error: 'PROJECT_ID_REQUIRED' });
     }
-    if (!repository.getWorkspaceSnapshot(projectId)) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+    if (!repository.getProjectMetadataSummary(projectId)) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
     const jobs = (await jobStore.list())
       .filter((job) => job.projectId === projectId)
       .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
@@ -2167,11 +2209,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
           !idempotencyKey.trim() || idempotencyKey.length > 256) {
         return res.status(400).json({ error: 'PROJECT_PLAN_SOURCE_AND_IDEMPOTENCY_KEY_REQUIRED', nativeMutationEnabled: false });
       }
-      const snapshot = repository.getWorkspaceSnapshot(projectId);
-      const plan = snapshot?.issuePlans.find((candidate) => candidate.planId === issuePlanId);
-      const sourceFile = snapshot?.files.find((candidate) => candidate.fileId === sourceFileId && candidate.kind === 'idml');
+      const project = repository.getProject(projectId);
+      const plan = repository.getProjectIssuePlan(projectId, issuePlanId);
+      const candidateSourceFile = repository.getProjectFile(projectId, sourceFileId);
+      const sourceFile = candidateSourceFile?.kind === 'idml' ? candidateSourceFile : undefined;
       const sourceBytes = repository.getFileBuffer(sourceFileId);
-      if (!snapshot || !plan || !sourceFile || !sourceBytes) {
+      if (!project || !plan || !sourceFile || !sourceBytes) {
         return res.status(404).json({ error: 'PROJECT_PLAN_OR_SOURCE_NOT_FOUND', nativeMutationEnabled: false });
       }
       let sourceArtifact = (await artifactStore.list()).find((item) =>
@@ -2286,10 +2329,10 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.post('/api/ai/consent', (req, res) => {
     const { projectId, articleId, disclosureVersion, confirmed } = req.body ?? {};
     if (confirmed !== true || disclosureVersion !== 'gemini-minimized-v1') return res.status(400).json({ error: 'AI_DISCLOSURE_CONFIRMATION_REQUIRED' });
-    const snap = repository.getWorkspaceSnapshot(String(projectId || ''));
-    const article = snap?.articles.find((candidate) => candidate.articleId === articleId);
-    if (!snap || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
-    const grant = aiConsentGrants.issue(snap.project.projectId, article.articleId, article.sourceSha256);
+    const normalizedProjectId = String(projectId || '');
+    const article = repository.getProjectArticle(normalizedProjectId, String(articleId || ''));
+    if (!article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
+    const grant = aiConsentGrants.issue(normalizedProjectId, article.articleId, article.sourceSha256);
     return res.status(201).json({ grant, expiresInMs: 120000 });
   });
   app.post('/api/ai/consent/revoke', (req, res) => {

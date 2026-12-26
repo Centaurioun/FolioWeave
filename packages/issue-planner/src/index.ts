@@ -1,5 +1,9 @@
 import {
+  ArticleSummary,
+  IdmlImageFrameRecord,
   IdmlInspectionReport,
+  IdmlStoryRecord,
+  IdmlTextFrameRecord,
   IssueSectionConstraint,
   IssuePlanArticleItem,
   LayoutArchetype,
@@ -15,47 +19,83 @@ export const UNASSIGNED_ARCHETYPE_ID = 'unassigned-archetype' as const;
 /** Build source-linked spread candidates without claiming a native or visual measurement. */
 export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutArchetype[] {
   if (report.status !== 'parsed' && report.status !== 'partially-parsed') return [];
-  return report.spreads
-    .filter((spread) => spread.spreadType === 'document-spread')
-    .map((spread, pageIndex) => {
-      const textFrames = report.textFrames.filter((frame) => frame.spreadId === spread.spreadId && frame.isVisible);
-      const imageFrames = report.imageFrames.filter((frame) => frame.spreadId === spread.spreadId && frame.isVisible);
-      const storyIds = new Set(textFrames.map((frame) => frame.parentStoryId).filter((id): id is string => Boolean(id)));
-      const stories = report.stories.filter((story) => storyIds.has(story.storyId) && story.isActive);
-      const expectedSlots = new Set<string>();
-      for (const story of stories) {
-        for (const styleName of story.appliedParagraphStyles) {
-          const normalized = normalizeSlot(styleName);
-          if (/headline|title|başlık/.test(normalized)) expectedSlots.add('headline');
-          else if (/subtitle|dek|spot|altbaşlık/.test(normalized)) expectedSlots.add('subtitle');
-          else if (/byline|author|yazar/.test(normalized)) expectedSlots.add('byline');
-          else if (/quote|alıntı/.test(normalized)) expectedSlots.add('pullQuote');
-          else if (/caption|altyazı/.test(normalized)) expectedSlots.add('caption');
-          else if (/heading|ara başlık/.test(normalized)) expectedSlots.add('heading');
-        }
+
+  const visibleTextFramesBySpread = new Map<string, IdmlTextFrameRecord[]>();
+  for (const frame of report.textFrames) {
+    if (!frame.isVisible) continue;
+    const list = visibleTextFramesBySpread.get(frame.spreadId);
+    if (list) list.push(frame);
+    else visibleTextFramesBySpread.set(frame.spreadId, [frame]);
+  }
+
+  const visibleImageFramesBySpread = new Map<string, IdmlImageFrameRecord[]>();
+  for (const frame of report.imageFrames) {
+    if (!frame.isVisible) continue;
+    const list = visibleImageFramesBySpread.get(frame.spreadId);
+    if (list) list.push(frame);
+    else visibleImageFramesBySpread.set(frame.spreadId, [frame]);
+  }
+
+  const activeStoriesById = new Map<string, IdmlStoryRecord>();
+  for (const story of report.stories) {
+    if (story.isActive) activeStoriesById.set(story.storyId, story);
+  }
+
+  const archetypes: LayoutArchetype[] = [];
+  let pageIndex = 0;
+  for (const spread of report.spreads) {
+    if (spread.spreadType !== 'document-spread') continue;
+    const textFrames = visibleTextFramesBySpread.get(spread.spreadId) ?? [];
+    const imageFrames = visibleImageFramesBySpread.get(spread.spreadId) ?? [];
+    const seenStoryIds = new Set<string>();
+    const expectedSlots = new Set<string>();
+    for (const frame of textFrames) {
+      const storyId = frame.parentStoryId;
+      if (!storyId || seenStoryIds.has(storyId)) continue;
+      seenStoryIds.add(storyId);
+      const story = activeStoriesById.get(storyId);
+      if (!story) continue;
+      for (const styleName of story.appliedParagraphStyles) {
+        const normalized = normalizeSlot(styleName);
+        if (/headline|title|başlık/.test(normalized)) expectedSlots.add('headline');
+        else if (/subtitle|dek|spot|altbaşlık/.test(normalized)) expectedSlots.add('subtitle');
+        else if (/byline|author|yazar/.test(normalized)) expectedSlots.add('byline');
+        else if (/quote|alıntı/.test(normalized)) expectedSlots.add('pullQuote');
+        else if (/caption|altyazı/.test(normalized)) expectedSlots.add('caption');
+        else if (/heading|ara başlık/.test(normalized)) expectedSlots.add('heading');
       }
-      if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
-      if (imageFrames.length > 0) expectedSlots.add('image');
-      if (expectedSlots.size === 0) expectedSlots.add('body');
-      const columns = textFrames.map((frame) => frame.columnCount).filter((count): count is number => Number.isInteger(count) && count !== undefined && count > 0);
-      const recommendedColumns = columns.length ? Math.max(1, Math.min(6, Math.round(columns.reduce((sum, count) => sum + count, 0) / columns.length))) : undefined;
-      const archetypeId = `idml-${report.sha256.slice(0, 10)}-${spread.spreadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-      return {
-        schemaVersion: SCHEMA_VERSION,
-        archetypeId,
-        label: `${report.fileName} · ${spread.spreadId} (${textFrames.length} metin ç.)`,
-        description: `${textFrames.length} görünür metin ve ${imageFrames.length} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
-        sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
-        contentRole: 'other' as const,
-        expectedSlots: [...expectedSlots].sort(),
-        hardConstraints: [],
-        softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],
-        ...(recommendedColumns ? { recommendedColumns } : {}),
-        adjustableGeometry: true,
-        confidence: null,
-        status: report.isSampleData ? 'sample-only' as const : 'inferred-candidate' as const,
-      };
+    }
+    if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
+    if (imageFrames.length > 0) expectedSlots.add('image');
+    if (expectedSlots.size === 0) expectedSlots.add('body');
+    let columnSum = 0;
+    let columnCount = 0;
+    for (const frame of textFrames) {
+      if (Number.isInteger(frame.columnCount) && frame.columnCount !== undefined && frame.columnCount > 0) {
+        columnSum += frame.columnCount;
+        columnCount += 1;
+      }
+    }
+    const recommendedColumns = columnCount > 0 ? Math.max(1, Math.min(6, Math.round(columnSum / columnCount))) : undefined;
+    const archetypeId = `idml-${report.sha256.slice(0, 10)}-${spread.spreadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    archetypes.push({
+      schemaVersion: SCHEMA_VERSION,
+      archetypeId,
+      label: `${report.fileName} · ${spread.spreadId} (${textFrames.length} metin ç.)`,
+      description: `${textFrames.length} görünür metin ve ${imageFrames.length} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
+      sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
+      contentRole: 'other' as const,
+      expectedSlots: [...expectedSlots].sort(),
+      hardConstraints: [],
+      softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],
+      ...(recommendedColumns ? { recommendedColumns } : {}),
+      adjustableGeometry: true,
+      confidence: null,
+      status: report.isSampleData ? 'sample-only' as const : 'inferred-candidate' as const,
     });
+    pageIndex += 1;
+  }
+  return archetypes;
 }
 
 export interface ArchetypeRecommendation {
@@ -93,13 +133,17 @@ function normalizeSlot(value: string): string {
  * Scores are deterministic relevance scores, not model confidence or measured fit.
  */
 export function recommendArchetypes(
-  article: StructuredArticle,
+  article: StructuredArticle | ArticleSummary,
   archetypes: readonly LayoutArchetype[],
   limit = 3
 ): ArchetypeRecommendation[] {
   if (!Number.isInteger(limit) || limit < 1) return [];
 
-  const presentRoles = new Set<string>(article.segments.map((segment) => segment.role));
+  const presentRoles = new Set<string>(
+    'segments' in article
+      ? article.segments.map((segment) => segment.role)
+      : article.segmentRoles
+  );
   if (article.images.length > 0 || article.lossAccounting.embeddedMediaCount > 0) {
     presentRoles.add('image');
   }
@@ -150,7 +194,7 @@ export interface IssuePlanValidationContext {
 }
 
 export function estimateHeuristicPageRange(
-  article: StructuredArticle,
+  article: StructuredArticle | ArticleSummary,
   archetype?: LayoutArchetype
 ): PageRangeEstimate {
   const words = article.lossAccounting.totalWordsExtracted;

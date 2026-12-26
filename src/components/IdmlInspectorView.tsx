@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   IdmlInspectionReport,
+  IdmlInspectionReportSummary,
   UploadedFileRecord,
 } from '../../packages/contracts/src/index.ts';
 import { buildIdmlSpreadPreview } from '../../packages/idml-core/src/structural-preview.ts';
@@ -18,6 +19,8 @@ import { buildIdmlSpreadPreview } from '../../packages/idml-core/src/structural-
 interface IdmlInspectorViewProps {
   files: UploadedFileRecord[];
   idmlReports: Record<string, IdmlInspectionReport>;
+  idmlReportSummaries?: Record<string, IdmlInspectionReportSummary>;
+  isReportLoading?: boolean;
   selectedFileId: string | null;
   onSelectFile: (fileId: string) => void;
   onUploadFile: (file: File) => Promise<void>;
@@ -28,6 +31,8 @@ interface IdmlInspectorViewProps {
 export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
   files,
   idmlReports,
+  idmlReportSummaries,
+  isReportLoading = false,
   selectedFileId,
   onSelectFile,
   onUploadFile,
@@ -157,7 +162,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
           ) : (
             archiveFiles.map((file) => {
               const isSelected = currentFile?.fileId === file.fileId;
-              const rep = idmlReports[file.fileId];
+              const rep = idmlReports[file.fileId] ?? idmlReportSummaries?.[file.fileId];
               return (
                 <button
                   key={file.fileId}
@@ -244,12 +249,18 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
               </p>
             </div>
           ) : !currentReport ? (
-            <div className="space-y-3">
-              <h2 className="text-lg font-semibold text-[#9A3412]">
-                Yapısal IDML Raporu Mevcut Değil ({currentFile.status})
-              </h2>
-              <p className="text-sm text-[#44403C]">{currentFile.statusMessage}</p>
-            </div>
+            isReportLoading && currentFile.kind === 'idml' ? (
+              <div role="status" className="py-12 text-center text-sm text-[#57534E]">
+                IDML yapısal inceleme raporu yükleniyor…
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <h2 className="text-lg font-semibold text-[#9A3412]">
+                  Yapısal IDML Raporu Mevcut Değil ({currentFile.status})
+                </h2>
+                <p className="text-sm text-[#44403C]">{currentFile.statusMessage}</p>
+              </div>
+            )
           ) : (
             <div className="space-y-6">
               {/* Report Top Header */}

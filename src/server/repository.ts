@@ -3,10 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { constants as fsConstants, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, lstatSync, fstatSync, fsyncSync, chmodSync, existsSync, unlinkSync } from 'node:fs';
 import {
+  ArticleSummary,
   DesignProfile,
   DesignProfileSchema,
   IdmlInspectionReport,
   IdmlInspectionReportSchema,
+  IdmlInspectionReportSummary,
   IssueCompositionRecord,
   IssueCompositionRecordSchema,
   IssueCompositionRecordV2Schema,
@@ -21,6 +23,7 @@ import {
   UploadedFileRecordSchema,
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
+  WorkspaceSummary,
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../../packages/docx-core/src/index.ts';
@@ -42,6 +45,23 @@ export interface ProjectWorkspaceSnapshot {
   issueCompositions: IssueCompositionRecord[];
   designProfile: DesignProfile;
   archetypes: LayoutArchetype[];
+}
+
+export function summarizeStructuredArticle(article: StructuredArticle): ArticleSummary {
+  const { segments, ...rest } = article;
+  const roles = new Set(segments.map((segment) => segment.role));
+  return {
+    ...rest,
+    segmentCount: segments.length,
+    segmentRoles: [...roles].sort(),
+  };
+}
+
+export function summarizeIdmlInspectionReport(
+  report: IdmlInspectionReport
+): IdmlInspectionReportSummary {
+  const { zipManifest: _zip, spreads: _spreads, stories: _stories, textFrames: _tf, imageFrames: _if, ...summary } = report;
+  return summary;
 }
 
 export function sanitizeFilename(rawName: string): string {
@@ -72,6 +92,7 @@ export class ProjectRepository {
   private issuePlans = new Map<string, VersionedIssuePlan>();
   private designProfiles = new Map<string, DesignProfile>();
   private issueCompositions = new Map<string, IssueCompositionRecord>();
+  private derivedArchetypesCache = new Map<string, { sha256: string; archetypes: LayoutArchetype[] }>();
   private committedWorkspace: PersistedWorkspace | null = null;
   private committedFileBuffers = new Map<string, Buffer>();
   private persistenceUncertain = false;
@@ -385,6 +406,16 @@ export class ProjectRepository {
     return record;
   }
 
+  private getDerivedArchetypes(report: IdmlInspectionReport): LayoutArchetype[] {
+    const cached = this.derivedArchetypesCache.get(report.fileId);
+    if (cached && cached.sha256 === report.sha256) {
+      return cached.archetypes;
+    }
+    const archetypes = deriveArchetypesFromIdml(report);
+    this.derivedArchetypesCache.set(report.fileId, { sha256: report.sha256, archetypes });
+    return archetypes;
+  }
+
   getWorkspaceSnapshot(projectId: string): ProjectWorkspaceSnapshot | null {
     const project = this.projects.get(projectId);
     if (!project) return null;
@@ -409,7 +440,7 @@ export class ProjectRepository {
       throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
     }
 
-    const derivedArchetypes = Object.values(idmlReports).flatMap((report) => deriveArchetypesFromIdml(report));
+    const derivedArchetypes = Object.values(idmlReports).flatMap((report) => this.getDerivedArchetypes(report));
     const workspaceDesignProfile: DesignProfile = {
       ...designProfile,
       archetypes: [...designProfile.archetypes, ...derivedArchetypes],
@@ -424,6 +455,106 @@ export class ProjectRepository {
       issueCompositions,
       designProfile: workspaceDesignProfile,
       archetypes: workspaceDesignProfile.archetypes,
+    };
+  }
+
+  getWorkspaceSummary(projectId: string): WorkspaceSummary | null {
+    const project = this.projects.get(projectId);
+    if (!project) return null;
+
+    const files: UploadedFileRecord[] = [];
+    const fileIds = new Set<string>();
+    const idmlReports: Record<string, IdmlInspectionReportSummary> = {};
+    const derivedArchetypes: LayoutArchetype[] = [];
+
+    for (const f of this.files.values()) {
+      if (f.projectId !== projectId) continue;
+      files.push(f);
+      fileIds.add(f.fileId);
+      const rep = this.idmlReports.get(f.fileId);
+      if (rep) {
+        idmlReports[f.fileId] = summarizeIdmlInspectionReport(rep);
+        derivedArchetypes.push(...this.getDerivedArchetypes(rep));
+      }
+    }
+
+    const articles: ArticleSummary[] = [];
+    for (const article of this.articles.values()) {
+      if (fileIds.has(article.sourceFileId)) {
+        articles.push(summarizeStructuredArticle(article));
+      }
+    }
+
+    const issuePlans: VersionedIssuePlan[] = [];
+    for (const plan of this.issuePlans.values()) {
+      if (plan.projectId === projectId) issuePlans.push(plan);
+    }
+
+    const issueCompositions = this.listIssueCompositions(projectId);
+    const designProfile = this.designProfiles.get(projectId);
+    if (!designProfile) {
+      throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
+    }
+
+    const workspaceDesignProfile: DesignProfile = {
+      ...designProfile,
+      archetypes: [...designProfile.archetypes, ...derivedArchetypes],
+    };
+
+    return {
+      project,
+      files,
+      idmlReports,
+      articles,
+      issuePlans,
+      issueCompositions,
+      designProfile: workspaceDesignProfile,
+    };
+  }
+
+  getProjectOverview(projectId: string): {
+    project: ProjectRecord;
+    files: UploadedFileRecord[];
+    issuePlans: VersionedIssuePlan[];
+    counts: { idmlReports: number; articles: number; compositions: number };
+  } | null {
+    const project = this.projects.get(projectId);
+    if (!project) return null;
+
+    const files: UploadedFileRecord[] = [];
+    const fileIds = new Set<string>();
+    let idmlReportCount = 0;
+    for (const f of this.files.values()) {
+      if (f.projectId !== projectId) continue;
+      files.push(f);
+      fileIds.add(f.fileId);
+      if (this.idmlReports.has(f.fileId)) idmlReportCount += 1;
+    }
+
+    let articleCount = 0;
+    for (const article of this.articles.values()) {
+      if (fileIds.has(article.sourceFileId)) articleCount += 1;
+    }
+
+    const issuePlans: VersionedIssuePlan[] = [];
+    for (const plan of this.issuePlans.values()) {
+      if (plan.projectId === projectId) issuePlans.push(plan);
+    }
+
+    let compositionCount = 0;
+    for (const record of this.issueCompositions.values()) {
+      if (record.projectId === projectId) compositionCount += 1;
+    }
+
+    return {
+      project,
+      files,
+      issuePlans,
+      counts: {
+        idmlReports: idmlReportCount,
+        articles: articleCount,
+        compositions: compositionCount,
+      },
     };
   }
 
@@ -647,6 +778,38 @@ export class ProjectRepository {
     );
   }
 
+  getProject(projectId: string): ProjectRecord | undefined {
+    return this.projects.get(projectId);
+  }
+
+  getProjectFile(projectId: string, fileId: string): UploadedFileRecord | undefined {
+    if (!this.projects.has(projectId)) return undefined;
+    const file = this.files.get(fileId);
+    return file?.projectId === projectId ? file : undefined;
+  }
+
+  getProjectIssuePlan(projectId: string, planId: string): VersionedIssuePlan | undefined {
+    if (!this.projects.has(projectId)) return undefined;
+    const plan = this.issuePlans.get(planId);
+    return plan?.projectId === projectId ? plan : undefined;
+  }
+
+  getProjectArticle(projectId: string, articleId: string): StructuredArticle | null {
+    if (!this.projects.has(projectId)) return null;
+    const article = this.articles.get(articleId);
+    if (!article) return null;
+    const sourceFile = this.files.get(article.sourceFileId);
+    if (!sourceFile || sourceFile.projectId !== projectId) return null;
+    return article;
+  }
+
+  getProjectIdmlReport(projectId: string, fileId: string): IdmlInspectionReport | null {
+    if (!this.projects.has(projectId)) return null;
+    const file = this.files.get(fileId);
+    if (!file || file.projectId !== projectId || file.kind !== 'idml') return null;
+    return this.idmlReports.get(fileId) ?? null;
+  }
+
   getFile(fileId: string): UploadedFileRecord | undefined {
     return this.files.get(fileId);
   }
@@ -834,6 +997,7 @@ export class ProjectRepository {
     this.issuePlans = new Map(state.issuePlans);
     this.designProfiles = new Map(state.designProfiles);
     this.issueCompositions = new Map(state.issueCompositions ?? []);
+    this.derivedArchetypesCache.clear();
   }
 }
 

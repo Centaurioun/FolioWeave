@@ -1,8 +1,10 @@
 import {
   AIArticleProposal,
+  ArticleSummary,
   DesignProfile,
   EditOperation,
   IdmlInspectionReport,
+  IdmlInspectionReportSummary,
   IssuePlanArticleItem,
   IssueSectionConstraint,
   IssueCompositionRecord,
@@ -15,7 +17,10 @@ import {
   StructuredArticle,
   UploadedFileRecord,
   VersionedIssuePlan,
+  WorkspaceSummary,
 } from '../../packages/contracts/src/index.ts';
+
+export type { ArticleSummary, IdmlInspectionReportSummary, WorkspaceSummary };
 
 export interface HealthResponse {
   status: string;
@@ -155,6 +160,34 @@ export const api = {
     return fetch(`/api/projects/${encodeURIComponent(projectId)}`).then((r) =>
       handleJson<WorkspaceSnapshot>(r)
     );
+  },
+
+  getProjectSummary(projectId: string, signal?: AbortSignal): Promise<WorkspaceSummary> {
+    return fetch(`/api/projects/${encodeURIComponent(projectId)}/summary`, {
+      signal,
+    }).then((r) => handleJson<WorkspaceSummary>(r));
+  },
+
+  getProjectArticle(
+    projectId: string,
+    articleId: string,
+    signal?: AbortSignal
+  ): Promise<StructuredArticle> {
+    return fetch(
+      `/api/projects/${encodeURIComponent(projectId)}/articles/${encodeURIComponent(articleId)}`,
+      { signal }
+    ).then((r) => handleJson<StructuredArticle>(r));
+  },
+
+  getProjectIdmlReport(
+    projectId: string,
+    fileId: string,
+    signal?: AbortSignal
+  ): Promise<IdmlInspectionReport> {
+    return fetch(
+      `/api/projects/${encodeURIComponent(projectId)}/idml-reports/${encodeURIComponent(fileId)}`,
+      { signal }
+    ).then((r) => handleJson<IdmlInspectionReport>(r));
   },
 
   analyzeStoryFlow(projectId: string, payload: StoryFlowRequestIdentity, signal?: AbortSignal): Promise<StoryFlowAnalysisResponse> {

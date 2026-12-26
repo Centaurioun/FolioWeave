@@ -1,12 +1,17 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type {
   AIArticleProposal,
+  ArticleSummary,
   EditOperation,
+  IdmlInspectionReport,
+  IdmlInspectionReportSummary,
   IssueCompositionRequest,
   IssuePlanArticleItem,
   ProjectRecord,
+  StructuredArticle,
   UploadedFileRecord,
   VersionedIssuePlan,
+  WorkspaceSummary,
 } from '../../packages/contracts/src/index.ts';
 import { api, type HealthResponse, type WorkspaceSnapshot } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
@@ -242,8 +247,101 @@ export function resolvePreferredProjectId(
   return projects[0]?.projectId ?? '';
 }
 
+export function makeDetailCacheKey(projectId: string, id: string, sha256: string): string {
+  return `${projectId}:${id}:${sha256}`;
+}
+
+export function resolveRequiredDetailTargets(input: {
+  activeNav: NavSectionId;
+  summary: WorkspaceSummary | null;
+  selectedFileId: string | null;
+  selectedIdmlFileId: string;
+  selectedArticleId: string | null;
+  designerSelection: DesignerWorkspaceSelection | null;
+}): { articleIds: string[]; idmlFileIds: string[] } {
+  const { activeNav, summary, selectedFileId, selectedIdmlFileId, selectedArticleId, designerSelection } = input;
+  if (!summary) return { articleIds: [], idmlFileIds: [] };
+
+  const idmlReportIds = Object.keys(summary.idmlReports);
+  const articleIdSet = new Set(summary.articles.map((article) => article.articleId));
+  const idmlSet = new Set(idmlReportIds);
+  const activePlan = summary.issuePlans[0] ?? null;
+
+  const uniqueValid = (candidates: Array<string | null | undefined>, allowed: ReadonlySet<string>): string[] => {
+    const result: string[] = [];
+    const seen = new Set<string>();
+    for (const id of candidates) {
+      if (!id || seen.has(id) || !allowed.has(id)) continue;
+      seen.add(id);
+      result.push(id);
+    }
+    return result;
+  };
+
+  switch (activeNav) {
+    case 'dergi-arsivi': {
+      const targetIdmlId =
+        (selectedFileId && idmlSet.has(selectedFileId) ? selectedFileId : null) ??
+        (selectedIdmlFileId && idmlSet.has(selectedIdmlFileId) ? selectedIdmlFileId : null) ??
+        idmlReportIds[0] ??
+        null;
+      return {
+        articleIds: [],
+        idmlFileIds: targetIdmlId ? [targetIdmlId] : [],
+      };
+    }
+    case 'icerik-kutuphanesi': {
+      const targetArticleId =
+        (selectedArticleId && articleIdSet.has(selectedArticleId) ? selectedArticleId : null) ??
+        summary.articles[0]?.articleId ??
+        null;
+      return {
+        articleIds: targetArticleId ? [targetArticleId] : [],
+        idmlFileIds: [],
+      };
+    }
+    case 'sayi-planlayici': {
+      const planIdmlIds = (activePlan?.articles ?? []).map((item) => item.targetIssueFileId);
+      return {
+        articleIds: [],
+        idmlFileIds: uniqueValid([...planIdmlIds, selectedIdmlFileId], idmlSet),
+      };
+    }
+    case 'mizanpaj-calisma-alani': {
+      const targetIdmlId =
+        (designerSelection?.fileId && idmlSet.has(designerSelection.fileId) ? designerSelection.fileId : null) ??
+        (selectedIdmlFileId && idmlSet.has(selectedIdmlFileId) ? selectedIdmlFileId : null) ??
+        idmlReportIds[0] ??
+        null;
+      const planArticleIds = (activePlan?.articles ?? []).map((item) => item.articleId);
+      return {
+        articleIds: uniqueValid([designerSelection?.articleId, selectedArticleId, ...planArticleIds], articleIdSet),
+        idmlFileIds: targetIdmlId ? [targetIdmlId] : [],
+      };
+    }
+    case 'kalite-kontrol': {
+      const reportsWithFindings = idmlReportIds.filter(
+        (fileId) => (summary.idmlReports[fileId]?.findings.length ?? 0) > 0
+      );
+      return {
+        articleIds: [],
+        idmlFileIds: reportsWithFindings,
+      };
+    }
+    default:
+      return { articleIds: [], idmlFileIds: [] };
+  }
+}
+
 export function resolveSafeDesignerSelection(
-  snapshot: WorkspaceSnapshot | null,
+  snapshot:
+    | WorkspaceSnapshot
+    | {
+        files: readonly UploadedFileRecord[];
+        idmlReports: Record<string, IdmlInspectionReport>;
+        articles: ReadonlyArray<Pick<StructuredArticle, 'articleId'>>;
+      }
+    | null,
   target: DesignerWorkspaceSelection
 ): DesignerWorkspaceSelection | null {
   if (!snapshot) return null;
@@ -298,7 +396,7 @@ export function resolveSafeDesignerSelection(
 }
 
 export function buildProductionSteps(
-  snapshot: WorkspaceSnapshot,
+  snapshot: Pick<WorkspaceSummary, 'files' | 'idmlReports' | 'articles'> | WorkspaceSnapshot,
   activeIssuePlan: VersionedIssuePlan | null
 ): ProductionStepItem[] {
   return [
@@ -488,8 +586,14 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(readStoredProjectId);
-  const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
-  const activeSnapshot = snapshot?.project.projectId === selectedProjectId ? snapshot : null;
+  const [summary, setSummary] = useState<WorkspaceSummary | null>(null);
+  const activeSummary = summary?.project.projectId === selectedProjectId ? summary : null;
+  const [articleDetailCache, setArticleDetailCache] = useState<Record<string, StructuredArticle>>({});
+  const [idmlReportDetailCache, setIdmlReportDetailCache] = useState<Record<string, IdmlInspectionReport>>({});
+  const idmlReportDetailCacheRef = useRef<Record<string, IdmlInspectionReport>>(idmlReportDetailCache);
+  idmlReportDetailCacheRef.current = idmlReportDetailCache;
+  const [isArticleDetailLoading, setIsArticleDetailLoading] = useState<boolean>(false);
+  const [isIdmlDetailLoading, setIsIdmlDetailLoading] = useState<boolean>(false);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [selectedIdmlFileId, setSelectedIdmlFileId] = useState<string>('');
   const [selectedPdfFileId, setSelectedPdfFileId] = useState<string>('');
@@ -505,6 +609,66 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     sessionControllerRef.current = createWorkspaceSessionController(selectedProjectId, setIsBusy);
   }
   const sessionController = sessionControllerRef.current;
+
+  const loadedIdmlReports = useMemo(() => {
+    if (!activeSummary) return {} as Record<string, IdmlInspectionReport>;
+    const result: Record<string, IdmlInspectionReport> = {};
+    for (const [fileId, reportSummary] of Object.entries(activeSummary.idmlReports)) {
+      const key = makeDetailCacheKey(activeSummary.project.projectId, fileId, reportSummary.sha256);
+      const cached = idmlReportDetailCache[key];
+      if (cached) result[fileId] = cached;
+    }
+    return result;
+  }, [activeSummary, idmlReportDetailCache]);
+
+  const loadedArticles = useMemo(() => {
+    if (!activeSummary) return [] as StructuredArticle[];
+    const result: StructuredArticle[] = [];
+    for (const articleSummary of activeSummary.articles) {
+      const key = makeDetailCacheKey(
+        activeSummary.project.projectId,
+        articleSummary.articleId,
+        articleSummary.sourceSha256
+      );
+      const cached = articleDetailCache[key];
+      if (cached) result.push(cached);
+    }
+    return result;
+  }, [activeSummary, articleDetailCache]);
+
+  const hydratedIdmlReports = useMemo(() => {
+    if (!activeSummary) return {} as Record<string, IdmlInspectionReport | IdmlInspectionReportSummary>;
+    return {
+      ...activeSummary.idmlReports,
+      ...loadedIdmlReports,
+    };
+  }, [activeSummary, loadedIdmlReports]);
+
+  const hydratedArticles = useMemo(() => {
+    if (!activeSummary) return [] as Array<StructuredArticle | ArticleSummary>;
+    return activeSummary.articles.map((articleSummary) => {
+      const key = makeDetailCacheKey(
+        activeSummary.project.projectId,
+        articleSummary.articleId,
+        articleSummary.sourceSha256
+      );
+      return articleDetailCache[key] ?? articleSummary;
+    });
+  }, [activeSummary, articleDetailCache]);
+
+  const selectedArticleDetail = useMemo(() => {
+    if (!activeSummary) return null;
+    const targetId = selectedArticleId ?? activeSummary.articles[0]?.articleId ?? null;
+    if (!targetId) return null;
+    const articleSummary = activeSummary.articles.find((article) => article.articleId === targetId);
+    if (!articleSummary) return null;
+    const key = makeDetailCacheKey(
+      activeSummary.project.projectId,
+      articleSummary.articleId,
+      articleSummary.sourceSha256
+    );
+    return articleDetailCache[key] ?? null;
+  }, [activeSummary, articleDetailCache, selectedArticleId]);
 
   // New project form state
   const [showNewProjectForm, setShowNewProjectForm] = useState(false);
@@ -541,7 +705,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
 
   const selectArchiveFile = useCallback(
     (fileId: string) => {
-      const files = activeSnapshot?.files ?? [];
+      const files = activeSummary?.files ?? [];
       const target = files.find((file) => file.fileId === fileId);
       setSelectedFileId(fileId);
       if (target?.kind === 'idml') {
@@ -550,7 +714,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         setSelectedPdfFileId(target.fileId);
       }
     },
-    [activeSnapshot]
+    [activeSummary]
   );
 
   const selectIdmlFile = useCallback((fileId: string) => {
@@ -635,7 +799,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
           if (!refresh.isCurrent()) return false;
           setHealth(healthData);
           setProjects(projList.projects);
-          setSnapshot(null);
+          setSummary(null);
           resetProjectSelectionState();
           let preferred: string | null = null;
           try {
@@ -670,43 +834,72 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         setHealth(healthData);
         setProjects(projList.projects);
         if (!projList.projects.some((project) => project.projectId === projectId)) {
-          setSnapshot(null);
+          setSummary(null);
           resetProjectSelectionState();
           activateProjectSession(projList.projects[0]?.projectId ?? '');
           return false;
         }
-        const snap = await apiClient.getProjectSnapshot(projectId);
+        const nextSummary = await apiClient.getProjectSummary(projectId);
         if (!refresh.isCurrent()) return false;
-        setSnapshot(snap);
+        setSummary(nextSummary);
         setSelectedFileId((current) =>
-          reconcileWorkspaceFileSelection(snap.files, {
+          reconcileWorkspaceFileSelection(nextSummary.files, {
             selectedFileId: current,
             selectedIdmlFileId: '',
             selectedPdfFileId: '',
           }).selectedFileId
         );
         setSelectedIdmlFileId((current) =>
-          reconcileWorkspaceFileSelection(snap.files, {
+          reconcileWorkspaceFileSelection(nextSummary.files, {
             selectedFileId: null,
             selectedIdmlFileId: current,
             selectedPdfFileId: '',
           }).selectedIdmlFileId
         );
         setSelectedPdfFileId((current) =>
-          reconcileWorkspaceFileSelection(snap.files, {
+          reconcileWorkspaceFileSelection(nextSummary.files, {
             selectedFileId: null,
             selectedIdmlFileId: '',
             selectedPdfFileId: current,
           }).selectedPdfFileId
         );
         setSelectedArticleId((current) =>
-          current && snap.articles.some((article) => article.articleId === current)
+          current && nextSummary.articles.some((article) => article.articleId === current)
             ? current
-            : (snap.articles[0]?.articleId ?? null)
+            : (nextSummary.articles[0]?.articleId ?? null)
         );
-        setDesignerSelection((current) =>
-          current ? resolveSafeDesignerSelection(snap, current) : null
-        );
+        setDesignerSelection((current) => {
+          if (!current) return null;
+          const fileExists = nextSummary.files.some(
+            (file) => file.fileId === current.fileId && file.kind === 'idml'
+          );
+          if (!fileExists) return null;
+          const reportSummary = nextSummary.idmlReports[current.fileId];
+          if (!reportSummary) return null;
+          const cachedReport =
+            idmlReportDetailCacheRef.current[
+              makeDetailCacheKey(nextSummary.project.projectId, current.fileId, reportSummary.sha256)
+            ];
+          if (cachedReport) {
+            return resolveSafeDesignerSelection(
+              {
+                files: nextSummary.files,
+                idmlReports: { [current.fileId]: cachedReport },
+                articles: nextSummary.articles,
+              },
+              current
+            );
+          }
+          const articleValid =
+            !current.articleId ||
+            nextSummary.articles.some((article) => article.articleId === current.articleId);
+          return articleValid
+            ? current
+            : {
+                ...current,
+                articleId: undefined,
+              };
+        });
         return true;
       } catch (err) {
         if (!refresh.isCurrent()) return false;
@@ -726,6 +919,144 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     void refreshWorkspace(selectedProjectId);
   }, [refreshWorkspace, selectedProjectId]);
 
+  // Lazy-load full article and IDML inspection details on demand with (projectId, id, sha256) cache reuse
+  useEffect(() => {
+    if (!activeSummary) {
+      setIsArticleDetailLoading(false);
+      setIsIdmlDetailLoading(false);
+      return;
+    }
+
+    const projectId = activeSummary.project.projectId;
+    const session = sessionController.getCurrentSession();
+    const targets = resolveRequiredDetailTargets({
+      activeNav,
+      summary: activeSummary,
+      selectedFileId,
+      selectedIdmlFileId,
+      selectedArticleId,
+      designerSelection,
+    });
+
+    const missingArticles = targets.articleIds
+      .map((articleId) => activeSummary.articles.find((article) => article.articleId === articleId))
+      .filter((article): article is ArticleSummary => {
+        if (!article) return false;
+        const key = makeDetailCacheKey(projectId, article.articleId, article.sourceSha256);
+        return !articleDetailCache[key];
+      });
+
+    const missingIdmlReports = targets.idmlFileIds
+      .map((fileId) => activeSummary.idmlReports[fileId])
+      .filter((report): report is IdmlInspectionReportSummary => {
+        if (!report) return false;
+        const key = makeDetailCacheKey(projectId, report.fileId, report.sha256);
+        return !idmlReportDetailCache[key];
+      });
+
+    if (missingArticles.length === 0 && missingIdmlReports.length === 0) {
+      setIsArticleDetailLoading(false);
+      setIsIdmlDetailLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+
+    const isAbortError = (err: unknown): boolean =>
+      cancelled ||
+      controller.signal.aborted ||
+      (err instanceof Error && err.name === 'AbortError');
+
+    if (missingArticles.length > 0) {
+      setIsArticleDetailLoading(true);
+      void Promise.all(
+        missingArticles.map(async (articleSummary) => {
+          const full = await apiClient.getProjectArticle(
+            projectId,
+            articleSummary.articleId,
+            controller.signal
+          );
+          return {
+            key: makeDetailCacheKey(projectId, full.articleId, full.sourceSha256),
+            article: full,
+          };
+        })
+      )
+        .then((fetched) => {
+          if (cancelled || controller.signal.aborted || !sessionController.isSessionCurrent(session)) return;
+          setArticleDetailCache((prev) => {
+            const next = { ...prev };
+            for (const entry of fetched) next[entry.key] = entry.article;
+            return next;
+          });
+        })
+        .catch((err) => {
+          if (isAbortError(err) || !sessionController.isSessionCurrent(session)) return;
+          setStatusBanner({ type: 'error', text: (err as Error).message });
+        })
+        .finally(() => {
+          if (!cancelled && sessionController.isSessionCurrent(session)) {
+            setIsArticleDetailLoading(false);
+          }
+        });
+    } else {
+      setIsArticleDetailLoading(false);
+    }
+
+    if (missingIdmlReports.length > 0) {
+      setIsIdmlDetailLoading(true);
+      void Promise.all(
+        missingIdmlReports.map(async (reportSummary) => {
+          const full = await apiClient.getProjectIdmlReport(
+            projectId,
+            reportSummary.fileId,
+            controller.signal
+          );
+          return {
+            key: makeDetailCacheKey(projectId, full.fileId, full.sha256),
+            report: full,
+          };
+        })
+      )
+        .then((fetched) => {
+          if (cancelled || controller.signal.aborted || !sessionController.isSessionCurrent(session)) return;
+          setIdmlReportDetailCache((prev) => {
+            const next = { ...prev };
+            for (const entry of fetched) next[entry.key] = entry.report;
+            return next;
+          });
+        })
+        .catch((err) => {
+          if (isAbortError(err) || !sessionController.isSessionCurrent(session)) return;
+          setStatusBanner({ type: 'error', text: (err as Error).message });
+        })
+        .finally(() => {
+          if (!cancelled && sessionController.isSessionCurrent(session)) {
+            setIsIdmlDetailLoading(false);
+          }
+        });
+    } else {
+      setIsIdmlDetailLoading(false);
+    }
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [
+    activeNav,
+    activeSummary,
+    apiClient,
+    articleDetailCache,
+    designerSelection,
+    idmlReportDetailCache,
+    selectedArticleId,
+    selectedFileId,
+    selectedIdmlFileId,
+    sessionController,
+  ]);
+
   useEffect(() => {
     if (!selectedProjectId) return;
     try {
@@ -738,10 +1069,33 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const applyIngestedFileResult = useCallback(
     async (
       op: WorkspaceOperationHandle,
-      res: { file: UploadedFileRecord; article?: { articleId: string } },
+      res: {
+        file: UploadedFileRecord;
+        article?: StructuredArticle;
+        idmlReport?: IdmlInspectionReport;
+      },
       banner: StatusBannerState
     ) => {
       if (!op.isCurrent()) return;
+      if (res.article) {
+        const key = makeDetailCacheKey(
+          op.session.projectId,
+          res.article.articleId,
+          res.article.sourceSha256
+        );
+        const article = res.article;
+        setArticleDetailCache((prev) => ({ ...prev, [key]: article }));
+      }
+      if (res.idmlReport) {
+        const key = makeDetailCacheKey(
+          op.session.projectId,
+          res.idmlReport.fileId,
+          res.idmlReport.sha256
+        );
+        const report = res.idmlReport;
+        idmlReportDetailCacheRef.current = { ...idmlReportDetailCacheRef.current, [key]: report };
+        setIdmlReportDetailCache((prev) => ({ ...prev, [key]: report }));
+      }
       const refreshed = await refreshWorkspace(op.session.projectId, op.session);
       if (!op.isCurrent() || !refreshed) return;
       setSelectedFileId(res.file.fileId);
@@ -844,7 +1198,26 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     }
   };
 
-  const activeIssuePlan = activeSnapshot?.issuePlans[0] ?? null;
+  const activeIssuePlan = activeSummary?.issuePlans[0] ?? null;
+
+  const ensureIdmlReportDetail = useCallback(
+    async (fileId: string): Promise<IdmlInspectionReport | null> => {
+      if (!activeSummary) return null;
+      const projectId = activeSummary.project.projectId;
+      const reportSummary = activeSummary.idmlReports[fileId];
+      if (!reportSummary) return null;
+      const key = makeDetailCacheKey(projectId, fileId, reportSummary.sha256);
+      const cached = idmlReportDetailCache[key];
+      if (cached) return cached;
+      const full = await apiClient.getProjectIdmlReport(projectId, fileId);
+      setIdmlReportDetailCache((prev) => ({
+        ...prev,
+        [makeDetailCacheKey(projectId, full.fileId, full.sha256)]: full,
+      }));
+      return full;
+    },
+    [activeSummary, apiClient, idmlReportDetailCache]
+  );
 
   const handleSaveIssuePlan = async (
     planId: string,
@@ -875,11 +1248,11 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     const op = sessionController.beginOperation({ trackBusy: false });
     try {
       const targetProjectId = op.session.projectId;
-      if (!activeSnapshot || activeSnapshot.project.isSampleData) {
+      if (!activeSummary || activeSummary.project.isSampleData) {
         throw new Error('Gerçek bir yayın projesi seçilmelidir; örnek proje salt okunurdur.');
       }
       const plan = activeIssuePlan;
-      const layout = activeSnapshot.files.find(
+      const layout = activeSummary.files.find(
         (file) => file.fileId === input.idmlSourceFileId && file.kind === 'idml'
       );
       if (
@@ -894,8 +1267,8 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         throw new Error('Proje, kaynak IDML veya sayı planı onaylanan tekliften sonra değişti.');
       }
       for (const item of input.articles) {
-        const article = activeSnapshot.articles.find((candidate) => candidate.articleId === item.articleId);
-        const docx = activeSnapshot.files.find(
+        const article = activeSummary.articles.find((candidate) => candidate.articleId === item.articleId);
+        const docx = activeSummary.files.find(
           (file) => file.fileId === item.docxFileId && file.kind === 'docx'
         );
         if (
@@ -933,7 +1306,16 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       });
       return;
     }
-    const resolved = resolveSafeDesignerSelection(activeSnapshot, target);
+    const resolved = resolveSafeDesignerSelection(
+      activeSummary
+        ? {
+            files: activeSummary.files,
+            idmlReports: loadedIdmlReports,
+            articles: activeSummary.articles,
+          }
+        : null,
+      target
+    );
     if (!resolved) return;
 
     setDesignerSelection(resolved);
@@ -1015,7 +1397,16 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     health,
     projects,
     selectedProjectId,
-    snapshot: activeSnapshot,
+    snapshot: activeSummary,
+    summary: activeSummary,
+    loadedIdmlReports,
+    hydratedIdmlReports,
+    loadedArticles,
+    hydratedArticles,
+    selectedArticleDetail,
+    isArticleDetailLoading,
+    isIdmlDetailLoading,
+    ensureIdmlReportDetail,
     selectedFileId,
     setSelectedFileId,
     selectArchiveFile,

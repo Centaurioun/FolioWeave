@@ -52,6 +52,14 @@ export default function App() {
     projects,
     selectedProjectId,
     snapshot,
+    loadedIdmlReports,
+    hydratedIdmlReports,
+    loadedArticles,
+    hydratedArticles,
+    selectedArticleDetail,
+    isArticleDetailLoading,
+    isIdmlDetailLoading,
+    ensureIdmlReportDetail,
     selectedFileId,
     selectArchiveFile,
     selectedIdmlFileId,
@@ -547,7 +555,9 @@ export default function App() {
           {activeNav === 'dergi-arsivi' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><IdmlInspectorView
               files={snapshot.files}
-              idmlReports={snapshot.idmlReports}
+              idmlReports={loadedIdmlReports}
+              idmlReportSummaries={snapshot.idmlReports}
+              isReportLoading={isIdmlDetailLoading}
               selectedFileId={selectedFileId}
               onSelectFile={selectArchiveFile}
               onUploadFile={handleUploadFile}
@@ -564,7 +574,9 @@ export default function App() {
           {/* VIEW 04: İÇERİK KÜTÜPHANESİ (DOCX) */}
           {activeNav === 'icerik-kutuphanesi' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><ManuscriptLibraryView
-              articles={snapshot.articles}
+              articles={hydratedArticles}
+              selectedArticleDetail={selectedArticleDetail}
+              isArticleLoading={isArticleDetailLoading}
               selectedArticleId={selectedArticleId}
               onSelectArticle={setSelectedArticleId}
               onUploadDocx={handleUploadFile}
@@ -582,8 +594,8 @@ export default function App() {
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><IssuePlannerView
               plan={activeIssuePlan}
               articles={snapshot.articles}
-              archetypes={snapshot.archetypes}
-              idmlReports={snapshot.idmlReports}
+              archetypes={snapshot.designProfile.archetypes}
+              idmlReports={hydratedIdmlReports}
               onSavePlan={handleSaveIssuePlan}
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}
               onOpenLayoutSelection={openDesignerSelection}
@@ -596,8 +608,8 @@ export default function App() {
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><LayoutWorkspaceView
               projectId={selectedProjectId}
               files={snapshot?.files ?? []}
-              idmlReports={snapshot?.idmlReports ?? {}}
-              articles={snapshot?.articles ?? []}
+              idmlReports={loadedIdmlReports}
+              articles={loadedArticles}
               selectedIdmlFileId={selectedIdmlFileId}
               onSelectIdmlFile={setSelectedIdmlFileId}
               selectedPdfFileId={selectedPdfFileId}
@@ -605,7 +617,7 @@ export default function App() {
               onValidateOperation={handleValidateOperation}
               onRequestAISuggestion={handleRequestAISuggestion}
               aiAvailable={Boolean(health?.aiProvider.available)}
-              isBusy={isBusy}
+              isBusy={isBusy || isIdmlDetailLoading || isArticleDetailLoading}
               plan={activeIssuePlan ?? undefined}
               issueCompositions={snapshot?.issueCompositions}
               onComposeIssue={handleComposeIssue}
@@ -617,7 +629,7 @@ export default function App() {
           {/* VIEW 07: KALİTE KONTROL */}
           {activeNav === 'kalite-kontrol' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><QualityControlView
-              idmlReports={snapshot.idmlReports}
+              idmlReports={hydratedIdmlReports}
               articles={snapshot.articles}
               plan={activeIssuePlan}
               onOpenFinding={openDesignerSelection}
@@ -629,11 +641,12 @@ export default function App() {
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><ExportView
               projectId={selectedProjectId}
               plan={activeIssuePlan}
-              idmlReports={snapshot.idmlReports}
+              idmlReports={hydratedIdmlReports}
               files={snapshot.files}
               onRunRenderJob={runRenderJob}
               onGenerateProductionOutput={generateProductionOutput}
               onLoadJobHistory={loadJobHistory}
+              onDownloadIdmlReport={ensureIdmlReportDetail}
               isBusy={isBusy}
             /></Suspense>
           )}
