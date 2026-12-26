@@ -28,6 +28,8 @@ import {
   IssueCompositionRecord,
   IssueCompositionRecordSchema,
   IssueCompositionRecordV2Schema,
+  IssuePlanTransitionAuditRecord,
+  IssuePlanTransitionAuditRecordSchema,
   LegacyIssueCompositionRecordSchema,
   LayoutArchetype,
   NativeArtifactMetadata,
@@ -97,6 +99,7 @@ interface LegacyPersistedWorkspace {
   issuePlans: Array<[string, VersionedIssuePlan]>;
   designProfiles: Array<[string, DesignProfile]>;
   issueCompositions: Array<[string, IssueCompositionRecord]>;
+  issuePlanTransitions?: IssuePlanTransitionAuditRecord[];
   designDnaStates?: Array<[string, PersistedProjectDesignDnaState]>;
 }
 
@@ -238,6 +241,13 @@ CREATE TABLE IF NOT EXISTS design_dna_states (
   project_id TEXT PRIMARY KEY REFERENCES projects(project_id),
   state_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS issue_plan_transitions (
+  transition_id TEXT PRIMARY KEY,
+  plan_id TEXT NOT NULL REFERENCES issue_plans(plan_id),
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  record_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_issue_plan_transitions_plan_id ON issue_plan_transitions(plan_id);
 `;
 
 interface PreparedStatements {
@@ -261,6 +271,8 @@ interface PreparedStatements {
   listIssuePlansByProject: StatementSync;
   countIssuePlansByProject: StatementSync;
   upsertIssuePlan: StatementSync;
+  listIssuePlanTransitionsByPlan: StatementSync;
+  insertIssuePlanTransition: StatementSync;
   getDesignProfile: StatementSync;
   upsertDesignProfile: StatementSync;
   getDesignDnaState: StatementSync;
@@ -672,6 +684,9 @@ export class ProjectRepository {
         db.exec(
           'CREATE TABLE IF NOT EXISTS design_dna_states (project_id TEXT PRIMARY KEY REFERENCES projects(project_id), state_json TEXT NOT NULL);',
         );
+        db.exec(
+          'CREATE TABLE IF NOT EXISTS issue_plan_transitions (transition_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES issue_plans(plan_id), project_id TEXT NOT NULL REFERENCES projects(project_id), record_json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_issue_plan_transitions_plan_id ON issue_plan_transitions(plan_id);',
+        );
       }
       this.db = db;
       this.stmts = this.prepareStatements(db);
@@ -781,17 +796,40 @@ export class ProjectRepository {
     }
 
     const planRows = this.db!.prepare('SELECT plan_id, project_id, plan_json FROM issue_plans').all() as DbRow[];
+    const planIds = new Set<string>();
     for (const row of planRows) {
       const plan = VersionedIssuePlanSchema.parse(JSON.parse(String(row.plan_json)));
       if (plan.planId !== String(row.plan_id) || plan.projectId !== String(row.project_id) || !projectIds.has(plan.projectId)) {
         throw new Error('Persisted issue plan reference is invalid');
       }
+      planIds.add(plan.planId);
       for (const item of plan.articles) {
         if (articleProjectById.get(item.articleId) !== plan.projectId) {
           throw new Error('Persisted issue plan contains a foreign or missing article');
         }
         if (item.targetIssueFileId && fileProjectById.get(item.targetIssueFileId) !== plan.projectId) {
           throw new Error('Persisted issue plan contains a foreign layout target');
+        }
+      }
+    }
+
+    const hasIssuePlanTransitionsTable = Boolean(
+      this.db!.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'issue_plan_transitions'").get(),
+    );
+    if (hasIssuePlanTransitionsTable) {
+      const transitionRows = this.db!.prepare(
+        'SELECT transition_id, plan_id, project_id, record_json FROM issue_plan_transitions',
+      ).all() as DbRow[];
+      for (const row of transitionRows) {
+        const transition = IssuePlanTransitionAuditRecordSchema.parse(JSON.parse(String(row.record_json)));
+        if (
+          transition.transitionId !== String(row.transition_id) ||
+          transition.planId !== String(row.plan_id) ||
+          transition.projectId !== String(row.project_id) ||
+          !projectIds.has(transition.projectId) ||
+          !planIds.has(transition.planId)
+        ) {
+          throw new Error('Persisted issue plan transition reference is invalid');
         }
       }
     }
@@ -869,6 +907,9 @@ export class ProjectRepository {
       issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
       designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
       issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
+      ...(raw.issuePlanTransitions !== undefined
+        ? { issuePlanTransitions: raw.issuePlanTransitions.map((value) => IssuePlanTransitionAuditRecordSchema.parse(value)) }
+        : {}),
       designDnaStates: (raw.designDnaStates ?? []).map(([id, value]) => [id, PersistedProjectDesignDnaStateSchema.parse(value)]),
     };
 
@@ -924,6 +965,12 @@ export class ProjectRepository {
       }
     }
     const projectsById = new Map(parsed.projects.map((project) => [project.projectId, project]));
+    const planIds = new Set(parsed.issuePlans.map(([id]) => id));
+    for (const transition of parsed.issuePlanTransitions ?? []) {
+      if (!projectIds.has(transition.projectId) || !planIds.has(transition.planId)) {
+        throw new Error('Persisted issue plan transition reference is invalid');
+      }
+    }
     const seenDesignDnaProjectIds = new Set<string>();
     for (const [id, value] of parsed.designDnaStates ?? []) {
       if (seenDesignDnaProjectIds.has(id)) {
@@ -1053,6 +1100,17 @@ export class ProjectRepository {
         );
         for (const [id, plan] of parsed.issuePlans) {
           insertPlan.run(id, plan.projectId, plan.version, JSON.stringify(plan));
+        }
+        const insertPlanTransition = tempDb.prepare(
+          'INSERT INTO issue_plan_transitions(transition_id, plan_id, project_id, record_json) VALUES (?, ?, ?, ?)',
+        );
+        for (const transition of parsed.issuePlanTransitions ?? []) {
+          insertPlanTransition.run(
+            transition.transitionId,
+            transition.planId,
+            transition.projectId,
+            JSON.stringify(transition),
+          );
         }
         const insertProfile = tempDb.prepare('INSERT INTO design_profiles(project_id, profile_json) VALUES (?, ?)');
         for (const [id, profile] of parsed.designProfiles) {
@@ -1204,6 +1262,9 @@ export class ProjectRepository {
     const hasDesignDnaTable = Boolean(
       db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'design_dna_states'").get(),
     );
+    const hasIssuePlanTransitionsTable = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'issue_plan_transitions'").get(),
+    );
     return {
       listProjects: db.prepare('SELECT project_id, record_json FROM projects ORDER BY rowid ASC'),
       getProject: db.prepare('SELECT record_json FROM projects WHERE project_id = ?'),
@@ -1240,6 +1301,14 @@ export class ProjectRepository {
         `INSERT INTO issue_plans(plan_id, project_id, version, plan_json) VALUES (?, ?, ?, ?)
          ON CONFLICT(plan_id) DO UPDATE SET project_id = excluded.project_id, version = excluded.version, plan_json = excluded.plan_json`,
       ),
+      listIssuePlanTransitionsByPlan: hasIssuePlanTransitionsTable
+        ? db.prepare('SELECT record_json FROM issue_plan_transitions WHERE plan_id = ? ORDER BY rowid ASC')
+        : db.prepare('SELECT NULL AS record_json WHERE 0'),
+      insertIssuePlanTransition: hasIssuePlanTransitionsTable
+        ? db.prepare(
+            'INSERT INTO issue_plan_transitions(transition_id, plan_id, project_id, record_json) VALUES (?, ?, ?, ?)',
+          )
+        : db.prepare('SELECT NULL WHERE 0'),
       getDesignProfile: db.prepare('SELECT profile_json FROM design_profiles WHERE project_id = ?'),
       upsertDesignProfile: db.prepare(
         `INSERT INTO design_profiles(project_id, profile_json) VALUES (?, ?)
@@ -1281,6 +1350,10 @@ export class ProjectRepository {
           (SELECT COALESCE(SUM(LENGTH(CAST(record_json AS BLOB))), 0) FROM issue_compositions)${
             hasDesignDnaTable
               ? ' +\n          (SELECT COALESCE(SUM(LENGTH(CAST(state_json AS BLOB))), 0) FROM design_dna_states)'
+              : ''
+          }${
+            hasIssuePlanTransitionsTable
+              ? ' +\n          (SELECT COALESCE(SUM(LENGTH(CAST(record_json AS BLOB))), 0) FROM issue_plan_transitions)'
               : ''
           } AS total_bytes
       `),
@@ -2076,7 +2149,7 @@ export class ProjectRepository {
           sha256,
           uploadedAt,
           status: report.status,
-          proofKind: 'approximate-idml-preview',
+          proofKind: 'approximate-structural-idml',
           statusMessage:
             report.findings.length > 0
               ? `IDML ayrıştırıldı (${report.findings.length} bulgu/uyarı mevcut).`
@@ -2386,7 +2459,7 @@ export class ProjectRepository {
         sha256,
         uploadedAt,
         status: report.status,
-        proofKind: 'approximate-idml-preview',
+        proofKind: 'approximate-structural-idml',
         statusMessage:
           report.findings.length > 0
             ? `IDML ayrıştırıldı (${report.findings.length} bulgu/uyarı mevcut).`
@@ -2611,7 +2684,7 @@ export class ProjectRepository {
         sha256,
         uploadedAt,
         status: report.status,
-        proofKind: 'approximate-idml-preview',
+        proofKind: 'approximate-structural-idml',
         statusMessage:
           report.findings.length > 0
             ? `IDML ayrıştırıldı (${report.findings.length} bulgu/uyarı mevcut).`
@@ -2964,7 +3037,13 @@ export class ProjectRepository {
     );
   }
 
-  saveIssuePlan(plan: VersionedIssuePlan): void {
+  listIssuePlanTransitions(planId: string): IssuePlanTransitionAuditRecord[] {
+    if (!this.stmts) return [];
+    const rows = this.stmts.listIssuePlanTransitionsByPlan.all(planId) as DbRow[];
+    return rows.map((row) => JSON.parse(String(row.record_json)) as IssuePlanTransitionAuditRecord);
+  }
+
+  saveIssuePlan(plan: VersionedIssuePlan, transitionRecord?: IssuePlanTransitionAuditRecord): void {
     this.assertWritable();
     // Validate the persisted contract before mutating repository state. In particular,
     // section identity and membership must survive both the in-memory and database paths.
@@ -2985,14 +3064,34 @@ export class ProjectRepository {
         throw new Error(`SAYI_PLANI_BOLUM_KIMLIGI_BULUNAMADI:${item.sectionId}`);
       }
     }
+    const parsedTransition = transitionRecord
+      ? IssuePlanTransitionAuditRecordSchema.parse(transitionRecord)
+      : undefined;
+    if (
+      parsedTransition &&
+      (parsedTransition.planId !== parsed.planId ||
+        parsedTransition.projectId !== parsed.projectId ||
+        parsedTransition.nextVersion !== parsed.version)
+    ) {
+      throw new Error('SAYI_PLANI_GECIS_KAYDI_KIMLIK_UYUSMAZLIGI');
+    }
 
     this.runWriteTransaction(() => {
-      this.requireStatements().upsertIssuePlan.run(
+      const stmts = this.requireStatements();
+      stmts.upsertIssuePlan.run(
         parsed.planId,
         parsed.projectId,
         parsed.version,
         JSON.stringify(parsed),
       );
+      if (parsedTransition) {
+        stmts.insertIssuePlanTransition.run(
+          parsedTransition.transitionId,
+          parsedTransition.planId,
+          parsedTransition.projectId,
+          JSON.stringify(parsedTransition),
+        );
+      }
     });
   }
 
