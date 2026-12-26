@@ -15,6 +15,7 @@ import { IdempotencyConflictError, NativeJobStore } from '../src/server/native-j
 import { IssueCompositionService, type IssueCompositionServiceDependencies } from '../src/server/issue-composition-service.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 
 const hash = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -267,7 +268,7 @@ test('native job journal exposes after-append failures as discoverable idempoten
 test('restart resumes succeeded job from durable pending record and artifacts without republishing', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-composition-restart-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic composition', publicationTitle: 'Synthetic Journal' });
   const idmlBytes = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
@@ -335,7 +336,8 @@ test('restart resumes succeeded job from durable pending record and artifacts wi
   assert.equal(composeCalls, 1);
   const publishedCount = (await firstArtifacts.list()).length;
 
-  const reopenedRepository = new ProjectRepository(path.join(root, 'projects'));
+  await releaseLeasedTestProjectRepository(repository);
+  const reopenedRepository = await createLeasedTestProjectRepository(root);
   await reopenedRepository.ensureInitialized();
   const reopenedJobs = new NativeJobStore(path.join(root, 'jobs'));
   await reopenedJobs.load();
