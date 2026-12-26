@@ -116,3 +116,10 @@ R28 registered `FW-STITCH-GOV-CORRECTION-001` for the erroneous prior MCP classi
 - **Net contribution:** add `tests/manifest-hygiene.test.ts`; the PR title's implementation changes were already in target.
 - **Evidence/disposition:** focused tests 3/3, lint/hygiene pass, exact-head CI `51909195239` pass; merged at `4672fa3bbc12a358e2b0605c82e455f44c294184`, expected/actual tree `74214014141bf1f89878f0403623dbbd512cece8`.
 - **Residual:** post-merge main CI `51910005821` pending at observation.
+
+### SRA-02 — client project/session ownership (2026-12-26T06:59Z)
+
+- **Candidate:** #196, exact head `2f7b40b94fff962df3be5b6b5f6e6b1c1cf153a1`, target `4672fa3bbc12a358e2b0605c82e455f44c294184`.
+- **Contribution:** clears old project snapshot/proposal/selection references and aborts prior client-owned project reads on activation, retaining session/refresh guards; project-tags composition state to suppress stale display; preserves layout preview preference.
+- **Evidence:** isolated full suite 1,313/1,313; E2E 30/30; focused 7/7; typecheck/hygiene/build passed; independent exact-head review no blocker.
+- **State:** open draft, exact-head hosted CI in progress at observation. Residual AI proposal count/size within a single project is unbounded; no overall heap/RSS bound is claimed. See qualification register for detail.

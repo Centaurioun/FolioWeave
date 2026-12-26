@@ -107,3 +107,13 @@ The fresh complete inventory after this merge is 194 PRs: 103 open, 88 merged, 3
 ## Current checkpoint amendment — FW-STITCH-R28/#192 (2026-12-26T06:35Z)
 
 After #192 merged, live main is `4672fa3bbc12a358e2b0605c82e455f44c294184`. The complete paginated PR inventory is 194 total: 102 open, 89 merged, 3 closed; among open PRs, 26 are drafts, 70 are Stitch-authored and 32 are other PRs. Highest PR number remains #195. #192 added manifest/runtime/script/lockfile regression tests only; implementation changes named in its title were already on the target. Exact-head CI `51909195239`, a clean Bun 1.4.0 frozen install, all three focused tests, and lint/hygiene passed. The merge tree was verified. Post-merge CI `51910005821` was still running at this checkpoint; see the qualification receipt for its pending status.
+
+## Stable qualification checkpoint — FW-STITCH-R29 (2026-12-26T06:59Z)
+
+R29 accepts #187 as integrated/verified for packaging and offline loading, and classifies #192 as `INTEGRATED_VERIFIED — TEST_HARDENING_CONTRIBUTION` after its post-merge CI `51910005821` passed on main `4672fa3bbc12a358e2b0605c82e455f44c294184`.
+
+SRA-02 is submitted as draft PR #196 at exact head `2f7b40b94fff962df3be5b6b5f6e6b1c1cf153a1`, targeting that main. Full local unit/contract and browser regression suites, lint/hygiene and production build passed; independent exact-head review found no blocker. Its hosted CI was still running when this checkpoint was written. The within-project count and size of retained AI proposal metadata remain unbounded, and full snapshot memory remains unqualified; this record does not claim a quantitative client memory bound.
+
+R29's continuity evidence location is [qualification-register.md](qualification-register.md), subsection `FW-STITCH-CONTINUITY-BASELINE-01`; the evidence is present in branch history at `dd993b639e72cb6ab07ea3cf9dbe1134c7a8c0cf` and carried forward. This closes the requested path/commit pointer without claiming recovery of original R22–R24 authority.
+
+This checkpoint incorporates the current verified governance receipts and continuity evidence. The documentation PR should now receive final independent review at its exact head; later portfolio changes belong in forward amendments rather than moving this checkpoint indefinitely.
