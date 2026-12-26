@@ -690,6 +690,277 @@ function benchmarkOverflowLayout(
   };
 }
 
+interface StoryFlowScenarioConfig {
+  storyCount: number;
+  spreadCount: number;
+  wordCount: number;
+  obstacleCount: number;
+}
+
+interface StoryFlowBenchmarkResult {
+  storyCount: number;
+  spreadCount: number;
+  pageCount: number;
+  wordCount: number;
+  obstacleCount: number;
+  warmRuns: number;
+  fixtureBuildMs: number;
+  analyzedStoryCount: number;
+  overflowStatus: string;
+  generatedFrameCount: number;
+  generatedPageCount: number;
+  cold: {
+    analyzeStoryFlowsMs: number;
+    solveOverflowLayoutMs: number;
+    rssBytes: number;
+    heapUsedBytes: number;
+  };
+  warm: {
+    analyzeStoryFlows: SummaryStats;
+    solveOverflowLayout: SummaryStats;
+    peakRssBytes: number;
+    peakHeapUsedBytes: number;
+  };
+}
+
+const STORY_FLOW_SCENARIOS: readonly StoryFlowScenarioConfig[] = [
+  { storyCount: 20, spreadCount: 10, wordCount: 1000, obstacleCount: 10 },
+  { storyCount: 50, spreadCount: 25, wordCount: 2500, obstacleCount: 25 },
+  { storyCount: 100, spreadCount: 50, wordCount: 5000, obstacleCount: 40 },
+];
+
+function buildTurkishManuscriptBlocks(wordCount: number): EditorialFlowBlock[] {
+  const sentences = [
+    'İstanbul’un eski matbaalarında çağdaş tipografi arayışları şğüöçı İ harflerinin dengesini özenle korur.',
+    'Cağaloğlu’ndaki atölyelerde i\u0307nce işçilik ve I\u0307stanbul baskı geleneği birlikte değerlendirilir.',
+    'Çoklu çerçeve akışında uzun paragraflar hiçbir karakter kaybı olmadan devam sayfalarına taşınır.',
+    'Okur\u00A0deneyimi için noktalama işaretleri — tırnaklar, tireler ve yumuşak\u00ADtireler — eksiksiz korunur.',
+  ];
+  const pullQuoteText =
+    '“Doğru satır aralığı ve ölçülü sayfa düzeni, düşüncenin basılı sayfada nefes almasını sağlar.”';
+
+  const blocks: EditorialFlowBlock[] = [
+    {
+      sourceBlockId: 'bench-headline',
+      orderIndex: 0,
+      role: 'headline',
+      text: 'I\u0307stanbul ve Anadolu Matbaacılığında Ölçülü Çoklu Çerçeve Akışı',
+      styleName: 'Baslik_Ana',
+      headingLevel: 1,
+    },
+    {
+      sourceBlockId: 'bench-byline',
+      orderIndex: 1,
+      role: 'byline',
+      text: 'Hazırlayan: Çağla Şahin — Özel Dosya İncelemesi',
+      styleName: 'Spot_Giris',
+      headingLevel: null,
+    },
+  ];
+
+  let wordsSoFar = 16;
+  let orderIndex = 2;
+  let paragraphIndex = 1;
+
+  while (wordsSoFar < wordCount) {
+    if (paragraphIndex % 6 === 0) {
+      blocks.push({
+        sourceBlockId: `bench-heading-${paragraphIndex}`,
+        orderIndex: orderIndex++,
+        role: 'heading',
+        text: `Bölüm ${paragraphIndex / 6}: Tipografi ve Sayfa Mimarisi`,
+        styleName: 'Baslik_Ana',
+        headingLevel: 2,
+      });
+      wordsSoFar += 6;
+    }
+    if (paragraphIndex % 8 === 0) {
+      blocks.push({
+        sourceBlockId: `bench-quote-${paragraphIndex}`,
+        orderIndex: orderIndex++,
+        role: 'pullQuote',
+        text: pullQuoteText,
+        styleName: 'Spot_Giris',
+        headingLevel: null,
+      });
+      wordsSoFar += 14;
+    }
+
+    const parts: string[] = [];
+    for (let s = 0; s < 4 && wordsSoFar < wordCount; s++) {
+      const sentence = sentences[(paragraphIndex + s) % sentences.length]!;
+      parts.push(sentence);
+      wordsSoFar += sentence.split(/\s+/).length;
+    }
+    blocks.push({
+      sourceBlockId: `bench-body-${paragraphIndex}`,
+      orderIndex: orderIndex++,
+      role: 'body',
+      text: parts.join(' '),
+      styleName: 'Govde_Metin',
+      headingLevel: null,
+    });
+    paragraphIndex += 1;
+  }
+
+  return blocks;
+}
+
+function buildPageObstacles(obstacleCount: number): {
+  occupiedFrames: OccupiedFrame[];
+  reservedRegions: ReservedRegion[];
+} {
+  const occupiedFrames: OccupiedFrame[] = [];
+  const reservedRegions: ReservedRegion[] = [];
+  const cols = 4;
+  const cellW = 70;
+  const cellH = 38;
+  const gap = 10;
+
+  for (let i = 0; i < obstacleCount; i++) {
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    const left = 50 + col * (cellW + gap);
+    const top = 60 + row * (cellH + gap);
+    const boundsPt = {
+      top,
+      left,
+      bottom: top + cellH,
+      right: left + cellW,
+    };
+    if (i % 2 === 0) {
+      occupiedFrames.push({
+        frameId: `bench-occ-${i}`,
+        pageIndex: 0,
+        boundsPt,
+      });
+    } else {
+      reservedRegions.push({
+        id: `bench-res-${i}`,
+        pageIndex: 0,
+        boundsPt,
+        reason: 'synthetic-obstacle',
+      });
+    }
+  }
+
+  return { occupiedFrames, reservedRegions };
+}
+
+async function benchmarkStoryFlowScenario(
+  config: StoryFlowScenarioConfig
+): Promise<StoryFlowBenchmarkResult> {
+  const pageCount = config.spreadCount * 2;
+  const tBuildStart = performance.now();
+  const idmlBuffer = await buildScaledSyntheticIdml(pageCount);
+  const report = await inspectIdmlBuffer(idmlBuffer, {
+    fileId: `bench-storyflow-${config.storyCount}`,
+    fileName: `synthetic-storyflow-${config.storyCount}.idml`,
+    isSampleData: true,
+  });
+  const blocks = buildTurkishManuscriptBlocks(config.wordCount);
+  const { occupiedFrames, reservedRegions } = buildPageObstacles(config.obstacleCount);
+  const initialFrames: LayoutFrameGeometry[] = [
+    {
+      frameId: 'bench-frame-0',
+      pageIndex: 0,
+      pageId: 'u_pg_1',
+      spreadId: 'u_sp_1',
+      widthPt: 180,
+      heightPt: 180,
+      columnCount: 1,
+      columnGutterPt: 12,
+      topPt: 60,
+      leftPt: 380,
+      pageBoundsPt: { top: 0, left: 0, bottom: 842, right: 595 },
+    },
+  ];
+  const policy: OverflowExpansionPolicy = {
+    allowFrameExpansion: true,
+    allowPageExpansion: true,
+    maxContinuationFrames: 160,
+    maxContinuationPages: 60,
+    targetPageBudget: 80,
+    templatePageGeometry: {
+      pageWidthPt: 595,
+      pageHeightPt: 842,
+      frameWidthPt: 180,
+      frameHeightPt: 180,
+      columnCount: 1,
+      columnGutterPt: 12,
+    },
+  };
+  const fixtureBuildMs = round2(performance.now() - tBuildStart);
+
+  const runOnce = () => {
+    const t0 = performance.now();
+    const flows = analyzeStoryFlows(report);
+    const t1 = performance.now();
+    const overflow = solveOverflowLayout({
+      storyId: 'story_p1',
+      blocks,
+      initialFrames,
+      typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+      policy,
+      existingTotalPageCount: 1,
+      occupiedFrames,
+      reservedRegions,
+    });
+    const t2 = performance.now();
+    const mem = process.memoryUsage();
+    return {
+      analyzeStoryFlowsMs: t1 - t0,
+      solveOverflowLayoutMs: t2 - t1,
+      rssBytes: mem.rss,
+      heapUsedBytes: mem.heapUsed,
+      analyzedStoryCount: flows.length,
+      overflowStatus: overflow.status,
+      generatedFrameCount: overflow.generatedFrames.length,
+      generatedPageCount: overflow.generatedPages.length,
+    };
+  };
+
+  const cold = runOnce();
+  const graphSamples: number[] = [];
+  const solverSamples: number[] = [];
+  let peakRssBytes = cold.rssBytes;
+  let peakHeapUsedBytes = cold.heapUsedBytes;
+
+  for (let i = 0; i < WARM_RUNS; i++) {
+    const sample = runOnce();
+    graphSamples.push(sample.analyzeStoryFlowsMs);
+    solverSamples.push(sample.solveOverflowLayoutMs);
+    if (sample.rssBytes > peakRssBytes) peakRssBytes = sample.rssBytes;
+    if (sample.heapUsedBytes > peakHeapUsedBytes) peakHeapUsedBytes = sample.heapUsedBytes;
+  }
+
+  return {
+    storyCount: config.storyCount,
+    spreadCount: config.spreadCount,
+    pageCount,
+    wordCount: config.wordCount,
+    obstacleCount: config.obstacleCount,
+    warmRuns: WARM_RUNS,
+    fixtureBuildMs,
+    analyzedStoryCount: cold.analyzedStoryCount,
+    overflowStatus: cold.overflowStatus,
+    generatedFrameCount: cold.generatedFrameCount,
+    generatedPageCount: cold.generatedPageCount,
+    cold: {
+      analyzeStoryFlowsMs: round2(cold.analyzeStoryFlowsMs),
+      solveOverflowLayoutMs: round2(cold.solveOverflowLayoutMs),
+      rssBytes: cold.rssBytes,
+      heapUsedBytes: cold.heapUsedBytes,
+    },
+    warm: {
+      analyzeStoryFlows: summarize(graphSamples),
+      solveOverflowLayout: summarize(solverSamples),
+      peakRssBytes,
+      peakHeapUsedBytes,
+    },
+  };
+}
+
 interface WorkspaceSnapshotBenchmarkResult {
   idmlCount: number;
   spreadsPerIdml: number;
@@ -832,6 +1103,11 @@ async function main() {
   }
   const workspaceSnapshot = storyFlowOnly ? undefined : await benchmarkWorkspaceSnapshot();
 
+  const storyFlowBenchmarks: StoryFlowBenchmarkResult[] = [];
+  for (const scenario of STORY_FLOW_SCENARIOS) {
+    storyFlowBenchmarks.push(await benchmarkStoryFlowScenario(scenario));
+  }
+
   const payload = {
     schemaVersion: 2,
     benchmarkId: 'FW-6.5.1-synthetic-baseline-and-story-flow',
@@ -852,6 +1128,7 @@ async function main() {
     results,
     storyFlowGraphBenchmarks,
     overflowLayoutBenchmarks,
+    storyFlowBenchmarks,
     ...(workspaceSnapshot ? { workspaceSnapshot } : {}),
   };
 
