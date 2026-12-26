@@ -109,11 +109,11 @@ export class ParsedArchiveCache {
     const isolatedInput = Buffer.from(buffer);
     const limits = resolveDocxSecurityLimits(options);
     const sha256 = computeSha256Hex(isolatedInput);
-    const qualifier = [
-      options.articleId ?? '',
-      options.sourceFileId ?? '',
-      options.fileName ?? '',
-    ].join('\u0000');
+    const qualifier = JSON.stringify([
+      options.articleId ?? null,
+      options.sourceFileId ?? null,
+      options.fileName ?? null,
+    ]);
     const cacheKey = buildArchiveCacheKey(sha256, limits, qualifier);
 
     const cached = this.docxLedgerCache.get(cacheKey);

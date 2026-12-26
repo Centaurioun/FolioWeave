@@ -1025,3 +1025,35 @@ test('production entrypoint warm path: buildDocxContentLedger hits validated DOC
     XMLParser.prototype.parse = originalParse;
   }
 });
+
+test('DOCX ledger cache key keeps identity tuple boundaries and omitted values distinct from empty strings', async () => {
+  const bytes = await buildSyntheticDocxBuffer('complex-article');
+  const cache = new ParsedArchiveCache();
+
+  const delimiterIdentity = await cache.getOrBuildDocxLedger(bytes, {
+    articleId: 'a\u0000b',
+    sourceFileId: 'c',
+    fileName: 'd.docx',
+  });
+  const differentIdentity = await cache.getOrBuildDocxLedger(bytes, {
+    articleId: 'a',
+    sourceFileId: 'b\u0000c',
+    fileName: 'd.docx',
+  });
+  assert.deepEqual(
+    [differentIdentity.source.articleId, differentIdentity.source.fileId, differentIdentity.source.fileName],
+    ['a', 'b\u0000c', 'd.docx']
+  );
+
+  const omittedIdentity = await cache.getOrBuildDocxLedger(bytes, {
+    sourceFileId: 'source',
+    fileName: 'source.docx',
+  });
+  const emptyIdentity = await cache.getOrBuildDocxLedger(bytes, {
+    articleId: '',
+    sourceFileId: 'source',
+    fileName: 'source.docx',
+  });
+  assert.equal(omittedIdentity.source.articleId, null);
+  assert.equal(emptyIdentity.source.articleId, '');
+});
