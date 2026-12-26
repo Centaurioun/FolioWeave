@@ -175,11 +175,19 @@ test('decodes predefined XML entities and numeric character references in table 
   assert.equal(plan.rows[2].cells[1].text, 'InDesign & Ofset');
 
   const customLedger = ledgerTable([
-    { sourceOrder: 0, cells: [cell('A & B < C > "D" \'E\' & & 📖 &lt; &#x110000;')] },
+    { sourceOrder: 0, cells: [cell('A & B < C > "D" \'E\' & & A A 📖 &lt;')] },
   ]);
-  const customXml = '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>A &amp; B &lt; C &gt; &quot;D&quot; &apos;E&apos; &#38; &#x26; &#x1F4D6; &amp;lt; &#x110000;</w:t></w:r></w:p></w:tc></w:tr></w:tbl>';
+  const customXml = '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>A &amp; B &lt; C &gt; &quot;D&quot; &apos;E&apos; &#38; &#x26; &#000000065; &#x00000041; &#x1F4D6; &amp;lt;</w:t></w:r></w:p></w:tc></w:tr></w:tbl>';
   const customPlan = prepareDocxTablePlacement(customXml, customLedger);
   assert.equal(customPlan.classification, 'review-required', JSON.stringify(customPlan));
   assert.deepEqual(customPlan.unsupportedConstructs, []);
-  assert.equal(customPlan.rows[0].cells[0].text, 'A & B < C > "D" \'E\' & & 📖 &lt; &#x110000;');
+  assert.equal(customPlan.rows[0].cells[0].text, 'A & B < C > "D" \'E\' & & A A 📖 &lt;');
+
+  const illegalNumericXml = '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Bad &#x110000;</w:t></w:r></w:p></w:tc></w:tr></w:tbl>';
+  const illegalNumericPlan = prepareDocxTablePlacement(
+    illegalNumericXml,
+    ledgerTable([{ sourceOrder: 0, cells: [cell('Bad &#x110000;')] }]),
+  );
+  assert.equal(illegalNumericPlan.classification, 'unsupported');
+  assert.ok(illegalNumericPlan.unsupportedConstructs.includes('table-xml-parser-refused'));
 });
