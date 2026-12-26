@@ -61,12 +61,12 @@ test('project and overview arrays succeed at their caps and fail closed above th
 
 test('overview file and plan arrays succeed at caps and fail closed above them', async () => withRepository(async (repo) => {
   const project = repo.createProject({ name: 'Overview', publicationTitle: 'Synthetic' });
-  const base = repo.getWorkspaceSnapshot(project.projectId)!;
-  const original = repo.getWorkspaceSnapshot.bind(repo);
+  const base = repo.getProjectOverview(project.projectId)!;
+  const original = repo.getProjectOverview.bind(repo);
   const fakeFile = { fileId: 'file-12345678', projectId: project.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'parsed', proofKind: 'none', isSampleData: false };
   const fakePlan = base.issuePlans[0];
   const setCounts = (files: number, plans: number) => {
-    repo.getWorkspaceSnapshot = (() => ({ ...base, files: Array(files).fill(fakeFile), issuePlans: Array(plans).fill(fakePlan) })) as typeof repo.getWorkspaceSnapshot;
+    repo.getProjectOverview = (() => ({ ...base, files: Array(files).fill(fakeFile), issuePlans: Array(plans).fill(fakePlan) })) as typeof repo.getProjectOverview;
   };
   const { client } = await connected(repo);
   setCounts(MCP_OUTPUT_LIMITS.filesPerProject, MCP_OUTPUT_LIMITS.plansPerProject);
@@ -75,13 +75,13 @@ test('overview file and plan arrays succeed at caps and fail closed above them',
   assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
   setCounts(0, MCP_OUTPUT_LIMITS.plansPerProject + 1);
   assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
-  repo.getWorkspaceSnapshot = original;
+  repo.getProjectOverview = original;
 }));
 
 test('legacy oversized display metadata is normalized safely while invalid records fail closed', async () => withRepository(async (repo) => {
   const { client } = await connected(repo);
   const originalList = repo.listProjects.bind(repo);
-  const originalSnapshot = repo.getWorkspaceSnapshot.bind(repo);
+  const originalOverview = repo.getProjectOverview.bind(repo);
 
   const oversizedName = `a${'😀'.repeat(150)}`;
   const oversizedPublication = `b${'Ş'.repeat(600)}`;
@@ -117,7 +117,7 @@ test('legacy oversized display metadata is normalized safely while invalid recor
 
   repo.listProjects = originalList;
   const project = repo.createProject({ name: 'Safe', publicationTitle: 'Safe' });
-  const base = repo.getWorkspaceSnapshot(project.projectId)!;
+  const base = repo.getProjectOverview(project.projectId)!;
 
   // Legacy oversized overview metadata stays available and preserves exact IDs.
   const oversizedPlan = {
@@ -125,7 +125,7 @@ test('legacy oversized display metadata is normalized safely while invalid recor
     issueTitle: `c${'😀'.repeat(300)}`,
     issueNumber: '9'.repeat(64),
   };
-  repo.getWorkspaceSnapshot = (() => ({
+  repo.getProjectOverview = (() => ({
     ...base,
     project: {
       ...base.project,
@@ -133,7 +133,7 @@ test('legacy oversized display metadata is normalized safely while invalid recor
       publicationTitle: oversizedPublication,
     },
     issuePlans: [oversizedPlan],
-  })) as typeof repo.getWorkspaceSnapshot;
+  })) as typeof repo.getProjectOverview;
   const overviewResult = await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } });
   assert.equal(overviewResult.isError, undefined);
   const overview = JSON.parse((overviewResult.content as Array<{ text: string }>)[0].text) as {
@@ -151,7 +151,7 @@ test('legacy oversized display metadata is normalized safely while invalid recor
 
   // Invalid file status still fails closed with structured isError.
   const fakeFile = { fileId: 'file-12345678', projectId: project.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'mystery', proofKind: 'none', isSampleData: false };
-  repo.getWorkspaceSnapshot = (() => ({ ...base, files: [fakeFile] })) as unknown as typeof repo.getWorkspaceSnapshot;
+  repo.getProjectOverview = (() => ({ ...base, files: [fakeFile] })) as unknown as typeof repo.getProjectOverview;
   assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
-  repo.getWorkspaceSnapshot = originalSnapshot;
+  repo.getProjectOverview = originalOverview;
 }));

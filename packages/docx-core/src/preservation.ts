@@ -174,6 +174,8 @@ export function evaluateLogicalManuscriptPreservation(
   const tableTotal = article.segments.filter((s) => s.role === 'table').length;
   const footnoteTotal = article.segments.filter((s) => s.role === 'footnote').length;
   const unlinkedFootnoteTotal = article.segments.filter((s) => s.role === 'footnote' && s.parentBlockId === null).length;
+  const endnoteTotal = article.segments.filter((s) => s.role === 'endnote').length;
+  const unlinkedEndnoteTotal = article.segments.filter((s) => s.role === 'endnote' && s.parentBlockId === null).length;
 
   const checkCount = (label: string, actual: number, expected: number) => {
     if (actual !== expected) {
@@ -192,6 +194,12 @@ export function evaluateLogicalManuscriptPreservation(
   checkCount('tablesDetected', la.tablesDetected, tableTotal);
   checkCount('footnotesDetected', la.footnotesDetected, footnoteTotal);
   checkCount('unlinkedFootnotesCount', la.unlinkedFootnotesCount, unlinkedFootnoteTotal);
+  if (la.endnotesDetected !== undefined || endnoteTotal > 0) {
+    checkCount('endnotesDetected', la.endnotesDetected ?? 0, endnoteTotal);
+  }
+  if (la.unlinkedEndnotesCount !== undefined || unlinkedEndnoteTotal > 0) {
+    checkCount('unlinkedEndnotesCount', la.unlinkedEndnotesCount ?? 0, unlinkedEndnoteTotal);
+  }
 
   // Verify compiled fidelity IR, loss report, and placement plan when supplied.
   if (input.compiled) {
