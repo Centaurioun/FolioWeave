@@ -39,6 +39,132 @@ export function resolveFindingWorkspaceSelection(report: IdmlInspectionReport, t
 // 07. KALİTE KONTROL (PREFLIGHT & CONSISTENCY) VIEW
 // ---------------------------------------------------------------------------
 
+export interface DocxAccountabilitySummary {
+  articleCount: number;
+  totalSourceBlocks: number;
+  preservedBlocks: number;
+  reviewRequiredBlocks: number;
+  unsupportedBlocks: number;
+  unlinkedFootnotesCount: number;
+  warningsCount: number;
+  inconsistentArticlesCount: number;
+  hasIssues: boolean;
+  status: 'empty' | 'complete' | 'review-required';
+  label: string;
+  detail: string;
+  toneClass: string;
+}
+
+const isNonNegativeInt = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
+export function summarizeDocxAccountability(
+  articles: readonly StructuredArticle[],
+): DocxAccountabilitySummary {
+  if (articles.length === 0) {
+    return {
+      articleCount: 0,
+      totalSourceBlocks: 0,
+      preservedBlocks: 0,
+      reviewRequiredBlocks: 0,
+      unsupportedBlocks: 0,
+      unlinkedFootnotesCount: 0,
+      warningsCount: 0,
+      inconsistentArticlesCount: 0,
+      hasIssues: false,
+      status: 'empty',
+      label: 'Henüz DOCX yazması yok',
+      detail: '',
+      toneClass: 'text-[#625C56]',
+    };
+  }
+
+  let totalSourceBlocks = 0;
+  let preservedBlocks = 0;
+  let reviewRequiredBlocks = 0;
+  let unsupportedBlocks = 0;
+  let unlinkedFootnotesCount = 0;
+  let unlinkedEndnotesCount = 0;
+  let warningsCount = 0;
+  let inconsistentArticlesCount = 0;
+
+  for (const article of articles) {
+    const la = article?.lossAccounting as Partial<StructuredArticle['lossAccounting']> | undefined;
+    const hasValidTotals =
+      Boolean(la) &&
+      isNonNegativeInt(la?.totalSourceBlocks) &&
+      isNonNegativeInt(la?.preservedBlocks) &&
+      isNonNegativeInt(la?.reviewRequiredBlocks) &&
+      isNonNegativeInt(la?.unsupportedBlocks) &&
+      (la?.unlinkedFootnotesCount === undefined || isNonNegativeInt(la.unlinkedFootnotesCount)) &&
+      (la?.unlinkedEndnotesCount === undefined || isNonNegativeInt(la.unlinkedEndnotesCount)) &&
+      Array.isArray(la?.warnings);
+
+    if (isNonNegativeInt(la?.totalSourceBlocks)) totalSourceBlocks += la.totalSourceBlocks;
+    if (isNonNegativeInt(la?.preservedBlocks)) preservedBlocks += la.preservedBlocks;
+    if (isNonNegativeInt(la?.reviewRequiredBlocks)) reviewRequiredBlocks += la.reviewRequiredBlocks;
+    if (isNonNegativeInt(la?.unsupportedBlocks)) unsupportedBlocks += la.unsupportedBlocks;
+    if (isNonNegativeInt(la?.unlinkedFootnotesCount)) unlinkedFootnotesCount += la.unlinkedFootnotesCount;
+    if (isNonNegativeInt(la?.unlinkedEndnotesCount)) unlinkedEndnotesCount += la.unlinkedEndnotesCount;
+    if (Array.isArray(la?.warnings)) warningsCount += la.warnings.length;
+
+    if (!hasValidTotals) {
+      inconsistentArticlesCount += 1;
+      continue;
+    }
+
+    const accountedBlocks =
+      la!.preservedBlocks! + la!.reviewRequiredBlocks! + la!.unsupportedBlocks!;
+    if (la!.totalSourceBlocks! === 0 || accountedBlocks !== la!.totalSourceBlocks!) {
+      inconsistentArticlesCount += 1;
+    }
+  }
+
+  const issueParts: string[] = [];
+  if (unsupportedBlocks > 0) issueParts.push(`${unsupportedBlocks} desteklenmeyen blok`);
+  if (reviewRequiredBlocks > 0) issueParts.push(`${reviewRequiredBlocks} inceleme gereken blok`);
+  if (unlinkedFootnotesCount > 0) issueParts.push(`${unlinkedFootnotesCount} eşleşmemiş dipnot`);
+  if (unlinkedEndnotesCount > 0) issueParts.push(`${unlinkedEndnotesCount} eşleşmemiş sonnot`);
+  if (warningsCount > 0) issueParts.push(`${warningsCount} uyarı`);
+  if (inconsistentArticlesCount > 0) {
+    issueParts.push(`${inconsistentArticlesCount} makalede tutarsız blok muhasebesi`);
+  }
+
+  if (issueParts.length > 0 || totalSourceBlocks === 0 || preservedBlocks !== totalSourceBlocks) {
+    return {
+      articleCount: articles.length,
+      totalSourceBlocks,
+      preservedBlocks,
+      reviewRequiredBlocks,
+      unsupportedBlocks,
+      unlinkedFootnotesCount,
+      warningsCount,
+      inconsistentArticlesCount,
+      hasIssues: true,
+      status: 'review-required',
+      label: 'İnceleme Gerekli',
+      detail: issueParts.length > 0 ? issueParts.join(' · ') : 'Blok muhasebesi doğrulanamadı',
+      toneClass: 'text-[#B45309]',
+    };
+  }
+
+  return {
+    articleCount: articles.length,
+    totalSourceBlocks,
+    preservedBlocks,
+    reviewRequiredBlocks: 0,
+    unsupportedBlocks: 0,
+    unlinkedFootnotesCount: 0,
+    warningsCount: 0,
+    inconsistentArticlesCount: 0,
+    hasIssues: false,
+    status: 'complete',
+    label: '%100 (Sessiz silme yok)',
+    detail: '',
+    toneClass: 'text-[#137A3B]',
+  };
+}
+
 export const QualityControlView: React.FC<{
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
@@ -50,10 +176,8 @@ export const QualityControlView: React.FC<{
     r.findings.map((f) => ({ ...f, fileName: r.fileName, report: r }))
   );
   const totalOrphanStories = reportList.reduce((s, r) => s + r.counts.storiesOrphan, 0);
-  const totalDocxWarnings = articles.reduce(
-    (s, a) => s + a.lossAccounting.warnings.length,
-    0
-  );
+  const docxAccountability = summarizeDocxAccountability(articles);
+  const totalDocxWarnings = docxAccountability.warningsCount;
 
   return (
     <div className="space-y-8">
@@ -76,13 +200,12 @@ export const QualityControlView: React.FC<{
         </div>
         <div>
           <span className="text-[#625C56] block">DOCX Metin Hesap Verebilirliği</span>
-          {articles.length === 0 ? (
-            <span className="text-base font-mono tabular-nums font-semibold text-[#625C56]">
-              Henüz DOCX yazması yok
-            </span>
-          ) : (
-            <span className="text-base font-mono tabular-nums font-semibold text-[#137A3B]">
-              %100 (Sessiz silme yok)
+          <span className={`text-base font-mono tabular-nums font-semibold ${docxAccountability.toneClass}`}>
+            {docxAccountability.label}
+          </span>
+          {docxAccountability.detail && (
+            <span className="block mt-0.5 text-[11px] font-mono tabular-nums text-[#92400E]">
+              {docxAccountability.detail}
             </span>
           )}
         </div>
@@ -166,13 +289,19 @@ export const QualityControlView: React.FC<{
                     {a.sourceSha256.slice(0, 14)}…
                   </td>
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right">
-                    {a.lossAccounting.totalSourceBlocks}
+                    {isNonNegativeInt(a.lossAccounting?.totalSourceBlocks)
+                      ? a.lossAccounting.totalSourceBlocks
+                      : '—'}
                   </td>
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#137A3B]">
-                    {a.lossAccounting.preservedBlocks}
+                    {isNonNegativeInt(a.lossAccounting?.preservedBlocks)
+                      ? a.lossAccounting.preservedBlocks
+                      : '—'}
                   </td>
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[var(--color-warning-text)]">
-                    {a.lossAccounting.reviewRequiredBlocks}
+                    {isNonNegativeInt(a.lossAccounting?.reviewRequiredBlocks)
+                      ? a.lossAccounting.reviewRequiredBlocks
+                      : '—'}
                   </td>
                 </tr>
               ))}

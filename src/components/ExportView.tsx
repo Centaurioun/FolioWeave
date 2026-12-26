@@ -16,6 +16,69 @@ import type {
 // 08. DIŞA AKTARIM (EXPORTS & RENDER ADAPTERS) VIEW
 // ---------------------------------------------------------------------------
 
+export interface RenderStatusPresentation {
+  panelState: string;
+  statusClassName: string;
+  badgeLabel: string;
+  isVisuallyVerified: boolean;
+  isNativeAppVerified: boolean;
+  notice: string | null;
+}
+
+export function getRenderStatusPresentation(
+  status: string,
+  jobState?: string,
+): RenderStatusPresentation {
+  if (status === 'visually-verified') {
+    return {
+      panelState: jobState ?? 'succeeded',
+      statusClassName: 'text-[#137A3B] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: true,
+      isNativeAppVerified: false,
+      notice: null,
+    };
+  }
+  if (status === 'native-app-verified') {
+    return {
+      panelState: jobState ?? 'succeeded',
+      statusClassName: 'text-[#137A3B] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: false,
+      isNativeAppVerified: true,
+      notice: null,
+    };
+  }
+  if (status === 'structurally-validated') {
+    return {
+      panelState: jobState && jobState !== 'succeeded' ? jobState : 'structurally-validated',
+      statusClassName: 'text-[#B45309] font-semibold',
+      badgeLabel: `${status} (Yerel InDesign doğrulaması yapılmadı)`,
+      isVisuallyVerified: false,
+      isNativeAppVerified: false,
+      notice: 'Yapısal ön doğrulama tamamlandı; yerel Adobe InDesign doğrulaması henüz yapılmadı.',
+    };
+  }
+  if (status === 'failed') {
+    return {
+      panelState: jobState ?? 'failed',
+      statusClassName: 'text-[#DC2626] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: false,
+      isNativeAppVerified: false,
+      notice: null,
+    };
+  }
+  return {
+    panelState: jobState ?? status,
+    statusClassName: 'text-[#B45309] font-semibold',
+    badgeLabel: status,
+    isVisuallyVerified: false,
+    isNativeAppVerified: false,
+    notice: null,
+  };
+}
+
 type DurableInspectionResult = {
   jobId: string;
   status: string;
@@ -327,37 +390,47 @@ export const ExportView: React.FC<{
           </p>
         )}
 
-        {visibleRenderResult && (
-          <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
-            <JobProgressPanel jobId={visibleRenderResult.job?.jobId ?? visibleRenderResult.jobId} state={visibleRenderResult.job?.state ?? (visibleRenderResult.status === 'structurally-validated' || visibleRenderResult.status === 'visually-verified' ? 'succeeded' : visibleRenderResult.status)} jobVersion={visibleRenderResult.job?.jobVersion} warnings={visibleRenderResult.warnings} />
-            <div>
-              <strong>İş Kimliği (jobId):</strong> {visibleRenderResult.jobId} ·{' '}
-              <strong>Durum (RenderStatus):</strong>{' '}
-              <span
-                className={
-                  visibleRenderResult.status === 'structurally-validated'
-                    ? 'text-[#137A3B] font-semibold'
-                    : 'text-[var(--color-warning-text)] font-semibold'
-                }
-              >
-                {visibleRenderResult.status}
-              </span>
-            </div>
-            <div>
-              <strong>Üretilen Çıktılar (Artifacts):</strong>{' '}
-              {visibleRenderResult.artifacts.length === 0
-                ? 'Yok (Yerel InDesign bağlı değil)'
-                : visibleRenderResult.artifacts
-                    .map((a) => `${a.fileId} [${a.kind} / ${a.validationStatus}]`)
-                    .join(', ')}
-            </div>
-            {visibleRenderResult.warnings.map((w, i) => (
-              <div key={i} className="text-[#92400E]">
-                Uyarı: {w}
+        {visibleRenderResult && (() => {
+          const presentation = getRenderStatusPresentation(
+            visibleRenderResult.status,
+            visibleRenderResult.job?.state,
+          );
+          return (
+            <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
+              <JobProgressPanel
+                jobId={visibleRenderResult.job?.jobId ?? visibleRenderResult.jobId}
+                state={presentation.panelState}
+                jobVersion={visibleRenderResult.job?.jobVersion}
+                warnings={visibleRenderResult.warnings}
+              />
+              <div>
+                <strong>İş Kimliği (jobId):</strong> {visibleRenderResult.jobId} ·{' '}
+                <strong>Durum (RenderStatus):</strong>{' '}
+                <span className={presentation.statusClassName}>
+                  {presentation.badgeLabel}
+                </span>
               </div>
-            ))}
-          </div>
-        )}
+              {presentation.notice && (
+                <div className="text-[#92400E]">
+                  {presentation.notice}
+                </div>
+              )}
+              <div>
+                <strong>Üretilen Çıktılar (Artifacts):</strong>{' '}
+                {visibleRenderResult.artifacts.length === 0
+                  ? 'Yok (Yerel InDesign bağlı değil)'
+                  : visibleRenderResult.artifacts
+                      .map((a) => `${a.fileId} [${a.kind} / ${a.validationStatus}]`)
+                      .join(', ')}
+              </div>
+              {visibleRenderResult.warnings.map((w, i) => (
+                <div key={i} className="text-[#92400E]">
+                  Uyarı: {w}
+                </div>
+              ))}
+            </div>
+          );
+        })()}
       </div>
     </div>
   );
