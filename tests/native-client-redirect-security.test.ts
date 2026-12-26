@@ -10,7 +10,7 @@ import test from 'node:test';
 import { activateSyntheticPilot } from '../tools/native-inspector/activate-synthetic-pilot.ts';
 import { postCoordinatorRequest, validateCoordinatorOrigin } from '../tools/native-inspector/execution-coordinator-client.ts';
 import { prepareSyntheticPilot } from '../tools/native-inspector/prepare-synthetic-pilot.ts';
-import { activationScopeDigest, HOST_CHANNEL_CAPABILITIES, targetScopeDigest } from '../packages/native-bridge/src/host-channel-protocol.ts';
+import { activationScopeDigest, HOST_CHANNEL_CAPABILITIES, targetScopeDigest, type HostChannelTicket } from '../packages/native-bridge/src/host-channel-protocol.ts';
 
 const BASE_URL = 'http://127.0.0.1:3000';
 const SECRET = 'synthetic-pairing-secret-for-redirect-tests';
@@ -231,11 +231,11 @@ test('real activation client preserves authorized pairing and activation request
     issuePlanId: 'plan-synthetic-01', issuePlanVersion: 1, issuePlanDigest: 'b'.repeat(64), materializationId: 'mat-synthetic-01', expectedPath: '/tmp/folioweave/one.idml',
   };
   const pluginSha256 = createHash('sha256').update(readFileSync(path.join(process.cwd(), 'tools/native-inspector/channel-candidate/main.js'))).digest('hex');
-  const ticket: Record<string, any> = {
+  const ticket: HostChannelTicket = {
     protocolVersion: 'folio-native-host-channel-v1', sessionId: '0123456789abcdef0123456789abcdef', requestId: '11111111-1111-4111-8111-111111111111',
     nonce: '2'.repeat(64), credential: 'A'.repeat(43), issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 45_000).toISOString(),
     targetScopeDigest: targetScopeDigest(target), expectedHostVersion: '21.6.0.57', expectedUxpVersion: '8.0.0', pluginSha256,
-    capabilities: HOST_CHANNEL_CAPABILITIES, target, activationScopeDigest: '',
+    capabilities: [...HOST_CHANNEL_CAPABILITIES] as HostChannelTicket['capabilities'], target, activationScopeDigest: '',
   };
   ticket.activationScopeDigest = activationScopeDigest(ticket);
   const server = await listen((request, response) => {
