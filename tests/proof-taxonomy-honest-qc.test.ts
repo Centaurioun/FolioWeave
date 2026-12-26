@@ -78,26 +78,93 @@ test('canonical proof taxonomy aligns OfflineProofKindSchema, PageFitEvidenceCla
   }
 });
 
-test('legacy approximate-idml-preview normalizes cleanly to approximate-structural-idml', () => {
-  assert.equal(normalizeProofKind('approximate-idml-preview'), 'approximate-structural-idml');
-  assert.equal(normalizeUploadedFileProofKind('approximate-idml-preview'), 'approximate-structural-idml');
-  assert.equal(normalizeUploadedFileProofKind('none'), 'none');
-
-  const parsed = UploadedFileRecordSchema.parse({
-    fileId: 'file-legacy-1',
+test('UploadedFileRecordSchema enforces kind/proofKind consistency while preserving legacy normalization and none', () => {
+  const baseRecord = {
+    fileId: 'file-1',
     projectId: 'proj-1',
-    originalName: 'legacy.idml',
-    sanitizedName: 'legacy.idml',
-    kind: 'idml',
+    originalName: 'sample.idml',
+    sanitizedName: 'sample.idml',
     mimeType: 'application/vnd.adobe.indesign-idml-package',
     sizeBytes: 128,
     sha256: 'b'.repeat(64),
     uploadedAt: '2026-01-01T00:00:00.000Z',
-    status: 'parsed',
-    proofKind: 'approximate-idml-preview',
+    status: 'parsed' as const,
     isSampleData: false,
-  });
-  assert.equal(parsed.proofKind, 'approximate-structural-idml');
+  };
+
+  assert.equal(normalizeProofKind('approximate-idml-preview'), 'approximate-structural-idml');
+  assert.equal(normalizeUploadedFileProofKind('approximate-idml-preview'), 'approximate-structural-idml');
+  assert.equal(normalizeUploadedFileProofKind('none'), 'none');
+
+  // Positive IDML cases: canonical, legacy normalization, and none
+  assert.equal(
+    UploadedFileRecordSchema.parse({ ...baseRecord, kind: 'idml', proofKind: 'approximate-structural-idml' }).proofKind,
+    'approximate-structural-idml',
+  );
+  assert.equal(
+    UploadedFileRecordSchema.parse({ ...baseRecord, kind: 'idml', proofKind: 'approximate-idml-preview' }).proofKind,
+    'approximate-structural-idml',
+  );
+  assert.equal(
+    UploadedFileRecordSchema.parse({ ...baseRecord, kind: 'idml', status: 'rejected', proofKind: 'none' }).proofKind,
+    'none',
+  );
+
+  // Positive PDF cases: canonical source-proof-pdf and none
+  assert.equal(
+    UploadedFileRecordSchema.parse({
+      ...baseRecord,
+      originalName: 'proof.pdf',
+      sanitizedName: 'proof.pdf',
+      mimeType: 'application/pdf',
+      kind: 'pdf',
+      proofKind: 'source-proof-pdf',
+    }).proofKind,
+    'source-proof-pdf',
+  );
+  assert.equal(
+    UploadedFileRecordSchema.parse({
+      ...baseRecord,
+      originalName: 'proof.pdf',
+      sanitizedName: 'proof.pdf',
+      mimeType: 'application/pdf',
+      kind: 'pdf',
+      status: 'rejected',
+      proofKind: 'none',
+    }).proofKind,
+    'none',
+  );
+
+  // Positive non-proof file kinds with none
+  for (const kind of ['docx', 'image', 'unsupported'] as const) {
+    assert.equal(
+      UploadedFileRecordSchema.parse({ ...baseRecord, kind, proofKind: 'none' }).proofKind,
+      'none',
+    );
+  }
+
+  // Mismatch rejections
+  const invalidPairs: Array<{ kind: 'idml' | 'pdf' | 'docx' | 'image' | 'unsupported'; proofKind: string }> = [
+    { kind: 'idml', proofKind: 'source-proof-pdf' },
+    { kind: 'pdf', proofKind: 'approximate-structural-idml' },
+    { kind: 'pdf', proofKind: 'approximate-idml-preview' },
+    { kind: 'docx', proofKind: 'source-proof-pdf' },
+    { kind: 'docx', proofKind: 'approximate-structural-idml' },
+    { kind: 'image', proofKind: 'approximate-structural-idml' },
+    { kind: 'unsupported', proofKind: 'source-proof-pdf' },
+  ];
+  for (const pair of invalidPairs) {
+    const result = UploadedFileRecordSchema.safeParse({
+      ...baseRecord,
+      kind: pair.kind,
+      proofKind: pair.proofKind,
+    });
+    assert.equal(
+      result.success,
+      false,
+      `Expected ${pair.kind} + ${pair.proofKind} to be rejected`,
+    );
+  }
 });
 
 test('OfflineProofBundle accepts native-produced-unreviewed only for native-indesign renderers with nativeLayoutVerified=false', () => {
@@ -142,16 +209,20 @@ test('OfflineProofBundle accepts native-produced-unreviewed only for native-inde
   assert.equal(honestNativeUnreviewed.nativeLayoutVerified, false);
 });
 
-test('QualityControlView renders green %100 accountability only when all loss-accounting issue counts are zero', () => {
-  const cleanArticle = makeArticle('clean');
-  const cleanSummary = summarizeDocxAccountability([cleanArticle]);
+test('QualityControlView renders green %100 accountability only when all loss-accounting totals reconcile with zero issues', () => {
+  const cleanArticle = makeArticle('clean', { totalSourceBlocks: 10, preservedBlocks: 10 });
+  const secondCleanArticle = makeArticle('clean-2', { totalSourceBlocks: 6, preservedBlocks: 6 });
+  const cleanSummary = summarizeDocxAccountability([cleanArticle, secondCleanArticle]);
   assert.equal(cleanSummary.status, 'complete');
+  assert.equal(cleanSummary.inconsistentArticlesCount, 0);
+  assert.equal(cleanSummary.totalSourceBlocks, 16);
+  assert.equal(cleanSummary.preservedBlocks, 16);
   assert.equal(cleanSummary.toneClass, 'text-[#137A3B]');
   assert.equal(cleanSummary.label, '%100 (Sessiz silme yok)');
 
   const cleanHtml = renderToStaticMarkup(React.createElement(QualityControlView, {
     idmlReports: {},
-    articles: [cleanArticle],
+    articles: [cleanArticle, secondCleanArticle],
     plan: null,
   }));
   assert.match(cleanHtml, /text-\[#137A3B\][^>]*>%100 \(Sessiz silme yok\)/);
@@ -159,6 +230,77 @@ test('QualityControlView renders green %100 accountability only when all loss-ac
   const emptySummary = summarizeDocxAccountability([]);
   assert.equal(emptySummary.status, 'empty');
   assert.notEqual(emptySummary.toneClass, 'text-[#137A3B]');
+});
+
+test('summarizeDocxAccountability rejects missing, contradictory, and over-counted totals from rendering green %100', () => {
+  const contradictory = makeArticle('contradictory', {
+    totalSourceBlocks: 10,
+    preservedBlocks: 0,
+    reviewRequiredBlocks: 0,
+    unsupportedBlocks: 0,
+    unlinkedFootnotesCount: 0,
+    warnings: [],
+  });
+  const missingZeroTotal = makeArticle('missing-zero', {
+    totalSourceBlocks: 0,
+    preservedBlocks: 0,
+    reviewRequiredBlocks: 0,
+    unsupportedBlocks: 0,
+    unlinkedFootnotesCount: 0,
+    warnings: [],
+  });
+  const missingFields = {
+    ...makeArticle('missing-fields'),
+    lossAccounting: {
+      ...makeArticle('missing-fields').lossAccounting,
+      totalSourceBlocks: undefined as unknown as number,
+      preservedBlocks: NaN,
+    },
+  };
+  const overcountedPreserved = makeArticle('overcounted-preserved', {
+    totalSourceBlocks: 10,
+    preservedBlocks: 12,
+    reviewRequiredBlocks: 0,
+    unsupportedBlocks: 0,
+  });
+  const overcountedSum = makeArticle('overcounted-sum', {
+    totalSourceBlocks: 5,
+    preservedBlocks: 4,
+    reviewRequiredBlocks: 2,
+    unsupportedBlocks: 0,
+  });
+
+  for (const [name, articleList, expectedInconsistent] of [
+    ['contradictory (10 total, 0 preserved, 0 issues)', [contradictory], 1],
+    ['missing zero totalSourceBlocks', [missingZeroTotal], 1],
+    ['missing/NaN lossAccounting fields', [missingFields], 1],
+    ['over-counted preservedBlocks > totalSourceBlocks', [overcountedPreserved], 1],
+    ['over-counted accounted sum > totalSourceBlocks', [overcountedSum], 1],
+    [
+      'cross-article cancellation (-2 and +2)',
+      [
+        makeArticle('under', { totalSourceBlocks: 10, preservedBlocks: 8 }),
+        makeArticle('over', { totalSourceBlocks: 10, preservedBlocks: 12 }),
+      ],
+      2,
+    ],
+  ] as Array<[string, StructuredArticle[], number]>) {
+    const summary = summarizeDocxAccountability(articleList);
+    assert.equal(summary.status, 'review-required', `${name} must not render complete`);
+    assert.equal(summary.hasIssues, true, `${name} must flag hasIssues`);
+    assert.equal(summary.inconsistentArticlesCount, expectedInconsistent, `${name} inconsistent article count`);
+    assert.equal(summary.toneClass, 'text-[#B45309]', `${name} must use amber tone`);
+    assert.notEqual(summary.toneClass, 'text-[#137A3B]');
+    assert.match(summary.detail, /tutarsız blok muhasebesi/);
+
+    const html = renderToStaticMarkup(React.createElement(QualityControlView, {
+      idmlReports: {},
+      articles: articleList,
+      plan: null,
+    }));
+    assert.match(html, /text-\[#B45309\][^>]*>İnceleme Gerekli/);
+    assert.doesNotMatch(html, /%100 \(Sessiz silme yok\)/);
+  }
 });
 
 test('QualityControlView renders amber non-green warning state with exact counts when any DOCX loss or warning exists', () => {

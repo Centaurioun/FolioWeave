@@ -1949,21 +1949,44 @@ export const UploadedFileProofKindSchema = UploadedFileProofKindInputSchema.tran
   normalizeUploadedFileProofKind(value),
 );
 
-export const UploadedFileRecordSchema = z.object({
-  fileId: z.string().min(1),
-  projectId: z.string().min(1),
-  originalName: z.string().min(1),
-  sanitizedName: z.string().min(1),
-  kind: z.enum(['idml', 'docx', 'pdf', 'image', 'unsupported']),
-  mimeType: z.string(),
-  sizeBytes: z.number().int().nonnegative(),
-  sha256: z.string().min(1),
-  uploadedAt: z.string(),
-  status: z.enum(['importing', 'parsed', 'partially-parsed', 'unsupported', 'rejected']),
-  proofKind: UploadedFileProofKindSchema,
-  statusMessage: z.string().optional(),
-  isSampleData: z.boolean(),
-});
+export const UploadedFileKindSchema = z.enum(['idml', 'docx', 'pdf', 'image', 'unsupported']);
+export type UploadedFileKind = z.infer<typeof UploadedFileKindSchema>;
+
+export function isConsistentUploadedFileProofKind(
+  kind: UploadedFileKind,
+  proofKind: UploadedFileProofKind,
+): boolean {
+  if (proofKind === 'none') return true;
+  if (kind === 'idml') return proofKind === 'approximate-structural-idml';
+  if (kind === 'pdf') return proofKind === 'source-proof-pdf';
+  return false;
+}
+
+export const UploadedFileRecordSchema = z
+  .object({
+    fileId: z.string().min(1),
+    projectId: z.string().min(1),
+    originalName: z.string().min(1),
+    sanitizedName: z.string().min(1),
+    kind: UploadedFileKindSchema,
+    mimeType: z.string(),
+    sizeBytes: z.number().int().nonnegative(),
+    sha256: z.string().min(1),
+    uploadedAt: z.string(),
+    status: z.enum(['importing', 'parsed', 'partially-parsed', 'unsupported', 'rejected']),
+    proofKind: UploadedFileProofKindSchema,
+    statusMessage: z.string().optional(),
+    isSampleData: z.boolean(),
+  })
+  .superRefine((record, ctx) => {
+    if (!isConsistentUploadedFileProofKind(record.kind, record.proofKind)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['proofKind'],
+        message: `UploadedFileRecord proofKind "${record.proofKind}" is inconsistent with file kind "${record.kind}"`,
+      });
+    }
+  });
 
 export type UploadedFileRecord = z.input<typeof UploadedFileRecordSchema>;
 export type NormalizedUploadedFileRecord = z.output<typeof UploadedFileRecordSchema>;

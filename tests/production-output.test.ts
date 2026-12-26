@@ -83,3 +83,53 @@ test('issue output refuses a layout whose imported bytes do not match the record
     projectId: 'project-1', plan, layoutFile, layoutBytes, layoutReport: report, articles: [],
   }), /hash|digest|fingerprint/i);
 });
+
+test('issue output rejects IDML layout records carrying mismatched source-proof-pdf proofKind and normalizes none to approximate-structural-idml', async () => {
+  const layoutBytes = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const sha = digest(layoutBytes);
+  const report = await inspectIdmlBuffer(layoutBytes, { fileId: 'layout-1', fileName: 'issue.idml', isSampleData: true });
+  const plan: VersionedIssuePlan = {
+    schemaVersion: SCHEMA_VERSION, planId: 'plan-1', projectId: 'project-1', publicationId: 'pub-1',
+    issueTitle: 'Issue One', issueNumber: '1', version: 1, updatedAt: '2026-01-01T00:00:00.000Z',
+    status: 'approved', targetPageBudget: 32, articles: [], createdBy: 'user-authored', nativeLayoutVerified: false, isSampleData: true,
+  };
+  const baseLayoutFile: UploadedFileRecord = {
+    fileId: 'layout-1', projectId: 'project-1', originalName: 'issue.idml', sanitizedName: 'issue.idml',
+    kind: 'idml', mimeType: 'application/vnd.adobe.indesign-idml-package', sizeBytes: layoutBytes.length, sha256: sha,
+    uploadedAt: '2026-01-01T00:00:00.000Z', status: 'parsed', proofKind: 'approximate-structural-idml', isSampleData: true,
+  };
+
+  await assert.rejects(
+    () => buildIssueProductionOutput({
+      projectId: 'project-1',
+      plan,
+      layoutFile: { ...baseLayoutFile, proofKind: 'source-proof-pdf' },
+      layoutBytes,
+      layoutReport: report,
+      articles: [],
+    }),
+    /inconsistent with file kind/i,
+  );
+
+  const canonicalOutput = await buildIssueProductionOutput({
+    projectId: 'project-1',
+    plan,
+    layoutFile: baseLayoutFile,
+    layoutBytes,
+    layoutReport: report,
+    articles: [],
+  });
+  const canonicalManifest = JSON.parse(await (await JSZip.loadAsync(canonicalOutput.bytes)).file('manifest.json')!.async('string'));
+  assert.equal(canonicalManifest.sourceLayout.proofKind, 'approximate-structural-idml');
+
+  const noneOutput = await buildIssueProductionOutput({
+    projectId: 'project-1',
+    plan,
+    layoutFile: { ...baseLayoutFile, proofKind: 'none' },
+    layoutBytes,
+    layoutReport: report,
+    articles: [],
+  });
+  const noneManifest = JSON.parse(await (await JSZip.loadAsync(noneOutput.bytes)).file('manifest.json')!.async('string'));
+  assert.equal(noneManifest.sourceLayout.proofKind, 'approximate-structural-idml');
+});
