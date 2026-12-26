@@ -16,6 +16,7 @@ import {
 } from '../../../story-flow/src/overflow-layout.ts';
 import {
   rewriteStoryXml,
+  type ComposeIdmlCharacterRun,
   type ComposeIdmlParagraph,
 } from './index.ts';
 import {
@@ -1281,6 +1282,7 @@ export interface ComposeFromOverflowLayoutOptions extends OverflowLayoutExpected
   resolveBlockStyle?: (block: ReconstructedOverflowBlock) => {
     paragraphStyleId: string;
     characterStyleId?: string;
+    characterRuns?: ComposeIdmlCharacterRun[];
   };
   /**
    * When true, existing (non-generated) frames omit `geometricBounds` and
@@ -1697,6 +1699,7 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
         text: expectedBlock.text,
         paragraphStyleId: item.paragraphStyleId,
         characterStyleId: item.characterStyleId ?? options.characterStyleId,
+        ...(item.characterRuns ? { characterRuns: item.characterRuns } : {}),
       };
     });
   } else {
@@ -1712,6 +1715,7 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
         text: block.text,
         paragraphStyleId,
         characterStyleId: resolved?.characterStyleId ?? options.characterStyleId,
+        ...(resolved?.characterRuns ? { characterRuns: resolved.characterRuns } : {}),
       };
     });
   }

@@ -16,7 +16,12 @@ import {
 import { analyzeStoryFlows, solveOverflowLayout } from '../packages/story-flow/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/multi-frame.ts';
-import { buildDocxContentLedger, projectDocxLedgerParagraphs } from '../packages/docx-core/src/index.ts';
+import {
+  buildDocxContentLedger,
+  compileDocxFidelity,
+  projectDocxLedgerParagraphs,
+} from '../packages/docx-core/src/index.ts';
+import { computeDocxLossReportDigest } from '../src/server/compiled-manuscript-composition.ts';
 import {
   CompositionRefusalError,
   OVERFLOW_SAFE_V1_PROFILE_CONTENT,
@@ -28,6 +33,7 @@ import {
   resolveOverflowSafeProfile,
 } from '../src/server/overflow-composition-profile.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ApprovalClaimJournal, sha256Utf8NfcJson } from '../src/server/approval-claim-journal.ts';
@@ -158,11 +164,11 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-three-article-composition-api-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
   const executionAuthorityRoot = await initializeAuthority(root);
-  const projectRoot = path.join(root, 'projects');
+  const dataRoot = path.join(root, 'runtime');
+  const projectRoot = path.join(dataRoot, 'projects-v1');
   const artifactRoot = path.join(root, 'artifacts');
   const jobRoot = path.join(root, 'jobs');
-  const dataRoot = path.join(root, 'runtime');
-  const repository = new ProjectRepository(projectRoot);
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic Composer', publicationTitle: 'Synthetic Review' });
   const sourceIdml = await buildSyntheticIdmlBuffer('three-active-stories');
@@ -203,11 +209,18 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   };
   repository.saveIssuePlan(plan);
 
+  const lossDigests = await Promise.all(imported.map(async (item, i) => {
+    const compiled = await compileDocxFidelity(sourceDocxBytes[i]!, {
+      articleId: item.article!.articleId, sourceFileId: item.file.fileId, fileName: 'composition-source.docx',
+    });
+    return computeDocxLossReportDigest(compiled.lossReport);
+  }));
   const articles = imported.map((item, i) => ({
     articleId: item.article!.articleId,
     docxFileId: item.file.fileId,
     docxSha256: item.file.sha256,
     targetStoryId: stories[i]!.storyId,
+    lossReportDigest: lossDigests[i]!,
     roleStyleMappings: [...new Set(item.article!.segments.map((segment) => segment.role))].map((role) => ({
       role,
       paragraphStyleId: paragraphStyles.get(({ headline: 'Baslik_Ana', subtitle: 'Spot_Giris', pullQuote: 'Soru_Etiketi' } as Record<string, string>)[role] ?? 'Govde_Metin')!,
@@ -318,7 +331,8 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   assert.deepEqual(qcJson.structuralValidationReport.verifiedStories, stories.map((item) => item.storyId));
   assert.equal(qcJson.structuralValidationReport.sourceBytesPreserved, true);
 
-  const reopened = new ProjectRepository(projectRoot);
+  await releaseLeasedTestProjectRepository(repository);
+  const reopened = await createLeasedTestProjectRepository(dataRoot);
   await reopened.ensureInitialized();
   const saved = reopened.getIssueComposition(body.composition.compositionId);
   assert.ok(saved && 'lifecycleStatus' in saved && saved.lifecycleStatus === 'completed');
@@ -389,7 +403,8 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
 
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-r24-overflow-route-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const dataRoot = path.join(root, 'runtime');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic R24', publicationTitle: 'Synthetic R24' });
   const layout = await repository.ingestBuffer(project.projectId, 'r24-base.idml', pair.baseIdmlBuffer, false);
@@ -426,6 +441,9 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   const roles = [...new Set(docx.article.segments.map((segment) => segment.role))];
   const roleStyleMappings = roles.map((role) => ({ role, paragraphStyleId: styleForRole(role) }));
   for (const mapping of roleStyleMappings) assert.ok(paragraphStyles.has(mapping.paragraphStyleId), `style ${mapping.paragraphStyleId} must resolve`);
+  const compiledOverflow = await compileDocxFidelity(pair.docxBuffer, {
+    articleId: docx.article.articleId, sourceFileId: docx.file.fileId, fileName: 'composition-source.docx',
+  });
   const unsigned = {
     schemaVersion: SCHEMA_VERSION,
     projectId: project.projectId,
@@ -441,6 +459,7 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
       docxFileId: docx.file.fileId,
       docxSha256: docx.file.sha256,
       targetStoryId: pair.targetStoryId,
+      lossReportDigest: computeDocxLossReportDigest(compiledOverflow.lossReport),
       roleStyleMappings,
       blocks: docx.article.segments.map((segment, orderIndex) => ({
         sourceBlockId: segment.sourceBlockId,
@@ -484,7 +503,7 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
     jobStore: jobs,
     approvalStore: approvals,
     claimJournal,
-    executionAuthorityRoot, dataRoot: path.join(root, 'runtime'), pairingSecret: PAIRING_SECRET, approvalHmacKey: APPROVAL_KEY,
+    executionAuthorityRoot, dataRoot, pairingSecret: PAIRING_SECRET, approvalHmacKey: APPROVAL_KEY,
   });
   const target = await listen(app);
   t.after(async () => new Promise<void>((resolve, reject) => target.server.close((error) => error ? reject(error) : resolve())));
@@ -806,11 +825,19 @@ test('overflow-safe-v1 hash remains frozen from main while overflow-safe-v2 pres
   // 3. Test 36pt and 48pt centered-origin templates with forced line breaks (<w:br/> and <w:cr/>).
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-overflow-v2-')));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'repo'));
+  const repository = await createLeasedTestProjectRepository(path.join(root, 'repo'));
+  t.after(async () => releaseLeasedTestProjectRepository(repository));
+  await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Overflow V2 Test', publicationTitle: 'Overflow V2 Test' });
   const forcedBreakDocxBytes = await buildForcedBreakOverflowDocx();
   const docx = await repository.ingestBuffer(project.projectId, 'forced-breaks.docx', forcedBreakDocxBytes, false);
   assert.ok(docx.article);
+  const compiledForcedBreaks = await compileDocxFidelity(forcedBreakDocxBytes, {
+    articleId: docx.article.articleId,
+    sourceFileId: docx.file.fileId,
+    fileName: 'composition-source.docx',
+  });
+  const forcedBreaksLossReportDigest = computeDocxLossReportDigest(compiledForcedBreaks.lossReport);
 
   for (const marginPt of [36, 48] as const) {
     const templateBytes = await buildCenteredMarginTemplateIdml(marginPt);
@@ -837,6 +864,7 @@ test('overflow-safe-v1 hash remains frozen from main while overflow-safe-v2 pres
         docxFileId: docx.file.fileId,
         docxSha256: docx.file.sha256,
         targetStoryId: 'u201',
+        lossReportDigest: forcedBreaksLossReportDigest,
         roleStyleMappings,
         blocks: docx.article.segments.map((segment, orderIndex) => ({
           sourceBlockId: segment.sourceBlockId,
@@ -959,6 +987,7 @@ test('overflow-safe-v1 hash remains frozen from main while overflow-safe-v2 pres
       docxFileId: docx.file.fileId,
       docxSha256: docx.file.sha256,
       targetStoryId: 'u201',
+      lossReportDigest: forcedBreaksLossReportDigest,
       roleStyleMappings,
       blocks: docx.article.segments.map((segment, orderIndex) => ({
         sourceBlockId: segment.sourceBlockId,

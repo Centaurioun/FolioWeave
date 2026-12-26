@@ -729,6 +729,41 @@ export const VersionedIssuePlanSchema = z.object({
 
 export type VersionedIssuePlan = z.infer<typeof VersionedIssuePlanSchema>;
 
+export const ReviewedSectionTransitionKindSchema = z.enum([
+  'remove-section',
+  'reassign-membership',
+]);
+export type ReviewedSectionTransitionKind = z.infer<typeof ReviewedSectionTransitionKindSchema>;
+
+export const ReviewedSectionTransitionSchema = z.object({
+  transitionType: ReviewedSectionTransitionKindSchema,
+  affectedSectionIds: z.array(z.string().min(1)).min(1),
+  reason: z.string().trim().min(1),
+  confirmed: z.literal(true),
+}).strict().superRefine((value, ctx) => {
+  if (new Set(value.affectedSectionIds).size !== value.affectedSectionIds.length) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['affectedSectionIds'],
+      message: 'DUPLICATE_AFFECTED_SECTION_ID',
+    });
+  }
+});
+export type ReviewedSectionTransition = z.infer<typeof ReviewedSectionTransitionSchema>;
+
+export const IssuePlanTransitionAuditRecordSchema = z.object({
+  transitionId: z.string().min(1),
+  planId: z.string().min(1),
+  projectId: z.string().min(1),
+  priorVersion: z.number().int().positive(),
+  nextVersion: z.number().int().positive(),
+  transitionType: ReviewedSectionTransitionKindSchema,
+  affectedSectionIds: z.array(z.string().min(1)).min(1),
+  reason: z.string().min(1),
+  recordedAt: z.string().min(1),
+}).strict();
+export type IssuePlanTransitionAuditRecord = z.infer<typeof IssuePlanTransitionAuditRecordSchema>;
+
 // ---------------------------------------------------------------------------
 // 5. STRUCTURED EDIT OPERATION & SEMANTIC VALIDATOR (Section 6.4 & 6.5)
 // ---------------------------------------------------------------------------
@@ -1201,6 +1236,7 @@ export const NativeJobRecordSchema = z.object({
   issuePlanVersion: z.number().int().positive(),
   operationDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   approvalId: z.string().min(1).max(128).optional(),
+  compositionMetadata: z.lazy(() => CompositionJobMetadataSchema).optional(),
   idmlInddLineage: IdmlInddLineageRecordSchema.optional(),
   hostChannelSession: NativeHostChannelSessionSchema.optional(),
   workerSession: z.object({
@@ -2082,6 +2118,108 @@ export const IssueCompositionBlockSchema = z.object({
   preservationStatus: z.enum(['preserved', 'review-required', 'unsupported']),
 });
 
+export const CompositionCapabilityFlagsSchema = z.object({
+  inlineRuns: z.boolean().default(true),
+  tables: z.boolean().default(false),
+  notes: z.boolean().default(false),
+  media: z.boolean().default(false),
+  hyperlinks: z.boolean().default(false),
+}).strict();
+export type CompositionCapabilityFlags = z.infer<typeof CompositionCapabilityFlagsSchema>;
+
+export const DEFAULT_COMPOSITION_CAPABILITY_FLAGS: Readonly<CompositionCapabilityFlags> = Object.freeze({
+  inlineRuns: true,
+  tables: false,
+  notes: false,
+  media: false,
+  hyperlinks: false,
+});
+
+export const CompositionEmphasisStyleMappingsSchema = z.object({
+  bold: z.string().min(1).optional(),
+  italic: z.string().min(1).optional(),
+  underline: z.string().min(1).optional(),
+  boldItalic: z.string().min(1).optional(),
+  boldUnderline: z.string().min(1).optional(),
+  italicUnderline: z.string().min(1).optional(),
+  boldItalicUnderline: z.string().min(1).optional(),
+  characterStyles: z.record(z.string().min(1), z.string().min(1)).optional(),
+}).strict();
+export type CompositionEmphasisStyleMappings = z.infer<typeof CompositionEmphasisStyleMappingsSchema>;
+
+export const CompiledManuscriptRunFormattingSchema = z.object({
+  bold: z.boolean(),
+  italic: z.boolean(),
+  underline: z.boolean(),
+  characterStyle: z.string().nullable(),
+}).strict();
+export type CompiledManuscriptRunFormatting = z.infer<typeof CompiledManuscriptRunFormattingSchema>;
+
+export const CompiledManuscriptRunSchema = z.object({
+  id: z.string().min(1),
+  sourceOrder: z.number().int().nonnegative(),
+  text: z.string(),
+  startUtf16: z.number().int().nonnegative(),
+  endUtf16: z.number().int().nonnegative(),
+  startCodePoint: z.number().int().nonnegative(),
+  endCodePoint: z.number().int().nonnegative(),
+  formatting: CompiledManuscriptRunFormattingSchema,
+  revision: z.enum(['accepted-insertion', 'deletion']).nullable().optional(),
+}).strict();
+export type CompiledManuscriptRun = z.infer<typeof CompiledManuscriptRunSchema>;
+
+export const CompiledManuscriptBlockSchema = z.object({
+  sourceBlockId: z.string().min(1),
+  orderIndex: z.number().int().nonnegative(),
+  kind: z.enum(['paragraph', 'table', 'unsupported']),
+  role: ContentSegmentRoleSchema,
+  text: z.string(),
+  codePointCount: z.number().int().nonnegative(),
+  classification: z.enum(['supported-text', 'preparation-ready', 'review-required', 'unsupported']),
+  runs: z.array(CompiledManuscriptRunSchema),
+  unsupportedConstructs: z.array(z.string()),
+}).strict();
+export type CompiledManuscriptBlock = z.infer<typeof CompiledManuscriptBlockSchema>;
+
+export const CompiledManuscriptIrMetadataSchema = z.object({
+  irSchemaVersion: z.literal(SCHEMA_VERSION),
+  irFormat: z.literal('folioweave-docx-fidelity-ir'),
+  sourceBytesSha256: z.string().regex(/^[0-9a-f]{64}$/i),
+  sourceTextSha256: z.string().regex(/^[0-9a-f]{64}$/i),
+  representationSha256: z.string().regex(/^[0-9a-f]{64}$/i),
+  lossReportDigest: z.string().regex(/^[0-9a-f]{64}$/i),
+  lossReportDisposition: z.enum(['supported', 'review-required', 'unsupported']),
+}).strict();
+export type CompiledManuscriptIrMetadata = z.infer<typeof CompiledManuscriptIrMetadataSchema>;
+
+export const CompiledManuscriptCompositionContractSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  format: z.literal('folioweave-compiled-manuscript-composition-contract'),
+  articleId: z.string().min(1),
+  docxFileId: z.string().min(1),
+  docxSha256: z.string().regex(/^[0-9a-f]{64}$/i),
+  irMetadata: CompiledManuscriptIrMetadataSchema,
+  blocks: z.array(CompiledManuscriptBlockSchema).min(1)
+    .refine((blocks) => new Set(blocks.map((b) => b.sourceBlockId)).size === blocks.length,
+      'Compiled block identifiers must be unique within an article.')
+    .refine((blocks) => blocks.every((b, i) => b.orderIndex === i),
+      'Compiled blocks must account for the source in contiguous order starting at zero.'),
+  emphasisStyleMappings: CompositionEmphasisStyleMappingsSchema.optional(),
+  capabilities: CompositionCapabilityFlagsSchema,
+}).strict();
+export type CompiledManuscriptCompositionContract = z.infer<typeof CompiledManuscriptCompositionContractSchema>;
+
+export const CompositionJobMetadataSchema = z.object({
+  compiledIrSchemaVersion: z.literal(SCHEMA_VERSION),
+  capabilities: CompositionCapabilityFlagsSchema,
+  articleLossReportDigests: z.array(z.object({
+    articleId: z.string().min(1),
+    lossReportDigest: z.string().regex(/^[0-9a-f]{64}$/i),
+    irRepresentationSha256: z.string().regex(/^[0-9a-f]{64}$/i),
+  }).strict()).min(1),
+}).strict();
+export type CompositionJobMetadata = z.infer<typeof CompositionJobMetadataSchema>;
+
 // ---------------------------------------------------------------------------
 // DESIGN DNA ENGINE CONTRACTS (Package 5: #15, #16, #17, #22)
 // ---------------------------------------------------------------------------
@@ -2393,11 +2531,14 @@ export const IssueCompositionArticleSchema = z.object({
   docxFileId: z.string().min(1),
   docxSha256: z.string().regex(/^[0-9a-f]{64}$/i),
   targetStoryId: z.string().min(1),
+  lossReportDigest: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
   roleStyleMappings: z.array(IssueCompositionRoleStyleMappingSchema).min(1)
     .refine(
       (mappings) => new Set(mappings.map((m) => `${m.role}\u0000${m.sourceStyleName ?? ''}`)).size === mappings.length,
       'Role and source style mappings must have unique (role, sourceStyleName) keys.'
     ),
+  emphasisStyleMappings: CompositionEmphasisStyleMappingsSchema.optional(),
+  compiledManuscript: CompiledManuscriptCompositionContractSchema.optional(),
   blocks: z.array(IssueCompositionBlockSchema).min(1)
     .refine((blocks) => new Set(blocks.map((b) => b.sourceBlockId)).size === blocks.length,
       'Source block identifiers must be unique within an article.')
@@ -2416,6 +2557,7 @@ export const IssueCompositionRequestSchema = z.object({
   /** Omitted requests retain the original existing-story producer. */
   producer: z.enum(['existing-story-v1', 'overflow-safe-v1', 'overflow-safe-v2']).optional(),
   profileRef: CompositionProfileRefSchema.optional(),
+  capabilities: CompositionCapabilityFlagsSchema.optional(),
   articles: z.array(IssueCompositionArticleSchema).min(1),
   proposalDigest: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
   idempotencyKey: z.string().min(1),
@@ -2467,6 +2609,11 @@ export async function digestIssueCompositionProposal(proposal: unknown): Promise
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+/** Canonical SHA-256 digest of a DocxLossAccountingReport for pre-composition sign-off. */
+export async function digestDocxLossAccountingReport(report: unknown): Promise<string> {
+  return digestIssueCompositionProposal(report);
+}
+
 export const IssueCompositionLifecycleSchema = z.enum([
   'queued', 'running', 'artifacts-published', 'reconciliation-required', 'completed', 'failed',
 ]);
@@ -2506,6 +2653,7 @@ export const IssueCompositionRecordV2Schema = z.object({
   requestDigest: z.string().regex(/^[0-9a-f]{64}$/i),
   producer: z.enum(['existing-story-v1', 'overflow-safe-v1', 'overflow-safe-v2']).optional(),
   producerBinding: CompositionProducerBindingSchema.optional(),
+  compositionMetadata: CompositionJobMetadataSchema.optional(),
   lifecycleStatus: IssueCompositionLifecycleSchema,
   derivativeArtifactId: z.string().min(1).optional(),
   derivativeSha256: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
