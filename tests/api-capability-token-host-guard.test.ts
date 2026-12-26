@@ -574,4 +574,8 @@ test('inline file downloads set X-Content-Type-Options: nosniff and Content-Secu
     headers: { Host: f.host, 'Sec-Fetch-Site': 'same-origin', Cookie: cookiePair },
   });
   assert.equal(mixedCaseWithCookie.status, 200, 'mixed-case route must preserve the existing browser-download cookie contract');
+  assert.equal(mixedCaseWithCookie.headers['content-type'], 'application/pdf');
+  assert.equal(mixedCaseWithCookie.headers['x-content-type-options'], 'nosniff');
+  assert.equal(mixedCaseWithCookie.headers['content-security-policy'], "default-src 'none'; sandbox");
+  assert.match(mixedCaseWithCookie.body, /^%PDF-/);
 });
