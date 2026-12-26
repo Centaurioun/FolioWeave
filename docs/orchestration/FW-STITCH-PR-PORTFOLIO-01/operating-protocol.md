@@ -182,3 +182,14 @@ At each consolidated checkpoint, refresh the all-state PR portfolio with a compl
 - Refinement turnaround, avoided duplicate verification, and time-to-technical-acceptance have no comparable baseline in this interval. No Stitch refinement was submitted during this observation window.
 
 These are observed counts for one short campaign window, not evidence of improvement. Continue recording the same measures at later checkpoints before making trend claims.
+
+
+## FW-STITCH-R45 adaptive operating amendment (2026-12-26)
+
+Allocate active verification capacity by risk and current evidence, not by candidate count. Current planning allocation: about 50% editorial integrity and composition, 25% writer/revision architecture, 15% security and recovery residuals, 10% governance and portfolio maintenance. Rebalance when returned revisions, shared-file intersections, risk or verification backlog change. Do not open parallel workstreams that contend on the same parser, authority contract, or durable-state boundary.
+
+After two unsuccessful revisions, reassess scope and expected benefit. Further refinement needs a credible bounded path; otherwise narrow the request, consolidate, directly implement a successor, defer with prerequisites, or reject with evidence. No indefinite loop. Routine acceptance and integration remain separate. For high-risk changes, require exact head and target, changed-file/semantic scope, baseline and candidate behavior, adversarial and regression evidence, hosted CI as applicable, independent final review, expected-tree comparison, exact parents and post-merge verification.
+
+For storage writer architecture, compare (1) enforced single writer with every writable entrypoint covered by the existing data lease, (2) generation-fenced filesystem publication, and (3) transactional metadata storage with coordinated blob migration. The existing runtime lease is real evidence, but `ProjectRepository` instances and exported `createAppServer()` can be constructed without acquiring it; inventory supported writable entrypoints, backup/recovery behavior, lock recovery, and independently constructed instances before scoring. Apply R45 rubric: correctness/recovery 30%, writer authority 20%, compatibility/migration 20%, resource/operations 15%, maintainability/evidence 15%. Record alternatives and evidence; do not select a production architecture from synthetic EXP-02 alone.
+
+Never restore over user data during qualification. Use synthetic isolated roots and verify source identity and expected state. Native InDesign execution, real approval issuance/replay, production mutation, and protected recovery remain outside campaign authority.
