@@ -10,29 +10,50 @@ export interface MutationRequestOrigin {
   fetchSite?: HeaderValue;
   headers?: Record<string, string | string[] | undefined>;
   rawHeaders?: readonly string[];
-  expectedHost?: string;
+}
+
+export type LoopbackRequestPolicy =
+  | 'standard-api'
+  | 'same-origin-browser'
+  | 'source-download'
+  | 'discovery-mutation'
+  | 'discovery-status-read';
+
+export interface LoopbackPolicyOptions {
+  policy?: LoopbackRequestPolicy;
+  expectedOrigin?: string;
+  requireHost?: boolean;
+}
+
+export interface CanonicalLoopbackOrigin {
+  origin: string;
+  host: string;
+  port: number;
 }
 
 const MAX_HEADER_LENGTH = 2048;
 const CONTROL_OR_WHITESPACE = /[\x00-\x1f\x7f\s]/;
 const CANONICAL_LOOPBACK_HOST = /^127\.0\.0\.1:([1-9]\d{0,4})$/;
 const CANONICAL_LOOPBACK_ORIGIN = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/?$/i;
+const CANONICAL_EXACT_LOOPBACK_ORIGIN = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/i;
 const CANONICAL_LOOPBACK_REFERER_PREFIX = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})(?:[/?#]|$)/i;
+const GUARDED_RAW_HEADERS = new Set(['host', 'origin', 'referer', 'sec-fetch-site']);
 
 type ParsedHeader =
   | { present: false }
   | { present: true; invalid: true }
   | { present: true; invalid: false; value: string };
 
-function hasDuplicateRawHeader(rawHeaders: readonly string[] | undefined, name: string): boolean {
+function hasDuplicateGuardedRawHeaders(rawHeaders: readonly string[] | undefined): boolean {
   if (!Array.isArray(rawHeaders)) return false;
-  const target = name.toLowerCase();
-  let count = 0;
+  const seen = new Set<string>();
   for (let index = 0; index < rawHeaders.length; index += 2) {
-    if (rawHeaders[index]?.toLowerCase() === target) {
-      count += 1;
-      if (count > 1) return true;
-    }
+    const rawName = rawHeaders[index];
+    if (typeof rawName !== 'string') continue;
+    const lower = rawName.toLowerCase();
+    if (!GUARDED_RAW_HEADERS.has(lower)) continue;
+    if (seen.has(lower)) return true;
+    seen.add(lower);
   }
   return false;
 }
@@ -66,20 +87,63 @@ function parseLoopbackPort(portText: string): number | null {
   return Number.isInteger(port) && port >= 1 && port <= 65_535 ? port : null;
 }
 
-/** Local API requests (reads and mutations) must use a canonical loopback Host and same-origin headers. */
-export function isSafeLocalMutationRequest(request: MutationRequestOrigin): boolean {
+export function parseCanonicalLoopbackOrigin(origin: string): CanonicalLoopbackOrigin | null {
+  if (typeof origin !== 'string' || origin.length === 0 || origin.length > 512) return null;
+  if (CONTROL_OR_WHITESPACE.test(origin)) return null;
+  const match = CANONICAL_EXACT_LOOPBACK_ORIGIN.exec(origin);
+  if (!match) return null;
+  const port = parseLoopbackPort(match[1]!);
+  if (port === null) return null;
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return null;
+  }
+  if (
+    url.protocol !== 'http:' ||
+    url.hostname !== '127.0.0.1' ||
+    url.username !== '' ||
+    url.password !== '' ||
+    url.pathname !== '/' ||
+    url.search !== '' ||
+    url.hash !== '' ||
+    url.port !== String(port)
+  ) {
+    return null;
+  }
+  const host = `127.0.0.1:${port}`;
+  return { origin: `http://${host}`, host, port };
+}
+
+/**
+ * Unified loopback HTTP request guard across all API methods (`GET`, `HEAD`, `OPTIONS`, and mutations).
+ * Policy modes:
+ * - `standard-api`: canonical `127.0.0.1:<port>` Host, optional Origin/Referer/Sec-Fetch-Site (`same-origin` or `none`).
+ * - `same-origin-browser`: requires canonical Host and matching Origin; validates Referer and Sec-Fetch-Site when present.
+ * - `source-download`: requires canonical Host and either matching Origin (with Sec-Fetch-Site absent or `same-origin`) or `Sec-Fetch-Site: same-origin`; validates Referer when present.
+ * - `discovery-mutation`: requires Host and Origin matching `expectedOrigin` and `Sec-Fetch-Site: same-origin`.
+ * - `discovery-status-read`: requires Host matching `expectedOrigin`, `Sec-Fetch-Site: same-origin`, and optional Origin matching `expectedOrigin`.
+ */
+export function isSafeLocalLoopbackRequest(
+  request: MutationRequestOrigin,
+  options: LoopbackPolicyOptions = {},
+): boolean {
   if (!request || typeof request !== 'object' || typeof request.method !== 'string') return false;
   const method = request.method.trim().toUpperCase();
   if (!method) return false;
 
-  if (
-    hasDuplicateRawHeader(request.rawHeaders, 'host') ||
-    hasDuplicateRawHeader(request.rawHeaders, 'origin') ||
-    hasDuplicateRawHeader(request.rawHeaders, 'referer') ||
-    hasDuplicateRawHeader(request.rawHeaders, 'sec-fetch-site')
-  ) {
-    return false;
-  }
+  const policy: LoopbackRequestPolicy = options.policy ?? 'standard-api';
+  const expected = options.expectedOrigin !== undefined
+    ? parseCanonicalLoopbackOrigin(options.expectedOrigin)
+    : null;
+  if (options.expectedOrigin !== undefined && expected === null) return false;
+
+  const requireHost = options.requireHost ?? (policy !== 'standard-api' || expected !== null);
+  const requireOrigin = policy === 'same-origin-browser' || policy === 'discovery-mutation';
+  const requireSameOriginFetchSite = policy === 'discovery-mutation' || policy === 'discovery-status-read';
+
+  if (hasDuplicateGuardedRawHeaders(request.rawHeaders)) return false;
 
   const hasHeaders = Boolean(request.headers && typeof request.headers === 'object' && !Array.isArray(request.headers));
   const rawHost = hasHeaders ? lookupHeader(request.headers!, 'host') : request.host;
@@ -88,36 +152,49 @@ export function isSafeLocalMutationRequest(request: MutationRequestOrigin): bool
   const rawFetchSite = hasHeaders ? lookupHeader(request.headers!, 'sec-fetch-site') : request.fetchSite;
 
   const fetchSite = parseSingleHeader(rawFetchSite, { maxLength: 64 });
-  if (fetchSite.present) {
+  if (requireSameOriginFetchSite) {
+    if (!fetchSite.present || fetchSite.invalid || fetchSite.value.toLowerCase() !== 'same-origin') {
+      return false;
+    }
+  } else if (fetchSite.present) {
     if (fetchSite.invalid) return false;
     const normalizedSite = fetchSite.value.toLowerCase();
-    if (normalizedSite !== 'same-origin' && normalizedSite !== 'none') return false;
+    if (policy === 'source-download') {
+      if (normalizedSite !== 'same-origin') return false;
+    } else if (normalizedSite !== 'same-origin' && normalizedSite !== 'none') {
+      return false;
+    }
   }
 
   const host = parseSingleHeader(rawHost, { maxLength: 256 });
   let hostPort: number | null = null;
-  if (request.expectedHost !== undefined) {
-    if (!host.present || host.invalid) return false;
-  }
-  if (host.present) {
+  if (!host.present) {
+    if (requireHost) return false;
+  } else {
     if (host.invalid) return false;
     const hostMatch = CANONICAL_LOOPBACK_HOST.exec(host.value);
     if (!hostMatch) return false;
     hostPort = parseLoopbackPort(hostMatch[1]!);
     if (hostPort === null) return false;
     if (!isLoopbackHostAndOrigin(host.value, undefined)) return false;
-    if (request.expectedHost !== undefined && host.value !== request.expectedHost) return false;
+    if (expected && host.value !== expected.host) return false;
   }
 
   const origin = parseSingleHeader(rawOrigin, { maxLength: 512 });
   let originPort: number | null = null;
-  if (origin.present) {
+  if (!origin.present) {
+    if (requireOrigin) return false;
+    if (policy === 'source-download' && (!fetchSite.present || fetchSite.invalid || fetchSite.value.toLowerCase() !== 'same-origin')) {
+      return false;
+    }
+  } else {
     if (origin.invalid || !host.present || hostPort === null) return false;
     const originMatch = CANONICAL_LOOPBACK_ORIGIN.exec(origin.value);
     if (!originMatch) return false;
     originPort = parseLoopbackPort(originMatch[1]!);
     if (originPort === null || originPort !== hostPort) return false;
     if (!isLoopbackHostAndOrigin((host as { value: string }).value, origin.value)) return false;
+    if (expected && origin.value.toLowerCase() !== expected.origin) return false;
   }
 
   const referer = parseSingleHeader(rawReferer, { allowComma: true, maxLength: MAX_HEADER_LENGTH });
@@ -142,7 +219,16 @@ export function isSafeLocalMutationRequest(request: MutationRequestOrigin): bool
       return false;
     }
     if (originPort !== null && refererPort !== originPort) return false;
+    if (expected && refererPort !== expected.port) return false;
   }
 
   return true;
+}
+
+/** Browser and local API requests must satisfy canonical loopback Host/Origin/Referer/Sec-Fetch-Site validation. */
+export function isSafeLocalMutationRequest(
+  request: MutationRequestOrigin,
+  options: LoopbackPolicyOptions = {},
+): boolean {
+  return isSafeLocalLoopbackRequest(request, options);
 }

@@ -3,7 +3,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const excludedPath = /(?:^|\/)(?:node_modules|dist|build|coverage|\.cache|cache|generated|fixtures|e2e|playwright)(?:\/|$)/i;
+const excludedPath = /(?:^|\/)(?:node_modules|dist|dist-server|build|coverage|\.cache|cache|generated|fixtures|e2e|playwright)(?:\/|$)/i;
 const isUnitTestPath = (path: string) =>
   /^tests\/[^/]+\.test\.ts$/.test(path)
   || /^packages\/[^/]+\/src\/.+\.test\.ts$/.test(path);

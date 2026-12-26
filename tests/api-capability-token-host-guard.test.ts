@@ -493,11 +493,11 @@ test('inline file downloads set X-Content-Type-Options: nosniff and Content-Secu
   const inlineRes = await sendRawHttp(f.port, {
     method: 'GET',
     path: downloadPath,
-    headers: { Host: f.host, [LOCAL_API_TOKEN_HEADER]: f.token },
+    headers: { Host: f.host, 'Sec-Fetch-Site': 'same-origin', [LOCAL_API_TOKEN_HEADER]: f.token },
   });
   assert.equal(inlineRes.status, 200);
   assert.equal(inlineRes.headers['x-content-type-options'], 'nosniff');
-  assert.equal(inlineRes.headers['content-security-policy'], 'sandbox');
+  assert.equal(inlineRes.headers['content-security-policy'], "default-src 'none'; sandbox");
   assert.match(String(inlineRes.headers['content-disposition']), /^inline;/);
 
   // Authenticated via SPA-issued SameSite=Strict boot token cookie (for <object> and <a href>)
@@ -510,5 +510,5 @@ test('inline file downloads set X-Content-Type-Options: nosniff and Content-Secu
   });
   assert.equal(cookieInlineRes.status, 200);
   assert.equal(cookieInlineRes.headers['x-content-type-options'], 'nosniff');
-  assert.equal(cookieInlineRes.headers['content-security-policy'], 'sandbox');
+  assert.equal(cookieInlineRes.headers['content-security-policy'], "default-src 'none'; sandbox");
 });
