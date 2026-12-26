@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+export { normalizeStyleName, collapseStyleName } from './style-normalization.ts';
+
 export const SCHEMA_VERSION = '1.0.0' as const;
 
 // ---------------------------------------------------------------------------
@@ -617,6 +619,9 @@ export const CompositionProfileRefSchema = z.object({
   profileContentSha256: z.string().regex(/^[a-f0-9]{64}$/),
 }).strict();
 export type CompositionProfileRef = z.infer<typeof CompositionProfileRefSchema>;
+
+export const SAFE_ISSUE_PLAN_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+export const SafeIssuePlanIdSchema = z.string().regex(SAFE_ISSUE_PLAN_ID_PATTERN, 'INVALID_ISSUE_PLAN_ID');
 
 export const VersionedIssuePlanSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),

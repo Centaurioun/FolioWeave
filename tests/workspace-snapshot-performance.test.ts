@@ -11,6 +11,7 @@ import {
   IdmlInspectionReport,
   LayoutArchetype,
   SCHEMA_VERSION,
+  collapseStyleName,
 } from '../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { deriveArchetypesFromIdml } from '../packages/issue-planner/src/index.ts';
@@ -24,7 +25,7 @@ import { createFolioWeaveMcpServer } from '../src/server/mcp/server.ts';
 
 function baselineDeriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutArchetype[] {
   if (report.status !== 'parsed' && report.status !== 'partially-parsed') return [];
-  const normalizeSlot = (value: string) => value.normalize('NFC').toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
+  const normalizeSlot = (value: string) => collapseStyleName(value);
   return report.spreads
     .filter((spread) => spread.spreadType === 'document-spread')
     .map((spread, pageIndex) => {
@@ -41,28 +42,28 @@ function baselineDeriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutA
         if (story.unsupportedConstructs.includes('Table')) expectedSlots.add('table');
         if (story.unsupportedConstructs.includes('Footnote')) expectedSlots.add('footnote');
         for (const styleName of [...story.appliedParagraphStyles, ...story.appliedCharacterStyles]) {
-          if (/(?:soru|cevap|r[öo]portaj|s[öo]yle[şs][iı]|[iı]nterv[iı]ew|konu[şs]mac[ıi]|speaker)/.test(normalizeSlot(styleName))) {
+          if (/(?:soru|cevap|roportaj|soylesi|interview|konusmaci|speaker)/.test(normalizeSlot(styleName))) {
             hasInterviewSignal = true;
           }
         }
         for (const styleName of story.appliedParagraphStyles) {
           const normalized = normalizeSlot(styleName);
-          if (/(?:d[iı]pnot|footnote|sonnot|endnote)/.test(normalized)) expectedSlots.add('footnote');
-          else if (/(?:res[iı]malt[ıi]|foto(?:ğraf|graf)?alt[ıi]|altyaz[ıi]|capt[iı]on|cutl[iı]ne)/.test(normalized)) expectedSlots.add('caption');
-          else if (/(?:al[ıi]nt[ıi]|pullquote|blockquote|quote)/.test(normalized)) expectedSlots.add('pullQuote');
-          else if (/(?:yazar|[iı]mza|byl[iı]ne|author|m[üu]ell[iı]f)/.test(normalized)) expectedSlots.add('byline');
+          if (/(?:dipnot|footnote|sonnot|endnote)/.test(normalized)) expectedSlots.add('footnote');
+          else if (/(?:resimalti|foto(?:graf)?alti|altyazi|caption|cutline)/.test(normalized)) expectedSlots.add('caption');
+          else if (/(?:alinti|pullquote|blockquote|quote)/.test(normalized)) expectedSlots.add('pullQuote');
+          else if (/(?:yazar|imza|byline|author|muellif)/.test(normalized)) expectedSlots.add('byline');
           else if (/(?:tablo|table)/.test(normalized)) expectedSlots.add('table');
-          else if (/(?:araba[şs]l[ıi]k|b[öo]l[üu]mba[şs]l[ıi]k|sect[iı]onhead|subhead(?:[iı]ng)?|head[iı]ng|^h[2-6]$)/.test(normalized)) expectedSlots.add('heading');
-          else if (/(?:altba[şs]l[ıi]k|subt[iı]tle|deck|dek|spot|k[iı]cker|[üu]stba[şs]l[ıi]k)/.test(normalized)) expectedSlots.add('subtitle');
-          else if (/(?:anaba[şs]l[ıi]k|ba[şs]l[ıi]k|headl[iı]ne|t[iı]tle|^h1$|man[şs]et)/.test(normalized)) expectedSlots.add('headline');
-          else if (/(?:g[öo]vde|met[iı]n|body|text|paragraf|normal|d[üu]zyaz[ıi])/.test(normalized)) {
+          else if (/(?:arabaslik|bolumbaslik|sectionhead|heading|^h[2-6]$)/.test(normalized)) expectedSlots.add('heading');
+          else if (/(?:altbaslik|subtitle|subhead|deck|dek|spot|kicker|ustbaslik)/.test(normalized)) expectedSlots.add('subtitle');
+          else if (/(?:anabaslik|baslik|headline|title|^h1$|manset)/.test(normalized)) expectedSlots.add('headline');
+          else if (/(?:govde|metin|body|text|paragraf|normal|duzyazi)/.test(normalized)) {
             expectedSlots.add('body');
             hasBodyContent = true;
           } else {
             hasBodyContent = true;
           }
         }
-        if (story.paragraphCount >= 2 || story.wordCount >= 30) {
+        if (story.wordCount >= 80) {
           hasBodyContent = true;
         }
       }
@@ -220,7 +221,7 @@ test('deriveArchetypesFromIdml matches naive quadratic baseline with Turkish tr-
   const expected = baselineDeriveArchetypesFromIdml(report);
   assert.deepEqual(actual, expected);
   assert.equal(actual.length, 3);
-  assert.deepEqual(actual[0]!.expectedSlots, ['body', 'byline', 'caption', 'heading', 'headline', 'image', 'pullQuote', 'subtitle']);
+  assert.deepEqual(actual[0]!.expectedSlots, ['byline', 'caption', 'heading', 'headline', 'image', 'pullQuote', 'subtitle']);
   assert.equal(actual[0]!.recommendedColumns, 3);
   assert.deepEqual(actual[1]!.expectedSlots, ['body']);
   assert.deepEqual(actual[2]!.expectedSlots, ['body']);
@@ -291,10 +292,11 @@ test('GET /api/projects/:projectId gzip-compresses when requested and falls back
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   const baseUrl = `http://127.0.0.1:${address.port}`;
+  const localApiToken = String(app.locals.localApiToken);
 
   try {
     const gzipRes = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
-      headers: { 'Accept-Encoding': 'gzip, deflate' },
+      headers: { 'Accept-Encoding': 'gzip, deflate', 'X-FolioWeave-Local-Token': localApiToken },
     });
     assert.equal(gzipRes.statusCode, 200);
     assert.equal(gzipRes.headers['content-encoding'], 'gzip');
@@ -302,14 +304,14 @@ test('GET /api/projects/:projectId gzip-compresses when requested and falls back
     assert.equal(gzipRes.headers['vary'], 'Accept-Encoding');
 
     const plainRes = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
-      headers: { 'Accept-Encoding': 'identity' },
+      headers: { 'Accept-Encoding': 'identity', 'X-FolioWeave-Local-Token': localApiToken },
     });
     assert.equal(plainRes.statusCode, 200);
     assert.equal(plainRes.headers['content-encoding'], undefined);
     assert.equal(plainRes.headers['vary'], 'Accept-Encoding');
 
     const refusedGzipRes = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
-      headers: { 'Accept-Encoding': 'gzip;q=0' },
+      headers: { 'Accept-Encoding': 'gzip;q=0', 'X-FolioWeave-Local-Token': localApiToken },
     });
     assert.equal(refusedGzipRes.statusCode, 200);
     assert.equal(refusedGzipRes.headers['content-encoding'], undefined);
@@ -320,7 +322,7 @@ test('GET /api/projects/:projectId gzip-compresses when requested and falls back
     assert.ok(gzipRes.body.byteLength < plainRes.body.byteLength);
 
     const missingRes = await rawHttpRequest(baseUrl, '/api/projects/does-not-exist', {
-      headers: { 'Accept-Encoding': 'gzip' },
+      headers: { 'Accept-Encoding': 'gzip', 'X-FolioWeave-Local-Token': localApiToken },
     });
     assert.equal(missingRes.statusCode, 404);
   } finally {
@@ -386,6 +388,8 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   const baseUrl = `http://127.0.0.1:${address.port}`;
+  const authHeaders = { 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) };
+  const jsonHeaders = { 'Content-Type': 'application/json', ...authHeaders };
 
   // Forbid getWorkspaceSnapshot for all narrow routes and MCP overview below
   repository.getWorkspaceSnapshot = () => {
@@ -394,18 +398,22 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
 
   try {
     // 1. GET /api/render-jobs
-    const jobsRes = await fetch(`${baseUrl}/api/render-jobs?projectId=${project.projectId}`);
+    const jobsRes = await fetch(`${baseUrl}/api/render-jobs?projectId=${project.projectId}`, {
+      headers: authHeaders,
+    });
     assert.equal(jobsRes.status, 200);
     assert.deepEqual((await jobsRes.json()).jobs, []);
 
-    const jobsMissing = await fetch(`${baseUrl}/api/render-jobs?projectId=missing-proj`);
+    const jobsMissing = await fetch(`${baseUrl}/api/render-jobs?projectId=missing-proj`, {
+      headers: authHeaders,
+    });
     assert.equal(jobsMissing.status, 404);
     assert.equal((await jobsMissing.json()).error, 'PROJECT_NOT_FOUND');
 
     // 2. POST /api/render-jobs
     const createJobRes = await fetch(`${baseUrl}/api/render-jobs`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         projectId: project.projectId,
         issuePlanId: updatedPlan.planId,
@@ -417,7 +425,7 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
 
     const badJobRes = await fetch(`${baseUrl}/api/render-jobs`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         projectId: project.projectId,
         issuePlanId: 'nonexistent-plan',
@@ -431,7 +439,7 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
     // 3. POST /api/ai/consent & POST /api/ai/suggest-article
     const consentRes = await fetch(`${baseUrl}/api/ai/consent`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         projectId: project.projectId,
         articleId: docxIngest.article!.articleId,
@@ -445,7 +453,7 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
 
     const suggestRes = await fetch(`${baseUrl}/api/ai/suggest-article`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         projectId: project.projectId,
         articleId: docxIngest.article!.articleId,
@@ -458,7 +466,7 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
 
     const missingArticleRes = await fetch(`${baseUrl}/api/ai/consent`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         projectId: project.projectId,
         articleId: 'missing-article',
@@ -472,7 +480,7 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
     // 4. POST /api/operations/validate
     const validateRes = await fetch(`${baseUrl}/api/operations/validate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         fileId: idmlIngest.file.fileId,
         operation: {
@@ -493,7 +501,7 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
     // 5. POST /api/issue-plans/:id/production-output
     const prodRes = await fetch(`${baseUrl}/api/issue-plans/${updatedPlan.planId}/production-output`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         projectId: project.projectId,
         layoutFileId: idmlIngest.file.fileId,

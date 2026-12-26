@@ -1,28 +1,30 @@
-import { IdmlStoryRecord, IdmlStyleRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
+import {
+  IdmlStoryRecord,
+  IdmlStyleRecord,
+  IdmlTextFrameRecord,
+  collapseStyleName,
+  normalizeStyleName,
+} from '../../../contracts/src/index.ts';
 import { ExtractedTypographyHierarchy } from './types.ts';
 
-function normalizeTurkish(value: string): string {
-  return value.normalize('NFC').toLocaleLowerCase('tr-TR');
-}
-
 function classifyParagraphStyleRole(styleName: string, size: number | null): string {
-  const name = normalizeTurkish(styleName);
-  // Specificity-ordered role matchers: compound roles MUST precede generic başlık/head/title
-  // Note: under tr-TR toLocaleLowerCase, ASCII 'I' becomes 'ı', so English patterns accept [iı].
-  if (/(?:d[iı]pnot|footnote|sonnot|endnote)/.test(name)) return 'footnote';
-  if (/(?:res[iı]m[\s_-]*alt[ıi]|foto(?:ğraf|graf)?[\s_-]*alt[ıi]|alt[\s_-]*yaz[ıi]|altyaz[ıi]|capt[iı]on|cutl[iı]ne)/.test(name)) return 'caption';
-  if (/(?:al[ıi]nt[ıi]|pull[\s_-]*quote|pullquote|blockquote|quote)/.test(name)) return 'pullquote';
-  if (/(?:yazar|[iı]mza|byl[iı]ne|author|m[üu]ell[iı]f)/.test(name)) return 'byline';
-  if (/(?:ara[\s_-]*ba[şs]l[ıi]k|alt[\s_-]*ara[\s_-]*ba[şs]l[ıi]k|b[öo]l[üu]m[\s_-]*ba[şs]l[ıi]k|sect[iı]on[\s_-]*head|sub[\s_-]*head(?:[iı]ng)?|subhead(?:[iı]ng)?|head[iı]ng|\bh[2-6]\b)/.test(name)) return 'heading';
-  if (/(?:alt[\s_-]*ba[şs]l[ıi]k|altba[şs]l[ıi]k|subt[iı]tle|sub[\s_-]*t[iı]tle|deck|dek|spot|k[iı]cker|[üu]st[\s_-]*ba[şs]l[ıi]k)/.test(name)) return 'subtitle';
-  if (/(?:ana[\s_-]*ba[şs]l[ıi]k|ba[şs]l[ıi]k|headl[iı]ne|t[iı]tle|\bh1\b|man[şs]et)/.test(name)) return 'headline';
-  if (/(?:g[öo]vde|met[iı]n|body|text|paragraf|normal|d[üu]z[\s_-]*yaz[ıi])/.test(name)) return 'body';
+  const name = normalizeStyleName(styleName);
+  const collapsed = collapseStyleName(styleName);
+  // Specificity-ordered role matchers: compound roles MUST precede generic baslik/head/title
+  if (/(?:dipnot|footnote|sonnot|endnote)/.test(collapsed)) return 'footnote';
+  if (/(?:resimalti|foto(?:graf)?alti|altyazi|caption|cutline)/.test(collapsed)) return 'caption';
+  if (/(?:alinti|pullquote|blockquote|quote)/.test(collapsed)) return 'pullquote';
+  if (/(?:yazar|imza|byline|author|muellif)/.test(collapsed)) return 'byline';
+  if (/(?:arabaslik|altarabaslik|bolumbaslik|sectionhead|subhead(?:ing)?|heading)/.test(collapsed) || /\b(?:ara|h[2-6])\b/.test(name)) return 'heading';
+  if (/(?:altbaslik|subtitle|deck|dek|ustbaslik)/.test(collapsed) || /\b(?:spot|kicker)\b/.test(name)) return 'subtitle';
+  if (/(?:anabaslik|baslik|headline|title|manset)/.test(collapsed) || /\b(?:head|h1)\b/.test(name)) return 'headline';
+  if (/(?:govde|metin|body|text|paragraf|normal|duzyazi)/.test(collapsed)) return 'body';
 
   // Point-size fallbacks only when no explicit role name matched
   if (size !== null && size >= 20) return 'headline';
   if (size !== null && size >= 12 && size < 20) return 'subtitle';
   if (size !== null && size < 8.5) return 'caption';
-  return 'body';
+  return 'unclassified';
 }
 
 export function extractTypographyHierarchy(
@@ -82,8 +84,8 @@ export function extractTypographyHierarchy(
           b.wordWeight - a.wordWeight ||
           b.storyCount - a.storyCount ||
           b.completeness - a.completeness ||
-          Number(/(?:g[öo]vde|met[iı]n|body|text)/.test(normalizeTurkish(b.entry.styleName))) -
-            Number(/(?:g[öo]vde|met[iı]n|body|text)/.test(normalizeTurkish(a.entry.styleName))) ||
+          Number(/(?:govde|metin|body|text)/.test(collapseStyleName(b.entry.styleName))) -
+            Number(/(?:govde|metin|body|text)/.test(collapseStyleName(a.entry.styleName))) ||
           a.entry.styleName.localeCompare(b.entry.styleName, 'tr-TR')
         )[0]!.entry
       : null;
