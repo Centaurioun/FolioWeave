@@ -13,6 +13,7 @@ import type {
 } from './content-ledger.ts';
 import { buildDocxMediaLibrary, type DocxMediaPreparationOptions } from './media-preparation.ts';
 import { prepareDocxFieldReference } from './reference-preparation.ts';
+import { decodeXmlEntities } from './xml-entities.ts';
 
 export const AcademicRichObjectKindSchema = z.enum([
   'table',
@@ -131,7 +132,7 @@ function collectPlainText(nodes: XmlNode[]): string {
   let out = '';
   for (const node of nodes) {
     if ('#text' in node) {
-      out += String(node['#text'] ?? '');
+      out += decodeXmlEntities(String(node['#text'] ?? ''));
       continue;
     }
     const name = getTagName(node);
