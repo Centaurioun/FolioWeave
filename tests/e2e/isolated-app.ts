@@ -21,12 +21,14 @@ const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
 const port = Number(process.env.E2E_PORT);
 
 async function start() {
-  const lease = await acquireProjectWriterLease(dataRoot, { createRoot: false, adjustRootPermissions: false });
+  let lease: Awaited<ReturnType<typeof acquireProjectWriterLease>> | undefined;
   let closeAfterStartupFailure: (() => Promise<void>) | undefined;
   let closeSpaAfterStartupFailure: (() => Promise<void>) | undefined;
   try {
+    lease = await acquireProjectWriterLease(dataRoot, { createRoot: false, adjustRootPermissions: false });
+    const activeLease = lease;
     const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
-    bindProjectRepository(lease, repository);
+    bindProjectRepository(activeLease, repository);
     const app = await createAppServer({
       projectRepository: repository,
       dataRoot,
@@ -60,7 +62,7 @@ async function start() {
     closeSpaAfterStartupFailure = () => spa.close();
     const listener = app.listen(port, '127.0.0.1');
     closeAfterStartupFailure = async () => {
-      await closeServerAndDrainWriter(listener, spa, lease);
+      await closeServerAndDrainWriter(listener, spa, activeLease);
     };
     await new Promise<void>((resolve, reject) => {
       const onListening = () => {
@@ -78,7 +80,7 @@ async function start() {
     const shutdown = () => {
       if (shutdownStarted) return;
       shutdownStarted = true;
-      void closeServerAndDrainWriter(listener, spa, lease).then(() => {
+      void closeServerAndDrainWriter(listener, spa, activeLease).then(() => {
         try {
           rmSync(dataRoot, { recursive: true, force: true });
         } catch (error) {
@@ -103,7 +105,7 @@ async function start() {
             console.error('FolioWeave E2E startup cleanup could not close the SPA server.', spaError);
           }
         }
-        await lease.release();
+        if (lease) await lease.release();
       }
     } catch (cleanupError) {
       console.error('FolioWeave E2E startup failed and writer cleanup also failed; data root preserved.', {
