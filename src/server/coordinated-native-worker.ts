@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import {
   executeCoordinatedNativePublishingPipeline,
+  verifyNativePublishingApprovalWithKey,
   type NativePublishingRequest,
   type NativeJobDispatchTransitionReceipt,
+  type VerifyNativePublishingApproval,
 } from '../../packages/native-bridge/src/native-publishing-engine.ts';
 import type { TrustedExecutionInput, TrustedExecutionWorker } from './execution-coordinator.ts';
 
@@ -31,6 +33,7 @@ export interface CoordinatedNativeWorkerOptions<Scope> {
   readonly trustedDataRoot: string;
   readonly approvalHmacKey?: string;
   readonly resolveRequest: (input: TrustedExecutionInput<Scope>) => Promise<ResolvedCoordinatedNativeRequest>;
+  readonly verifyApproval?: VerifyNativePublishingApproval;
 }
 
 /** Construct once in trusted server configuration. The engine owns the host
@@ -40,7 +43,28 @@ export interface CoordinatedNativeWorkerOptions<Scope> {
 export function createCoordinatedNativeWorker<Scope>(
   options: CoordinatedNativeWorkerOptions<Scope>,
 ): TrustedExecutionWorker<Scope> {
-  const { trustedDataRoot, approvalHmacKey, resolveRequest } = options;
+  const { trustedDataRoot, approvalHmacKey, resolveRequest, verifyApproval } = options;
+  const effectiveVerifyApproval: VerifyNativePublishingApproval | undefined =
+    verifyApproval ?? (approvalHmacKey !== undefined
+      ? (
+          approval,
+          request,
+          sourceDocxSha256,
+          templateInddSha256,
+          outputScope,
+          approvedPdfExportPreset,
+          composedIdmlSha256,
+        ) => verifyNativePublishingApprovalWithKey(
+          approval,
+          request,
+          sourceDocxSha256,
+          templateInddSha256,
+          outputScope,
+          approvedPdfExportPreset,
+          composedIdmlSha256,
+          approvalHmacKey,
+        )
+      : undefined);
   return async (input) => {
     const { request, binding, assertFresh } = await resolveRequest(input);
     if (binding.runId !== input.runId || binding.actorId !== input.actorId ||
@@ -70,7 +94,7 @@ export function createCoordinatedNativeWorker<Scope>(
         jobId: info.jobId, previousState: 'queued', nextState: 'running',
         jobVersion: 2, transitionDigest, hostLockId: info.hostLockId, committedAt,
       };
-    }, trustedDataRoot, (info) => input.prepareHostLock(info), assertFresh, approvalHmacKey);
+    }, trustedDataRoot, (info) => input.prepareHostLock(info), assertFresh, effectiveVerifyApproval);
     if (!dispatched || receipt.ok !== true || receipt.jobId !== binding.jobId) {
       throw new Error('COORDINATED_NATIVE_RESULT_BINDING_MISMATCH');
     }

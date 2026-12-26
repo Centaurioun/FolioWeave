@@ -9,6 +9,7 @@ import {
   verifyAndHashRegularFile,
   type AppleEventScriptRunner,
 } from './appleevent-runner.ts';
+import { buildScrubbedChildEnv } from './child-env.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -16,9 +17,6 @@ const POPPLER_SEARCH_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'] 
 const TRUSTED_POPPLER_PREFIXES = ['/opt/homebrew/', '/usr/local/', '/usr/', '/bin/'] as const;
 const POPPLER_TIMEOUT_MS = 10_000;
 const POPPLER_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
-const POPPLER_CHILD_ENV: Readonly<Record<string, string>> = Object.freeze({
-  PATH: '/usr/bin:/bin',
-});
 const AUTHENTICATED_POPPLER_BRAND: unique symbol = Symbol('folioweave.authenticatedPopplerExtraction');
 
 export type HonestProofClassification = 'native-produced-unreviewed';
@@ -827,7 +825,7 @@ export async function inspectExportedPdfFile(
         shell: false,
         timeout: POPPLER_TIMEOUT_MS,
         maxBuffer: POPPLER_MAX_BUFFER_BYTES,
-        env: POPPLER_CHILD_ENV,
+        env: buildScrubbedChildEnv(),
       });
       infoStdout = String(infoRes.stdout ?? '');
 
@@ -835,7 +833,7 @@ export async function inspectExportedPdfFile(
         shell: false,
         timeout: POPPLER_TIMEOUT_MS,
         maxBuffer: POPPLER_MAX_BUFFER_BYTES,
-        env: POPPLER_CHILD_ENV,
+        env: buildScrubbedChildEnv(),
       });
       textStdout = String(textRes.stdout ?? '');
     } catch (error) {

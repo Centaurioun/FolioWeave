@@ -3,6 +3,7 @@ import { opendir, open } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { homedir, platform, arch } from 'node:os';
 import { join } from 'node:path';
+import { buildScrubbedChildEnv } from './child-env.ts';
 
 const MAX_ENTRIES_PER_ROOT = 128;
 const MAX_PLIST_BYTES = 128 * 1024;
@@ -111,15 +112,29 @@ function plistVersion(xml: string): string | undefined {
   return validVersion(value) ? value : undefined;
 }
 
+export type BinaryPlistExecFile = (
+  file: string,
+  args: readonly string[],
+  options: {
+    encoding: 'utf8';
+    timeout: number;
+    maxBuffer: number;
+    shell: false;
+    windowsHide: true;
+    env: Record<string, string>;
+  },
+  callback: (error: Error | null, stdout: string) => void,
+) => void;
+
 export function readBinaryPlistVersion(
   plistPath: string,
-  execFileImpl: typeof execFile = execFile,
+  execFileImpl: BinaryPlistExecFile = execFile,
 ): Promise<string | undefined> {
   return new Promise((resolve) => {
     // Fixed macOS metadata parser, fixed key and argv, no shell and no app launch.
     execFileImpl('/usr/bin/plutil', ['-extract', 'CFBundleShortVersionString', 'raw', '-o', '-', plistPath], {
       encoding: 'utf8', timeout: 1_500, maxBuffer: 4_096, shell: false, windowsHide: true,
-      env: { PATH: '/usr/bin:/bin' },
+      env: buildScrubbedChildEnv(),
     }, (error, stdout) => resolve(!error && validVersion(stdout.trim()) ? stdout.trim() : undefined));
   });
 }
@@ -189,7 +204,7 @@ export function createMacOSHostInventorySource(options: MacOSHostInventoryOption
       return found.slice(0, MAX_ENTRIES_PER_ROOT * 2).sort();
     },
     async readBundleMetadata(bundlePath) {
-      const version = await boundedPlistVersion(bundlePath, options.readBinaryPlistVersion ?? readBinaryPlistVersion);
+      const version = await boundedPlistVersion(bundlePath, options.readBinaryPlistVersion ?? ((plistPath) => readBinaryPlistVersion(plistPath)));
       return version ? { version } : undefined;
     },
   };
