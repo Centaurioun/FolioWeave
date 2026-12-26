@@ -29,6 +29,7 @@ import {
   IssueCompositionRequestSchema,
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
+  resolveIssueCompositionStyleMapping,
   SAFE_ISSUE_PLAN_ID_PATTERN,
   SafeIssuePlanIdSchema,
   SCHEMA_VERSION,
@@ -518,8 +519,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
           entry.orderIndex !== requested.blocks[entryIndex]?.orderIndex || entry.role !== requested.blocks[entryIndex]?.role)) {
           throw new Error(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
         }
-        const paragraphs = ledger.entries.map((entry) => {
-          const mapping = requested.roleStyleMappings.find((item) => item.role === entry.role);
+        const paragraphs = ledger.entries.map((entry, entryIndex) => {
+          const segment = article.segments[entryIndex];
+          const mapping = resolveIssueCompositionStyleMapping(requested.roleStyleMappings, {
+            role: entry.role,
+            styleName: segment?.styleName ?? null,
+          });
           if (!mapping?.paragraphStyleId) throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${entry.role}`);
           return { text: entry.text, paragraphStyleId: mapping.paragraphStyleId, characterStyleId: mapping.characterStyleId };
         });
