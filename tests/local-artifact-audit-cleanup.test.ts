@@ -568,8 +568,8 @@ test('restoreApplicationBackup keeps the integrity error prefix and lists exact 
 
 test('package.json scripts and local-data-protection.md document offline artifact audit and cleanup commands', async () => {
   const pkg = JSON.parse(await readFile('package.json', 'utf8')) as { scripts: Record<string, string> };
-  assert.equal(pkg.scripts['backup:audit-artifacts'], 'tsx tools/local-backup.ts audit-artifacts');
-  assert.equal(pkg.scripts['backup:cleanup-artifacts'], 'tsx tools/local-backup.ts cleanup-artifacts');
+  assert.equal(pkg.scripts['backup:audit-artifacts'], 'node dist-server/local-backup.js audit-artifacts');
+  assert.equal(pkg.scripts['backup:cleanup-artifacts'], 'node dist-server/local-backup.js cleanup-artifacts');
 
   const doc = await readFile('docs/security/local-data-protection.md', 'utf8');
   assert.match(doc, /audit-artifacts/);
