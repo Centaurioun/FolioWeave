@@ -11,7 +11,7 @@ import {
   createApplicationBackup,
   restoreApplicationBackup,
 } from '../src/server/local-backup.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { openExecutionAuthority, executionAdmissionRequestDigest } from '../src/server/execution-authority-store.ts';
@@ -34,15 +34,19 @@ const ZERO_DIGEST = '0'.repeat(64);
 
 async function seedBaseDataRoot(dataRoot: string) {
   await mkdir(dataRoot, { mode: 0o700 });
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
-  await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Synthetic Quiescence', publicationTitle: 'Test Journal' });
-  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
-  await artifacts.load();
-  await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('synthetic source bytes') });
-  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
-  await jobs.load();
-  return { repository, project, artifacts, jobs };
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  try {
+    await repository.ensureInitialized();
+    const project = repository.createProject({ name: 'Synthetic Quiescence', publicationTitle: 'Test Journal' });
+    const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+    await artifacts.load();
+    await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('synthetic source bytes') });
+    const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+    await jobs.load();
+    return { project, artifacts, jobs };
+  } finally {
+    await releaseLeasedTestProjectRepository(repository);
+  }
 }
 
 function makeClaimEvent(overrides: Record<string, unknown> = {}) {
@@ -78,6 +82,7 @@ async function startTestServer(app: Awaited<ReturnType<typeof createAppServer>>)
   let closed = false;
   return {
     origin,
+    localApiToken: String(app.locals.localApiToken),
     close: () => {
       if (closed) return Promise.resolve();
       closed = true;
@@ -87,11 +92,12 @@ async function startTestServer(app: Awaited<ReturnType<typeof createAppServer>>)
   };
 }
 
-async function pairLoopbackSession(origin: string, secret: string): Promise<string> {
+async function pairLoopbackSession(origin: string, localApiToken: string, secret: string): Promise<string> {
   const response = await fetch(`${origin}/api/local-identity/pair`, {
     method: 'POST',
     headers: {
       Origin: origin,
+      'X-FolioWeave-Local-Token': localApiToken,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ pairingSecret: secret }),
@@ -396,7 +402,7 @@ test('restored dataRoot fails closed on external executionAuthorityRoot and HMAC
 
   // Start server against restored dataRoot with external overrides -> routes must fail closed with 503.
   const pairingSecret = 'synthetic-pairing-secret-for-restore-fencing-test-12345';
-  const restoredRepo = new ProjectRepository(path.join(restoredRoot, 'projects-v1'));
+  const restoredRepo = await createLeasedTestProjectRepository(restoredRoot);
   await restoredRepo.ensureInitialized();
   const fencedApp = await createAppServer({
     dataRoot: restoredRoot,
@@ -408,10 +414,14 @@ test('restored dataRoot fails closed on external executionAuthorityRoot and HMAC
   const fencedServer = await startTestServer(fencedApp);
   t.after(() => fencedServer.close());
 
-  const cookie = await pairLoopbackSession(fencedServer.origin, pairingSecret);
+  const cookie = await pairLoopbackSession(fencedServer.origin, fencedServer.localApiToken, pairingSecret);
 
   // Projects remain readable while restore marker is present.
-  const projectsRes = await fetch(`${fencedServer.origin}/api/projects`);
+  const projectsRes = await fetch(`${fencedServer.origin}/api/projects`, {
+    headers: {
+      'X-FolioWeave-Local-Token': fencedServer.localApiToken,
+    },
+  });
   assert.equal(projectsRes.status, 200);
 
   // Execution-authority routes refuse external root & key with 503 actionable re-provisioning error.
@@ -419,6 +429,7 @@ test('restored dataRoot fails closed on external executionAuthorityRoot and HMAC
     method: 'POST',
     headers: {
       Origin: fencedServer.origin,
+      'X-FolioWeave-Local-Token': fencedServer.localApiToken,
       Cookie: cookie,
       'Content-Type': 'application/json',
     },
@@ -457,11 +468,12 @@ test('restored dataRoot fails closed on external executionAuthorityRoot and HMAC
   const recoveredServer = await startTestServer(recoveredApp);
   t.after(() => recoveredServer.close());
 
-  const recoveredCookie = await pairLoopbackSession(recoveredServer.origin, pairingSecret);
+  const recoveredCookie = await pairLoopbackSession(recoveredServer.origin, recoveredServer.localApiToken, pairingSecret);
   const recoveredStatusRes = await fetch(`${recoveredServer.origin}/api/operations/execution-authority/status`, {
     method: 'POST',
     headers: {
       Origin: recoveredServer.origin,
+      'X-FolioWeave-Local-Token': recoveredServer.localApiToken,
       Cookie: recoveredCookie,
       'Content-Type': 'application/json',
     },
