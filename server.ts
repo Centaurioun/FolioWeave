@@ -9,7 +9,7 @@ import {
   DryRunStructuralRendererAdapter,
 } from './packages/renderer-contracts/src/index.ts';
 import { buildDocxFidelityLedger } from './packages/docx-core/src/index.ts';
-import { composeIdmlStories } from './packages/idml-core/src/index.ts';
+import { composeIdmlStoriesWithSessions } from './packages/idml-core/src/index.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
 import { projectRepository } from './src/server/repository.ts';
 import { composeOverflowSafeV1 } from './src/server/overflow-composition-profile.ts';
@@ -173,8 +173,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
         });
         return { storyId: requested.targetStoryId, paragraphs };
       });
-      const result = await composeIdmlStories({ source: sourceIdmlBytes, replacements });
-      const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements);
+      const { result, sourceSession, outputSession } = await composeIdmlStoriesWithSessions({ source: sourceIdmlBytes, replacements });
+      const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements, { sourceSession, outputSession });
       return {
         bytes: result.buffer,
         warnings: result.warnings,

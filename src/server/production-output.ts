@@ -97,15 +97,23 @@ function validateInput(input: IssueProductionOutputInput): {
     if (!articlesById.has(articleId)) throw new Error(`Issue plan article is unavailable: ${articleId}`);
   }
 
+  const storiesById = new Map(input.layoutReport.stories.map((candidate) => [candidate.storyId, candidate]));
+  const visibleDocFrameIdsByStoryId = new Map<string, string[]>();
+  for (const frame of input.layoutReport.textFrames) {
+    if (frame.parentStoryId && frame.spreadType === 'document-spread' && frame.isVisible) {
+      const bucket = visibleDocFrameIdsByStoryId.get(frame.parentStoryId);
+      if (bucket) bucket.push(frame.frameId);
+      else visibleDocFrameIdsByStoryId.set(frame.parentStoryId, [frame.frameId]);
+    }
+  }
+
   const warnings: string[] = [];
   const placements = plan.articles.map((item): PlacementRecord => {
     const notes = item.notes ? [item.notes] : [];
-    const story = item.targetStoryId ? input.layoutReport.stories.find(candidate => candidate.storyId === item.targetStoryId) : null;
+    const story = item.targetStoryId ? storiesById.get(item.targetStoryId) ?? null : null;
     const scopeMatches = item.targetIssueFileId === input.layoutFile.fileId;
     const storyActive = story?.isActive === true && story.storyContext === 'document-active';
-    const targetFrameIds = story ? input.layoutReport.textFrames
-      .filter(frame => frame.parentStoryId === story.storyId && frame.spreadType === 'document-spread' && frame.isVisible)
-      .map(frame => frame.frameId) : [];
+    const targetFrameIds = story ? [...(visibleDocFrameIdsByStoryId.get(story.storyId) ?? [])] : [];
     if (!scopeMatches) {
       const message = `${item.articleId}: bağlı IDML kaynak dosyası yok veya farklı; çıktı eşleştirmesi inceleme bekliyor.`;
       warnings.push(message);
@@ -159,9 +167,11 @@ function validateInput(input: IssueProductionOutputInput): {
 export async function buildIssueProductionOutput(input: IssueProductionOutputInput): Promise<IssueProductionOutput> {
   const { plan, articlesById, warnings, placements } = validateInput(input);
   const zip = new JSZip();
-  const put = (path: string, bytes: Buffer | string) => zip.file(path, bytes, { date: ZIP_DATE, createFolders: false });
+  const put = (path: string, bytes: Buffer | string, compression: 'STORE' | 'DEFLATE' = 'DEFLATE') =>
+    zip.file(path, bytes, { date: ZIP_DATE, createFolders: false, compression });
 
-  put('sources/layout.idml', input.layoutBytes);
+  // Nested IDML and DOCX payloads are already ZIP-compressed containers; STORE avoids redundant DEFLATE CPU work.
+  put('sources/layout.idml', input.layoutBytes, 'STORE');
   const articleSourceFileIds: string[] = [];
   const sourceArticleSha256: Record<string, string> = {};
   const articleLedgers: Array<{ articleId: string; sourceFileId: string; sourceSha256: string; path: string }> = [];
@@ -171,7 +181,7 @@ export async function buildIssueProductionOutput(input: IssueProductionOutputInp
     if (sourceDocxBytes) {
       if (sha256(sourceDocxBytes) !== article.sourceSha256) throw new Error(`DOCX source hash mismatch: ${article.sourceFileId}`);
       const sourcePath = `sources/article-${safeArticleKey(article.articleId)}.docx`;
-      put(sourcePath, sourceDocxBytes);
+      put(sourcePath, sourceDocxBytes, 'STORE');
       articleSourceFileIds.push(article.sourceFileId);
       sourceArticleSha256[article.sourceFileId] = article.sourceSha256;
     } else {
