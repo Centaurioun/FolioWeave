@@ -145,12 +145,12 @@ async function handleJson<T>(res: Response): Promise<T> {
 }
 
 export const api = {
-  getHealth(): Promise<HealthResponse> {
-    return fetch('/api/health').then((r) => handleJson<HealthResponse>(r));
+  getHealth(signal?: AbortSignal): Promise<HealthResponse> {
+    return fetch('/api/health', { signal }).then((r) => handleJson<HealthResponse>(r));
   },
 
-  listProjects(): Promise<{ projects: ProjectRecord[] }> {
-    return fetch('/api/projects').then((r) => handleJson<{ projects: ProjectRecord[] }>(r));
+  listProjects(signal?: AbortSignal): Promise<{ projects: ProjectRecord[] }> {
+    return fetch('/api/projects', { signal }).then((r) => handleJson<{ projects: ProjectRecord[] }>(r));
   },
 
   createProject(payload: {
@@ -165,7 +165,7 @@ export const api = {
     }).then((r) => handleJson<{ project: ProjectRecord }>(r));
   },
 
-  async getProjectSnapshot(projectId: string): Promise<WorkspaceSnapshot> {
+  async getProjectSnapshot(projectId: string, signal?: AbortSignal): Promise<WorkspaceSnapshot> {
     const cached = snapshotEtagCache.get(projectId);
     const headers: Record<string, string> = {};
     if (cached?.etag) {
@@ -173,10 +173,11 @@ export const api = {
     }
     const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}?projection=compact`, {
       headers,
+      signal,
     });
     if (response.status === 304 && cached) {
       const nextEtag = response.headers.get('etag');
-      if (nextEtag && nextEtag !== cached.etag) {
+      if (nextEtag && nextEtag !== cached.etag && !signal?.aborted) {
         snapshotEtagCache.set(projectId, { etag: nextEtag, snapshot: cached.snapshot });
       }
       return cached.snapshot;
@@ -184,10 +185,10 @@ export const api = {
     const payload = await handleJson<CompactWorkspaceSnapshot>(response);
     const snapshot: WorkspaceSnapshot = {
       ...payload,
-      archetypes: payload.archetypes ?? payload.designProfile.archetypes,
+      archetypes: payload.archetypes ?? payload.designProfile?.archetypes ?? [],
     };
     const etag = response.headers.get('etag');
-    if (etag) {
+    if (etag && !signal?.aborted) {
       snapshotEtagCache.set(projectId, { etag, snapshot });
     }
     return snapshot;
