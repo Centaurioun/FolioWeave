@@ -108,3 +108,11 @@ Live inventory: 194 total, 103 open, 88 merged, 3 closed, 26 drafts, 71 open Sti
 | `Centaurioun/FolioWeave` #187 — `[Solution 2/3] Production packaging breaks stripped installs and offline loading` | `b52d0175a7c1d16f600df1a8be7d0d506be5e034` | `index.html`, `package.json`, `server.ts`, `tests/production-packaging-offline.test.ts`; production startup and offline assets; no MCP implementation | `50f7fa4be400bf1618113af244bd743f3e62651c` → `8917feec905ac3bd8f0edf3e00616ed73cbabd06`; tree `92e1850a314722990846418e0df2a5f51c36e1ab` | `INTEGRATED_VERIFIED`; candidate CI `51905891837` and post-merge CI `51908723135` passed. Fresh Bun production-only frozen install and supported Node 22.23.3 synthetic loopback startup passed; independent exact-diff review found no blocker. Full local suite has the same matched sandbox preflight limitation as target (1,307/1,308 vs 1,304/1,305). |
 
 R28 registered `FW-STITCH-GOV-CORRECTION-001` for the erroneous prior MCP classification. The instruction to qualify #187 as MCP is withdrawn; no replacement PR is established. See the full receipt and present-state continuity ledger in the qualification register.
+
+### Portfolio delta — #192 (2026-12-26T06:35Z)
+
+- **Candidate:** #192, “Unused dependencies, unpinned runtimes, and stale scripts (Solution 1/3)”.
+- **Exact head / target:** `da7fa4825db2fc935eafd9b510eb4fbaded2c09f` / `8917feec905ac3bd8f0edf3e00616ed73cbabd06`.
+- **Net contribution:** add `tests/manifest-hygiene.test.ts`; the PR title's implementation changes were already in target.
+- **Evidence/disposition:** focused tests 3/3, lint/hygiene pass, exact-head CI `51909195239` pass; merged at `4672fa3bbc12a358e2b0605c82e455f44c294184`, expected/actual tree `74214014141bf1f89878f0403623dbbd512cece8`.
+- **Residual:** post-merge main CI `51910005821` pending at observation.
