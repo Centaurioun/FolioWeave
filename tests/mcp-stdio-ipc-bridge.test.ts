@@ -19,7 +19,7 @@ import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import {
   READ_MAX_BYTES,
   READ_SCHEMA_VERSION,
@@ -184,7 +184,7 @@ test('BV2: mcp:stdio connects to a live server.ts host holding acquireLocalDataL
 
 test('BV2b: startHostReadIpcServer serves get_job_status from NativeJobStore through mcp:stdio', async (t) => {
   const dataRoot = makeTempDir(t, 'fw-job-');
-  const repo = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const repo = await createLeasedTestProjectRepository(dataRoot);
   await repo.ensureInitialized();
   const project = repo.createProject({ name: 'Job Project', publicationTitle: 'Job Issue' });
   const jobStore = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
@@ -256,7 +256,7 @@ test('BV3: group-readable (0750) or world-readable (0755) socket directory cause
       /Read IPC authentication failed/,
     );
 
-    const repo = new ProjectRepository(path.join(root, 'projects-v1'));
+    const repo = await createLeasedTestProjectRepository(root);
     await repo.ensureInitialized();
     await assert.rejects(
       startHostReadIpcServer({ dataRoot: root, repository: repo }),

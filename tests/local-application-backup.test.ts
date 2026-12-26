@@ -5,9 +5,10 @@ import { chmod, cp, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, re
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { RestorePostPublishSyncError, acquireLocalDataLease, createApplicationBackup, restoreApplicationBackup } from '../src/server/local-backup.ts';
+import { RestorePostPublishSyncError, acquireLocalDataLease, createApplicationBackup as createApplicationBackupWithoutProjectLease, restoreApplicationBackup } from '../src/server/local-backup.ts';
 import { STREAM_CHUNK_BYTES, verifyAndNormalizeApplicationPayload } from '../src/server/backup-verifier.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import type { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
@@ -16,8 +17,27 @@ import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import { resolveApprovalStorePath } from '../server.ts';
 
 const hash = (letter: string) => letter.repeat(64);
+const repositoriesByDataRoot = new Map<string, ProjectRepository>();
+
+async function releaseWorkspace(dataRoot: string): Promise<void> {
+  const repository = repositoriesByDataRoot.get(dataRoot);
+  if (!repository) return;
+  repositoriesByDataRoot.delete(dataRoot);
+  await releaseLeasedTestProjectRepository(repository);
+}
+
+async function createApplicationBackup(
+  dataRoot: string,
+  destination: string,
+  options?: Parameters<typeof createApplicationBackupWithoutProjectLease>[2],
+) {
+  await releaseWorkspace(dataRoot);
+  return createApplicationBackupWithoutProjectLease(dataRoot, destination, options);
+}
+
 async function workspace(dataRoot: string) {
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  repositoriesByDataRoot.set(dataRoot, repository);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic', publicationTitle: 'Test Journal' });
   return { repository, project };
@@ -159,7 +179,7 @@ test('application backup includes durable content and restores uncertain jobs on
   assert.deepEqual(await restoredArtifacts.read(source.artifactId), Buffer.from('synthetic source'));
   assert.deepEqual(await restoredArtifacts.read(derivative.artifactId), Buffer.from('synthetic derivative'));
   assert.equal((await restoredArtifacts.get(derivative.artifactId))?.materializations, undefined);
-  const restoredRepository = new ProjectRepository(path.join(target, 'projects-v1'));
+  const restoredRepository = await createLeasedTestProjectRepository(target);
   await restoredRepository.ensureInitialized();
   assert.deepEqual(restoredRepository.getFileBuffer(sourceFile.file.fileId), docx);
   const restoredPlan = restoredRepository.getIssuePlan(issuePlan.planId)!;
@@ -184,6 +204,7 @@ test('application backup requires the exclusive offline lease and refuses existi
   await workspace(dataRoot);
   await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
   await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+  await releaseWorkspace(dataRoot);
   const serverLease = await acquireLocalDataLease(dataRoot);
   await assert.rejects(createApplicationBackup(dataRoot, bundle), /lease|in use|offline/i);
   await serverLease.release();
