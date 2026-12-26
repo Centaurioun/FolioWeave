@@ -488,6 +488,13 @@ function readStoredProjectId(): string {
   }
 }
 
+export function workspaceSnapshotForProject(
+  snapshot: WorkspaceSnapshot | null,
+  projectId: string
+): WorkspaceSnapshot | null {
+  return snapshot?.project.projectId === projectId ? snapshot : null;
+}
+
 export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [activeNav, setActiveNav] = useState<NavSectionId>('kontrol-merkezi');
   const [hasUnsavedIssuePlanChanges, setHasUnsavedIssuePlanChanges] = useState(false);
@@ -495,7 +502,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(readStoredProjectId);
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
-  const activeSnapshot = snapshot?.project.projectId === selectedProjectId ? snapshot : null;
+  const activeSnapshot = workspaceSnapshotForProject(snapshot, selectedProjectId);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [selectedIdmlFileId, setSelectedIdmlFileId] = useState<string>('');
   const [selectedPdfFileId, setSelectedPdfFileId] = useState<string>('');
@@ -507,6 +514,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [isBusy, setIsBusy] = useState<boolean>(false);
   const [statusBanner, setStatusBanner] = useState<StatusBannerState | null>(null);
   const sessionControllerRef = useRef<WorkspaceSessionController | null>(null);
+  const snapshotRequestRef = useRef<AbortController | null>(null);
   if (sessionControllerRef.current === null) {
     sessionControllerRef.current = createWorkspaceSessionController(selectedProjectId, setIsBusy);
   }
@@ -575,10 +583,15 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
 
   const activateProjectSession = useCallback(
     (nextProjectId: string) => {
+      snapshotRequestRef.current?.abort();
+      snapshotRequestRef.current = null;
       sessionController.activateProject(nextProjectId);
+      setSnapshot(null);
+      setAiProposals({});
+      resetProjectSelectionState();
       setSelectedProjectId(nextProjectId);
     },
-    [sessionController]
+    [resetProjectSelectionState, sessionController]
   );
 
   const selectProject = useCallback(
@@ -632,11 +645,15 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       });
       if (!refresh) return false;
 
+      snapshotRequestRef.current?.abort();
+      const requestController = new AbortController();
+      snapshotRequestRef.current = requestController;
+
       if (!projectId) {
         try {
           const [healthData, projList] = await Promise.all([
-            apiClient.getHealth(),
-            apiClient.listProjects(),
+            apiClient.getHealth(requestController.signal),
+            apiClient.listProjects(requestController.signal),
           ]);
           if (!refresh.isCurrent()) return false;
           setHealth(healthData);
@@ -659,18 +676,19 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
           }
           return true;
         } catch (err) {
-          if (!refresh.isCurrent()) return false;
+          if (!refresh.isCurrent() || requestController.signal.aborted) return false;
           setStatusBanner({ type: 'error', text: (err as Error).message });
           return false;
         } finally {
+          if (snapshotRequestRef.current === requestController) snapshotRequestRef.current = null;
           refresh.finish();
         }
       }
 
       try {
         const [healthData, projList] = await Promise.all([
-          apiClient.getHealth(),
-          apiClient.listProjects(),
+          apiClient.getHealth(requestController.signal),
+          apiClient.listProjects(requestController.signal),
         ]);
         if (!refresh.isCurrent()) return false;
         setHealth(healthData);
@@ -681,7 +699,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
           activateProjectSession(projList.projects[0]?.projectId ?? '');
           return false;
         }
-        const snap = await apiClient.getProjectSnapshot(projectId);
+        const snap = await apiClient.getProjectSnapshot(projectId, requestController.signal);
         if (!refresh.isCurrent()) return false;
         setSnapshot(snap);
         setSelectedFileId((current) =>
@@ -715,13 +733,14 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         );
         return true;
       } catch (err) {
-        if (!refresh.isCurrent()) return false;
+        if (!refresh.isCurrent() || requestController.signal.aborted) return false;
         setStatusBanner({
           type: 'error',
           text: (err as Error).message,
         });
         return false;
       } finally {
+        if (snapshotRequestRef.current === requestController) snapshotRequestRef.current = null;
         refresh.finish();
       }
     },
