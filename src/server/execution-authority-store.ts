@@ -2,6 +2,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
+import { types as nodeTypes } from 'node:util';
+import { CanonicalizationError, canonicalizeUtf8NfcJson } from '../../packages/contracts/src/index.js';
 import { COORDINATED_HOST_LOCK_PATH, validateDispatchHostBinding, validateRecoveryProof, validateLockRelease,
   preIntentBindingDigest, type PreIntentBinding, type TrustedPreIntentVerifier,
   type DispatchHostBinding, type RecoveryBinding, type TrustedRecoveryVerifier } from './execution-authority-reconciliation.js';
@@ -32,22 +34,36 @@ function keys(value: unknown, required: string[], optional: string[] = []): asse
   if (required.some(k => !Object.hasOwn(obj, k)) ||
       Object.keys(obj).some(k => !required.includes(k) && !optional.includes(k))) fail('INVALID_INPUT');
 }
-function canonical(value: unknown, seen = new Set<object>(), depth = 0): string {
-  if (depth > 64) return fail('INVALID_SCOPE');
-  if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
-  if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
-  if (typeof value !== 'object' || seen.has(value)) return fail('INVALID_SCOPE');
+function assertMaxDepth(value: unknown, seen = new Set<object>(), depth = 0): void {
+  if (depth > 64) fail('INVALID_SCOPE');
+  if (!value || typeof value !== 'object') return;
+  if (nodeTypes.isProxy(value) || seen.has(value)) fail('INVALID_SCOPE');
   seen.add(value);
-  let result: string;
-  if (Array.isArray(value)) {
-    if (Object.keys(value).length !== value.length) return fail('INVALID_SCOPE');
-    result = '[' + Array.from(value, v => canonical(v, seen, depth + 1)).join(',') + ']';
-  } else {
-    if (![Object.prototype, null].includes(Object.getPrototypeOf(value))) return fail('INVALID_SCOPE');
-    result = '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + canonical((value as Record<string, unknown>)[k], seen, depth + 1)).join(',') + '}';
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        assertMaxDepth(value[i], seen, depth + 1);
+      }
+    } else {
+      for (const v of Object.values(value as Record<string, unknown>)) {
+        assertMaxDepth(v, seen, depth + 1);
+      }
+    }
+  } finally {
+    seen.delete(value);
   }
-  seen.delete(value);
-  return result;
+}
+
+function canonical(value: unknown): string {
+  try {
+    assertMaxDepth(value);
+    return canonicalizeUtf8NfcJson(value, { isProxy: nodeTypes.isProxy });
+  } catch (error) {
+    if (error instanceof CanonicalizationError) {
+      return fail('INVALID_SCOPE');
+    }
+    throw error;
+  }
 }
 
 const SCHEMA = `
