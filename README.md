@@ -50,7 +50,7 @@ Varsayılan veri kökü `~/.local/share/folioweave`; `FOLIOWEAVE_DATA_DIR` ile d
 
 ## 2. Güvenlik ve Dağıtım Sınırları (Önemli)
 
-- **Tek Kullanıcılı Yerel Geliştirme Kapsamı**: Uygulama API'sinin genel kullanıcı kimlik doğrulaması yoktur; sunucu `127.0.0.1` üzerinde dinler ve tarayıcı mutation istekleri loopback same-origin denetiminden geçer. Uygulamayı ağ arabirimlerine veya herkese açık bir ortama açmayın.
+- **Tek Kullanıcılı Yerel Geliştirme Kapsamı**: Uygulama API'sinin genel kullanıcı kimlik doğrulaması yoktur; sunucu `http://127.0.0.1:<port>` (varsayılan `http://127.0.0.1:3000`) üzerinde dinler. Tüm `/api/*` istekleri (`GET`, `HEAD`, `OPTIONS` ve yazma istekleri dahil) kanonik `127.0.0.1:<port>` `Host` başlığı, tekil başlık (yinelenen başlık reddi), `Sec-Fetch-Site` (`same-origin` veya `none`) ile mevcutsa aynı kaynaklı `Origin`/`Referer` denetiminden geçer; `localhost` veya harici `Host` başlıkları HTTP 403 ile reddedilir. Eşleştirme, onay ve yürütme yetkisi uç noktaları açık same-origin `Origin` başlığı; durum ve native discovery uç noktaları ise `Sec-Fetch-Site: same-origin` başlığı zorunlu kılar. Uygulamayı ağ arabirimlerine veya herkese açık bir ortama açmayın.
 - **Yerel Kalıcı Çalışma Alanı**: Projeler ve özgün belgeler bu bilgisayarda saklanır. Veri kökü şifrelenmiş kasa değildir; Git dışında ve yerel kullanıcı hesabı kapsamında tutulmalıdır. Ayrıntılar için [Yerel Veri Koruma Politikası](docs/security/local-data-protection.md) ve [MCP Güvenlik Sınırı](docs/security/mcp-services.md) belgelerine bakın.
 - **Sınırlı Yerel Eşleştirme**: Sunucu tarafında en az 32 karakterli `FOLIOWEAVE_LOCAL_PAIRING_SECRET` ayarlanırsa, same-origin yerel eşleştirme onay kayıtlarını etkinleştirir. Bu, paylaşılan sırrı bilen yerel operatörün kimliğini doğrular; işletim sistemi hesabı veya biyometrik kimlik kanıtı değildir. Onay kaydı tek başına yazma yetkisi sağlamaz.
 - **Yerel onay defteri**: Kayıtlar varsayılan olarak `~/.local/share/folioweave/approval-records-v1.json` altında `0600` izinleriyle atomik olarak saklanır. Konum `FOLIOWEAVE_APPROVAL_STORE_PATH` ile mutlak bir yola taşınabilir. Eşleştirme, plan/sürüm, kaynak SHA-256, belge parmak izi ve işlem özeti uyuşmazsa onay reddedilir; süre dolumu, iptal ve tek kullanımlı tüketim denetlenir.
@@ -66,7 +66,7 @@ Varsayılan veri kökü `~/.local/share/folioweave`; `FOLIOWEAVE_DATA_DIR` ile d
 # Bun 1.4.0 ile kilit dosyasındaki bağımlılıkları değiştirmeden yükle
 bun install --frozen-lockfile
 
-# Geliştirme sunucusunu başlat (http://localhost:3000)
+# Geliştirme sunucusunu başlat (kanonik yerel adres: http://127.0.0.1:<port>, varsayılan http://127.0.0.1:3000)
 bun run dev
 
 # Otomatik birim, güvenlik ve sözleşme testlerini çalıştır (tsx scripts/run-unit-tests.ts)

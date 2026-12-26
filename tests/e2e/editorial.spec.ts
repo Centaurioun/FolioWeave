@@ -1,6 +1,20 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
-import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../../packages/fixtures/src/index.ts';
+import {
+  buildSampleSourceProofPdfBuffer,
+  buildSyntheticDocxBuffer,
+  buildSyntheticIdmlBuffer,
+} from '../../packages/fixtures/src/index.ts';
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 const syntheticProject = '[G2 SYNTHETIC TEST] Editorial E2E workspace';
 const projectSelect = 'Aktif Yayın Projesi';
@@ -509,4 +523,575 @@ test('announces upload errors and passes axe checks on empty and comparison stat
   await openSection(page, /Kontrol Merkezi/);
   await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({ name: 'synthetic-invalid.idml', mimeType: 'application/octet-stream', buffer: Buffer.from('synthetic invalid archive') });
   await expect(page.getByRole('alert')).toContainText('Dosya Reddedildi');
+});
+
+test('persists archive file selection into layout workspace and resets cleanly across project switches', async ({ page }) => {
+  await openSyntheticProject(page);
+
+  // Select the second PDF in Dergi Arşivi and verify it persists into Mizanpaj Çalışma Alanı
+  await openSection(page, /Dergi Arşivi/);
+  await page.getByRole('button', { name: /G2-synthetic-proof-alternate\.pdf/ }).click();
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  await page.getByRole('button', { name: /Kaynak PDF Provası/ }).click();
+
+  const pdfSelect = page.getByLabel('Kaynak PDF dosyası seçin');
+  await expect(pdfSelect).toBeVisible();
+  const alternatePdfValue = await pdfSelect.inputValue();
+  expect(alternatePdfValue).toBeTruthy();
+  await expect(pdfSelect.locator(`option[value="${alternatePdfValue}"]`)).toHaveText('G2-synthetic-proof-alternate.pdf');
+  await expect(page.locator('object[aria-label="Kaynak PDF Provası Görüntüleyici"]')).toHaveAttribute(
+    'data',
+    `/api/files/${encodeURIComponent(alternatePdfValue)}/download?inline=1`
+  );
+  await expect(page.locator('object[aria-label="Kaynak PDF Provası Görüntüleyici"] a')).toContainText(
+    'G2-synthetic-proof-alternate.pdf'
+  );
+
+  // Switch to a single-IDML, zero-PDF project while staying on Mizanpaj Çalışma Alanı
+  await page.getByLabel(projectSelect).selectOption({ label: '[G2 SYNTHETIC TEST] Legacy and ambiguous geometry' });
+  await expect(page.getByText('Henüz yüklenmiş bir kaynak PDF provası yok.')).toBeVisible();
+  await expect(page.locator('object[aria-label="Kaynak PDF Provası Görüntüleyici"]')).toHaveCount(0);
+
+  // Verify the new project's single IDML file renders spreads and stories without blanking
+  await page.getByRole('button', { name: 'Yaklaşık Yapısal IDML Önizlemesi' }).click();
+  const idmlSelect = page.locator('#workspace-idml-select');
+  await expect(idmlSelect).toHaveValue(/.+/);
+  await expect(idmlSelect.locator('option')).toHaveCount(1);
+  await expect(idmlSelect.locator('option').first()).toContainText('G2-synthetic-legacy-layout.idml');
+  await expect(page.locator('#structural-spread-canvas')).toBeVisible();
+  await expect(page.getByText(/Formalar \(Spreads: [1-9]/)).toBeVisible();
+  await expect(page.getByText(/Arşivdeki Öyküler \([1-9]/)).toBeVisible();
+
+  // Switch back to the first synthetic project and confirm spreads, stories, and PDF proof recover
+  await page.getByLabel(projectSelect).selectOption({ label: syntheticProject });
+  await expect(idmlSelect.locator('option').first()).toContainText('G2-synthetic-layout.idml');
+  await expect(page.locator('#structural-spread-canvas')).toBeVisible();
+  await expect(page.getByRole('button', { name: /Story Self="u310"/ })).toBeVisible();
+  await page.getByRole('button', { name: /Kaynak PDF Provası \(2\)/ }).click();
+  await expect(page.getByLabel('Kaynak PDF dosyası seçin')).toBeVisible();
+  await expect(page.locator('object[aria-label="Kaynak PDF Provası Görüntüleyici"] a')).toContainText(
+    'G2-synthetic-proof.pdf'
+  );
+});
+
+test('switches between user-created two-project layouts with isolated spread, Story, and PDF identities', async ({ page }) => {
+  const suffix = Date.now();
+  const projectAName = `[Layout Switch E2E A] ${suffix}`;
+  const projectBName = `[Layout Switch E2E B] ${suffix}`;
+
+  const createSingleFileProject = async (
+    name: string,
+    idmlName: string,
+    idmlVariant: 'two-stories-with-orphan' | 'threaded-story',
+    pdfName: string
+  ) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+    await page.getByLabel('Proje Çalışma Adı *').fill(name);
+    await page.getByLabel('Dergi / Yayın Adı *').fill('Synthetic Switch Press');
+    await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+    await expect(page.getByRole('heading', { name })).toBeVisible();
+
+    const upload = async (fileName: string, buffer: Buffer) => {
+      const chooserPromise = page.waitForEvent('filechooser');
+      await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+      const chooser = await chooserPromise;
+      await chooser.setFiles({ name: fileName, mimeType: 'application/octet-stream', buffer });
+      await expect(page.getByRole('status')).toContainText(fileName);
+    };
+
+    await upload(idmlName, await buildSyntheticIdmlBuffer(idmlVariant));
+    await openSection(page, /Kontrol Merkezi/);
+    await upload(pdfName, buildSampleSourceProofPdfBuffer());
+
+    const projectsResponse = await page.request.get('/api/projects');
+    const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
+    const created = projects.find((candidate) => candidate.name === name);
+    expect(created).toBeTruthy();
+    const snapshot = await (await page.request.get(`/api/projects/${created!.projectId}`)).json();
+    const idmlFile = snapshot.files.find((file: { kind: string }) => file.kind === 'idml') as { fileId: string; originalName: string };
+    const pdfFile = snapshot.files.find((file: { kind: string }) => file.kind === 'pdf') as { fileId: string; originalName: string };
+    const report = snapshot.idmlReports[idmlFile.fileId] as { spreads: Array<{ spreadId: string }>; stories: Array<{ storyId: string }> };
+    return {
+      projectId: created!.projectId,
+      idmlFile,
+      pdfFile,
+      spreadId: report.spreads[0]!.spreadId,
+      storyId: report.stories[0]!.storyId,
+    };
+  };
+
+  const projectA = await createSingleFileProject(projectAName, 'switch-project-a.idml', 'two-stories-with-orphan', 'switch-project-a.pdf');
+  const projectB = await createSingleFileProject(projectBName, 'switch-project-b.idml', 'threaded-story', 'switch-project-b.pdf');
+
+  await page.getByLabel(projectSelect).selectOption(projectA.projectId);
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+
+  const idmlSelect = page.locator('#workspace-idml-select');
+  await expect(idmlSelect).toHaveValue(projectA.idmlFile.fileId);
+  await expect(page.getByRole('button', { name: new RegExp(`Forma ${projectA.spreadId}`) })).toBeVisible();
+  await expect(page.getByRole('button', { name: new RegExp(`Story Self="${projectA.storyId}"`) })).toBeVisible();
+  await expect(page.locator('#structural-spread-canvas')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Kaynak PDF Provası (1)' }).click();
+  const pdfObject = page.locator('object[aria-label="Kaynak PDF Provası Görüntüleyici"]');
+  await expect(pdfObject).toHaveAttribute('data', `/api/files/${encodeURIComponent(projectA.pdfFile.fileId)}/download?inline=1`);
+  await expect(pdfObject.locator('a')).toHaveAttribute('href', `/api/files/${encodeURIComponent(projectA.pdfFile.fileId)}/download`);
+  await expect(pdfObject.locator('a')).toContainText('Kaynak PDF Dosyasını İndir (switch-project-a.pdf)');
+
+  // Switch directly to Project B while LayoutWorkspaceView remains open (still in source-pdf mode).
+  await page.getByLabel(projectSelect).selectOption(projectB.projectId);
+  await expect(idmlSelect).toHaveValue(projectB.idmlFile.fileId);
+  await expect(page.getByRole('button', { name: new RegExp(`Forma ${projectB.spreadId}`) })).toBeVisible();
+  await expect(page.getByRole('button', { name: new RegExp(`Story Self="${projectB.storyId}"`) })).toBeVisible();
+  await expect(pdfObject).toHaveAttribute('data', `/api/files/${encodeURIComponent(projectB.pdfFile.fileId)}/download?inline=1`);
+  await expect(pdfObject.locator('a')).toHaveAttribute('href', `/api/files/${encodeURIComponent(projectB.pdfFile.fileId)}/download`);
+  await expect(pdfObject.locator('a')).toContainText('Kaynak PDF Dosyasını İndir (switch-project-b.pdf)');
+
+  await page.getByRole('button', { name: 'Yaklaşık Yapısal IDML Önizlemesi' }).click();
+  await expect(page.locator('#structural-spread-canvas')).toBeVisible();
+
+  // Verify download label also tracks PDF selection in multi-PDF projects.
+  await page.getByLabel(projectSelect).selectOption({ label: syntheticProject });
+  await page.getByRole('button', { name: 'Kaynak PDF Provası (2)' }).click();
+  const sourcePdfSelect = page.getByLabel('Kaynak PDF dosyası seçin');
+  await sourcePdfSelect.selectOption({ label: 'G2-synthetic-proof-alternate.pdf' });
+  const alternatePdfId = await sourcePdfSelect.inputValue();
+  await expect(pdfObject).toHaveAttribute('data', `/api/files/${encodeURIComponent(alternatePdfId)}/download?inline=1`);
+  await expect(pdfObject.locator('a')).toHaveAttribute('href', `/api/files/${encodeURIComponent(alternatePdfId)}/download`);
+  await expect(pdfObject.locator('a')).toContainText('Kaynak PDF Dosyasını İndir (G2-synthetic-proof-alternate.pdf)');
+});
+
+test('hides the previous project snapshot while the newly selected project is loading', async ({ page }) => {
+  await openSyntheticProject(page);
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  const oldStory = page.getByRole('button', { name: /Story Self="u310"/ });
+  await expect(oldStory).toBeVisible();
+
+  const projectBName = `[Snapshot Ownership B] ${Date.now()}`;
+  await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+  await page.getByLabel('Proje Çalışma Adı *').fill(projectBName);
+  await page.getByLabel('Dergi / Yayın Adı *').fill('Snapshot Ownership Press');
+  await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  const projectsResponse = await page.request.get('/api/projects');
+  const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
+  const projectB = projects.find((project) => project.name === projectBName);
+  expect(projectB).toBeTruthy();
+  await page.getByLabel(projectSelect).selectOption({ label: syntheticProject });
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  await expect(oldStory).toBeVisible();
+
+  const captured = createDeferred<void>();
+  const release = createDeferred<void>();
+  await page.route(`**/api/projects/${projectB!.projectId}`, async (route) => {
+    captured.resolve();
+    await release.promise;
+    await route.continue();
+  });
+
+  await page.getByLabel(projectSelect).selectOption(projectB!.projectId);
+  await captured.promise;
+  await expect(page.getByLabel(projectSelect)).toHaveValue(projectB!.projectId);
+  await expect(oldStory).toHaveCount(0);
+  await expect(page.locator('#workspace-idml-select option')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' })).toHaveCount(0);
+
+  release.resolve();
+  await openSection(page, /Kontrol Merkezi/);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  await expect(oldStory).toHaveCount(0);
+  await page.unroute(`**/api/projects/${projectB!.projectId}`);
+
+  await page.getByLabel(projectSelect).selectOption({ label: syntheticProject });
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  await expect(oldStory).toBeVisible();
+  const failedLoadCaptured = createDeferred<void>();
+  const releaseFailedLoad = createDeferred<void>();
+  await page.route(`**/api/projects/${projectB!.projectId}`, async (route) => {
+    failedLoadCaptured.resolve();
+    await releaseFailedLoad.promise;
+    await route.fulfill({
+      status: 500,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: 'Synthetic initial project load failure' }),
+    });
+  });
+
+  await page.getByLabel(projectSelect).selectOption(projectB!.projectId);
+  await failedLoadCaptured.promise;
+  await expect(oldStory).toHaveCount(0);
+  await expect(page.locator('#workspace-idml-select option')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' })).toHaveCount(0);
+  releaseFailedLoad.resolve();
+  await expect(page.getByRole('alert')).toContainText('Synthetic initial project load failure');
+  await expect(oldStory).toHaveCount(0);
+  await page.unroute(`**/api/projects/${projectB!.projectId}`);
+});
+
+test('isolates delayed upload and fixture continuations across A -> B and A -> B -> A while preserving original-project persistence', async ({ page }) => {
+  const suffix = Date.now();
+  const projectAName = `[Async Isolation A] ${suffix}`;
+  const projectBName = `[Async Isolation B] ${suffix}`;
+
+  const createCleanProject = async (name: string) => {
+    const response = await page.request.post('/api/projects', {
+      data: { name, publicationTitle: 'Async Isolation Press' },
+    });
+    expect(response.ok()).toBeTruthy();
+    return (await response.json()).project as { projectId: string; name: string };
+  };
+
+  const projectA = await createCleanProject(projectAName);
+  const projectB = await createCleanProject(projectBName);
+
+  await page.goto('/');
+  await page.getByLabel(projectSelect).selectOption(projectB.projectId);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  await loadDashboardFixture(page, 'threaded-story.idml');
+  await expect(page.getByRole('cell', { name: 'threaded-story.idml' })).toBeVisible();
+
+  await page.getByLabel(projectSelect).selectOption(projectA.projectId);
+  await expect(page.getByRole('heading', { name: projectAName })).toBeVisible();
+
+  // 1. Delayed upload SUCCESS in A released after switching to B
+  const uploadSuccessCaptured = createDeferred<void>();
+  const releaseUploadSuccess = createDeferred<void>();
+  let unexpectedProjectARefreshes = 0;
+  let watchUnexpectedProjectARefreshes = false;
+
+  await page.route(`**/api/projects/${projectA.projectId}`, async (route) => {
+    if (watchUnexpectedProjectARefreshes && route.request().method() === 'GET') {
+      unexpectedProjectARefreshes += 1;
+    }
+    await route.continue();
+  });
+
+  await page.route(`**/api/projects/${projectA.projectId}/files`, async (route) => {
+    const response = await route.fetch();
+    uploadSuccessCaptured.resolve();
+    await releaseUploadSuccess.promise;
+    await route.fulfill({ response });
+  });
+
+  await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({
+    name: 'delayed-upload-a.idml',
+    mimeType: 'application/octet-stream',
+    buffer: await buildSyntheticIdmlBuffer('two-stories-with-orphan'),
+  });
+  await uploadSuccessCaptured.promise;
+
+  // Switch to B while A's upload HTTP response is held
+  await page.getByLabel(projectSelect).selectOption(projectB.projectId);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  await expect(page.getByRole('cell', { name: 'threaded-story.idml' })).toBeVisible();
+
+  // Release A's upload response and verify B stays completely uncontaminated
+  watchUnexpectedProjectARefreshes = true;
+  const uploadSuccessResponse = page.waitForResponse(
+    (res) => res.url().endsWith(`/api/projects/${projectA.projectId}/files`) && res.status() === 201
+  );
+  releaseUploadSuccess.resolve();
+  await uploadSuccessResponse;
+  await page.unroute(`**/api/projects/${projectA.projectId}/files`);
+
+  // Yield a macrotask via a benign browser evaluation so any microtask continuations flush
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  expect(unexpectedProjectARefreshes).toBe(0);
+  await expect(page.getByLabel(projectSelect)).toHaveValue(projectB.projectId);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  await expect(page.getByRole('cell', { name: 'delayed-upload-a.idml' })).toHaveCount(0);
+  await expect(page.getByRole('status')).toHaveCount(0);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+
+  // Confirm server persistence to Project A by switching back to A
+  watchUnexpectedProjectARefreshes = false;
+  await page.getByLabel(projectSelect).selectOption(projectA.projectId);
+  await expect(page.getByRole('heading', { name: projectAName })).toBeVisible();
+  await expect(page.getByRole('cell', { name: 'delayed-upload-a.idml' })).toBeVisible();
+
+  // 2. Delayed upload FAILURE in A released after switching to B
+  const uploadFailCaptured = createDeferred<void>();
+  const releaseUploadFail = createDeferred<void>();
+  await page.route(`**/api/projects/${projectA.projectId}/files`, async (route) => {
+    const response = await route.fetch();
+    uploadFailCaptured.resolve();
+    await releaseUploadFail.promise;
+    await route.fulfill({ response });
+  });
+
+  await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({
+    name: 'delayed-invalid-a.idml',
+    mimeType: 'application/octet-stream',
+    buffer: Buffer.from('not a valid zip archive'),
+  });
+  await uploadFailCaptured.promise;
+
+  await page.getByLabel(projectSelect).selectOption(projectB.projectId);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+
+  watchUnexpectedProjectARefreshes = true;
+  const uploadFailResponse = page.waitForResponse(
+    (res) => res.url().endsWith(`/api/projects/${projectA.projectId}/files`) && res.status() >= 400
+  );
+  releaseUploadFail.resolve();
+  await uploadFailResponse;
+  await page.unroute(`**/api/projects/${projectA.projectId}/files`);
+
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  expect(unexpectedProjectARefreshes).toBe(0);
+  await expect(page.getByLabel(projectSelect)).toHaveValue(projectB.projectId);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+
+  // 3. Delayed operation completion after A -> B -> A (first-session A must not hijack second-session A)
+  watchUnexpectedProjectARefreshes = false;
+  await page.getByLabel(projectSelect).selectOption(projectA.projectId);
+  await expect(page.getByRole('heading', { name: projectAName })).toBeVisible();
+
+  const abaUploadCaptured = createDeferred<void>();
+  const releaseAbaUpload = createDeferred<void>();
+  await page.route(`**/api/projects/${projectA.projectId}/files`, async (route) => {
+    const response = await route.fetch();
+    abaUploadCaptured.resolve();
+    await releaseAbaUpload.promise;
+    await route.fulfill({ response });
+  });
+
+  await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({
+    name: 'delayed-aba-a.pdf',
+    mimeType: 'application/pdf',
+    buffer: buildSampleSourceProofPdfBuffer(),
+  });
+  await abaUploadCaptured.promise;
+
+  // Navigate A -> B -> A
+  await page.getByLabel(projectSelect).selectOption(projectB.projectId);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  await page.getByLabel(projectSelect).selectOption(projectA.projectId);
+  await expect(page.getByRole('heading', { name: projectAName })).toBeVisible();
+  // Wait for second-session A snapshot (already contains persisted delayed-aba-a.pdf)
+  await expect(page.getByRole('cell', { name: 'delayed-aba-a.pdf' })).toBeVisible();
+
+  watchUnexpectedProjectARefreshes = true;
+  const abaResponse = page.waitForResponse(
+    (res) => res.url().endsWith(`/api/projects/${projectA.projectId}/files`) && res.status() === 201
+  );
+  releaseAbaUpload.resolve();
+  await abaResponse;
+  await page.unroute(`**/api/projects/${projectA.projectId}/files`);
+
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  expect(unexpectedProjectARefreshes).toBe(0);
+  // Obsolete first-session A banner must not appear in second-session A
+  await expect(page.getByRole('status')).toHaveCount(0);
+
+  // 4. Delayed fixture-loading SUCCESS and FAILURE in A released after switching to B
+  watchUnexpectedProjectARefreshes = false;
+  const fixtureSuccessCaptured = createDeferred<void>();
+  const releaseFixtureSuccess = createDeferred<void>();
+  await page.route(`**/api/projects/${projectA.projectId}/fixtures`, async (route) => {
+    const response = await route.fetch();
+    fixtureSuccessCaptured.resolve();
+    await releaseFixtureSuccess.promise;
+    await route.fulfill({ response });
+  });
+
+  const fixtureCardSuccess = page.getByText(/simple-article\.docx \(/).locator('xpath=../..');
+  await fixtureCardSuccess.getByRole('button', { name: 'Fikstürü Ayrıştır ve Test Et' }).click();
+  await fixtureSuccessCaptured.promise;
+
+  await page.getByLabel(projectSelect).selectOption(projectB.projectId);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+
+  watchUnexpectedProjectARefreshes = true;
+  const fixtureSuccessResponse = page.waitForResponse(
+    (res) => res.url().endsWith(`/api/projects/${projectA.projectId}/fixtures`) && res.status() === 201
+  );
+  releaseFixtureSuccess.resolve();
+  await fixtureSuccessResponse;
+  await page.unroute(`**/api/projects/${projectA.projectId}/fixtures`);
+
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  expect(unexpectedProjectARefreshes).toBe(0);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  await expect(page.getByRole('cell', { name: 'simple-article.docx' })).toHaveCount(0);
+  await expect(page.getByRole('status')).toHaveCount(0);
+
+  // Switch back to A and verify fixture persisted on server
+  watchUnexpectedProjectARefreshes = false;
+  await page.getByLabel(projectSelect).selectOption(projectA.projectId);
+  await expect(page.getByRole('heading', { name: projectAName })).toBeVisible();
+  await expect(page.getByRole('cell', { name: 'simple-article.docx' })).toBeVisible();
+
+  // Delayed fixture-loading FAILURE (xxe-attack.idml) in A released after switching to B
+  const fixtureFailCaptured = createDeferred<void>();
+  const releaseFixtureFail = createDeferred<void>();
+  await page.route(`**/api/projects/${projectA.projectId}/fixtures`, async (route) => {
+    const response = await route.fetch();
+    fixtureFailCaptured.resolve();
+    await releaseFixtureFail.promise;
+    await route.fulfill({ response });
+  });
+
+  const fixtureCardFail = page.getByText(/xxe-attack\.idml \(/).locator('xpath=../..');
+  await fixtureCardFail.getByRole('button', { name: 'Fikstürü Ayrıştır ve Test Et' }).click();
+  await fixtureFailCaptured.promise;
+
+  await page.getByLabel(projectSelect).selectOption(projectB.projectId);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+
+  watchUnexpectedProjectARefreshes = true;
+  const fixtureFailResponse = page.waitForResponse(
+    (res) => res.url().endsWith(`/api/projects/${projectA.projectId}/fixtures`) && res.status() >= 400
+  );
+  releaseFixtureFail.resolve();
+  await fixtureFailResponse;
+  await page.unroute(`**/api/projects/${projectA.projectId}/fixtures`);
+
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  expect(unexpectedProjectARefreshes).toBe(0);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+
+  await page.unroute(`**/api/projects/${projectA.projectId}`);
+});
+
+test('isolates delayed snapshot success and failure races across A -> B and A -> B -> A', async ({ page }) => {
+  const suffix = Date.now();
+  const projectAName = `[Snapshot Race A] ${suffix}`;
+  const projectBName = `[Snapshot Race B] ${suffix}`;
+
+  const createProject = async (name: string) => {
+    const response = await page.request.post('/api/projects', {
+      data: { name, publicationTitle: 'Snapshot Race Press' },
+    });
+    expect(response.ok()).toBeTruthy();
+    return (await response.json()).project as { projectId: string; name: string };
+  };
+
+  const projectA = await createProject(projectAName);
+  const projectB = await createProject(projectBName);
+
+  await page.goto('/');
+  await page.getByLabel(projectSelect).selectOption(projectB.projectId);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+
+  // 1. Delayed A snapshot SUCCESS released after switching A -> B
+  const snapSuccessCaptured = createDeferred<void>();
+  const releaseSnapSuccess = createDeferred<void>();
+  const snapSuccessHandlerFinished = createDeferred<void>();
+  await page.route(`**/api/projects/${projectA.projectId}`, async (route) => {
+    try {
+      const response = await route.fetch();
+      snapSuccessCaptured.resolve();
+      await releaseSnapSuccess.promise;
+      await route.fulfill({ response });
+    } catch {
+      // Project switching intentionally aborts this client-owned read.
+    } finally {
+      snapSuccessHandlerFinished.resolve();
+    }
+  });
+
+  await page.getByLabel(projectSelect).selectOption(projectA.projectId);
+  await snapSuccessCaptured.promise;
+
+  // Switch back to B while A's snapshot is still held
+  const snapSuccessAborted = page.waitForEvent(
+    'requestfailed',
+    (request) => request.url().endsWith(`/api/projects/${projectA.projectId}`)
+  );
+  await page.getByLabel(projectSelect).selectOption(projectB.projectId);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  await snapSuccessAborted;
+  releaseSnapSuccess.resolve();
+  await snapSuccessHandlerFinished.promise;
+  await page.unroute(`**/api/projects/${projectA.projectId}`);
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  await expect(page.getByLabel(projectSelect)).toHaveValue(projectB.projectId);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+
+  // 2. Delayed A snapshot FAILURE released after switching A -> B
+  const snapFailCaptured = createDeferred<void>();
+  const releaseSnapFail = createDeferred<void>();
+  const snapFailHandlerFinished = createDeferred<void>();
+  await page.route(`**/api/projects/${projectA.projectId}`, async (route) => {
+    try {
+      snapFailCaptured.resolve();
+      await releaseSnapFail.promise;
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Synthetic delayed snapshot failure for A' }),
+      });
+    } catch {
+      // Project switching intentionally aborts this client-owned read.
+    } finally {
+      snapFailHandlerFinished.resolve();
+    }
+  });
+
+  await page.getByLabel(projectSelect).selectOption(projectA.projectId);
+  await snapFailCaptured.promise;
+
+  const snapFailAborted = page.waitForEvent(
+    'requestfailed',
+    (request) => request.url().endsWith(`/api/projects/${projectA.projectId}`)
+  );
+  await page.getByLabel(projectSelect).selectOption(projectB.projectId);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  await snapFailAborted;
+  releaseSnapFail.resolve();
+  await snapFailHandlerFinished.promise;
+  await page.unroute(`**/api/projects/${projectA.projectId}`);
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  await expect(page.getByLabel(projectSelect)).toHaveValue(projectB.projectId);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+
+  // 3. Obsolete first-session A snapshot released after A -> B -> A
+  const firstSnapCaptured = createDeferred<void>();
+  const releaseFirstSnap = createDeferred<void>();
+  const firstSnapHandlerFinished = createDeferred<void>();
+  let snapCalls = 0;
+  await page.route(`**/api/projects/${projectA.projectId}`, async (route) => {
+    snapCalls += 1;
+    if (snapCalls === 1) {
+      try {
+        const response = await route.fetch();
+        const body = await response.json();
+        body.project.name = `${projectAName} [STALE-FIRST-SESSION]`;
+        firstSnapCaptured.resolve();
+        await releaseFirstSnap.promise;
+        await route.fulfill({ response, json: body });
+      } catch {
+        // The first A session is cancelled; only the later A session may publish.
+      } finally {
+        firstSnapHandlerFinished.resolve();
+      }
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.getByLabel(projectSelect).selectOption(projectA.projectId);
+  await firstSnapCaptured.promise;
+
+  const firstSnapAborted = page.waitForEvent(
+    'requestfailed',
+    (request) => request.url().endsWith(`/api/projects/${projectA.projectId}`)
+  );
+  await page.getByLabel(projectSelect).selectOption(projectB.projectId);
+  await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  await firstSnapAborted;
+
+  await page.getByLabel(projectSelect).selectOption(projectA.projectId);
+  await expect(page.getByRole('heading', { name: projectAName, exact: true })).toBeVisible();
+
+  releaseFirstSnap.resolve();
+  await firstSnapHandlerFinished.promise;
+  await page.unroute(`**/api/projects/${projectA.projectId}`);
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  await expect(page.getByRole('heading', { name: projectAName, exact: true })).toBeVisible();
 });

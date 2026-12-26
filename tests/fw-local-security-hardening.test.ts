@@ -1,9 +1,18 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import JSZip from 'jszip';
+import {
+  inspectIdmlBuffer,
+  inspectRawZipCentralDirectory,
+  loadAndValidateZipArchive,
+  type ZipSecurityLimits,
+} from '../packages/idml-core/src/index.ts';
+import { createAppServer } from '../server.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import {
   APP_DISPOSITIONS,
@@ -28,7 +37,7 @@ import { isSafeLocalMutationRequest } from '../src/server/request-origin.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSampleSourceProofPdfBuffer, buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 
 const VALID_SECRET = 'fw-hardening-secret-at-least-32-chars-01';
 const SHA_A = 'a'.repeat(64);
@@ -290,7 +299,9 @@ test('FW-06-006: isSafeLocalMutationRequest rejects spoofed multi-headers, non-l
       'sec-fetch-site': 'same-origin',
     },
   }), true);
-  assert.equal(isSafeLocalMutationRequest({ method: 'HEAD', origin: 'https://attacker.example' }), true);
+  assert.equal(isSafeLocalMutationRequest({ method: 'HEAD', host: '127.0.0.1:3000' }), true);
+  assert.equal(isSafeLocalMutationRequest({ method: 'HEAD', host: '127.0.0.1:3000', origin: 'https://attacker.example' }), false);
+  assert.equal(isSafeLocalMutationRequest({ method: 'HEAD', origin: 'https://attacker.example' }), false);
 
   // Negative: multi-header arrays and comma-separated header spoofing
   assert.equal(isSafeLocalMutationRequest({
@@ -398,4 +409,427 @@ test('FW-06-006: AIConsentGrants enforces explicit opt-in, strict scope validati
   assert.equal(grants.revoke('non-existent'), false);
   assert.equal(grants.activeGrantCount, 0);
   assert.equal(grants.consume(t2, 'proj-1', 'art-2', SHA_B), false);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Upload Validation, Download Header Hardening & Plan Export Sanitization
+// ---------------------------------------------------------------------------
+
+test('download route blocks rejected files, sets nosniff + sandbox CSP, and restricts ?inline=1 to validated PDF/image', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'fw-download-hardening-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const projectsRoot = path.join(root, 'projects');
+  const repository = new ProjectRepository(projectsRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Download Hardening', publicationTitle: 'Journal' });
+
+  const pdfRes = await repository.ingestBuffer(project.projectId, 'proof.pdf', buildSampleSourceProofPdfBuffer(), false);
+  const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const pngRes = await repository.ingestBuffer(project.projectId, 'photo.png', validPng, false);
+  const docxRes = await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  const idmlRes = await repository.ingestBuffer(project.projectId, 'layout.idml', await buildSyntheticIdmlBuffer('minimal-valid'), false);
+  await assert.rejects(repository.ingestBuffer(project.projectId, 'bad.docx', Buffer.from('corrupt-docx'), false));
+  const rejectedFile = repository.getWorkspaceSnapshot(project.projectId)!.files.find((f) => f.originalName === 'bad.docx')!;
+  assert.equal(rejectedFile.status, 'rejected');
+
+  const app = await createAppServer({ projectRepository: repository, dataRoot: path.join(root, 'runtime') });
+  const server: Server = createServer(app as unknown as import('node:http').RequestListener);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  t.after(() => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  const sameOriginHeaders = { Origin: baseUrl, 'Sec-Fetch-Site': 'same-origin' };
+
+  // Rejected file must be refused with 403 even with ?inline=1
+  const rejectedDownload = await fetch(`${baseUrl}/api/files/${rejectedFile.fileId}/download?inline=1`, {
+    headers: sameOriginHeaders,
+  });
+  assert.equal(rejectedDownload.status, 403);
+
+  // Validated PDF allows ?inline=1 with nosniff + sandbox CSP
+  const pdfInline = await fetch(`${baseUrl}/api/files/${pdfRes.file.fileId}/download?inline=1`, {
+    headers: sameOriginHeaders,
+  });
+  assert.equal(pdfInline.status, 200);
+  assert.equal(pdfInline.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(pdfInline.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+  assert.match(pdfInline.headers.get('content-disposition') ?? '', /^inline; filename="proof\.pdf"$/);
+
+  // Validated PNG allows ?inline=1 with nosniff + sandbox CSP
+  const pngInline = await fetch(`${baseUrl}/api/files/${pngRes.file.fileId}/download?inline=1`, {
+    headers: sameOriginHeaders,
+  });
+  assert.equal(pngInline.status, 200);
+  assert.equal(pngInline.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(pngInline.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+  assert.match(pngInline.headers.get('content-disposition') ?? '', /^inline; filename="photo\.png"$/);
+
+  // Non-PDF/image files (DOCX, IDML) must force attachment even when ?inline=1 is requested
+  for (const file of [docxRes.file, idmlRes.file]) {
+    const resp = await fetch(`${baseUrl}/api/files/${file.fileId}/download?inline=1`, {
+      headers: sameOriginHeaders,
+    });
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(resp.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+    assert.match(resp.headers.get('content-disposition') ?? '', /^attachment; filename="/);
+  }
+
+  // Forged PNG upload over HTTP returns 422 and writes no .blob
+  const blobsBefore = new Set(await readdir(path.join(projectsRoot, 'source-bytes')));
+  const form = new FormData();
+  form.append('file', new Blob(['<svg onload=alert(1)>'], { type: 'image/png' }), 'evil.png');
+  const forgedUpload = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, {
+    method: 'POST',
+    body: form,
+  });
+  assert.equal(forgedUpload.status, 422);
+  assert.deepEqual(new Set(await readdir(path.join(projectsRoot, 'source-bytes'))), blobsBefore);
+});
+
+test('POST /api/issue-plans restricts planId to safe ASCII and export sanitizes legacy malicious planId without ERR_INVALID_CHAR', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'fw-planid-hardening-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const projectsRoot = path.join(root, 'projects');
+  const seedRepo = new ProjectRepository(projectsRoot);
+  await seedRepo.ensureInitialized();
+  const project = seedRepo.createProject({ name: 'Plan Export Security', publicationTitle: 'Journal' });
+
+  // Inject a legacy malicious planId directly into workspace-v1.json to verify compatibility & safe export
+  const legacyMaliciousPlanId = 'legacy"; filename="evil.html\r\nX-Injected: 1';
+  const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+    issuePlans: Array<[string, Record<string, unknown>]>;
+  };
+  const basePlan = manifest.issuePlans.find(([, value]) => value.projectId === project.projectId)![1];
+  manifest.issuePlans.push([legacyMaliciousPlanId, { ...basePlan, planId: legacyMaliciousPlanId }]);
+  await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+
+  const repository = new ProjectRepository(projectsRoot);
+  await repository.ensureInitialized();
+  assert.ok(repository.getIssuePlan(legacyMaliciousPlanId), 'legacy persisted planId must remain readable');
+
+  const app = await createAppServer({ projectRepository: repository, dataRoot: path.join(root, 'runtime') });
+  const server: Server = createServer(app as unknown as import('node:http').RequestListener);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  t.after(() => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  // Valid ASCII planId succeeds
+  const validCreate = await fetch(`${baseUrl}/api/issue-plans`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ projectId: project.projectId, planId: 'Issue_2026-01.v1' }),
+  });
+  assert.equal(validCreate.status, 201);
+
+  // Invalid / malicious planIds are rejected with 400
+  for (const badPlanId of [
+    'bad"; filename="x.html',
+    'bad\r\nX-Evil: 1',
+    '../traversal',
+    'contains spaces',
+    'a'.repeat(129),
+  ]) {
+    const res = await fetch(`${baseUrl}/api/issue-plans`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId: project.projectId, planId: badPlanId }),
+    });
+    assert.equal(res.status, 400, `expected 400 for invalid planId: ${JSON.stringify(badPlanId)}`);
+  }
+
+  // Exporting legacy malicious planId succeeds without ERR_INVALID_CHAR and sanitizes Content-Disposition
+  const exported = await fetch(`${baseUrl}/api/issue-plans/${encodeURIComponent(legacyMaliciousPlanId)}/export`);
+  assert.equal(exported.status, 200);
+  assert.equal(exported.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(exported.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+  assert.equal(exported.headers.get('x-injected'), null);
+  const disposition = exported.headers.get('content-disposition') ?? '';
+  assert.match(disposition, /^attachment; filename="issue-plan-[A-Za-z0-9._-]+-v1-[a-f0-9]{10}\.json"$/);
+  const exportedBody = await exported.json() as { issuePlan: { planId: string } };
+  assert.equal(exportedBody.issuePlan.planId, legacyMaliciousPlanId);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Shared ZIP Loader & IDML .rels XXE Hardening
+// ---------------------------------------------------------------------------
+
+function locateZipEocd(buffer: Buffer): { eocdOffset: number; cdOffset: number; cdSize: number; totalEntries: number } {
+  const minEocdOffset = Math.max(0, buffer.byteLength - 65557);
+  for (let i = buffer.byteLength - 22; i >= minEocdOffset; i--) {
+    if (buffer.readUInt32LE(i) === 0x06054b50) {
+      return {
+        eocdOffset: i,
+        totalEntries: buffer.readUInt16LE(i + 10),
+        cdSize: buffer.readUInt32LE(i + 12),
+        cdOffset: buffer.readUInt32LE(i + 16),
+      };
+    }
+  }
+  throw new Error('EOCD not found in test fixture');
+}
+
+const TEST_IDML_ZIP_LIMITS: ZipSecurityLimits = {
+  archiveLabel: 'IDML',
+  maxCompressedBytes: 10 * 1024 * 1024,
+  maxUncompressedBytes: 20 * 1024 * 1024,
+  maxSingleEntryUncompressedBytes: 10 * 1024 * 1024,
+  maxEntries: 500,
+  maxCompressionRatio: 120,
+};
+
+const TEST_DOCX_ZIP_LIMITS: ZipSecurityLimits = {
+  ...TEST_IDML_ZIP_LIMITS,
+  archiveLabel: 'DOCX',
+};
+
+test('ZIP loader rejects duplicate Central Directory entry names pre-decompression', async () => {
+  const zip = new JSZip();
+  zip.file('Stories/Story_1.xml', '<Story Self="s1">benign</Story>');
+  zip.file('Stories/Story_2.xml', '<Story Self="s1">tampered</Story>');
+  const baseBuffer = await zip.generateAsync({ type: 'nodebuffer' });
+
+  // Mutate the second Central Directory entry name to collide with the first
+  const duplicateBuffer = Buffer.from(baseBuffer);
+  const { cdOffset, cdSize } = locateZipEocd(duplicateBuffer);
+  const cdSlice = duplicateBuffer.subarray(cdOffset, cdOffset + cdSize);
+  const secondNameIdx = cdSlice.indexOf('Stories/Story_2.xml');
+  assert.ok(secondNameIdx >= 0, 'second entry name must exist in Central Directory');
+  duplicateBuffer.write('Stories/Story_1.xml', cdOffset + secondNameIdx, 'utf8');
+
+  assert.throws(
+    () => inspectRawZipCentralDirectory(duplicateBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(duplicateBuffer, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+});
+
+test('ZIP loader rejects corrupted Central Directory signatures, truncated counts, trailing bytes, out-of-bounds headers, and ZIP64 sentinels', async () => {
+  const zip = new JSZip();
+  zip.file('designmap.xml', '<Document DOMVersion="19.0" Self="d"/>');
+  zip.file('Stories/Story_a.xml', '<Story Self="a"/>');
+  const baseBuffer = await zip.generateAsync({ type: 'nodebuffer' });
+  const { eocdOffset, cdOffset, totalEntries } = locateZipEocd(baseBuffer);
+  assert.ok(totalEntries >= 2, 'fixture must contain at least 2 entries');
+
+  // 1. Bad Central Directory signature on second entry (previously silently broke out of loop)
+  const firstFileNameLen = baseBuffer.readUInt16LE(cdOffset + 28);
+  const firstExtraLen = baseBuffer.readUInt16LE(cdOffset + 30);
+  const firstCommentLen = baseBuffer.readUInt16LE(cdOffset + 32);
+  const secondHeaderOffset = cdOffset + 46 + firstFileNameLen + firstExtraLen + firstCommentLen;
+  const badSigBuffer = Buffer.from(baseBuffer);
+  badSigBuffer.writeUInt32LE(0xdeadbeef, secondHeaderOffset);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(badSigBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 2. Truncated entry count: EOCD declares more entries than present in Central Directory
+  const truncatedCountBuffer = Buffer.from(baseBuffer);
+  truncatedCountBuffer.writeUInt16LE(totalEntries + 1, eocdOffset + 10);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(truncatedCountBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 3. Trailing bytes / uninspected entries: EOCD declares fewer entries than Central Directory size holds
+  const trailingBytesBuffer = Buffer.from(baseBuffer);
+  trailingBytesBuffer.writeUInt16LE(totalEntries - 1, eocdOffset + 10);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(trailingBytesBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 4. Out-of-bounds entry length (extraLen pushes nextOffset past cdOffset + cdSize)
+  const badBoundsBuffer = Buffer.from(baseBuffer);
+  badBoundsBuffer.writeUInt16LE(0x0400, cdOffset + 30);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(badBoundsBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 5. ZIP64 sentinel headers (0xFFFF disk/entry counts and 0xFFFFFFFF directory bounds)
+  const zip64DiskNumberBuffer = Buffer.from(baseBuffer);
+  zip64DiskNumberBuffer.writeUInt16LE(0xffff, eocdOffset + 4);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(zip64DiskNumberBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI.*ZIP64/,
+  );
+
+  const zip64CdStartDiskBuffer = Buffer.from(baseBuffer);
+  zip64CdStartDiskBuffer.writeUInt16LE(0xffff, eocdOffset + 6);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(zip64CdStartDiskBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI.*ZIP64/,
+  );
+
+  const zip64EntriesOnDiskBuffer = Buffer.from(baseBuffer);
+  zip64EntriesOnDiskBuffer.writeUInt16LE(0xffff, eocdOffset + 8);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(zip64EntriesOnDiskBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI.*ZIP64/,
+  );
+
+  const zip64EntriesBuffer = Buffer.from(baseBuffer);
+  zip64EntriesBuffer.writeUInt16LE(0xffff, eocdOffset + 10);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(zip64EntriesBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI.*ZIP64/,
+  );
+
+  const zip64CdSizeBuffer = Buffer.from(baseBuffer);
+  zip64CdSizeBuffer.writeUInt32LE(0xffffffff, eocdOffset + 12);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(zip64CdSizeBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI.*ZIP64/,
+  );
+
+  const zip64CdOffsetBuffer = Buffer.from(baseBuffer);
+  zip64CdOffsetBuffer.writeUInt32LE(0xffffffff, eocdOffset + 16);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(zip64CdOffsetBuffer, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI.*ZIP64/,
+  );
+});
+
+test('FW-STITCH-REF-001: ZIP loader enforces single-disk EOCD policy (zero disk numbers and matching entry counts) before JSZip loading', async () => {
+  const validIdml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const validDocx = await buildSyntheticDocxBuffer('simple-article');
+  const { eocdOffset: idmlEocdOffset, totalEntries: idmlTotalEntries } = locateZipEocd(validIdml);
+  const { eocdOffset: docxEocdOffset, totalEntries: docxTotalEntries } = locateZipEocd(validDocx);
+  assert.ok(idmlTotalEntries >= 2, 'valid IDML fixture must contain at least 2 entries');
+  assert.ok(docxTotalEntries >= 2, 'valid DOCX fixture must contain at least 2 entries');
+
+  // 1. Nonzero EOCD disk number (offset +4)
+  const nonzeroDiskIdml = Buffer.from(validIdml);
+  nonzeroDiskIdml.writeUInt16LE(1, idmlEocdOffset + 4);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(nonzeroDiskIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(nonzeroDiskIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  const nonzeroDiskDocx = Buffer.from(validDocx);
+  nonzeroDiskDocx.writeUInt16LE(2, docxEocdOffset + 4);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(nonzeroDiskDocx, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(nonzeroDiskDocx, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+
+  // 2. Nonzero Central Directory start disk number (offset +6)
+  const nonzeroCdStartDiskIdml = Buffer.from(validIdml);
+  nonzeroCdStartDiskIdml.writeUInt16LE(1, idmlEocdOffset + 6);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(nonzeroCdStartDiskIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(nonzeroCdStartDiskIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  const nonzeroCdStartDiskDocx = Buffer.from(validDocx);
+  nonzeroCdStartDiskDocx.writeUInt16LE(3, docxEocdOffset + 6);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(nonzeroCdStartDiskDocx, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(nonzeroCdStartDiskDocx, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+
+  // 3. Inconsistent entries-on-this-disk (offset +8) < declared total entries (offset +10)
+  const fewerEntriesOnDiskIdml = Buffer.from(validIdml);
+  fewerEntriesOnDiskIdml.writeUInt16LE(idmlTotalEntries - 1, idmlEocdOffset + 8);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(fewerEntriesOnDiskIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(fewerEntriesOnDiskIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 4. Inconsistent entries-on-this-disk (offset +8) > declared total entries (offset +10)
+  const moreEntriesOnDiskDocx = Buffer.from(validDocx);
+  moreEntriesOnDiskDocx.writeUInt16LE(docxTotalEntries + 1, docxEocdOffset + 8);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(moreEntriesOnDiskDocx, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(moreEntriesOnDiskDocx, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+
+  // 5. Post-loop Central Directory integrity still rejects when both EOCD counts match each other but disagree with actual CD records
+  const matchingMismatchIdml = Buffer.from(validIdml);
+  matchingMismatchIdml.writeUInt16LE(idmlTotalEntries - 1, idmlEocdOffset + 8);
+  matchingMismatchIdml.writeUInt16LE(idmlTotalEntries - 1, idmlEocdOffset + 10);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(matchingMismatchIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 6. Positive: ordinary single-disk IDML and DOCX archives remain accepted
+  const multipageIdml = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const multipageDocx = await buildSyntheticDocxBuffer('turkish-multipage-article');
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(validIdml, TEST_IDML_ZIP_LIMITS));
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(validDocx, TEST_DOCX_ZIP_LIMITS));
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(multipageIdml, TEST_IDML_ZIP_LIMITS));
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(multipageDocx, TEST_DOCX_ZIP_LIMITS));
+  const loadedMultipageIdml = await loadAndValidateZipArchive(multipageIdml, TEST_IDML_ZIP_LIMITS);
+  const loadedMultipageDocx = await loadAndValidateZipArchive(multipageDocx, TEST_DOCX_ZIP_LIMITS);
+  assert.ok(loadedMultipageIdml.entries.has('designmap.xml'));
+  assert.ok(loadedMultipageDocx.entries.has('word/document.xml'));
+});
+
+test('inspectIdmlBuffer rejects DOCTYPE/ENTITY declarations in .rels and case-variant .RELS/.XML entries while accepting valid IDML/DOCX fixtures', async () => {
+  const validIdml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const validDocx = await buildSyntheticDocxBuffer('simple-article');
+
+  // Positive: valid IDML and DOCX fixtures pass Central Directory, loader, and IDML inspector
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(validIdml, TEST_IDML_ZIP_LIMITS));
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(validDocx, TEST_DOCX_ZIP_LIMITS));
+  const loadedIdml = await loadAndValidateZipArchive(validIdml, TEST_IDML_ZIP_LIMITS);
+  const loadedDocx = await loadAndValidateZipArchive(validDocx, TEST_DOCX_ZIP_LIMITS);
+  assert.ok(loadedIdml.entries.has('designmap.xml'));
+  assert.ok(loadedDocx.entries.has('word/document.xml'));
+
+  // Positive: benign .rels entry inside an IDML archive is accepted
+  const benignRelsZip = await JSZip.loadAsync(validIdml);
+  benignRelsZip.file('Resources/links.rels', '<?xml version="1.0"?><Relationships/>');
+  const benignReport = await inspectIdmlBuffer(await benignRelsZip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'benign-rels',
+    fileName: 'benign-rels.idml',
+  });
+  assert.equal(benignReport.status, 'parsed');
+
+  // Negative: DOCTYPE / ENTITY declarations in .rels, uppercase .RELS, and uppercase .XML must fail with GUVENLIK_IHLALI_XXE
+  const xxePayload = '<!DOCTYPE Relationships [<!ENTITY unsafe "synthetic">]><Relationships/>';
+  for (const entryPath of ['Resources/links.rels', 'Resources/LINKS.RELS', 'Resources/CUSTOM.XML']) {
+    const evilZip = await JSZip.loadAsync(validIdml);
+    evilZip.file(entryPath, xxePayload);
+    const evilBuffer = await evilZip.generateAsync({ type: 'nodebuffer' });
+    await assert.rejects(
+      () => inspectIdmlBuffer(evilBuffer, { fileId: `xxe-${entryPath}`, fileName: 'xxe.idml' }),
+      /GUVENLIK_IHLALI_XXE/,
+    );
+  }
 });

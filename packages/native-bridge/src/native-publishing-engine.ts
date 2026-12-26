@@ -338,7 +338,7 @@ export function signNativePublishingApproval(
   };
 }
 
-function verifyNativePublishingApproval(
+export type VerifyNativePublishingApproval = (
   approval: NativePublishingApproval | undefined,
   request: NativePublishingRequest,
   sourceDocxSha256: string,
@@ -346,8 +346,18 @@ function verifyNativePublishingApproval(
   outputScope: string,
   approvedPdfExportPreset: string,
   composedIdmlSha256: string | null,
+) => boolean;
+
+export function verifyNativePublishingApprovalWithKey(
+  approval: NativePublishingApproval | undefined,
+  request: NativePublishingRequest,
+  sourceDocxSha256: string,
+  templateInddSha256: string | null,
+  outputScope: string,
+  approvedPdfExportPreset: string,
+  composedIdmlSha256: string | null,
+  key: string | undefined,
 ): boolean {
-  const key = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
   if (!key || !approval) return false;
   const fingerprint = request.expectedDocumentFingerprint ?? request.semanticContext.fingerprint;
   if (
@@ -425,6 +435,27 @@ function verifyNativePublishingApproval(
   const expected = Buffer.from(createHmac('sha256', key).update(payload).digest('hex'), 'hex');
   const supplied = Buffer.from(approval.signature, 'hex');
   return supplied.length === expected.length && timingSafeEqual(supplied, expected);
+}
+
+function verifyNativePublishingApproval(
+  approval: NativePublishingApproval | undefined,
+  request: NativePublishingRequest,
+  sourceDocxSha256: string,
+  templateInddSha256: string | null,
+  outputScope: string,
+  approvedPdfExportPreset: string,
+  composedIdmlSha256: string | null,
+): boolean {
+  return verifyNativePublishingApprovalWithKey(
+    approval,
+    request,
+    sourceDocxSha256,
+    templateInddSha256,
+    outputScope,
+    approvedPdfExportPreset,
+    composedIdmlSha256,
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY,
+  );
 }
 
 async function verifyAdmissionClaimBinding(
@@ -1171,15 +1202,20 @@ export async function executeCoordinatedNativePublishingPipeline(
   trustedDataRoot: string,
   prepareHostLock: PrepareNativeHostLock,
   assertDispatchFresh: () => void,
+  verifyApproval?: VerifyNativePublishingApproval,
 ): Promise<NativePublishingEngineReceipt> {
   if (typeof commitDispatchIntent !== 'function' || typeof prepareHostLock !== 'function' ||
-      typeof assertDispatchFresh !== 'function' || !trustedDataRoot || !path.isAbsolute(trustedDataRoot)) {
+      typeof assertDispatchFresh !== 'function' || !trustedDataRoot || !path.isAbsolute(trustedDataRoot) ||
+      (verifyApproval !== undefined && typeof verifyApproval !== 'function')) {
     throw new Error('ERR_TRUSTED_NATIVE_COORDINATOR_REQUIRED');
   }
   const options = request.options;
-  if (options && Object.keys(options).some(key => ![
-    'workspaceRoot', 'runId', 'pdfExportPreset', 'admissionClaimVerifier', 'jobLifecycleHooks',
-  ].includes(key))) throw new Error('ERR_LIVE_NATIVE_OVERRIDE_FORBIDDEN');
+  if (options && (
+    'verifyApproval' in options ||
+    Object.keys(options).some(key => ![
+      'workspaceRoot', 'runId', 'pdfExportPreset', 'admissionClaimVerifier', 'jobLifecycleHooks',
+    ].includes(key))
+  )) throw new Error('ERR_LIVE_NATIVE_OVERRIDE_FORBIDDEN');
   if (process.env.FOLIOWEAVE_HOST_LOCK_PATH !== undefined ||
       options?.runner !== undefined || options?.recoveryStore !== undefined ||
       options?.hostRuntimeJsxPath !== undefined || options?.durableLockOptions?.lockFilePath !== undefined ||
@@ -1196,18 +1232,19 @@ export async function executeCoordinatedNativePublishingPipeline(
   return await executeNativePublishingPipelineInternal({
     ...request,
     options: { ...options, recoveryStore: new DurableRecoveryStore(canonicalRoot) },
-  }, commitDispatchIntent, prepareHostLock, assertDispatchFresh);
+  }, commitDispatchIntent, prepareHostLock, assertDispatchFresh, verifyApproval);
 }
 
 // Test-only entry. A supplied runner is mandatory, so this path can never
 // fall back to the AppleEvent runner.
 export async function executeSyntheticNativePublishingPipeline(
   request: NativePublishingRequest,
+  verifyApproval?: VerifyNativePublishingApproval,
 ): Promise<NativePublishingEngineReceipt> {
   if (!process.env.NODE_TEST_CONTEXT || typeof request.options?.runner !== 'function') {
     throw new Error('ERR_SYNTHETIC_NATIVE_TEST_RUNNER_REQUIRED');
   }
-  return await executeNativePublishingPipelineInternal(request);
+  return await executeNativePublishingPipelineInternal(request, undefined, undefined, undefined, verifyApproval);
 }
 
 async function executeNativePublishingPipelineInternal(
@@ -1215,6 +1252,7 @@ async function executeNativePublishingPipelineInternal(
   commitDispatchIntent?: CommitNativeDispatchIntent,
   prepareHostLock?: PrepareNativeHostLock,
   assertDispatchFresh?: () => void,
+  verifyApproval?: VerifyNativePublishingApproval,
 ): Promise<NativePublishingEngineReceipt> {
   if (request.composedIdmlPath && request.templateInddPath) {
     throw new Error(
@@ -1281,7 +1319,8 @@ async function executeNativePublishingPipelineInternal(
   }
   const composedIdmlSha256 = composedIdmlStatBefore ? composedIdmlStatBefore.sha256 : null;
 
-  if (!verifyNativePublishingApproval(request.approval, request, docxStat.sha256, templateInddSha256, expectedOutputScope, approvedPdfExportPreset, composedIdmlSha256)) {
+  const effectiveVerifyApproval = verifyApproval ?? verifyNativePublishingApproval;
+  if (effectiveVerifyApproval(request.approval, request, docxStat.sha256, templateInddSha256, expectedOutputScope, approvedPdfExportPreset, composedIdmlSha256) !== true) {
     throw new Error('ONAY_GEREKLI: missing, unverifiable, expired, or scope-mismatched native publishing approval');
   }
 
