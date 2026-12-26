@@ -259,3 +259,23 @@ Latest main is `921e9edfc8961ad3266a6cc3816b95220028a365` after #159 merged. Its
 
 
 Subsequent R66 update: #159 is now `INTEGRATED_VERIFIED` after post-merge run `52008279671` succeeded on `921e9edfc8961ad3266a6cc3816b95220028a365`. #141 was refreshed to that main at `e3df763f7733ec3fac4f9ba427d70d7f2313042d`, expected tree `b017b95781fc8b76145433525cba596b414e024c`; exact-head CI `52008782471` is pending.
+
+## Current checkpoint amendment — FW-STITCH-R70 (2026-12-26)
+
+#249 received R70 final technical acceptance and exact-target integration authorization. It is merged as `ad5edc885264dfded062243a2e244f452a82e898` with parents `b36084da44f3c6e4c6659c7bb31e163386a38ba2` and `215c41e1f91d75d319f27d7b4ac7452666762077`; resulting tree `291fab70905f36a2e9c91ea98be018d595e2fce7` matches the authorized expected tree. Exact-head CI `52016529399` passed; post-merge CI `52017336054` completed successfully across typecheck, deterministic unit/security/contract tests, frontend build and editorial browser regression. The accepted fail-closed shutdown residual is recorded in the detailed receipt. See the dated R70 entries in the portfolio ledger and qualification register.
+
+## FW-STITCH-R70 follow-up — benchmark qualification and review findings
+
+An independent current-target review found a real #118 regression: the default and `legacy` CLI paths created an unbound `ProjectRepository`, which the integrated writer-authority contract rejects. Reproduction returned `PROJECT_WRITER_AUTHORITY_REQUIRED`. The isolated candidate now binds its synthetic repository to a temporary writer lease, releases the lease before temporary cleanup, and has a direct regression test. `--mode=legacy --warm-runs=1` completed after the fix. The current multi-article benchmark evaluator now returns `inconclusive_missing_required_corpus` when required 50/100-story tiers are absent, requests a measured candidate comparison after measured latency or maximum-observed-after-stage RSS triggers, and does not treat hypothetical nested-ZIP recompression as evidence to promote archive-session reuse. RSS fields explicitly say that they are sampled after stages and do not claim a transient process peak. Exact identities and the final suite result are in the dated qualification entry.
+
+## FW-STITCH-R71 rolling checkpoint — 2026-12-26T22:45Z
+
+#118's independently reviewed benchmark correction is published as signed head `1614240068c77fe28a7798059f4fb07c9e20ac96`, tree `de21d34e4c8fac29c518531ff45736903b505666`, on current main `ad5edc885264dfded062243a2e244f452a82e898`; exact-head CI `52020088653` was queued. The R70 RSS and hypothetical ZIP-ratio interpretations are corrected in the dated ledger amendment. `FW-TEST-OBSERVATION-001` records two concurrent R66 protocol assertion failures on the candidate and their pass on an isolated, equivalently loaded baseline; no timeout or assertion changes were made. See the [R71 portfolio entry](portfolio-ledger.md) and [qualification entry](qualification-register.md) for exact scope and evidence.
+
+## FW-STITCH-R72 rolling checkpoint — 2026-12-26T23:10Z
+
+#118 exact-head CI `52020088653` succeeded. The authorized three-pair concurrent baseline/candidate qualification yielded a mixed result: pair 1 failed different R66 cases on each side; pairs 2 and 3 passed on both. No timeout or assertion was changed. Causal attribution remains inconclusive and requires independent review; #118 is not yet technically accepted or integrated.
+
+#165 was updated forward-only to signed head `e593b80c3b2596e92894dbea25d885bb460e3492` after current-main reconciliation. A reproduced DOCX ledger identity-key collision is fixed by an unambiguous JSON tuple. The exact current-target combined tree is `f8318948f74a960191aa5897e9aaed124865e7da`. Local verification passed 1,544/1,544 tests, lint/toolchain hygiene, build, and diff check. Independent source review found no blocker for the scoped identity/cache behavior; it did not run tests. Exact-head hosted CI has not yet appeared. Final integrated-scope security acceptance remains open until CI and the independent final gate are recorded.
+
+The complete all-state live inventory at the R72 observation was 251 PRs: 98 open, 137 merged, 16 closed-unmerged, and 26 open drafts; 66 open Stitch-origin and 32 other open. These are observation-time counts. #249 is `INTEGRATED_VERIFIED`; #123 remains complementary. See the dated R72 entries in the [portfolio ledger](portfolio-ledger.md) and [qualification register](qualification-register.md).
