@@ -348,8 +348,8 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
       if (files.length > maxFiles || totalBytes > maxBytes) throw new Error('Backup exceeds configured file or byte limit');
     }
 
-    // The standalone verifier validates manifest schema, source identities, lineage and digests
-    // without instantiating ProjectRepository or re-reading unchanged source blobs.
+    // The standalone verifier validates manifest schema, source identities, lineage and
+    // persisted digests in O(1) memory without instantiating ProjectRepository.
     await verifyProjectStore(target, {
       verifiedDigests,
       maxFileBytes: maxBytes,

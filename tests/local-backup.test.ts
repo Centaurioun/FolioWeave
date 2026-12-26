@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -286,32 +287,58 @@ test('verifyProjectStore enforces strict parity with ProjectRepository for corru
   await assert.rejects(verifyProjectStore(orphanBlobDir), /untracked source bytes/i);
 });
 
-test('createLocalBackup hashes unchanged source blobs once during streaming transfer', async (t) => {
-  const root = await tempRoot('folioweave-backup-single-hash-');
+test('createLocalBackup hashes source blobs during transfer and verification and fails closed on same-size post-transfer mutation', async (t) => {
+  const root = await tempRoot('folioweave-backup-verify-hash-');
   t.after(async () => rm(root, { recursive: true, force: true }));
   const sourceRoot = path.join(root, 'source');
   const backupPath = path.join(root, 'backup');
   const repository = new ProjectRepository(sourceRoot);
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Single Hash', publicationTitle: 'Journal' });
+  const project = repository.createProject({ name: 'Verify Hash', publicationTitle: 'Journal' });
   const input = await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
 
   const hashEvents: Array<{ path: string; phase: string }> = [];
-  await createLocalBackup(sourceRoot, backupPath, {
+  const result = await createLocalBackup(sourceRoot, backupPath, {
     onFileHashed: (event) => hashEvents.push(event),
   });
 
-  const blobEvents = hashEvents.filter((e) => e.path.endsWith('.blob'));
-  assert.ok(blobEvents.length >= 1);
-  assert.equal(blobEvents.some((e) => e.phase !== 'transfer'), false, 'unchanged blobs must only be hashed in transfer phase');
-  const counts = new Map<string, number>();
-  for (const event of blobEvents) {
-    counts.set(event.path, (counts.get(event.path) ?? 0) + 1);
+  const targetRelPath = `source-bytes/${input.file.fileId}.blob`;
+  const transferBlobs = hashEvents.filter((e) => e.phase === 'transfer' && e.path.endsWith('.blob'));
+  const verifyBlobs = hashEvents.filter((e) => e.phase === 'verify' && e.path.endsWith('.blob'));
+  assert.ok(transferBlobs.length >= 1);
+  assert.deepEqual(verifyBlobs.map((e) => e.path).sort(), transferBlobs.map((e) => e.path).sort());
+  assert.equal(hashEvents.some((e) => e.phase === 'delta-rehash'), false);
+  assert.ok(verifyBlobs.some((e) => e.path === targetRelPath));
+
+  // Verify manifest digests match exact persisted bytes on disk.
+  const manifest = JSON.parse(await readFile(result.manifestPath, 'utf8')) as { files: Array<{ path: string; sizeBytes: number; sha256: string }> };
+  for (const entry of manifest.files) {
+    const persisted = await readFile(path.join(backupPath, ...entry.path.split('/')));
+    assert.equal(persisted.length, entry.sizeBytes);
+    assert.equal(crypto.createHash('sha256').update(persisted).digest('hex'), entry.sha256);
   }
-  assert.equal(counts.get(`source-bytes/${input.file.fileId}.blob`), 1);
-  for (const [blobPath, count] of counts) {
-    assert.equal(count, 1, `expected ${blobPath} to be hashed once, got ${count}`);
-  }
+
+  // Same-size post-transfer mutation must fail closed before publishing the backup manifest.
+  const tamperedBackupPath = path.join(root, 'backup-tampered');
+  let mutated = false;
+  await assert.rejects(
+    createLocalBackup(sourceRoot, tamperedBackupPath, {
+      onFileHashed: (event) => {
+        if (event.phase === 'transfer' && event.path === targetRelPath && !mutated) {
+          const copiedPath = path.join(tamperedBackupPath, ...event.path.split('/'));
+          const original = readFileSync(copiedPath);
+          const tampered = Buffer.from(original);
+          tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+          assert.equal(tampered.length, original.length);
+          writeFileSync(copiedPath, tampered, { mode: 0o600 });
+          mutated = true;
+        }
+      },
+    }),
+    /Persisted source integrity check failed/i,
+  );
+  assert.equal(mutated, true);
+  await assert.rejects(lstat(path.join(tamperedBackupPath, 'backup-manifest-v1.json')), { code: 'ENOENT' });
 });
 
 test('legacy restore cleans up completely on injected rename failure and retries cleanly', async (t) => {

@@ -47,9 +47,11 @@ export interface BackupPayloadFileEntry extends VerifiedFileDigest {
 
 export interface VerifyProjectStoreOptions {
   /**
-   * Optional pre-verified digests from Phase 1 streaming transfer, keyed by either
+   * Optional transfer digests from Phase 1 streaming transfer, keyed by either
    * relative path under the project root (e.g. `source-bytes/file-xxxxxxxx.blob`)
    * or under the application payload root (`projects-v1/source-bytes/file-xxxxxxxx.blob`).
+   * Persisted files are still stream-hashed at the verification boundary and must match
+   * both store metadata and any supplied transfer digest.
    */
   verifiedDigests?: ReadonlyMap<string, VerifiedFileDigest>;
   /** Prefix used when looking up keys in `verifiedDigests` (e.g. `'projects-v1/'`). */
@@ -67,8 +69,10 @@ export interface VerifyProjectStoreResult {
 
 export interface VerifyApplicationPayloadOptions {
   /**
-   * Optional pre-verified digests from Phase 1 streaming transfer, keyed by relative path
+   * Optional transfer digests from Phase 1 streaming transfer, keyed by relative path
    * under the application payload root (e.g. `projects-v1/source-bytes/file-xxxxxxxx.blob`).
+   * Persisted files are still stream-hashed at the verification boundary and must match
+   * both store metadata and any supplied transfer digest.
    */
   verifiedDigests?: ReadonlyMap<string, VerifiedFileDigest>;
   /** Maximum permitted size in bytes for any single payload blob. */
@@ -275,19 +279,18 @@ async function verifyPrivateBlobDigest(
     onFileHashed?: (relativePath: string) => void;
   },
 ): Promise<boolean> {
-  const preVerified = options.verifiedDigests?.get(digestKey);
-  if (preVerified !== undefined) {
-    const stat = await lstat(blobPath);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0 || !ownedByCurrentUser(stat.uid)) {
-      return false;
-    }
-    return stat.size === preVerified.sizeBytes
-      && preVerified.sizeBytes === expectedSizeBytes
-      && preVerified.sha256 === expectedSha256;
-  }
+  // Always stream-hash the persisted file on disk so verification is bound to the
+  // exact bytes stored in the output payload rather than trusting transfer-time metadata.
   const actual = await streamHashPrivateFile(blobPath, options.maxFileBytes, options.label);
   options.onFileHashed?.(digestKey);
-  return actual.sizeBytes === expectedSizeBytes && actual.sha256 === expectedSha256;
+  if (actual.sizeBytes !== expectedSizeBytes || actual.sha256 !== expectedSha256) {
+    return false;
+  }
+  const preVerified = options.verifiedDigests?.get(digestKey);
+  if (preVerified !== undefined) {
+    return actual.sizeBytes === preVerified.sizeBytes && actual.sha256 === preVerified.sha256;
+  }
+  return true;
 }
 
 function parseTupleArray<T>(raw: unknown[], parseValue: (value: unknown) => T): Array<[string, T]> {
@@ -315,6 +318,15 @@ export async function verifyProjectStore(
 
   const manifestPath = join(root, WORKSPACE);
   const manifestBytes = await readPrivateManifestFile(manifestPath, MAX_VERIFIER_MANIFEST_BYTES, 'workspace manifest');
+  const workspaceDigestKey = `${digestPrefix}${WORKSPACE}`;
+  const preVerifiedWorkspace = options.verifiedDigests?.get(workspaceDigestKey);
+  if (preVerifiedWorkspace !== undefined) {
+    const actualSha256 = createHash('sha256').update(manifestBytes).digest('hex');
+    options.onFileHashed?.(workspaceDigestKey);
+    if (manifestBytes.length !== preVerifiedWorkspace.sizeBytes || actualSha256 !== preVerifiedWorkspace.sha256) {
+      throw new Error('Persisted workspace manifest integrity check failed');
+    }
+  }
 
   let raw: Record<string, unknown>;
   try {
@@ -475,6 +487,15 @@ export async function verifyAndNormalizeApplicationPayload(
   const artifactRoot = join(payload, 'artifacts-v1');
   const artifactManifestPath = join(artifactRoot, ARTIFACT_MANIFEST);
   const artifactBytes = await readPrivateManifestFile(artifactManifestPath, MAX_VERIFIER_MANIFEST_BYTES, 'artifact manifest');
+  const artifactManifestKey = `artifacts-v1/${ARTIFACT_MANIFEST}`;
+  const preVerifiedArtifactManifest = options.verifiedDigests?.get(artifactManifestKey);
+  if (preVerifiedArtifactManifest !== undefined) {
+    const actualSha256 = createHash('sha256').update(artifactBytes).digest('hex');
+    options.onFileHashed?.(artifactManifestKey);
+    if (artifactBytes.length !== preVerifiedArtifactManifest.sizeBytes || actualSha256 !== preVerifiedArtifactManifest.sha256) {
+      throw new Error('Artifact backup manifest integrity check failed');
+    }
+  }
 
   let artifactRecords: NativeArtifactMetadata[];
   try {
@@ -564,7 +585,26 @@ export async function verifyAndNormalizeApplicationPayload(
 
   // 3. Verify and normalize native-jobs-v1 using pre-indexed Map lookups.
   const nativeJobsRoot = join(payload, 'native-jobs-v1');
-  const beforeNativeJobNames = new Set(await readdir(nativeJobsRoot));
+  const beforeNativeJobList = (await readdir(nativeJobsRoot)).sort();
+  const beforeNativeJobNames = new Set(beforeNativeJobList);
+  if (options.verifiedDigests !== undefined) {
+    for (const name of beforeNativeJobList) {
+      const relPath = `native-jobs-v1/${name}`;
+      const preVerified = options.verifiedDigests.get(relPath);
+      if (preVerified !== undefined) {
+        let actual: VerifiedFileDigest;
+        try {
+          actual = await streamHashPrivateFile(join(nativeJobsRoot, name), maxFileBytes, relPath);
+        } catch {
+          throw new Error(`Native job backup integrity check failed: ${relPath}`);
+        }
+        options.onFileHashed?.(relPath);
+        if (actual.sizeBytes !== preVerified.sizeBytes || actual.sha256 !== preVerified.sha256) {
+          throw new Error(`Native job backup integrity check failed: ${relPath}`);
+        }
+      }
+    }
+  }
 
   const jobStore = new NativeJobStore(nativeJobsRoot);
   await jobStore.load();
