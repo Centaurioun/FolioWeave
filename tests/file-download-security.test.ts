@@ -10,7 +10,7 @@ import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
 } from '../packages/fixtures/src/index.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LOCAL_API_TOKEN_COOKIE, LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import { createAppServer } from '../server.ts';
 
@@ -26,8 +26,8 @@ test('source downloads block rejected files and apply safe browser headers and i
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-file-download-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
 
-  const repository = new ProjectRepository(path.join(root, 'projects'));
-  await repository.ensureInitialized();
+  const dataRoot = path.join(root, 'runtime');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   const project = repository.createProject({ name: 'Download security', publicationTitle: 'Synthetic' });
   const pdf = await repository.ingestBuffer(
     project.projectId,
@@ -91,11 +91,12 @@ test('source downloads block rejected files and apply safe browser headers and i
 
   const app = await createAppServer({
     projectRepository: repository,
-    dataRoot: path.join(root, 'runtime'),
+    dataRoot,
   });
   const target = await listen(app);
   t.after(async () => new Promise<void>((resolve, reject) =>
     target.server.close((error) => error ? reject(error) : resolve())));
+  t.after(() => releaseLeasedTestProjectRepository(repository));
   const localApiToken = app.locals.localApiToken as string;
   const tokenHeader = { [LOCAL_API_TOKEN_HEADER]: localApiToken };
   const sameOriginHeaders = { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin', ...tokenHeader };
