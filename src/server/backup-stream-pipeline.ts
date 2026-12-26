@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, type FileHandle } from 'node:fs/promises';
+import { chmod, lstat, open, type FileHandle } from 'node:fs/promises';
 
 export const DEFAULT_BACKUP_CONCURRENCY = 4;
 export const MAX_BACKUP_CONCURRENCY = 64;
@@ -26,6 +26,11 @@ export interface ResolvedBackupStreamPipelineConfig {
 export interface StreamedFileHashResult {
   sizeBytes: number;
   sha256: string;
+}
+
+export interface StreamedFileIdentityResult extends StreamedFileHashResult {
+  dev: number;
+  ino: number;
 }
 
 export interface BackupStreamWorkerContext {
@@ -331,17 +336,18 @@ export async function streamHashPrivateFile(
 
 /**
  * Stream-copies and hashes a private regular file to a new destination using a
- * fixed-size chunk buffer bounded by the pipeline's in-flight memory budget.
+ * fixed-size chunk buffer bounded by the pipeline's in-flight memory budget,
+ * returning the verified destination `(dev, ino)` identity along with `{ sizeBytes, sha256 }`.
  * Preserves O_NOFOLLOW, O_CREAT | O_EXCL, 0600 permissions, fsync durability,
- * and lstat/fstat dev/inode/nlink/UID checks.
+ * and lstat/fstat dev/inode/nlink/UID checks on both source and destination.
  */
-export async function streamCopyAndHashPrivateFile(
+export async function streamCopyAndHashPrivateFileWithIdentity(
   sourcePath: string,
   destinationPath: string,
   maxBytes: number,
   label: string,
   context: BackupStreamWorkerContext,
-): Promise<StreamedFileHashResult> {
+): Promise<StreamedFileIdentityResult> {
   if (context.signal.aborted) throw createAbortError(context.signal);
   const before = await lstat(sourcePath);
   if (
@@ -399,6 +405,9 @@ export async function streamCopyAndHashPrivateFile(
       while (written < slice.length) {
         if (context.signal.aborted) throw createAbortError(context.signal);
         const res = await dst.write(slice, written, slice.length - written);
+        if (res.bytesWritten <= 0) {
+          throw new Error(`Failed to write backup payload: ${label}`);
+        }
         written += res.bytesWritten;
       }
     }
@@ -407,12 +416,47 @@ export async function streamCopyAndHashPrivateFile(
       throw new Error(`${label} changed while being read`);
     }
 
+    const finalSrcStat = await lstat(sourcePath);
+    if (
+      !finalSrcStat.isFile() ||
+      finalSrcStat.isSymbolicLink() ||
+      finalSrcStat.nlink !== 1 ||
+      (finalSrcStat.mode & 0o077) !== 0 ||
+      !ownedByCurrentUser(finalSrcStat.uid) ||
+      finalSrcStat.dev !== after.dev ||
+      finalSrcStat.ino !== after.ino ||
+      finalSrcStat.size !== totalBytes
+    ) {
+      throw new Error(`${label} changed while being read`);
+    }
+
     await dst.sync();
-    await dst.chmod(0o600);
+    const dstFdStat = await dst.stat();
+    if (!dstFdStat.isFile() || dstFdStat.nlink !== 1 || dstFdStat.size !== totalBytes) {
+      throw new Error(`${label} changed while being written`);
+    }
+    await dst.close();
+    dst = undefined;
+    await chmod(destinationPath, 0o600);
+    const finalDstStat = await lstat(destinationPath);
+    if (
+      !finalDstStat.isFile() ||
+      finalDstStat.isSymbolicLink() ||
+      finalDstStat.nlink !== 1 ||
+      (finalDstStat.mode & 0o077) !== 0 ||
+      !ownedByCurrentUser(finalDstStat.uid) ||
+      finalDstStat.dev !== dstFdStat.dev ||
+      finalDstStat.ino !== dstFdStat.ino ||
+      finalDstStat.size !== totalBytes
+    ) {
+      throw new Error(`${label} changed while being written`);
+    }
 
     return {
       sizeBytes: totalBytes,
       sha256: hasher.digest('hex'),
+      dev: dstFdStat.dev,
+      ino: dstFdStat.ino,
     };
   } finally {
     releaseBudget?.();
@@ -432,4 +476,27 @@ export async function streamCopyAndHashPrivateFile(
     // Never mask a primary copy/hash error; if none occurred, close failures should still be ignored only if harmless.
     void closeErrors;
   }
+}
+
+/**
+ * Stream-copies and hashes a private regular file to a new destination using a
+ * fixed-size chunk buffer bounded by the pipeline's in-flight memory budget.
+ * Preserves O_NOFOLLOW, O_CREAT | O_EXCL, 0600 permissions, fsync durability,
+ * and lstat/fstat dev/inode/nlink/UID checks.
+ */
+export async function streamCopyAndHashPrivateFile(
+  sourcePath: string,
+  destinationPath: string,
+  maxBytes: number,
+  label: string,
+  context: BackupStreamWorkerContext,
+): Promise<StreamedFileHashResult> {
+  const { sizeBytes, sha256 } = await streamCopyAndHashPrivateFileWithIdentity(
+    sourcePath,
+    destinationPath,
+    maxBytes,
+    label,
+    context,
+  );
+  return { sizeBytes, sha256 };
 }
