@@ -1,4 +1,5 @@
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import { createReadBoundaryTransport } from './read-boundary.ts';
 import { createReadOnlyMcpServer } from './read-adapter.ts';
 import { createReadQueryService, type ReadSourceWorkGroup } from './read-service.ts';
 import type { ReadBinding, ReadSnapshotSource } from './read-contract.ts';
@@ -22,7 +23,7 @@ export async function createReadOnlyMcpHostSession(options: {
     work: options.work,
   });
   const server = createReadOnlyMcpServer(client);
-  await server.connect(options.transport);
+  await server.connect(createReadBoundaryTransport(options.transport));
   return { async close() {
     try { await server.close(); }
     finally { await client.close(); }

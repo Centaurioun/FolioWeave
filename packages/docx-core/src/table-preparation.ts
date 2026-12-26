@@ -1,6 +1,6 @@
-import { XMLParser, XMLValidator } from 'fast-xml-parser';
+import { XMLValidator } from 'fast-xml-parser';
 import type { ContentLedgerCell, ContentLedgerTable } from './content-ledger.ts';
-import { decodeXmlEntities } from './xml-entities.ts';
+import { parseSafeDocxXml } from './safe-xml-parser.ts';
 
 type XmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
 type MergeState = 'none' | 'restart' | 'continue';
@@ -23,15 +23,6 @@ export interface PreparedDocxTable {
   rows: Array<{ sourceOrder: number; cells: PreparedDocxTableCell[] }>;
   unsupportedConstructs: string[];
 }
-
-const parser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  preserveOrder: true,
-  processEntities: false,
-  trimValues: false,
-  parseTagValue: false,
-});
 
 function nodeTag(node: XmlNode): string | null {
   return Object.keys(node).find((key) => key !== ':@' && key !== '#text') ?? null;
@@ -62,7 +53,7 @@ function acceptedText(nodes: XmlNode[]): string {
   let text = '';
   for (const node of nodes) {
     if ('#text' in node) {
-      text += decodeXmlEntities(String(node['#text'] ?? ''));
+      text += String(node['#text'] ?? '');
       continue;
     }
     if (is(node, 'del') || is(node, 'moveFrom') || is(node, 'delText')) continue;
@@ -102,7 +93,7 @@ function acceptedTableText(table: XmlNode, path: string, unsupported: string[], 
 }
 
 function getTableNode(xml: string): XmlNode | null {
-  const roots = parser.parse(xml) as XmlNode[];
+  const roots = parseSafeDocxXml<XmlNode[]>(xml, 'word/document.xml#table');
   for (const root of roots) {
     if (is(root, 'tbl')) return root;
     const nestedRoot = children(root).find((child) => is(child, 'tbl'));
