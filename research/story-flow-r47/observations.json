@@ -1,0 +1,1002 @@
+{
+  "schemaVersion": 1,
+  "evidenceId": "FW-STORY-FLOW-BENCHMARK-R47",
+  "runs": [
+    {
+      "revisionRole": "baseline",
+      "runId": "baseline-1",
+      "measuredAt": "2026-12-26T14:01:33.839Z",
+      "runtime": {
+        "nodeVersion": "v26.3.0",
+        "platform": "darwin",
+        "arch": "arm64",
+        "cpuModel": "Apple M5 Pro"
+      },
+      "scenarios": [
+        {
+          "storyCount": 20,
+          "spreadCount": 10,
+          "pageCount": 20,
+          "wordCount": 1000,
+          "obstacleCount": 10,
+          "fixtureBuildMs": 3.99,
+          "warmRuns": 5,
+          "analyzedStoryCount": 22,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 23,
+            "generatedPageCount": 3
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 1.01,
+            "solveOverflowLayoutMs": 16.28,
+            "rssBytes": 319111168,
+            "heapUsedBytes": 49156395
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.23,
+              "medianMs": 0.25,
+              "p95Ms": 2.64,
+              "maxMs": 2.64,
+              "samplesMs": [
+                0.26,
+                0.23,
+                0.24,
+                2.64,
+                0.25
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 13.08,
+              "medianMs": 14.4,
+              "p95Ms": 16.68,
+              "maxMs": 16.68,
+              "samplesMs": [
+                13.08,
+                16.68,
+                14.4,
+                14.66,
+                14.3
+              ]
+            },
+            "peakRssBytes": 372064256,
+            "peakHeapUsedBytes": 59029022
+          }
+        },
+        {
+          "storyCount": 50,
+          "spreadCount": 25,
+          "pageCount": 50,
+          "wordCount": 2500,
+          "obstacleCount": 25,
+          "fixtureBuildMs": 10.25,
+          "warmRuns": 5,
+          "analyzedStoryCount": 52,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 58,
+            "generatedPageCount": 7
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 1.44,
+            "solveOverflowLayoutMs": 29.82,
+            "rssBytes": 372260864,
+            "heapUsedBytes": 68429334
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.37,
+              "medianMs": 0.39,
+              "p95Ms": 0.42,
+              "maxMs": 0.42,
+              "samplesMs": [
+                0.39,
+                0.41,
+                0.42,
+                0.39,
+                0.37
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 28.53,
+              "medianMs": 29.1,
+              "p95Ms": 30.76,
+              "maxMs": 30.76,
+              "samplesMs": [
+                29.94,
+                30.76,
+                29.03,
+                28.53,
+                29.1
+              ]
+            },
+            "peakRssBytes": 573407232,
+            "peakHeapUsedBytes": 68429334
+          }
+        },
+        {
+          "storyCount": 100,
+          "spreadCount": 50,
+          "pageCount": 100,
+          "wordCount": 5000,
+          "obstacleCount": 40,
+          "fixtureBuildMs": 18.2,
+          "warmRuns": 5,
+          "analyzedStoryCount": 102,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 117,
+            "generatedPageCount": 15
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 0.98,
+            "solveOverflowLayoutMs": 60.94,
+            "rssBytes": 573685760,
+            "heapUsedBytes": 22580375
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.71,
+              "medianMs": 0.86,
+              "p95Ms": 1.55,
+              "maxMs": 1.55,
+              "samplesMs": [
+                0.94,
+                0.86,
+                1.55,
+                0.85,
+                0.71
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 55.49,
+              "medianMs": 56.72,
+              "p95Ms": 58.14,
+              "maxMs": 58.14,
+              "samplesMs": [
+                58.14,
+                57.77,
+                55.89,
+                55.49,
+                56.72
+              ]
+            },
+            "peakRssBytes": 573816832,
+            "peakHeapUsedBytes": 22975493
+          }
+        }
+      ]
+    },
+    {
+      "revisionRole": "candidate",
+      "runId": "candidate-1",
+      "measuredAt": "2026-12-26T14:01:15.554Z",
+      "runtime": {
+        "nodeVersion": "v26.3.0",
+        "platform": "darwin",
+        "arch": "arm64",
+        "cpuModel": "Apple M5 Pro"
+      },
+      "scenarios": [
+        {
+          "storyCount": 20,
+          "spreadCount": 10,
+          "pageCount": 20,
+          "wordCount": 1000,
+          "obstacleCount": 10,
+          "fixtureBuildMs": 5.66,
+          "warmRuns": 5,
+          "analyzedStoryCount": 22,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 23,
+            "generatedPageCount": 3
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 1,
+            "solveOverflowLayoutMs": 7.32,
+            "rssBytes": 313720832,
+            "heapUsedBytes": 54906453
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.1,
+              "medianMs": 0.17,
+              "p95Ms": 0.29,
+              "maxMs": 0.29,
+              "samplesMs": [
+                0.29,
+                0.18,
+                0.1,
+                0.11,
+                0.17
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 2.34,
+              "medianMs": 2.37,
+              "p95Ms": 3.99,
+              "maxMs": 3.99,
+              "samplesMs": [
+                3.99,
+                2.37,
+                2.36,
+                2.59,
+                2.34
+              ]
+            },
+            "peakRssBytes": 350109696,
+            "peakHeapUsedBytes": 54906453
+          }
+        },
+        {
+          "storyCount": 50,
+          "spreadCount": 25,
+          "pageCount": 50,
+          "wordCount": 2500,
+          "obstacleCount": 25,
+          "fixtureBuildMs": 9.54,
+          "warmRuns": 5,
+          "analyzedStoryCount": 52,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 58,
+            "generatedPageCount": 7
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 0.27,
+            "solveOverflowLayoutMs": 6.35,
+            "rssBytes": 350109696,
+            "heapUsedBytes": 63775518
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.19,
+              "medianMs": 0.24,
+              "p95Ms": 0.29,
+              "maxMs": 0.29,
+              "samplesMs": [
+                0.19,
+                0.23,
+                0.29,
+                0.24,
+                0.24
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 5.91,
+              "medianMs": 6.41,
+              "p95Ms": 7.66,
+              "maxMs": 7.66,
+              "samplesMs": [
+                5.91,
+                7.66,
+                6.42,
+                6.18,
+                6.41
+              ]
+            },
+            "peakRssBytes": 363249664,
+            "peakHeapUsedBytes": 70050370
+          }
+        },
+        {
+          "storyCount": 100,
+          "spreadCount": 50,
+          "pageCount": 100,
+          "wordCount": 5000,
+          "obstacleCount": 40,
+          "fixtureBuildMs": 17.18,
+          "warmRuns": 5,
+          "analyzedStoryCount": 102,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 117,
+            "generatedPageCount": 15
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 0.34,
+            "solveOverflowLayoutMs": 13.43,
+            "rssBytes": 363528192,
+            "heapUsedBytes": 88234443
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.39,
+              "medianMs": 0.42,
+              "p95Ms": 0.78,
+              "maxMs": 0.78,
+              "samplesMs": [
+                0.39,
+                0.4,
+                0.74,
+                0.78,
+                0.42
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 11.37,
+              "medianMs": 12.94,
+              "p95Ms": 18.88,
+              "maxMs": 18.88,
+              "samplesMs": [
+                11.37,
+                12.13,
+                18.88,
+                12.94,
+                13.01
+              ]
+            },
+            "peakRssBytes": 454787072,
+            "peakHeapUsedBytes": 88234443
+          }
+        }
+      ]
+    },
+    {
+      "revisionRole": "baseline",
+      "runId": "baseline-2",
+      "measuredAt": "2026-12-26T14:01:52.589Z",
+      "runtime": {
+        "nodeVersion": "v26.3.0",
+        "platform": "darwin",
+        "arch": "arm64",
+        "cpuModel": "Apple M5 Pro"
+      },
+      "scenarios": [
+        {
+          "storyCount": 20,
+          "spreadCount": 10,
+          "pageCount": 20,
+          "wordCount": 1000,
+          "obstacleCount": 10,
+          "fixtureBuildMs": 5.94,
+          "warmRuns": 5,
+          "analyzedStoryCount": 22,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 23,
+            "generatedPageCount": 3
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 1.13,
+            "solveOverflowLayoutMs": 16.7,
+            "rssBytes": 304398336,
+            "heapUsedBytes": 48447774
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.17,
+              "medianMs": 0.21,
+              "p95Ms": 0.29,
+              "maxMs": 0.29,
+              "samplesMs": [
+                0.29,
+                0.21,
+                0.17,
+                0.17,
+                0.23
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 11.29,
+              "medianMs": 11.7,
+              "p95Ms": 13.11,
+              "maxMs": 13.11,
+              "samplesMs": [
+                13.11,
+                11.7,
+                11.73,
+                11.4,
+                11.29
+              ]
+            },
+            "peakRssBytes": 391905280,
+            "peakHeapUsedBytes": 48447774
+          }
+        },
+        {
+          "storyCount": 50,
+          "spreadCount": 25,
+          "pageCount": 50,
+          "wordCount": 2500,
+          "obstacleCount": 25,
+          "fixtureBuildMs": 9.6,
+          "warmRuns": 5,
+          "analyzedStoryCount": 52,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 58,
+            "generatedPageCount": 7
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 0.4,
+            "solveOverflowLayoutMs": 30.8,
+            "rssBytes": 391970816,
+            "heapUsedBytes": 59313004
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.35,
+              "medianMs": 0.4,
+              "p95Ms": 0.58,
+              "maxMs": 0.58,
+              "samplesMs": [
+                0.58,
+                0.46,
+                0.36,
+                0.35,
+                0.4
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 28.98,
+              "medianMs": 29.77,
+              "p95Ms": 30.48,
+              "maxMs": 30.48,
+              "samplesMs": [
+                29.77,
+                30.48,
+                28.98,
+                29.32,
+                30.06
+              ]
+            },
+            "peakRssBytes": 521191424,
+            "peakHeapUsedBytes": 59313004
+          }
+        },
+        {
+          "storyCount": 100,
+          "spreadCount": 50,
+          "pageCount": 100,
+          "wordCount": 5000,
+          "obstacleCount": 40,
+          "fixtureBuildMs": 23.25,
+          "warmRuns": 5,
+          "analyzedStoryCount": 102,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 117,
+            "generatedPageCount": 15
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 1.04,
+            "solveOverflowLayoutMs": 58.09,
+            "rssBytes": 521945088,
+            "heapUsedBytes": 22277995
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.76,
+              "medianMs": 0.88,
+              "p95Ms": 1.07,
+              "maxMs": 1.07,
+              "samplesMs": [
+                1.07,
+                0.9,
+                0.83,
+                0.88,
+                0.76
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 55.26,
+              "medianMs": 58.56,
+              "p95Ms": 60.76,
+              "maxMs": 60.76,
+              "samplesMs": [
+                58.97,
+                55.9,
+                60.76,
+                58.56,
+                55.26
+              ]
+            },
+            "peakRssBytes": 544669696,
+            "peakHeapUsedBytes": 25173241
+          }
+        }
+      ]
+    },
+    {
+      "revisionRole": "candidate",
+      "runId": "candidate-2",
+      "measuredAt": "2026-12-26T14:01:47.843Z",
+      "runtime": {
+        "nodeVersion": "v26.3.0",
+        "platform": "darwin",
+        "arch": "arm64",
+        "cpuModel": "Apple M5 Pro"
+      },
+      "scenarios": [
+        {
+          "storyCount": 20,
+          "spreadCount": 10,
+          "pageCount": 20,
+          "wordCount": 1000,
+          "obstacleCount": 10,
+          "fixtureBuildMs": 4.28,
+          "warmRuns": 5,
+          "analyzedStoryCount": 22,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 23,
+            "generatedPageCount": 3
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 0.91,
+            "solveOverflowLayoutMs": 6.76,
+            "rssBytes": 307494912,
+            "heapUsedBytes": 52155931
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.11,
+              "medianMs": 0.12,
+              "p95Ms": 0.22,
+              "maxMs": 0.22,
+              "samplesMs": [
+                0.22,
+                0.16,
+                0.12,
+                0.11,
+                0.12
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 2.05,
+              "medianMs": 2.41,
+              "p95Ms": 3.69,
+              "maxMs": 3.69,
+              "samplesMs": [
+                3.69,
+                2.48,
+                2.41,
+                2.12,
+                2.05
+              ]
+            },
+            "peakRssBytes": 343818240,
+            "peakHeapUsedBytes": 52155931
+          }
+        },
+        {
+          "storyCount": 50,
+          "spreadCount": 25,
+          "pageCount": 50,
+          "wordCount": 2500,
+          "obstacleCount": 25,
+          "fixtureBuildMs": 9.34,
+          "warmRuns": 5,
+          "analyzedStoryCount": 52,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 58,
+            "generatedPageCount": 7
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 0.21,
+            "solveOverflowLayoutMs": 6.92,
+            "rssBytes": 343834624,
+            "heapUsedBytes": 67060038
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.18,
+              "medianMs": 0.25,
+              "p95Ms": 0.26,
+              "maxMs": 0.26,
+              "samplesMs": [
+                0.26,
+                0.25,
+                0.19,
+                0.18,
+                0.25
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 5.23,
+              "medianMs": 5.64,
+              "p95Ms": 6.08,
+              "maxMs": 6.08,
+              "samplesMs": [
+                5.55,
+                5.91,
+                5.23,
+                5.64,
+                6.08
+              ]
+            },
+            "peakRssBytes": 395526144,
+            "peakHeapUsedBytes": 67060038
+          }
+        },
+        {
+          "storyCount": 100,
+          "spreadCount": 50,
+          "pageCount": 100,
+          "wordCount": 5000,
+          "obstacleCount": 40,
+          "fixtureBuildMs": 17.51,
+          "warmRuns": 5,
+          "analyzedStoryCount": 102,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 117,
+            "generatedPageCount": 15
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 0.3,
+            "solveOverflowLayoutMs": 10.27,
+            "rssBytes": 400392192,
+            "heapUsedBytes": 82729047
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.29,
+              "medianMs": 0.31,
+              "p95Ms": 0.37,
+              "maxMs": 0.37,
+              "samplesMs": [
+                0.31,
+                0.33,
+                0.37,
+                0.3,
+                0.29
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 9.78,
+              "medianMs": 10.3,
+              "p95Ms": 13.93,
+              "maxMs": 13.93,
+              "samplesMs": [
+                11.46,
+                13.93,
+                10.3,
+                10.17,
+                9.78
+              ]
+            },
+            "peakRssBytes": 436928512,
+            "peakHeapUsedBytes": 82729047
+          }
+        }
+      ]
+    },
+    {
+      "revisionRole": "baseline",
+      "runId": "baseline-3",
+      "measuredAt": "2026-12-26T14:02:02.660Z",
+      "runtime": {
+        "nodeVersion": "v26.3.0",
+        "platform": "darwin",
+        "arch": "arm64",
+        "cpuModel": "Apple M5 Pro"
+      },
+      "scenarios": [
+        {
+          "storyCount": 20,
+          "spreadCount": 10,
+          "pageCount": 20,
+          "wordCount": 1000,
+          "obstacleCount": 10,
+          "fixtureBuildMs": 4.21,
+          "warmRuns": 5,
+          "analyzedStoryCount": 22,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 23,
+            "generatedPageCount": 3
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 1.05,
+            "solveOverflowLayoutMs": 15.84,
+            "rssBytes": 308740096,
+            "heapUsedBytes": 54013314
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.15,
+              "medianMs": 0.2,
+              "p95Ms": 0.27,
+              "maxMs": 0.27,
+              "samplesMs": [
+                0.27,
+                0.2,
+                0.15,
+                0.17,
+                0.2
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 11.12,
+              "medianMs": 11.4,
+              "p95Ms": 12.94,
+              "maxMs": 12.94,
+              "samplesMs": [
+                12.94,
+                11.48,
+                11.4,
+                11.22,
+                11.12
+              ]
+            },
+            "peakRssBytes": 397033472,
+            "peakHeapUsedBytes": 54013314
+          }
+        },
+        {
+          "storyCount": 50,
+          "spreadCount": 25,
+          "pageCount": 50,
+          "wordCount": 2500,
+          "obstacleCount": 25,
+          "fixtureBuildMs": 10.11,
+          "warmRuns": 5,
+          "analyzedStoryCount": 52,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 58,
+            "generatedPageCount": 7
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 0.39,
+            "solveOverflowLayoutMs": 29.8,
+            "rssBytes": 397164544,
+            "heapUsedBytes": 73014965
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.34,
+              "medianMs": 0.39,
+              "p95Ms": 0.53,
+              "maxMs": 0.53,
+              "samplesMs": [
+                0.53,
+                0.4,
+                0.34,
+                0.39,
+                0.35
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 28.13,
+              "medianMs": 28.53,
+              "p95Ms": 29.26,
+              "maxMs": 29.26,
+              "samplesMs": [
+                28.36,
+                28.65,
+                28.13,
+                28.53,
+                29.26
+              ]
+            },
+            "peakRssBytes": 564576256,
+            "peakHeapUsedBytes": 73014965
+          }
+        },
+        {
+          "storyCount": 100,
+          "spreadCount": 50,
+          "pageCount": 100,
+          "wordCount": 5000,
+          "obstacleCount": 40,
+          "fixtureBuildMs": 19.23,
+          "warmRuns": 5,
+          "analyzedStoryCount": 102,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 117,
+            "generatedPageCount": 15
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 0.84,
+            "solveOverflowLayoutMs": 58.23,
+            "rssBytes": 564723712,
+            "heapUsedBytes": 39015713
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.7,
+              "medianMs": 0.89,
+              "p95Ms": 0.91,
+              "maxMs": 0.91,
+              "samplesMs": [
+                0.91,
+                0.87,
+                0.89,
+                0.89,
+                0.7
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 54.51,
+              "medianMs": 56.2,
+              "p95Ms": 58.59,
+              "maxMs": 58.59,
+              "samplesMs": [
+                57.29,
+                58.59,
+                56.2,
+                55.14,
+                54.51
+              ]
+            },
+            "peakRssBytes": 564903936,
+            "peakHeapUsedBytes": 39418783
+          }
+        }
+      ]
+    },
+    {
+      "revisionRole": "candidate",
+      "runId": "candidate-3",
+      "measuredAt": "2026-12-26T14:01:56.997Z",
+      "runtime": {
+        "nodeVersion": "v26.3.0",
+        "platform": "darwin",
+        "arch": "arm64",
+        "cpuModel": "Apple M5 Pro"
+      },
+      "scenarios": [
+        {
+          "storyCount": 20,
+          "spreadCount": 10,
+          "pageCount": 20,
+          "wordCount": 1000,
+          "obstacleCount": 10,
+          "fixtureBuildMs": 5.85,
+          "warmRuns": 5,
+          "analyzedStoryCount": 22,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 23,
+            "generatedPageCount": 3
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 1.01,
+            "solveOverflowLayoutMs": 6.72,
+            "rssBytes": 286195712,
+            "heapUsedBytes": 57903104
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.09,
+              "medianMs": 0.14,
+              "p95Ms": 0.23,
+              "maxMs": 0.23,
+              "samplesMs": [
+                0.23,
+                0.16,
+                0.1,
+                0.09,
+                0.14
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 2.14,
+              "medianMs": 2.22,
+              "p95Ms": 3.75,
+              "maxMs": 3.75,
+              "samplesMs": [
+                3.75,
+                2.22,
+                2.14,
+                2.26,
+                2.18
+              ]
+            },
+            "peakRssBytes": 323452928,
+            "peakHeapUsedBytes": 57903104
+          }
+        },
+        {
+          "storyCount": 50,
+          "spreadCount": 25,
+          "pageCount": 50,
+          "wordCount": 2500,
+          "obstacleCount": 25,
+          "fixtureBuildMs": 9.29,
+          "warmRuns": 5,
+          "analyzedStoryCount": 52,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 58,
+            "generatedPageCount": 7
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 0.2,
+            "solveOverflowLayoutMs": 5.58,
+            "rssBytes": 326860800,
+            "heapUsedBytes": 66295590
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.17,
+              "medianMs": 0.22,
+              "p95Ms": 0.26,
+              "maxMs": 0.26,
+              "samplesMs": [
+                0.21,
+                0.22,
+                0.17,
+                0.23,
+                0.26
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 5.21,
+              "medianMs": 5.51,
+              "p95Ms": 7.77,
+              "maxMs": 7.77,
+              "samplesMs": [
+                5.51,
+                5.29,
+                5.21,
+                5.96,
+                7.77
+              ]
+            },
+            "peakRssBytes": 393543680,
+            "peakHeapUsedBytes": 68860747
+          }
+        },
+        {
+          "storyCount": 100,
+          "spreadCount": 50,
+          "pageCount": 100,
+          "wordCount": 5000,
+          "obstacleCount": 40,
+          "fixtureBuildMs": 17.83,
+          "warmRuns": 5,
+          "analyzedStoryCount": 102,
+          "outcome": {
+            "overflowStatus": "fit",
+            "generatedFrameCount": 117,
+            "generatedPageCount": 15
+          },
+          "cold": {
+            "analyzeStoryFlowsMs": 0.35,
+            "solveOverflowLayoutMs": 14.84,
+            "rssBytes": 400179200,
+            "heapUsedBytes": 22621685
+          },
+          "warm": {
+            "analyzeStoryFlows": {
+              "minMs": 0.33,
+              "medianMs": 0.35,
+              "p95Ms": 0.45,
+              "maxMs": 0.45,
+              "samplesMs": [
+                0.39,
+                0.33,
+                0.35,
+                0.33,
+                0.45
+              ]
+            },
+            "solveOverflowLayout": {
+              "minMs": 10.12,
+              "medianMs": 11.31,
+              "p95Ms": 11.74,
+              "maxMs": 11.74,
+              "samplesMs": [
+                11.74,
+                11.65,
+                10.12,
+                11.22,
+                11.31
+              ]
+            },
+            "peakRssBytes": 461455360,
+            "peakHeapUsedBytes": 23300729
+          }
+        }
+      ]
+    }
+  ]
+}
