@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react';
+import { apiFetch } from '../lib/local-api-token.ts';
 
 /** Same-origin local owner pairing. The secret is kept only in this component's input state. */
 export function LocalPairingPage() {
@@ -12,7 +13,7 @@ export function LocalPairingPage() {
     setBusy(true);
     setMessage('');
     try {
-      const response = await fetch('/api/local-identity/pair', {
+      const response = await apiFetch('/api/local-identity/pair', {
         method: 'POST',
         credentials: 'same-origin',
         cache: 'no-store',
