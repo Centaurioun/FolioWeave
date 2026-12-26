@@ -574,6 +574,197 @@ test('announces upload errors and passes axe checks on empty and comparison stat
   expect(fileInputDisplay).toBe('none');
 });
 
+test('FileUploadButton preserves visible keyboard focus, single-chooser activation, disabled guard, and same-file reselection', async ({ page }) => {
+  await openSyntheticProject(page);
+
+  const tabToButton = async (buttonName: string) => {
+    const button = page.getByRole('button', { name: buttonName, exact: true });
+    await expect(button).toBeVisible();
+    await page.locator('#main-content').focus();
+    let reached = false;
+    for (let step = 0; step < 30; step += 1) {
+      await page.keyboard.press('Tab');
+      if (await button.evaluate((el) => el === document.activeElement)) {
+        reached = true;
+        break;
+      }
+    }
+    expect(reached, `Expected Tab navigation to reach upload button "${buttonName}"`).toBe(true);
+    await expect(button).toBeFocused();
+    return button;
+  };
+
+  const assertVisibleButtonFocusOutline = async (button: ReturnType<Page['getByRole']>, buttonName: string) => {
+    // FileUploadButton uses Tailwind `transition-colors` (150ms, which transitions outline-color in Tailwind v4),
+    // so assert the settled design-system `:focus-visible` rule via auto-retrying CSS assertions first.
+    await expect(button, `${buttonName} must render a solid outline`).toHaveCSS('outline-style', 'solid');
+    await expect(button, `${buttonName} outline width must match design-system rule`).toHaveCSS('outline-width', '2px');
+    await expect(button, `${buttonName} outline color must match #9A3412`).toHaveCSS('outline-color', 'rgb(154, 52, 18)');
+    await expect(button, `${buttonName} outline offset must match design-system rule`).toHaveCSS('outline-offset', '2px');
+
+    const focusMetrics = await button.evaluate((el) => {
+      const style = getComputedStyle(el);
+      const siblingInput = el.nextElementSibling;
+      const inputStyle = siblingInput ? getComputedStyle(siblingInput) : null;
+      return {
+        activeTag: document.activeElement?.tagName ?? null,
+        isButtonActive: document.activeElement === el,
+        matchesFocusVisible: el.matches(':focus-visible'),
+        outlineStyle: style.outlineStyle,
+        outlineWidthPx: Number.parseFloat(style.outlineWidth),
+        siblingInputTag: siblingInput?.tagName ?? null,
+        siblingInputType: siblingInput?.getAttribute('type') ?? null,
+        siblingInputTabIndex: siblingInput?.getAttribute('tabindex') ?? null,
+        siblingInputAriaHidden: siblingInput?.getAttribute('aria-hidden') ?? null,
+        siblingInputDisplay: inputStyle?.display ?? null,
+        siblingInputFocused: document.activeElement === siblingInput,
+      };
+    });
+
+    expect(focusMetrics.activeTag, `${buttonName} active element must be BUTTON`).toBe('BUTTON');
+    expect(focusMetrics.isButtonActive, `${buttonName} button must own focus`).toBe(true);
+    expect(focusMetrics.matchesFocusVisible, `${buttonName} must match :focus-visible after Tab`).toBe(true);
+    expect(focusMetrics.outlineStyle, `${buttonName} must render a visible outline`).not.toBe('none');
+    expect(focusMetrics.outlineWidthPx, `${buttonName} must have a nonzero outline width`).toBeGreaterThan(0);
+
+    expect(focusMetrics.siblingInputTag).toBe('INPUT');
+    expect(focusMetrics.siblingInputType).toBe('file');
+    expect(focusMetrics.siblingInputTabIndex).toBe('-1');
+    expect(focusMetrics.siblingInputAriaHidden).toBe('true');
+    expect(focusMetrics.siblingInputDisplay).toBe('none');
+    expect(focusMetrics.siblingInputFocused).toBe(false);
+  };
+
+  const activateAndAssertSingleChooser = async (key: 'Enter' | 'Space') => {
+    const choosers: Array<import('@playwright/test').FileChooser> = [];
+    const onChooser = (chooser: import('@playwright/test').FileChooser) => {
+      choosers.push(chooser);
+    };
+    page.on('filechooser', onChooser);
+    try {
+      const firstChooserPromise = page.waitForEvent('filechooser');
+      await page.keyboard.press(key);
+      const chooser = await firstChooserPromise;
+      await page.waitForTimeout(150);
+      expect(choosers, `${key} activation must open exactly one file chooser`).toHaveLength(1);
+      expect(chooser.isMultiple()).toBe(false);
+      return chooser;
+    } finally {
+      page.off('filechooser', onChooser);
+    }
+  };
+
+  // 1. Tab through all three upload buttons and assert visible :focus-visible outlines on the <button> (not hidden input)
+  // 2. Exercise Enter and Space on representative upload buttons and assert each opens exactly one file chooser
+  const uploadTargets: Array<{
+    section: RegExp;
+    buttonName: string;
+    activationKey: 'Enter' | 'Space';
+  }> = [
+    { section: /Kontrol Merkezi/, buttonName: 'Gerçek Dosya Yükle (.idml, .docx, .pdf)', activationKey: 'Enter' },
+    { section: /Dergi Arşivi/, buttonName: 'IDML veya Kaynak PDF Yükle', activationKey: 'Space' },
+    { section: /İçerik Kütüphanesi/, buttonName: 'DOCX Yazması Yükle', activationKey: 'Enter' },
+  ];
+
+  for (const target of uploadTargets) {
+    await openSection(page, target.section);
+    const button = await tabToButton(target.buttonName);
+    await assertVisibleButtonFocusOutline(button, target.buttonName);
+    await activateAndAssertSingleChooser(target.activationKey);
+  }
+
+  // 3. Deterministic coverage for disabled activation and same-file reselection
+  const projectName = `[FileUploadButton E2E] ${Date.now()}`;
+  await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+  await page.getByLabel('Proje Çalışma Adı *').fill(projectName);
+  await page.getByLabel('Dergi / Yayın Adı *').fill('Synthetic Upload Guard Press');
+  await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+  await expect(page.getByRole('heading', { name: projectName })).toBeVisible();
+
+  await openSection(page, /İçerik Kütüphanesi/);
+  const docxButton = await tabToButton('DOCX Yazması Yükle');
+  const hiddenFileInput = docxButton.locator('xpath=following-sibling::input[@type="file"][1]');
+
+  const sameDocxBuffer = await buildSyntheticDocxBuffer('plain-article');
+  const firstUploadCaptured = createDeferred<void>();
+  const releaseFirstUpload = createDeferred<void>();
+  let uploadRequestCount = 0;
+
+  await page.route('**/api/projects/*/files', async (route) => {
+    if (route.request().method() === 'POST') {
+      uploadRequestCount += 1;
+      if (uploadRequestCount === 1) {
+        firstUploadCaptured.resolve();
+        await releaseFirstUpload.promise;
+      }
+    }
+    await route.continue();
+  });
+
+  // First selection via Space: hold the POST request in flight so FileUploadButton is disabled
+  const firstResponsePromise = page.waitForResponse(
+    (response) => response.url().includes('/api/projects/') && response.url().endsWith('/files') && response.request().method() === 'POST'
+  );
+  const firstChooser = await activateAndAssertSingleChooser('Space');
+  await firstChooser.setFiles({
+    name: 'same-file-reselect.docx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    buffer: sameDocxBuffer,
+  });
+
+  await firstUploadCaptured.promise;
+  await expect(docxButton).toBeDisabled();
+  await expect(hiddenFileInput).toBeDisabled();
+
+  // Disabled control must not open a chooser via click, programmatic click, Enter, or Space
+  let disabledChooserCount = 0;
+  const onDisabledChooser = () => {
+    disabledChooserCount += 1;
+  };
+  page.on('filechooser', onDisabledChooser);
+  try {
+    await docxButton.click({ force: true });
+    await docxButton.evaluate((el) => (el as HTMLButtonElement).click());
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Space');
+    await page.waitForTimeout(150);
+  } finally {
+    page.off('filechooser', onDisabledChooser);
+  }
+  expect(disabledChooserCount).toBe(0);
+  expect(uploadRequestCount).toBe(1);
+
+  // Release the first upload and verify completion + native input clearing
+  releaseFirstUpload.resolve();
+  expect((await firstResponsePromise).status()).toBeLessThan(300);
+  await expect(docxButton).toBeEnabled();
+  await expect(page.getByRole('status')).toContainText('same-file-reselect.docx');
+  expect(await hiddenFileInput.evaluate((el) => (el as HTMLInputElement).value)).toBe('');
+
+  // Same-file reselection: selecting the exact same synthetic file again must invoke the upload handler a second time
+  await tabToButton('DOCX Yazması Yükle');
+  const secondResponsePromise = page.waitForResponse(
+    (response) => response.url().includes('/api/projects/') && response.url().endsWith('/files') && response.request().method() === 'POST'
+  );
+  const secondChooser = await activateAndAssertSingleChooser('Enter');
+  await secondChooser.setFiles({
+    name: 'same-file-reselect.docx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    buffer: sameDocxBuffer,
+  });
+
+  expect((await secondResponsePromise).status()).toBeLessThan(300);
+  expect(uploadRequestCount).toBe(2);
+  await expect(page.getByRole('status')).toContainText('same-file-reselect.docx');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect(await hiddenFileInput.evaluate((el) => (el as HTMLInputElement).value)).toBe('');
+  await page.unroute('**/api/projects/*/files');
+
+  // Note on chooser cancellation: Playwright's FileChooser API only exposes setFiles(...) via CDP
+  // DOM.setFileInputFiles and does not represent native OS file picker cancellation reliably.
+  // Native OS chooser cancellation is therefore recorded as unverified rather than inventing a synthetic pass.
+});
+
 test('persists archive file selection into layout workspace and resets cleanly across project switches', async ({ page }) => {
   await openSyntheticProject(page);
 
