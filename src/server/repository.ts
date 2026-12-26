@@ -66,8 +66,20 @@ const MAX_WORKSPACE_MANIFEST_BYTES = 64 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 64 * 1024;
 const DEFAULT_MAX_BLOB_CACHE_BYTES = 16 * 1024 * 1024;
 
+export type ProjectRepositoryAccessMode = 'read-write' | 'read-only';
+
+export class WorkspaceNotInitializedError extends Error {
+  readonly code = 'WORKSPACE_NOT_INITIALIZED';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorkspaceNotInitializedError';
+  }
+}
+
 export interface ProjectRepositoryOptions {
   maxBlobCacheBytes?: number;
+  accessMode?: ProjectRepositoryAccessMode;
 }
 
 export class ProjectRepository {
@@ -89,6 +101,7 @@ export class ProjectRepository {
   private initializationPromise: Promise<void> | null = null;
   private writeQueue: Promise<void> = Promise.resolve();
   private dataRoot: string;
+  private readonly accessModeValue: ProjectRepositoryAccessMode;
 
   constructor(
     dataRoot = path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1'),
@@ -102,6 +115,7 @@ export class ProjectRepository {
       throw new Error('Blob cache byte limit must be a non-negative finite number');
     }
     this.maxBlobCacheBytes = Math.floor(configuredLimit);
+    this.accessModeValue = options.accessMode ?? 'read-write';
   }
 
   getBlobCacheStats(): { entryCount: number; totalBytes: number; maxBytes: number } {
@@ -110,6 +124,14 @@ export class ProjectRepository {
       totalBytes: this.blobCacheBytes,
       maxBytes: this.maxBlobCacheBytes,
     };
+  }
+
+  get accessMode(): ProjectRepositoryAccessMode {
+    return this.accessModeValue;
+  }
+
+  get isReadOnly(): boolean {
+    return this.accessModeValue === 'read-only';
   }
 
   get isInitialized(): boolean {
@@ -129,26 +151,31 @@ export class ProjectRepository {
     if (this.initialized) return;
     if (this.initializationPromise) return this.initializationPromise;
     this.initializing = true;
-    this.initializationPromise = this.initializeWorkspace().finally(() => {
+    this.initializationPromise = this.initializeWorkspace(this.isReadOnly).finally(() => {
       this.initializing = false;
     });
     return this.initializationPromise;
   }
 
-  private async initializeWorkspace(): Promise<void> {
+  private async initializeWorkspace(readOnly = false): Promise<void> {
     if (this.initialized) return;
     this.derivedArchetypeCache.clear();
-    await mkdir(this.dataRoot, { recursive: true, mode: 0o700 });
-    const rootStat = await lstat(this.dataRoot);
-    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
-    if ((rootStat.mode & 0o077) !== 0) await chmod(this.dataRoot, 0o700);
     const blobsDir = path.join(this.dataRoot, 'source-bytes');
-    await mkdir(blobsDir, { recursive: true, mode: 0o700 });
-    const blobStat = await lstat(blobsDir);
-    if (!blobStat.isDirectory() || blobStat.isSymbolicLink()) throw new Error('Unsafe project source storage directory');
-    if ((blobStat.mode & 0o077) !== 0) await chmod(blobsDir, 0o700);
     const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
     let manifestExists = false;
+    if (readOnly) {
+      await this.requireExistingPrivateDirectory(this.dataRoot, 'project persistence root');
+      await this.requireExistingPrivateDirectory(blobsDir, 'project source storage directory');
+    } else {
+      await mkdir(this.dataRoot, { recursive: true, mode: 0o700 });
+      const rootStat = await lstat(this.dataRoot);
+      if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
+      if ((rootStat.mode & 0o077) !== 0) await chmod(this.dataRoot, 0o700);
+      await mkdir(blobsDir, { recursive: true, mode: 0o700 });
+      const blobStat = await lstat(blobsDir);
+      if (!blobStat.isDirectory() || blobStat.isSymbolicLink()) throw new Error('Unsafe project source storage directory');
+      if ((blobStat.mode & 0o077) !== 0) await chmod(blobsDir, 0o700);
+    }
     try {
       const manifestStat = await lstat(manifestPath);
       manifestExists = true;
@@ -219,7 +246,19 @@ export class ProjectRepository {
       this.rememberCommittedWorkspace(parsed);
       return;
     } catch (error) {
+      if (readOnly) {
+        this.resetUninitializedState();
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !manifestExists) {
+          throw new WorkspaceNotInitializedError('WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.');
+        }
+        throw error;
+      }
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || manifestExists) throw error;
+    }
+
+    if (readOnly) {
+      this.resetUninitializedState();
+      throw new WorkspaceNotInitializedError('WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.');
     }
 
     const demoProjectId = 'project-demo-mizan';
@@ -323,6 +362,43 @@ export class ProjectRepository {
     await this.serializeWrite(() => this.persist());
   }
 
+  private async requireExistingPrivateDirectory(directory: string, label: string): Promise<void> {
+    let metadata;
+    try {
+      metadata = await lstat(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new WorkspaceNotInitializedError(`WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (${label} is missing); start the application once before launching MCP.`);
+      }
+      throw error;
+    }
+    if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
+      throw new Error(`Unsafe ${label}`);
+    }
+    if ((metadata.mode & 0o077) !== 0) {
+      throw new Error(`Unsafe ${label} permissions (read-only initialization will not repair permissions)`);
+    }
+  }
+
+  private resetUninitializedState(): void {
+    this.projects.clear();
+    this.files.clear();
+    this.blobCache.clear();
+    this.blobCacheBytes = 0;
+    this.idmlReports.clear();
+    this.articles.clear();
+    this.issuePlans.clear();
+    this.designProfiles.clear();
+    this.issueCompositions.clear();
+    this.derivedArchetypeCache.clear();
+    this.committedWorkspace = null;
+    this.initialized = false;
+  }
+
+  private assertWritable(): void {
+    if (this.isReadOnly) throw new Error('REPOSITORY_READ_ONLY');
+  }
+
   listProjects(): ProjectRecord[] {
     return Array.from(this.projects.values());
   }
@@ -413,6 +489,7 @@ export class ProjectRepository {
     publicationTitle: string;
     issnOrCode?: string;
   }): Promise<ProjectRecord> {
+    this.assertWritable();
     return this.serializeWrite(async () => {
       const projectId = `proj-${crypto.randomUUID().slice(0, 8)}`;
       const now = new Date().toISOString();
@@ -525,6 +602,7 @@ export class ProjectRepository {
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
   }> {
+    this.assertWritable();
     if (!this.initialized && !this.initializing) await this.ensureInitialized();
     if (!this.projects.has(projectId)) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
@@ -569,6 +647,7 @@ export class ProjectRepository {
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
   }> {
+    this.assertWritable();
     if (!this.initialized && !this.initializing) await this.ensureInitialized();
     if (!this.projects.has(projectId)) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
@@ -891,6 +970,7 @@ export class ProjectRepository {
   }
 
   async saveIssueComposition(record: IssueCompositionRecord): Promise<void> {
+    this.assertWritable();
     return this.serializeWrite(async () => {
       const parsed = IssueCompositionRecordSchema.parse(record);
       const project = this.projects.get(parsed.projectId);
@@ -951,6 +1031,7 @@ export class ProjectRepository {
   }
 
   async saveIssuePlan(plan: VersionedIssuePlan): Promise<void> {
+    this.assertWritable();
     return this.serializeWrite(async () => {
       // Validate the persisted contract before mutating repository state. In particular,
       // section identity and membership must survive both the in-memory and manifest paths.
@@ -1167,6 +1248,7 @@ export class ProjectRepository {
   }
 
   private async persist(): Promise<void> {
+    this.assertWritable();
     if (!this.initialized) return;
     if (this.persistenceUncertain) {
       this.restoreCommittedWorkspace();

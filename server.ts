@@ -9,7 +9,6 @@ import { chmod, mkdir, lstat, open, readFile, unlink, type FileHandle } from 'no
 import express from 'express';
 import multer from 'multer';
 import { z } from 'zod';
-import { createServer as createViteServer } from 'vite';
 import {
   CompositionProfileRefSchema,
   APPROVAL_CONSUMPTION_CONTRACT_ID,
@@ -2549,6 +2548,7 @@ async function startServer() {
     const port = Number(process.env.PORT) || 3000;
 
     if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
         server: { middlewareMode: true },
         appType: 'spa',
