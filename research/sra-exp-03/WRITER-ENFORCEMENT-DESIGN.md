@@ -55,7 +55,7 @@ The existing lock is cooperative and the supported repository model remains one 
 | Entry point | Required behavior after implementation |
 | --- | --- |
 | `startServer()` | Acquire the app-root lease, create one repository for `<dataRoot>/projects-v1`, bind that exact instance, then pass it explicitly to `createAppServer()`. Release/invalidate the binding during shutdown and startup-failure cleanup. Remove implicit use of the global writable singleton from this path. |
-| `createAppServer()` without writer authority | Explicitly refuse unleased writable construction with a stable error. Keep explicit read-only construction supported; enumerate its read routes, and prove mutation routes reject before persistent side effects. Do not silently downgrade a requested writable server to read-only. |
+| `createAppServer()` without writer authority | Explicitly refuse unleased writable construction with a stable error. Keep explicit read-only construction supported through the API read-route allowlist below; prove every registered mutation route rejects before persistent side effects. Do not silently downgrade a requested writable server to read-only. |
 | `createAppServer()` with an injected repository | Preserve read-only injection. A writable repository must already carry a valid binding for itself and the same data root; a lease for some other object is insufficient. |
 | Direct `new ProjectRepository(root)` | Preserve read access to compatible existing manifests. Writable initialization/publication requires the bound construction path; no implicit lease acquisition in the constructor. |
 | STDIO MCP | Keep explicitly read-only behavior; do not acquire or receive a writer capability. |
@@ -63,6 +63,17 @@ The existing lock is cooperative and the supported repository model remains one 
 | Existing workspace manifest | Read without migration. No capability, lease metadata, or authority state is serialized into the manifest. |
 
 This is an intentional runtime API tightening for writable construction. Callers that currently create writable repositories directly must be enumerated and updated in the implementation task; no compatibility fallback may silently restore unleased writes.
+
+### Explicit read-only route inventory
+
+The route inventory below was checked against `createAppServer()` at source target `a747b145b921d04784350eede4d6e37b3fdcd0f5`; #246 changed governance documentation only, so the relevant server and repository source is unchanged from `dad6d80e608f33cfea4598352938695884ff93d2`. These are the supported API reads for an explicitly read-only construction; static frontend `GET` fallback is also read-only. The implementation must preserve this allowlist and reject unlisted API routes unless they are separately proven read-only.
+
+- `GET /api/health`, `/api/projects`, `/api/projects/:projectId`, `/api/files/:fileId/inspection`, `/api/files/:fileId/articles`
+- `GET /api/files/:fileId/download`, `/api/artifacts/:artifactId/download`, `/api/compositions/:id`
+- `GET /api/issue-plans/:id`, `/api/issue-plans/:id/export`, `/api/render-jobs`, `/api/local-identity/status`
+- `GET /api/native-discovery/operator-status`, `/api/native-discovery/sessions`, `/api/native-discovery/sessions/:sessionId`, `/api/native-channel/sessions/:jobId`, `/api/ai/disclosure`
+
+No `POST`, `PATCH`, `PUT` or `DELETE` route is implicitly supported in read-only mode. The implementation task must derive a complete method/path inventory from the mounted routes and exercise every route against a read-only server. For each rejected mutation, assert the refusal occurs before any project manifest, source blob, temp file, artifact, approval/claim receipt, job/session state, lock file, or permission change. Include routes that might otherwise appear analytical or read-like (for example story-flow analysis and validation) in the explicit disposition; do not infer nonmutation from the HTTP verb or route name.
 
 ## Alternatives considered
 
@@ -79,13 +90,16 @@ All tests use isolated temporary roots and synthetic workspaces. No test restore
 2. A lookalike/forged capability and an unbound writable constructor both fail closed before directory creation, seed writes, or manifest publication.
 3. A bound repository can read an existing manifest with unchanged schema and perform ordinary writes while its lease is active.
 4. Releasing before initialization or before a mutation prevents publication. Releasing after a repository is initialized prevents a subsequent mutation. Reacquisition does not revive the old repository/capability.
-5. Deterministic fault hooks exercise invalidation between asynchronous initialization steps and immediately before publication. The final synchronous check prevents rename after invalidation.
+5. Deterministic fault hooks exercise invalidation after asynchronous initialization boundaries and before every persistent-side-effect class: project/root creation and permission change, seed/repair writes, source-blob/temp-file creation, unlink/cleanup, rename and manifest publication. Assert each operation refuses before the side effect after invalidation; the final synchronous check prevents rename after invalidation.
 6. A post-rename directory-sync fault leaves `persistenceUncertain`, reports uncertain outcome as non-retryable, blocks later writes, and never reports a rollback that did not happen.
 7. `startServer()` passes the bound repository; `createAppServer()` without authority cannot write; injected read-only repositories still serve supported reads; STDIO MCP remains read-only.
 8. Backup and restore retain their own lease scope and existing staging/verification behavior. No path permits a backup/restore lease to bind a project repository.
 9. Existing manifest fixtures load byte-for-byte without migration. The test confirms authority state is absent from persisted JSON.
+10. Exercise the complete registered route inventory with an explicitly read-only server: every allowlisted read remains available, and every mutation route rejects before project or auxiliary persistent state changes. Snapshot relevant files, directories and permissions before and after each rejected request.
 
 ## R54-resolved design choices
+
+- Independent review confirmed that writable construction refusal, private authority ownership and lease-purpose separation are explicit. It found that read-only route enumeration and per-boundary side-effect tests were still only requirements. This revision adds an explicit read-route inventory and exhaustive mutation-route rejection gate; route registration and filesystem snapshots must be verified again during implementation.
 
 - Unleased writable `createAppServer()` construction explicitly refuses; explicitly read-only construction remains supported.
 - A small internal writer-authority module owns the private registry. `local-backup.ts` keeps generic leases and does not own repository binding. Backup/restore lease purpose cannot mint project-writer authority.
@@ -99,4 +113,4 @@ All tests use isolated temporary roots and synthetic workspaces. No test restore
 
 ## Verification status
 
-Design-only analysis was based on current source target `dad6d80e608f33cfea4598352938695884ff93d2` and the accepted EXP-02 synthetic reproduction. R54 choices and the persistent-side-effect gate are design amendments; no product source or tests were changed or run for this design artifact. Implementation acceptance tests above are requirements, not completed evidence.
+Design-only analysis was based on source target `dad6d80e608f33cfea4598352938695884ff93d2` and the accepted EXP-02 synthetic reproduction. The current documentation integration target is `a747b145b921d04784350eede4d6e37b3fdcd0f5`, whose #246 changes do not alter product source; the route inventory was rechecked against that target. R54 choices and the persistent-side-effect gate are design amendments; no product source or tests were changed or run for this design artifact. Implementation acceptance tests above are requirements, not completed evidence.
