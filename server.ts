@@ -30,7 +30,6 @@ import {
   IssueCompositionRequestSchema,
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
-  type LockedArticleConstraint,
   ReviewedSectionTransitionSchema,
   SAFE_ISSUE_PLAN_ID_PATTERN,
   SafeIssuePlanIdSchema,
@@ -42,7 +41,6 @@ import {
 } from './packages/contracts/src/index.ts';
 import {
   applyIssuePlanUpdate,
-  planWholeIssue,
   validateIssuePlanProposal,
 } from './packages/issue-planner/src/index.ts';
 import {
@@ -93,6 +91,10 @@ import { captureRawBodyText, strictJsonPreflightMiddleware } from './src/server/
 import { isSafeLocalLoopbackRequest, parseCanonicalLoopbackOrigin } from './src/server/request-origin.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
+import {
+  IssuePlanOptimizePreviewError,
+  previewIssuePlanOptimization,
+} from './src/server/issue-plan-optimizer-preview.ts';
 import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
 import { composeIdmlStories } from './packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
@@ -151,16 +153,6 @@ const IssuePlanPatchRequestSchema = z.object({
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
   reviewedTransition: ReviewedSectionTransitionSchema.optional(),
-}).strict();
-
-const IssuePlanOptimizePreviewRequestSchema = z.object({
-  planId: z.string().min(1).optional(),
-  expectedVersion: z.number().int().positive().optional(),
-  issueTitle: z.string().min(1),
-  issueNumber: z.string().min(1),
-  targetPageBudget: z.number().int().positive(),
-  articles: z.array(IssuePlanArticleItemSchema.strict()),
-  sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
 }).strict();
 
 function acceptsGzip(acceptEncoding: string | undefined): boolean {
@@ -1225,99 +1217,23 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
 
   // 11c. POST /api/projects/:id/issue-plans/optimize-preview (read-only dry-run schedule & budget optimization)
-  app.post('/api/projects/:id/issue-plans/optimize-preview', (req, res) => {
+  app.post('/api/projects/:id/issue-plans/optimize-preview', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
-      const snapshot = repository.getWorkspaceSnapshot(req.params.id);
-      if (!snapshot) {
-        return res.status(404).json({ error: `PROJE_BULUNAMADI: "${req.params.id}"` });
-      }
-      const parsed = IssuePlanOptimizePreviewRequestSchema.safeParse(req.body);
-      if (!parsed.success) {
-        return res.status(400).json({ error: 'INVALID_OPTIMIZE_PREVIEW_REQUEST', details: parsed.error.issues });
-      }
-      const payload = parsed.data;
-      const existingPlan = payload.planId ? repository.getIssuePlan(payload.planId) : undefined;
-      if (payload.planId && (!existingPlan || existingPlan.projectId !== snapshot.project.projectId)) {
-        return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
-      }
-      if (
-        existingPlan &&
-        payload.expectedVersion !== undefined &&
-        existingPlan.version !== payload.expectedVersion
-      ) {
-        return res.status(409).json({
-          error: `SURUM_CAKISMASI (VERSION_CONFLICT): Plan sürümü değişmiş (beklenen: v${payload.expectedVersion}, mevcut: v${existingPlan.version}).`,
+      const result = await previewIssuePlanOptimization(repository, req.params.id, req.body);
+      return res.json(result);
+    } catch (error) {
+      if (error instanceof IssuePlanOptimizePreviewError) {
+        return res.status(error.status).json({
+          error: error.code,
+          message: error.message,
+          ...(error.details !== undefined ? { details: error.details } : {}),
         });
       }
-
-      const articleById = new Map(snapshot.articles.map((article) => [article.articleId, article]));
-      const resolvedArticles = payload.articles.map((item) => {
-        const article = articleById.get(item.articleId);
-        if (!article) {
-          throw new Error(
-            `BILINMEYEN_MAKALE_REFERANSI: Sayı planındaki "${item.articleId}" kimlikli makale projede bulunamadı.`
-          );
-        }
-        return article;
+      return res.status(422).json({
+        error: 'OPTIMIZE_PREVIEW_FAILED',
+        message: (error as Error).message || 'Optimizasyon önizlemesi hesaplanamadı.',
       });
-
-      const lockedArticles: LockedArticleConstraint[] = payload.articles
-        .filter((item) => item.locked)
-        .map((item) => ({
-          articleId: item.articleId,
-          lockedPosition: item.position,
-          lockedSectionLabel: item.sectionLabel,
-          ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
-          ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
-        }));
-
-      const hasConstraints = Boolean(payload.sectionConstraints && payload.sectionConstraints.length > 0);
-      const sectionIdByArticleId = hasConstraints
-        ? new Map(
-            payload.articles
-              .filter((item): item is typeof item & { sectionId: string } => Boolean(item.sectionId))
-              .map((item) => [item.articleId, item.sectionId])
-          )
-        : undefined;
-
-      const planningResult = planWholeIssue({
-        planId: payload.planId ?? existingPlan?.planId ?? `preview-${snapshot.project.projectId}`,
-        projectId: snapshot.project.projectId,
-        publicationId: existingPlan?.publicationId ?? `pub-${snapshot.project.projectId}`,
-        issueTitle: payload.issueTitle,
-        issueNumber: payload.issueNumber,
-        targetPageBudget: payload.targetPageBudget,
-        articles: resolvedArticles,
-        version: existingPlan?.version ?? 1,
-        updatedAt: existingPlan?.updatedAt ?? new Date(options.now ? options.now() : Date.now()).toISOString(),
-        isSampleData: snapshot.project.isSampleData,
-        fallbackArchetypes: snapshot.archetypes,
-        knownArticleIds: new Set(snapshot.articles.map((article) => article.articleId)),
-        knownArchetypeIds: new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId)),
-        inspectedIdmlByFileId: new Map(Object.entries(snapshot.idmlReports)),
-        lockedArticles,
-        requireAllKnownArticles: false,
-        ...(hasConstraints
-          ? {
-              sectionConstraints: payload.sectionConstraints,
-              sectionIdByArticleId,
-            }
-          : {}),
-      });
-
-      return res.json({
-        dryRun: true as const,
-        evidenceClassification: 'heuristic-unmeasured' as const,
-        nativeLayoutVerified: false as const,
-        placements: planningResult.placements,
-        sections: planningResult.sections,
-        budgetReport: planningResult.budgetReport,
-        candidatePlans: planningResult.candidatePlans,
-      });
-    } catch (err) {
-      const msg = (err as Error).message;
-      const status = msg.includes('SURUM_CAKISMASI') ? 409 : 422;
-      return res.status(status).json({ error: msg });
     }
   });
 
