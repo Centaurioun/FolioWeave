@@ -61,8 +61,8 @@ test('project and overview arrays succeed at their caps and fail closed above th
 
 test('overview file and plan arrays succeed within caps and byte limit, and fail closed above them', async () => withRepository(async (repo) => {
   const project = repo.createProject({ name: 'Overview', publicationTitle: 'Synthetic' });
-  const base = repo.getWorkspaceSnapshot(project.projectId)!;
-  const original = repo.getWorkspaceSnapshot.bind(repo);
+  const base = repo.getProjectOverview(project.projectId)!;
+  const original = repo.getProjectOverview.bind(repo);
   const fakeFile = { fileId: 'file-12345678', projectId: project.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'parsed', proofKind: 'none', isSampleData: false };
   const fakePlan = {
     planId: 'plan-12345678',
@@ -76,7 +76,7 @@ test('overview file and plan arrays succeed within caps and byte limit, and fail
     isSampleData: false,
   };
   const setCounts = (files: number, plans: number) => {
-    repo.getWorkspaceSnapshot = (() => ({ ...base, files: Array(files).fill(fakeFile), issuePlans: Array(plans).fill(fakePlan) })) as typeof repo.getWorkspaceSnapshot;
+    repo.getProjectOverview = (() => ({ ...base, files: Array(files).fill(fakeFile), issuePlans: Array(plans).fill(fakePlan) })) as typeof repo.getProjectOverview;
   };
   const { client } = await connected(repo);
   // Well within both array limits and 32,768-byte response cap.
@@ -95,7 +95,7 @@ test('overview file and plan arrays succeed within caps and byte limit, and fail
   assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
   setCounts(0, MCP_OUTPUT_LIMITS.plansPerProject + 1);
   assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
-  repo.getWorkspaceSnapshot = original;
+  repo.getProjectOverview = original;
 }));
 
 test('list_projects enforces the 32,768-byte response cap with a static redacted error', async () => withRepository(async (repo) => {
@@ -133,9 +133,9 @@ test('oversized and invalid repository output records fail closed with static re
   assert.equal(overviewLongErrorText.includes('ZodError'), false);
 
   const safeProject = repo.createProject({ name: 'Safe', publicationTitle: 'Safe' });
-  const base = repo.getWorkspaceSnapshot(safeProject.projectId)!;
+  const base = repo.getProjectOverview(safeProject.projectId)!;
   const fakeFile = { fileId: 'file-12345678', projectId: safeProject.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'mystery', proofKind: 'none', isSampleData: false };
-  repo.getWorkspaceSnapshot = (() => ({ ...base, files: [fakeFile] })) as unknown as typeof repo.getWorkspaceSnapshot;
+  repo.getProjectOverview = (() => ({ ...base, files: [fakeFile] })) as unknown as typeof repo.getProjectOverview;
   const invalidOverview = await client.callTool({ name: 'get_project_overview', arguments: { projectId: safeProject.projectId } });
   assert.equal(invalidOverview.isError, true);
   const invalidOverviewText = (invalidOverview.content as Array<{ text: string }>)[0]!.text;
