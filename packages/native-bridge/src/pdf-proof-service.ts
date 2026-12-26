@@ -17,6 +17,9 @@ const POPPLER_SEARCH_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'] 
 const TRUSTED_POPPLER_PREFIXES = ['/opt/homebrew/', '/usr/local/', '/usr/', '/bin/'] as const;
 const POPPLER_TIMEOUT_MS = 10_000;
 const POPPLER_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+const POPPLER_MAX_PAGE_COUNT = 2_000;
+const POPPLER_PAGE_CONCURRENCY = 4;
+const POPPLER_TOTAL_TIMEOUT_MS = 60_000;
 const AUTHENTICATED_POPPLER_BRAND: unique symbol = Symbol('folioweave.authenticatedPopplerExtraction');
 
 export type HonestProofClassification = 'native-produced-unreviewed';
@@ -595,9 +598,39 @@ export function normalizePdfExtractionText(text: string): string {
     .trim();
 }
 
+function findTokenBoundaryMatch(
+  haystack: string,
+  needle: string,
+  fromIndex: number,
+  endLimit: number = haystack.length,
+): number {
+  if (needle.length === 0) return -1;
+  let searchFrom = Math.max(0, fromIndex);
+  const maxStart = Math.min(endLimit, haystack.length) - needle.length;
+  while (searchFrom <= maxStart) {
+    const idx = haystack.indexOf(needle, searchFrom);
+    if (idx === -1 || idx > maxStart) return -1;
+    const end = idx + needle.length;
+    const validLeft = idx === 0 || haystack[idx - 1] === ' ';
+    const validRight = end === haystack.length || haystack[end] === ' ';
+    if (validLeft && validRight) {
+      return idx;
+    }
+    searchFrom = idx + 1;
+  }
+  return -1;
+}
+
 export function verifyOrderedPdfTextCoverage(
   input: VerifyOrderedPdfTextCoverageInput,
 ): PdfTextCoverageResult {
+  if (input.expectedTextParagraphs.length === 0) {
+    throw new PdfProofExportError(
+      'PDF_TEXT_COVERAGE_FAILED',
+      'Exported PDF ordered text coverage failed: expectedTextParagraphs must be non-empty.',
+    );
+  }
+
   const rejectUnexpectedText = input.rejectUnexpectedText ?? true;
 
   const pageStreams: Array<{
@@ -658,13 +691,13 @@ export function verifyOrderedPdfTextCoverage(
       continue;
     }
 
-    const firstAnywhere = combinedText.indexOf(expectedPara, 0);
+    const firstAnywhere = findTokenBoundaryMatch(combinedText, expectedPara, 0);
     if (firstAnywhere === -1) {
       missingParagraphIndices.push(i);
       continue;
     }
 
-    const matchStart = combinedText.indexOf(expectedPara, cursor);
+    const matchStart = findTokenBoundaryMatch(combinedText, expectedPara, cursor);
     if (matchStart === -1) {
       reorderedParagraphIndices.push(i);
       continue;
@@ -684,7 +717,7 @@ export function verifyOrderedPdfTextCoverage(
     }
 
     const interiorGap = matchedSpans.length > 0 ? combinedText.slice(cursor, matchStart).trim() : '';
-    const hasLaterCandidate = combinedText.indexOf(expectedPara, matchStart + 1) !== -1;
+    const hasLaterCandidate = findTokenBoundaryMatch(combinedText, expectedPara, matchStart + 1) !== -1;
     if (interiorGap.length > 0 && hasLaterCandidate) {
       ambiguousMatches.push({
         paragraphIndex: i,
@@ -746,8 +779,8 @@ export function verifyOrderedPdfTextCoverage(
       if (range.end - range.start < text.length) continue;
       let searchFrom = range.start;
       while (searchFrom <= range.end - text.length) {
-        const idx = combinedText.indexOf(text, searchFrom);
-        if (idx === -1 || idx + text.length > range.end) break;
+        const idx = findTokenBoundaryMatch(combinedText, text, searchFrom, range.end);
+        if (idx === -1) break;
         uncoveredOccurrences += 1;
         searchFrom = idx + text.length;
       }
@@ -805,6 +838,9 @@ export function verifyOrderedPdfTextCoverage(
 export interface InspectExportedPdfOptions {
   readonly searchDirs?: readonly string[];
   readonly allowDiagnosticFallback?: boolean;
+  readonly maxPageCount?: number;
+  readonly totalTimeoutMs?: number;
+  readonly pageConcurrency?: number;
 }
 
 export async function inspectExportedPdfFile(
@@ -814,28 +850,37 @@ export async function inspectExportedPdfFile(
   const usingDefaultTrustedSearchDirs = options?.searchDirs === undefined;
   const searchDirs = options?.searchDirs ?? POPPLER_SEARCH_DIRS;
   const allowDiagnosticFallback = options?.allowDiagnosticFallback ?? false;
+  const maxPageCount = options?.maxPageCount ?? POPPLER_MAX_PAGE_COUNT;
+  const totalTimeoutMs = options?.totalTimeoutMs ?? POPPLER_TOTAL_TIMEOUT_MS;
+  const pageConcurrency = options?.pageConcurrency ?? POPPLER_PAGE_CONCURRENCY;
+
+  if (!Number.isSafeInteger(maxPageCount) || maxPageCount < 0) {
+    throw new PdfProofExportError(
+      'PDF_INSPECTION_FAILED',
+      `Invalid maxPageCount (${String(maxPageCount)}) for "${pdfPath}".`,
+    );
+  }
+  if (!Number.isFinite(totalTimeoutMs) || totalTimeoutMs <= 0) {
+    throw new PdfProofExportError(
+      'PDF_INSPECTION_FAILED',
+      `Invalid totalTimeoutMs (${String(totalTimeoutMs)}) for "${pdfPath}".`,
+    );
+  }
+
   const pdfinfoBin = await resolvePopplerBinary('pdfinfo', searchDirs, usingDefaultTrustedSearchDirs);
   const pdftotextBin = await resolvePopplerBinary('pdftotext', searchDirs, usingDefaultTrustedSearchDirs);
 
   if (pdfinfoBin && pdftotextBin) {
+    const childEnv = buildScrubbedChildEnv();
     let infoStdout = '';
-    let textStdout = '';
     try {
       const infoRes = await execFileAsync(pdfinfoBin, [pdfPath], {
         shell: false,
         timeout: POPPLER_TIMEOUT_MS,
         maxBuffer: POPPLER_MAX_BUFFER_BYTES,
-        env: buildScrubbedChildEnv(),
+        env: childEnv,
       });
       infoStdout = String(infoRes.stdout ?? '');
-
-      const textRes = await execFileAsync(pdftotextBin, ['-enc', 'UTF-8', pdfPath, '-'], {
-        shell: false,
-        timeout: POPPLER_TIMEOUT_MS,
-        maxBuffer: POPPLER_MAX_BUFFER_BYTES,
-        env: buildScrubbedChildEnv(),
-      });
-      textStdout = String(textRes.stdout ?? '');
     } catch (error) {
       const errCode = (error as NodeJS.ErrnoException | undefined)?.code;
       if (errCode === 'ENOENT') {
@@ -868,14 +913,79 @@ export async function inspectExportedPdfFile(
         `pdfinfo reported invalid Pages count (${pagesMatch[1]}) for "${pdfPath}".`,
       );
     }
-
-    const rawPages = textStdout.split('\f');
-    if (rawPages.length > pageCount && rawPages[rawPages.length - 1] === '') {
-      rawPages.pop();
+    if (pageCount > maxPageCount) {
+      throw new PdfProofExportError(
+        'PDF_INSPECTION_FAILED',
+        `pdfinfo reported ${pageCount} pages, exceeding maximum allowed page count (${maxPageCount}) for "${pdfPath}".`,
+      );
     }
-    const pagesText = rawPages.slice(0, pageCount);
-    while (pagesText.length < pageCount) {
-      pagesText.push('');
+
+    const pagesText = new Array<string>(pageCount);
+    if (pageCount > 0) {
+      const deadlineMs = Date.now() + totalTimeoutMs;
+      const workerCount = Math.max(1, Math.min(pageCount, Math.trunc(pageConcurrency)));
+      let nextPage = 1;
+      let aborted = false;
+
+      const worker = async (): Promise<void> => {
+        while (!aborted) {
+          const pageNumber = nextPage;
+          if (pageNumber > pageCount) return;
+          nextPage += 1;
+
+          const remainingMs = deadlineMs - Date.now();
+          if (remainingMs <= 0) {
+            aborted = true;
+            throw new PdfProofExportError(
+              'PDF_INSPECTION_FAILED',
+              `Poppler per-page PDF extraction exceeded total timeout budget (${totalTimeoutMs}ms) at page ${pageNumber}/${pageCount} for "${pdfPath}".`,
+            );
+          }
+
+          try {
+            const pageRes = await execFileAsync(
+              pdftotextBin,
+              ['-enc', 'UTF-8', '-f', String(pageNumber), '-l', String(pageNumber), pdfPath, '-'],
+              {
+                shell: false,
+                timeout: Math.min(POPPLER_TIMEOUT_MS, remainingMs),
+                maxBuffer: POPPLER_MAX_BUFFER_BYTES,
+                env: childEnv,
+              },
+            );
+            const rawPageText = String(pageRes.stdout ?? '');
+            pagesText[pageNumber - 1] = rawPageText.endsWith('\f')
+              ? rawPageText.slice(0, -1)
+              : rawPageText;
+          } catch (error) {
+            aborted = true;
+            throw error;
+          }
+        }
+      };
+
+      try {
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      } catch (error) {
+        if (error instanceof PdfProofExportError) {
+          throw error;
+        }
+        const errCode = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (errCode === 'ENOENT') {
+          if (!allowDiagnosticFallback) {
+            throw new PdfProofExportError(
+              'PDF_EXTRACTOR_UNAVAILABLE',
+              `Poppler binaries (pdfinfo/pdftotext) failed with ENOENT for "${pdfPath}" and allowDiagnosticFallback is false.`,
+            );
+          }
+          const bytes = await readFile(pdfPath);
+          return inspectPdfPureNode(bytes);
+        }
+        throw new PdfProofExportError(
+          'PDF_INSPECTION_FAILED',
+          `Poppler PDF per-page extraction failed for "${pdfPath}": ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
 
     const result: PdfInspectionRawResult = {
@@ -1186,6 +1296,12 @@ export async function exportNativePdfProof(
     let coverageResult: PdfTextCoverageResult | undefined;
     let orderedCoveragePassed = false;
     if (request.expectedTextParagraphs !== undefined) {
+      if (request.expectedTextParagraphs.length === 0) {
+        throw new PdfProofExportError(
+          'PDF_TEXT_COVERAGE_FAILED',
+          'Exported PDF ordered text coverage failed: expectedTextParagraphs must be non-empty.',
+        );
+      }
       coverageResult = verifyOrderedPdfTextCoverage({
         pagesText: inspected.pagesText,
         expectedTextParagraphs: request.expectedTextParagraphs,
