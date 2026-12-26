@@ -29,10 +29,14 @@ async function listen(app: Express) {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return { server, baseUrl: `http://127.0.0.1:${address.port}` };
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const localApiToken = String(app.locals.localApiToken);
+  const rawHttpGet = (reqPath: string, headers: Record<string, string> = {}) =>
+    rawHttpGetBase(baseUrl, reqPath, { 'X-FolioWeave-Local-Token': localApiToken, ...headers });
+  return { server, baseUrl, rawHttpGet };
 }
 
-function rawHttpGet(
+function rawHttpGetBase(
   baseUrl: string,
   reqPath: string,
   headers: Record<string, string> = {}
@@ -120,10 +124,10 @@ test('RFC 9110 Accept-Encoding negotiation handles wildcards, q-values in [0,1],
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Neg Proj', publicationTitle: 'Neg Pub' });
   const app = await createAppServer({ projectRepository: repository, dataRoot: tempRoot });
-  const { server, baseUrl } = await listen(app);
+  const { server, rawHttpGet } = await listen(app);
 
   try {
-    const wildcardRes = await rawHttpGet(baseUrl, `/api/projects/${project.projectId}/summary`, {
+    const wildcardRes = await rawHttpGet(`/api/projects/${project.projectId}/summary`, {
       'Accept-Encoding': '*;q=0.5',
     });
     assert.equal(wildcardRes.statusCode, 200);
@@ -131,19 +135,19 @@ test('RFC 9110 Accept-Encoding negotiation handles wildcards, q-values in [0,1],
     assert.equal(wildcardRes.headers['vary'], 'Accept-Encoding');
     WorkspaceSummarySchema.parse(JSON.parse(zlib.gunzipSync(wildcardRes.body).toString('utf8')));
 
-    const explicitZeroWildcard = await rawHttpGet(baseUrl, `/api/projects/${project.projectId}/summary`, {
+    const explicitZeroWildcard = await rawHttpGet(`/api/projects/${project.projectId}/summary`, {
       'Accept-Encoding': 'gzip;q=0, *;q=1',
     });
     assert.equal(explicitZeroWildcard.statusCode, 200);
     assert.equal(explicitZeroWildcard.headers['content-encoding'], undefined);
 
-    const outOfRangeQ = await rawHttpGet(baseUrl, `/api/projects/${project.projectId}/summary`, {
+    const outOfRangeQ = await rawHttpGet(`/api/projects/${project.projectId}/summary`, {
       'Accept-Encoding': 'gzip;q=1.5',
     });
     assert.equal(outOfRangeQ.statusCode, 200);
     assert.equal(outOfRangeQ.headers['content-encoding'], undefined);
 
-    const notAcceptable = await rawHttpGet(baseUrl, `/api/projects/${project.projectId}/summary`, {
+    const notAcceptable = await rawHttpGet(`/api/projects/${project.projectId}/summary`, {
       'Accept-Encoding': '*;q=0',
     });
     assert.equal(notAcceptable.statusCode, 406);
@@ -175,12 +179,11 @@ test('Summary, article, and IDML pagination enforce exact record-count and UTF-8
   const originalReport = idml.idmlReport!;
 
   const app = await createAppServer({ projectRepository: repository, dataRoot: tempRoot });
-  const { server, baseUrl } = await listen(app);
+  const { server, rawHttpGet } = await listen(app);
 
   try {
     // 1. Exact record-count boundary on article detail (default cap = 100, and explicit lower limit = 165 clamped to 100)
     const firstDefaultPageRes = await rawHttpGet(
-      baseUrl,
       `/api/projects/${project.projectId}/articles/${originalArticle.articleId}?limit=999999&maxBytes=999999999`,
       { 'Accept-Encoding': 'identity' }
     );
@@ -206,7 +209,6 @@ test('Summary, article, and IDML pagination enforce exact record-count and UTF-8
       const qs = new URLSearchParams({ maxBytes: String(byteCeiling) });
       if (cursor) qs.set('cursor', cursor);
       const res = await rawHttpGet(
-        baseUrl,
         `/api/projects/${project.projectId}/articles/${originalArticle.articleId}?${qs.toString()}`,
         { 'Accept-Encoding': 'identity' }
       );
@@ -231,7 +233,6 @@ test('Summary, article, and IDML pagination enforce exact record-count and UTF-8
 
     // 3. Exact record-count boundary: N === limit -> 1 page; N === limit + 1 -> 2 pages
     const exactFitRes = await rawHttpGet(
-      baseUrl,
       `/api/projects/${project.projectId}/articles/${originalArticle.articleId}?limit=5`,
       { 'Accept-Encoding': 'identity' }
     );
@@ -242,7 +243,6 @@ test('Summary, article, and IDML pagination enforce exact record-count and UTF-8
 
     // Single record exceeding tiny byte ceiling returns 413 instead of silently omitting
     const tooSmallByteCap = await rawHttpGet(
-      baseUrl,
       `/api/projects/${project.projectId}/articles/${originalArticle.articleId}?maxBytes=100`,
       { 'Accept-Encoding': 'identity' }
     );
@@ -262,7 +262,6 @@ test('Summary, article, and IDML pagination enforce exact record-count and UTF-8
       const qs = new URLSearchParams({ limit: '4', maxBytes: '16384' });
       if (idmlCursor) qs.set('cursor', idmlCursor);
       const res = await rawHttpGet(
-        baseUrl,
         `/api/projects/${project.projectId}/idml-reports/${idml.file.fileId}?${qs.toString()}`,
         { 'Accept-Encoding': 'identity' }
       );
@@ -300,7 +299,6 @@ test('Summary, article, and IDML pagination enforce exact record-count and UTF-8
       const qs = new URLSearchParams({ limit: '2' });
       if (summaryCursor) qs.set('cursor', summaryCursor);
       const res = await rawHttpGet(
-        baseUrl,
         `/api/projects/${project.projectId}/summary?${qs.toString()}`,
         { 'Accept-Encoding': 'identity' }
       );
@@ -327,7 +325,6 @@ test('Summary, article, and IDML pagination enforce exact record-count and UTF-8
 
     // Verify hard ceiling clamping on summary & IDML
     const clampSummaryRes = await rawHttpGet(
-      baseUrl,
       `/api/projects/${project.projectId}/summary?limit=5000&maxBytes=99999999`,
       { 'Accept-Encoding': 'identity' }
     );
@@ -336,7 +333,6 @@ test('Summary, article, and IDML pagination enforce exact record-count and UTF-8
     assert.equal(clampSummary.pagination?.maxBytes, SUMMARY_MAX_BYTES);
 
     const clampIdmlRes = await rawHttpGet(
-      baseUrl,
       `/api/projects/${project.projectId}/idml-reports/${idml.file.fileId}?limit=5000&maxBytes=99999999`,
       { 'Accept-Encoding': 'identity' }
     );
@@ -374,11 +370,11 @@ test('Stale cursors return 409 after project revision, malformed cursors return 
     dataRoot: tempRoot,
     snapshotMaxResponseBytes: 4096,
   });
-  const { server, baseUrl } = await listen(app);
+  const { server, rawHttpGet } = await listen(app);
 
   try {
     // Legacy snapshot exceeds 4 KiB cap -> 413 SNAPSHOT_RESPONSE_LIMIT_EXCEEDED
-    const cappedSnapRes = await rawHttpGet(baseUrl, `/api/projects/${project.projectId}`, {
+    const cappedSnapRes = await rawHttpGet(`/api/projects/${project.projectId}`, {
       'Accept-Encoding': 'identity',
     });
     assert.equal(cappedSnapRes.statusCode, 413);
@@ -388,7 +384,7 @@ test('Stale cursors return 409 after project revision, malformed cursors return 
     const summaryPage1 = WorkspaceSummarySchema.parse(
       JSON.parse(
         (
-          await rawHttpGet(baseUrl, `/api/projects/${project.projectId}/summary?limit=1`, {
+          await rawHttpGet(`/api/projects/${project.projectId}/summary?limit=1`, {
             'Accept-Encoding': 'identity',
           })
         ).body.toString('utf8')
@@ -398,7 +394,6 @@ test('Stale cursors return 409 after project revision, malformed cursors return 
       JSON.parse(
         (
           await rawHttpGet(
-            baseUrl,
             `/api/projects/${project.projectId}/articles/${docx.article!.articleId}?limit=2`,
             { 'Accept-Encoding': 'identity' }
           )
@@ -409,7 +404,6 @@ test('Stale cursors return 409 after project revision, malformed cursors return 
       JSON.parse(
         (
           await rawHttpGet(
-            baseUrl,
             `/api/projects/${project.projectId}/idml-reports/${idml.file.fileId}?limit=2`,
             { 'Accept-Encoding': 'identity' }
           )
@@ -444,7 +438,7 @@ test('Stale cursors return 409 after project revision, malformed cursors return 
         `/api/projects/${project.projectId}/idml-reports/${idml.file.fileId}?limit=2&cursor=${encodeURIComponent(idmlPage1.pagination.nextCursor!)}`,
       ],
     ] as const) {
-      const res = await rawHttpGet(baseUrl, url, { 'Accept-Encoding': 'identity' });
+      const res = await rawHttpGet(url, { 'Accept-Encoding': 'identity' });
       assert.equal(res.statusCode, 409, `${label} stale cursor must return 409`);
       const body = JSON.parse(res.body.toString('utf8'));
       assert.equal(body.error, 'STALE_PAGINATION_CURSOR');
@@ -453,7 +447,6 @@ test('Stale cursors return 409 after project revision, malformed cursors return 
 
     // Malformed cursor and invalid limit return 400
     const badCursorRes = await rawHttpGet(
-      baseUrl,
       `/api/projects/${project.projectId}/summary?cursor=not-valid-base64-json`,
       { 'Accept-Encoding': 'identity' }
     );
@@ -461,7 +454,6 @@ test('Stale cursors return 409 after project revision, malformed cursors return 
     assert.equal(JSON.parse(badCursorRes.body.toString('utf8')).error, 'INVALID_PAGINATION_CURSOR');
 
     const badLimitRes = await rawHttpGet(
-      baseUrl,
       `/api/projects/${project.projectId}/summary?limit=0`,
       { 'Accept-Encoding': 'identity' }
     );

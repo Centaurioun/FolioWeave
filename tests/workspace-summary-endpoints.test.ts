@@ -66,11 +66,12 @@ test('GET /api/projects/:projectId/summary omits heavy arrays, emits archetypes 
     approvalHmacKey: 'test-only-synthetic-hmac-key-32-bytes',
   });
   const { server, baseUrl } = await listen(app);
+  const authHeaders = { 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) };
 
   try {
     // 1. Summary endpoint (uncompressed)
     const summaryRes = await fetch(`${baseUrl}/api/projects/${encodeURIComponent(projectA.projectId)}/summary`, {
-      headers: { 'Accept-Encoding': 'identity' },
+      headers: { 'Accept-Encoding': 'identity', ...authHeaders },
     });
     assert.equal(summaryRes.status, 200);
     assert.equal(summaryRes.headers.get('vary'), 'Accept-Encoding');
@@ -103,7 +104,7 @@ test('GET /api/projects/:projectId/summary omits heavy arrays, emits archetypes 
       const req = import('node:http').then((http) => {
         const clientReq = http.get(
           `${baseUrl}/api/projects/${encodeURIComponent(projectA.projectId)}/summary`,
-          { headers: { 'Accept-Encoding': 'gzip' } },
+          { headers: { 'Accept-Encoding': 'gzip', ...authHeaders } },
           (res) => {
             const chunks: Buffer[] = [];
             res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
@@ -129,7 +130,8 @@ test('GET /api/projects/:projectId/summary omits heavy arrays, emits archetypes 
 
     // 2. On-demand full article endpoint + cross-project 404 guard
     const articleRes = await fetch(
-      `${baseUrl}/api/projects/${encodeURIComponent(projectA.projectId)}/articles/${encodeURIComponent(docxA.article!.articleId)}`
+      `${baseUrl}/api/projects/${encodeURIComponent(projectA.projectId)}/articles/${encodeURIComponent(docxA.article!.articleId)}`,
+      { headers: authHeaders }
     );
     assert.equal(articleRes.status, 200);
     const fullArticle = StructuredArticleSchema.parse(await articleRes.json());
@@ -137,13 +139,15 @@ test('GET /api/projects/:projectId/summary omits heavy arrays, emits archetypes 
     assert.equal(fullArticle.segments.length, docxA.article!.segments.length);
 
     const crossProjectArticleRes = await fetch(
-      `${baseUrl}/api/projects/${encodeURIComponent(projectA.projectId)}/articles/${encodeURIComponent(docxB.article!.articleId)}`
+      `${baseUrl}/api/projects/${encodeURIComponent(projectA.projectId)}/articles/${encodeURIComponent(docxB.article!.articleId)}`,
+      { headers: authHeaders }
     );
     assert.equal(crossProjectArticleRes.status, 404);
 
     // 3. On-demand full IDML report endpoint + cross-project 404 guard
     const reportRes = await fetch(
-      `${baseUrl}/api/projects/${encodeURIComponent(projectA.projectId)}/idml-reports/${encodeURIComponent(idmlA.file.fileId)}`
+      `${baseUrl}/api/projects/${encodeURIComponent(projectA.projectId)}/idml-reports/${encodeURIComponent(idmlA.file.fileId)}`,
+      { headers: authHeaders }
     );
     assert.equal(reportRes.status, 200);
     const fullReport = IdmlInspectionReportSchema.parse(await reportRes.json());
@@ -152,22 +156,28 @@ test('GET /api/projects/:projectId/summary omits heavy arrays, emits archetypes 
     assert.ok(fullReport.stories.length > 0);
 
     const crossProjectReportRes = await fetch(
-      `${baseUrl}/api/projects/${encodeURIComponent(projectA.projectId)}/idml-reports/${encodeURIComponent(idmlB.file.fileId)}`
+      `${baseUrl}/api/projects/${encodeURIComponent(projectA.projectId)}/idml-reports/${encodeURIComponent(idmlB.file.fileId)}`,
+      { headers: authHeaders }
     );
     assert.equal(crossProjectReportRes.status, 404);
 
     // Non-IDML fileId returns 404
     const docxAsIdmlRes = await fetch(
-      `${baseUrl}/api/projects/${encodeURIComponent(projectA.projectId)}/idml-reports/${encodeURIComponent(docxA.file.fileId)}`
+      `${baseUrl}/api/projects/${encodeURIComponent(projectA.projectId)}/idml-reports/${encodeURIComponent(docxA.file.fileId)}`,
+      { headers: authHeaders }
     );
     assert.equal(docxAsIdmlRes.status, 404);
 
     // Unknown project returns 404 on summary
-    const missingProjectRes = await fetch(`${baseUrl}/api/projects/does-not-exist/summary`);
+    const missingProjectRes = await fetch(`${baseUrl}/api/projects/does-not-exist/summary`, {
+      headers: authHeaders,
+    });
     assert.equal(missingProjectRes.status, 404);
 
     // 4. Backward compatibility: GET /api/projects/:projectId still returns full snapshot
-    const legacyRes = await fetch(`${baseUrl}/api/projects/${encodeURIComponent(projectA.projectId)}`);
+    const legacyRes = await fetch(`${baseUrl}/api/projects/${encodeURIComponent(projectA.projectId)}`, {
+      headers: authHeaders,
+    });
     assert.equal(legacyRes.status, 200);
     const legacySnap = (await legacyRes.json()) as Record<string, unknown>;
     assert.ok(Array.isArray(legacySnap.archetypes));
@@ -179,14 +189,18 @@ test('GET /api/projects/:projectId/summary omits heavy arrays, emits archetypes 
     );
 
     // 5. Narrow lookups: GET /api/render-jobs & POST /api/ai/consent
-    const jobsOk = await fetch(`${baseUrl}/api/render-jobs?projectId=${encodeURIComponent(projectA.projectId)}`);
+    const jobsOk = await fetch(`${baseUrl}/api/render-jobs?projectId=${encodeURIComponent(projectA.projectId)}`, {
+      headers: authHeaders,
+    });
     assert.equal(jobsOk.status, 200);
-    const jobsMissing = await fetch(`${baseUrl}/api/render-jobs?projectId=missing-project`);
+    const jobsMissing = await fetch(`${baseUrl}/api/render-jobs?projectId=missing-project`, {
+      headers: authHeaders,
+    });
     assert.equal(jobsMissing.status, 404);
 
     const consentOk = await fetch(`${baseUrl}/api/ai/consent`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         projectId: projectA.projectId,
         articleId: docxA.article!.articleId,
@@ -198,7 +212,7 @@ test('GET /api/projects/:projectId/summary omits heavy arrays, emits archetypes 
 
     const consentCrossProject = await fetch(`${baseUrl}/api/ai/consent`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         projectId: projectA.projectId,
         articleId: docxB.article!.articleId,
