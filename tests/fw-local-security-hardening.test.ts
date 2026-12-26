@@ -438,19 +438,27 @@ test('download route blocks rejected files, sets nosniff + sandbox CSP, and rest
   t.after(() => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
+  const sameOriginHeaders = { Origin: baseUrl, 'Sec-Fetch-Site': 'same-origin' };
+
   // Rejected file must be refused with 403 even with ?inline=1
-  const rejectedDownload = await fetch(`${baseUrl}/api/files/${rejectedFile.fileId}/download?inline=1`);
+  const rejectedDownload = await fetch(`${baseUrl}/api/files/${rejectedFile.fileId}/download?inline=1`, {
+    headers: sameOriginHeaders,
+  });
   assert.equal(rejectedDownload.status, 403);
 
   // Validated PDF allows ?inline=1 with nosniff + sandbox CSP
-  const pdfInline = await fetch(`${baseUrl}/api/files/${pdfRes.file.fileId}/download?inline=1`);
+  const pdfInline = await fetch(`${baseUrl}/api/files/${pdfRes.file.fileId}/download?inline=1`, {
+    headers: sameOriginHeaders,
+  });
   assert.equal(pdfInline.status, 200);
   assert.equal(pdfInline.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(pdfInline.headers.get('content-security-policy'), "default-src 'none'; sandbox");
   assert.match(pdfInline.headers.get('content-disposition') ?? '', /^inline; filename="proof\.pdf"$/);
 
   // Validated PNG allows ?inline=1 with nosniff + sandbox CSP
-  const pngInline = await fetch(`${baseUrl}/api/files/${pngRes.file.fileId}/download?inline=1`);
+  const pngInline = await fetch(`${baseUrl}/api/files/${pngRes.file.fileId}/download?inline=1`, {
+    headers: sameOriginHeaders,
+  });
   assert.equal(pngInline.status, 200);
   assert.equal(pngInline.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(pngInline.headers.get('content-security-policy'), "default-src 'none'; sandbox");
@@ -458,7 +466,9 @@ test('download route blocks rejected files, sets nosniff + sandbox CSP, and rest
 
   // Non-PDF/image files (DOCX, IDML) must force attachment even when ?inline=1 is requested
   for (const file of [docxRes.file, idmlRes.file]) {
-    const resp = await fetch(`${baseUrl}/api/files/${file.fileId}/download?inline=1`);
+    const resp = await fetch(`${baseUrl}/api/files/${file.fileId}/download?inline=1`, {
+      headers: sameOriginHeaders,
+    });
     assert.equal(resp.status, 200);
     assert.equal(resp.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(resp.headers.get('content-security-policy'), "default-src 'none'; sandbox");
