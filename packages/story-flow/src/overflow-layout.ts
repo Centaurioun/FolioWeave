@@ -41,6 +41,7 @@ export const EditorialFlowBlockRoleSchema = z.enum([
   'pullQuote',
   'caption',
   'footnote',
+  'endnote',
   'table',
   'unsupported',
 ]);
