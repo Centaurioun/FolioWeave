@@ -19,7 +19,11 @@ async function startTestServer(app: Awaited<ReturnType<typeof createAppServer>>)
   const base = `http://127.0.0.1:${address.port}`;
   return {
     base,
-    headers: { Origin: base, 'Content-Type': 'application/json' },
+    headers: {
+      Origin: base,
+      'Content-Type': 'application/json',
+      'X-FolioWeave-Local-Token': String(app.locals.localApiToken),
+    },
     close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
   };
 }
@@ -37,7 +41,7 @@ test('AI disclosure is Turkish and payload preview matches minimized outbound pa
   const srv = await startTestServer(app);
   t.after(srv.close);
 
-  const disclosureRes = await fetch(`${srv.base}/api/ai/disclosure`);
+  const disclosureRes = await fetch(`${srv.base}/api/ai/disclosure`, { headers: srv.headers });
   assert.equal(disclosureRes.status, 200);
   const disclosure = await disclosureRes.json() as { purpose: string; scope: string; retention: string; disclosureVersion: string };
   assert.equal(disclosure.disclosureVersion, 'gemini-minimized-v1');
@@ -47,6 +51,7 @@ test('AI disclosure is Turkish and payload preview matches minimized outbound pa
 
   const previewRes = await fetch(
     `${srv.base}/api/ai/payload-preview?projectId=${encodeURIComponent(project.projectId)}&articleId=${encodeURIComponent(article.articleId)}`,
+    { headers: srv.headers },
   );
   assert.equal(previewRes.status, 200);
   const previewBody = await previewRes.json() as {
