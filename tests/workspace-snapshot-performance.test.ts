@@ -203,7 +203,9 @@ test('ProjectRepository memoizes derived archetypes and invalidates on sha256 ch
     await repo.ensureInitialized();
     const project = await repo.createProject({ name: 'Cache Test', publicationTitle: 'Cache Pub' });
     const idmlBuf = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
-    const ingested = await repo.ingestBuffer(project.projectId, 'issue.idml', idmlBuf, false);
+    // Pass isSampleData=true so ingestBuffer skips persisted Design DNA auto-extraction
+    // and exercises the fallback derivedArchetypeCache memoization path.
+    const ingested = await repo.ingestBuffer(project.projectId, 'issue.idml', idmlBuf, true);
     const fileId = ingested.file.fileId;
 
     const snap1 = repo.getWorkspaceSnapshot(project.projectId)!;
