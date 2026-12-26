@@ -2,6 +2,8 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
+import { gzipSync } from 'node:zlib';
+import { types as nodeTypes } from 'node:util';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, lstat, readFile } from 'node:fs/promises';
 import express from 'express';
@@ -15,8 +17,11 @@ import {
   NATIVE_AUTHORITY_CONTRACT_ID,
   NATIVE_AUTHORITY_CONTRACT_VERSION,
   NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
+  assertNoDuplicateRawJsonKeys,
   buildResolvedTargetProjection,
+  CanonicalizationError,
   canonicalizeIssueCompositionProposal,
+  canonicalizeUtf8NfcJson,
   EditOperation,
   EditOperationSchema,
   IssuePlanArticleItemSchema,
@@ -25,6 +30,7 @@ import {
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
   SCHEMA_VERSION,
+  type StructuredArticle,
   validateStoryTarget,
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
@@ -41,7 +47,14 @@ import {
   getAIProviderStatus,
   suggestArticleArchetypeWithGemini,
 } from './packages/ai-provider/src/index.ts';
-import { signNativePublishingApproval, type NativePublishingApproval, type NativePublishingRequest, type AdmissionClaimBinding } from './packages/native-bridge/src/native-publishing-engine.ts';
+import {
+  signNativePublishingApproval,
+  verifyNativePublishingApprovalWithKey,
+  type NativePublishingApproval,
+  type NativePublishingRequest,
+  type AdmissionClaimBinding,
+  type VerifyNativePublishingApproval,
+} from './packages/native-bridge/src/native-publishing-engine.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
 import {
   buildNonIdmlZipBuffer,
@@ -123,6 +136,21 @@ const IssuePlanPatchRequestSchema = z.object({
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
 }).strict();
 
+function acceptsGzip(acceptEncoding: string | undefined): boolean {
+  if (!acceptEncoding) return false;
+  for (const part of acceptEncoding.split(',')) {
+    const [encoding, ...params] = part.trim().toLowerCase().split(';');
+    if (encoding?.trim() !== 'gzip') continue;
+    const qParam = params.find((param) => param.trim().startsWith('q='));
+    if (qParam) {
+      const q = Number.parseFloat(qParam.trim().slice(2));
+      if (Number.isNaN(q) || q <= 0) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 export interface AppServerOptions {
   approvalStore?: LocalApprovalStore;
   claimJournal?: ApprovalClaimJournal;
@@ -171,10 +199,6 @@ function canonicalJson(value: unknown): string {
     return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
   }
   return JSON.stringify(value);
-}
-
-function digestOperation(operation: unknown): string {
-  return crypto.createHash('sha256').update(canonicalJson(operation)).digest('hex');
 }
 
 function getOperationContext(
@@ -327,20 +351,22 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const issueCompositionService = new IssueCompositionService({
     repository: {
       resolve: (request) => {
-        const snapshot = repository.getWorkspaceSnapshot(request.projectId);
-        const sourceIdml = snapshot?.files.find((file) => file.fileId === request.idmlSourceFileId);
+        const project = repository.getProject(request.projectId);
+        const rawSourceIdml = repository.getFile(request.idmlSourceFileId);
+        const sourceIdml = rawSourceIdml?.projectId === request.projectId ? rawSourceIdml : undefined;
         const sourceIdmlBytes = repository.getFileBuffer(request.idmlSourceFileId);
         const plan = repository.getIssuePlan(request.planId);
-        if (!snapshot || !sourceIdml || !sourceIdmlBytes || !plan) return undefined;
+        if (!project || !sourceIdml || !sourceIdmlBytes || !plan) return undefined;
         const articles = request.articles.map((item) => {
-          const sourceDocx = snapshot.files.find((file) => file.fileId === item.docxFileId);
+          const rawSourceDocx = repository.getFile(item.docxFileId);
+          const sourceDocx = rawSourceDocx?.projectId === request.projectId ? rawSourceDocx : undefined;
           const article = repository.getArticle(item.articleId);
           const sourceDocxBytes = repository.getFileBuffer(item.docxFileId);
           return sourceDocx && article && sourceDocxBytes ? { article, sourceDocx, sourceDocxBytes } : undefined;
         });
         const resolvedArticles = articles.filter((item): item is NonNullable<typeof item> => item !== undefined);
         if (resolvedArticles.length !== articles.length) return undefined;
-        return { project: snapshot.project, sourceIdml, sourceIdmlBytes, articles: resolvedArticles, plan };
+        return { project, sourceIdml, sourceIdmlBytes, articles: resolvedArticles, plan };
       },
       findCompositionByRequestDigest: (projectId, requestDigest) => repository.findCompositionByRequestDigest(projectId, requestDigest),
       findCompositionByJobId: (jobId) => repository.findCompositionByJobId(jobId),
@@ -488,8 +514,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
   app.use(express.json({
     limit: '5mb',
-    verify: (req, _res, buf) => {
-      (req as express.Request & { rawBodyText?: string }).rawBodyText = buf.toString('utf8');
+    verify: (req, _res, buf, encoding) => {
+      const normalizedEncoding = (encoding || 'utf-8').toLowerCase();
+      if (normalizedEncoding !== 'utf-8' && normalizedEncoding !== 'utf8') {
+        throw new Error('INVALID_UTF8_ENCODING');
+      }
+      (req as express.Request & { rawBodyText?: string }).rawBodyText = new TextDecoder('utf-8', {
+        fatal: true,
+        ignoreBOM: true,
+      }).decode(buf);
     },
   }));
   app.get('/api/ai/disclosure', (_req, res) => res.json({ provider: 'Google Gemini API', purpose: AI_CONSENT_PURPOSE, scope: AI_CONSENT_SCOPE, retention: AI_CONSENT_RETENTION, disclosureVersion: 'gemini-minimized-v1' }));
@@ -797,6 +830,14 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const snap = repository.getWorkspaceSnapshot(req.params.projectId);
     if (!snap) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
+    }
+    res.setHeader('Vary', 'Accept-Encoding');
+    if (acceptsGzip(req.header('accept-encoding'))) {
+      const compressed = gzipSync(Buffer.from(JSON.stringify(snap), 'utf8'));
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Length', String(compressed.byteLength));
+      return res.status(200).end(compressed);
     }
     return res.json(snap);
   });
@@ -1184,23 +1225,29 @@ export async function createAppServer(options: AppServerOptions = {}) {
       if (projectId !== plan.projectId || !layoutFileId || !idempotencyKey || idempotencyKey.length > 256) {
         return res.status(400).json({ error: 'PROJECT_LAYOUT_AND_IDEMPOTENCY_KEY_REQUIRED' });
       }
-      const snapshot = repository.getWorkspaceSnapshot(projectId);
-      const layoutFile = snapshot?.files.find((file) => file.fileId === layoutFileId && file.kind === 'idml');
+      const hasProject = repository.hasProject(projectId);
+      const rawLayoutFile = repository.getFile(layoutFileId);
+      const layoutFile = rawLayoutFile && rawLayoutFile.projectId === projectId && rawLayoutFile.kind === 'idml' ? rawLayoutFile : undefined;
       const layoutBytes = repository.getFileBuffer(layoutFileId);
       const layoutReport = repository.getIdmlReport(layoutFileId);
-      if (!snapshot || !layoutFile || !layoutBytes || !layoutReport) return res.status(404).json({ error: 'PROJECT_LAYOUT_REPORT_OR_SOURCE_NOT_FOUND' });
+      if (!hasProject || !layoutFile || !layoutBytes || !layoutReport) return res.status(404).json({ error: 'PROJECT_LAYOUT_REPORT_OR_SOURCE_NOT_FOUND' });
       if (layoutFile.status !== 'parsed' && layoutFile.status !== 'partially-parsed') {
         return res.status(422).json({ error: 'IDML_LAYOUT_NOT_READY_FOR_STRUCTURAL_OUTPUT' });
       }
       const articleIds = new Set(plan.articles.map((item) => item.articleId));
-      const articles = snapshot.articles.filter((article) => articleIds.has(article.articleId));
+      const articles: StructuredArticle[] = [];
+      for (const articleId of articleIds) {
+        const article = repository.getArticle(articleId);
+        const sourceFile = article ? repository.getFile(article.sourceFileId) : undefined;
+        if (article && sourceFile?.projectId === projectId) {
+          articles.push(article);
+        }
+      }
       if (articles.length !== articleIds.size) return res.status(422).json({ error: 'ISSUE_PLAN_REFERENCES_MISSING_ARTICLE' });
       const sourceDocxBytesByFileId = new Map<string, Buffer>();
       for (const article of articles) {
-        if (snapshot.files.some((file) => file.fileId === article.sourceFileId && file.projectId === projectId)) {
-          const bytes = repository.getFileBuffer(article.sourceFileId);
-          if (bytes) sourceDocxBytesByFileId.set(article.sourceFileId, bytes);
-        }
+        const bytes = repository.getFileBuffer(article.sourceFileId);
+        if (bytes) sourceDocxBytesByFileId.set(article.sourceFileId, bytes);
       }
       const sourceArtifacts = await artifactStore.list();
       let sourceArtifact = sourceArtifacts.find((item) => item.kind === 'source' && item.projectId === projectId && item.sha256 === layoutFile.sha256);
@@ -1379,7 +1426,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     }
     const capability = mutatingOperationCapabilities[effectiveOperation.operation];
     if (!capability) throw new Error('OPERATION_CAPABILITY_UNSUPPORTED');
-    const operationDigest = digestOperation(effectiveOperation);
+    const operationDigest = sha256Utf8NfcJson(effectiveOperation);
     let resolvedTargetDigest: string | undefined;
     if (admissionBinding) {
       const targetSafetyFacts = computeTargetSafetyFacts(report, plan, effectiveOperation);
@@ -1444,12 +1491,28 @@ export async function createAppServer(options: AppServerOptions = {}) {
     overflowLayoutJson: z.string().max(800_000).optional(),
   });
   async function resolveExecutionDescriptor(value: unknown) {
+    try {
+      canonicalizeUtf8NfcJson(value, { isProxy: nodeTypes.isProxy });
+    } catch (error) {
+      if (error instanceof CanonicalizationError) {
+        throw new Error('EXECUTION_AUTHORITY_INVALID_SCOPE');
+      }
+      throw error;
+    }
     const parsed = executionDescriptorSchema.parse(value);
     // The server derives the stable production identity; callers cannot mint
     // another run for the same composition, source article and target story.
-    const productionRunId = 'r59-' + crypto.createHash('sha256').update(canonicalJson([
-      parsed.compositionId, parsed.operation.sourceArticleId ?? null, parsed.operation.target.storyId ?? null,
-    ])).digest('hex');
+    let productionRunId: string;
+    try {
+      productionRunId = 'r59-' + sha256Utf8NfcJson([
+        parsed.compositionId, parsed.operation.sourceArticleId ?? null, parsed.operation.target.storyId ?? null,
+      ]);
+    } catch (error) {
+      if (error instanceof CanonicalizationError) {
+        throw new Error('EXECUTION_AUTHORITY_INVALID_SCOPE');
+      }
+      throw error;
+    }
     const descriptor = parsed;
     const operation = { ...descriptor.operation, requiresApproval: true };
     if (operation.operation !== 'replace_story_content' || !operation.target.storyId) {
@@ -1471,7 +1534,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
         expectedFrameAssignmentsHash: binding.frameAssignmentsHash,
       });
       if (validated.binding.typographyHash !== binding.typographyHash ||
-          canonicalJson(validated.binding.orderedFrameIds) !== canonicalJson(binding.orderedFrameIds) ||
+          canonicalizeUtf8NfcJson(validated.binding.orderedFrameIds, { isProxy: nodeTypes.isProxy }) !==
+            canonicalizeUtf8NfcJson(binding.orderedFrameIds, { isProxy: nodeTypes.isProxy }) ||
           validated.layout.totalPagesUsed !== binding.totalPagesUsed ||
           validated.layout.totalFramesUsed !== binding.totalFramesUsed) {
         throw new Error('EXECUTION_AUTHORITY_OVERFLOW_BINDING_MISMATCH');
@@ -1489,11 +1553,22 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const matches = (await artifactStore.list()).filter(a => a.kind === 'source' && a.projectId === file.projectId && a.sha256 === file.sha256);
     if (matches.length !== 1) throw new Error('EXECUTION_AUTHORITY_SOURCE_AMBIGUOUS');
     const sourceArtifact = matches[0]!;
-    const { scope, report } = buildApprovalScope(file.fileId, descriptor.planId, descriptor.expectedVersion,
-      operation, { sourceArtifactId: sourceArtifact.artifactId }, true, native);
-    const snapshot = repository.getWorkspaceSnapshot(file.projectId);
+    const { scope, report } = (() => {
+      try {
+        const built = buildApprovalScope(file.fileId, descriptor.planId, descriptor.expectedVersion,
+          operation, { sourceArtifactId: sourceArtifact.artifactId }, true, native);
+        canonicalizeUtf8NfcJson(built.scope, { isProxy: nodeTypes.isProxy });
+        return built;
+      } catch (error) {
+        if (error instanceof CanonicalizationError) {
+          throw new Error('EXECUTION_AUTHORITY_INVALID_SCOPE');
+        }
+        throw error;
+      }
+    })();
+    const archetypes = repository.getProjectArchetypes(file.projectId);
     const semanticContext = getOperationContext(report, file.sha256,
-      new Set(snapshot?.archetypes.map(a => a.archetypeId) ?? []), new Set());
+      new Set(archetypes.map(a => a.archetypeId)), new Set());
     validateStoryTarget({ ...operation, requiresApproval: false }, semanticContext);
     // Persist only JSON data; the same projection is recomputed before dispatch.
     return { descriptor, productionRunId, scope, operation, native, semanticContext, sourceArtifact, overflowLayout };
@@ -1525,11 +1600,30 @@ export async function createAppServer(options: AppServerOptions = {}) {
     execute: async (authority, input) => {
       // The coordinator owns the durable reservation and terminal outcome. No
       // legacy job admission or caller supplied native request is accepted.
-      if (!approvalHmacKey || process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY !== approvalHmacKey) {
+      if (!approvalHmacKey) {
         throw new Error('EXECUTION_AUTHORITY_NATIVE_KEY_UNAVAILABLE');
       }
+      const verifyApproval: VerifyNativePublishingApproval = (
+        approval,
+        request,
+        sourceDocxSha256,
+        templateInddSha256,
+        outputScope,
+        approvedPdfExportPreset,
+        composedIdmlSha256,
+      ) => verifyNativePublishingApprovalWithKey(
+        approval,
+        request,
+        sourceDocxSha256,
+        templateInddSha256,
+        outputScope,
+        approvedPdfExportPreset,
+        composedIdmlSha256,
+        approvalHmacKey,
+      );
       const worker = createCoordinatedNativeWorker<ReturnType<typeof executionProjection>>({
         trustedDataRoot: executionAuthorityRoot,
+        verifyApproval,
         resolveRequest: async (execution) => {
           // Capture before any asynchronous resolver work. Repository records
           // are application-owned and changed cooperatively on this JS thread.
@@ -1566,15 +1660,16 @@ export async function createAppServer(options: AppServerOptions = {}) {
           assertFresh();
           // An async resolver may have observed an intermediate record even
           // when the final snapshot has returned to its original value.
-          if (canonicalJson(resolved.native.nativeComposition) !==
-              canonicalJson(repository.getIssueComposition(descriptor.compositionId))) {
+          if (canonicalizeUtf8NfcJson(resolved.native.nativeComposition, { isProxy: nodeTypes.isProxy }) !==
+              canonicalizeUtf8NfcJson(repository.getIssueComposition(descriptor.compositionId), { isProxy: nodeTypes.isProxy })) {
             throw new Error('EXECUTION_AUTHORITY_SCOPE_STALE');
           }
           const sourceBytes = repository.getFileBuffer(descriptor.fileId);
           if (!sourceBytes || crypto.createHash('sha256').update(sourceBytes).digest('hex') !== resolved.scope.sourceSha256) {
             throw new Error('EXECUTION_AUTHORITY_SOURCE_MISMATCH');
           }
-          if (canonicalJson(executionProjection(resolved)) !== canonicalJson(execution.scope)) {
+          if (canonicalizeUtf8NfcJson(executionProjection(resolved), { isProxy: nodeTypes.isProxy }) !==
+              canonicalizeUtf8NfcJson(execution.scope, { isProxy: nodeTypes.isProxy })) {
             throw new Error('EXECUTION_AUTHORITY_SCOPE_STALE');
           }
           const admission = authority.getAdmission(execution.runId, execution.actorId, execution.admissionId);
@@ -1625,7 +1720,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
               pdfExportPreset: native.nativePdfExportPreset },
             state: 'job_admitted' as const,
           };
-          const claimJson = canonicalJson(admissionClaim);
+          const claimJson = canonicalizeUtf8NfcJson(admissionClaim, { isProxy: nodeTypes.isProxy });
           const request: NativePublishingRequest = {
             jobId: admission.jobId, docxPath, composedIdmlPath, targetStoryId: native.nativeStoryId,
             semanticContext, expectedVersion: descriptor.expectedVersion, currentPlanVersion: descriptor.expectedVersion,
@@ -1635,7 +1730,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
             options: {
               runId: resolved.productionRunId, workspaceRoot, pdfExportPreset: native.nativePdfExportPreset,
               admissionClaimVerifier: (claim) => {
-                if (canonicalJson(claim) !== claimJson) throw new Error('EXECUTION_AUTHORITY_CLAIM_MISMATCH');
+                if (canonicalizeUtf8NfcJson(claim, { isProxy: nodeTypes.isProxy }) !== claimJson) {
+                  throw new Error('EXECUTION_AUTHORITY_CLAIM_MISMATCH');
+                }
               },
               // Dispatch and terminal transitions are recorded by the coordinator.
               jobLifecycleHooks: {
@@ -1671,11 +1768,28 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', nativeMutationEnabled: false });
     try {
+      const rawBodyText = (req as express.Request & { rawBodyText?: string }).rawBodyText;
+      if (rawBodyText !== undefined) {
+        assertNoDuplicateRawJsonKeys(rawBodyText);
+      }
+      if (req.body !== undefined) {
+        canonicalizeUtf8NfcJson(req.body, { isProxy: nodeTypes.isProxy });
+      }
       const { fileId, operation, planId, expectedVersion, expiresInSeconds, nativePublish, compositionId, idempotencyKey } = req.body ?? {};
       if (nativePublish !== undefined && typeof nativePublish !== 'boolean') {
         return res.status(400).json({ error: 'INVALID_NATIVE_PUBLISH_SCOPE' });
       }
       if (nativePublish === true) return res.status(409).json({ error: 'EXECUTION_AUTHORITY_REQUIRED', nativeMutationEnabled: false });
+      canonicalizeUtf8NfcJson(operation, { isProxy: nodeTypes.isProxy });
+      canonicalizeUtf8NfcJson(
+        {
+          fileId: fileId ?? null,
+          planId: planId ?? null,
+          ...(compositionId !== undefined ? { compositionId } : {}),
+          ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        },
+        { isProxy: nodeTypes.isProxy },
+      );
       const parsedOperation = EditOperationSchema.parse(operation);
       if (!isMutatingOperation(parsedOperation.operation)) {
         return res.status(400).json({ error: 'READ_ONLY_OPERATION_DOES_NOT_NEED_APPROVAL' });
@@ -1706,11 +1820,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
         nativePublish === true,
         nativeScope,
       );
-      const snapshot = repository.getWorkspaceSnapshot(targetFile.projectId);
+      const archetypes = repository.getProjectArchetypes(targetFile.projectId);
       const semanticContext = getOperationContext(
         report,
         scope.sourceSha256,
-        new Set(snapshot?.archetypes.map((archetype) => archetype.archetypeId) ?? []),
+        new Set(archetypes.map((archetype) => archetype.archetypeId)),
         new Set()
       );
       // Approval recording follows a full preflight, but never executes a native mutation.
@@ -1719,6 +1833,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       if (!Number.isInteger(requestedTtl) || requestedTtl < 1 || requestedTtl > 900) {
         return res.status(400).json({ error: 'APPROVAL_TTL_OUT_OF_RANGE' });
       }
+      canonicalizeUtf8NfcJson(scope, { isProxy: nodeTypes.isProxy });
       const approval = await approvalStore.create(
         scope,
         identity.actorId,
@@ -1734,6 +1849,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
         nativeMutationEnabled: false,
       });
     } catch (error) {
+      if (error instanceof CanonicalizationError) {
+        return res.status(422).json({ error: error.code, detail: error.message, nativeMutationEnabled: false });
+      }
       return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled: false });
     }
   });
@@ -1765,7 +1883,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const parsedOp = EditOperationSchema.parse(operation);
       const requiresApproval = isMutatingOperation(parsedOp.operation) || parsedOp.requiresApproval;
       const semanticOperation = { ...parsedOp, requiresApproval: false };
-      const snap = repository.getWorkspaceSnapshot(file.projectId);
+      const archetypes = repository.getProjectArchetypes(file.projectId);
       let authorizationStatus: 'not-required' | 'approval-required' | 'recorded-approval-verified' = 'not-required';
 
       // Complete the read-only semantic preflight before reporting any authorization success.
@@ -1774,7 +1892,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
         getOperationContext(
           report,
           file.sha256,
-          new Set((snap?.archetypes ?? []).map((archetype) => archetype.archetypeId)),
+          new Set(archetypes.map((archetype) => archetype.archetypeId)),
           new Set()
         )
       );
@@ -1977,11 +2095,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
               'SOURCE_ARTIFACT_NOT_FOUND',
             );
           }
-          const snapshot = repository.getWorkspaceSnapshot(file.projectId);
+          const archetypes = repository.getProjectArchetypes(file.projectId);
           const semanticContext = getOperationContext(
             report,
             file.sha256,
-            new Set((snapshot?.archetypes ?? []).map((archetype) => archetype.archetypeId)),
+            new Set(archetypes.map((archetype) => archetype.archetypeId)),
             new Set(),
           );
           return { file, report, plan, sourceArtifact, semanticContext };
@@ -2004,7 +2122,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       if (record.nativePublish === true && result.job && result.claim && nativeScope) {
         const approval = await approvalStore.get(result.claim.approvalId);
         const operation = EditOperationSchema.parse(record.operation);
-        const operationDigest = digestOperation(record.operation);
+        const operationDigest = sha256Utf8NfcJson(record.operation);
         if (!approval || approval.consumedAt === null || approval.revokedAt !== null || approval.actorId !== identity.actorId ||
             approval.scope.nativePublish !== true || !approval.scope.capabilities.includes('native-publish') ||
             approval.scope.operationDigest !== result.claim.operationDigest || result.claim.operationDigest !== operationDigest ||
@@ -2127,7 +2245,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     if (typeof projectId !== 'string' || !projectId.trim()) {
       return res.status(400).json({ error: 'PROJECT_ID_REQUIRED' });
     }
-    if (!repository.getWorkspaceSnapshot(projectId)) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+    if (!repository.hasProject(projectId)) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
     const jobs = (await jobStore.list())
       .filter((job) => job.projectId === projectId)
       .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
@@ -2166,11 +2284,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
           !idempotencyKey.trim() || idempotencyKey.length > 256) {
         return res.status(400).json({ error: 'PROJECT_PLAN_SOURCE_AND_IDEMPOTENCY_KEY_REQUIRED', nativeMutationEnabled: false });
       }
-      const snapshot = repository.getWorkspaceSnapshot(projectId);
-      const plan = snapshot?.issuePlans.find((candidate) => candidate.planId === issuePlanId);
-      const sourceFile = snapshot?.files.find((candidate) => candidate.fileId === sourceFileId && candidate.kind === 'idml');
+      const hasProject = repository.hasProject(projectId);
+      const rawPlan = repository.getIssuePlan(issuePlanId);
+      const plan = rawPlan?.projectId === projectId ? rawPlan : undefined;
+      const rawSourceFile = repository.getFile(sourceFileId);
+      const sourceFile = rawSourceFile && rawSourceFile.projectId === projectId && rawSourceFile.kind === 'idml' ? rawSourceFile : undefined;
       const sourceBytes = repository.getFileBuffer(sourceFileId);
-      if (!snapshot || !plan || !sourceFile || !sourceBytes) {
+      if (!hasProject || !plan || !sourceFile || !sourceBytes) {
         return res.status(404).json({ error: 'PROJECT_PLAN_OR_SOURCE_NOT_FOUND', nativeMutationEnabled: false });
       }
       let sourceArtifact = (await artifactStore.list()).find((item) =>
@@ -2285,10 +2405,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.post('/api/ai/consent', (req, res) => {
     const { projectId, articleId, disclosureVersion, confirmed } = req.body ?? {};
     if (confirmed !== true || disclosureVersion !== 'gemini-minimized-v1') return res.status(400).json({ error: 'AI_DISCLOSURE_CONFIRMATION_REQUIRED' });
-    const snap = repository.getWorkspaceSnapshot(String(projectId || ''));
-    const article = snap?.articles.find((candidate) => candidate.articleId === articleId);
-    if (!snap || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
-    const grant = aiConsentGrants.issue(snap.project.projectId, article.articleId, article.sourceSha256);
+    const normalizedProjectId = String(projectId || '');
+    const project = repository.getProject(normalizedProjectId);
+    const candidateArticle = typeof articleId === 'string' ? repository.getArticle(articleId) : undefined;
+    const sourceFile = candidateArticle ? repository.getFile(candidateArticle.sourceFileId) : undefined;
+    const article = candidateArticle && sourceFile?.projectId === normalizedProjectId ? candidateArticle : undefined;
+    if (!project || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
+    const grant = aiConsentGrants.issue(project.projectId, article.articleId, article.sourceSha256);
     return res.status(201).json({ grant, expiresInMs: 120000 });
   });
   app.post('/api/ai/consent/revoke', (req, res) => {
@@ -2297,12 +2420,16 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
   app.post('/api/ai/suggest-article', async (req, res) => {
     const { projectId, articleId, grant } = req.body ?? {};
-    const snap = repository.getWorkspaceSnapshot(String(projectId || ''));
-    const article = snap?.articles.find((candidate) => candidate.articleId === articleId);
-    if (!snap || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
-    if (typeof grant !== 'string' || !aiConsentGrants.consume(grant, snap.project.projectId, article.articleId, article.sourceSha256)) return res.status(403).json({ error: 'AI_CONSENT_REQUIRED_OR_EXPIRED' });
+    const normalizedProjectId = String(projectId || '');
+    const project = repository.getProject(normalizedProjectId);
+    const candidateArticle = typeof articleId === 'string' ? repository.getArticle(articleId) : undefined;
+    const sourceFile = candidateArticle ? repository.getFile(candidateArticle.sourceFileId) : undefined;
+    const article = candidateArticle && sourceFile?.projectId === normalizedProjectId ? candidateArticle : undefined;
+    if (!project || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
+    if (typeof grant !== 'string' || !aiConsentGrants.consume(grant, project.projectId, article.articleId, article.sourceSha256)) return res.status(403).json({ error: 'AI_CONSENT_REQUIRED_OR_EXPIRED' });
     try {
-      const proposal = await (options.aiSuggestionProvider ?? suggestArticleArchetypeWithGemini)(article, snap.archetypes);
+      const archetypes = repository.getProjectArchetypes(project.projectId);
+      const proposal = await (options.aiSuggestionProvider ?? suggestArticleArchetypeWithGemini)(article, archetypes);
       return res.json({ proposal });
     } catch {
       // Provider exceptions can contain request payloads, account identifiers, or credentials.
@@ -2322,10 +2449,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
 async function startServer() {
   const dataRoot = getDefaultDataRoot();
   const approvalKey = await loadNativeApprovalKey({ dataRoot });
-  if (approvalKey) process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+  if (approvalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+  }
   const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
   try {
-    const app = await createAppServer({ dataRoot });
+    const app = await createAppServer({
+      dataRoot,
+      ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
+    });
     const port = Number(process.env.PORT) || 3000;
 
     if (process.env.NODE_ENV !== 'production') {
