@@ -700,3 +700,133 @@ test('essay with discourse colon run-in headings (Önemli:, Sonuç:) remains cla
   assert.equal(report.articleType.value, 'essay');
   assert.equal(report.sectionRole?.value, 'essay');
 });
+
+test('mixed Turkish diacritic styles and capitalized English Word styles classify accurately without I-to-ı corruption', async () => {
+  const buildStyledDocx = async (paragraphs: Array<{ style: string; text: string }>) => {
+    const zip = new JSZip();
+    zip.file(
+      '[Content_Types].xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+    );
+    zip.file(
+      '_rels/.rels',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`
+    );
+    const bodyXml = paragraphs
+      .map(({ style, text }) => `<w:p><w:pPr><w:pStyle w:val="${style}"/></w:pPr><w:r><w:t>${text}</w:t></w:r></w:p>`)
+      .join('\n    ');
+    zip.file(
+      'word/document.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    ${bodyXml}
+  </w:body>
+</w:document>`
+    );
+    return zip.generateAsync({ type: 'nodebuffer' });
+  };
+
+  // 1. Capitalized English Word styles with uppercase I (TITLE, SUBTITLE, BYLINE, CAPTION, HEADING 1, Body Text First Indent, Body Text Indent)
+  const englishBuffer = await buildStyledDocx([
+    { style: 'TITLE', text: 'Urban Memory in Print' },
+    { style: 'SUBTITLE', text: 'How editorial grids preserve visual continuity across decades' },
+    { style: 'BYLINE', text: 'By Ada Lovelace' },
+    { style: 'HEADING 1', text: 'Archival Perspectives' },
+    { style: 'Body Text First Indent', text: 'Long-form essays rely on clear typographic hierarchy and disciplined margins.' },
+    { style: 'Body Text Indent', text: 'Consistent paragraph style recognition prevents unnecessary editorial uncertainty.' },
+    { style: 'CAPTION', text: 'Figure 1: Archival page proof from 1998.' },
+  ]);
+  const englishArticle = await parseDocxBuffer(englishBuffer, {
+    articleId: 'english-caps',
+    sourceFileId: 'english-caps-file',
+    fileName: 'english-caps.docx',
+    isSampleData: true,
+  });
+  const englishReport = classifyArticleStructure(englishArticle);
+
+  assert.equal(englishReport.headline.status, 'classified');
+  assert.equal(englishReport.subtitleSpot?.status, 'classified');
+  assert.equal(englishReport.byline?.status, 'classified');
+  assert.equal(englishReport.body.status, 'classified');
+  assert.ok(englishReport.editorialRoles.some((r) => r.role === 'heading' && r.status === 'classified'));
+  assert.ok(englishReport.editorialRoles.some((r) => r.role === 'caption' && r.status === 'classified'));
+  assert.ok(englishReport.editorialRoles.some((r) => r.role === 'body' && r.status === 'classified'));
+
+  // 2. Turkish styles with diacritics and İ/ı
+  const turkishBuffer = await buildStyledDocx([
+    { style: 'Başlık', text: 'İstanbul Mimarisi ve Dergi Tasarımı' },
+    { style: 'Alt Başlık', text: 'Tipografik süreklilik üzerine bir değerlendirme' },
+    { style: 'İmza', text: 'İpek Yılmaz' },
+    { style: 'Ara Başlık', text: 'İlk Dönem Örnekleri' },
+    { style: 'Gövde Metni', text: 'Dergi mizanpajı, okuma ritmini belirleyen temel yapısal kurallara dayanır.' },
+    { style: 'Resim Altı', text: 'Şekil 1: 1984 yılına ait kapak düzeni.' },
+  ]);
+  const turkishArticle = await parseDocxBuffer(turkishBuffer, {
+    articleId: 'turkish-styles',
+    sourceFileId: 'turkish-styles-file',
+    fileName: 'turkish-styles.docx',
+    isSampleData: true,
+  });
+  const turkishReport = classifyArticleStructure(turkishArticle);
+
+  assert.equal(turkishReport.headline.status, 'classified');
+  assert.equal(turkishReport.subtitleSpot?.status, 'classified');
+  assert.equal(turkishReport.byline?.status, 'classified');
+  assert.equal(turkishReport.body.status, 'classified');
+  assert.ok(turkishReport.editorialRoles.some((r) => r.role === 'heading' && r.status === 'classified'));
+  assert.ok(turkishReport.editorialRoles.some((r) => r.role === 'caption' && r.status === 'classified'));
+
+  // 3. ANA BAŞLIK alias (exact uppercase, decomposed ş, dotted/dotless I) with byte-for-byte prose preservation
+  const anaBaslikParagraphs = [
+    { style: 'ANA BAŞLIK', text: 'İstanbul’da Işık, Şehir ve Tipografi' },
+    { style: 'ANA BAS\u0327LIK', text: 'Ayrışık ş ile yazılan başlık: Şişli ve Iğdır' },
+    { style: 'ANA BAŞLİK', text: 'Noktalı İ ile başlık: İZMİR’DE YAYINCILIK' },
+    { style: 'Ana bas\u0327l\u0131k', text: 'Küçük ı ve ayrışık ş başlık metni' },
+    { style: 'Alt Başlık', text: 'Spot metni: Dergi düzeninde süreklilik ve ritim' },
+    { style: 'Ara Başlık', text: 'Bölüm I: Sayfa Mimarisi' },
+    { style: 'Gövde Metni', text: 'Kaynak metin karakterleri bayt düzeyinde korunmalıdır: İ, ı, Ş, ş, Ğ, ğ, Ç, ç, Ö, ö, Ü, ü.' },
+  ];
+  const anaBaslikBuffer = await buildStyledDocx(anaBaslikParagraphs);
+  const anaBaslikArticle = await parseDocxBuffer(anaBaslikBuffer, {
+    articleId: 'turkish-ana-baslik',
+    sourceFileId: 'turkish-ana-baslik-file',
+    fileName: 'turkish-ana-baslik.docx',
+    isSampleData: true,
+  });
+  const anaBaslikReport = classifyArticleStructure(anaBaslikArticle);
+
+  assert.equal(anaBaslikReport.headline.status, 'classified');
+  assert.equal(anaBaslikReport.subtitleSpot?.status, 'classified');
+  assert.equal(anaBaslikReport.body.status, 'classified');
+  assert.deepEqual(
+    anaBaslikReport.editorialRoles.map((r) => [r.role, r.status]),
+    [
+      ['headline', 'classified'],
+      ['headline', 'classified'],
+      ['headline', 'classified'],
+      ['headline', 'classified'],
+      ['subtitle', 'classified'],
+      ['heading', 'classified'],
+      ['body', 'classified'],
+    ]
+  );
+  for (let i = 0; i < anaBaslikParagraphs.length; i++) {
+    assert.equal(
+      Buffer.compare(
+        Buffer.from(anaBaslikArticle.segments[i].text, 'utf8'),
+        Buffer.from(anaBaslikParagraphs[i].text, 'utf8')
+      ),
+      0,
+      `Expected byte-for-byte identical prose for paragraph ${i}`
+    );
+  }
+});

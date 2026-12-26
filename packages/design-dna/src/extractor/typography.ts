@@ -1,4 +1,10 @@
-import { type IdmlStoryRecord, type IdmlStyleRecord, type IdmlTextFrameRecord } from '@folioweave/contracts';
+import {
+  type IdmlStoryRecord,
+  type IdmlStyleRecord,
+  type IdmlTextFrameRecord,
+  collapseStyleName,
+  normalizeStyleName,
+} from '@folioweave/contracts';
 import { type ExtractedTypographyHierarchy } from './types.ts';
 
 export function extractTypographyHierarchy(
@@ -19,18 +25,35 @@ export function extractTypographyHierarchy(
   const appliedCharacterStyles = styles.filter((s) => s.kind === 'character' && (appliedCharacterIds.has(s.styleId) || appliedCharacterIds.has(s.name)));
 
   const detectedRoles = appliedParagraphStyles.map((style) => {
-    const name = style.name.toLowerCase();
+    const name = normalizeStyleName(style.name);
+    const collapsed = collapseStyleName(style.name);
     const size = typeof style.pointSize === 'number' && Number.isFinite(style.pointSize) && style.pointSize > 0 ? style.pointSize : null;
     const parsedLeading = style.leading === null ? null : Number.parseFloat(style.leading);
     const leading = parsedLeading !== null && Number.isFinite(parsedLeading) && parsedLeading > 0 ? parsedLeading : null;
-    let role = 'body';
-    if (/baslik|head|title/i.test(name) || (size !== null && size >= 20)) role = 'headline';
-    else if (/spot|alt|subhead|deck/i.test(name) || (size !== null && size >= 12 && size < 20)) role = 'subtitle';
-    else if (/yazar|imza|byline/i.test(name)) role = 'byline';
-    else if (/ara|h2|h3|heading/i.test(name)) role = 'heading';
-    else if (/alinti|quote|pullquote/i.test(name)) role = 'pullquote';
-    else if (/resim alti|caption/i.test(name) || (size !== null && size < 8.5)) role = 'caption';
-    else if (/dipnot|footnote/i.test(name)) role = 'footnote';
+    let role = 'unclassified';
+    if (/(?:resim ?alti|alt ?yazi|fotograf ?alti|caption|cutline)/.test(name) || /(?:resimalti|altyazi|fotografalti|caption|cutline)/.test(collapsed)) {
+      role = 'caption';
+    } else if (/(?:dipnot|footnote)/.test(name)) {
+      role = 'footnote';
+    } else if (/(?:alinti|quote|pullquote)/.test(collapsed)) {
+      role = 'pullquote';
+    } else if (/(?:yazar|imza|byline|author)/.test(name)) {
+      role = 'byline';
+    } else if (/(?:altbaslik|subtitle|subhead|deck|dek)/.test(collapsed) || /\bspot\b/.test(name)) {
+      role = 'subtitle';
+    } else if (/(?:arabaslik|heading)/.test(collapsed) || /\b(?:ara|h[2-6])\b/.test(name)) {
+      role = 'heading';
+    } else if (/(?:baslik|headline|title)/.test(collapsed) || /\bhead\b/.test(name)) {
+      role = 'headline';
+    } else if (/(?:govde|metin|body|normal|paragraf|text)/.test(name)) {
+      role = 'body';
+    } else if (size !== null && size >= 20) {
+      role = 'headline';
+    } else if (size !== null && size >= 12 && size < 20) {
+      role = 'subtitle';
+    } else if (size !== null && size < 8.5) {
+      role = 'caption';
+    }
     return { role, styleName: style.name, fontFamily: style.fontFamily, pointSize: size, leading };
   });
 
