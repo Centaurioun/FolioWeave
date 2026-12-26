@@ -250,6 +250,89 @@ export const DesignDnaView: React.FC<{
 // 07. KALİTE KONTROL (PREFLIGHT & CONSISTENCY) VIEW
 // ---------------------------------------------------------------------------
 
+export interface DocxAccountabilitySummary {
+  status: 'empty' | 'clean' | 'warning';
+  label: string;
+  toneClassName: string;
+  totalSourceBlocks: number;
+  preservedBlocks: number;
+  unsupportedBlocks: number;
+  reviewRequiredBlocks: number;
+  unlinkedFootnotesCount: number;
+  warningsCount: number;
+}
+
+export function summarizeDocxAccountability(
+  articles: readonly StructuredArticle[],
+): DocxAccountabilitySummary {
+  if (articles.length === 0) {
+    return {
+      status: 'empty',
+      label: 'DOCX yüklenmedi',
+      toneClassName: 'text-[#625C56]',
+      totalSourceBlocks: 0,
+      preservedBlocks: 0,
+      unsupportedBlocks: 0,
+      reviewRequiredBlocks: 0,
+      unlinkedFootnotesCount: 0,
+      warningsCount: 0,
+    };
+  }
+
+  let totalSourceBlocks = 0;
+  let preservedBlocks = 0;
+  let unsupportedBlocks = 0;
+  let reviewRequiredBlocks = 0;
+  let unlinkedFootnotesCount = 0;
+  let warningsCount = 0;
+
+  for (const article of articles) {
+    const loss = article.lossAccounting;
+    totalSourceBlocks += loss.totalSourceBlocks;
+    preservedBlocks += loss.preservedBlocks;
+    unsupportedBlocks += loss.unsupportedBlocks;
+    reviewRequiredBlocks += loss.reviewRequiredBlocks;
+    unlinkedFootnotesCount += loss.unlinkedFootnotesCount ?? 0;
+    warningsCount += loss.warnings.length;
+  }
+
+  const issueParts: string[] = [];
+  if (unsupportedBlocks > 0) issueParts.push(`${unsupportedBlocks} desteklenmeyen blok`);
+  if (reviewRequiredBlocks > 0) issueParts.push(`${reviewRequiredBlocks} inceleme bloğu`);
+  if (unlinkedFootnotesCount > 0) issueParts.push(`${unlinkedFootnotesCount} bağlantısız dipnot`);
+  if (warningsCount > 0) issueParts.push(`${warningsCount} uyarı`);
+
+  const hasPartialPreservation = preservedBlocks < totalSourceBlocks;
+  if (issueParts.length > 0 || hasPartialPreservation) {
+    const label = issueParts.length > 0
+      ? `İnceleme gerekli (${issueParts.join(', ')})`
+      : `Eksik blok koruması (${preservedBlocks}/${totalSourceBlocks} blok)`;
+    return {
+      status: 'warning',
+      label,
+      toneClassName: 'text-[#B45309]',
+      totalSourceBlocks,
+      preservedBlocks,
+      unsupportedBlocks,
+      reviewRequiredBlocks,
+      unlinkedFootnotesCount,
+      warningsCount,
+    };
+  }
+
+  return {
+    status: 'clean',
+    label: '%100 (Sessiz silme yok)',
+    toneClassName: 'text-[#137A3B]',
+    totalSourceBlocks,
+    preservedBlocks,
+    unsupportedBlocks,
+    reviewRequiredBlocks,
+    unlinkedFootnotesCount,
+    warningsCount,
+  };
+}
+
 export const QualityControlView: React.FC<{
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
@@ -261,10 +344,8 @@ export const QualityControlView: React.FC<{
     r.findings.map((f) => ({ ...f, fileName: r.fileName, report: r }))
   );
   const totalOrphanStories = reportList.reduce((s, r) => s + r.counts.storiesOrphan, 0);
-  const totalDocxWarnings = articles.reduce(
-    (s, a) => s + a.lossAccounting.warnings.length,
-    0
-  );
+  const docxAccountability = summarizeDocxAccountability(articles);
+  const totalDocxWarnings = docxAccountability.warningsCount;
 
   return (
     <div className="space-y-8">
@@ -287,8 +368,10 @@ export const QualityControlView: React.FC<{
         </div>
         <div>
           <span className="text-[#625C56] block">DOCX Metin Hesap Verebilirliği</span>
-          <span className="text-base font-mono tabular-nums font-semibold text-[#137A3B]">
-            %100 (Sessiz silme yok)
+          <span
+            className={`text-base font-mono tabular-nums font-semibold ${docxAccountability.toneClassName}`}
+          >
+            {docxAccountability.label}
           </span>
         </div>
         <div>
@@ -398,12 +481,82 @@ export const QualityControlView: React.FC<{
 // 08. DIŞA AKTARIM (EXPORTS & RENDER ADAPTERS) VIEW
 // ---------------------------------------------------------------------------
 
-type DurableInspectionResult = {
+export interface ExportRenderStatusPresentation {
+  toneClassName: string;
+  fallbackJobState: string;
+  nativeVerificationNote: string | null;
+}
+
+export function describeExportRenderStatus(status: string): ExportRenderStatusPresentation {
+  if (status === 'visually-verified') {
+    return {
+      toneClassName: 'text-[#137A3B] font-semibold',
+      fallbackJobState: 'succeeded',
+      nativeVerificationNote: null,
+    };
+  }
+  if (status === 'structurally-validated') {
+    return {
+      toneClassName: 'text-[#B45309] font-semibold',
+      fallbackJobState: 'structurally-validated',
+      nativeVerificationNote:
+        'Yalnızca yapısal doğrulama — yerel Adobe InDesign doğrulaması çalıştırılmadı.',
+    };
+  }
+  return {
+    toneClassName: 'text-[#B45309] font-semibold',
+    fallbackJobState: status,
+    nativeVerificationNote: null,
+  };
+}
+
+export type DurableInspectionResult = {
   jobId: string;
   status: string;
   job?: { jobId: string; state: string; jobVersion: number };
   artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
   warnings: string[];
+};
+
+export const ExportRenderResultPanel: React.FC<{
+  result: DurableInspectionResult;
+}> = ({ result }) => {
+  const statusPresentation = describeExportRenderStatus(result.status);
+  return (
+    <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
+      <JobProgressPanel
+        jobId={result.job?.jobId ?? result.jobId}
+        state={result.job?.state ?? statusPresentation.fallbackJobState}
+        jobVersion={result.job?.jobVersion}
+        warnings={result.warnings}
+      />
+      <div>
+        <strong>İş Kimliği (jobId):</strong> {result.jobId} ·{' '}
+        <strong>Durum (RenderStatus):</strong>{' '}
+        <span className={statusPresentation.toneClassName}>
+          {result.status}
+        </span>
+      </div>
+      {statusPresentation.nativeVerificationNote && (
+        <div className="text-[#92400E] bg-[#FEF3C7] border border-[#F59E0B] rounded px-2.5 py-1.5">
+          {statusPresentation.nativeVerificationNote}
+        </div>
+      )}
+      <div>
+        <strong>Üretilen Çıktılar (Artifacts):</strong>{' '}
+        {result.artifacts.length === 0
+          ? 'Yok (Yerel InDesign bağlı değil)'
+          : result.artifacts
+              .map((a) => `${a.fileId} [${a.kind} / ${a.validationStatus}]`)
+              .join(', ')}
+      </div>
+      {result.warnings.map((w, i) => (
+        <div key={i} className="text-[#92400E]">
+          Uyarı: {w}
+        </div>
+      ))}
+    </div>
+  );
 };
 
 export const ExportView: React.FC<{
@@ -709,37 +862,7 @@ export const ExportView: React.FC<{
           </p>
         )}
 
-        {visibleRenderResult && (
-          <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
-            <JobProgressPanel jobId={visibleRenderResult.job?.jobId ?? visibleRenderResult.jobId} state={visibleRenderResult.job?.state ?? (visibleRenderResult.status === 'structurally-validated' || visibleRenderResult.status === 'visually-verified' ? 'succeeded' : visibleRenderResult.status)} jobVersion={visibleRenderResult.job?.jobVersion} warnings={visibleRenderResult.warnings} />
-            <div>
-              <strong>İş Kimliği (jobId):</strong> {visibleRenderResult.jobId} ·{' '}
-              <strong>Durum (RenderStatus):</strong>{' '}
-              <span
-                className={
-                  visibleRenderResult.status === 'structurally-validated'
-                    ? 'text-[#137A3B] font-semibold'
-                    : 'text-[#B45309] font-semibold'
-                }
-              >
-                {visibleRenderResult.status}
-              </span>
-            </div>
-            <div>
-              <strong>Üretilen Çıktılar (Artifacts):</strong>{' '}
-              {visibleRenderResult.artifacts.length === 0
-                ? 'Yok (Yerel InDesign bağlı değil)'
-                : visibleRenderResult.artifacts
-                    .map((a) => `${a.fileId} [${a.kind} / ${a.validationStatus}]`)
-                    .join(', ')}
-            </div>
-            {visibleRenderResult.warnings.map((w, i) => (
-              <div key={i} className="text-[#92400E]">
-                Uyarı: {w}
-              </div>
-            ))}
-          </div>
-        )}
+        {visibleRenderResult && <ExportRenderResultPanel result={visibleRenderResult} />}
       </div>
     </div>
   );

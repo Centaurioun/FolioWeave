@@ -5,7 +5,7 @@ import JSZip from 'jszip';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
-import { buildIssueProductionOutput } from '../src/server/production-output.ts';
+import { buildIssueProductionOutput, normalizeManifestProofKind } from '../src/server/production-output.ts';
 import { SCHEMA_VERSION, UploadedFileRecord, VersionedIssuePlan } from '../packages/contracts/src/index.ts';
 
 const digest = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -36,6 +36,9 @@ test('issue output packages source bytes unchanged with ordered article ledgers 
     sourceDocxBytesByFileId: new Map([['docx-1', docxBytes]]),
   });
   const zip = await JSZip.loadAsync(output.bytes);
+  const manifest = JSON.parse(await zip.file('manifest.json')!.async('string'));
+  assert.equal(manifest.proofKind, 'approximate-structural-idml');
+  assert.equal(manifest.sourceLayout.proofKind, 'approximate-structural-idml');
   assert.deepEqual(await zip.file('sources/layout.idml')!.async('nodebuffer'), layoutBytes);
   const key = crypto.createHash('sha256').update('article-1').digest('hex').slice(0, 20);
   assert.deepEqual(await zip.file(`sources/article-${key}.docx`)!.async('nodebuffer'), docxBytes);
@@ -79,4 +82,10 @@ test('issue output refuses a layout whose imported bytes do not match the record
   await assert.rejects(() => buildIssueProductionOutput({
     projectId: 'project-1', plan, layoutFile, layoutBytes, layoutReport: report, articles: [],
   }), /hash|digest|fingerprint/i);
+});
+
+test('normalizeManifestProofKind translates approximate-idml-preview to approximate-structural-idml', () => {
+  assert.equal(normalizeManifestProofKind('approximate-idml-preview'), 'approximate-structural-idml');
+  assert.equal(normalizeManifestProofKind('source-proof-pdf'), 'source-proof-pdf');
+  assert.equal(normalizeManifestProofKind('none'), 'none');
 });
