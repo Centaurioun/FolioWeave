@@ -198,6 +198,57 @@ test('per-boot capability token is required on GET and POST API routes including
   assert.equal(consent.status, 201, consent.body);
 });
 
+test('API capability guard matches Express case-insensitive routes before dispatch', async (t) => {
+  const f = await startFixture(t);
+  const routeCases = ['/api/projects', '/API/projects', '/Api/Projects', '/aPi/projects'];
+
+  for (const routePath of routeCases) {
+    const missing = await sendRawHttp(f.port, {
+      method: 'GET', path: routePath,
+      headers: { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin' },
+    });
+    assert.equal(missing.status, 403, `${routePath} without token must be rejected before route dispatch`);
+    assert.equal(JSON.parse(missing.body).error, 'LOCAL_API_TOKEN_REQUIRED');
+
+    const authorized = await sendRawHttp(f.port, {
+      method: 'GET', path: routePath,
+      headers: { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin', [LOCAL_API_TOKEN_HEADER]: f.token },
+    });
+    assert.equal(authorized.status, 200, `${routePath} with token must retain Express route behavior`);
+
+    const wrongHost = await sendRawHttp(f.port, {
+      method: 'GET', path: routePath,
+      headers: { Host: 'attacker.example:3000', Origin: f.origin, [LOCAL_API_TOKEN_HEADER]: f.token },
+    });
+    assert.equal(wrongHost.status, 403, `${routePath} must retain Host validation`);
+
+    const crossOrigin = await sendRawHttp(f.port, {
+      method: 'GET', path: routePath,
+      headers: { Host: f.host, Origin: 'https://attacker.example', [LOCAL_API_TOKEN_HEADER]: f.token },
+    });
+    assert.equal(crossOrigin.status, 403, `${routePath} must retain Origin validation`);
+  }
+
+  const projectCount = f.repository.listProjects().length;
+  for (const routePath of ['/api/projects', '/API/projects']) {
+    const denied = await sendRawHttp(f.port, {
+      method: 'POST', path: routePath,
+      headers: { Host: f.host, Origin: f.origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Synthetic unauthorized route test', publicationTitle: 'Synthetic' }),
+    });
+    assert.equal(denied.status, 403, `${routePath} mutation without token must be denied`);
+  }
+  assert.equal(f.repository.listProjects().length, projectCount, 'denied route variants must not create a project');
+
+  const callback = await sendRawHttp(f.port, {
+    method: 'POST', path: '/API/native-channel/report',
+    headers: { Host: f.host, Origin: f.origin, 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(callback.status, 409, 'case-insensitive bearer callback route must reach its own credential gate');
+  assert.equal(JSON.parse(callback.body).error, 'NATIVE_CHANNEL_REPORT_REFUSED');
+});
+
 test('host, cross-site Referer, cross-site Origin, and duplicate headers are rejected with 403 even with a valid token', async (t) => {
   const f = await startFixture(t);
 

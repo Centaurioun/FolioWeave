@@ -462,13 +462,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
       : undefined;
   };
   const isBearerNativeCallbackRoute = (req: express.Request): boolean =>
-    (req.path === '/api/native-channel/report' && req.method === 'POST') ||
-    (req.path === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'));
+    (req.path.toLowerCase() === '/api/native-channel/report' && req.method === 'POST') ||
+    (req.path.toLowerCase() === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'));
   const isBrowserNavigableDownloadRoute = (req: express.Request): boolean =>
     req.method === 'GET' && (
-      /^\/api\/files\/[^/]+\/download$/.test(req.path) ||
-      /^\/api\/artifacts\/[^/]+\/download$/.test(req.path) ||
-      /^\/api\/issue-plans\/[^/]+\/export$/.test(req.path)
+      /^\/api\/files\/[^/]+\/download$/i.test(req.path) ||
+      /^\/api\/artifacts\/[^/]+\/download$/i.test(req.path) ||
+      /^\/api\/issue-plans\/[^/]+\/export$/i.test(req.path)
     );
   const isStandardLoopbackApiRequest = (req: express.Request): boolean => {
     const expectedOrigin = resolveExpectedOrigin(req);
@@ -507,7 +507,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.locals.localApiToken = localApiToken;
   app.locals.resolveExpectedOrigin = resolveExpectedOrigin;
   app.use((req, res, next) => {
-    if (req.path !== '/api' && !req.path.startsWith('/api/')) return next();
+    const normalizedPath = req.path.toLowerCase();
+    if (normalizedPath !== '/api' && !normalizedPath.startsWith('/api/')) return next();
     res.setHeader('Cache-Control', 'no-store');
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
