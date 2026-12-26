@@ -50,7 +50,7 @@ const panelClass = 'rounded-md border border-[#E7E2D8] bg-[#FBF9F5]';
 function blockIsBlocked(block: ContentSegment): boolean {
   return block.preservationStatus !== 'preserved' || block.unsupportedFormattingFlags.length > 0 ||
     block.inlineFormatting.isPartialRunFormatting || block.inlineFormatting.hasLinks || block.inlineFormatting.hasFootnoteRefs ||
-    block.role === 'table' || block.role === 'footnote' || block.role === 'unsupported' || block.revisions.length > 0;
+    block.role === 'table' || block.role === 'footnote' || block.role === 'endnote' || block.role === 'unsupported' || block.revisions.length > 0;
 }
 
 function blockNeedsCharacterStyle(block: ContentSegment): boolean {

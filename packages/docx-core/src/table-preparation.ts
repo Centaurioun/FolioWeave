@@ -1,5 +1,6 @@
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import type { ContentLedgerCell, ContentLedgerTable } from './content-ledger.ts';
+import { decodeXmlEntities } from './xml-entities.ts';
 
 type XmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
 type MergeState = 'none' | 'restart' | 'continue';
@@ -61,7 +62,7 @@ function acceptedText(nodes: XmlNode[]): string {
   let text = '';
   for (const node of nodes) {
     if ('#text' in node) {
-      text += String(node['#text'] ?? '');
+      text += decodeXmlEntities(String(node['#text'] ?? ''));
       continue;
     }
     if (is(node, 'del') || is(node, 'moveFrom') || is(node, 'delText')) continue;
