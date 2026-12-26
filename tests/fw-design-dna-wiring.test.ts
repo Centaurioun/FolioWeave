@@ -28,6 +28,7 @@ import {
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { SCHEMA_VERSION } from '../packages/contracts/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { StoryFlowReviewService } from '../src/server/story-flow-service.ts';
 import { estimateHeuristicPageRange, recommendArchetypes } from '../packages/issue-planner/src/index.ts';
@@ -249,7 +250,7 @@ test('2. LiveDesignDnaAdapter.retrieveArchetypes invokes library.queryArchetypes
 test('3. End-to-end server Design DNA extraction, token & origin guards, stale-version 409 precondition, read-only bundle export, and hash-chained editorial overrides', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-design-dna-wiring-'));
   try {
-    const repo = new ProjectRepository(path.join(tmpDir, 'projects-v1'));
+    const repo = await createLeasedTestProjectRepository(tmpDir);
     const app = await createAppServer({
       dataRoot: tmpDir,
       projectRepository: repo,
@@ -611,7 +612,9 @@ test('3. End-to-end server Design DNA extraction, token & origin guards, stale-v
       assert.equal(repo.getDesignDnaSummary(created.projectId)?.stateVersion, currentVersion);
 
       // 9. Verify persistence across repository reload, stateVersion continuity, and ledger verifyChain
-      const reloadedRepo = new ProjectRepository(path.join(tmpDir, 'projects-v1'));
+      const reloadedRepo = new ProjectRepository(path.join(tmpDir, 'projects-v1'), undefined, {
+        accessMode: 'read-only',
+      });
       await reloadedRepo.ensureInitialized();
       const reloadedSnap = reloadedRepo.getWorkspaceSnapshot(created.projectId);
       assert.ok(reloadedSnap);
@@ -652,7 +655,7 @@ test('3. End-to-end server Design DNA extraction, token & origin guards, stale-v
 test('4. Extracted Design DNA archetypes expose canonical expectedSlots compatible with recommendArchetypes and Story Flow continuation', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-storyflow-'));
   try {
-    const repo = new ProjectRepository(path.join(tmpDir, 'projects-v1'));
+    const repo = await createLeasedTestProjectRepository(tmpDir);
     await repo.ensureInitialized();
     const project = repo.createProject({
       name: 'Story Flow Compatibility Project',
@@ -814,7 +817,7 @@ test('5. Client Design DNA API methods route through apiFetch and attach X-Folio
 test('6. Two-project isolation regression: extraction, review, overrides, and queries do not cross project boundaries', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-two-project-iso-'));
   try {
-    const repo = new ProjectRepository(path.join(tmpDir, 'projects-v1'));
+    const repo = await createLeasedTestProjectRepository(tmpDir);
     const app = await createAppServer({
       dataRoot: tmpDir,
       projectRepository: repo,
@@ -1034,15 +1037,17 @@ test('7. Post-commit automatic Design DNA extraction failure does not report com
     let manifestWriteCount = 0;
     const projectsRoot = path.join(tmpDir, 'projects-v1');
     const artifactsRoot = path.join(tmpDir, 'artifacts-v1');
-    const repo = new ProjectRepository(projectsRoot, (stage) => {
-      if (armed && stage === 'manifest-write') {
-        manifestWriteCount += 1;
-        // Allow write #1 (base IDML commit) to succeed; fail write #2 (automatic DNA-state persist)
-        if (manifestWriteCount === 2) {
-          armed = false;
-          throw new Error('injected DNA-state manifest-write failure');
+    const repo = await createLeasedTestProjectRepository(tmpDir, {
+      fault: (stage) => {
+        if (armed && stage === 'manifest-write') {
+          manifestWriteCount += 1;
+          // Allow write #1 (base IDML commit) to succeed; fail write #2 (automatic DNA-state persist)
+          if (manifestWriteCount === 2) {
+            armed = false;
+            throw new Error('injected DNA-state manifest-write failure');
+          }
         }
-      }
+      },
     });
     const artifactStore = new LocalArtifactStore(artifactsRoot);
     const app = await createAppServer({
@@ -1114,7 +1119,7 @@ test('7. Post-commit automatic Design DNA extraction failure does not report com
 
       // 3. Durable repository state matches API response both live and after disk reload
       assert.equal(repo.getDesignDnaSummary(project.projectId), null);
-      const reloadedBeforeRetry = new ProjectRepository(projectsRoot);
+      const reloadedBeforeRetry = new ProjectRepository(projectsRoot, undefined, { accessMode: 'read-only' });
       await reloadedBeforeRetry.ensureInitialized();
       const reloadedSnap = reloadedBeforeRetry.getWorkspaceSnapshot(project.projectId);
       assert.ok(reloadedSnap);
@@ -1156,7 +1161,7 @@ test('8. Reload fails closed when persisted Design DNA state is swapped, duplica
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-provenance-bind-'));
   try {
     const projectsRoot = path.join(tmpDir, 'projects-v1');
-    const repo = new ProjectRepository(projectsRoot);
+    const repo = await createLeasedTestProjectRepository(tmpDir);
     await repo.ensureInitialized();
 
     const projectA = repo.createProject({
@@ -1201,7 +1206,7 @@ test('8. Reload fails closed when persisted Design DNA state is swapped, duplica
     const originalStateB = readDesignDnaState(projectB.projectId);
 
     // Control: untouched SQLite database reloads cleanly and keeps states bound to their own projects
-    const cleanReload = new ProjectRepository(projectsRoot);
+    const cleanReload = new ProjectRepository(projectsRoot, undefined, { accessMode: 'read-only' });
     await cleanReload.ensureInitialized();
     const cleanBundleA = cleanReload.buildProjectDesignDnaBundle(projectA.projectId);
     const cleanBundleB = cleanReload.buildProjectDesignDnaBundle(projectB.projectId);
@@ -1233,7 +1238,7 @@ test('8. Reload fails closed when persisted Design DNA state is swapped, duplica
         db.close();
       }
       await fs.chmod(dbPath, 0o600);
-      const tamperedRepo = new ProjectRepository(projectsRoot);
+      const tamperedRepo = new ProjectRepository(projectsRoot, undefined, { accessMode: 'read-only' });
       await assert.rejects(
         () => tamperedRepo.ensureInitialized(),
         expectedError,
@@ -1258,7 +1263,8 @@ test('8. Reload fails closed when persisted Design DNA state is swapped, duplica
     );
 
     // Case 2: Duplicate state key in legacy workspace-v1.json migration fails closed
-    const legacyDir = path.join(tmpDir, 'legacy-dup-projects-v1');
+    const legacyRoot = path.join(tmpDir, 'legacy-dup-root');
+    const legacyDir = path.join(legacyRoot, 'projects-v1');
     await fs.mkdir(legacyDir, { recursive: true, mode: 0o700 });
     await fs.writeFile(
       path.join(legacyDir, 'workspace-v1.json'),
@@ -1278,7 +1284,7 @@ test('8. Reload fails closed when persisted Design DNA state is swapped, duplica
       }),
       { mode: 0o600 }
     );
-    const legacyDupRepo = new ProjectRepository(legacyDir);
+    const legacyDupRepo = await createLeasedTestProjectRepository(legacyRoot);
     await assert.rejects(
       () => legacyDupRepo.ensureInitialized(),
       /duplicate project key/i,
@@ -1333,7 +1339,7 @@ test('9. Unified artifactStore.putSource() failure fails cleanly before SQLite c
   try {
     const projectsRoot = path.join(tmpDir, 'projects-v1');
     const artifactsRoot = path.join(tmpDir, 'artifacts-v1');
-    const repo = new ProjectRepository(projectsRoot);
+    const repo = await createLeasedTestProjectRepository(tmpDir);
 
     let failArtifactWrite = false;
     const artifactStore = new LocalArtifactStore(artifactsRoot, {
@@ -1417,7 +1423,7 @@ test('9. Unified artifactStore.putSource() failure fails cleanly before SQLite c
       assert.equal(uploadBody.artifact.sizeBytes, uploadBody.file.sizeBytes);
 
       // Repository committed state is durable across disk reload
-      const reloadedRepo = new ProjectRepository(projectsRoot);
+      const reloadedRepo = new ProjectRepository(projectsRoot, undefined, { accessMode: 'read-only' });
       reloadedRepo.attachArtifactStore(artifactStore);
       await reloadedRepo.ensureInitialized();
       const reloadedFiles = reloadedRepo.getWorkspaceSnapshot(project.projectId)?.files ?? [];
@@ -1492,7 +1498,7 @@ test('10. Local-project DesignDnaConstraintBundle enforces local-analysis-only b
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-bundle-origin-'));
   try {
     const projectsRoot = path.join(tmpDir, 'projects-v1');
-    const repo = new ProjectRepository(projectsRoot);
+    const repo = await createLeasedTestProjectRepository(tmpDir);
     await repo.ensureInitialized();
 
     const project = repo.createProject({
@@ -1604,7 +1610,7 @@ test('11. Review transition semantics contract: reversible latest-decision overw
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-review-contract-'));
   try {
     const projectsRoot = path.join(tmpDir, 'projects-v1');
-    const repo = new ProjectRepository(projectsRoot);
+    const repo = await createLeasedTestProjectRepository(tmpDir);
     const app = await createAppServer({
       dataRoot: tmpDir,
       projectRepository: repo,
@@ -1843,7 +1849,7 @@ test('11. Review transition semantics contract: reversible latest-decision overw
       assert.equal(afterRuleReject.rule.provenance.reviewNote, 'Kural reddi');
 
       // Step F: Disk reload preserves latest decision & stateVersion and still rejects stale versions
-      const reloadedRepo = new ProjectRepository(projectsRoot);
+      const reloadedRepo = new ProjectRepository(projectsRoot, undefined, { accessMode: 'read-only' });
       await reloadedRepo.ensureInitialized();
       const reloadedSummary = reloadedRepo.getDesignDnaSummary(project.projectId);
       assert.ok(reloadedSummary);

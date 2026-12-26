@@ -12,7 +12,8 @@ import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
 } from '../packages/fixtures/src/index.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import type { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LOCAL_API_TOKEN_COOKIE, LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import { createAppServer } from '../server.ts';
 
@@ -28,7 +29,8 @@ test('source downloads block rejected files and apply safe browser headers and i
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-file-download-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
 
-  let repository = new ProjectRepository(path.join(root, 'projects'));
+  const dataRoot = path.join(root, 'runtime');
+  let repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Download security', publicationTitle: 'Synthetic' });
   const pdf = await repository.ingestBuffer(
@@ -65,7 +67,8 @@ test('source downloads block rejected files and apply safe browser headers and i
   const masqueradingArtifactId = repository.getFileArtifactId(masqueradingImage.file.fileId)!;
   const masqueradingSha256 = crypto.createHash('sha256').update(masqueradingSvgBytes).digest('hex');
   repository.close();
-  const projectsDir = path.join(root, 'projects');
+  await releaseLeasedTestProjectRepository(repository);
+  const projectsDir = path.join(dataRoot, 'projects-v1');
   await writeFile(
     path.join(projectsDir, 'artifacts-v1', 'objects', 'source', `${masqueradingArtifactId}.blob`),
     masqueradingSvgBytes,
@@ -89,7 +92,7 @@ test('source downloads block rejected files and apply safe browser headers and i
     masqueradingImage.file.fileId,
   );
   seedDb.close();
-  repository = new ProjectRepository(projectsDir);
+  repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const png = await repository.ingestBuffer(
     project.projectId,
@@ -121,11 +124,12 @@ test('source downloads block rejected files and apply safe browser headers and i
 
   const app = await createAppServer({
     projectRepository: repository,
-    dataRoot: path.join(root, 'runtime'),
+    dataRoot,
   });
   const target = await listen(app);
   t.after(async () => new Promise<void>((resolve, reject) =>
     target.server.close((error) => error ? reject(error) : resolve())));
+  t.after(() => releaseLeasedTestProjectRepository(repository));
   const localApiToken = app.locals.localApiToken as string;
   const tokenHeader = { [LOCAL_API_TOKEN_HEADER]: localApiToken };
   const sameOriginHeaders = { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin', ...tokenHeader };

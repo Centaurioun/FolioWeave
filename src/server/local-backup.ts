@@ -6,7 +6,6 @@ import { homedir, hostname as osHostname } from 'node:os';
 import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { WORKSPACE_DB_FILENAME } from './repository.ts';
 import {
   streamCopyAndHashPrivateFile,
   streamCopyAndHashPrivateFileWithIdentity,
@@ -19,7 +18,7 @@ import {
 
 const BACKUP_MANIFEST = 'backup-manifest-v1.json';
 const WORKSPACE = 'workspace-v1.json';
-const WORKSPACE_DB = WORKSPACE_DB_FILENAME;
+const WORKSPACE_DB = 'workspace-v1.sqlite';
 const SOURCES = 'source-bytes';
 const EMBEDDED_ARTIFACTS = 'artifacts-v1';
 const SOURCE_ID = /^file-[a-f0-9]{8}$/;

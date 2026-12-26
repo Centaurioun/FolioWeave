@@ -53,17 +53,31 @@ export class LocalArtifactStore {
     const readOnly = options.readOnly === true;
     await this.ensureSafeDirectory(this.root, readOnly);
     this.root = await realpath(this.root);
-    await this.ensureSafeDirectory(join(this.root, 'objects'), readOnly);
-    await this.ensureSafeDirectory(join(this.root, 'objects', 'source'), readOnly);
-    await this.ensureSafeDirectory(join(this.root, 'objects', 'derivative'), readOnly);
-    await this.ensureSafeDirectory(join(this.root, 'objects', 'report'), readOnly);
     const manifestPath = join(this.root, MANIFEST);
-    try {
+    if (readOnly) {
       this.artifacts = await this.readManifest(manifestPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || readOnly) throw error;
-      this.artifacts = new Map();
-      await this.persistManifest(this.artifacts);
+      const presentKinds = new Set<NativeArtifactMetadata['kind']>();
+      for (const artifact of this.artifacts.values()) {
+        presentKinds.add(artifact.kind);
+      }
+      if (presentKinds.size > 0) {
+        await this.ensureSafeDirectory(join(this.root, 'objects'), true);
+        for (const kind of presentKinds) {
+          await this.ensureSafeDirectory(join(this.root, 'objects', kind), true);
+        }
+      }
+    } else {
+      await this.ensureSafeDirectory(join(this.root, 'objects'), false);
+      await this.ensureSafeDirectory(join(this.root, 'objects', 'source'), false);
+      await this.ensureSafeDirectory(join(this.root, 'objects', 'derivative'), false);
+      await this.ensureSafeDirectory(join(this.root, 'objects', 'report'), false);
+      try {
+        this.artifacts = await this.readManifest(manifestPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        this.artifacts = new Map();
+        await this.persistManifest(this.artifacts);
+      }
     }
     this.loaded = true;
   }

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { createApplicationBackup, restoreApplicationBackup } from '../src/server/local-backup.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
@@ -23,10 +24,11 @@ import { SCHEMA_VERSION } from '../packages/contracts/src/index.ts';
 const sha256 = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
 
 test('ProjectRepository uses SQLite WAL with 0600 permissions and does not buffer source blobs in RAM on startup', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-sqlite-wal-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
+  const appRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-sqlite-wal-'));
+  t.after(async () => rm(appRoot, { recursive: true, force: true }));
+  const root = path.join(appRoot, 'projects-v1');
 
-  const repo = new ProjectRepository(root);
+  const repo = await createLeasedTestProjectRepository(appRoot);
   await repo.ensureInitialized();
   const projectA = repo.createProject({ name: 'Project A', publicationTitle: 'Journal A' });
   const projectB = repo.createProject({ name: 'Project B', publicationTitle: 'Journal B' });
@@ -53,13 +55,14 @@ test('ProjectRepository uses SQLite WAL with 0600 permissions and does not buffe
   assert.equal(repo.getIssuePlan(planA.planId)?.issueTitle, 'Updated A v2');
   assert.deepEqual(repo.getIssuePlan(planB.planId), planB);
   repo.close();
+  await releaseLeasedTestProjectRepository(repo);
 
   // Remove the blob temporarily to prove startup does NOT eagerly read source blobs into RAM
   const blobPath = path.join(root, 'artifacts-v1', 'objects', 'source', `${artifactId}.blob`);
   const savedBlob = await readFile(blobPath);
   await rm(blobPath);
 
-  const reopened = new ProjectRepository(root);
+  const reopened = new ProjectRepository(root, undefined, { accessMode: 'read-only' });
   await reopened.ensureInitialized();
   assert.equal(reopened.getFile(ingested.file.fileId)?.sha256, sha256(pdfBytes));
   // On-demand read fails because blob is missing, then succeeds once restored
@@ -71,8 +74,10 @@ test('ProjectRepository uses SQLite WAL with 0600 permissions and does not buffe
 });
 
 test('legacy workspace-v1.json and source-bytes migrate losslessly to SQLite + LocalArtifactStore', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-legacy-migrate-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
+  const appRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-legacy-migrate-'));
+  t.after(async () => rm(appRoot, { recursive: true, force: true }));
+  const root = path.join(appRoot, 'projects-v1');
+  await mkdir(root, { recursive: true, mode: 0o700 });
   await chmod(root, 0o700);
 
   const pdfBytes = buildSampleSourceProofPdfBuffer();
@@ -153,7 +158,7 @@ test('legacy workspace-v1.json and source-bytes migrate losslessly to SQLite + L
   };
   await writeFile(path.join(root, 'workspace-v1.json'), JSON.stringify(legacyManifest), { mode: 0o600 });
 
-  const migrated = new ProjectRepository(root);
+  const migrated = await createLeasedTestProjectRepository(appRoot);
   await migrated.ensureInitialized();
   assert.equal(migrated.listProjects().length, 1);
   assert.equal(migrated.listProjects()[0]?.projectId, projectId);
@@ -162,6 +167,7 @@ test('legacy workspace-v1.json and source-bytes migrate losslessly to SQLite + L
   assert.deepEqual(migrated.getFileBuffer(fileDocxId), docxBytes);
   await migrated.verifyAllSourceIntegrity();
   migrated.close();
+  await releaseLeasedTestProjectRepository(migrated);
 
   // Verify legacy files were cleaned up and SQLite DB + artifacts-v1 exist
   assert.equal((await lstat(path.join(root, 'workspace-v1.sqlite'))).mode & 0o777, 0o600);
@@ -170,8 +176,10 @@ test('legacy workspace-v1.json and source-bytes migrate losslessly to SQLite + L
 });
 
 test('legacy migration rolls back cleanly without publishing SQLite when a legacy blob is corrupt', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-legacy-rollback-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
+  const appRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-legacy-rollback-'));
+  t.after(async () => rm(appRoot, { recursive: true, force: true }));
+  const root = path.join(appRoot, 'projects-v1');
+  await mkdir(root, { recursive: true, mode: 0o700 });
   await chmod(root, 0o700);
 
   const pdfBytes = buildSampleSourceProofPdfBuffer();
@@ -208,7 +216,7 @@ test('legacy migration rolls back cleanly without publishing SQLite when a legac
   };
   await writeFile(path.join(root, 'workspace-v1.json'), JSON.stringify(legacyManifest), { mode: 0o600 });
 
-  const repo = new ProjectRepository(root);
+  const repo = await createLeasedTestProjectRepository(appRoot);
   await assert.rejects(repo.ensureInitialized(), /integrity check failed/i);
   // Original legacy files remain intact and workspace-v1.sqlite was never created
   await assert.rejects(lstat(path.join(root, 'workspace-v1.sqlite')), { code: 'ENOENT' });
@@ -250,7 +258,7 @@ test('POST /api/projects/:projectId/files streams upload once to unified LocalAr
   const dataRoot = path.join(root, 'data');
   await mkdir(dataRoot, { mode: 0o700 });
 
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   const app = await createAppServer({ dataRoot, projectRepository: repository });
   const server = await new Promise<http.Server>((resolve) => {
     const srv = app.listen(0, '127.0.0.1', () => resolve(srv));
@@ -307,14 +315,15 @@ test('POST /api/projects/:projectId/files streams upload once to unified LocalAr
 
   // Verify application backup & restore of the unified SQLite + artifacts-v1 data root
   repository.close();
+  await releaseLeasedTestProjectRepository(repository);
   const bundleDir = path.join(root, 'app-bundle');
   const restoredDir = path.join(root, 'app-restored');
   await createApplicationBackup(dataRoot, bundleDir);
   await restoreApplicationBackup(bundleDir, restoredDir);
 
   const restoredArtifacts = new LocalArtifactStore(path.join(restoredDir, 'artifacts-v1'));
-  await restoredArtifacts.load();
-  const restoredRepo = new ProjectRepository(path.join(restoredDir, 'projects-v1'), { artifactStore: restoredArtifacts });
+  await restoredArtifacts.load({ readOnly: true });
+  const restoredRepo = new ProjectRepository(path.join(restoredDir, 'projects-v1'), undefined, { accessMode: 'read-only', artifactStore: restoredArtifacts });
   await restoredRepo.ensureInitialized();
   assert.deepEqual(restoredRepo.getFileBuffer(uploadJson.file.fileId), idmlBytes);
   await restoredRepo.verifyAllSourceIntegrity();

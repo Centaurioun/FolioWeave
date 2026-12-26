@@ -8,7 +8,8 @@ import test from 'node:test';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { projectRepository } from '../src/server/repository.ts';
+import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createAppServer } from '../server.ts';
 
 const SECRET = 'g1-native-readiness-test-secret-0123456789';
@@ -20,19 +21,26 @@ async function listen(app: Express) {
   return { server, baseUrl: `http://127.0.0.1:${address.port}`, tokenHeader: { 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) } };
 }
 async function stop(server: Server) { await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())); }
-async function fixture(options: { now?: () => number; readinessSnapshotLookup?: typeof projectRepository.getWorkspaceSnapshot } = {}) {
+async function fixture(options: { now?: () => number; readinessSnapshotLookup?: (repository: ProjectRepository, projectId: string) => ReturnType<ProjectRepository['getWorkspaceSnapshot']> } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-native-readiness-'));
+  const dataRoot = path.join(directory, 'data');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   const artifacts = new LocalArtifactStore(path.join(directory, 'artifacts'));
   await artifacts.load();
   const jobs = new NativeJobStore(path.join(directory, 'jobs'), options.now ? { now: options.now } : {});
-  const project = projectRepository.createProject({ name: 'G1 readiness', publicationTitle: 'Synthetic only' });
+  const project = repository.createProject({ name: 'G1 readiness', publicationTitle: 'Synthetic only' });
   const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
-  const ingested = await projectRepository.ingestBuffer(project.projectId, 'synthetic.idml', bytes, false);
+  const ingested = await repository.ingestBuffer(project.projectId, 'synthetic.idml', bytes, false);
   const source = await artifacts.putSource({ projectId: project.projectId, bytes, validationStatus: 'structural' });
-  const plan = projectRepository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
-  const app = await createAppServer({ artifactStore: artifacts, jobStore: jobs, pairingSecret: SECRET, materializationWorkspace: path.join(directory, 'materialized'), dataRoot: path.join(directory, 'data'), ...(options.now ? { now: options.now } : {}), ...(options.readinessSnapshotLookup ? { readinessSnapshotLookup: options.readinessSnapshotLookup } : {}) });
+  const plan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  const app = await createAppServer({ projectRepository: repository, artifactStore: artifacts, jobStore: jobs, pairingSecret: SECRET, materializationWorkspace: path.join(directory, 'materialized'), dataRoot, ...(options.now ? { now: options.now } : {}), ...(options.readinessSnapshotLookup ? { readinessSnapshotLookup: (projectId) => options.readinessSnapshotLookup!(repository, projectId) } : {}) });
   const target = await listen(app);
-  return { directory, artifacts, jobs, project, source, file: ingested.file, plan, ...target };
+  return { directory, repository, artifacts, jobs, project, source, file: ingested.file, plan, ...target };
+}
+async function cleanup(f: Awaited<ReturnType<typeof fixture>>) {
+  await stop(f.server);
+  await releaseLeasedTestProjectRepository(f.repository);
+  await rm(f.directory, { recursive: true, force: true });
 }
 async function pair(f: Awaited<ReturnType<typeof fixture>>) {
   const response = await fetch(`${f.baseUrl}/api/local-identity/pair`, { method: 'POST', headers: { Origin: f.baseUrl, 'Content-Type': 'application/json', ...f.tokenHeader }, body: JSON.stringify({ pairingSecret: SECRET }) });
@@ -55,7 +63,7 @@ test('native readiness route refuses unpaired and cross-origin requests before c
     const wrongOrigin = await fetch(`${f.baseUrl}/api/native-readiness`, { method: 'POST', headers: { Origin: 'http://evil.example', Cookie: await pair(f), 'Content-Type': 'application/json', ...f.tokenHeader }, body: JSON.stringify(body) });
     assert.equal(wrongOrigin.status, 403);
     assert.deepEqual(await f.jobs.list(), []);
-  } finally { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); }
+  } finally { await cleanup(f); }
 });
 
 test('synthetic readiness binds the child receipt to current project identity and idempotently prevents replay', async () => {
@@ -83,7 +91,7 @@ test('synthetic readiness binds the child receipt to current project identity an
     assert.equal(retry.status, 200);
     assert.equal((await f.jobs.list()).filter((job) => job.idempotencyKey === body.idempotencyKey).length, 1);
     assert.equal((await f.artifacts.list()).filter((artifact) => artifact.kind === 'derivative').length, 1);
-  } finally { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); }
+  } finally { await cleanup(f); }
 });
 
 test('client paths or forged evidence are rejected without dispatch', async () => {
@@ -96,13 +104,13 @@ test('client paths or forged evidence are rejected without dispatch', async () =
     assert.equal(JSON.stringify(body).includes('/etc/passwd'), false);
     assert.deepEqual(await f.jobs.list(), []);
     assert.equal((await f.artifacts.list()).filter((artifact) => artifact.kind === 'derivative').length, 0);
-  } finally { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); }
+  } finally { await cleanup(f); }
 });
 
 test('catalog revalidation failure after running marks the readiness job failed without worker dispatch', async () => {
-  const originalLookup = projectRepository.getWorkspaceSnapshot.bind(projectRepository);
   let lookupCount = 0;
-  const f = await fixture({ readinessSnapshotLookup: (projectId) => {
+  const f = await fixture({ readinessSnapshotLookup: (repository, projectId) => {
+    const originalLookup = repository.getWorkspaceSnapshot.bind(repository);
     lookupCount += 1;
     return lookupCount >= 3 ? null : originalLookup(projectId);
   } });
@@ -130,8 +138,7 @@ test('catalog revalidation failure after running marks the readiness job failed 
     assert.equal((await f.jobs.list()).filter(job => job.idempotencyKey === 'readiness-once').length, 1);
     assert.equal((await readdir(path.join(f.directory, 'materialized')).catch(() => [] as string[])).length, 0);
   } finally {
-    await stop(f.server);
-    await rm(f.directory, { recursive: true, force: true });
+    await cleanup(f);
   }
 });
 
@@ -156,8 +163,7 @@ test('failure to persist the pre-dispatch failed state is never reported as a te
   } finally {
     f.artifacts.recordMaterialization = originalRecordMaterialization;
     f.jobs.transition = originalTransition;
-    await stop(f.server);
-    await rm(f.directory, { recursive: true, force: true });
+    await cleanup(f);
   }
 });
 
@@ -181,5 +187,5 @@ test('dispatched route timeout persists unknown outcome and reconciliation witho
     assert.ok(nowCalls >= 18);
     assert.equal((await f.jobs.list()).filter(job => job.idempotencyKey === 'readiness-once').length, 1, 'uncertain outcome is not automatically retried');
     await access(path.join(f.directory, 'data', 'native-worker', 'worker.lock'));
-  } finally { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); }
+  } finally { await cleanup(f); }
 });

@@ -19,13 +19,12 @@ import {
   type UploadedFileRecord,
 } from '../../packages/contracts/src/index.ts';
 import { NativeJobStore } from './native-job-store.ts';
-import { WORKSPACE_DB_FILENAME } from './repository.ts';
 
 export const STREAM_CHUNK_BYTES = 64 * 1024;
 export const MAX_VERIFIER_MANIFEST_BYTES = 64 * 1024 * 1024;
 
 const WORKSPACE = 'workspace-v1.json';
-const WORKSPACE_DB = WORKSPACE_DB_FILENAME;
+const WORKSPACE_DB = 'workspace-v1.sqlite';
 const SOURCES = 'source-bytes';
 const EMBEDDED_ARTIFACTS = 'artifacts-v1';
 const ARTIFACT_MANIFEST = 'artifact-manifest-v1.json';
