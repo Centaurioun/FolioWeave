@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { activateSyntheticPilot } from '../tools/native-inspector/activate-synthetic-pilot.ts';
 import { postCoordinatorRequest, validateCoordinatorOrigin } from '../tools/native-inspector/execution-coordinator-client.ts';
 import { prepareSyntheticPilot } from '../tools/native-inspector/prepare-synthetic-pilot.ts';
+import { activationScopeDigest, HOST_CHANNEL_CAPABILITIES, targetScopeDigest } from '../packages/native-bridge/src/host-channel-protocol.ts';
 
 const BASE_URL = 'http://127.0.0.1:3000';
 const SECRET = 'synthetic-pairing-secret-for-redirect-tests';
@@ -174,6 +177,106 @@ test('real activation client rejects same-origin and cross-origin redirects with
       assert.deepEqual(observed, [], `activation ${status} crossOrigin=${crossOrigin}: destination must receive no request`);
     } finally { await close(primary.server); await rm(root, { recursive: true, force: true }); }
   }
+});
+
+test('real activation client rejects redirects from its own pairing request for every redirect status', async (t) => {
+  const observed: Array<{ path: string; headers: import('node:http').IncomingHttpHeaders; body: string }> = [];
+  const destination = await listen((request, response) => {
+    let body = ''; request.setEncoding('utf8'); request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => { observed.push({ path: request.url ?? '', headers: request.headers, body }); response.writeHead(200); response.end('{}'); });
+  });
+  t.after(() => close(destination.server));
+  for (const status of REDIRECT_STATUSES) for (const crossOrigin of [false, true]) {
+    const { root, pilotRoot, dataRoot } = await workspace();
+    const evidencePath = path.join(pilotRoot, 'evidence.json');
+    await writeFile(evidencePath, JSON.stringify(evidence()), { mode: 0o600, flag: 'wx' });
+    let primaryOrigin = '';
+    let activationRequests = 0;
+    const primary = await listen((request, response) => {
+      if (request.url === '/api/local-identity/pair') {
+        const location = crossOrigin ? `${destination.origin}/pair-leak-${status}` : `${primaryOrigin}/pair-leak-${status}`;
+        response.writeHead(status, { Location: location }); response.end(); return;
+      }
+      if (request.url === '/api/native-channel/pilot-activation') activationRequests += 1;
+      response.writeHead(500); response.end('{}');
+    });
+    primaryOrigin = primary.origin;
+    const fetchImpl: typeof fetch = (input, init) => {
+      const url = new URL(String(input)); assert.equal(url.origin, BASE_URL);
+      return fetch(`${primaryOrigin}${url.pathname}${url.search}`, init);
+    };
+    try {
+      await assert.rejects(() => activateSyntheticPilot({
+        baseUrl: BASE_URL, evidencePath, ticketPath: path.join(pilotRoot, 'ticket', `pair-${status}-${crossOrigin}.json`),
+        expectedHostVersion: '21.6.0.57', expectedUxpVersion: '8.0.0', confirmation: 'I_AUTHORIZE_ONE_READ_ONLY_REPORT',
+        pairingSecret: SECRET, workspaceRoot: root, dataRoot, fetchImpl,
+      }), (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal(error.message.includes(SECRET), false);
+        assert.equal(error.message.includes(TOKEN), false);
+        assert.match(error.message, /pairing was refused|fetch failed/i);
+        return true;
+      });
+      assert.equal(activationRequests, 0, `activation must stop after pairing ${status} redirect`);
+      assert.deepEqual(observed, [], `pairing ${status} crossOrigin=${crossOrigin}: redirect destination must receive no request`);
+    } finally { await close(primary.server); await rm(root, { recursive: true, force: true }); }
+  }
+});
+
+test('real activation client preserves authorized pairing and activation requests and writes the scoped ticket', async (t) => {
+  const requests: Array<{ path: string; headers: import('node:http').IncomingHttpHeaders; body: string }> = [];
+  const target = {
+    projectId: 'proj-synthetic-01', fileId: 'file-synthetic-01', sourceArtifactId: 'art_source_01', sourceSha256: 'a'.repeat(64),
+    derivativeArtifactId: 'art_00000000-0000-4000-8000-000000000001', derivativeSha256: 'a'.repeat(64), jobId: 'job-synthetic-01',
+    issuePlanId: 'plan-synthetic-01', issuePlanVersion: 1, issuePlanDigest: 'b'.repeat(64), materializationId: 'mat-synthetic-01', expectedPath: '/tmp/folioweave/one.idml',
+  };
+  const pluginSha256 = createHash('sha256').update(readFileSync(path.join(process.cwd(), 'tools/native-inspector/channel-candidate/main.js'))).digest('hex');
+  const ticket: Record<string, any> = {
+    protocolVersion: 'folio-native-host-channel-v1', sessionId: '0123456789abcdef0123456789abcdef', requestId: '11111111-1111-4111-8111-111111111111',
+    nonce: '2'.repeat(64), credential: 'A'.repeat(43), issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 45_000).toISOString(),
+    targetScopeDigest: targetScopeDigest(target), expectedHostVersion: '21.6.0.57', expectedUxpVersion: '8.0.0', pluginSha256,
+    capabilities: HOST_CHANNEL_CAPABILITIES, target, activationScopeDigest: '',
+  };
+  ticket.activationScopeDigest = activationScopeDigest(ticket);
+  const server = await listen((request, response) => {
+    let body = ''; request.setEncoding('utf8'); request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => {
+      requests.push({ path: request.url ?? '', headers: request.headers, body });
+      const result = request.url === '/api/local-identity/pair'
+        ? json({ paired: true }, 200, { 'set-cookie': 'folio_local_session=synthetic-session; HttpOnly; SameSite=Strict' })
+        : json({ ticket, expiresAt: ticket.expiresAt }, 201);
+      response.writeHead(result.status, result.headers); response.end(result.body);
+    });
+  });
+  t.after(() => close(server.server));
+  const { root, pilotRoot, dataRoot } = await workspace();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const evidencePath = path.join(pilotRoot, 'evidence.json');
+  const ticketPath = path.join(pilotRoot, 'successful-activation', 'ticket.json');
+  await writeFile(evidencePath, JSON.stringify(evidence()), { mode: 0o600, flag: 'wx' });
+  const fetchImpl: typeof fetch = (input, init) => {
+    const url = new URL(String(input)); assert.equal(url.origin, BASE_URL);
+    return fetch(`${server.origin}${url.pathname}${url.search}`, init);
+  };
+  const result = await activateSyntheticPilot({
+    baseUrl: BASE_URL, evidencePath, ticketPath, expectedHostVersion: '21.6.0.57', expectedUxpVersion: '8.0.0',
+    confirmation: 'I_AUTHORIZE_ONE_READ_ONLY_REPORT', pairingSecret: SECRET, workspaceRoot: root, dataRoot, fetchImpl,
+  });
+  assert.deepEqual(requests.map((request) => request.path), ['/api/local-identity/pair', '/api/native-channel/pilot-activation']);
+  for (const request of requests) {
+    assert.equal(request.headers.origin, BASE_URL);
+    assert.equal(request.headers['x-folioweave-local-token'], TOKEN);
+  }
+  assert.deepEqual(JSON.parse(requests[0]!.body), { pairingSecret: SECRET });
+  assert.equal(requests[0]!.headers.cookie, undefined);
+  assert.equal(requests[1]!.headers.cookie, 'folio_local_session=synthetic-session');
+  assert.equal(requests[1]!.body.includes(SECRET), false);
+  assert.deepEqual(JSON.parse(requests[1]!.body), {
+    jobId: 'job-synthetic-01', expectedHostVersion: '21.6.0.57', expectedUxpVersion: '8.0.0', confirmReadOnly: true,
+  });
+  assert.equal(result.jobId, 'job-synthetic-01');
+  assert.equal(result.ticketPath, ticketPath);
+  assert.deepEqual(JSON.parse(await (await import('node:fs/promises')).readFile(ticketPath, 'utf8')), ticket);
 });
 
 test('direct node:http coordinator remains non-following and restricted to numeric loopback', async (t) => {
