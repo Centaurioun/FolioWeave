@@ -33,7 +33,7 @@ import {
   OVERFLOW_SAFE_V1_PROFILE_CONTENT,
   OVERFLOW_SAFE_V1_PROFILE_REF,
 } from '../src/server/overflow-composition-profile.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 const EMPHASIS_MAPPINGS: IssueCompositionEmphasisStyleMappings = {
   bold: 'CharacterStyle/Konusmaci_Kalin',
@@ -137,7 +137,11 @@ async function setupServerFixture(
 ) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-run-fidelity-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const dataRoot = path.join(root, 'runtime');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  t.after(async () => {
+    await releaseLeasedTestProjectRepository(repository);
+  });
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Run Fidelity Synthetic', publicationTitle: 'FolioWeave' });
   const idml = await repository.ingestBuffer(project.projectId, 'layout.idml', input.idmlBytes, false);
@@ -182,7 +186,7 @@ async function setupServerFixture(
     jobStore,
     approvalStore,
     claimJournal,
-    dataRoot: path.join(root, 'runtime'),
+    dataRoot,
     executionAuthorityRoot,
     pairingSecret: 'synthetic-run-fidelity-pairing-secret',
     approvalHmacKey: 'synthetic-run-fidelity-hmac-key-32-bytes',
