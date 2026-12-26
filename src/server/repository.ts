@@ -89,6 +89,7 @@ export class ProjectRepository {
   private designProfiles = new Map<string, DesignProfile>();
   private issueCompositions = new Map<string, IssueCompositionRecord>();
   private designDnaStates = new Map<string, PersistedProjectDesignDnaState>();
+  private derivedArchetypeCache = new Map<string, { sha256: string; archetypes: LayoutArchetype[] }>();
   private committedWorkspace: PersistedWorkspace | null = null;
   private committedFileBuffers = new Map<string, Buffer>();
   private persistenceUncertain = false;
@@ -130,6 +131,7 @@ export class ProjectRepository {
 
   private async initializeWorkspace(): Promise<void> {
     if (this.initialized) return;
+    this.derivedArchetypeCache.clear();
     mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
     const rootStat = lstatSync(this.dataRoot);
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
@@ -333,6 +335,75 @@ export class ProjectRepository {
     return Array.from(this.projects.values());
   }
 
+  hasProject(projectId: string): boolean {
+    return this.projects.has(projectId);
+  }
+
+  getProject(projectId: string): ProjectRecord | undefined {
+    return this.projects.get(projectId);
+  }
+
+  private getDerivedArchetypesForReport(report: IdmlInspectionReport): LayoutArchetype[] {
+    const cached = this.derivedArchetypeCache.get(report.fileId);
+    if (cached && cached.sha256 === report.sha256) {
+      return cached.archetypes;
+    }
+    const archetypes = deriveArchetypesFromIdml(report);
+    this.derivedArchetypeCache.set(report.fileId, { sha256: report.sha256, archetypes });
+    return archetypes;
+  }
+
+  getProjectArchetypes(projectId: string): LayoutArchetype[] {
+    const designProfile = this.designProfiles.get(projectId);
+    if (!designProfile) return [];
+    if (this.designDnaStates.has(projectId)) {
+      return designProfile.archetypes;
+    }
+    const derived: LayoutArchetype[] = [];
+    for (const file of this.files.values()) {
+      if (file.projectId !== projectId) continue;
+      const report = this.idmlReports.get(file.fileId);
+      if (report) {
+        derived.push(...this.getDerivedArchetypesForReport(report));
+      }
+    }
+    return [...designProfile.archetypes, ...derived];
+  }
+
+  getProjectOverview(projectId: string): {
+    project: ProjectRecord;
+    files: UploadedFileRecord[];
+    issuePlans: VersionedIssuePlan[];
+    counts: { idmlReports: number; articles: number; compositions: number };
+  } | null {
+    const project = this.projects.get(projectId);
+    if (!project) return null;
+    const files: UploadedFileRecord[] = [];
+    const fileIds = new Set<string>();
+    let idmlReports = 0;
+    for (const file of this.files.values()) {
+      if (file.projectId !== projectId) continue;
+      files.push(file);
+      fileIds.add(file.fileId);
+      if (this.idmlReports.has(file.fileId)) idmlReports++;
+    }
+    let articles = 0;
+    for (const article of this.articles.values()) {
+      if (fileIds.has(article.sourceFileId)) articles++;
+    }
+    const issuePlans = Array.from(this.issuePlans.values()).filter((p) => p.projectId === projectId);
+    let compositions = 0;
+    for (const record of this.issueCompositions.values()) {
+      if (record.projectId === projectId) compositions++;
+    }
+    return {
+      project,
+      files,
+      issuePlans,
+      counts: { idmlReports, articles, compositions },
+    };
+  }
+
   /** Read only the metadata needed by scoped query clients from an initialized owner. */
   getProjectMetadataSummary(projectId: string) {
     if (!this.initialized) return null;
@@ -440,7 +511,9 @@ export class ProjectRepository {
           ...designProfile,
           archetypes: [
             ...designProfile.archetypes,
-            ...Object.values(idmlReports).flatMap((report) => deriveArchetypesFromIdml(report)),
+            ...Object.values(idmlReports).flatMap((report) =>
+              this.getDerivedArchetypesForReport(report)
+            ),
           ],
         };
 
@@ -1089,6 +1162,7 @@ export class ProjectRepository {
     this.designProfiles = new Map(state.designProfiles);
     this.issueCompositions = new Map(state.issueCompositions ?? []);
     this.designDnaStates = new Map(state.designDnaStates ?? []);
+    this.derivedArchetypeCache.clear();
   }
 }
 
