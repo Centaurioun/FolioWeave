@@ -505,7 +505,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     });
   };
 
-  const handleCompose = async (request: IssueCompositionRequest) => {
+  const handleCompose = useCallback(async (request: IssueCompositionRequest) => {
     if (!resolvedIdmlFileId || !onComposeIssue || !plan || request.projectId !== projectId || request.planId !== plan.planId || request.planVersion !== plan.version || request.idmlSourceFileId !== resolvedIdmlFileId) {
       setComposerStatus('refused');
       setComposerMessage('Proje, IDML kaynağı veya sayı planı teklif onayından sonra değişti.');
@@ -527,7 +527,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
       setComposerStatus('error');
       setComposerMessage((error as Error).message);
     }
-  };
+  }, [onComposeIssue, plan, projectId, resolvedIdmlFileId]);
 
   const completedCompositions = [...issueCompositions]
     .filter(isCompletedIssueCompositionRecord)
