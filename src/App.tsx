@@ -89,6 +89,10 @@ export default function App() {
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,
+    handleExtractDesignDna,
+    handleReviewDesignDnaRule,
+    handleReviewDesignDnaArchetype,
+    handleRecordDesignDnaOverride,
   } = useFolioWeaveWorkbench();
 
   return (
@@ -558,7 +562,17 @@ export default function App() {
 
           {/* VIEW 03: TASARIM DNA'SI */}
           {activeNav === 'tasarim-dnasi' && snapshot && (
-            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><DesignDnaView designProfile={snapshot.designProfile} articles={snapshot.articles} /></Suspense>
+            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><DesignDnaView
+              designProfile={snapshot.designProfile}
+              designDna={snapshot.designDna}
+              articles={snapshot.articles}
+              idmlCount={Object.keys(snapshot.idmlReports).length}
+              isBusy={isBusy}
+              onExtractDesignDna={handleExtractDesignDna}
+              onReviewRule={handleReviewDesignDnaRule}
+              onReviewArchetype={handleReviewDesignDnaArchetype}
+              onRecordOverride={handleRecordDesignDnaOverride}
+            /></Suspense>
           )}
 
           {/* VIEW 04: İÇERİK KÜTÜPHANESİ (DOCX) */}
