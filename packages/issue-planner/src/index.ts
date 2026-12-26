@@ -15,31 +15,71 @@ export const UNASSIGNED_ARCHETYPE_ID = 'unassigned-archetype' as const;
 /** Build source-linked spread candidates without claiming a native or visual measurement. */
 export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutArchetype[] {
   if (report.status !== 'parsed' && report.status !== 'partially-parsed') return [];
+
+  const visibleTextFramesBySpread = new Map<string, IdmlInspectionReport['textFrames']>();
+  for (const frame of report.textFrames) {
+    if (!frame.isVisible) continue;
+    let frames = visibleTextFramesBySpread.get(frame.spreadId);
+    if (!frames) {
+      frames = [];
+      visibleTextFramesBySpread.set(frame.spreadId, frames);
+    }
+    frames.push(frame);
+  }
+
+  const visibleImageFramesBySpread = new Map<string, IdmlInspectionReport['imageFrames']>();
+  for (const frame of report.imageFrames) {
+    if (!frame.isVisible) continue;
+    let frames = visibleImageFramesBySpread.get(frame.spreadId);
+    if (!frames) {
+      frames = [];
+      visibleImageFramesBySpread.set(frame.spreadId, frames);
+    }
+    frames.push(frame);
+  }
+
+  const activeStoriesById = new Map<string, IdmlInspectionReport['stories']>();
+  for (const story of report.stories) {
+    if (!story.isActive) continue;
+    let list = activeStoriesById.get(story.storyId);
+    if (!list) {
+      list = [];
+      activeStoriesById.set(story.storyId, list);
+    }
+    list.push(story);
+  }
+
   return report.spreads
     .filter((spread) => spread.spreadType === 'document-spread')
     .map((spread, pageIndex) => {
-      const textFrames = report.textFrames.filter((frame) => frame.spreadId === spread.spreadId && frame.isVisible);
-      const imageFrames = report.imageFrames.filter((frame) => frame.spreadId === spread.spreadId && frame.isVisible);
-      const storyIds = new Set(textFrames.map((frame) => frame.parentStoryId).filter((id): id is string => Boolean(id)));
-      const stories = report.stories.filter((story) => storyIds.has(story.storyId) && story.isActive);
+      const textFrames = visibleTextFramesBySpread.get(spread.spreadId) ?? [];
+      const imageFrames = visibleImageFramesBySpread.get(spread.spreadId) ?? [];
+      const storyIds = new Set<string>();
+      for (const frame of textFrames) {
+        if (frame.parentStoryId) storyIds.add(frame.parentStoryId);
+      }
       const expectedSlots = new Set<string>();
-      for (const story of stories) {
-        for (const styleName of story.appliedParagraphStyles) {
-          const { ascii, turkish } = normalizeSlotForms(styleName);
-          const matches = (asciiPattern: RegExp, turkishPattern?: RegExp): boolean =>
-            asciiPattern.test(ascii) || (turkishPattern ? turkishPattern.test(turkish) : false);
-          if (matches(/caption|cutline|altyazi|resimalti|fotografalti/, /altyazı|resimaltı|fotoğrafaltı/u)) {
-            expectedSlots.add('caption');
-          } else if (matches(/subtitle|dek|spot|altbaslik/, /altbaşlık/u)) {
-            expectedSlots.add('subtitle');
-          } else if (matches(/heading|arabaslik/, /arabaşlık/u)) {
-            expectedSlots.add('heading');
-          } else if (matches(/headline|title|baslik/, /başlık/u)) {
-            expectedSlots.add('headline');
-          } else if (matches(/byline|author|yazar|imza/)) {
-            expectedSlots.add('byline');
-          } else if (matches(/quote|alinti/, /alıntı/u)) {
-            expectedSlots.add('pullQuote');
+      for (const storyId of storyIds) {
+        const stories = activeStoriesById.get(storyId);
+        if (!stories) continue;
+        for (const story of stories) {
+          for (const styleName of story.appliedParagraphStyles) {
+            const { ascii, turkish } = normalizeSlotForms(styleName);
+            const matches = (asciiPattern: RegExp, turkishPattern?: RegExp): boolean =>
+              asciiPattern.test(ascii) || (turkishPattern ? turkishPattern.test(turkish) : false);
+            if (matches(/caption|cutline|altyazi|resimalti|fotografalti/, /altyazı|resimaltı|fotoğrafaltı/u)) {
+              expectedSlots.add('caption');
+            } else if (matches(/subtitle|dek|spot|altbaslik/, /altbaşlık/u)) {
+              expectedSlots.add('subtitle');
+            } else if (matches(/heading|arabaslik/, /arabaşlık/u)) {
+              expectedSlots.add('heading');
+            } else if (matches(/headline|title|baslik/, /başlık/u)) {
+              expectedSlots.add('headline');
+            } else if (matches(/byline|author|yazar|imza/)) {
+              expectedSlots.add('byline');
+            } else if (matches(/quote|alinti/, /alıntı/u)) {
+              expectedSlots.add('pullQuote');
+            }
           }
         }
       }
