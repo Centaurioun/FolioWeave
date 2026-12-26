@@ -29,7 +29,7 @@ import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { provisionExecutionAuthority } from '../tools/native-inspector/provision-execution-authority.ts';
 
 const PAIRING_SECRET = 'canonicalization-test-pairing-secret-0123456789abcdef';
@@ -108,7 +108,8 @@ async function createApprovalHarness(t: test.TestContext) {
   mkdirSync(authorityRoot, { mode: 0o700 });
   provisionExecutionAuthority(['--data-root', authorityRoot, '--confirm-initialize-execution-authority']);
 
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  t.after(() => releaseLeasedTestProjectRepository(repository));
   await repository.ensureInitialized();
   const project = repository.listProjects()[0]!;
   const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;

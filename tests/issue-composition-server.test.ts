@@ -16,6 +16,7 @@ import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/compose
 import { buildDocxContentLedger, projectDocxLedgerParagraphs } from '../packages/docx-core/src/index.ts';
 import { OVERFLOW_SAFE_V1_PROFILE_CONTENT, OVERFLOW_SAFE_V1_PROFILE_REF } from '../src/server/overflow-composition-profile.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ApprovalClaimJournal, sha256Utf8NfcJson } from '../src/server/approval-claim-journal.ts';
@@ -146,11 +147,11 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-three-article-composition-api-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
   const executionAuthorityRoot = await initializeAuthority(root);
-  const projectRoot = path.join(root, 'projects');
+  const dataRoot = path.join(root, 'runtime');
+  const projectRoot = path.join(dataRoot, 'projects-v1');
   const artifactRoot = path.join(root, 'artifacts');
   const jobRoot = path.join(root, 'jobs');
-  const dataRoot = path.join(root, 'runtime');
-  const repository = new ProjectRepository(projectRoot);
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic Composer', publicationTitle: 'Synthetic Review' });
   const sourceIdml = await buildSyntheticIdmlBuffer('three-active-stories');
@@ -306,7 +307,8 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   assert.deepEqual(qcJson.structuralValidationReport.verifiedStories, stories.map((item) => item.storyId));
   assert.equal(qcJson.structuralValidationReport.sourceBytesPreserved, true);
 
-  const reopened = new ProjectRepository(projectRoot);
+  await releaseLeasedTestProjectRepository(repository);
+  const reopened = await createLeasedTestProjectRepository(dataRoot);
   await reopened.ensureInitialized();
   const saved = reopened.getIssueComposition(body.composition.compositionId);
   assert.ok(saved && 'lifecycleStatus' in saved && saved.lifecycleStatus === 'completed');
@@ -377,7 +379,8 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
 
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-r24-overflow-route-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const dataRoot = path.join(root, 'runtime');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic R24', publicationTitle: 'Synthetic R24' });
   const layout = await repository.ingestBuffer(project.projectId, 'r24-base.idml', pair.baseIdmlBuffer, false);
@@ -472,7 +475,7 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
     jobStore: jobs,
     approvalStore: approvals,
     claimJournal,
-    executionAuthorityRoot, dataRoot: path.join(root, 'runtime'), pairingSecret: PAIRING_SECRET, approvalHmacKey: APPROVAL_KEY,
+    executionAuthorityRoot, dataRoot, pairingSecret: PAIRING_SECRET, approvalHmacKey: APPROVAL_KEY,
   });
   const target = await listen(app);
   t.after(async () => new Promise<void>((resolve, reject) => target.server.close((error) => error ? reject(error) : resolve())));

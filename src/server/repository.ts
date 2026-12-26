@@ -54,6 +54,7 @@ import {
   type PersistedProjectDesignDnaState,
   type ProjectDesignDnaSummary,
 } from './design-dna-state.ts';
+import { assertProjectRepositoryStoreRoot, assertProjectRepositoryWritable, isProjectRepositoryBound, withProjectWriterOperation } from './writer-authority.ts';
 
 export interface ProjectWorkspaceSnapshot {
   project: ProjectRecord;
@@ -246,7 +247,11 @@ export class ProjectRepository {
     return this.accessModeValue === 'read-only';
   }
 
+  /** Internal authority binding target; this path does not itself grant write access. */
+  writerAuthorityDataRoot(): string { return this.dataRoot; }
+
   configureDataRoot(root: string): void {
+    assertProjectRepositoryStoreRoot(this, root);
     if (this.initialized) {
       if (path.resolve(root) !== this.dataRoot) throw new Error('Project data root cannot change after repository initialization');
       return;
@@ -256,10 +261,21 @@ export class ProjectRepository {
   }
 
   async ensureInitialized(): Promise<void> {
+    if (this.isReadOnly) return this.ensureInitializedInternal();
+    return withProjectWriterOperation(this, () => this.ensureInitializedInternal());
+  }
+
+  private async ensureInitializedInternal(): Promise<void> {
     if (this.initialized) return;
     if (this.initializationPromise) return this.initializationPromise;
+    // An unbound instance may read an existing workspace without repairs or writes.
+    // Creating a workspace or seeding its initial data requires the server lease.
+    const unbound = !this.isReadOnly && !isProjectRepositoryBound(this);
+    if (unbound && !existsSync(path.join(this.dataRoot, 'workspace-v1.json'))) {
+      throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+    }
     this.initializing = true;
-    this.initializationPromise = this.initializeWorkspace(this.isReadOnly).finally(() => {
+    this.initializationPromise = this.initializeWorkspace(this.isReadOnly || unbound).finally(() => {
       this.initializing = false;
     });
     return this.initializationPromise;
@@ -392,6 +408,7 @@ export class ProjectRepository {
       this.requireExistingPrivateDirectory(this.dataRoot, 'project persistence root');
       this.requireExistingPrivateDirectory(blobsDir, 'project source storage directory');
     } else {
+      this.assertWritable();
       mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
       const rootStat = lstatSync(this.dataRoot);
       if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
@@ -576,6 +593,7 @@ export class ProjectRepository {
     if (this.isReadOnly) {
       throw new Error('REPOSITORY_READ_ONLY: Bu depo salt okunur kipte açıldı; yazma işlemleri engellendi.');
     }
+    assertProjectRepositoryWritable(this);
   }
 
   listProjects(): ProjectRecord[] {
@@ -831,9 +849,13 @@ export class ProjectRepository {
     article?: StructuredArticle;
     designDnaExtraction?: AutoDesignDnaExtractionStatus;
   }> {
-    this.assertWritable();
-    if (!this.initialized) await this.ensureInitialized();
-    return this.ingestBufferInternal(projectId, originalName, buffer, isSampleData);
+    const ingest = async () => {
+      this.assertWritable();
+      if (!this.initialized) await this.ensureInitialized();
+      return this.ingestBufferInternal(projectId, originalName, buffer, isSampleData);
+    };
+    if (this.isReadOnly) return ingest();
+    return withProjectWriterOperation(this, ingest);
   }
 
   private async ingestBufferInternal(
@@ -1658,6 +1680,7 @@ export class ProjectRepository {
   }
 
   private persistAcceptedBlob(fileId: string, buffer: Buffer): { blobPath: string; byteLength: number } {
+    this.assertWritable();
     this.assertWorkspaceQuota(buffer.byteLength);
     const immutableBytes = Buffer.from(buffer);
     const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
@@ -1687,6 +1710,7 @@ export class ProjectRepository {
   }
 
   private cleanupOrRetainUnreferencedBlob(blobPath: string, fallbackBytes: number): void {
+    this.assertWritable();
     try {
       this.fault?.('blob-cleanup');
       unlinkSync(blobPath);

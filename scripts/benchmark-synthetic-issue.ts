@@ -1,8 +1,10 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
-import path from 'node:path';
+import path, { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import JSZip from 'jszip';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
@@ -32,15 +34,17 @@ import { SCHEMA_VERSION, type UploadedFileRecord } from '../packages/contracts/s
 import type { StructuredArticle } from '../packages/contracts/src/docx.ts';
 import type { VersionedIssuePlan } from '../packages/contracts/src/issue-plan.ts';
 
-interface SummaryStats {
+export interface SummaryStats {
+  sampleCount: number;
   minMs: number;
   medianMs: number;
   p95Ms: number;
   maxMs: number;
+  p95DistinctFromMax: boolean;
   samplesMs: number[];
 }
 
-interface IssueBenchmarkResult {
+export interface IssueBenchmarkResult {
   pageCount: number;
   spreadCount: number;
   activeStoryCount: number;
@@ -53,6 +57,7 @@ interface IssueBenchmarkResult {
     composeMs: number;
     ingestPlusComposeMs: number;
     designDnaMs: number;
+    storyFlowGraphMs: number;
     rssBytes: number;
     heapUsedBytes: number;
   };
@@ -61,12 +66,184 @@ interface IssueBenchmarkResult {
     compose: SummaryStats;
     ingestPlusCompose: SummaryStats;
     designDna: SummaryStats;
+    storyFlowGraph: SummaryStats;
     peakRssBytes: number;
     peakHeapUsedBytes: number;
   };
   targetP95Ms: number;
   meetsIngestPlusComposeTarget: boolean;
 }
+
+export interface StoryFlowGraphWorkloadSpec {
+  readonly activeStoryCount: number;
+  readonly spreadCount: number;
+  readonly pageCount: number;
+}
+
+export interface StoryFlowLayoutWorkloadSpec {
+  readonly layoutStoryCount: 1;
+  readonly wordCount: number;
+  readonly availablePageCount: number;
+  readonly obstaclesPerPage: number;
+}
+
+export interface StoryFlowSyntheticCorpusSpec {
+  readonly corpusId: string;
+  readonly description: string;
+  readonly graphWorkload: StoryFlowGraphWorkloadSpec;
+  readonly layoutWorkload: StoryFlowLayoutWorkloadSpec;
+  readonly isProvisionalGateCorpus: boolean;
+}
+
+export interface StoryFlowStageMetrics {
+  readonly coldMs: number;
+  readonly warmupRuns: number;
+  readonly measuredRuns: number;
+  readonly warm: SummaryStats;
+  readonly coldRssBytes: number;
+  readonly coldHeapUsedBytes: number;
+  readonly peakRssBytes: number;
+  readonly peakHeapUsedBytes: number;
+  readonly medianRetainedHeapDeltaBytes: number;
+  readonly peakRetainedHeapDeltaBytes: number;
+}
+
+export interface StoryFlowPaginationCorpusResult {
+  readonly corpus: StoryFlowSyntheticCorpusSpec;
+  readonly warmupRuns: number;
+  readonly measuredRuns: number;
+  readonly fixtureBuildMs: number;
+  readonly idmlBytes: number;
+  readonly blockCount: number;
+  readonly actualWordCount: number;
+  readonly totalObstacles: number;
+  readonly analyzeStoryFlows: StoryFlowStageMetrics & {
+    readonly analyzedStoryCount: number;
+  };
+  readonly solveOverflowLayout: StoryFlowStageMetrics & {
+    readonly status: 'fit' | 'overflow-refused';
+    readonly fidelityExactMatch: boolean;
+    readonly measuredFidelityExactMatchCount: number;
+    readonly totalPagesUsed: number;
+    readonly totalFramesUsed: number;
+    readonly generatedFramesCount: number;
+    readonly generatedPagesCount: number;
+  };
+}
+
+export interface StoryFlowTrialResult {
+  readonly trialIndex: number;
+  readonly pid: number;
+  readonly warmupRuns: number;
+  readonly measuredRuns: number;
+  readonly corpora: readonly StoryFlowPaginationCorpusResult[];
+}
+
+export interface StoryFlowMethodologyMetadata {
+  readonly warmupRunsPerTrial: number;
+  readonly measuredRunsPerTrial: number;
+  readonly freshProcessTrials: number;
+  readonly totalMeasuredSamplesPerCorpus: number;
+  readonly processIsolation: 'fresh-child-process-per-trial';
+  readonly p95Method: string;
+  readonly memoryMetricNote: string;
+  readonly workloadSeparationNote: string;
+  readonly scopeBoundary: string;
+}
+
+export interface Option1PromotionBreach {
+  readonly corpusId: string;
+  readonly stage: 'analyzeStoryFlows' | 'solveOverflowLayout';
+  readonly workloadDimension: string;
+  readonly metric:
+    | 'solveOverflowLayoutWarmP95Ms'
+    | 'analyzeStoryFlowsWarmP95Ms'
+    | 'retainedHeapDeltaBytes';
+  readonly observed: number;
+  readonly threshold: number;
+  readonly unit: 'ms' | 'bytes';
+}
+
+export interface Option1PromotionGateResult {
+  readonly gateClassification: 'provisional-synthetic-telemetry';
+  readonly comparesOption1AgainstBaseline: false;
+  readonly provisionalRationale: string;
+  readonly option1Id: typeof OPTION_1_PROMOTION_ID;
+  readonly baselineSha: typeof BASELINE_SHA;
+  readonly thresholds: typeof STORY_FLOW_REVISIT_THRESHOLDS;
+  readonly evaluatedCorpusIds: readonly string[];
+  readonly shouldPromoteOption1: boolean;
+  readonly breaches: readonly Option1PromotionBreach[];
+}
+
+export const BASELINE_SHA = 'c6e644f' as const;
+export const OPTION_1_PROMOTION_ID = 'option_1_cached_segmenter_and_indexed_scans' as const;
+
+export const STORY_FLOW_BENCHMARK_DEFAULTS = Object.freeze({
+  warmupRunsPerTrial: 3,
+  measuredRunsPerTrial: 20,
+  freshProcessTrials: 3,
+});
+
+export const STORY_FLOW_REVISIT_THRESHOLDS = Object.freeze({
+  solveOverflowLayoutWarmP95Ms: 500,
+  analyzeStoryFlowsWarmP95Ms: 100,
+  retainedHeapDeltaBytes: 128 * 1024 * 1024, // 128 MiB provisional post-call retained heap delta guardrail
+});
+
+export const STORY_FLOW_SYNTHETIC_CORPORA: readonly StoryFlowSyntheticCorpusSpec[] = Object.freeze([
+  Object.freeze({
+    corpusId: 'graph-20s__layout-1x1000w-10obs',
+    description:
+      'Scaling reference: 20 active IDML graph stories across 10 spreads (analyzeStoryFlows) paired separately with 1 single 1,000-word Turkish layout story across 20 pages with 10 obstacles/page (solveOverflowLayout).',
+    graphWorkload: Object.freeze({
+      activeStoryCount: 20,
+      spreadCount: 10,
+      pageCount: 20,
+    }),
+    layoutWorkload: Object.freeze({
+      layoutStoryCount: 1 as const,
+      wordCount: 1000,
+      availablePageCount: 20,
+      obstaclesPerPage: 10,
+    }),
+    isProvisionalGateCorpus: false,
+  }),
+  Object.freeze({
+    corpusId: 'graph-50s__layout-1x2500w-25obs',
+    description:
+      'Provisional gate tier (medium): 50 active IDML graph stories across 25 spreads (analyzeStoryFlows) paired separately with 1 single 2,500-word Turkish layout story across 50 pages with 25 obstacles/page (solveOverflowLayout).',
+    graphWorkload: Object.freeze({
+      activeStoryCount: 50,
+      spreadCount: 25,
+      pageCount: 50,
+    }),
+    layoutWorkload: Object.freeze({
+      layoutStoryCount: 1 as const,
+      wordCount: 2500,
+      availablePageCount: 50,
+      obstaclesPerPage: 25,
+    }),
+    isProvisionalGateCorpus: true,
+  }),
+  Object.freeze({
+    corpusId: 'graph-100s__layout-1x5000w-40obs',
+    description:
+      'Provisional gate tier (large): 100 active IDML graph stories across 50 spreads (analyzeStoryFlows) paired separately with 1 single 5,000-word Turkish layout story across 100 pages with 40 obstacles/page (solveOverflowLayout).',
+    graphWorkload: Object.freeze({
+      activeStoryCount: 100,
+      spreadCount: 50,
+      pageCount: 100,
+    }),
+    layoutWorkload: Object.freeze({
+      layoutStoryCount: 1 as const,
+      wordCount: 5000,
+      availablePageCount: 100,
+      obstaclesPerPage: 40,
+    }),
+    isProvisionalGateCorpus: true,
+  }),
+]);
 
 interface MultiArticleTierMetrics {
   composeStoriesMs: number;
@@ -103,7 +280,6 @@ interface MultiArticleBenchmarkResult {
     peakHeapUsedBytes: number;
   };
 }
-
 const TARGET_INGEST_PLUS_COMPOSE_P95_MS = 5000;
 const WARM_RUNS = 5;
 const MULTI_ARTICLE_STORY_COUNTS = [20, 50, 100] as const;
@@ -116,7 +292,10 @@ function round2(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
-function summarize(samples: number[]): SummaryStats {
+export function summarize(samples: number[]): SummaryStats {
+  if (samples.length === 0) {
+    throw new Error('summarize requires at least one sample');
+  }
   const sorted = [...samples].sort((a, b) => a - b);
   const n = sorted.length;
   const median =
@@ -125,12 +304,23 @@ function summarize(samples: number[]): SummaryStats {
       : (sorted[n / 2 - 1]! + sorted[n / 2]!) / 2;
   const p95Index = Math.min(n - 1, Math.max(0, Math.ceil(0.95 * n) - 1));
   return {
+    sampleCount: n,
     minMs: round2(sorted[0]!),
     medianMs: round2(median),
     p95Ms: round2(sorted[p95Index]!),
     maxMs: round2(sorted[n - 1]!),
+    p95DistinctFromMax: p95Index < n - 1,
     samplesMs: samples.map(round2),
   };
+}
+
+function medianInteger(values: readonly number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const n = sorted.length;
+  return n % 2 === 1
+    ? Math.round(sorted[Math.floor(n / 2)]!)
+    : Math.round((sorted[n / 2 - 1]! + sorted[n / 2]!) / 2);
 }
 
 /**
@@ -138,7 +328,7 @@ function summarize(samples: number[]): SummaryStats {
  * (`pageCount / 2` facing-page spreads), each spread carrying two active
  * editable stories plus one orphan story (`Self="uc29"`) and one master spread.
  */
-async function buildScaledSyntheticIdml(pageCount: number): Promise<Buffer> {
+export async function buildScaledSyntheticIdml(pageCount: number): Promise<Buffer> {
   if (pageCount % 2 !== 0 || pageCount < 2) {
     throw new Error(`pageCount must be an even integer >= 2, got ${pageCount}`);
   }
@@ -356,6 +546,9 @@ async function runSingleIteration(
   extractPublicationLayoutFeatures(report);
   const tDna = performance.now();
 
+  analyzeStoryFlows(report);
+  const tStoryFlowGraph = performance.now();
+
   const mem = process.memoryUsage();
   const ingestMs = tIngest - t0;
   const composeMs = tCompose - tIngest;
@@ -364,6 +557,7 @@ async function runSingleIteration(
     composeMs,
     ingestPlusComposeMs: ingestMs + composeMs,
     designDnaMs: tDna - tCompose,
+    storyFlowGraphMs: tStoryFlowGraph - tDna,
     rssBytes: mem.rss,
     heapUsedBytes: mem.heapUsed,
   };
@@ -383,6 +577,7 @@ async function benchmarkPageCount(pageCount: number): Promise<IssueBenchmarkResu
   const composeSamples: number[] = [];
   const ingestPlusComposeSamples: number[] = [];
   const dnaSamples: number[] = [];
+  const storyFlowGraphSamples: number[] = [];
   let peakRssBytes = coldRaw.rssBytes;
   let peakHeapUsedBytes = coldRaw.heapUsedBytes;
 
@@ -392,6 +587,7 @@ async function benchmarkPageCount(pageCount: number): Promise<IssueBenchmarkResu
     composeSamples.push(sample.composeMs);
     ingestPlusComposeSamples.push(sample.ingestPlusComposeMs);
     dnaSamples.push(sample.designDnaMs);
+    storyFlowGraphSamples.push(sample.storyFlowGraphMs);
     if (sample.rssBytes > peakRssBytes) peakRssBytes = sample.rssBytes;
     if (sample.heapUsedBytes > peakHeapUsedBytes) peakHeapUsedBytes = sample.heapUsedBytes;
   }
@@ -410,6 +606,7 @@ async function benchmarkPageCount(pageCount: number): Promise<IssueBenchmarkResu
       composeMs: round2(coldRaw.composeMs),
       ingestPlusComposeMs: round2(coldRaw.ingestPlusComposeMs),
       designDnaMs: round2(coldRaw.designDnaMs),
+      storyFlowGraphMs: round2(coldRaw.storyFlowGraphMs),
       rssBytes: coldRaw.rssBytes,
       heapUsedBytes: coldRaw.heapUsedBytes,
     },
@@ -418,6 +615,7 @@ async function benchmarkPageCount(pageCount: number): Promise<IssueBenchmarkResu
       compose: summarize(composeSamples),
       ingestPlusCompose,
       designDna: summarize(dnaSamples),
+      storyFlowGraph: summarize(storyFlowGraphSamples),
       peakRssBytes,
       peakHeapUsedBytes,
     },
@@ -1110,10 +1308,707 @@ async function benchmarkWorkspaceSnapshot(): Promise<WorkspaceSnapshotBenchmarkR
   }
 }
 
+/**
+ * Deterministic Turkish vocabulary containing both precomposed characters
+ * (ğ, ş, ı, İ, ö, ü, ç) and NFD combining marks (I\u0307, g\u0306, s\u0327, c\u0327, o\u0308, u\u0308)
+ * so grapheme-cluster segmentation in `tr-TR` is realistically exercised.
+ */
+const TURKISH_COMBINING_TOKENS: readonly string[] = Object.freeze([
+  'I\u0307stanbul',
+  'C\u0327ag\u0306das\u0327',
+  'tipografi',
+  'o\u0308lc\u0327u\u0308lu\u0308',
+  'mimarlık',
+  'su\u0308tun',
+  'bos\u0327luk',
+  'dengesi',
+  'Ig\u0306dır',
+  'kültür',
+  'yayın',
+  'tasarım',
+  'sayfa',
+  'akıs\u0327ı',
+  'o\u0308yku\u0308',
+  'c\u0327erc\u0327eve',
+  'okunaklılık',
+  'harf',
+  'aralıg\u0306ı',
+  'basım',
+  'editoryal',
+  'du\u0308zenleme',
+  'metin',
+  'satır',
+]);
+
+const TURKISH_PULL_QUOTES: readonly string[] = Object.freeze([
+  '“I\u0307yi bir sayfa akıs\u0327ı, okurun go\u0308zu\u0308nu\u0308 yormadan anlamı tas\u0327ır.”',
+  '“C\u0327ag\u0306das\u0327 dergicilikte o\u0308lc\u0327u\u0308lu\u0308 bos\u0327luk, tipografinin sessiz ritmidir.”',
+  '“Harflerin dengesi, u\u0308retim su\u0308recinde tek bir karakteri bile kaybetmeden korunur.”',
+]);
+
+function countWords(text: string): number {
+  const trimmed = text.trim();
+  return trimmed.length === 0 ? 0 : trimmed.split(/\s+/).length;
+}
+
+/**
+ * Builds a deterministic Turkish editorial manuscript with exact `targetWordCount`
+ * words, combining marks, headings, body paragraphs, and periodic pull quotes.
+ */
+export function buildSyntheticTurkishManuscriptBlocks(
+  targetWordCount: number
+): { blocks: EditorialFlowBlock[]; actualWordCount: number } {
+  if (!Number.isInteger(targetWordCount) || targetWordCount < 20) {
+    throw new Error(`targetWordCount must be an integer >= 20, got ${targetWordCount}`);
+  }
+
+  const blocks: EditorialFlowBlock[] = [];
+  let orderIndex = 0;
+  let wordsRemaining = targetWordCount;
+
+  const pushBlock = (
+    role: EditorialFlowBlock['role'],
+    text: string,
+    styleName: string,
+    headingLevel: number | null = null
+  ) => {
+    const wc = countWords(text);
+    blocks.push({
+      sourceBlockId: `syn-block-${orderIndex + 1}`,
+      orderIndex,
+      role,
+      text,
+      styleName,
+      headingLevel,
+    });
+    orderIndex += 1;
+    wordsRemaining -= wc;
+  };
+
+  pushBlock(
+    'headline',
+    'I\u0307stanbul ve Ig\u0306dır Ekseninde C\u0327ag\u0306das\u0327 Tipografi Dosyası',
+    'Baslik_Ana',
+    1
+  );
+  pushBlock(
+    'byline',
+    'Hazırlayan: C\u0327ag\u0306la S\u0327ahin — O\u0308zel Aras\u0327tırma',
+    'Spot_Giris'
+  );
+
+  let tokenCursor = 0;
+  let paragraphIndex = 0;
+
+  while (wordsRemaining > 0) {
+    if (paragraphIndex > 0 && paragraphIndex % 6 === 0 && wordsRemaining >= 16) {
+      const headingWords = ['Bo\u0308lu\u0308m', `${Math.floor(paragraphIndex / 6)}:`, 'Tipografi', 'Dengesi'];
+      pushBlock('heading', headingWords.join(' '), 'Baslik_Ana', 2);
+    }
+
+    if (paragraphIndex > 0 && paragraphIndex % 4 === 0) {
+      const quote = TURKISH_PULL_QUOTES[Math.floor(paragraphIndex / 4) % TURKISH_PULL_QUOTES.length]!;
+      const quoteWords = countWords(quote);
+      if (wordsRemaining >= quoteWords) {
+        pushBlock('pullQuote', quote, 'Spot_Giris');
+        if (wordsRemaining <= 0) break;
+      }
+    }
+
+    const desiredBodyWords = Math.min(wordsRemaining, 65);
+    const words: string[] = [];
+    for (let i = 0; i < desiredBodyWords; i++) {
+      const raw = TURKISH_COMBINING_TOKENS[tokenCursor % TURKISH_COMBINING_TOKENS.length]!;
+      tokenCursor += 1;
+      const isSentenceEnd = (i + 1) % 13 === 0 || i === desiredBodyWords - 1;
+      words.push(isSentenceEnd ? `${raw}.` : raw);
+    }
+    pushBlock('body', words.join(' '), 'Govde_Metin');
+    paragraphIndex += 1;
+  }
+
+  const actualWordCount = blocks.reduce((acc, b) => acc + countWords(b.text), 0);
+  return { blocks, actualWordCount };
+}
+
+/**
+ * Builds deterministic `reservedRegions` and `occupiedFrames` (`obstaclesPerPage`
+ * total per page) distributed across `pageCount` pages while leaving a clear
+ * lower-right slot on every page so `findNonOverlappingSlotOnPage` performs
+ * full obstacle overlap scanning and succeeds in placing continuation frames.
+ */
+export function buildSyntheticPageObstacles(
+  pageCount: number,
+  obstaclesPerPage: number
+): { reservedRegions: ReservedRegion[]; occupiedFrames: OccupiedFrame[] } {
+  const reservedRegions: ReservedRegion[] = [];
+  const occupiedFrames: OccupiedFrame[] = [];
+
+  for (let pageIndex = 0; pageIndex < pageCount; pageIndex++) {
+    for (let k = 0; k < obstaclesPerPage; k++) {
+      const col = k % 8;
+      const row = Math.floor(k / 8);
+      const left = 40 + col * 34 + (row % 2) * 5;
+      const top = 40 + row * 24 + (col % 3) * 3;
+      const boundsPt = {
+        top,
+        left,
+        bottom: top + 14,
+        right: left + 24,
+      };
+      if (k % 2 === 0) {
+        reservedRegions.push({
+          id: `res_p${pageIndex}_${k}`,
+          pageIndex,
+          boundsPt,
+          reason: 'synthetic-callout-obstacle',
+        });
+      } else {
+        occupiedFrames.push({
+          frameId: `occ_p${pageIndex}_${k}`,
+          pageIndex,
+          boundsPt,
+        });
+      }
+    }
+  }
+
+  return { reservedRegions, occupiedFrames };
+}
+
+export interface BenchmarkStoryFlowCorpusOptions {
+  readonly warmupRuns?: number;
+  readonly measuredRuns?: number;
+}
+
+export async function benchmarkStoryFlowCorpus(
+  corpus: StoryFlowSyntheticCorpusSpec,
+  options: BenchmarkStoryFlowCorpusOptions = {}
+): Promise<StoryFlowPaginationCorpusResult> {
+  const warmupRuns = options.warmupRuns ?? STORY_FLOW_BENCHMARK_DEFAULTS.warmupRunsPerTrial;
+  const measuredRuns = options.measuredRuns ?? STORY_FLOW_BENCHMARK_DEFAULTS.measuredRunsPerTrial;
+  if (!Number.isInteger(warmupRuns) || warmupRuns < 0) {
+    throw new Error(`warmupRuns must be an integer >= 0, got ${warmupRuns}`);
+  }
+  if (!Number.isInteger(measuredRuns) || measuredRuns < 1) {
+    throw new Error(`measuredRuns must be an integer >= 1, got ${measuredRuns}`);
+  }
+
+  const tBuildStart = performance.now();
+  const idmlBuffer = await buildScaledSyntheticIdml(corpus.graphWorkload.pageCount);
+  const report = await inspectIdmlBuffer(idmlBuffer, {
+    fileId: `bench-sf-idml-${corpus.corpusId}`,
+    fileName: `synthetic-${corpus.corpusId}.idml`,
+    isSampleData: true,
+  });
+  const { blocks, actualWordCount } = buildSyntheticTurkishManuscriptBlocks(
+    corpus.layoutWorkload.wordCount
+  );
+  const { reservedRegions, occupiedFrames } = buildSyntheticPageObstacles(
+    corpus.layoutWorkload.availablePageCount,
+    corpus.layoutWorkload.obstaclesPerPage
+  );
+  const fixtureBuildMs = round2(performance.now() - tBuildStart);
+
+  // Measure analyzeStoryFlows: 1 cold run + warmupRuns unmeasured + measuredRuns measured
+  const measureAnalyze = () => {
+    const heapBefore = process.memoryUsage().heapUsed;
+    const t0 = performance.now();
+    const flows = analyzeStoryFlows(report);
+    const elapsedMs = performance.now() - t0;
+    const mem = process.memoryUsage();
+    return {
+      elapsedMs,
+      rssBytes: mem.rss,
+      heapUsedBytes: mem.heapUsed,
+      retainedHeapDeltaBytes: Math.max(0, mem.heapUsed - heapBefore),
+      analyzedStoryCount: flows.length,
+    };
+  };
+
+  const coldAnalyze = measureAnalyze();
+  for (let i = 0; i < warmupRuns; i++) {
+    analyzeStoryFlows(report);
+  }
+
+  const warmAnalyzeSamples: number[] = [];
+  const analyzeRetainedDeltas: number[] = [];
+  let analyzePeakRss = coldAnalyze.rssBytes;
+  let analyzePeakHeap = coldAnalyze.heapUsedBytes;
+  let analyzePeakRetainedDelta = coldAnalyze.retainedHeapDeltaBytes;
+
+  for (let i = 0; i < measuredRuns; i++) {
+    const sample = measureAnalyze();
+    warmAnalyzeSamples.push(sample.elapsedMs);
+    analyzeRetainedDeltas.push(sample.retainedHeapDeltaBytes);
+    if (sample.rssBytes > analyzePeakRss) analyzePeakRss = sample.rssBytes;
+    if (sample.heapUsedBytes > analyzePeakHeap) analyzePeakHeap = sample.heapUsedBytes;
+    if (sample.retainedHeapDeltaBytes > analyzePeakRetainedDelta) {
+      analyzePeakRetainedDelta = sample.retainedHeapDeltaBytes;
+    }
+  }
+
+  // Configure solveOverflowLayout input for 1 single Turkish manuscript story
+  // paginated across availablePageCount pages with obstaclesPerPage obstacles.
+  const pageBoundsPt = { top: 0, left: 0, bottom: 841.89, right: 595.28 };
+  const initialFrames: LayoutFrameGeometry[] = [
+    {
+      frameId: 'tf_p1',
+      pageIndex: 0,
+      pageId: 'u_pg_1',
+      spreadId: 'u_sp_1',
+      widthPt: 220,
+      heightPt: 260,
+      columnCount: 1,
+      columnGutterPt: 12,
+      topPt: 500,
+      leftPt: 330,
+      pageBoundsPt,
+    },
+  ];
+  const policy: OverflowExpansionPolicy = {
+    allowFrameExpansion: true,
+    allowPageExpansion: true,
+    maxContinuationFrames: corpus.layoutWorkload.availablePageCount * 2,
+    maxContinuationPages: corpus.layoutWorkload.availablePageCount,
+    targetPageBudget: corpus.layoutWorkload.availablePageCount + 30,
+    templatePageGeometry: {
+      pageWidthPt: 595.28,
+      pageHeightPt: 841.89,
+      frameWidthPt: 220,
+      frameHeightPt: 260,
+      columnCount: 1,
+      columnGutterPt: 12,
+    },
+    continuationFrameGapPt: 8,
+  };
+
+  const measureSolve = () => {
+    const heapBefore = process.memoryUsage().heapUsed;
+    const t0 = performance.now();
+    const result = solveOverflowLayout({
+      storyId: 'story_p1',
+      blocks,
+      initialFrames,
+      typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+      policy,
+      existingTotalPageCount: corpus.layoutWorkload.availablePageCount,
+      pageBoundsPt,
+      reservedRegions,
+      occupiedFrames,
+      continuationFrameGapPt: 8,
+    });
+    const elapsedMs = performance.now() - t0;
+    const mem = process.memoryUsage();
+    return {
+      elapsedMs,
+      rssBytes: mem.rss,
+      heapUsedBytes: mem.heapUsed,
+      retainedHeapDeltaBytes: Math.max(0, mem.heapUsed - heapBefore),
+      result,
+    };
+  };
+
+  const coldSolve = measureSolve();
+  for (let i = 0; i < warmupRuns; i++) {
+    solveOverflowLayout({
+      storyId: 'story_p1',
+      blocks,
+      initialFrames,
+      typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+      policy,
+      existingTotalPageCount: corpus.layoutWorkload.availablePageCount,
+      pageBoundsPt,
+      reservedRegions,
+      occupiedFrames,
+      continuationFrameGapPt: 8,
+    });
+  }
+
+  const warmSolveSamples: number[] = [];
+  const solveRetainedDeltas: number[] = [];
+  let solvePeakRss = coldSolve.rssBytes;
+  let solvePeakHeap = coldSolve.heapUsedBytes;
+  let solvePeakRetainedDelta = coldSolve.retainedHeapDeltaBytes;
+  let measuredFidelityExactMatchCount = 0;
+
+  for (let i = 0; i < measuredRuns; i++) {
+    const sample = measureSolve();
+    warmSolveSamples.push(sample.elapsedMs);
+    solveRetainedDeltas.push(sample.retainedHeapDeltaBytes);
+    if (sample.result.fidelityCheck.exactMatch) {
+      measuredFidelityExactMatchCount += 1;
+    }
+    if (sample.rssBytes > solvePeakRss) solvePeakRss = sample.rssBytes;
+    if (sample.heapUsedBytes > solvePeakHeap) solvePeakHeap = sample.heapUsedBytes;
+    if (sample.retainedHeapDeltaBytes > solvePeakRetainedDelta) {
+      solvePeakRetainedDelta = sample.retainedHeapDeltaBytes;
+    }
+  }
+
+  return {
+    corpus,
+    warmupRuns,
+    measuredRuns,
+    fixtureBuildMs,
+    idmlBytes: idmlBuffer.byteLength,
+    blockCount: blocks.length,
+    actualWordCount,
+    totalObstacles: reservedRegions.length + occupiedFrames.length,
+    analyzeStoryFlows: {
+      coldMs: round2(coldAnalyze.elapsedMs),
+      warmupRuns,
+      measuredRuns,
+      warm: summarize(warmAnalyzeSamples),
+      coldRssBytes: coldAnalyze.rssBytes,
+      coldHeapUsedBytes: coldAnalyze.heapUsedBytes,
+      peakRssBytes: analyzePeakRss,
+      peakHeapUsedBytes: analyzePeakHeap,
+      medianRetainedHeapDeltaBytes: medianInteger(analyzeRetainedDeltas),
+      peakRetainedHeapDeltaBytes: analyzePeakRetainedDelta,
+      analyzedStoryCount: coldAnalyze.analyzedStoryCount,
+    },
+    solveOverflowLayout: {
+      coldMs: round2(coldSolve.elapsedMs),
+      warmupRuns,
+      measuredRuns,
+      warm: summarize(warmSolveSamples),
+      coldRssBytes: coldSolve.rssBytes,
+      coldHeapUsedBytes: coldSolve.heapUsedBytes,
+      peakRssBytes: solvePeakRss,
+      peakHeapUsedBytes: solvePeakHeap,
+      medianRetainedHeapDeltaBytes: medianInteger(solveRetainedDeltas),
+      peakRetainedHeapDeltaBytes: solvePeakRetainedDelta,
+      status: coldSolve.result.status,
+      fidelityExactMatch:
+        coldSolve.result.fidelityCheck.exactMatch &&
+        measuredFidelityExactMatchCount === measuredRuns,
+      measuredFidelityExactMatchCount,
+      totalPagesUsed: coldSolve.result.totalPagesUsed,
+      totalFramesUsed: coldSolve.result.totalFramesUsed,
+      generatedFramesCount: coldSolve.result.generatedFrames.length,
+      generatedPagesCount: coldSolve.result.generatedPages.length,
+    },
+  };
+}
+
+/**
+ * Pools measured samples across multiple fresh-process trials into a single
+ * cross-trial summary per corpus while preserving exact per-trial counts.
+ */
+export function aggregateStoryFlowTrials(
+  trials: readonly StoryFlowTrialResult[]
+): StoryFlowPaginationCorpusResult[] {
+  if (trials.length === 0) {
+    throw new Error('aggregateStoryFlowTrials requires at least one trial');
+  }
+  const firstTrial = trials[0]!;
+  return firstTrial.corpora.map((templateEntry, corpusIdx) => {
+    const entries = trials.map((trial) => {
+      const entry = trial.corpora[corpusIdx];
+      if (!entry || entry.corpus.corpusId !== templateEntry.corpus.corpusId) {
+        throw new Error(
+          `Mismatched corpus alignment across trials at index ${corpusIdx} (${templateEntry.corpus.corpusId})`
+        );
+      }
+      return entry;
+    });
+
+    const pooledAnalyzeWarm = entries.flatMap((e) => e.analyzeStoryFlows.warm.samplesMs);
+    const pooledSolveWarm = entries.flatMap((e) => e.solveOverflowLayout.warm.samplesMs);
+    const totalWarmupRuns = entries.reduce((sum, e) => sum + e.warmupRuns, 0);
+    const totalMeasuredRuns = entries.reduce((sum, e) => sum + e.measuredRuns, 0);
+    const totalFidelityMatches = entries.reduce(
+      (sum, e) => sum + e.solveOverflowLayout.measuredFidelityExactMatchCount,
+      0
+    );
+
+    return {
+      corpus: templateEntry.corpus,
+      warmupRuns: totalWarmupRuns,
+      measuredRuns: totalMeasuredRuns,
+      fixtureBuildMs: round2(
+        entries.reduce((sum, e) => sum + e.fixtureBuildMs, 0) / entries.length
+      ),
+      idmlBytes: templateEntry.idmlBytes,
+      blockCount: templateEntry.blockCount,
+      actualWordCount: templateEntry.actualWordCount,
+      totalObstacles: templateEntry.totalObstacles,
+      analyzeStoryFlows: {
+        coldMs: round2(
+          entries.reduce((sum, e) => sum + e.analyzeStoryFlows.coldMs, 0) / entries.length
+        ),
+        warmupRuns: totalWarmupRuns,
+        measuredRuns: totalMeasuredRuns,
+        warm: summarize(pooledAnalyzeWarm),
+        coldRssBytes: Math.max(...entries.map((e) => e.analyzeStoryFlows.coldRssBytes)),
+        coldHeapUsedBytes: Math.max(...entries.map((e) => e.analyzeStoryFlows.coldHeapUsedBytes)),
+        peakRssBytes: Math.max(...entries.map((e) => e.analyzeStoryFlows.peakRssBytes)),
+        peakHeapUsedBytes: Math.max(...entries.map((e) => e.analyzeStoryFlows.peakHeapUsedBytes)),
+        medianRetainedHeapDeltaBytes: medianInteger(
+          entries.map((e) => e.analyzeStoryFlows.medianRetainedHeapDeltaBytes)
+        ),
+        peakRetainedHeapDeltaBytes: Math.max(
+          ...entries.map((e) => e.analyzeStoryFlows.peakRetainedHeapDeltaBytes)
+        ),
+        analyzedStoryCount: templateEntry.analyzeStoryFlows.analyzedStoryCount,
+      },
+      solveOverflowLayout: {
+        coldMs: round2(
+          entries.reduce((sum, e) => sum + e.solveOverflowLayout.coldMs, 0) / entries.length
+        ),
+        warmupRuns: totalWarmupRuns,
+        measuredRuns: totalMeasuredRuns,
+        warm: summarize(pooledSolveWarm),
+        coldRssBytes: Math.max(...entries.map((e) => e.solveOverflowLayout.coldRssBytes)),
+        coldHeapUsedBytes: Math.max(...entries.map((e) => e.solveOverflowLayout.coldHeapUsedBytes)),
+        peakRssBytes: Math.max(...entries.map((e) => e.solveOverflowLayout.peakRssBytes)),
+        peakHeapUsedBytes: Math.max(...entries.map((e) => e.solveOverflowLayout.peakHeapUsedBytes)),
+        medianRetainedHeapDeltaBytes: medianInteger(
+          entries.map((e) => e.solveOverflowLayout.medianRetainedHeapDeltaBytes)
+        ),
+        peakRetainedHeapDeltaBytes: Math.max(
+          ...entries.map((e) => e.solveOverflowLayout.peakRetainedHeapDeltaBytes)
+        ),
+        status: entries.every((e) => e.solveOverflowLayout.status === 'fit')
+          ? 'fit'
+          : 'overflow-refused',
+        fidelityExactMatch:
+          entries.every((e) => e.solveOverflowLayout.fidelityExactMatch) &&
+          totalFidelityMatches === totalMeasuredRuns,
+        measuredFidelityExactMatchCount: totalFidelityMatches,
+        totalPagesUsed: templateEntry.solveOverflowLayout.totalPagesUsed,
+        totalFramesUsed: templateEntry.solveOverflowLayout.totalFramesUsed,
+        generatedFramesCount: templateEntry.solveOverflowLayout.generatedFramesCount,
+        generatedPagesCount: templateEntry.solveOverflowLayout.generatedPagesCount,
+      },
+    };
+  });
+}
+
+function buildWorkerExecArgv(): string[] {
+  const filtered: string[] = [];
+  for (let i = 0; i < process.execArgv.length; i++) {
+    const arg = process.execArgv[i]!;
+    if (arg === '-e' || arg === '--eval') {
+      i += 1;
+      continue;
+    }
+    if (arg === '--test' || arg.startsWith('--test-')) {
+      continue;
+    }
+    filtered.push(arg);
+  }
+  return filtered;
+}
+
+export function runStoryFlowFreshProcessTrials(options: {
+  readonly trials?: number;
+  readonly warmupRuns?: number;
+  readonly measuredRuns?: number;
+} = {}): {
+  readonly methodology: StoryFlowMethodologyMetadata;
+  readonly trials: readonly StoryFlowTrialResult[];
+  readonly pooled: readonly StoryFlowPaginationCorpusResult[];
+} {
+  const freshProcessTrials = options.trials ?? STORY_FLOW_BENCHMARK_DEFAULTS.freshProcessTrials;
+  const warmupRuns = options.warmupRuns ?? STORY_FLOW_BENCHMARK_DEFAULTS.warmupRunsPerTrial;
+  const measuredRuns = options.measuredRuns ?? STORY_FLOW_BENCHMARK_DEFAULTS.measuredRunsPerTrial;
+  if (!Number.isInteger(freshProcessTrials) || freshProcessTrials < 1) {
+    throw new Error(`freshProcessTrials must be an integer >= 1, got ${freshProcessTrials}`);
+  }
+
+  const workerExecArgv = buildWorkerExecArgv();
+  const trials: StoryFlowTrialResult[] = [];
+
+  for (let trialIndex = 1; trialIndex <= freshProcessTrials; trialIndex++) {
+    const raw = execFileSync(
+      process.execPath,
+      [
+        ...workerExecArgv,
+        currentFilePath,
+        '--story-flow-worker',
+        `--story-flow-trial-index=${trialIndex}`,
+        `--story-flow-warmup=${warmupRuns}`,
+        `--story-flow-runs=${measuredRuns}`,
+      ],
+      {
+        encoding: 'utf8',
+        maxBuffer: 32 * 1024 * 1024,
+      }
+    );
+    const parsed = JSON.parse(raw) as StoryFlowTrialResult;
+    trials.push(parsed);
+  }
+
+  const pooled = aggregateStoryFlowTrials(trials);
+  const totalMeasuredSamplesPerCorpus = freshProcessTrials * measuredRuns;
+
+  const methodology: StoryFlowMethodologyMetadata = {
+    warmupRunsPerTrial: warmupRuns,
+    measuredRunsPerTrial: measuredRuns,
+    freshProcessTrials,
+    totalMeasuredSamplesPerCorpus,
+    processIsolation: 'fresh-child-process-per-trial',
+    p95Method:
+      'Nearest-rank p95 (index = ceil(0.95 * n) - 1); strictly distinct from max when n >= 20.',
+    memoryMetricNote:
+      'retainedHeapDeltaBytes measures post-call max(0, heapUsedAfter - heapUsedBefore) across synchronous calls; it is a retained heap delta subject to V8 GC timing, NOT an observed in-call transient allocation peak.',
+    workloadSeparationNote:
+      'Each corpus tier runs two separate synthetic dimensions: analyzeStoryFlows over an IDML package with graphWorkload.activeStoryCount stories, and solveOverflowLayout over layoutWorkload.layoutStoryCount (1) single Turkish manuscript story of layoutWorkload.wordCount words.',
+    scopeBoundary:
+      'Offline Node.js synthetic benchmark of the current packages/story-flow engine only. No native Adobe InDesign renderer, native PDF proof export, private editorial corpus, or Option 1 candidate comparison is performed.',
+  };
+
+  return { methodology, trials, pooled };
+}
+
+/**
+ * Evaluates provisional synthetic telemetry guardrails on the designated
+ * medium (50 graph stories; 1x2,500-word layout story) and large (100 graph
+ * stories; 1x5,000-word layout story) corpora. These thresholds are provisional
+ * synthetic guardrails, not production SLOs or an A/B comparison with Option 1.
+ */
+export function evaluateOption1PromotionGate(
+  corpusResults: readonly StoryFlowPaginationCorpusResult[],
+  thresholds = STORY_FLOW_REVISIT_THRESHOLDS
+): Option1PromotionGateResult {
+  const breaches: Option1PromotionBreach[] = [];
+  const evaluatedCorpusIds: string[] = [];
+
+  for (const entry of corpusResults) {
+    const isGraphGateTier = entry.corpus.graphWorkload.activeStoryCount >= 50;
+    const isLayoutGateTier = entry.corpus.layoutWorkload.wordCount >= 2500;
+    const isGateCorpus =
+      entry.corpus.isProvisionalGateCorpus || isGraphGateTier || isLayoutGateTier;
+    if (!isGateCorpus) continue;
+
+    evaluatedCorpusIds.push(entry.corpus.corpusId);
+
+    if (
+      (entry.corpus.isProvisionalGateCorpus || isLayoutGateTier) &&
+      entry.solveOverflowLayout.warm.p95Ms > thresholds.solveOverflowLayoutWarmP95Ms
+    ) {
+      breaches.push({
+        corpusId: entry.corpus.corpusId,
+        stage: 'solveOverflowLayout',
+        workloadDimension: `1 layout story x ${entry.corpus.layoutWorkload.wordCount} words (${entry.corpus.layoutWorkload.obstaclesPerPage} obstacles/page)`,
+        metric: 'solveOverflowLayoutWarmP95Ms',
+        observed: entry.solveOverflowLayout.warm.p95Ms,
+        threshold: thresholds.solveOverflowLayoutWarmP95Ms,
+        unit: 'ms',
+      });
+    }
+
+    if (
+      (entry.corpus.isProvisionalGateCorpus || isGraphGateTier) &&
+      entry.analyzeStoryFlows.warm.p95Ms > thresholds.analyzeStoryFlowsWarmP95Ms
+    ) {
+      breaches.push({
+        corpusId: entry.corpus.corpusId,
+        stage: 'analyzeStoryFlows',
+        workloadDimension: `${entry.corpus.graphWorkload.activeStoryCount} active IDML graph stories (${entry.corpus.graphWorkload.spreadCount} spreads)`,
+        metric: 'analyzeStoryFlowsWarmP95Ms',
+        observed: entry.analyzeStoryFlows.warm.p95Ms,
+        threshold: thresholds.analyzeStoryFlowsWarmP95Ms,
+        unit: 'ms',
+      });
+    }
+
+    if (
+      (entry.corpus.isProvisionalGateCorpus || isGraphGateTier) &&
+      entry.analyzeStoryFlows.peakRetainedHeapDeltaBytes > thresholds.retainedHeapDeltaBytes
+    ) {
+      breaches.push({
+        corpusId: entry.corpus.corpusId,
+        stage: 'analyzeStoryFlows',
+        workloadDimension: `${entry.corpus.graphWorkload.activeStoryCount} active IDML graph stories (post-call retained heap delta)`,
+        metric: 'retainedHeapDeltaBytes',
+        observed: entry.analyzeStoryFlows.peakRetainedHeapDeltaBytes,
+        threshold: thresholds.retainedHeapDeltaBytes,
+        unit: 'bytes',
+      });
+    }
+
+    if (
+      (entry.corpus.isProvisionalGateCorpus || isLayoutGateTier) &&
+      entry.solveOverflowLayout.peakRetainedHeapDeltaBytes > thresholds.retainedHeapDeltaBytes
+    ) {
+      breaches.push({
+        corpusId: entry.corpus.corpusId,
+        stage: 'solveOverflowLayout',
+        workloadDimension: `1 layout story x ${entry.corpus.layoutWorkload.wordCount} words (post-call retained heap delta)`,
+        metric: 'retainedHeapDeltaBytes',
+        observed: entry.solveOverflowLayout.peakRetainedHeapDeltaBytes,
+        threshold: thresholds.retainedHeapDeltaBytes,
+        unit: 'bytes',
+      });
+    }
+  }
+
+  return {
+    gateClassification: 'provisional-synthetic-telemetry',
+    comparesOption1AgainstBaseline: false,
+    provisionalRationale:
+      'Thresholds (500 ms single-story solveOverflowLayout warm p95, 100 ms multi-story analyzeStoryFlows warm p95, 128 MiB post-call retained heap delta) are provisional synthetic telemetry guardrails, not tied to a measured production distribution or user-facing SLO. This benchmark measures only the current engine and does not compare Option 1 against it.',
+    option1Id: OPTION_1_PROMOTION_ID,
+    baselineSha: BASELINE_SHA,
+    thresholds,
+    evaluatedCorpusIds,
+    shouldPromoteOption1: breaches.length > 0,
+    breaches,
+  };
+}
+
+function parseIntFlag(args: readonly string[], prefix: string, fallback: number): number {
+  const match = args.find((a) => a.startsWith(prefix));
+  if (!match) return fallback;
+  const parsed = Number.parseInt(match.slice(prefix.length), 10);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(`Invalid integer flag value for ${prefix}: ${match}`);
+  }
+  return parsed;
+}
+
 async function main() {
-  const args = new Set(process.argv.slice(2));
-  const runLegacy = !args.has('--multi-article-only');
-  const runMultiArticle = !args.has('--legacy-only');
+  const rawArgs = process.argv.slice(2);
+  const args = new Set(rawArgs);
+  const warmupRuns = parseIntFlag(
+    rawArgs,
+    '--story-flow-warmup=',
+    STORY_FLOW_BENCHMARK_DEFAULTS.warmupRunsPerTrial
+  );
+  const measuredRuns = parseIntFlag(
+    rawArgs,
+    '--story-flow-runs=',
+    STORY_FLOW_BENCHMARK_DEFAULTS.measuredRunsPerTrial
+  );
+  const freshProcessTrials = parseIntFlag(
+    rawArgs,
+    '--story-flow-trials=',
+    STORY_FLOW_BENCHMARK_DEFAULTS.freshProcessTrials
+  );
+
+  if (args.has('--story-flow-worker')) {
+    const trialIndex = parseIntFlag(rawArgs, '--story-flow-trial-index=', 1);
+    const corpora: StoryFlowPaginationCorpusResult[] = [];
+    for (const corpus of STORY_FLOW_SYNTHETIC_CORPORA) {
+      corpora.push(await benchmarkStoryFlowCorpus(corpus, { warmupRuns, measuredRuns }));
+    }
+    const trialPayload: StoryFlowTrialResult = {
+      trialIndex,
+      pid: process.pid,
+      warmupRuns,
+      measuredRuns,
+      corpora,
+    };
+    console.log(JSON.stringify(trialPayload));
+    return;
+  }
+
+  const storyFlowOnly = args.has('--story-flow-only');
+  const runLegacy = !storyFlowOnly && !args.has('--multi-article-only');
+  const runMultiArticle = !storyFlowOnly && !args.has('--legacy-only');
 
   const results: IssueBenchmarkResult[] = [];
   if (runLegacy) {
@@ -1128,16 +2023,30 @@ async function main() {
       multiArticleResults.push(await benchmarkMultiArticleTier(storyCount));
     }
   }
-  const workspaceSnapshot = await benchmarkWorkspaceSnapshot();
+
+  let workspaceSnapshot: WorkspaceSnapshotBenchmarkResult | undefined;
+  if (!storyFlowOnly) {
+    workspaceSnapshot = await benchmarkWorkspaceSnapshot();
+  }
+
+  const storyFlowRun = runStoryFlowFreshProcessTrials({
+    trials: freshProcessTrials,
+    warmupRuns,
+    measuredRuns,
+  });
+  const option1PromotionGate = evaluateOption1PromotionGate(storyFlowRun.pooled);
 
   const storyFlowBenchmarks: StoryFlowBenchmarkResult[] = [];
-  for (const scenario of STORY_FLOW_SCENARIOS) {
-    storyFlowBenchmarks.push(await benchmarkStoryFlowScenario(scenario));
+  if (!storyFlowOnly) {
+    for (const scenario of STORY_FLOW_SCENARIOS) {
+      storyFlowBenchmarks.push(await benchmarkStoryFlowScenario(scenario));
+    }
   }
 
   const payload = {
-    schemaVersion: 2,
-    benchmarkId: 'FW-6.5.1-synthetic-multi-article',
+    schemaVersion: 3,
+    benchmarkId: 'FW-6.5.1-synthetic-multi-article-with-story-flow-pagination',
+    baselineSha: BASELINE_SHA,
     measuredAt: new Date().toISOString(),
     environment: {
       nodeVersion: process.version,
@@ -1150,17 +2059,25 @@ async function main() {
     unmeasuredOperations: {
       nativeInDesignOpenAndPlace: 'NOT_MEASURED — awaiting Owner-authorized FW-1.6.1/FW-6.4.2',
       nativePdfProofExport: 'NOT_MEASURED — awaiting Owner-authorized FW-1.6.1/FW-6.4.2',
+      option1CandidateComparison: 'NOT_MEASURED — current engine only; Option 1 not implemented in this PR',
     },
     results,
     multiArticleResults,
-    workspaceSnapshot,
+    ...(workspaceSnapshot ? { workspaceSnapshot } : {}),
     storyFlowBenchmarks,
+    storyFlowPaginationMethodology: storyFlowRun.methodology,
+    storyFlowPaginationTrials: storyFlowRun.trials,
+    storyFlowPagination: storyFlowRun.pooled,
+    option1PromotionGate,
   };
 
   console.log(JSON.stringify(payload, null, 2));
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const currentFilePath = fileURLToPath(import.meta.url);
+if (process.argv[1] && resolve(process.argv[1]) === currentFilePath) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

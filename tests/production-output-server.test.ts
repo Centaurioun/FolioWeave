@@ -7,8 +7,8 @@ import type { Express } from 'express';
 import test from 'node:test';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
 import { createAppServer } from '../server.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 async function listen(app: Express) {
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
@@ -21,7 +21,8 @@ async function listen(app: Express) {
 test('production API creates and serves a persistent source-preserving package and rejects cross-origin mutation', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-production-api-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const dataRoot = path.join(root, 'data');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Production API', publicationTitle: 'Local Journal' });
   const layoutBytes = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
@@ -52,7 +53,7 @@ test('production API creates and serves a persistent source-preserving package a
     schemaVersion: SCHEMA_VERSION,
   });
 
-  const app = await createAppServer({ projectRepository: repository, dataRoot: path.join(root, 'runtime') });
+  const app = await createAppServer({ projectRepository: repository, dataRoot });
   const target = await listen(app);
   const localToken = String(app.locals.localApiToken);
   t.after(async () => new Promise<void>((resolve, reject) => target.server.close((error) => error ? reject(error) : resolve())));

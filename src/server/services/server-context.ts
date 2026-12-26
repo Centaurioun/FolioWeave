@@ -37,6 +37,8 @@ export interface AppServerOptions {
   executionAuthorityRoot?: string;
   readinessSnapshotLookup?: typeof projectRepository.getWorkspaceSnapshot;
   projectRepository?: ProjectRepository;
+  /** Explicitly construct only the documented read API; auxiliary stores stay unloaded. */
+  readOnly?: boolean;
   now?: () => number;
   nativeDiscoveryEnabled?: boolean;
   /** Bound loopback port for host and discovery origin validation (defaults to 3000 in startServer). */

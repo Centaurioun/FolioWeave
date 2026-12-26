@@ -10,7 +10,7 @@ import { digestIssueCompositionProposal } from '../packages/contracts/src/compos
 import type { VersionedIssuePlan } from '../packages/contracts/src/issue-plan.ts';
 import { applyIssuePlanUpdate, planWholeIssue } from '../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createAppServer } from '../server.ts';
 
 async function listen(app: Express) {
@@ -24,7 +24,7 @@ async function listen(app: Express) {
 async function makeContext(t: test.TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-story-flow-api-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic Story Flow', publicationTitle: 'Synthetic Review' });
   const importedIdml = await repository.ingestBuffer(

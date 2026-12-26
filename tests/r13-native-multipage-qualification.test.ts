@@ -57,7 +57,7 @@ import {
   createDurableJobLifecycleHooks,
 } from '../src/server/native-admission-verifier.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import {
   DEFAULT_COMPOSED_STYLE_METRICS,
   PILOT_REQUIRED_INDESIGN_HOST_IDENTITY,
@@ -353,7 +353,7 @@ async function setupR13QualificationHarness(
   await writeFile(overflowLayoutPath, JSON.stringify(pair.overflowLayout, null, 2), 'utf8');
 
   const now = () => Date.now();
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.listProjects()[0]!;
   const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;

@@ -16,6 +16,10 @@ import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { IssueCompositionService, type IssueCompositionServiceDependencies } from '../src/server/issue-composition-service.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import {
+  createLeasedTestProjectRepository,
+  releaseLeasedTestProjectRepository,
+} from './helpers/project-repository.ts';
 
 const hash = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
 
@@ -50,18 +54,17 @@ const recoveryFaultCases = [
 for (const scenario of recoveryFaultCases) test(`real composer and durable stores reconcile ${scenario.name}`, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-deterministic-recovery-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const projectRoot = path.join(root, 'projects');
   const artifactRoot = path.join(root, 'artifacts');
   const jobRoot = path.join(root, 'jobs');
 
   let repositoryFaultArmed = false;
   let failureInjected = false;
-  const repository = new ProjectRepository(projectRoot, (point) => {
+  const repository = await createLeasedTestProjectRepository(root, { fault: (point) => {
     if (!failureInjected && repositoryFaultArmed && 'repositoryFault' in scenario && point === scenario.repositoryFault) {
       failureInjected = true;
       throw new Error(`INJECTED_${scenario.name}`);
     }
-  });
+  } });
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Recovery fixture', publicationTitle: 'Synthetic' });
   const sourceIdml = await buildSyntheticIdmlBuffer('three-active-stories');
@@ -234,7 +237,8 @@ for (const scenario of recoveryFaultCases) test(`real composer and durable store
 
   // A later process starts from persisted repositories/journals, not in-memory doubles.
   if (scenario.expectedQcCount === 0) await new Promise((resolve) => setTimeout(resolve, 2_100));
-  const reopenedRepository = new ProjectRepository(projectRoot);
+  await releaseLeasedTestProjectRepository(repository);
+  const reopenedRepository = await createLeasedTestProjectRepository(root);
   await reopenedRepository.ensureInitialized();
   const reopenedJobs = new NativeJobStore(jobRoot);
   await reopenedJobs.load();

@@ -5,14 +5,19 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ProjectRepository, WorkspaceNotInitializedError } from '../src/server/repository.ts';
+import {
+  createLeasedTestProjectRepository,
+  releaseLeasedTestProjectRepository,
+} from './helpers/project-repository.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { SCHEMA_VERSION } from '../packages/contracts/src/common.ts';
 import type { IssueCompositionRecord } from '../packages/contracts/src/composition.ts';
 
 test('projects, original source bytes, parsed data, and plans survive repository restart', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-store-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const first = new ProjectRepository(root);
+  const dataRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-store-'));
+  t.after(async () => rm(dataRoot, { recursive: true, force: true }));
+  const root = path.join(dataRoot, 'projects-v1');
+  const first = await createLeasedTestProjectRepository(dataRoot);
   await first.ensureInitialized();
   const project = first.createProject({ name: 'Persisted issue', publicationTitle: 'Local Journal' });
   const idml = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
@@ -22,7 +27,8 @@ test('projects, original source bytes, parsed data, and plans survive repository
   const plan = first.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
   first.saveIssuePlan({ ...plan, issueTitle: 'Persisted title', version: plan.version + 1 });
 
-  const reopened = new ProjectRepository(root);
+  await releaseLeasedTestProjectRepository(first);
+  const reopened = await createLeasedTestProjectRepository(dataRoot);
   await reopened.ensureInitialized();
   const snapshot = reopened.getWorkspaceSnapshot(project.projectId)!;
   assert.equal(snapshot.project.name, 'Persisted issue');
@@ -77,8 +83,8 @@ test('read-only repository initialization never bootstraps, repairs, or changes 
   assert.deepEqual(await readFile(staleManifest), staleBytes);
   assert.deepEqual(await readdir(staleRoot), ['source-bytes', 'workspace-v1.json']);
 
-  const missingBlobRoot = path.join(base, 'missing-blob-root');
-  const missingBlobWriter = new ProjectRepository(missingBlobRoot);
+  const missingBlobRoot = path.join(base, 'missing-blob-root', 'projects-v1');
+  const missingBlobWriter = await createLeasedTestProjectRepository(path.dirname(missingBlobRoot));
   await missingBlobWriter.ensureInitialized();
   const missingBlobProject = missingBlobWriter.createProject({ name: 'Partial store', publicationTitle: 'Synthetic Journal' });
   const missingBlobDocx = await buildSyntheticDocxBuffer('simple-article');
@@ -87,13 +93,14 @@ test('read-only repository initialization never bootstraps, repairs, or changes 
   const missingBlobManifest = path.join(missingBlobRoot, 'workspace-v1.json');
   const missingBlobManifestBefore = await readFile(missingBlobManifest);
   await rm(missingBlobPath);
+  await releaseLeasedTestProjectRepository(missingBlobWriter);
   const missingBlobReader = new ProjectRepository(missingBlobRoot, undefined, { accessMode: 'read-only' });
   await assert.rejects(() => missingBlobReader.ensureInitialized(), { code: 'ENOENT' });
   await assert.rejects(lstat(missingBlobPath), { code: 'ENOENT' });
   assert.deepEqual(await readFile(missingBlobManifest), missingBlobManifestBefore);
 
-  const validRoot = path.join(base, 'valid-root');
-  const appRepository = new ProjectRepository(validRoot);
+  const validRoot = path.join(base, 'valid-root', 'projects-v1');
+  const appRepository = await createLeasedTestProjectRepository(path.dirname(validRoot));
   await appRepository.ensureInitialized();
   const project = appRepository.createProject({ name: 'Read-only test', publicationTitle: 'Synthetic Journal' });
   const docx = await buildSyntheticDocxBuffer('simple-article');
@@ -129,9 +136,9 @@ test('read-only repository initialization never bootstraps, repairs, or changes 
 });
 
 test('persisted section constraints and article section identities survive manifest reload', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-section-persistence-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const first = new ProjectRepository(root);
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-section-persistence-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
+  const first = await createLeasedTestProjectRepository(path.dirname(root));
   await first.ensureInitialized();
   const plan = first.getIssuePlan('plan-demo-01')!;
   const withSections = {
@@ -155,7 +162,8 @@ test('persisted section constraints and article section identities survive manif
   assert.equal(stored?.sectionConstraints?.length, 2);
   assert.equal(stored?.articles[0]?.sectionId, 'section-architecture');
 
-  const reopened = new ProjectRepository(root);
+  await releaseLeasedTestProjectRepository(first);
+  const reopened = await createLeasedTestProjectRepository(path.dirname(root));
   await reopened.ensureInitialized();
   const restored = reopened.getIssuePlan(plan.planId)!;
   assert.deepEqual(restored.sectionConstraints, withSections.sectionConstraints);
@@ -164,23 +172,24 @@ test('persisted section constraints and article section identities survive manif
 });
 
 test('repository refuses a persisted source whose bytes no longer match its recorded hash', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-corrupt-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const first = new ProjectRepository(root);
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-corrupt-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
+  const first = await createLeasedTestProjectRepository(path.dirname(root));
   await first.ensureInitialized();
   const project = first.createProject({ name: 'Integrity', publicationTitle: 'Journal' });
   const bytes = await buildSyntheticDocxBuffer('simple-article');
   const result = await first.ingestBuffer(project.projectId, 'story.docx', bytes, false);
   const { writeFile } = await import('node:fs/promises');
   await writeFile(path.join(root, 'source-bytes', `${result.file.fileId}.blob`), Buffer.from('tampered'));
-  const reopened = new ProjectRepository(root);
+  await releaseLeasedTestProjectRepository(first);
+  const reopened = await createLeasedTestProjectRepository(path.dirname(root));
   await assert.rejects(reopened.ensureInitialized(), /integrity check failed/i);
 });
 
 test('repository refuses traversal identities in its persisted manifest before opening source paths', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-path-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const first = new ProjectRepository(root);
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-path-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
+  const first = await createLeasedTestProjectRepository(path.dirname(root));
   await first.ensureInitialized();
   const project = first.createProject({ name: 'Path validation', publicationTitle: 'Journal' });
   const bytes = await buildSyntheticDocxBuffer('simple-article');
@@ -189,15 +198,16 @@ test('repository refuses traversal identities in its persisted manifest before o
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as { files: Array<{ fileId: string }> };
   manifest.files[0]!.fileId = '../../outside';
   await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
-  const reopened = new ProjectRepository(root);
+  await releaseLeasedTestProjectRepository(first);
+  const reopened = await createLeasedTestProjectRepository(path.dirname(root));
   await assert.rejects(reopened.ensureInitialized(), /file identity|source file/i);
   await assert.rejects(readFile(path.join(root, 'outside.blob')));
 });
 
 test('repository preserves the explicit unsupported native INDD status and refuses malformed PDF before writing a blob', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-unsupported-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(root);
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-unsupported-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
+  const repository = await createLeasedTestProjectRepository(path.dirname(root));
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Unsupported native', publicationTitle: 'Journal' });
   const indd = await repository.ingestBuffer(project.projectId, 'layout.indd', Buffer.from('binary'), false);
@@ -209,9 +219,9 @@ test('repository preserves the explicit unsupported native INDD status and refus
 });
 
 test('repository does not allow one project to overwrite another project issue plan', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-plan-scope-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(root);
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-plan-scope-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
+  const repository = await createLeasedTestProjectRepository(path.dirname(root));
   await repository.ensureInitialized();
   const first = repository.createProject({ name: 'First', publicationTitle: 'First Journal' });
   const second = repository.createProject({ name: 'Second', publicationTitle: 'Second Journal' });
@@ -221,12 +231,12 @@ test('repository does not allow one project to overwrite another project issue p
 
 test('manifest write and rename failures roll back project state before returning failure', async (t) => {
   for (const stage of ['manifest-write', 'manifest-rename'] as const) {
-    const root = await mkdtemp(path.join(os.tmpdir(), `folioweave-project-${stage}-`));
-    t.after(async () => rm(root, { recursive: true, force: true }));
+    const dataRoot = await mkdtemp(path.join(os.tmpdir(), `folioweave-project-${stage}-`));
+    t.after(async () => rm(dataRoot, { recursive: true, force: true }));
     let activeFailure: string | null = null;
-    const repository = new ProjectRepository(root, (current) => {
+    const repository = await createLeasedTestProjectRepository(dataRoot, { fault: (current) => {
       if (current === activeFailure) throw new Error(`injected ${current}`);
-    });
+    } });
     await repository.ensureInitialized();
     activeFailure = stage;
     assert.throws(() => repository.createProject({ name: 'Must roll back', publicationTitle: 'Journal' }), /injected/);
@@ -235,12 +245,13 @@ test('manifest write and rename failures roll back project state before returnin
 });
 
 test('failed section-constraint writes restore the previously committed plan in memory and on disk', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-section-write-rollback-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
+  const dataRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-section-write-rollback-'));
+  t.after(async () => rm(dataRoot, { recursive: true, force: true }));
+  const root = path.join(dataRoot, 'projects-v1');
   let failWrite = false;
-  const repository = new ProjectRepository(root, (stage) => {
+  const repository = await createLeasedTestProjectRepository(dataRoot, { fault: (stage) => {
     if (stage === 'manifest-write' && failWrite) throw new Error('injected section manifest failure');
-  });
+  } });
   await repository.ensureInitialized();
   const original = repository.getIssuePlan('plan-demo-01')!;
   const changed = {
@@ -259,15 +270,16 @@ test('failed section-constraint writes restore the previously committed plan in 
   assert.throws(() => repository.saveIssuePlan(changed), /injected section manifest failure/);
   assert.deepEqual(repository.getIssuePlan(original.planId), original);
 
-  const reopened = new ProjectRepository(root);
+  await releaseLeasedTestProjectRepository(repository);
+  const reopened = await createLeasedTestProjectRepository(dataRoot);
   await reopened.ensureInitialized();
   assert.deepEqual(reopened.getIssuePlan(original.planId), original);
 });
 
 test('repository rejects an article section identity with no persisted constraint before mutation', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-section-reference-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(root);
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-section-reference-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
+  const repository = await createLeasedTestProjectRepository(path.dirname(root));
   await repository.ensureInitialized();
   const original = repository.getIssuePlan('plan-demo-01')!;
   const invalid = {
@@ -287,12 +299,12 @@ test('repository rejects an article section identity with no persisted constrain
 });
 
 test('directory fsync failure rolls back memory and fail-stops later manifest writes', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-fsync-failure-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
+  const dataRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-fsync-failure-'));
+  t.after(async () => rm(dataRoot, { recursive: true, force: true }));
   let failDirectorySync = false;
-  const repository = new ProjectRepository(root, (stage) => {
+  const repository = await createLeasedTestProjectRepository(dataRoot, { fault: (stage) => {
     if (stage === 'manifest-directory-fsync' && failDirectorySync) throw new Error('injected directory fsync');
-  });
+  } });
   await repository.ensureInitialized();
   failDirectorySync = true;
   assert.throws(() => repository.createProject({ name: 'Not durable', publicationTitle: 'Journal' }), /injected directory fsync/);
@@ -301,9 +313,9 @@ test('directory fsync failure rolls back memory and fail-stops later manifest wr
 });
 
 test('rejected DOCX imports remain visible after restart with rejection status without persisting .blob or heap buffer', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-rejected-docx-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(root);
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-rejected-docx-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
+  const repository = await createLeasedTestProjectRepository(path.dirname(root));
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Rejected import', publicationTitle: 'Journal' });
   const blobsBefore = new Set(await readdir(path.join(root, 'source-bytes')));
@@ -314,16 +326,17 @@ test('rejected DOCX imports remain visible after restart with rejection status w
   assert.equal(repository.getFileBuffer(rejected!.fileId), undefined);
   assert.deepEqual(new Set(await readdir(path.join(root, 'source-bytes'))), blobsBefore);
 
-  const reopened = new ProjectRepository(root);
+  await releaseLeasedTestProjectRepository(repository);
+  const reopened = await createLeasedTestProjectRepository(path.dirname(root));
   await reopened.ensureInitialized();
   assert.equal(reopened.getFile(rejected!.fileId)?.status, 'rejected');
   assert.equal(reopened.getFileBuffer(rejected!.fileId), undefined);
 });
 
 test('rejected IDML, forged PNG/JPEG, and unsupported INDD leave no .blob or fileBuffers entry while valid images persist', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-upload-validation-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(root);
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-project-upload-validation-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
+  const repository = await createLeasedTestProjectRepository(path.dirname(root));
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Upload validation', publicationTitle: 'Journal' });
   const blobsBefore = new Set(await readdir(path.join(root, 'source-bytes')));
@@ -366,7 +379,8 @@ test('rejected IDML, forged PNG/JPEG, and unsupported INDD leave no .blob or fil
   assert.equal(jpgRes.file.status, 'parsed');
   assert.equal(jpgRes.file.mimeType, 'image/jpeg');
 
-  const reopened = new ProjectRepository(root);
+  await releaseLeasedTestProjectRepository(repository);
+  const reopened = await createLeasedTestProjectRepository(path.dirname(root));
   await reopened.ensureInitialized();
   assert.equal(reopened.getFile(indd.file.fileId)?.status, 'unsupported');
   assert.equal(reopened.getFileBuffer(indd.file.fileId), undefined);
@@ -380,9 +394,10 @@ test('workspace file count and byte quotas block accepted uploads before writing
   const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02, 0x03, 0x04]);
 
   // File count quota (demo seed already populates 5 files; allow 6 total so 1 extra succeeds, 2nd fails)
-  const countRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-quota-count-'));
-  t.after(async () => rm(countRoot, { recursive: true, force: true }));
-  const countRepo = new ProjectRepository(countRoot, undefined, { maxStoredFiles: 6 });
+  const countDataRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-quota-count-'));
+  const countRoot = path.join(countDataRoot, 'projects-v1');
+  t.after(async () => rm(countDataRoot, { recursive: true, force: true }));
+  const countRepo = await createLeasedTestProjectRepository(countDataRoot, { limits: { maxStoredFiles: 6 } });
   await countRepo.ensureInitialized();
   const countProject = countRepo.createProject({ name: 'Count Quota', publicationTitle: 'Journal' });
   await countRepo.ingestBuffer(countProject.projectId, 'ok.png', validPng, false);
@@ -394,9 +409,10 @@ test('workspace file count and byte quotas block accepted uploads before writing
   assert.deepEqual(new Set(await readdir(path.join(countRoot, 'source-bytes'))), blobsAtCountLimit);
 
   // Byte quota
-  const byteRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-quota-bytes-'));
-  t.after(async () => rm(byteRoot, { recursive: true, force: true }));
-  const byteRepo = new ProjectRepository(byteRoot, undefined, { maxStoredBytes: 256 * 1024 });
+  const byteDataRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-quota-bytes-'));
+  const byteRoot = path.join(byteDataRoot, 'projects-v1');
+  t.after(async () => rm(byteDataRoot, { recursive: true, force: true }));
+  const byteRepo = await createLeasedTestProjectRepository(byteDataRoot, { limits: { maxStoredBytes: 256 * 1024 } });
   await byteRepo.ensureInitialized();
   const byteProject = byteRepo.createProject({ name: 'Byte Quota', publicationTitle: 'Journal' });
   const blobsBeforeOversized = new Set(await readdir(path.join(byteRoot, 'source-bytes')));
@@ -409,12 +425,12 @@ test('workspace file count and byte quotas block accepted uploads before writing
 });
 
 test('repeated persist() calls preserve live buffer references and restore isolated copies on rollback', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-buffer-sharing-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-buffer-sharing-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
   let failWrite = false;
-  const repository = new ProjectRepository(root, (stage) => {
+  const repository = await createLeasedTestProjectRepository(path.dirname(root), { fault: (stage) => {
     if (stage === 'manifest-write' && failWrite) throw new Error('injected manifest-write failure');
-  });
+  } });
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Buffer Sharing', publicationTitle: 'Journal' });
   const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x10, 0x20]);
@@ -444,9 +460,9 @@ test('repeated persist() calls preserve live buffer references and restore isola
 });
 
 test('V2 composition lifecycle and artifact identities survive restart with job lookup', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-composition-record-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(root);
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-composition-record-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
+  const repository = await createLeasedTestProjectRepository(path.dirname(root));
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Composition persistence', publicationTitle: 'Synthetic Journal' });
   const idmlBytes = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
@@ -492,7 +508,8 @@ test('V2 composition lifecycle and artifact identities survive restart with job 
   repository.saveIssueComposition({ ...record, ...artifactIds, lifecycleStatus: 'artifacts-published', updatedAt: now });
   repository.saveIssueComposition({ ...record, ...artifactIds, lifecycleStatus: 'completed', updatedAt: now });
 
-  const reopened = new ProjectRepository(root);
+  await releaseLeasedTestProjectRepository(repository);
+  const reopened = await createLeasedTestProjectRepository(path.dirname(root));
   await reopened.ensureInitialized();
   const restored = reopened.findCompositionByJobId('job-v2-test');
   assert.equal(restored?.lifecycleStatus, 'completed');
@@ -510,10 +527,10 @@ function makeValidPng(totalBytes: number, fillByte = 0x2a): Buffer {
 }
 
 test('startup reconciliation accounts for legacy unsupported/rejected retained blobs and unreferenced blobs without modifying them', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-storage-reconcile-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-storage-reconcile-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
 
-  const first = new ProjectRepository(root);
+  const first = await createLeasedTestProjectRepository(path.dirname(root));
   await first.ensureInitialized();
   const project = first.createProject({ name: 'Legacy Storage', publicationTitle: 'Journal' });
 
@@ -540,7 +557,8 @@ test('startup reconciliation accounts for legacy unsupported/rejected retained b
   const expectedTotal = baselineActiveBytes + expectedRetained + expectedUnreferenced;
 
   // Reopen with exact cap leaving 512 bytes of headroom
-  const reopened = new ProjectRepository(root, undefined, { maxStoredBytes: expectedTotal + 512 });
+  await releaseLeasedTestProjectRepository(first);
+  const reopened = await createLeasedTestProjectRepository(path.dirname(root), { limits: { maxStoredBytes: expectedTotal + 512 } });
   await reopened.ensureInitialized();
 
   const accounting = reopened.getSourceStorageAccounting();
@@ -583,10 +601,10 @@ test('startup reconciliation accounts for legacy unsupported/rejected retained b
 });
 
 test('maxStoredFiles preserves logical active file-count semantics while retained and unreferenced blobs count toward maxStoredBytes', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-logical-count-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-logical-count-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
 
-  const first = new ProjectRepository(root);
+  const first = await createLeasedTestProjectRepository(path.dirname(root));
   await first.ensureInitialized();
   const project = first.createProject({ name: 'Logical Count', publicationTitle: 'Journal' });
   const indd = await first.ingestBuffer(project.projectId, 'legacy.indd', Buffer.alloc(500, 0x11), false);
@@ -594,7 +612,8 @@ test('maxStoredFiles preserves logical active file-count semantics while retaine
   await writeFile(path.join(root, 'source-bytes', 'file-11223344.blob'), Buffer.alloc(600, 0x22), { mode: 0o600 });
 
   // 5 demo active files exist; allow 6 active files so 1 more active upload must succeed despite 2 extra non-active blobs on disk
-  const reopened = new ProjectRepository(root, undefined, { maxStoredFiles: 6, maxStoredBytes: 10 * 1024 * 1024 });
+  await releaseLeasedTestProjectRepository(first);
+  const reopened = await createLeasedTestProjectRepository(path.dirname(root), { limits: { maxStoredFiles: 6, maxStoredBytes: 10 * 1024 * 1024 } });
   await reopened.ensureInitialized();
   const before = reopened.getSourceStorageAccounting();
   assert.equal(before.activeFileCount, 5);
@@ -611,17 +630,18 @@ test('maxStoredFiles preserves logical active file-count semantics while retaine
 });
 
 test('concurrent admissions within a single ProjectRepository instance enforce maxStoredBytes without oversubscription', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-concurrent-admission-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-concurrent-admission-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
 
-  const seed = new ProjectRepository(root);
+  const seed = await createLeasedTestProjectRepository(path.dirname(root));
   await seed.ensureInitialized();
   const project = seed.createProject({ name: 'Concurrency', publicationTitle: 'Journal' });
   const baselineBytes = seed.getSourceStorageAccounting().totalAccountedBytes;
 
   const docxPayload = await buildSyntheticDocxBuffer('simple-article');
   const cap = baselineBytes + docxPayload.byteLength * 2;
-  const repo = new ProjectRepository(root, undefined, { maxStoredBytes: cap });
+  await releaseLeasedTestProjectRepository(seed);
+  const repo = await createLeasedTestProjectRepository(path.dirname(root), { limits: { maxStoredBytes: cap } });
   await repo.ensureInitialized();
 
   // Launch 5 concurrent async DOCX admissions; at most 2 can fit under maxStoredBytes
@@ -647,12 +667,12 @@ test('concurrent admissions within a single ProjectRepository instance enforce m
 test('definite pre-commit failure restores byte accounting on confirmed unlink while uncertain post-rename durability retains bytes', async (t) => {
   // 1. Definite pre-commit failures (manifest-write and manifest-rename) with confirmed unlink
   for (const stage of ['manifest-write', 'manifest-rename'] as const) {
-    const root = await mkdtemp(path.join(os.tmpdir(), `folioweave-precommit-${stage}-`));
-    t.after(async () => rm(root, { recursive: true, force: true }));
+    const root = path.join(await mkdtemp(path.join(os.tmpdir(), `folioweave-precommit-${stage}-`)), 'projects-v1');
+    t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
     let activeFault: string | null = null;
-    const repo = new ProjectRepository(root, (current) => {
+    const repo = await createLeasedTestProjectRepository(path.dirname(root), { fault: (current) => {
       if (current === activeFault) throw new Error(`injected ${current}`);
-    });
+    } });
     await repo.ensureInitialized();
     const project = repo.createProject({ name: 'Precommit', publicationTitle: 'Journal' });
     const before = repo.getSourceStorageAccounting();
@@ -671,12 +691,13 @@ test('definite pre-commit failure restores byte accounting on confirmed unlink w
   }
 
   // 2. Uncertain post-rename durability (manifest-directory-fsync) preserves blob and retains its bytes in accounting
-  const uncertainRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-uncertain-durability-'));
-  t.after(async () => rm(uncertainRoot, { recursive: true, force: true }));
+  const uncertainDataRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-uncertain-durability-'));
+  const uncertainRoot = path.join(uncertainDataRoot, 'projects-v1');
+  t.after(async () => rm(uncertainDataRoot, { recursive: true, force: true }));
   let failDirSync = false;
-  const repo = new ProjectRepository(uncertainRoot, (stage) => {
+  const repo = await createLeasedTestProjectRepository(uncertainDataRoot, { fault: (stage) => {
     if (stage === 'manifest-directory-fsync' && failDirSync) throw new Error('injected dir fsync');
-  });
+  } });
   await repo.ensureInitialized();
   const project = repo.createProject({ name: 'Uncertain', publicationTitle: 'Journal' });
   const before = repo.getSourceStorageAccounting();
@@ -702,7 +723,8 @@ test('definite pre-commit failure restores byte accounting on confirmed unlink w
   );
 
   // Restart reconciles the renamed manifest and promotes the preserved .blob into activeBytes
-  const reopened = new ProjectRepository(uncertainRoot);
+  await releaseLeasedTestProjectRepository(repo);
+  const reopened = await createLeasedTestProjectRepository(uncertainDataRoot);
   await reopened.ensureInitialized();
   const reconciled = reopened.getSourceStorageAccounting();
   assert.equal(reconciled.reliable, true);
@@ -712,10 +734,10 @@ test('definite pre-commit failure restores byte accounting on confirmed unlink w
 });
 
 test('failed blob cleanup retains unreferenced bytes against quota until subsequent reconciliation observes cleanup', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-failed-cleanup-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-failed-cleanup-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
 
-  const seed = new ProjectRepository(root);
+  const seed = await createLeasedTestProjectRepository(path.dirname(root));
   await seed.ensureInitialized();
   const project = seed.createProject({ name: 'Cleanup Fault', publicationTitle: 'Journal' });
   const baselineBytes = seed.getSourceStorageAccounting().totalAccountedBytes;
@@ -723,13 +745,13 @@ test('failed blob cleanup retains unreferenced bytes against quota until subsequ
   let failManifestWrite = false;
   let failBlobCleanup = false;
   const payloadSize = 512;
-  const repo = new ProjectRepository(
-    root,
-    (stage) => {
+  await releaseLeasedTestProjectRepository(seed);
+  const repo = await createLeasedTestProjectRepository(
+    path.dirname(root),
+    { fault: (stage) => {
       if (stage === 'manifest-write' && failManifestWrite) throw new Error('injected manifest-write');
       if (stage === 'blob-cleanup' && failBlobCleanup) throw new Error('injected blob-cleanup');
-    },
-    { maxStoredBytes: baselineBytes + payloadSize },
+    }, limits: { maxStoredBytes: baselineBytes + payloadSize } },
   );
   await repo.ensureInitialized();
   const blobsBefore = new Set(await readdir(path.join(root, 'source-bytes')));
@@ -759,13 +781,17 @@ test('failed blob cleanup retains unreferenced bytes against quota until subsequ
   assert.equal(stillLeaked.reliable, true);
 
   // Restart also discovers and accounts for the leaked .blob
-  const reopened = new ProjectRepository(root, undefined, { maxStoredBytes: baselineBytes + payloadSize });
+  await releaseLeasedTestProjectRepository(repo);
+  const reopened = await createLeasedTestProjectRepository(path.dirname(root), { limits: { maxStoredBytes: baselineBytes + payloadSize } });
   await reopened.ensureInitialized();
   assert.equal(reopened.getSourceStorageAccounting().unreferencedBytes, payloadSize);
   await assert.rejects(
     reopened.ingestBuffer(project.projectId, 'still-blocked.png', makeValidPng(64), false),
     /CALISMA_ALANI_DEPOLAMA_LIMITI_ASILDI/,
   );
+  await releaseLeasedTestProjectRepository(reopened);
+  const repoAfterRestart = await createLeasedTestProjectRepository(path.dirname(root), { limits: { maxStoredBytes: baselineBytes + payloadSize } });
+  await repoAfterRestart.ensureInitialized();
 
   // After manual operator removal of the orphan .blob, reconciliation reclaims quota cleanly
   const blobsAfter = await readdir(path.join(root, 'source-bytes'));
@@ -773,27 +799,28 @@ test('failed blob cleanup retains unreferenced bytes against quota until subsequ
   assert.ok(leakedName);
   await unlink(path.join(root, 'source-bytes', leakedName));
 
-  const reclaimed = repo.reconcileSourceStorageAccounting();
+  const reclaimed = repoAfterRestart.reconcileSourceStorageAccounting();
   assert.equal(reclaimed.unreferencedBytes, 0);
   assert.equal(reclaimed.unreferencedBlobCount, 0);
   assert.equal(reclaimed.totalAccountedBytes, baselineBytes);
 
-  const admitted = await repo.ingestBuffer(project.projectId, 'now-fits.png', makeValidPng(payloadSize), false);
+  const admitted = await repoAfterRestart.ingestBuffer(project.projectId, 'now-fits.png', makeValidPng(payloadSize), false);
   assert.equal(admitted.file.status, 'parsed');
 });
 
 test('existing over-limit projects remain readable while new storage-increasing writes are refused', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-over-limit-readable-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-over-limit-readable-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
 
-  const first = new ProjectRepository(root);
+  const first = await createLeasedTestProjectRepository(path.dirname(root));
   await first.ensureInitialized();
   const project = first.createProject({ name: 'Existing Over Limit', publicationTitle: 'Journal' });
   const savedPng = makeValidPng(1024, 0x5a);
   const uploaded = await first.ingestBuffer(project.projectId, 'existing.png', savedPng, false);
 
   // Reopen with a cap far below current physical storage
-  const reopened = new ProjectRepository(root, undefined, { maxStoredBytes: 64 });
+  await releaseLeasedTestProjectRepository(first);
+  const reopened = await createLeasedTestProjectRepository(path.dirname(root), { limits: { maxStoredBytes: 64 } });
   await reopened.ensureInitialized();
 
   assert.equal(reopened.listProjects().some((p) => p.projectId === project.projectId), true);
@@ -857,10 +884,10 @@ test('unexpected symlinks, non-regular entries, hard-linked blobs, and metadata 
   ];
 
   for (const testCase of cases) {
-    const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-unexpected-fs-'));
-    t.after(async () => rm(root, { recursive: true, force: true }));
+    const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-unexpected-fs-')), 'projects-v1');
+    t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
 
-    const first = new ProjectRepository(root);
+    const first = await createLeasedTestProjectRepository(path.dirname(root));
     await first.ensureInitialized();
     const project = first.createProject({ name: `Case ${testCase.name}`, publicationTitle: 'Journal' });
     const existingPng = makeValidPng(128, 0x61);
@@ -870,7 +897,8 @@ test('unexpected symlinks, non-regular entries, hard-linked blobs, and metadata 
     const plantedPath = await testCase.setup(root, blobsDir, project.projectId, first);
     const entriesBeforeReopen = new Set(await readdir(blobsDir));
 
-    const reopened = new ProjectRepository(root);
+  await releaseLeasedTestProjectRepository(first);
+    const reopened = await createLeasedTestProjectRepository(path.dirname(root));
     await reopened.ensureInitialized();
 
     // Existing data remains readable and no historical/planted entries were deleted
@@ -917,8 +945,8 @@ test('FW-STITCH-REF-004-R2: read-only ProjectRepository fails closed on uninitia
   assert.deepEqual(await readdir(base), []);
 
   // 2. Ordinary read-write app repository initializes, seeds sample data, and persists writes normally
-  const appRoot = path.join(base, 'app-projects-v1');
-  const appRepo = new ProjectRepository(appRoot);
+  const appRoot = path.join(base, 'app-projects-v1', 'projects-v1');
+  const appRepo = await createLeasedTestProjectRepository(path.dirname(appRoot));
   assert.equal(appRepo.isReadOnly, false);
   assert.equal(appRepo.accessMode, 'read-write');
   await appRepo.ensureInitialized();
@@ -967,15 +995,15 @@ test('FW-STITCH-REF-004-R2: read-only ProjectRepository fails closed on uninitia
 });
 
 test('FW-STITCH-R43 (1): mutating a buffer returned by getFileBuffer() cannot corrupt the committed snapshot across pre-commit rollback', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-r43-buffer-rollback-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-r43-buffer-rollback-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
 
   let failStage: 'manifest-write' | 'manifest-rename' | null = null;
-  const repository = new ProjectRepository(root, (stage) => {
+  const repository = await createLeasedTestProjectRepository(path.dirname(root), { fault: (stage) => {
     if (failStage !== null && stage === failStage) {
       throw new Error(`injected ${stage} failure`);
     }
-  });
+  } });
   await repository.ensureInitialized();
 
   const project = repository.createProject({ name: 'Rollback Isolation', publicationTitle: 'Synthetic Journal' });
@@ -1036,15 +1064,16 @@ test('FW-STITCH-R43 (1): mutating a buffer returned by getFileBuffer() cannot co
   assert.equal(persistedRecord.sizeBytes, originalBytes.byteLength);
 
   // Reopened repository must load cleanly and return the exact original bytes
-  const reopened = new ProjectRepository(root);
+  await releaseLeasedTestProjectRepository(repository);
+  const reopened = await createLeasedTestProjectRepository(path.dirname(root));
   await reopened.ensureInitialized();
   assert.deepEqual(reopened.getFileBuffer(ingested.file.fileId), originalBytes);
   assert.equal(reopened.getFile(ingested.file.fileId)?.sha256, expectedSha256);
 });
 
 test('FW-STITCH-R43 (2): bounded manifest limit prevents repeated rejected/unsupported uploads from creating an unopenable manifest', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-r43-manifest-bound-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
+  const root = path.join(await mkdtemp(path.join(os.tmpdir(), 'folioweave-r43-manifest-bound-')), 'projects-v1');
+  t.after(async () => rm(path.dirname(root), { recursive: true, force: true }));
 
   // Invalid maxManifestBytes values are rejected at construction time
   assert.throws(() => new ProjectRepository(root, undefined, { maxManifestBytes: 0 }), /Invalid maxManifestBytes/);
@@ -1055,7 +1084,7 @@ test('FW-STITCH-R43 (2): bounded manifest limit prevents repeated rejected/unsup
   );
 
   // Bootstrap a valid workspace and measure its baseline manifest size
-  const bootstrap = new ProjectRepository(root);
+  const bootstrap = await createLeasedTestProjectRepository(path.dirname(root));
   await bootstrap.ensureInitialized();
   const project = bootstrap.createProject({ name: 'Manifest Bound', publicationTitle: 'Synthetic Journal' });
   const manifestPath = path.join(root, 'workspace-v1.json');
@@ -1065,7 +1094,8 @@ test('FW-STITCH-R43 (2): bounded manifest limit prevents repeated rejected/unsup
 
   // Configure a small deterministic manifest ceiling above baseline (room for a few metadata records, not unbounded growth)
   const smallManifestLimit = baselineSize + 2200;
-  const repo = new ProjectRepository(root, undefined, { maxManifestBytes: smallManifestLimit });
+  await releaseLeasedTestProjectRepository(bootstrap);
+  const repo = await createLeasedTestProjectRepository(path.dirname(root), { limits: { maxManifestBytes: smallManifestLimit } });
   await repo.ensureInitialized();
 
   // 1. Unsupported .indd and rejected .idml/.docx records stay explicit and never persist blobs while under the limit
@@ -1147,14 +1177,16 @@ test('FW-STITCH-R43 (2): bounded manifest limit prevents repeated rejected/unsup
   assert.deepEqual(repo.getSourceStorageAccounting(), accountingBeforeAccepted);
 
   // 5. Reopening with both the configured small limit and the default startup limit must succeed cleanly
-  const reopenedSmall = new ProjectRepository(root, undefined, { maxManifestBytes: smallManifestLimit });
+  await releaseLeasedTestProjectRepository(repo);
+  const reopenedSmall = await createLeasedTestProjectRepository(path.dirname(root), { limits: { maxManifestBytes: smallManifestLimit } });
   await reopenedSmall.ensureInitialized();
   const reopenedFiles = reopenedSmall.getWorkspaceSnapshot(project.projectId)!.files;
   assert.deepEqual(reopenedFiles.map((f) => f.fileId), lastValidFileIds);
   assert.ok(reopenedFiles.some((f) => f.status === 'unsupported'));
   assert.ok(reopenedFiles.some((f) => f.status === 'rejected'));
 
-  const reopenedDefault = new ProjectRepository(root);
+  await releaseLeasedTestProjectRepository(reopenedSmall);
+  const reopenedDefault = await createLeasedTestProjectRepository(path.dirname(root));
   await reopenedDefault.ensureInitialized();
   assert.deepEqual(
     reopenedDefault.getWorkspaceSnapshot(project.projectId)!.files.map((f) => f.fileId),
