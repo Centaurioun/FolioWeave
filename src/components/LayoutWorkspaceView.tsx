@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -278,6 +278,10 @@ interface LayoutWorkspaceViewProps {
   archetypes?: LayoutArchetype[];
   selectedArticleId?: string | null;
   onSelectArticle?: (articleId: string) => void;
+  selectedIdmlFileId?: string;
+  onSelectIdmlFile?: (fileId: string) => void;
+  selectedPdfFileId?: string;
+  onSelectPdfFile?: (fileId: string) => void;
   onValidateOperation: (payload: {
     fileId: string;
     operation: EditOperation;
@@ -315,6 +319,10 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   archetypes = [],
   selectedArticleId = null,
   onSelectArticle,
+  selectedIdmlFileId = '',
+  onSelectIdmlFile,
+  selectedPdfFileId = '',
+  onSelectPdfFile,
   onValidateOperation,
   onRequestAISuggestion,
   aiProposalsByArticleId = {},
@@ -338,10 +346,6 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   const pdfFiles = useMemo(() => files.filter((f) => f.kind === 'pdf'), [files]);
 
   const [previewMode, setPreviewMode] = useState<'idml-schematic' | 'source-pdf' | 'comparison'>('idml-schematic');
-  const [selectedIdmlFileId, setSelectedIdmlFileId] = useState<string>(
-    idmlFiles[0]?.fileId ?? ''
-  );
-  const [selectedPdfFileId, setSelectedPdfFileId] = useState<string>(pdfFiles[0]?.fileId ?? '');
   const [selectedSpreadIndex, setSelectedSpreadIndex] = useState(0);
   const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
   const [geometryLayers, setGeometryLayers] = useState<GeometryLayers>(DEFAULT_GEOMETRY_LAYERS);
@@ -361,22 +365,67 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     text: string;
   } | null>(null);
 
+  const resolvedIdmlFileId = useMemo(() => {
+    if (selectedIdmlFileId && idmlFiles.some((f) => f.fileId === selectedIdmlFileId)) {
+      return selectedIdmlFileId;
+    }
+    return idmlFiles[0]?.fileId ?? '';
+  }, [idmlFiles, selectedIdmlFileId]);
+
+  const activePdfFile = useMemo(
+    () => pdfFiles.find((f) => f.fileId === selectedPdfFileId) ?? pdfFiles[0] ?? null,
+    [pdfFiles, selectedPdfFileId]
+  );
+  const resolvedPdfFileId = activePdfFile?.fileId ?? '';
+
   const activeReport = useMemo(() => {
-    const id = selectedIdmlFileId || idmlFiles[0]?.fileId;
-    return id ? idmlReports[id] : undefined;
-  }, [idmlFiles, idmlReports, selectedIdmlFileId]);
+    return resolvedIdmlFileId ? idmlReports[resolvedIdmlFileId] : undefined;
+  }, [idmlReports, resolvedIdmlFileId]);
 
   const activeSpread = useMemo(() => {
     if (!activeReport) return null;
     return activeReport.spreads[selectedSpreadIndex] ?? activeReport.spreads[0] ?? null;
   }, [activeReport, selectedSpreadIndex]);
 
+  const previousWorkspaceContextRef = useRef({
+    projectId,
+    idmlFileId: resolvedIdmlFileId,
+  });
+  const workspaceContextEpochRef = useRef(0);
+
+  useEffect(() => {
+    const previous = previousWorkspaceContextRef.current;
+    if (previous.projectId === projectId && previous.idmlFileId === resolvedIdmlFileId) {
+      return;
+    }
+    workspaceContextEpochRef.current += 1;
+    previousWorkspaceContextRef.current = {
+      projectId,
+      idmlFileId: resolvedIdmlFileId,
+    };
+    setSelectedSpreadIndex(0);
+    setSelectedFrameId(null);
+    setSelectedStoryId(null);
+    if (previous.projectId !== projectId) {
+      setLocalAiArticleId('');
+    }
+    setValidationResult(null);
+    setComposerMappings([]);
+    setComposerConfirmed(false);
+    setComposerStatus('idle');
+    setComposerMessage('');
+    setComposedRecord(null);
+    setSelectedCompositionId('');
+  }, [projectId, resolvedIdmlFileId]);
+
   useEffect(() => {
     if (!workspaceSelection) return;
     const targetFile = idmlFiles.find((file) => file.fileId === workspaceSelection.fileId);
     const report = targetFile ? idmlReports[targetFile.fileId] : undefined;
     if (!report) return;
-    setSelectedIdmlFileId(report.fileId);
+    if (report.fileId !== selectedIdmlFileId) {
+      onSelectIdmlFile?.(report.fileId);
+    }
     const spreadIndex = workspaceSelection.spreadId ? report.spreads.findIndex((spread) => spread.spreadId === workspaceSelection.spreadId) : -1;
     setSelectedSpreadIndex(spreadIndex >= 0 ? spreadIndex : 0);
     const requestedFrame = workspaceSelection.frameId ? [...report.textFrames, ...report.imageFrames].find((item) => item.frameId === workspaceSelection.frameId) : undefined;
@@ -388,7 +437,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     const storyMatchesFrame = !frame || frameStoryId === requestedStory?.storyId;
     const storyMatchesSpread = !workspaceSelection.spreadId || requestedStory?.referencedOnSpreadIds.includes(workspaceSelection.spreadId);
     setSelectedStoryId(requestedStory && storyMatchesFrame && storyMatchesSpread ? requestedStory.storyId : null);
-  }, [idmlFiles, idmlReports, workspaceSelection]);
+  }, [idmlFiles, idmlReports, onSelectIdmlFile, selectedIdmlFileId, workspaceSelection]);
 
   const spreadFrames = useMemo(() => {
     if (!activeReport || !activeSpread) return [];
@@ -440,6 +489,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
 
   const handleTestOperation = async (targetStoryId: string) => {
     if (!activeReport) return;
+    const operationEpoch = workspaceContextEpochRef.current;
     const preservedFrame = activeReport.textFrames.find((frame) => frame.parentStoryId === targetStoryId);
     const op: EditOperation = {
       schemaVersion: SCHEMA_VERSION,
@@ -467,6 +517,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
       fileId: activeReport.fileId,
       operation: op,
     });
+    if (operationEpoch !== workspaceContextEpochRef.current) return;
 
     setValidationResult({
       valid: res.valid,
@@ -477,21 +528,24 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   };
 
   const handleCompose = async (request: IssueCompositionRequest) => {
-    if (!selectedIdmlFileId || !onComposeIssue || !plan || request.projectId !== projectId || request.planId !== plan.planId || request.planVersion !== plan.version || request.idmlSourceFileId !== selectedIdmlFileId) {
+    if (!resolvedIdmlFileId || !onComposeIssue || !plan || request.projectId !== projectId || request.planId !== plan.planId || request.planVersion !== plan.version || request.idmlSourceFileId !== resolvedIdmlFileId) {
       setComposerStatus('refused');
       setComposerMessage('Proje, IDML kaynağı veya sayı planı teklif onayından sonra değişti.');
       setComposerConfirmed(false);
       return;
     }
+    const operationEpoch = workspaceContextEpochRef.current;
     setComposerStatus('loading');
     setComposerMessage('');
     try {
       const result = await onComposeIssue(request);
+      if (operationEpoch !== workspaceContextEpochRef.current) return;
       setComposedRecord(result.composition);
       setSelectedCompositionId(result.composition.compositionId);
       setComposerStatus('success');
       setComposerMessage(`Tamamlanmış kayıt ${result.composition.compositionId} olarak kaydedildi.`);
     } catch (error) {
+      if (operationEpoch !== workspaceContextEpochRef.current) return;
       setComposerStatus('error');
       setComposerMessage((error as Error).message);
     }
@@ -570,9 +624,9 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
             </label>
             <select
               id="workspace-idml-select"
-              value={activeReport?.fileId ?? ''}
+              value={resolvedIdmlFileId}
               onChange={(e) => {
-                setSelectedIdmlFileId(e.target.value);
+                onSelectIdmlFile?.(e.target.value);
                 setSelectedSpreadIndex(0);
                 setSelectedFrameId(null);
                 setSelectedStoryId(null);
@@ -582,6 +636,8 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                 setComposerConfirmed(false);
                 setComposedRecord(null);
                 setComposerStatus('idle');
+                setComposerMessage('');
+                setSelectedCompositionId('');
               }}
               className="w-full px-2.5 py-1.5 text-xs bg-white border border-[#D6CEBE] rounded text-[#1C1917]"
             >
@@ -676,7 +732,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
         {/* COLUMN 2: SAYFA / PROVA CANVAS (5 cols) */}
         <div className={`${previewMode === 'comparison' ? 'xl:col-span-9' : 'xl:col-span-5'} min-w-0 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-4 space-y-4`}>
           {previewMode === 'comparison' ? (
-            <EditorialComparisonView mode="comparison" files={files} report={activeReport} selectedPdfFileId={selectedPdfFileId} onSelectPdf={setSelectedPdfFileId}>
+            <EditorialComparisonView mode="comparison" files={files} report={activeReport} selectedPdfFileId={resolvedPdfFileId} onSelectPdf={(fileId) => onSelectPdfFile?.(fileId)}>
               {activeSpread ? <div className="border border-[#D6CEBE] bg-[#EBE6DF] p-4 rounded-md"><div className="mb-2 text-xs font-mono">Forma: {activeSpread.spreadId} · Sayfalar: {activeSpread.pages.map((p) => p.name).join(" – ")}</div><StructuralSpreadCanvas activeSpread={activeSpread} spreadImages={spreadImages} spreadFrames={spreadFrames} selectedFrameId={selectedFrameId} layers={geometryLayers} findings={activeReport?.findings} onSelectFrame={handleSelectFrame} />{activeReport && <StructuralGeometryInspector report={activeReport} spreadId={activeSpread.spreadId} selectedFrameId={selectedFrameId} layers={geometryLayers} onToggleLayer={toggleGeometryLayer} onSelectFrame={handleSelectFrame} />}</div> : <p className="p-12 text-center text-sm">Görüntülenecek IDML formasını bulunamadı.</p>}
             </EditorialComparisonView>
           ) : previewMode === 'source-pdf' ? (
@@ -688,8 +744,8 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                 {pdfFiles.length > 1 && (
                   <select
                     aria-label="Kaynak PDF dosyası seçin"
-                    value={selectedPdfFileId}
-                    onChange={(e) => setSelectedPdfFileId(e.target.value)}
+                    value={resolvedPdfFileId}
+                    onChange={(e) => onSelectPdfFile?.(e.target.value)}
                     className="px-2 py-1 bg-white border border-[#93C5FD] rounded text-xs"
                   >
                     {pdfFiles.map((pf) => (
@@ -701,16 +757,14 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                 )}
               </div>
 
-              {pdfFiles.length === 0 ? (
+              {!activePdfFile ? (
                 <div className="p-12 text-center text-sm text-[#57534E] border border-dashed border-[#D6CEBE] rounded">
                   Henüz yüklenmiş bir kaynak PDF provası yok.
                 </div>
               ) : (
                 <div className="border border-[#D6CEBE] rounded bg-white overflow-hidden">
                   <object
-                    data={`/api/files/${encodeURIComponent(
-                      selectedPdfFileId || pdfFiles[0].fileId
-                    )}/download?inline=1`}
+                    data={`/api/files/${encodeURIComponent(activePdfFile.fileId)}/download?inline=1`}
                     type="application/pdf"
                     className="w-full h-[520px]"
                     aria-label="Kaynak PDF Provası Görüntüleyici"
@@ -720,12 +774,10 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                         Tarayıcı gömülü PDF eklentisi devre dışı. Kaynak PDF provasını doğrudan indirebilirsiniz:
                       </p>
                       <a
-                        href={`/api/files/${encodeURIComponent(
-                          selectedPdfFileId || pdfFiles[0].fileId
-                        )}/download`}
+                        href={`/api/files/${encodeURIComponent(activePdfFile.fileId)}/download`}
                         className="inline-block px-4 py-2 bg-[#1C1917] text-white rounded"
                       >
-                        Kaynak PDF Dosyasını İndir ({pdfFiles[0].originalName})
+                        Kaynak PDF Dosyasını İndir ({activePdfFile.originalName})
                       </a>
                     </div>
                   </object>
@@ -967,13 +1019,15 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
           projectId={projectId}
           plan={plan}
           idmlSources={idmlFiles.filter((file) => !file.isSampleData)}
-          sourceIdmlFileId={selectedIdmlFileId}
+          sourceIdmlFileId={resolvedIdmlFileId}
           onSourceIdmlFileIdChange={(fileId) => {
-            setSelectedIdmlFileId(fileId);
+            onSelectIdmlFile?.(fileId);
             setComposerMappings([]);
             setComposerConfirmed(false);
             setComposedRecord(null);
             setComposerStatus('idle');
+            setComposerMessage('');
+            setSelectedCompositionId('');
             setSelectedStoryId(null);
             setSelectedFrameId(null);
             setSelectedSpreadIndex(0);

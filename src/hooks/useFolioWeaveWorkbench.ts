@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import type {
   AIArticleProposal,
   EditOperation,
   IssueCompositionRequest,
   IssuePlanArticleItem,
   ProjectRecord,
+  UploadedFileRecord,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import {
@@ -186,6 +187,63 @@ export function evaluateProjectSwitch(input: {
   };
 }
 
+export interface WorkspaceFileSelection {
+  selectedFileId: string | null;
+  selectedIdmlFileId: string;
+  selectedPdfFileId: string;
+}
+
+export function createEmptyWorkspaceFileSelection(): WorkspaceFileSelection {
+  return {
+    selectedFileId: null,
+    selectedIdmlFileId: '',
+    selectedPdfFileId: '',
+  };
+}
+
+export function reconcileWorkspaceFileSelection(
+  files: readonly UploadedFileRecord[],
+  current: WorkspaceFileSelection
+): WorkspaceFileSelection {
+  const archiveFiles = files.filter(
+    (file) => file.kind === 'idml' || file.kind === 'pdf' || file.kind === 'unsupported'
+  );
+  const idmlFiles = files.filter((file) => file.kind === 'idml');
+  const pdfFiles = files.filter((file) => file.kind === 'pdf');
+
+  const selectedFileId =
+    current.selectedFileId && archiveFiles.some((file) => file.fileId === current.selectedFileId)
+      ? current.selectedFileId
+      : (archiveFiles[0]?.fileId ?? null);
+  const selectedIdmlFileId =
+    current.selectedIdmlFileId && idmlFiles.some((file) => file.fileId === current.selectedIdmlFileId)
+      ? current.selectedIdmlFileId
+      : (idmlFiles[0]?.fileId ?? '');
+  const selectedPdfFileId =
+    current.selectedPdfFileId && pdfFiles.some((file) => file.fileId === current.selectedPdfFileId)
+      ? current.selectedPdfFileId
+      : (pdfFiles[0]?.fileId ?? '');
+
+  return {
+    selectedFileId,
+    selectedIdmlFileId,
+    selectedPdfFileId,
+  };
+}
+
+export function resolveArchiveFileSelection(
+  files: readonly UploadedFileRecord[],
+  fileId: string,
+  current: WorkspaceFileSelection
+): WorkspaceFileSelection {
+  const target = files.find((file) => file.fileId === fileId);
+  return {
+    selectedFileId: fileId,
+    selectedIdmlFileId: target?.kind === 'idml' ? target.fileId : current.selectedIdmlFileId,
+    selectedPdfFileId: target?.kind === 'pdf' ? target.fileId : current.selectedPdfFileId,
+  };
+}
+
 export function resolvePreferredProjectId(
   projects: readonly ProjectRecord[],
   currentProjectId: string,
@@ -287,6 +345,151 @@ export function buildProductionSteps(
   ];
 }
 
+export interface WorkspaceSessionToken {
+  readonly sessionId: number;
+  readonly projectId: string;
+}
+
+export interface WorkspaceOperationHandle {
+  readonly operationId: number;
+  readonly session: WorkspaceSessionToken;
+  readonly isCurrent: () => boolean;
+  readonly finish: () => void;
+}
+
+export interface WorkspaceRefreshHandle {
+  readonly refreshId: number;
+  readonly session: WorkspaceSessionToken;
+  readonly isCurrent: () => boolean;
+  readonly finish: () => void;
+}
+
+export interface WorkspaceSessionController {
+  readonly getCurrentSession: () => WorkspaceSessionToken;
+  readonly isSessionCurrent: (session: WorkspaceSessionToken) => boolean;
+  readonly isBusy: () => boolean;
+  readonly activateProject: (projectId: string) => WorkspaceSessionToken;
+  readonly beginOperation: (options?: {
+    trackBusy?: boolean;
+    session?: WorkspaceSessionToken;
+  }) => WorkspaceOperationHandle;
+  readonly beginSnapshotRefresh: (
+    projectId: string,
+    options?: {
+      trackBusy?: boolean;
+      boundSession?: WorkspaceSessionToken;
+    }
+  ) => WorkspaceRefreshHandle | null;
+}
+
+export function createWorkspaceSessionController(
+  initialProjectId = '',
+  onBusyChange?: (isBusy: boolean) => void
+): WorkspaceSessionController {
+  let currentSession: WorkspaceSessionToken = {
+    sessionId: 1,
+    projectId: initialProjectId,
+  };
+  let nextOperationId = 0;
+  let latestRefreshId = 0;
+  const activeBusyOps = new Set<number>();
+
+  const notifyBusy = () => {
+    onBusyChange?.(activeBusyOps.size > 0);
+  };
+
+  const isSessionCurrent = (session: WorkspaceSessionToken): boolean =>
+    session.sessionId === currentSession.sessionId &&
+    session.projectId === currentSession.projectId;
+
+  const activateProject = (projectId: string): WorkspaceSessionToken => {
+    const wasBusy = activeBusyOps.size > 0;
+    currentSession = {
+      sessionId: currentSession.sessionId + 1,
+      projectId,
+    };
+    activeBusyOps.clear();
+    if (wasBusy) {
+      notifyBusy();
+    }
+    return currentSession;
+  };
+
+  const beginOperation = (options?: {
+    trackBusy?: boolean;
+    session?: WorkspaceSessionToken;
+  }): WorkspaceOperationHandle => {
+    const session = options?.session ?? currentSession;
+    const trackBusy = options?.trackBusy ?? false;
+    const operationId = ++nextOperationId;
+    let finished = false;
+
+    if (trackBusy && isSessionCurrent(session)) {
+      activeBusyOps.add(operationId);
+      notifyBusy();
+    }
+
+    return {
+      operationId,
+      session,
+      isCurrent: () => isSessionCurrent(session),
+      finish: () => {
+        if (finished) return;
+        finished = true;
+        if (!trackBusy) return;
+        if (activeBusyOps.delete(operationId) && isSessionCurrent(session)) {
+          notifyBusy();
+        }
+      },
+    };
+  };
+
+  const beginSnapshotRefresh = (
+    projectId: string,
+    options?: {
+      trackBusy?: boolean;
+      boundSession?: WorkspaceSessionToken;
+    }
+  ): WorkspaceRefreshHandle | null => {
+    const session = options?.boundSession ?? currentSession;
+    if (!isSessionCurrent(session) || session.projectId !== projectId) {
+      return null;
+    }
+    const refreshId = ++nextOperationId;
+    latestRefreshId = refreshId;
+    const trackBusy = options?.trackBusy ?? Boolean(projectId);
+    let finished = false;
+
+    if (trackBusy) {
+      activeBusyOps.add(refreshId);
+      notifyBusy();
+    }
+
+    return {
+      refreshId,
+      session,
+      isCurrent: () => isSessionCurrent(session) && latestRefreshId === refreshId,
+      finish: () => {
+        if (finished) return;
+        finished = true;
+        if (!trackBusy) return;
+        if (activeBusyOps.delete(refreshId) && isSessionCurrent(session)) {
+          notifyBusy();
+        }
+      },
+    };
+  };
+
+  return {
+    getCurrentSession: () => currentSession,
+    isSessionCurrent,
+    isBusy: () => activeBusyOps.size > 0,
+    activateProject,
+    beginOperation,
+    beginSnapshotRefresh,
+  };
+}
+
 function readStoredProjectId(): string {
   try {
     return window.localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY) ?? '';
@@ -302,7 +505,10 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(readStoredProjectId);
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
+  const activeSnapshot = snapshot?.project.projectId === selectedProjectId ? snapshot : null;
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
+  const [selectedIdmlFileId, setSelectedIdmlFileId] = useState<string>('');
+  const [selectedPdfFileId, setSelectedPdfFileId] = useState<string>('');
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
   const [designerSelection, setDesignerSelection] = useState<DesignerWorkspaceSelection | null>(null);
   const [aiProposals, setAiProposals] = useState<Record<string, AIArticleProposal>>({});
@@ -315,6 +521,11 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   // UI states
   const [isBusy, setIsBusy] = useState<boolean>(false);
   const [statusBanner, setStatusBanner] = useState<StatusBannerState | null>(null);
+  const sessionControllerRef = useRef<WorkspaceSessionController | null>(null);
+  if (sessionControllerRef.current === null) {
+    sessionControllerRef.current = createWorkspaceSessionController(selectedProjectId, setIsBusy);
+  }
+  const sessionController = sessionControllerRef.current;
 
   // New project form state
   const [showNewProjectForm, setShowNewProjectForm] = useState(false);
@@ -340,6 +551,56 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     [activeNav, hasUnsavedIssuePlanChanges]
   );
 
+  const resetProjectSelectionState = useCallback(() => {
+    const empty = createEmptyWorkspaceFileSelection();
+    setSelectedFileId(empty.selectedFileId);
+    setSelectedIdmlFileId(empty.selectedIdmlFileId);
+    setSelectedPdfFileId(empty.selectedPdfFileId);
+    setSelectedArticleId(null);
+    setDesignerSelection(null);
+    setAiConsentDraft(null);
+    setAiProposals({});
+    setAiNoMatchByArticleId({});
+    setAiErrorByArticleId({});
+    setPendingIssuePlanArchetypeDrafts([]);
+  }, []);
+
+  const selectArchiveFile = useCallback(
+    (fileId: string) => {
+      const files = activeSnapshot?.files ?? [];
+      const target = files.find((file) => file.fileId === fileId);
+      setSelectedFileId(fileId);
+      if (target?.kind === 'idml') {
+        setSelectedIdmlFileId(target.fileId);
+      } else if (target?.kind === 'pdf') {
+        setSelectedPdfFileId(target.fileId);
+      }
+    },
+    [activeSnapshot]
+  );
+
+  const selectIdmlFile = useCallback((fileId: string) => {
+    setSelectedIdmlFileId(fileId);
+    if (fileId) {
+      setSelectedFileId(fileId);
+    }
+  }, []);
+
+  const selectPdfFile = useCallback((fileId: string) => {
+    setSelectedPdfFileId(fileId);
+    if (fileId) {
+      setSelectedFileId(fileId);
+    }
+  }, []);
+
+  const activateProjectSession = useCallback(
+    (nextProjectId: string) => {
+      sessionController.activateProject(nextProjectId);
+      setSelectedProjectId(nextProjectId);
+    },
+    [sessionController]
+  );
+
   const selectProject = useCallback(
     (nextProjectId: string): boolean => {
       const outcome = evaluateProjectSwitch({
@@ -351,15 +612,20 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         setStatusBanner({ type: 'info', text: outcome.blockedMessage });
         return false;
       }
-      setSelectedProjectId(outcome.nextProjectId);
-      setAiConsentDraft(null);
-      setAiProposals({});
-      setAiNoMatchByArticleId({});
-      setAiErrorByArticleId({});
-      setPendingIssuePlanArchetypeDrafts([]);
+      if (outcome.nextProjectId !== selectedProjectId) {
+        resetProjectSelectionState();
+        setStatusBanner(null);
+        activateProjectSession(outcome.nextProjectId);
+      }
       return true;
     },
-    [activeNav, hasUnsavedIssuePlanChanges]
+    [
+      activateProjectSession,
+      activeNav,
+      hasUnsavedIssuePlanChanges,
+      resetProjectSelectionState,
+      selectedProjectId,
+    ]
   );
 
   const openNewProjectPanel = useCallback(
@@ -379,55 +645,107 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   );
 
   const refreshWorkspace = useCallback(
-    async (projectId: string) => {
+    async (projectId: string, boundSession?: WorkspaceSessionToken): Promise<boolean> => {
+      const refresh = sessionController.beginSnapshotRefresh(projectId, {
+        trackBusy: Boolean(projectId),
+        boundSession,
+      });
+      if (!refresh) return false;
+
       if (!projectId) {
         try {
           const [healthData, projList] = await Promise.all([
             apiClient.getHealth(),
             apiClient.listProjects(),
           ]);
+          if (!refresh.isCurrent()) return false;
           setHealth(healthData);
           setProjects(projList.projects);
           setSnapshot(null);
+          resetProjectSelectionState();
           let preferred: string | null = null;
           try {
             preferred = window.localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY);
           } catch {
             preferred = null;
           }
-          setSelectedProjectId((current) =>
-            resolvePreferredProjectId(projList.projects, current, preferred)
+          const resolvedProjectId = resolvePreferredProjectId(
+            projList.projects,
+            sessionController.getCurrentSession().projectId,
+            preferred
           );
+          if (resolvedProjectId !== sessionController.getCurrentSession().projectId) {
+            activateProjectSession(resolvedProjectId);
+          }
+          return true;
         } catch (err) {
+          if (!refresh.isCurrent()) return false;
           setStatusBanner({ type: 'error', text: (err as Error).message });
+          return false;
+        } finally {
+          refresh.finish();
         }
-        return;
       }
-      setIsBusy(true);
+
       try {
         const [healthData, projList] = await Promise.all([
           apiClient.getHealth(),
           apiClient.listProjects(),
         ]);
+        if (!refresh.isCurrent()) return false;
         setHealth(healthData);
         setProjects(projList.projects);
         if (!projList.projects.some((project) => project.projectId === projectId)) {
           setSnapshot(null);
-          setSelectedProjectId(projList.projects[0]?.projectId ?? '');
-          return;
+          resetProjectSelectionState();
+          activateProjectSession(projList.projects[0]?.projectId ?? '');
+          return false;
         }
         const snap = await apiClient.getProjectSnapshot(projectId);
+        if (!refresh.isCurrent()) return false;
         setSnapshot(snap);
+        setSelectedFileId((current) =>
+          reconcileWorkspaceFileSelection(snap.files, {
+            selectedFileId: current,
+            selectedIdmlFileId: '',
+            selectedPdfFileId: '',
+          }).selectedFileId
+        );
+        setSelectedIdmlFileId((current) =>
+          reconcileWorkspaceFileSelection(snap.files, {
+            selectedFileId: null,
+            selectedIdmlFileId: current,
+            selectedPdfFileId: '',
+          }).selectedIdmlFileId
+        );
+        setSelectedPdfFileId((current) =>
+          reconcileWorkspaceFileSelection(snap.files, {
+            selectedFileId: null,
+            selectedIdmlFileId: '',
+            selectedPdfFileId: current,
+          }).selectedPdfFileId
+        );
+        setSelectedArticleId((current) =>
+          current && snap.articles.some((article) => article.articleId === current)
+            ? current
+            : (snap.articles[0]?.articleId ?? null)
+        );
+        setDesignerSelection((current) =>
+          current ? resolveSafeDesignerSelection(snap, current) : null
+        );
+        return true;
       } catch (err) {
+        if (!refresh.isCurrent()) return false;
         setStatusBanner({
           type: 'error',
           text: (err as Error).message,
         });
+        return false;
       } finally {
-        setIsBusy(false);
+        refresh.finish();
       }
     },
-    [apiClient]
+    [activateProjectSession, apiClient, resetProjectSelectionState, sessionController]
   );
 
   useEffect(() => {
@@ -443,53 +761,74 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     }
   }, [selectedProjectId]);
 
-  const handleUploadFile = async (file: File) => {
-    setIsBusy(true);
-    setStatusBanner(null);
-    try {
-      const res = await apiClient.uploadFile(selectedProjectId, file);
-      await refreshWorkspace(selectedProjectId);
+  const applyIngestedFileResult = useCallback(
+    async (
+      op: WorkspaceOperationHandle,
+      res: { file: UploadedFileRecord; article?: { articleId: string } },
+      banner: StatusBannerState
+    ) => {
+      if (!op.isCurrent()) return;
+      const refreshed = await refreshWorkspace(op.session.projectId, op.session);
+      if (!op.isCurrent() || !refreshed) return;
       setSelectedFileId(res.file.fileId);
+      if (res.file.kind === 'idml') {
+        setSelectedIdmlFileId(res.file.fileId);
+      } else if (res.file.kind === 'pdf') {
+        setSelectedPdfFileId(res.file.fileId);
+      }
       if (res.article) {
         setSelectedArticleId(res.article.articleId);
       }
+      setStatusBanner(banner);
+    },
+    [refreshWorkspace]
+  );
+
+  const handleIngestedFileFailure = useCallback(
+    async (op: WorkspaceOperationHandle, errorText: string) => {
+      if (!op.isCurrent()) return;
+      await refreshWorkspace(op.session.projectId, op.session);
+      if (!op.isCurrent()) return;
       setStatusBanner({
+        type: 'error',
+        text: errorText,
+      });
+    },
+    [refreshWorkspace]
+  );
+
+  const handleUploadFile = async (file: File) => {
+    const op = sessionController.beginOperation({ trackBusy: true });
+    setStatusBanner(null);
+    try {
+      const res = await apiClient.uploadFile(op.session.projectId, file);
+      await applyIngestedFileResult(op, res, {
         type: res.file.status === 'unsupported' ? 'info' : 'success',
         text: `"${res.file.originalName}" işlendi (${res.file.status}): ${res.file.statusMessage ?? ''}`,
       });
     } catch (err) {
-      await refreshWorkspace(selectedProjectId);
-      setStatusBanner({
-        type: 'error',
-        text: `Dosya Reddedildi: ${(err as Error).message}`,
-      });
+      await handleIngestedFileFailure(op, `Dosya Reddedildi: ${(err as Error).message}`);
     } finally {
-      setIsBusy(false);
+      op.finish();
     }
   };
 
   const handleLoadFixture = async (fixtureKey: string) => {
-    setIsBusy(true);
+    const op = sessionController.beginOperation({ trackBusy: true });
     setStatusBanner(null);
     try {
-      const res = await apiClient.loadSyntheticFixture(selectedProjectId, fixtureKey);
-      await refreshWorkspace(selectedProjectId);
-      setSelectedFileId(res.file.fileId);
-      if (res.article) {
-        setSelectedArticleId(res.article.articleId);
-      }
-      setStatusBanner({
+      const res = await apiClient.loadSyntheticFixture(op.session.projectId, fixtureKey);
+      await applyIngestedFileResult(op, res, {
         type: 'success',
         text: `Sentetik test fikstürü "${fixtureKey}" gerçek sunucu ayrıştırıcısından geçirildi (SHA-256: ${res.file.sha256.slice(0, 10)}…).`,
       });
     } catch (err) {
-      await refreshWorkspace(selectedProjectId);
-      setStatusBanner({
-        type: 'error',
-        text: `Beklenen Güvenlik/Yapı Reddi (${fixtureKey}): ${(err as Error).message}`,
-      });
+      await handleIngestedFileFailure(
+        op,
+        `Beklenen Güvenlik/Yapı Reddi (${fixtureKey}): ${(err as Error).message}`
+      );
     } finally {
-      setIsBusy(false);
+      op.finish();
     }
   };
 
@@ -502,33 +841,36 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       });
       return;
     }
-    setIsBusy(true);
+    const op = sessionController.beginOperation({ trackBusy: true });
     try {
       const res = await apiClient.createProject({
         name: newProjName,
         publicationTitle: newPubTitle,
         issnOrCode: newIssn,
       });
+      if (!op.isCurrent()) return;
       setNewProjName('');
       setNewPubTitle('');
       setNewIssn('');
       setShowNewProjectForm(false);
-      setSelectedProjectId(res.project.projectId);
+      resetProjectSelectionState();
+      activateProjectSession(res.project.projectId);
       setStatusBanner({
         type: 'success',
         text: `"${res.project.name}" oluşturuldu (Örnek veriden bağımsız temiz çalışma alanı).`,
       });
     } catch (err) {
+      if (!op.isCurrent()) return;
       setStatusBanner({
         type: 'error',
         text: (err as Error).message,
       });
     } finally {
-      setIsBusy(false);
+      op.finish();
     }
   };
 
-  const activeIssuePlan = snapshot?.issuePlans[0] ?? null;
+  const activeIssuePlan = activeSnapshot?.issuePlans[0] ?? null;
 
   const handleSaveIssuePlan = async (
     planId: string,
@@ -542,49 +884,64 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       sectionConstraints?: VersionedIssuePlan['sectionConstraints'];
     }
   ) => {
-    const res = await apiClient.updateIssuePlan(planId, payload);
-    setStatusBanner(null);
-    await refreshWorkspace(selectedProjectId);
-    return { warnings: res.warnings, plan: res.plan };
+    const op = sessionController.beginOperation({ trackBusy: false });
+    try {
+      const res = await apiClient.updateIssuePlan(planId, payload);
+      if (op.isCurrent()) {
+        setStatusBanner(null);
+        await refreshWorkspace(op.session.projectId, op.session);
+      }
+      return { warnings: res.warnings, plan: res.plan };
+    } finally {
+      op.finish();
+    }
   };
 
   const handleComposeIssue = async (input: IssueCompositionRequest) => {
-    if (!snapshot || snapshot.project.isSampleData) {
-      throw new Error('Gerçek bir yayın projesi seçilmelidir; örnek proje salt okunurdur.');
-    }
-    const plan = activeIssuePlan;
-    const layout = snapshot.files.find(
-      (file) => file.fileId === input.idmlSourceFileId && file.kind === 'idml'
-    );
-    if (
-      !plan ||
-      plan.projectId !== selectedProjectId ||
-      plan.planId !== input.planId ||
-      plan.version !== input.planVersion ||
-      input.projectId !== selectedProjectId ||
-      !layout ||
-      layout.sha256 !== input.idmlSourceSha256
-    ) {
-      throw new Error('Proje, kaynak IDML veya sayı planı onaylanan tekliften sonra değişti.');
-    }
-    for (const item of input.articles) {
-      const article = snapshot.articles.find((candidate) => candidate.articleId === item.articleId);
-      const docx = snapshot.files.find(
-        (file) => file.fileId === item.docxFileId && file.kind === 'docx'
+    const op = sessionController.beginOperation({ trackBusy: false });
+    try {
+      const targetProjectId = op.session.projectId;
+      if (!activeSnapshot || activeSnapshot.project.isSampleData) {
+        throw new Error('Gerçek bir yayın projesi seçilmelidir; örnek proje salt okunurdur.');
+      }
+      const plan = activeIssuePlan;
+      const layout = activeSnapshot.files.find(
+        (file) => file.fileId === input.idmlSourceFileId && file.kind === 'idml'
       );
       if (
-        !article ||
-        !docx ||
-        article.sourceFileId !== item.docxFileId ||
-        article.sourceSha256 !== item.docxSha256 ||
-        docx.sha256 !== item.docxSha256
+        !plan ||
+        plan.projectId !== targetProjectId ||
+        plan.planId !== input.planId ||
+        plan.version !== input.planVersion ||
+        input.projectId !== targetProjectId ||
+        !layout ||
+        layout.sha256 !== input.idmlSourceSha256
       ) {
-        throw new Error(`Makale ${item.articleId} kaynağı onaylanan tekliften sonra değişti.`);
+        throw new Error('Proje, kaynak IDML veya sayı planı onaylanan tekliften sonra değişti.');
       }
+      for (const item of input.articles) {
+        const article = activeSnapshot.articles.find((candidate) => candidate.articleId === item.articleId);
+        const docx = activeSnapshot.files.find(
+          (file) => file.fileId === item.docxFileId && file.kind === 'docx'
+        );
+        if (
+          !article ||
+          !docx ||
+          article.sourceFileId !== item.docxFileId ||
+          article.sourceSha256 !== item.docxSha256 ||
+          docx.sha256 !== item.docxSha256
+        ) {
+          throw new Error(`Makale ${item.articleId} kaynağı onaylanan tekliften sonra değişti.`);
+        }
+      }
+      const result = await apiClient.composeIdml(input);
+      if (op.isCurrent()) {
+        await refreshWorkspace(targetProjectId, op.session);
+      }
+      return result;
+    } finally {
+      op.finish();
     }
-    const result = await apiClient.composeIdml(input);
-    await refreshWorkspace(selectedProjectId);
-    return result;
   };
 
   const handleValidateOperation = async (payload: {
@@ -602,16 +959,18 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       });
       return;
     }
-    const resolved = resolveSafeDesignerSelection(snapshot, target);
+    const resolved = resolveSafeDesignerSelection(activeSnapshot, target);
     if (!resolved) return;
 
     setDesignerSelection(resolved);
     if (resolved.articleId) setSelectedArticleId(resolved.articleId);
     setSelectedFileId(resolved.fileId);
+    setSelectedIdmlFileId(resolved.fileId);
     requestNavigation('mizanpaj-calisma-alani');
   };
 
   const handleRequestAISuggestion = async (articleId: string) => {
+    const op = sessionController.beginOperation({ trackBusy: false });
     setStatusBanner(null);
     setAiErrorByArticleId((prev) => {
       if (!(articleId in prev)) return prev;
@@ -626,6 +985,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         isLoadingDisclosure: false,
         disclosureError: null,
       });
+      op.finish();
       return;
     }
     setAiConsentDraft({
@@ -637,6 +997,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     try {
       const disclosure = await apiClient.getAIDisclosure();
       setCachedDisclosure(disclosure);
+      if (!op.isCurrent()) return;
       setAiConsentDraft((current) =>
         current && current.articleId === articleId
           ? {
@@ -648,6 +1009,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
           : current
       );
     } catch {
+      if (!op.isCurrent()) return;
       setAiConsentDraft((current) =>
         current && current.articleId === articleId
           ? {
@@ -658,6 +1020,8 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
             }
           : current
       );
+    } finally {
+      op.finish();
     }
   };
 
@@ -674,7 +1038,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       aiConsentDraft?.disclosure?.disclosureVersion ??
       cachedDisclosure?.disclosureVersion ??
       'gemini-minimized-v1';
-    setIsBusy(true);
+    const op = sessionController.beginOperation({ trackBusy: true });
     setStatusBanner(null);
     setAiErrorByArticleId((prev) => {
       if (!(articleId in prev)) return prev;
@@ -684,15 +1048,17 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     });
     try {
       const { grant } = await apiClient.consentToAISuggestion({
-        projectId: selectedProjectId,
+        projectId: op.session.projectId,
         articleId,
         disclosureVersion,
       });
+      if (!op.isCurrent()) return;
       const res = await apiClient.suggestArticleWithAI({
-        projectId: selectedProjectId,
+        projectId: op.session.projectId,
         articleId,
         grant,
       });
+      if (!op.isCurrent()) return;
       setAiConsentDraft(null);
       if (res.outcome === 'no-match') {
         setAiProposals((prev) => {
@@ -730,6 +1096,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         text: `Gemini (${health?.aiProvider.configuredModel ?? 'yapay zekâ'}) makale için mizanpaj arketipi önerisini üretti. Onaylayıp taslağa aktarabilir veya reddedebilirsiniz.`,
       });
     } catch (err) {
+      if (!op.isCurrent()) return;
       setAiConsentDraft(null);
       const code = err instanceof AISuggestionApiError ? err.code : 'AI_PROVIDER_REQUEST_FAILED';
       const message = (err as Error).message || 'Yapay zekâ isteği tamamlanamadı.';
@@ -742,7 +1109,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         text: message,
       });
     } finally {
-      setIsBusy(false);
+      op.finish();
     }
   };
 
@@ -832,9 +1199,14 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     health,
     projects,
     selectedProjectId,
-    snapshot,
+    snapshot: activeSnapshot,
     selectedFileId,
     setSelectedFileId,
+    selectArchiveFile,
+    selectedIdmlFileId,
+    setSelectedIdmlFileId: selectIdmlFile,
+    selectedPdfFileId,
+    setSelectedPdfFileId: selectPdfFile,
     selectedArticleId,
     setSelectedArticleId,
     designerSelection,
