@@ -509,6 +509,7 @@ export class ProjectRepository {
     }
 
     const fileRows = stmts.listAllFiles.all() as DbRow[];
+    const fileProjectById = new Map<string, string>();
     for (const row of fileRows) {
       const fileId = String(row.file_id);
       const projectId = String(row.project_id);
@@ -533,6 +534,33 @@ export class ProjectRepository {
         parsed.sizeBytes !== sizeBytes
       ) {
         throw new Error('Persisted source file metadata mismatch');
+      }
+      fileProjectById.set(fileId, projectId);
+    }
+
+    const articleRows = this.db!.prepare('SELECT article_id, source_file_id FROM articles').all() as DbRow[];
+    const articleProjectById = new Map<string, string>();
+    for (const row of articleRows) {
+      const sourceProject = fileProjectById.get(String(row.source_file_id));
+      if (!sourceProject) {
+        throw new Error('Persisted DOCX article reference is invalid');
+      }
+      articleProjectById.set(String(row.article_id), sourceProject);
+    }
+
+    const planRows = this.db!.prepare('SELECT plan_id, project_id, plan_json FROM issue_plans').all() as DbRow[];
+    for (const row of planRows) {
+      const plan = VersionedIssuePlanSchema.parse(JSON.parse(String(row.plan_json)));
+      if (plan.planId !== String(row.plan_id) || plan.projectId !== String(row.project_id) || !projectIds.has(plan.projectId)) {
+        throw new Error('Persisted issue plan reference is invalid');
+      }
+      for (const item of plan.articles) {
+        if (articleProjectById.get(item.articleId) !== plan.projectId) {
+          throw new Error('Persisted issue plan contains a foreign or missing article');
+        }
+        if (item.targetIssueFileId && fileProjectById.get(item.targetIssueFileId) !== plan.projectId) {
+          throw new Error('Persisted issue plan contains a foreign layout target');
+        }
       }
     }
   }
