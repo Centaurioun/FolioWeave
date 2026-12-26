@@ -192,7 +192,7 @@ export class ComposerRichObjectGuardError extends Error {
   }
 }
 
-const STORY_METADATA_LOCAL_TAGS = new Set([
+export const STORY_METADATA_LOCAL_TAGS: ReadonlySet<string> = new Set([
   'Properties',
   'StoryPreference',
   'InCopyExportOption',
