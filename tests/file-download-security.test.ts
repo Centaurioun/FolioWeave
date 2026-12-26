@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createServer, request as httpRequest, type Server } from 'node:http';
+import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -224,7 +224,7 @@ test('source downloads block rejected files and apply safe browser headers and i
   const browserDownload = await downloadPromise;
   assert.match(browserDownload.suggestedFilename(), /^article\.docx$/);
 
-  const attacker = await listen(((_req, res) => { res.end('attacker origin'); }) as unknown as Express);
+  const attacker = await listen(((_req: IncomingMessage, res: ServerResponse) => { res.end('attacker origin'); }) as unknown as Express);
   t.after(async () => new Promise<void>((resolve, reject) => attacker.server.close((error) => error ? reject(error) : resolve())));
   await page.goto(attacker.baseUrl);
   const crossOriginResponse = page.waitForResponse((response) => response.url() === downloadUrl);
