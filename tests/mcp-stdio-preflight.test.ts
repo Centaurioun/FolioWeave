@@ -283,7 +283,12 @@ test('stdio subprocess connects over authenticated host IPC and returns bounded 
   await repo.ingestBuffer(project.projectId, 'synthetic-article.docx', docxBuffer, false);
 
   const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
+  const blobsDir = path.join(projectsRoot, 'source-bytes');
   const manifestBeforeHash = crypto.createHash('sha256').update(readFileSync(manifestPath)).digest('hex');
+  const blobsBefore = readdirSync(blobsDir).sort().map((name) => ({
+    name,
+    sha256: crypto.createHash('sha256').update(readFileSync(path.join(blobsDir, name))).digest('hex'),
+  }));
 
   const host = await startHostReadIpcServer({ dataRoot: dataDir, repository: repo });
   t.after(async () => {
@@ -358,4 +363,34 @@ test('stdio subprocess connects over authenticated host IPC and returns bounded 
 
   const manifestAfterHash = crypto.createHash('sha256').update(readFileSync(manifestPath)).digest('hex');
   assert.equal(manifestAfterHash, manifestBeforeHash);
+  const blobsAfter = readdirSync(blobsDir).sort().map((name) => ({
+    name,
+    sha256: crypto.createHash('sha256').update(readFileSync(path.join(blobsDir, name))).digest('hex'),
+  }));
+  assert.deepEqual(blobsAfter, blobsBefore, 'all MCP read tools preserve the source blob inventory and bytes');
+});
+
+test('stdio MCP initialization fails closed on an uninitialized workspace without creating storage or mutating orphan blobs', async (t) => {
+  const dataDir = makeTempDir(t, 'folioweave-mcp-uninitialized-');
+  const projectsRoot = path.join(dataDir, 'projects-v1');
+  await assert.rejects(
+    () => startStdioMcpServer({ env: { FOLIOWEAVE_DATA_DIR: dataDir } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'UNAVAILABLE',
+  );
+  assert.equal(existsSync(projectsRoot), false);
+  assert.equal(existsSync(path.join(dataDir, 'mcp-ipc')), false);
+
+  const orphanRoot = path.join(dataDir, 'orphan-projects-v1');
+  const blobsDir = path.join(orphanRoot, 'source-bytes');
+  mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
+  const orphan = path.join(blobsDir, 'file-deadbeef.blob');
+  writeFileSync(orphan, Buffer.from('orphan synthetic bytes'), { mode: 0o600 });
+  const before = readFileSync(orphan);
+  const entriesBefore = readdirSync(blobsDir).sort();
+  const readOnly = new ProjectRepository(orphanRoot, undefined, { accessMode: 'read-only' });
+  await assert.rejects(() => readOnly.ensureInitialized(), (error: unknown) =>
+    error instanceof Error && 'code' in error && error.code === 'WORKSPACE_NOT_INITIALIZED');
+  assert.deepEqual(readdirSync(blobsDir).sort(), entriesBefore);
+  assert.deepEqual(readFileSync(orphan), before);
+  assert.equal(existsSync(path.join(orphanRoot, 'workspace-v1.json')), false);
 });
