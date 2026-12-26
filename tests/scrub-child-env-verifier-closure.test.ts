@@ -190,6 +190,7 @@ test('pdf-proof-service inspectExportedPdfFile spawns pdfinfo and pdftotext with
   withEnvOverride(t, {
     FOLIOWEAVE_APPROVAL_HMAC_KEY: SYNTHETIC_HMAC_KEY,
     FOLIOWEAVE_LOCAL_PAIRING_SECRET: SYNTHETIC_PAIRING_SECRET,
+    SYNTHETIC_PARENT_SENTINEL: 'synthetic-unrelated-parent-sentinel-must-not-leak',
   });
 
   const binDir = path.join(root, 'fake-poppler');
@@ -224,9 +225,19 @@ test('pdf-proof-service inspectExportedPdfFile spawns pdfinfo and pdftotext with
 
   for (const dumpPath of [infoEnvDump, textEnvDump]) {
     const childEnv = JSON.parse(await readFile(dumpPath, 'utf8')) as Record<string, string>;
-    assert.deepEqual(childEnv, { PATH: '/usr/bin:/bin' });
+    assert.equal(childEnv.PATH, DEFAULT_SCRUBBED_CHILD_PATH);
     assert.equal(Object.hasOwn(childEnv, 'FOLIOWEAVE_APPROVAL_HMAC_KEY'), false);
     assert.equal(Object.hasOwn(childEnv, 'FOLIOWEAVE_LOCAL_PAIRING_SECRET'), false);
+    assert.equal(Object.hasOwn(childEnv, 'SYNTHETIC_PARENT_SENTINEL'), false);
+    assert.equal(Object.keys(childEnv).some((key) => key.toUpperCase().startsWith('FOLIOWEAVE_')), false);
+
+    // On macOS (darwin), CoreFoundation/libSystem injects __CF_USER_TEXT_ENCODING into real child processes
+    // even when spawned with a clean environment. Permit only that documented OS variable on darwin.
+    const effectiveChildEnv = { ...childEnv };
+    if (process.platform === 'darwin') {
+      delete effectiveChildEnv.__CF_USER_TEXT_ENCODING;
+    }
+    assert.deepEqual(effectiveChildEnv, { PATH: DEFAULT_SCRUBBED_CHILD_PATH });
   }
 });
 
