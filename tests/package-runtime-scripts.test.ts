@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const repositoryRoot = fileURLToPath(new URL('../', import.meta.url));
+const SCRIPT_FILE_TOKEN = /^(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+\.(?:[cm]?[jt]s|sh|json)$/;
+
+interface PackageManifest {
+  packageManager?: string;
+  engines?: {
+    node?: string;
+    bun?: string;
+  };
+  scripts?: Record<string, string>;
+}
+
+function readPackageManifest(): PackageManifest {
+  return JSON.parse(readFileSync(join(repositoryRoot, 'package.json'), 'utf8')) as PackageManifest;
+}
+
+function extractScriptFileTargets(command: string): string[] {
+  const tokens = command
+    .split(/\s+/)
+    .map((token) => token.replace(/^['"]|['"]$/g, ''))
+    .filter(Boolean);
+
+  return tokens.filter((token) => !token.startsWith('-') && SCRIPT_FILE_TOKEN.test(token));
+}
+
+function extractWorkflowVersion(workflowContent: string, key: 'bun-version' | 'node-version'): string {
+  const pattern = new RegExp(`^\\s*${key}:\\s*['"]?([^'"\\s#]+)['"]?`, 'm');
+  const match = workflowContent.match(pattern);
+  assert.ok(match?.[1], `Missing ${key} in .github/workflows/ci.yml`);
+  return match[1];
+}
+
+test('every file path referenced in package.json scripts exists and stale/retired scripts remain removed', () => {
+  const manifest = readPackageManifest();
+  const scripts = manifest.scripts ?? {};
+
+  assert.ok(Object.keys(scripts).length > 0, 'package.json must define scripts');
+  assert.equal(scripts['preview'], undefined, 'backend-less preview script must remain removed');
+  assert.equal(scripts['native:publish'], undefined, 'retired native:publish script must remain removed');
+  assert.equal(scripts['clean'], 'rm -rf dist packages/*/.tsbuild');
+  assert.equal(scripts['backup:local'], 'tsx tools/local-backup.ts');
+  assert.equal(
+    scripts['authority:provision'],
+    'node --import tsx tools/native-inspector/provision-execution-authority.ts',
+  );
+  assert.equal(scripts['native:recover'], 'tsx tools/native-inspector/run-coordinated-recovery.ts');
+
+  const checkedTargets: string[] = [];
+  for (const [scriptName, command] of Object.entries(scripts)) {
+    const targets = extractScriptFileTargets(command);
+    for (const target of targets) {
+      const absolutePath = join(repositoryRoot, target);
+      let stat;
+      try {
+        stat = statSync(absolutePath);
+      } catch {
+        assert.fail(`Script "${scriptName}" references missing file: ${target}`);
+      }
+      assert.ok(stat.isFile(), `Script "${scriptName}" target is not a regular file: ${target}`);
+      checkedTargets.push(target);
+    }
+  }
+
+  assert.ok(checkedTargets.includes('tools/local-backup.ts'));
+  assert.ok(checkedTargets.includes('tools/native-inspector/provision-execution-authority.ts'));
+  assert.ok(checkedTargets.includes('tools/native-inspector/run-coordinated-recovery.ts'));
+  assert.ok(checkedTargets.includes('scripts/run-unit-tests.ts'));
+  assert.ok(checkedTargets.includes('tests/e2e/run.mjs'));
+});
+
+test('.node-version, .bun-version, package.json engines/packageManager, and ci.yml stay synchronized', () => {
+  const manifest = readPackageManifest();
+  const nodeVersion = readFileSync(join(repositoryRoot, '.node-version'), 'utf8').trim();
+  const bunVersion = readFileSync(join(repositoryRoot, '.bun-version'), 'utf8').trim();
+  const ciWorkflow = readFileSync(join(repositoryRoot, '.github/workflows/ci.yml'), 'utf8');
+
+  assert.match(nodeVersion, /^\d+\.\d+\.\d+$/, '.node-version must be an exact semver string');
+  assert.match(bunVersion, /^\d+\.\d+\.\d+$/, '.bun-version must be an exact semver string');
+
+  const ciNodeVersion = extractWorkflowVersion(ciWorkflow, 'node-version');
+  const ciBunVersion = extractWorkflowVersion(ciWorkflow, 'bun-version');
+
+  assert.equal(nodeVersion, ciNodeVersion, '.node-version must match ci.yml node-version');
+  assert.equal(bunVersion, ciBunVersion, '.bun-version must match ci.yml bun-version');
+
+  const nodeMajor = Number(nodeVersion.split('.')[0]);
+  assert.equal(
+    manifest.engines?.node,
+    `>=${nodeVersion} <${nodeMajor + 1}`,
+    'package.json engines.node must match .node-version major-bounded range',
+  );
+  assert.equal(
+    manifest.engines?.bun,
+    bunVersion,
+    'package.json engines.bun must match .bun-version',
+  );
+  assert.equal(
+    manifest.packageManager,
+    `bun@${bunVersion}`,
+    'package.json packageManager must match .bun-version',
+  );
+});
+
+test('script target extractor captures local file targets and ignores flags and binary names', () => {
+  assert.deepEqual(extractScriptFileTargets('rm -rf dist'), []);
+  assert.deepEqual(extractScriptFileTargets('rm -rf dist server.js'), ['server.js']);
+  assert.deepEqual(
+    extractScriptFileTargets('node --import tsx tools/native-inspector/provision-execution-authority.ts'),
+    ['tools/native-inspector/provision-execution-authority.ts'],
+  );
+  assert.deepEqual(extractScriptFileTargets('tsc --noEmit'), []);
+});

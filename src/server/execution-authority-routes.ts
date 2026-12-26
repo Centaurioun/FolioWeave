@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
+import { types as nodeTypes } from 'node:util';
 import type { Express, Request, Response } from 'express';
 import { z } from 'zod';
+import {
+  assertNoDuplicateRawJsonKeys,
+  CanonicalizationError,
+  canonicalizeUtf8NfcJson,
+} from '@folioweave/contracts';
 import type { openExecutionAuthority } from './execution-authority-store.js';
 
 type Authority = ReturnType<typeof openExecutionAuthority>;
@@ -46,6 +52,13 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
       try {
         const actorId = await deps.authenticate(req);
         if (!actorId || !id.safeParse(actorId).success) return sendFailure(res, 401, 'unauthorized');
+        const rawBodyText = (req as Request & { rawBodyText?: string }).rawBodyText;
+        if (rawBodyText !== undefined) {
+          assertNoDuplicateRawJsonKeys(rawBodyText);
+        }
+        if (req.body !== undefined) {
+          canonicalizeUtf8NfcJson(req.body, { isProxy: nodeTypes.isProxy });
+        }
         const parsed = schemas[action].safeParse(req.body);
         if (!parsed.success) return sendFailure(res, 400, 'invalid_request');
         const authority = deps.openAuthority();
@@ -63,6 +76,10 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
             error: 'execution_authority_not_provisioned',
             action: 'Provision a private empty directory with tools/native-inspector/provision-execution-authority.ts while consumers are stopped.',
           });
+        }
+        if (error instanceof CanonicalizationError ||
+            (error instanceof Error && error.message === 'EXECUTION_AUTHORITY_INVALID_SCOPE')) {
+          return sendFailure(res, 409, 'EXECUTION_AUTHORITY_INVALID_SCOPE');
         }
         if (error instanceof Error && /^EXECUTION_AUTHORITY_[A-Z_]+$/.test(error.message)) {
           return sendFailure(res, 409, 'authority_refused');
