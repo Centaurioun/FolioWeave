@@ -2,6 +2,8 @@
 
 Status date: 2026-12-26. This is a dated campaign protocol, not a rewrite of earlier project governance. Root and nested repository instructions remain binding; this campaign record cannot override them or any protected historical boundary.
 
+Authority is Owner directive `FW-STITCH-R15` / exchange 0026, with the latest applicable restore and governance ruling `FW-STITCH-R18` / exchange 0032 in the authorized campaign conversation linked from the README. The historical product-delivery controller remains suspended. This campaign protocol does not resume it; any resumption requires a separate, explicit, recorded Owner ruling.
+
 ## Decision model
 
 Manage PRs by problem, architectural contribution, dependency, and integration cost. Same-family candidates can be competing, complementary, or partially reusable. Record exact candidate head, target, changed-file scope, evidence, disposition, and residual limitations for each decision.
@@ -35,4 +37,8 @@ Use isolated worktrees and dependency directories for qualification. Preserve th
 
 ## Governance incident control
 
-`FW-STITCH-INCIDENT-002`: a force-push updated the isolated governance branch despite the repository's explicit prohibition. The branch remains at the resulting commit; no second history rewrite will be used to reverse it. Future PR corrections use forward commits. Before any history-altering Git command, reread the applicable repository instructions and verify that the operation is allowed.
+`FW-STITCH-INCIDENT-002`: a force-push updated the isolated governance branch despite the repository's explicit prohibition. At containment the branch was at `9ebdae11966fafb5d3e2aede076cbca3089dac85`; subsequent corrections have used forward commits. No second history rewrite will be used to reverse it. Before any history-altering Git command, reread the applicable repository instructions and verify that the operation is allowed.
+
+## Trail advisory disposition
+
+`trail check` reports no conflicts. An initial run surfaced three lexical matches to the prior paired-session learning; the latest run reports two non-blocking “worth a look” matches at operating-protocol.md:11 and qualification-register.md:9. The current matches are respectively a statement that required CI remains necessary and that target-specific checks remain required. They do not reintroduce the rejected paired-session gate for structural plan confirmation. Independent content review also found the prior matches were references to preserved history and section headings, not new gates. Preserve the learning as historical context without applying that rejected gate to this campaign.
