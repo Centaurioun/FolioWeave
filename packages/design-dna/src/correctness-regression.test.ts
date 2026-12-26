@@ -284,7 +284,7 @@ test('extractTitlePlacementZones recognizes Turkish title object styles and deri
     pages: [{ pageId: 'page-tr', name: '1', appliedMaster: null, geometricBounds: { top: 0, left: 0, bottom: 200, right: 150 } }],
   } as never, [], []);
 
-  for (const objectStyle of ['Başlık', 'Ana Başlık']) {
+  for (const objectStyle of ['Başlık', 'Ana Başlık', 'ANA BAŞLIK', 'ANA BAS\u0327LIK', 'ANA BAŞLİK', 'Ana bas\u0327l\u0131k']) {
     const titleFrame = {
       frameId: `title-${objectStyle}`,
       spreadId: 'spread-1',
@@ -320,5 +320,46 @@ test('extractTitlePlacementZones recognizes Turkish title object styles and deri
     const archetype = deriveArchetypeFromSpread(spread as never, 'issue-tr', 'issue-tr.idml', 'd'.repeat(64), 'era-1', 0);
     assert.ok(archetype, 'Expected archetype derivation to succeed');
     assert.ok(archetype.slots.some((slot) => slot.role === 'headline'), `Expected headline slot for objectStyle "${objectStyle}"`);
+  }
+});
+
+test('extractTypographyHierarchy classifies ANA BAŞLIK variants (precomposed/decomposed ş and dotted/dotless I) as headline', () => {
+  const styles = [
+    { styleId: 'p-ana-upper', name: 'ANA BAŞLIK', kind: 'paragraph', basedOn: null, fontFamily: 'Display Serif', pointSize: 11, leading: '14pt' },
+    { styleId: 'p-ana-decomposed', name: 'ANA BAS\u0327LIK', kind: 'paragraph', basedOn: null, fontFamily: 'Display Serif', pointSize: 11, leading: '14pt' },
+    { styleId: 'p-ana-dotted', name: 'ANA BAŞLİK', kind: 'paragraph', basedOn: null, fontFamily: 'Display Serif', pointSize: 11, leading: '14pt' },
+    { styleId: 'p-ana-dotless', name: 'Ana bas\u0327l\u0131k', kind: 'paragraph', basedOn: null, fontFamily: 'Display Serif', pointSize: 11, leading: '14pt' },
+  ];
+  const stories = [{
+    storyId: 'story-ana',
+    filePath: 'Stories/Story_ana.xml',
+    characterCount: 120,
+    wordCount: 20,
+    paragraphCount: 4,
+    sampleExcerpt: '',
+    appliedParagraphStyles: styles.map((s) => s.styleId),
+    appliedCharacterStyles: [],
+    referencedByFrameIds: ['frame-ana'],
+    referencedOnSpreadIds: ['spread-1'],
+    isActive: true,
+    storyContext: 'document-active',
+    unsupportedConstructs: [],
+  }];
+  const frames = [{
+    frameId: 'frame-ana',
+    spreadId: 'spread-1',
+    spreadType: 'document-spread',
+    isVisible: true,
+    parentStoryId: 'story-ana',
+    parentStoryResolved: true,
+    previousFrameId: null,
+    nextFrameId: null,
+    bounds: { top: 0, left: 0, bottom: 100, right: 100 },
+  }];
+
+  const result = extractTypographyHierarchy(stories as never, styles as never, frames as never);
+  const roleByStyle = new Map(result.detectedRoles.map((r) => [r.styleName, r.role]));
+  for (const style of styles) {
+    assert.equal(roleByStyle.get(style.name), 'headline', `Expected headline role for IDML paragraph style "${style.name}"`);
   }
 });

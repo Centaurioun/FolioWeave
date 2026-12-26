@@ -16,7 +16,7 @@ import {
 import type { ContentLedgerBlock, DocxContentLedger } from '../../docx-core/src/content-ledger.ts';
 
 const ROLE_STYLE_PATTERNS: Array<{ role: ArticleRole; pattern: RegExp }> = [
-  { role: 'headline', pattern: /^(?:title|headline|baslik)$/u },
+  { role: 'headline', pattern: /^(?:title|headline|ana ?baslik|baslik)$/u },
   { role: 'subtitle', pattern: /^(?:subtitle|alt ?baslik|deck|dek|spot)$/u },
   { role: 'byline', pattern: /(?:byline|author|yazar|imza|hazirlayan)/u },
   { role: 'pullQuote', pattern: /(?:pullquote|pull ?quote|alinti)/u },

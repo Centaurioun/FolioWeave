@@ -16,6 +16,16 @@ test('normalizeStyleName and collapseStyleName fold Turkish diacritics and İ/ı
   assert.equal(normalizeStyleName('I\u0307mza'), 'imza');
   assert.equal(normalizeStyleName('i\u0307mza'), 'imza');
 
+  // Exact uppercase ANA BAŞLIK, precomposed/decomposed ş, and dotted/dotless I
+  assert.equal(normalizeStyleName('ANA BAŞLIK'), 'ana baslik');
+  assert.equal(normalizeStyleName('ANA BAS\u0327LIK'), 'ana baslik');
+  assert.equal(normalizeStyleName('Ana bas\u0327l\u0131k'), 'ana baslik');
+  assert.equal(normalizeStyleName('ANA BAŞLİK'), 'ana baslik');
+  assert.equal(normalizeStyleName('ANA BAŞLI\u0307K'), 'ana baslik');
+  assert.equal(collapseStyleName('ANA BAŞLIK'), 'anabaslik');
+  assert.equal(collapseStyleName('ANA BAS\u0327LIK'), 'anabaslik');
+  assert.equal(collapseStyleName('ANA BAŞLİK'), 'anabaslik');
+
   // Capitalized English styles must keep ASCII I as i (never dotless ı)
   assert.equal(normalizeStyleName('TITLE'), 'title');
   assert.equal(normalizeStyleName('SUBTITLE'), 'subtitle');

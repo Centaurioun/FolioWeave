@@ -784,4 +784,49 @@ test('mixed Turkish diacritic styles and capitalized English Word styles classif
   assert.equal(turkishReport.body.status, 'classified');
   assert.ok(turkishReport.editorialRoles.some((r) => r.role === 'heading' && r.status === 'classified'));
   assert.ok(turkishReport.editorialRoles.some((r) => r.role === 'caption' && r.status === 'classified'));
+
+  // 3. ANA BAŞLIK alias (exact uppercase, decomposed ş, dotted/dotless I) with byte-for-byte prose preservation
+  const anaBaslikParagraphs = [
+    { style: 'ANA BAŞLIK', text: 'İstanbul’da Işık, Şehir ve Tipografi' },
+    { style: 'ANA BAS\u0327LIK', text: 'Ayrışık ş ile yazılan başlık: Şişli ve Iğdır' },
+    { style: 'ANA BAŞLİK', text: 'Noktalı İ ile başlık: İZMİR’DE YAYINCILIK' },
+    { style: 'Ana bas\u0327l\u0131k', text: 'Küçük ı ve ayrışık ş başlık metni' },
+    { style: 'Alt Başlık', text: 'Spot metni: Dergi düzeninde süreklilik ve ritim' },
+    { style: 'Ara Başlık', text: 'Bölüm I: Sayfa Mimarisi' },
+    { style: 'Gövde Metni', text: 'Kaynak metin karakterleri bayt düzeyinde korunmalıdır: İ, ı, Ş, ş, Ğ, ğ, Ç, ç, Ö, ö, Ü, ü.' },
+  ];
+  const anaBaslikBuffer = await buildStyledDocx(anaBaslikParagraphs);
+  const anaBaslikArticle = await parseDocxBuffer(anaBaslikBuffer, {
+    articleId: 'turkish-ana-baslik',
+    sourceFileId: 'turkish-ana-baslik-file',
+    fileName: 'turkish-ana-baslik.docx',
+    isSampleData: true,
+  });
+  const anaBaslikReport = classifyArticleStructure(anaBaslikArticle);
+
+  assert.equal(anaBaslikReport.headline.status, 'classified');
+  assert.equal(anaBaslikReport.subtitleSpot?.status, 'classified');
+  assert.equal(anaBaslikReport.body.status, 'classified');
+  assert.deepEqual(
+    anaBaslikReport.editorialRoles.map((r) => [r.role, r.status]),
+    [
+      ['headline', 'classified'],
+      ['headline', 'classified'],
+      ['headline', 'classified'],
+      ['headline', 'classified'],
+      ['subtitle', 'classified'],
+      ['heading', 'classified'],
+      ['body', 'classified'],
+    ]
+  );
+  for (let i = 0; i < anaBaslikParagraphs.length; i++) {
+    assert.equal(
+      Buffer.compare(
+        Buffer.from(anaBaslikArticle.segments[i].text, 'utf8'),
+        Buffer.from(anaBaslikParagraphs[i].text, 'utf8')
+      ),
+      0,
+      `Expected byte-for-byte identical prose for paragraph ${i}`
+    );
+  }
 });

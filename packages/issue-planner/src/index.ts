@@ -112,7 +112,7 @@ export interface ArchetypeRecommendation {
 }
 
 const SLOT_ROLE_ALIASES: Record<string, string[]> = {
-  headline: ['headline', 'title', 'başlık'],
+  headline: ['headline', 'title', 'başlık', 'ana başlık'],
   subtitle: ['subtitle', 'dek', 'spot', 'altbaşlık'],
   byline: ['byline', 'author', 'yazar', 'imza'],
   lead: ['lead', 'opening', 'giriş', 'açılış'],

@@ -166,4 +166,63 @@ test('deriveArchetypesFromIdml classifies Turkish Alt Başlık, Ara Başlık, Re
   assert.equal(candidates.length, 1);
   assert.deepEqual(candidates[0].expectedSlots, ['byline', 'caption', 'heading', 'pullQuote', 'subtitle']);
   assert.ok(!candidates[0].expectedSlots.includes('headline'), 'Alt Başlık and Ara Başlık must not be shadowed into headline');
+
+  for (const headlineStyle of ['ANA BAŞLIK', 'ANA BAS\u0327LIK', 'ANA BAŞLİK', 'Ana bas\u0327l\u0131k']) {
+    const headlineReport = {
+      ...report,
+      stories: [{ ...report.stories[0], appliedParagraphStyles: [headlineStyle] }],
+    };
+    const headlineCandidates = deriveArchetypesFromIdml(headlineReport);
+    assert.equal(headlineCandidates.length, 1);
+    assert.deepEqual(
+      headlineCandidates[0].expectedSlots,
+      ['headline'],
+      `Expected headline slot for IDML style "${headlineStyle}"`
+    );
+  }
+
+  const recommendations = recommendArchetypes(
+    {
+      schemaVersion: SCHEMA_VERSION,
+      articleId: 'art-ana-baslik',
+      sourceFileId: 'file-ana-baslik',
+      fileName: 'ana-baslik.docx',
+      sha256: 'f'.repeat(64),
+      editorialType: 'essay',
+      segments: [
+        {
+          sourceBlockId: 'block-1',
+          orderIndex: 0,
+          role: 'headline',
+          headingLevel: 1,
+          styleName: 'ANA BAŞLIK',
+          text: 'İstanbul’da Dergi Tasarımı',
+          wordCount: 3,
+          characterCount: 26,
+        },
+      ],
+      tables: [],
+      footnotes: [],
+      images: [],
+      lossAccounting: {
+        preservedParagraphCount: 1,
+        tableCount: 0,
+        footnoteCount: 0,
+        embeddedMediaCount: 0,
+        unsupportedFeatureCount: 0,
+        notes: [],
+      },
+      isSampleData: true,
+    } as never,
+    [
+      {
+        ...candidates[0],
+        archetypeId: 'arch-ana-baslik',
+        expectedSlots: ['ANA BAŞLIK'],
+        contentRole: 'essay',
+      },
+    ]
+  );
+  assert.equal(recommendations.length, 1);
+  assert.equal(recommendations[0].score, 1);
 });

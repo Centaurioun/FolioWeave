@@ -86,7 +86,7 @@ export function inferDocxParagraphRoleAndHeading(
   const s = normalizeStyleName(styleVal);
   const collapsed = collapseStyleName(styleVal);
   const trimmedForHeuristic = text.trim();
-  if (s === 'title' || s === 'baslik' || s === 'headline') {
+  if (s === 'title' || s === 'baslik' || collapsed === 'anabaslik' || s === 'headline') {
     return { role: 'headline', headingLevel: 1 };
   }
   if (s === 'subtitle' || collapsed === 'altbaslik' || s === 'deck' || s === 'dek') {

@@ -230,3 +230,73 @@ test('parseDocxBuffer infers roles accurately for accented Turkish styles and up
   assert.equal(roleByStyle.get('Resim Altı'), 'caption');
   assert.equal(roleByStyle.get('Gövde Metni'), 'body');
 });
+
+test('parseDocxBuffer classifies ANA BAŞLIK variants (precomposed/decomposed ş and dotted/dotless I) as headline while preserving source prose byte-for-byte', async () => {
+  const paragraphs = [
+    {
+      style: 'Gövde Metni',
+      text: 'Giriş paragrafı: İstanbul ve Iğdır arasında şeffaf tipografi kuralları incelenirken, dergi mizanpajında tüm Türkçe harflerin (İ, ı, Ş, ş, Ğ, ğ, Ç, ç, Ö, ö, Ü, ü) bayt düzeyinde eksiksiz korunması temel ilkedir.',
+    },
+    { style: 'ANA BAŞLIK', text: 'BÜYÜK HARFLİ ANA BAŞLIK: Şehir ve Işık' },
+    { style: 'ANA BAS\u0327LIK', text: 'Ayrışık ş karakterli başlık metni: Şişli’de Ilık Akşam' },
+    { style: 'Ana bas\u0327l\u0131k', text: 'Küçük ı ve ayrışık ş ile yazılan başlık metni.' },
+    { style: 'ANA BAŞLİK', text: 'Noktalı İ ile yazılan başlık: İSTANBUL DERGİSİ' },
+    { style: 'ANA BAŞLI\u0307K', text: 'Ayrışık İ ile yazılan başlık: I\u0307STANBUL' },
+  ];
+
+  const zip = new JSZip();
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+  );
+  zip.file(
+    '_rels/.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`
+  );
+  const bodyXml = paragraphs
+    .map(({ style, text }) => `<w:p><w:pPr><w:pStyle w:val="${style}"/></w:pPr><w:r><w:t>${text}</w:t></w:r></w:p>`)
+    .join('\n    ');
+  zip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    ${bodyXml}
+  </w:body>
+</w:document>`
+  );
+
+  const buffer = await zip.generateAsync({ type: 'nodebuffer' });
+  const article = await parseDocxBuffer(buffer, {
+    articleId: 'tr-ana-baslik-docx',
+    sourceFileId: 'tr-ana-baslik-file',
+    fileName: 'tr-ana-baslik.docx',
+    isSampleData: true,
+  });
+
+  assert.equal(article.segments.length, paragraphs.length);
+  for (let i = 0; i < paragraphs.length; i++) {
+    const seg = article.segments[i];
+    const expected = paragraphs[i];
+    // Source prose must remain byte-for-byte unchanged
+    assert.equal(
+      Buffer.compare(Buffer.from(seg.text, 'utf8'), Buffer.from(expected.text, 'utf8')),
+      0,
+      `Expected byte-for-byte identical prose for segment ${i} (${expected.style})`
+    );
+    if (i === 0) {
+      assert.equal(seg.role, 'body');
+    } else {
+      assert.equal(seg.role, 'headline', `Expected headline role for style "${expected.style}"`);
+      assert.equal(seg.headingLevel, 1, `Expected headingLevel 1 for style "${expected.style}"`);
+    }
+  }
+});
