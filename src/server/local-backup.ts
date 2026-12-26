@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, unlinkSync, writeSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
-import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, unlink } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, rmdir, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { ProjectRepository } from './repository.ts';
@@ -65,10 +65,13 @@ export const ApplicationManifestSchema = z.object({
   files: z.array(BackupFileSchema).min(1).max(DEFAULT_MAX_FILES),
 }).strict();
 
+export type LocalBackupFaultPoint = 'restore-publish-rename' | 'restore-rollback-rmdir';
+
 export interface LocalBackupOptions {
   maxBytes?: number;
   maxFiles?: number;
   now?: () => Date;
+  fault?: (point: LocalBackupFaultPoint, context: { target: string; staged: string }) => void | Promise<void>;
 }
 
 export interface LocalBackupResult {
@@ -387,14 +390,12 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
       await writePrivateFile(destinationPath, bytes);
     }
     await syncDirectory(join(staged, SOURCES));
-    await syncDirectory(staged);
     await new ProjectRepository(staged).ensureInitialized();
+    await chmod(staged, 0o700);
+    await syncDirectory(staged);
     const finalParent = await realpath(parent);
     if (finalParent !== parent || await exists(target)) throw new Error('Restore destination changed or already exists');
-    const reservation = await reserveNewDirectory(target);
-    try { await rename(staged, target); }
-    catch (error) { await removeOwnedEmptyDirectory(target, reservation).catch(() => undefined); throw error; }
-    await chmod(target, 0o700);
+    await publishStagedDirectory(staged, target, options);
     await syncDirectory(parent);
     return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes: manifest.totalBytes, manifestPath: join(backup, BACKUP_MANIFEST) };
   } catch (error) {
@@ -511,9 +512,10 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
       throw new Error(`Application backup payload integrity check failed: ${file.path}`);
     }
   }
-  const lease = await acquireLocalDataLease(target);
+  const lease = await acquireLocalDataLease(target, { adjustRootPermissions: false });
   const staged = join(parent, `.${basename(target)}.restore-${randomUUID()}`);
   try {
+    if (await exists(target)) throw new Error('Restore destination already exists');
     await mkdir(staged, { mode: 0o700 });
     for (const storeRoot of APP_STORE_ROOTS) await mkdir(join(staged, storeRoot), { mode: 0o700 });
     for (const file of actualFiles) {
@@ -528,11 +530,11 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
       approvalStoreId: randomUUID(),
       authorizationResetRequired: true,
     })));
+    await chmod(staged, 0o700);
     await syncTreeDirectories(staged);
-    const reservation = await reserveNewDirectory(target);
-    try { await rename(staged, target); }
-    catch (error) { await removeOwnedEmptyDirectory(target, reservation).catch(() => undefined); throw error; }
-    await chmod(target, 0o700);
+    const finalParent = await realpath(parent);
+    if (finalParent !== parent || await exists(target)) throw new Error('Restore destination changed or already exists');
+    await publishStagedDirectory(staged, target, options);
     await syncDirectory(parent);
     return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes, manifestPath };
   } catch (error) {
@@ -675,6 +677,30 @@ async function syncTreeDirectories(root: string): Promise<void> {
   await syncDirectory(root);
 }
 
+async function publishStagedDirectory(staged: string, target: string, options: LocalBackupOptions): Promise<void> {
+  const reservation = await reserveNewDirectory(target);
+  try {
+    await options.fault?.('restore-publish-rename', { target, staged });
+    await rename(staged, target);
+  } catch (renameError) {
+    try {
+      await removeOwnedEmptyDirectory(target, reservation, async () => {
+        await options.fault?.('restore-rollback-rmdir', { target, staged });
+      });
+    } catch (rollbackError) {
+      if ((rollbackError as NodeJS.ErrnoException).code !== 'ENOENT') {
+        const primaryMessage = renameError instanceof Error ? renameError.message : String(renameError);
+        const rollbackMessage = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+        throw new Error(
+          `Restore publish rename failed (${primaryMessage}) and rollback cleanup of reserved directory ${target} also failed (${rollbackMessage})`,
+          { cause: { renameError, rollbackError } },
+        );
+      }
+    }
+    throw renameError;
+  }
+}
+
 async function reserveNewDirectory(target: string): Promise<{ dev: number; ino: number }> {
   await mkdir(target, { mode: 0o700 });
   const stat = await lstat(target);
@@ -682,9 +708,16 @@ async function reserveNewDirectory(target: string): Promise<{ dev: number; ino: 
   return { dev: stat.dev, ino: stat.ino };
 }
 
-async function removeOwnedEmptyDirectory(target: string, identity: { dev: number; ino: number }): Promise<void> {
+async function removeOwnedEmptyDirectory(
+  target: string,
+  identity: { dev: number; ino: number },
+  beforeRemove?: () => void | Promise<void>,
+): Promise<void> {
   const current = await lstat(target);
-  if (current.isDirectory() && !current.isSymbolicLink() && current.dev === identity.dev && current.ino === identity.ino && (await readdir(target)).length === 0) await rm(target);
+  if (current.isDirectory() && !current.isSymbolicLink() && current.dev === identity.dev && current.ino === identity.ino && (await readdir(target)).length === 0) {
+    await beforeRemove?.();
+    await rmdir(target);
+  }
 }
 
 function validateApplicationFilePath(value: string): void {

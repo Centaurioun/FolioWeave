@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -184,3 +184,112 @@ test('restore rejects a backup with no completion manifest and manifest path tra
   await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
   await assert.rejects(restoreLocalBackup(traversed, path.join(root, 'traversal-restore')), /unsafe path/i);
 });
+
+test('restore removes reserved target with rmdir on rename failure, sets 0o700 before rename, and allows immediate retry', async (t) => {
+  const root = await tempRoot('folioweave-backup-rollback-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const backupPath = path.join(root, 'backup');
+  const restoreRoot = path.join(root, 'restored');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Rollback Test', publicationTitle: 'Test Journal' });
+  await createLocalBackup(sourceRoot, backupPath);
+
+  let observedReservedDir = false;
+  let observedStagedMode = 0;
+  await assert.rejects(
+    restoreLocalBackup(backupPath, restoreRoot, {
+      async fault(point, context) {
+        if (point === 'restore-publish-rename') {
+          observedReservedDir = (await lstat(context.target)).isDirectory();
+          observedStagedMode = (await lstat(context.staged)).mode & 0o777;
+          throw new Error('injected publish rename failure');
+        }
+      },
+    }),
+    /injected publish rename failure/,
+  );
+
+  assert.equal(observedReservedDir, true, 'target directory should be reserved before rename');
+  assert.equal(observedStagedMode, 0o700, 'staged directory should already have 0o700 permissions before rename');
+  await assert.rejects(lstat(restoreRoot), { code: 'ENOENT' });
+  const remainingEntries = await readdir(root);
+  assert.equal(remainingEntries.some((entry) => entry.startsWith('.restored.restore-')), false, 'staging directory removed on rollback');
+
+  // Immediate retry to the same destination must succeed without manual cleanup.
+  const retried = await restoreLocalBackup(backupPath, restoreRoot);
+  assert.ok(retried.fileCount > 0);
+  const reopened = new ProjectRepository(restoreRoot);
+  await reopened.ensureInitialized();
+  assert.equal(reopened.getWorkspaceSnapshot(project.projectId)?.project.name, 'Rollback Test');
+});
+
+test('restore reports rollback failure alongside rename failure, ignores rollback ENOENT, and preserves non-empty targets', async (t) => {
+  const root = await tempRoot('folioweave-backup-rollback-errors-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const backupPath = path.join(root, 'backup');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  await createLocalBackup(sourceRoot, backupPath);
+
+  // 1. Non-ENOENT rollback failure must be reported alongside the primary rename error.
+  const failedRollbackTarget = path.join(root, 'rollback-fail');
+  await assert.rejects(
+    restoreLocalBackup(backupPath, failedRollbackTarget, {
+      fault(point) {
+        if (point === 'restore-publish-rename') throw new Error('injected publish rename failure');
+        if (point === 'restore-rollback-rmdir') {
+          const err = new Error('EACCES: permission denied, rmdir') as NodeJS.ErrnoException;
+          err.code = 'EACCES';
+          throw err;
+        }
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /injected publish rename failure/);
+      assert.match(error.message, /EACCES: permission denied, rmdir/);
+      const cause = error.cause as { renameError?: Error; rollbackError?: NodeJS.ErrnoException } | undefined;
+      assert.equal(cause?.renameError?.message, 'injected publish rename failure');
+      assert.equal(cause?.rollbackError?.code, 'EACCES');
+      return true;
+    },
+  );
+  await rmdir(failedRollbackTarget);
+
+  // 2. ENOENT during rollback must be ignored so the original rename error surfaces cleanly.
+  const enoentRollbackTarget = path.join(root, 'rollback-enoent');
+  await assert.rejects(
+    restoreLocalBackup(backupPath, enoentRollbackTarget, {
+      async fault(point, context) {
+        if (point === 'restore-publish-rename') {
+          await rmdir(context.target);
+          throw new Error('injected publish rename failure');
+        }
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, 'injected publish rename failure');
+      return true;
+    },
+  );
+
+  // 3. Rollback must never delete a directory that became non-empty.
+  const nonEmptyTarget = path.join(root, 'rollback-non-empty');
+  await assert.rejects(
+    restoreLocalBackup(backupPath, nonEmptyTarget, {
+      async fault(point, context) {
+        if (point === 'restore-publish-rename') {
+          await writeFile(path.join(context.target, 'preserve.txt'), 'caller-data', { mode: 0o600 });
+          throw new Error('injected publish rename failure');
+        }
+      },
+    }),
+    /injected publish rename failure/,
+  );
+  assert.equal(await readFile(path.join(nonEmptyTarget, 'preserve.txt'), 'utf8'), 'caller-data');
+});
+

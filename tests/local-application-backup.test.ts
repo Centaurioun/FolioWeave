@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { link, lstat, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdtemp, readFile, readdir, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -395,3 +395,87 @@ test('application backup refuses a terminal job with a missing result artifact',
   await jobs.transition(job.jobId, 'succeeded', { resultArtifactIds: ['art_00000000-0000-0000-0000-000000000000'] });
   await assert.rejects(createApplicationBackup(dataRoot, path.join(root, 'backup')), /result artifact lineage is inconsistent/);
 });
+
+test('application restore removes reserved target with rmdir on rename failure, sets 0o700 before rename, and allows immediate retry', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-rollback-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle, report, reportBytes } = await applicationBackupWithReport(root);
+  const target = path.join(root, 'restored');
+
+  let observedReservedDir = false;
+  let observedStagedMode = 0;
+  await assert.rejects(
+    restoreApplicationBackup(bundle, target, {
+      async fault(point, context) {
+        if (point === 'restore-publish-rename') {
+          observedReservedDir = (await lstat(context.target)).isDirectory();
+          observedStagedMode = (await lstat(context.staged)).mode & 0o777;
+          throw new Error('injected application publish rename failure');
+        }
+      },
+    }),
+    /injected application publish rename failure/,
+  );
+
+  assert.equal(observedReservedDir, true, 'target directory should be reserved before rename');
+  assert.equal(observedStagedMode, 0o700, 'staged directory should already have 0o700 permissions before rename');
+  await assertRestoreFailureLeavesNoResidue(root, target);
+
+  // Immediate retry to the same destination must succeed without manual cleanup.
+  await restoreApplicationBackup(bundle, target);
+  const restored = new LocalArtifactStore(path.join(target, 'artifacts-v1'));
+  await restored.load();
+  assert.deepEqual(await restored.read(report.artifactId), reportBytes);
+  assert.equal((await lstat(target)).mode & 0o777, 0o700);
+});
+
+test('application restore reports rollback failure alongside rename failure and ignores rollback ENOENT', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-rollback-errors-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle } = await applicationBackupWithReport(root);
+
+  // 1. Non-ENOENT rollback failure must be reported alongside the primary rename error.
+  const failedRollbackTarget = path.join(root, 'rollback-fail');
+  await assert.rejects(
+    restoreApplicationBackup(bundle, failedRollbackTarget, {
+      fault(point) {
+        if (point === 'restore-publish-rename') throw new Error('injected application publish rename failure');
+        if (point === 'restore-rollback-rmdir') {
+          const err = new Error('EACCES: permission denied, rmdir') as NodeJS.ErrnoException;
+          err.code = 'EACCES';
+          throw err;
+        }
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /injected application publish rename failure/);
+      assert.match(error.message, /EACCES: permission denied, rmdir/);
+      const cause = error.cause as { renameError?: Error; rollbackError?: NodeJS.ErrnoException } | undefined;
+      assert.equal(cause?.renameError?.message, 'injected application publish rename failure');
+      assert.equal(cause?.rollbackError?.code, 'EACCES');
+      return true;
+    },
+  );
+  await rmdir(failedRollbackTarget);
+
+  // 2. ENOENT during rollback must be ignored so the original rename error surfaces cleanly.
+  const enoentRollbackTarget = path.join(root, 'rollback-enoent');
+  await assert.rejects(
+    restoreApplicationBackup(bundle, enoentRollbackTarget, {
+      async fault(point, context) {
+        if (point === 'restore-publish-rename') {
+          await rmdir(context.target);
+          throw new Error('injected application publish rename failure');
+        }
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, 'injected application publish rename failure');
+      return true;
+    },
+  );
+  await assertRestoreFailureLeavesNoResidue(root, enoentRollbackTarget);
+});
+
