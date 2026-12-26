@@ -1239,31 +1239,34 @@ export async function executeCoordinatedNativePublishingPipeline(
 // fall back to the AppleEvent runner.
 export async function executeSyntheticNativePublishingPipeline(
   request: NativePublishingRequest,
-  approvalHmacKey?: string,
+  approvalVerifierOrKey?: VerifyNativePublishingApproval | string,
 ): Promise<NativePublishingEngineReceipt> {
   if (!process.env.NODE_TEST_CONTEXT || typeof request.options?.runner !== 'function') {
     throw new Error('ERR_SYNTHETIC_NATIVE_TEST_RUNNER_REQUIRED');
   }
-  const verifyApproval: VerifyNativePublishingApproval | undefined = approvalHmacKey !== undefined
-    ? (
-        approval,
-        req,
-        sourceDocxSha256,
-        templateInddSha256,
-        outputScope,
-        approvedPdfExportPreset,
-        composedIdmlSha256,
-      ) => verifyNativePublishingApprovalWithKey(
-        approval,
-        req,
-        sourceDocxSha256,
-        templateInddSha256,
-        outputScope,
-        approvedPdfExportPreset,
-        composedIdmlSha256,
-        approvalHmacKey,
-      )
-    : undefined;
+  const verifyApproval: VerifyNativePublishingApproval | undefined =
+    typeof approvalVerifierOrKey === 'function'
+      ? approvalVerifierOrKey
+      : approvalVerifierOrKey !== undefined
+        ? (
+            approval,
+            req,
+            sourceDocxSha256,
+            templateInddSha256,
+            outputScope,
+            approvedPdfExportPreset,
+            composedIdmlSha256,
+          ) => verifyNativePublishingApprovalWithKey(
+            approval,
+            req,
+            sourceDocxSha256,
+            templateInddSha256,
+            outputScope,
+            approvedPdfExportPreset,
+            composedIdmlSha256,
+            approvalVerifierOrKey,
+          )
+        : undefined;
   return await executeNativePublishingPipelineInternal(
     request,
     undefined,
