@@ -14,6 +14,11 @@ import {
   ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 import {
+  formatDocxSourceBlockId,
+  hasParagraphContent,
+  inferDocxParagraphRoleAndHeading,
+} from './paragraph-projection.ts';
+import {
   extractDirectText,
   extractRawNotes,
   extractSpecialInlineToken,
@@ -33,6 +38,18 @@ import {
 
 export { decodeXmlEntities } from './xml-entities.ts';
 export { buildDocxContentLedger } from './content-ledger.ts';
+export {
+  formatDocxSourceBlockId,
+  hasLedgerBlockContent,
+  hasParagraphContent,
+  inferDocxParagraphRoleAndHeading,
+  projectDocxLedgerParagraphs,
+} from './paragraph-projection.ts';
+export type {
+  DocxLedgerProjectionResult,
+  ParagraphContentPresence,
+  ProjectedDocxBlock,
+} from './paragraph-projection.ts';
 export type {
   ContentLedgerBlock,
   ContentLedgerCell,
@@ -598,74 +615,6 @@ function extractTableSummary(
   };
 }
 
-function normalizeDocxStyle(value: string | null | undefined): { ascii: string; compact: string } {
-  const ascii = (value ?? '')
-    .trim()
-    .replace(/[\u0130\u0131I]/g, 'i')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/[\s_-]+/g, ' ');
-  return { ascii, compact: ascii.replace(/\s+/g, '') };
-}
-
-function inferRoleAndHeading(
-  styleVal: string | null,
-  text: string,
-  nonEmptyParagraphIndex: number
-): { role: ContentSegmentRole; headingLevel: number | null } {
-  const { ascii, compact } = normalizeDocxStyle(styleVal);
-  const trimmedForHeuristic = text.trim();
-  if (compact === 'title' || compact === 'baslik' || compact === 'anabaslik' || compact === 'headline') {
-    return { role: 'headline', headingLevel: 1 };
-  }
-  if (compact === 'subtitle' || compact === 'altbaslik' || compact === 'deck' || compact === 'dek') {
-    return { role: 'subtitle', headingLevel: 2 };
-  }
-  if (compact.includes('byline') || compact.includes('author') || compact.includes('yazar') || compact.includes('imza')) {
-    return { role: 'byline', headingLevel: null };
-  }
-  if (compact.includes('quote') || compact.includes('alinti') || compact.includes('pullquote')) {
-    return { role: 'pullQuote', headingLevel: null };
-  }
-  if (compact.includes('caption') || compact.includes('resimalti') || compact.includes('altyazi') || compact.includes('figure')) {
-    return { role: 'caption', headingLevel: null };
-  }
-  if (compact.includes('lead') || compact.includes('spot')) {
-    return { role: 'lead', headingLevel: null };
-  }
-  if (compact === 'arabaslik') {
-    return { role: 'heading', headingLevel: 2 };
-  }
-  const headingMatch = ascii.match(/heading\s*([1-6])/i) || ascii.match(/^h([1-6])$/i);
-  if (headingMatch) {
-    const level = Number(headingMatch[1]);
-    if (level === 1 && nonEmptyParagraphIndex === 0) {
-      return { role: 'headline', headingLevel: 1 };
-    }
-    return { role: 'heading', headingLevel: level };
-  }
-
-  if (
-    nonEmptyParagraphIndex === 0 &&
-    trimmedForHeuristic.length > 0 &&
-    trimmedForHeuristic.length <= 160
-  ) {
-    return { role: 'headline', headingLevel: 1 };
-  }
-  if (
-    nonEmptyParagraphIndex === 1 &&
-    trimmedForHeuristic.length > 0 &&
-    trimmedForHeuristic.length <= 90 &&
-    (/^(söyleşi|röportaj|yazı|metin|fotoğraf|hazırlayan|by)\s*[:—-]/i.test(trimmedForHeuristic) ||
-      trimmedForHeuristic.split(/\s+/).length <= 6)
-  ) {
-    return { role: 'byline', headingLevel: null };
-  }
-
-  return { role: 'body', headingLevel: null };
-}
-
 function inferEditorialType(segments: ContentSegment[]): EditorialContentRole {
   const bodySegments = segments.filter((s) => s.role === 'body' || s.role === 'lead');
   const fullText = segments.map((s) => s.text).join('\n');
@@ -917,21 +866,21 @@ export async function parseDocxBuffer(
 
       // Preserve exact source text without trimming leading/trailing spaces!
       const rawText = acc.text.replace(/\r\n/g, '\n');
-      const hasAnyContent =
-        rawText.length > 0 ||
-        acc.revisions.length > 0 ||
-        acc.hasDrawingOrImage ||
-        acc.hasMath ||
-        acc.hasFootnoteRefs ||
-        acc.hasEndnoteRefs ||
-        acc.unsupportedFlags.size > 0;
+      const hasAnyContent = hasParagraphContent({
+        text: rawText,
+        revisionCount: acc.revisions.length,
+        hasMedia: acc.hasDrawingOrImage,
+        hasMath: acc.hasMath,
+        hasNoteReferences: acc.hasFootnoteRefs || acc.hasEndnoteRefs,
+        unsupportedConstructCount: acc.unsupportedFlags.size,
+      });
 
       if (!hasAnyContent) {
         continue;
       }
 
+      const sourceBlockId = formatDocxSourceBlockId(blockCounter);
       blockCounter++;
-      const sourceBlockId = `block-${blockCounter}`;
       const notes: string[] = [];
       let preservationStatus: ContentSegment['preservationStatus'] = 'preserved';
 
@@ -986,7 +935,7 @@ export async function parseDocxBuffer(
         preservationStatus = 'unsupported';
       }
 
-      const { role, headingLevel } = inferRoleAndHeading(
+      const { role, headingLevel } = inferDocxParagraphRoleAndHeading(
         acc.styleVal,
         rawText,
         nonEmptyParagraphIndex
