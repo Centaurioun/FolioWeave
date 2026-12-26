@@ -16,6 +16,7 @@ import {
   UploadedFileRecord,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
+import type { DesignDnaConstraintBundle } from '../../packages/design-dna/src/index.ts';
 import { apiFetch } from './local-api-token.ts';
 
 export interface HealthResponse {
@@ -156,6 +157,13 @@ export const api = {
     return apiFetch(`/api/projects/${encodeURIComponent(projectId)}`, { signal }).then((r) =>
       handleJson<WorkspaceSnapshot>(r)
     );
+  },
+
+  getDesignDnaBundle(projectId: string, signal?: AbortSignal): Promise<DesignDnaConstraintBundle> {
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/bundle`, {
+      cache: 'no-store',
+      signal,
+    }).then((r) => handleJson<DesignDnaConstraintBundle>(r));
   },
 
   analyzeStoryFlow(projectId: string, payload: StoryFlowRequestIdentity, signal?: AbortSignal): Promise<StoryFlowAnalysisResponse> {

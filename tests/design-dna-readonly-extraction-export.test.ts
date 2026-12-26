@@ -17,6 +17,8 @@ import {
   LiveDesignDnaAdapter,
 } from '../packages/issue-planner/src/design-dna-adapter.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { LOCAL_API_TOKEN_HEADER, LOCAL_API_TOKEN_META_NAME } from '../src/server/local-api-token.ts';
+import { api } from '../src/lib/api.ts';
 import { createAppServer } from '../server.ts';
 
 async function listen(app: Express) {
@@ -105,7 +107,7 @@ test('ingestBuffer populates measured DesignProfile fields and candidate rules o
   assert.equal(reloadedSnap.designProfile.rules.length, profile.rules.length);
 });
 
-test('GET /api/projects/:projectId/design-dna/bundle returns a Zod-validated SHA-256-sealed bundle with calibratedNativeMeasurement=false and fails closed on missing IDML', async (t) => {
+test('GET /api/projects/:projectId/design-dna/bundle enforces local API token and loopback guards, returns 404/200 with valid token, and works via token-aware api.getDesignDnaBundle', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-dna-bundle-api-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
 
@@ -121,21 +123,58 @@ test('GET /api/projects/:projectId/design-dna/bundle returns a Zod-validated SHA
     projectRepository: repository,
     dataRoot: root,
   });
+  const localApiToken = app.locals.localApiToken as string;
+  assert.ok(typeof localApiToken === 'string' && localApiToken.length >= 32);
+
   const { server, baseUrl } = await listen(app);
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
-  // Unknown project -> 404
-  const unknownRes = await fetch(`${baseUrl}/api/projects/proj-does-not-exist/design-dna/bundle`);
+  const authHeaders = { [LOCAL_API_TOKEN_HEADER]: localApiToken };
+  const wrongTokenHeaders = { [LOCAL_API_TOKEN_HEADER]: 'wrong-local-api-token-value-that-is-long-enough-123456' };
+
+  // Missing token -> 403 (no tokenless exception)
+  const missingTokenUnknownRes = await fetch(`${baseUrl}/api/projects/proj-does-not-exist/design-dna/bundle`);
+  assert.equal(missingTokenUnknownRes.status, 403);
+  assert.equal(((await missingTokenUnknownRes.json()) as { error?: string }).error, 'LOCAL_API_TOKEN_REQUIRED');
+
+  const missingTokenKnownRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/bundle`);
+  assert.equal(missingTokenKnownRes.status, 403);
+  assert.equal(((await missingTokenKnownRes.json()) as { error?: string }).error, 'LOCAL_API_TOKEN_REQUIRED');
+
+  // Wrong token -> 403
+  const wrongTokenRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/bundle`, {
+    headers: wrongTokenHeaders,
+  });
+  assert.equal(wrongTokenRes.status, 403);
+  assert.equal(((await wrongTokenRes.json()) as { error?: string }).error, 'LOCAL_API_TOKEN_REQUIRED');
+
+  // Cross-site Origin rejected with 403 even when valid token is supplied (loopback guard preserved)
+  const crossOriginRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/bundle`, {
+    headers: {
+      ...authHeaders,
+      Origin: 'https://evil.example',
+    },
+  });
+  assert.equal(crossOriginRes.status, 403);
+  assert.equal(((await crossOriginRes.json()) as { error?: string }).error, 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
+
+  // Valid token + unknown project -> 404
+  const unknownRes = await fetch(`${baseUrl}/api/projects/proj-does-not-exist/design-dna/bundle`, {
+    headers: authHeaders,
+  });
   assert.equal(unknownRes.status, 404);
 
-  // Project with no valid IDML -> 404
-  const emptyRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/bundle`);
+  // Valid token + project with no valid IDML -> 404
+  const emptyRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/bundle`, {
+    headers: authHeaders,
+  });
   assert.equal(emptyRes.status, 404);
   const emptyPayload = (await emptyRes.json()) as { error?: string };
   assert.equal(emptyPayload.error, 'DESIGN_DNA_BUNDLE_UNAVAILABLE');
 
-  // Upload a valid IDML file and fetch the read-only bundle
+  // Upload a valid IDML file and fetch the read-only bundle with valid token
   const idmlBuffer = await buildSyntheticIdmlBuffer('minimal-valid');
+  const originalSha256 = crypto.createHash('sha256').update(idmlBuffer).digest('hex');
   const ingested = await repository.ingestBuffer(
     project.projectId,
     'sayi02_forma.idml',
@@ -144,7 +183,20 @@ test('GET /api/projects/:projectId/design-dna/bundle returns a Zod-validated SHA
   );
   assert.ok(ingested.idmlReport);
 
-  const bundleRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/bundle`);
+  // Still 403 without token or with wrong token after IDML ingestion
+  const postIngestMissingRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/bundle`);
+  assert.equal(postIngestMissingRes.status, 403);
+  assert.equal(((await postIngestMissingRes.json()) as { error?: string }).error, 'LOCAL_API_TOKEN_REQUIRED');
+
+  const postIngestWrongRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/bundle`, {
+    headers: wrongTokenHeaders,
+  });
+  assert.equal(postIngestWrongRes.status, 403);
+  assert.equal(((await postIngestWrongRes.json()) as { error?: string }).error, 'LOCAL_API_TOKEN_REQUIRED');
+
+  const bundleRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/bundle`, {
+    headers: authHeaders,
+  });
   assert.equal(bundleRes.status, 200);
   const rawBundle = await bundleRes.json();
 
@@ -177,6 +229,41 @@ test('GET /api/projects/:projectId/design-dna/bundle returns a Zod-validated SHA
     assert.equal(rule.provenance.reviewLifecycleStatus, 'inferred');
     assert.equal(rule.provenance.sourceSha256, ingested.file.sha256);
   }
+
+  // Verify token-aware client wrapper api.getDesignDnaBundle sends the injected token header
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  const originalFetch = globalThis.fetch;
+  let capturedTokenHeader: string | null = null;
+  (globalThis as { document?: unknown }).document = {
+    querySelector: (selector: string) =>
+      selector === `meta[name="${LOCAL_API_TOKEN_META_NAME}"]`
+        ? { getAttribute: (name: string) => (name === 'content' ? localApiToken : null) }
+        : null,
+  };
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const resolvedUrl = typeof input === 'string' && input.startsWith('/') ? `${baseUrl}${input}` : input;
+    const headers = new Headers(init?.headers);
+    capturedTokenHeader = headers.get(LOCAL_API_TOKEN_HEADER);
+    return originalFetch(resolvedUrl, init);
+  }) as typeof fetch;
+
+  try {
+    const clientBundle = await api.getDesignDnaBundle(project.projectId);
+    assert.equal(capturedTokenHeader, localApiToken);
+    assert.deepEqual(clientBundle, bundle);
+  } finally {
+    if (originalDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = originalDocument;
+    }
+    globalThis.fetch = originalFetch;
+  }
+
+  // Export remains strictly read-only: source bytes untouched
+  const storedBytes = repository.getFileBuffer(ingested.file.fileId);
+  assert.ok(storedBytes);
+  assert.equal(crypto.createHash('sha256').update(storedBytes).digest('hex'), originalSha256);
 });
 
 test('LiveDesignDnaAdapter.retrieveArchetypes invokes library.queryArchetypes on populated toOfflinePlanningLibrary projections and fails closed on inferred-candidate archetypes', async (t) => {
