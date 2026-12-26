@@ -35,7 +35,7 @@ import { LocalApprovalStore, type ApprovalScope } from '../src/server/approval-s
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import { IdempotencyConflictError, NativeJobStore } from '../src/server/native-job-store.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 const PAIRING_SECRET = 'locally-configured-pairing-secret-0123456789abcdef';
 
@@ -118,7 +118,7 @@ async function createRuntimeHarness(t: test.TestContext, initialNowMs = Date.par
     nowMs += deltaMs;
   };
 
-  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.listProjects()[0]!;
   const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;

@@ -5,12 +5,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createAppServer } from '../server.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { SCHEMA_VERSION, VersionedIssuePlanSchema } from '../packages/contracts/src/index.ts';
 
 test('structural plan confirmation works unpaired while native mutation remains gated', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-r60-trail-'));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   const app = await createAppServer({ projectRepository: repository, dataRoot: root, pairingSecret: '' });
   const server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -67,6 +67,7 @@ test('structural plan confirmation works unpaired while native mutation remains 
     }
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    await releaseLeasedTestProjectRepository(repository);
     await rm(root, { recursive: true, force: true });
   }
 });

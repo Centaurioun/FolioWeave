@@ -13,6 +13,7 @@ import {
 } from '../packages/contracts/src/index.ts';
 import { createAppServer } from '../server.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createRepositoryReadSnapshotSource } from '../src/server/mcp/read-repository-projection.ts';
 import { createReadQueryService } from '../src/server/mcp/read-service.ts';
 import { READ_SCHEMA_VERSION, type ReadBinding, type ReadIdentity } from '../src/server/mcp/read-contract.ts';
@@ -68,8 +69,9 @@ test('an uninitialized repository is refused without creating or initializing it
 
 test('initialized repository projection is scoped, deterministic and does not mutate persisted files', async () => {
   const temp = mkdtempSync(path.join(os.tmpdir(), 'fw-r64-projection-'));
+  let repository: ProjectRepository | undefined;
   try {
-    const repository = new ProjectRepository(path.join(temp, 'projects'));
+    repository = await createLeasedTestProjectRepository(temp);
     await repository.ensureInitialized();
     const visible = repository.createProject({ name: 'Synthetic visible', publicationTitle: 'Synthetic issue' });
     const hidden = repository.createProject({ name: 'Synthetic hidden', publicationTitle: 'Hidden issue' });
@@ -93,13 +95,17 @@ test('initialized repository projection is scoped, deterministic and does not mu
     assert.ok(changedScope);
     assert.notEqual(changedScope.revision, first.revision);
     assert.deepEqual(tree(temp), before);
-  } finally { rmSync(temp, { recursive: true, force: true }); }
+  } finally {
+    if (repository) await releaseLeasedTestProjectRepository(repository);
+    rmSync(temp, { recursive: true, force: true });
+  }
 });
 
 test('each request reads only its needed metadata and never opens editorial snapshots', async () => {
   const temp = mkdtempSync(path.join(os.tmpdir(), 'fw-r64-projection-'));
+  let repository: ProjectRepository | undefined;
   try {
-    const repository = new ProjectRepository(path.join(temp, 'projects'));
+    repository = await createLeasedTestProjectRepository(temp);
     await repository.ensureInitialized();
     const visible = repository.createProject({ name: 'Synthetic visible', publicationTitle: 'Synthetic issue' });
     const other = repository.createProject({ name: 'Synthetic other', publicationTitle: 'Other issue' });
@@ -137,35 +143,40 @@ test('each request reads only its needed metadata and never opens editorial snap
     assert.deepEqual(metadataReads, []);
     assert.deepEqual(jobReads, ['job-1']);
     assert.deepEqual(tree(temp), before);
-  } finally { rmSync(temp, { recursive: true, force: true }); }
+  } finally {
+    if (repository) await releaseLeasedTestProjectRepository(repository);
+    rmSync(temp, { recursive: true, force: true });
+  }
 });
 
 test('write paths enforce shared metadata bounds on createProject and HTTP project/plan endpoints', async () => {
   const temp = mkdtempSync(path.join(os.tmpdir(), 'fw-r64-bounds-'));
+  let repository: ProjectRepository | undefined;
   try {
-    const repository = new ProjectRepository(path.join(temp, 'projects'));
-    await repository.ensureInitialized();
+    const repo = await createLeasedTestProjectRepository(temp);
+    repository = repo;
+    await repo.ensureInitialized();
 
     assert.throws(
-      () => repository.createProject({ name: 'a'.repeat(PROJECT_NAME_MAX_LENGTH + 1), publicationTitle: 'Valid Pub' }),
+      () => repo.createProject({ name: 'a'.repeat(PROJECT_NAME_MAX_LENGTH + 1), publicationTitle: 'Valid Pub' }),
       /256/,
     );
     assert.throws(
-      () => repository.createProject({ name: 'Valid Name', publicationTitle: 'b'.repeat(PUBLICATION_TITLE_MAX_LENGTH + 1) }),
+      () => repo.createProject({ name: 'Valid Name', publicationTitle: 'b'.repeat(PUBLICATION_TITLE_MAX_LENGTH + 1) }),
       /512/,
     );
 
-    const exactProject = repository.createProject({
+    const exactProject = repo.createProject({
       name: 'İ'.repeat(PROJECT_NAME_MAX_LENGTH),
       publicationTitle: 'Ş'.repeat(PUBLICATION_TITLE_MAX_LENGTH),
     });
     assert.equal(exactProject.name.length, PROJECT_NAME_MAX_LENGTH);
     assert.equal(exactProject.publicationTitle.length, PUBLICATION_TITLE_MAX_LENGTH);
-    const exactSnap = repository.getWorkspaceSnapshot(exactProject.projectId);
+    const exactSnap = repo.getWorkspaceSnapshot(exactProject.projectId);
     assert.ok(exactSnap);
     assert.ok(exactSnap.issuePlans[0]!.issueTitle.length <= ISSUE_TITLE_MAX_LENGTH);
 
-    const app = await createAppServer({ projectRepository: repository, dataRoot: temp });
+    const app = await createAppServer({ projectRepository: repo, dataRoot: temp });
     const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));
     });
@@ -245,16 +256,23 @@ test('write paths enforce shared metadata bounds on createProject and HTTP proje
     } finally {
       await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
     }
-  } finally { rmSync(temp, { recursive: true, force: true }); }
+  } finally {
+    if (repository) await releaseLeasedTestProjectRepository(repository);
+    rmSync(temp, { recursive: true, force: true });
+  }
 });
 
 test('list_projects and get_project_overview stay available for legacy persisted projects with oversized labels', async () => {
   const temp = mkdtempSync(path.join(os.tmpdir(), 'fw-r64-legacy-'));
+  let seedRepo: ProjectRepository | undefined;
+  let reloaded: ProjectRepository | undefined;
   try {
-    const projectsRoot = path.join(temp, 'projects');
-    const seedRepo = new ProjectRepository(projectsRoot);
+    const projectsRoot = path.join(temp, 'projects-v1');
+    seedRepo = await createLeasedTestProjectRepository(temp);
     await seedRepo.ensureInitialized();
     const created = seedRepo.createProject({ name: 'Seed Name', publicationTitle: 'Seed Pub' });
+    await releaseLeasedTestProjectRepository(seedRepo);
+    seedRepo = undefined;
 
     // Simulate a pre-existing legacy workspace manifest with oversized labels and surrogate pairs at the boundary.
     const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
@@ -267,7 +285,7 @@ test('list_projects and get_project_overview stay available for legacy persisted
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
     chmodSync(manifestPath, 0o600);
 
-    const reloaded = new ProjectRepository(projectsRoot);
+    reloaded = await createLeasedTestProjectRepository(temp);
     await reloaded.ensureInitialized();
     const before = tree(temp);
     const source = createRepositoryReadSnapshotSource({ repository: reloaded, binding });
@@ -302,5 +320,9 @@ test('list_projects and get_project_overview stay available for legacy persisted
 
     assert.deepEqual(tree(temp), before);
     await service.close();
-  } finally { rmSync(temp, { recursive: true, force: true }); }
+  } finally {
+    if (reloaded) await releaseLeasedTestProjectRepository(reloaded);
+    if (seedRepo) await releaseLeasedTestProjectRepository(seedRepo);
+    rmSync(temp, { recursive: true, force: true });
+  }
 });
