@@ -33,15 +33,6 @@ jobs:
       - name: Install dependencies deterministically
         run: bun install --frozen-lockfile
 
-      - name: Run TypeScript typecheck (lint)
-        run: bun run lint
-
-      - name: Run deterministic unit, security & contract tests
-        run: bun run test
-
-      - name: Build production frontend bundle
-        run: bun run build
-
       - name: Resolve pinned Playwright version
         id: playwright-version
         run: |
@@ -61,6 +52,15 @@ jobs:
 
       - name: Install Playwright Chromium OS dependencies
         run: bunx playwright install-deps chromium
+
+      - name: Run TypeScript typecheck (lint)
+        run: bun run lint
+
+      - name: Run deterministic unit, security & contract tests
+        run: bun run test
+
+      - name: Build production frontend bundle
+        run: bun run build
 
       - name: Run editorial browser regression suite
         id: e2e

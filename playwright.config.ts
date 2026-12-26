@@ -24,7 +24,7 @@ export default defineConfig({
   },
   webServer: {
     command: 'tsx tests/e2e/isolated-app.ts',
-    url: `${baseURL}/api/health`,
+    url: `${baseURL}/`,
     reuseExistingServer: false,
     timeout: 45_000,
     stdout: 'pipe',

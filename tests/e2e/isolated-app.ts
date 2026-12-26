@@ -1,8 +1,7 @@
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import express from 'express';
-import { createAppServer } from '../../server.ts';
+import { attachSpaFrontend, createAppServer } from '../../server.ts';
 import { LocalApprovalStore } from '../../src/server/approval-store.ts';
 import { ProjectRepository } from '../../src/server/repository.ts';
 import {
@@ -28,6 +27,7 @@ async function start() {
   const app = await createAppServer({
     projectRepository: repository,
     dataRoot,
+    port,
     nativeDiscoveryEndpointOrigin: `http://127.0.0.1:${port}`,
     pairingSecret: 'e2e-only-synthetic-local-pairing-secret-123456',
     nativeDiscoveryEnabled: true,
@@ -51,29 +51,14 @@ async function start() {
   });
   await repository.ingestBuffer(legacyProject.projectId, 'G2-synthetic-legacy-layout.idml', await buildSyntheticIdmlBuffer('nested-groups-and-master'), false);
 
-  let closeFrontend: (() => Promise<void>) | undefined;
-  if (useViteDev) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({ server: { middlewareMode: true, hmr: false }, appType: 'spa' });
-    app.use(vite.middlewares);
-    closeFrontend = () => vite.close();
-  } else {
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(distIndexPath);
-    });
-  }
-
+  const spa = useViteDev
+    ? await attachSpaFrontend(app, { mode: 'vite', hmr: false })
+    : await attachSpaFrontend(app, { mode: 'static', distPath });
   const listener = app.listen(port, '127.0.0.1');
 
   const shutdown = () => {
     listener.close(() => {
-      const cleanup = () => rmSync(dataRoot, { recursive: true, force: true });
-      if (closeFrontend) {
-        void closeFrontend().finally(cleanup);
-      } else {
-        cleanup();
-      }
+      void spa.close().finally(() => rmSync(dataRoot, { recursive: true, force: true }));
     });
   };
   process.once('SIGTERM', shutdown);
