@@ -46,6 +46,7 @@ import {
 } from './src/server/routes/native-channel-routes.ts';
 import { registerNativeReadinessRoutes } from './src/server/routes/native-readiness-routes.ts';
 import { registerProjectRoutes } from './src/server/routes/projects-routes.ts';
+import { registerDesignDnaRoutes } from './src/server/routes/design-dna-routes.ts';
 import { registerIssuePlanRoutes } from './src/server/routes/issue-plans-routes.ts';
 import { registerLocalIdentityAndAiRoutes } from './src/server/routes/local-identity-ai-routes.ts';
 import { registerExecutionAuthorityWiring } from './src/server/routes/execution-authority-wiring.ts';
@@ -261,7 +262,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.locals.localApiToken = localApiToken;
   app.locals.resolveExpectedOrigin = guards.resolveExpectedOrigin;
   app.use((req, res, next) => {
-    if (req.path !== '/api' && !req.path.startsWith('/api/')) return next();
+    const normalizedPath = req.path.toLowerCase();
+    if (normalizedPath !== '/api' && !normalizedPath.startsWith('/api/')) return next();
     res.setHeader('Cache-Control', 'no-store');
     if (!guards.isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
@@ -319,6 +321,10 @@ export async function createAppServer(options: AppServerOptions = {}) {
     dryRunAdapter,
     indesignAdapter,
     upload,
+  });
+  registerDesignDnaRoutes(app, {
+    repository,
+    guards,
   });
   registerIssuePlanRoutes(app, {
     repository,

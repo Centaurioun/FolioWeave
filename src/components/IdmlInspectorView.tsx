@@ -7,8 +7,8 @@ import {
   FileText,
   Layers,
   Search,
-  Upload,
 } from 'lucide-react';
+import { FileUploadButton } from './FileUploadButton.tsx';
 import type {
   IdmlInspectionReport,
   UploadedFileRecord,
@@ -110,23 +110,12 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3 shrink-0">
-          <label className="cursor-pointer inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-[#9A3412] hover:bg-[#7C2D12] rounded-md transition-colors whitespace-nowrap shrink-0">
-            <Upload className="w-3.5 h-3.5" />
-            <span>IDML veya Kaynak PDF Yükle</span>
-            <input
-              type="file"
-              accept=".idml,.pdf,.indd,.zip"
-              className="hidden"
-              disabled={isBusy}
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) {
-                  void onUploadFile(file);
-                  e.target.value = '';
-                }
-              }}
-            />
-          </label>
+          <FileUploadButton
+            label="IDML veya Kaynak PDF Yükle"
+            accept=".idml,.pdf,.indd,.zip"
+            disabled={isBusy}
+            onSelectFile={onUploadFile}
+          />
 
           <button
             type="button"
@@ -298,7 +287,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
                   <span className="text-[#625C56] block">Aktif / Yetim Öykü</span>
                   <span className="text-sm font-semibold font-mono tabular-nums text-[#1C1917]">
                     {currentReport.counts.storiesActive} aktif ·{' '}
-                    <span className={currentReport.counts.storiesOrphan > 0 ? 'text-[#B45309]' : ''}>
+                    <span className={currentReport.counts.storiesOrphan > 0 ? 'text-[var(--color-warning-text)]' : ''}>
                       {currentReport.counts.storiesOrphan} yetim
                     </span>
                   </span>

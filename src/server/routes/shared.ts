@@ -20,17 +20,17 @@ export interface LoopbackRequestGuards {
 
 export function isBearerNativeCallbackRoute(req: express.Request): boolean {
   return (
-    (req.path === '/api/native-channel/report' && req.method === 'POST') ||
-    (req.path === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'))
+    (req.path.toLowerCase() === '/api/native-channel/report' && req.method === 'POST') ||
+    (req.path.toLowerCase() === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'))
   );
 }
 
 export function isBrowserNavigableDownloadRoute(req: express.Request): boolean {
   return (
     req.method === 'GET' && (
-      /^\/api\/files\/[^/]+\/download$/.test(req.path) ||
-      /^\/api\/artifacts\/[^/]+\/download$/.test(req.path) ||
-      /^\/api\/issue-plans\/[^/]+\/export$/.test(req.path)
+      /^\/api\/files\/[^/]+\/download$/i.test(req.path) ||
+      /^\/api\/artifacts\/[^/]+\/download$/i.test(req.path) ||
+      /^\/api\/issue-plans\/[^/]+\/export$/i.test(req.path)
     )
   );
 }
