@@ -5,7 +5,21 @@ import {
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
 } from '../../../packages/fixtures/src/index.ts';
-import type { ServerRuntimeContext } from '../services/server-context.ts';
+import { sanitizeFilename } from '../repository.ts';
+import {
+  hasSupportedDownloadRequestContext,
+  type ServerRuntimeContext,
+} from '../services/server-context.ts';
+
+function expectedSourceMimeType(kind: string): string | undefined {
+  switch (kind) {
+    case 'pdf': return 'application/pdf';
+    case 'image': return undefined;
+    case 'docx': return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    case 'idml': return 'application/vnd.adobe.indesign-idml-package';
+    default: return undefined;
+  }
+}
 
 export function registerFileArtifactRoutes(app: express.Express, ctx: ServerRuntimeContext): void {
   const { repository, artifactStore, upload } = ctx;
@@ -139,17 +153,48 @@ export function registerFileArtifactRoutes(app: express.Express, ctx: ServerRunt
 
   // 9. GET /api/files/:fileId/download
   app.get('/api/files/:fileId/download', (req, res) => {
+    if (!hasSupportedDownloadRequestContext(req)) {
+      return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
+    }
     const file = repository.getFile(req.params.fileId);
-    const buf = repository.getFileBuffer(req.params.fileId);
-    if (!file || !buf) {
+    if (!file) {
       return res.status(404).json({ error: 'Dosya bulunamadı.' });
     }
-    const inline = req.query.inline === '1';
-    res.setHeader('Content-Type', file.mimeType || 'application/octet-stream');
+    if (file.status === 'rejected') {
+      return res.status(403).json({ error: 'Reddedilen dosyalar indirilemez.' });
+    }
+    const buf = repository.getFileBuffer(req.params.fileId);
+    if (!buf) {
+      return res.status(404).json({ error: 'Dosya bulunamadı.' });
+    }
+    const pdfSignature = Buffer.from('%PDF-', 'ascii');
+    const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const imageMimeMatches = file.kind === 'image' && (file.mimeType === 'image/png' || file.mimeType === 'image/jpeg');
+    const fileMimeMatchesKind = file.kind === 'image'
+      ? imageMimeMatches
+      : expectedSourceMimeType(file.kind) === file.mimeType;
+    const contentSignatureMatches = file.kind === 'pdf'
+      ? buf.subarray(0, pdfSignature.length).equals(pdfSignature)
+      : file.kind === 'image' && (
+          (file.mimeType === 'image/png' && buf.subarray(0, pngSignature.length).equals(pngSignature)) ||
+          (file.mimeType === 'image/jpeg' && buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff && buf[buf.length - 2] === 0xff && buf[buf.length - 1] === 0xd9)
+        );
+    const supportedStatus = file.status === 'parsed' || file.status === 'partially-parsed';
+    const trustedAttachmentMetadata = supportedStatus && fileMimeMatchesKind &&
+      (file.kind !== 'pdf' && file.kind !== 'image' || contentSignatureMatches);
+    const allowInline =
+      req.query.inline === '1' &&
+      file.status === 'parsed' &&
+      (file.kind === 'pdf' || file.kind === 'image') &&
+      fileMimeMatchesKind && contentSignatureMatches;
+    const safeFilename = sanitizeFilename(file.sanitizedName);
+    res.setHeader('Content-Type', trustedAttachmentMetadata ? file.mimeType : 'application/octet-stream');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     res.setHeader('X-Source-SHA256', file.sha256);
     res.setHeader(
       'Content-Disposition',
-      `${inline ? 'inline' : 'attachment'}; filename="${file.sanitizedName}"`,
+      `${allowInline ? 'inline' : 'attachment'}; filename="${safeFilename}"`,
     );
     return res.send(buf);
   });
