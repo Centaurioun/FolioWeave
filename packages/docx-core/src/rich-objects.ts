@@ -1,8 +1,6 @@
 import crypto from 'node:crypto';
-import { XMLParser } from 'fast-xml-parser';
 import { z } from 'zod';
 import {
-  assertXmlSafeNoEntities,
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '@folioweave/idml-core';
@@ -13,7 +11,7 @@ import type {
 } from './content-ledger.ts';
 import { buildDocxMediaLibrary, type DocxMediaPreparationOptions } from './media-preparation.ts';
 import { prepareDocxFieldReference } from './reference-preparation.ts';
-import { decodeXmlEntities } from './xml-entities.ts';
+import { parseSafeDocxXml } from './safe-xml-parser.ts';
 
 export const AcademicRichObjectKindSchema = z.enum([
   'table',
@@ -97,15 +95,6 @@ const DOCX_ZIP_LIMITS: ZipSecurityLimits = {
   maxCompressionRatio: 120,
 };
 
-const xmlParser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  preserveOrder: true,
-  processEntities: false,
-  trimValues: false,
-  parseTagValue: false,
-});
-
 type XmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
 
 function sha256Hex(value: string | Buffer): string {
@@ -132,7 +121,7 @@ function collectPlainText(nodes: XmlNode[]): string {
   let out = '';
   for (const node of nodes) {
     if ('#text' in node) {
-      out += decodeXmlEntities(String(node['#text'] ?? ''));
+      out += String(node['#text'] ?? '');
       continue;
     }
     const name = getTagName(node);
@@ -155,9 +144,8 @@ async function scanEquationsFromDocx(sourceDocxBytes: Buffer): Promise<ScannedEq
   const docEntry = archive.entries.get('word/document.xml');
   if (!docEntry) return [];
   const xml = docEntry.buffer.toString('utf8');
-  assertXmlSafeNoEntities(xml, 'word/document.xml');
 
-  const roots = xmlParser.parse(xml) as XmlNode[];
+  const roots = parseSafeDocxXml<XmlNode[]>(xml, 'word/document.xml');
   const found: ScannedEquation[] = [];
   let blockCursor = -1;
 

@@ -5,6 +5,7 @@ import {
   type ZipSecurityLimits,
 } from '@folioweave/idml-core';
 import { hasLedgerBlockContent } from './paragraph-projection.ts';
+import { parseSafeDocxXml } from './safe-xml-parser.ts';
 import {
   collectAcceptedText,
   collectAllText,
@@ -19,7 +20,6 @@ import {
   isTag as is,
   isTogglePropertyOn as isOn,
   isUnsupportedConstructFlag,
-  ORDERED_XML_PARSER as parser,
   parseRelationships,
   resolvePartTarget,
   selectAlternateContentBranch,
@@ -421,7 +421,8 @@ export interface PreUnpackedDocxArchive {
 /**
  * Internal pre-unpacked entry point for callers (such as `compileDocxFidelity`)
  * that have already validated the DOCX ZIP archive, run `assertXmlSafeNoEntities`
- * across all `.xml`/`.rels` entries, and optionally parsed `word/document.xml`.
+ * across all `.xml`/`.rels` entries, and optionally parsed `word/document.xml`
+ * via `parseSafeDocxXml`.
  */
 export function buildDocxContentLedgerFromEntries(
   archive: PreUnpackedDocxArchive,
@@ -432,7 +433,7 @@ export function buildDocxContentLedgerFromEntries(
   if (!entries.has(partPath)) throw new Error('Invalid DOCX: word/document.xml is missing.');
   const rels = parseRelationships(entries, partPath);
   const document = (archive.parsedDocumentXml ??
-    (parser.parse(entries.get(partPath)!.buffer.toString('utf8')) as XmlNode[])) as XmlNode[];
+    parseSafeDocxXml<XmlNode[]>(entries.get(partPath)!.buffer.toString('utf8'), partPath)) as XmlNode[];
   let body: XmlNode | undefined;
   for (const root of document) for (const child of children(root)) if (is(child, 'body')) body = child;
   if (!body) throw new Error('Invalid DOCX: w:body is missing.');
@@ -501,7 +502,7 @@ export function buildDocxContentLedgerFromEntries(
   const modeledParts = new Set(['word/document.xml', 'word/footnotes.xml', 'word/endnotes.xml']);
   for (const [name, entry] of [...entries.entries()].sort(([left], [right]) => left.localeCompare(right))) {
     if (!name.startsWith('word/') || !name.endsWith('.xml') || modeledParts.has(name)) continue;
-    const partTree = parser.parse(entry.buffer.toString('utf8')) as XmlNode[];
+    const partTree = parseSafeDocxXml<XmlNode[]>(entry.buffer.toString('utf8'), name);
     const evidenceText = collectAllText(partTree);
     if (!evidenceText) continue;
     textIdentityBlocks.push(collectAcceptedText(partTree));

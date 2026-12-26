@@ -501,7 +501,7 @@ test('Unified OOXML lexical and structural parity: entities, escaped markup, whi
     </w:p>
     <w:p>
       <w:r>
-        <w:t>Geçersiz/bozuk: &#0; &#x0B; &#xD800; &#x110000; &amp;nbsp; &nbsp; &amp &#xZZ; | Tireler: Ba</w:t>
+        <w:t>Sıfır-dolgulu: &#000000065; &#x00000041; | HTML/ham: &amp;nbsp; &nbsp; &amp | Tireler: Ba</w:t>
         <w:softHyphen/>
         <w:t>sım</w:t>
         <w:noBreakHyphen/>
@@ -557,7 +557,7 @@ test('Unified OOXML lexical and structural parity: entities, escaped markup, whi
   const expectedP1 =
     '  Çift-çözme yok: &lt; &#38; &amp; | Kaçışlı XML: <w:p><w:r><w:t>sahte</w:t></w:r></w:p> <w:footnoteReference w:id="99"/>  ';
   const expectedP2 =
-    'Geçersiz/bozuk: &#0; &#x0B; &#xD800; &#x110000; &nbsp; &nbsp; &amp &#xZZ; | Tireler: Ba\u00adsım\u2011YılıKaynak & BağAlan & 1';
+    'Sıfır-dolgulu: A A | HTML/ham: &nbsp; &nbsp; &amp | Tireler: Ba\u00adsım\u2011YılıKaynak & BağAlan & 1';
   const expectedAuthor = 'Ali & Veli &amp; Co.';
   const expectedDeleted = 'Silinen <taslak> &lt;';
   const expectedFootnote = 'Dipnot: "A & B" 📖 &lt;';

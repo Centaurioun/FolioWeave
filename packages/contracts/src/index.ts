@@ -729,6 +729,41 @@ export const VersionedIssuePlanSchema = z.object({
 
 export type VersionedIssuePlan = z.infer<typeof VersionedIssuePlanSchema>;
 
+export const ReviewedSectionTransitionKindSchema = z.enum([
+  'remove-section',
+  'reassign-membership',
+]);
+export type ReviewedSectionTransitionKind = z.infer<typeof ReviewedSectionTransitionKindSchema>;
+
+export const ReviewedSectionTransitionSchema = z.object({
+  transitionType: ReviewedSectionTransitionKindSchema,
+  affectedSectionIds: z.array(z.string().min(1)).min(1),
+  reason: z.string().trim().min(1),
+  confirmed: z.literal(true),
+}).strict().superRefine((value, ctx) => {
+  if (new Set(value.affectedSectionIds).size !== value.affectedSectionIds.length) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['affectedSectionIds'],
+      message: 'DUPLICATE_AFFECTED_SECTION_ID',
+    });
+  }
+});
+export type ReviewedSectionTransition = z.infer<typeof ReviewedSectionTransitionSchema>;
+
+export const IssuePlanTransitionAuditRecordSchema = z.object({
+  transitionId: z.string().min(1),
+  planId: z.string().min(1),
+  projectId: z.string().min(1),
+  priorVersion: z.number().int().positive(),
+  nextVersion: z.number().int().positive(),
+  transitionType: ReviewedSectionTransitionKindSchema,
+  affectedSectionIds: z.array(z.string().min(1)).min(1),
+  reason: z.string().min(1),
+  recordedAt: z.string().min(1),
+}).strict();
+export type IssuePlanTransitionAuditRecord = z.infer<typeof IssuePlanTransitionAuditRecordSchema>;
+
 // ---------------------------------------------------------------------------
 // 5. STRUCTURED EDIT OPERATION & SEMANTIC VALIDATOR (Section 6.4 & 6.5)
 // ---------------------------------------------------------------------------
@@ -2030,10 +2065,50 @@ export type AIArticleProposal = z.infer<typeof AIArticleProposalSchema>;
 
 export const IssueCompositionRoleStyleMappingSchema = z.object({
   role: ContentSegmentRoleSchema,
+  /** Optional exact source DOCX styleName when multiple source styles share one semantic role. */
+  sourceStyleName: z.string().min(1).optional(),
   paragraphStyleId: z.string().min(1).optional(),
   characterStyleId: z.string().min(1).optional(),
 }).refine((mapping) => mapping.paragraphStyleId !== undefined || mapping.characterStyleId !== undefined,
   'A role mapping must name at least one target style.');
+
+/**
+ * Resolves the target style mapping for a source segment while keeping semantic
+ * role separate from source style identity (`styleName`).
+ *
+ * - Exact `(role, sourceStyleName)` match always takes precedence.
+ * - If scoped `sourceStyleName` mappings exist for `segment.role`, a segment
+ *   with a non-empty `styleName` must match explicitly and will NOT silently
+ *   fall back to an unscoped role default.
+ * - Unscoped role defaults (`sourceStyleName === undefined`) apply only when
+ *   unambiguous (unnamed source style or legacy role-only mappings).
+ */
+export function resolveIssueCompositionStyleMapping<
+  T extends { role: string; sourceStyleName?: string }
+>(
+  mappings: readonly T[],
+  segment: { role: string; styleName?: string | null }
+): T | undefined {
+  const styleName =
+    typeof segment.styleName === 'string' && segment.styleName.length > 0
+      ? segment.styleName
+      : undefined;
+  if (styleName) {
+    const exact = mappings.find(
+      (item) => item.role === segment.role && item.sourceStyleName === styleName
+    );
+    if (exact) return exact;
+    const hasScopedMappingsForRole = mappings.some(
+      (item) => item.role === segment.role && item.sourceStyleName !== undefined
+    );
+    if (hasScopedMappingsForRole) {
+      return undefined;
+    }
+  }
+  return mappings.find(
+    (item) => item.role === segment.role && item.sourceStyleName === undefined
+  );
+}
 
 export const IssueCompositionBlockSchema = z.object({
   sourceBlockId: z.string().min(1),
@@ -2354,8 +2429,10 @@ export const IssueCompositionArticleSchema = z.object({
   docxSha256: z.string().regex(/^[0-9a-f]{64}$/i),
   targetStoryId: z.string().min(1),
   roleStyleMappings: z.array(IssueCompositionRoleStyleMappingSchema).min(1)
-    .refine((mappings) => new Set(mappings.map((m) => m.role)).size === mappings.length,
-      'Role mappings must have unique roles.'),
+    .refine(
+      (mappings) => new Set(mappings.map((m) => `${m.role}\u0000${m.sourceStyleName ?? ''}`)).size === mappings.length,
+      'Role and source style mappings must have unique (role, sourceStyleName) keys.'
+    ),
   blocks: z.array(IssueCompositionBlockSchema).min(1)
     .refine((blocks) => new Set(blocks.map((b) => b.sourceBlockId)).size === blocks.length,
       'Source block identifiers must be unique within an article.')
