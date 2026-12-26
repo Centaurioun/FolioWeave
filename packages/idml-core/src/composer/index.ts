@@ -71,6 +71,46 @@ function escapeXml(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
 }
 
+export function decodeXmlEntities(value: string): string {
+  return value.replace(
+    /&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|quot|apos|amp);/g,
+    (match, entity: string) => {
+      if (entity === 'lt') return '<';
+      if (entity === 'gt') return '>';
+      if (entity === 'quot') return '"';
+      if (entity === 'apos') return "'";
+      if (entity === 'amp') return '&';
+      if (entity.startsWith('#x')) {
+        const cp = Number.parseInt(entity.slice(2), 16);
+        if (Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
+          return String.fromCodePoint(cp);
+        }
+        return match;
+      }
+      if (entity.startsWith('#')) {
+        const cp = Number.parseInt(entity.slice(1), 10);
+        if (Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
+          return String.fromCodePoint(cp);
+        }
+        return match;
+      }
+      return match;
+    },
+  );
+}
+
+const RAW_UNESCAPED_XML_ATTR_CHAR = /[<"]|&(?!#x[0-9a-fA-F]+;|#[0-9]+;|(?:lt|gt|quot|apos|amp);)/;
+
+function normalizeStyleIdForXmlAttribute(styleId: string): string {
+  // If the caller already decoded the style ID and it contains raw unescaped XML
+  // characters (`<`, `"`, or a bare `&`), escape directly without decoding
+  // entity-like substrings so literal `&amp;` / `&lt;` sequences are not corrupted.
+  if (RAW_UNESCAPED_XML_ATTR_CHAR.test(styleId)) {
+    return escapeXml(styleId);
+  }
+  return escapeXml(decodeXmlEntities(styleId));
+}
+
 function toIdmlText(value: string): string {
   // OOXML forced line breaks are extracted as LF; IDML represents an in-paragraph
   // line break as U+2028 and a tab as U+0009 inside Content.
@@ -106,11 +146,17 @@ const UNSUPPORTED_STORY_LOCAL_TAGS = new Set([
   'Footnote',
   'Note',
   'HyperlinkTextSource',
+  'CrossReferenceSource',
   'TextFrame',
   'Rectangle',
+  'Oval',
+  'Polygon',
+  'GraphicLine',
+  'Group',
   'AnchoredObjectSetting',
   'ContentType',
   'TextVariable',
+  'TextVariableInstance',
   'XMLElement',
   'HiddenText',
   'Change',
@@ -154,10 +200,16 @@ const UNSUPPORTED_TAG_REASON_MAP: Record<string, ComposerGuardReasonCode> = {
   Footnote: 'FW-05-006:UNSUPPORTED_FOOTNOTE',
   Note: 'FW-05-006:UNSUPPORTED_NOTE',
   HyperlinkTextSource: 'FW-05-006:UNSUPPORTED_HYPERLINK',
+  CrossReferenceSource: 'FW-05-006:UNSUPPORTED_HYPERLINK',
   TextFrame: 'FW-05-006:UNSUPPORTED_NESTED_FRAME',
   Rectangle: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
+  Oval: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
+  Polygon: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
+  GraphicLine: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
+  Group: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
   AnchoredObjectSetting: 'FW-05-006:UNSUPPORTED_ANCHORED_OBJECT',
   TextVariable: 'FW-05-006:UNSUPPORTED_TEXT_VARIABLE',
+  TextVariableInstance: 'FW-05-006:UNSUPPORTED_TEXT_VARIABLE',
   XMLElement: 'FW-05-006:UNSUPPORTED_XML_ELEMENT',
   HiddenText: 'FW-05-006:UNSUPPORTED_HIDDEN_TEXT',
   Change: 'FW-05-006:UNSUPPORTED_CHANGE_TRACKING',
@@ -298,6 +350,7 @@ function validateCharacterStyleRangeNode(node: OrderedXmlNode, tagName: string):
 function validateParagraphStyleRangeNode(node: OrderedXmlNode, tagName: string): void {
   const children = getOrderedChildren(node, tagName);
   let charRangeCount = 0;
+  let brCount = 0;
   for (const child of children) {
     if (isTriviaNode(child)) continue;
     if ('#text' in child || '__cdata' in child) {
@@ -316,11 +369,12 @@ function validateParagraphStyleRangeNode(node: OrderedXmlNode, tagName: string):
       assertNoUnsupportedRichDescendants(getOrderedChildren(child, childTag), true);
     } else if (localName === 'Br') {
       validateBrNode(child, childTag);
+      brCount++;
     } else {
       throw new Error(`Target Story paragraph has unsupported child markup (${childTag}).`);
     }
   }
-  if (charRangeCount === 0) {
+  if (charRangeCount === 0 && brCount === 0) {
     throw new Error('Target Story paragraph has no character runs.');
   }
 }
@@ -467,7 +521,7 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
     const charNodes: OrderedXmlNode[] = runs.map((run) => {
       const charAttrs: Record<string, string> = {};
       const styleId = run.characterStyleId ?? paragraph.characterStyleId;
-      if (styleId) charAttrs['@_AppliedCharacterStyle'] = escapeXml(styleId);
+      if (styleId) charAttrs['@_AppliedCharacterStyle'] = normalizeStyleIdForXmlAttribute(styleId);
       return {
         CharacterStyleRange: [{ Content: [{ '#text': escapeXml(toIdmlText(run.text)) }] }],
         ...(Object.keys(charAttrs).length > 0 ? { ':@': charAttrs } : {}),
@@ -481,7 +535,7 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
     return {
       ParagraphStyleRange: charNodes,
       ':@': {
-        '@_AppliedParagraphStyle': escapeXml(paragraph.paragraphStyleId),
+        '@_AppliedParagraphStyle': normalizeStyleIdForXmlAttribute(paragraph.paragraphStyleId),
       },
     };
   });
@@ -625,6 +679,273 @@ export function inspectStoryRichObjectGuards(sourceXml: string): IdmlRichObjectG
       unsupportedConstructCount: unsupportedEntries.length,
       silentDrops: 0,
     },
+  };
+}
+
+export interface OrderedStoryAnalysis {
+  storyId: string;
+  storyTitle?: string;
+  fullText: string;
+  paragraphRangeCount: number;
+  paragraphMarkCount: number;
+  appliedParagraphStyles: string[];
+  appliedCharacterStyles: string[];
+  unsupportedConstructs: string[];
+}
+
+function extractCdataText(cdataValue: unknown): string {
+  if (typeof cdataValue === 'string' || typeof cdataValue === 'number') {
+    return String(cdataValue);
+  }
+  if (Array.isArray(cdataValue)) {
+    return cdataValue
+      .map((item) => {
+        if (typeof item === 'string' || typeof item === 'number') return String(item);
+        if (item && typeof item === 'object' && '#text' in item) {
+          return String((item as Record<string, unknown>)['#text'] ?? '');
+        }
+        return '';
+      })
+      .join('');
+  }
+  return '';
+}
+
+/**
+ * Read-only ordered Story XML analyzer shared with `inspectIdmlBuffer`.
+ * Walks the `preserveOrder: true` AST with `processEntities: false`, detects all
+ * unsupported rich constructs (matching composer guards), and extracts `<Content>`
+ * and `<Br/>` text in exact document order with XML entity decoding.
+ */
+export function analyzeStoryXml(sourceXml: string, entryPath = 'Story.xml'): OrderedStoryAnalysis | null {
+  assertXmlSafeNoEntities(sourceXml, entryPath);
+
+  const ast = storyXmlParser.parse(sourceXml) as OrderedXmlNode[];
+  const rootElements: Array<{ node: OrderedXmlNode; tagName: string }> = [];
+  for (const node of ast) {
+    if (isTriviaNode(node)) continue;
+    const tagName = getOrderedTagName(node);
+    if (tagName) rootElements.push({ node, tagName });
+  }
+  if (rootElements.length === 0) return null;
+
+  let storyNode: OrderedXmlNode | null = null;
+  let storyTagName: string | null = null;
+  let ambiguousRoot = rootElements.length !== 1;
+
+  const firstRoot = rootElements[0]!;
+  if (firstRoot.tagName === 'idPkg:Story') {
+    const storyElements: Array<{ node: OrderedXmlNode; tagName: string }> = [];
+    for (const child of getOrderedChildren(firstRoot.node, firstRoot.tagName)) {
+      if (isTriviaNode(child)) continue;
+      const childTag = getOrderedTagName(child);
+      if (childTag === 'Story') {
+        storyElements.push({ node: child, tagName: childTag });
+      } else if (childTag) {
+        ambiguousRoot = true;
+      }
+    }
+    if (storyElements.length === 0) return null;
+    if (storyElements.length > 1) ambiguousRoot = true;
+    storyNode = storyElements[0]!.node;
+    storyTagName = storyElements[0]!.tagName;
+  } else if (firstRoot.tagName === 'Story') {
+    storyNode = firstRoot.node;
+    storyTagName = firstRoot.tagName;
+  } else {
+    return null;
+  }
+
+  const storyAttrs = storyNode[':@'] ?? {};
+  const storyId = String(storyAttrs['@_Self'] || '');
+  if (!storyId) return null;
+  const storyTitle = storyAttrs['@_StoryTitle'] ? String(storyAttrs['@_StoryTitle']) : undefined;
+
+  const appliedPStyles = new Set<string>();
+  const appliedCStyles = new Set<string>();
+  const unsupportedSet = new Set<string>();
+  const textChunks: string[] = [];
+  let paragraphRangeCount = 0;
+  let paragraphMarkCount = 0;
+
+  if (ambiguousRoot) {
+    unsupportedSet.add('Story');
+  }
+
+  const scanMetadataSubtree = (nodes: OrderedXmlNode[]): void => {
+    for (const node of nodes) {
+      if ('#text' in node || '__cdata' in node || '__comment' in node) continue;
+      const tagName = getOrderedTagName(node);
+      if (!tagName || tagName.startsWith('?')) continue;
+      const localName = getLocalName(tagName);
+      if (
+        UNSUPPORTED_STORY_LOCAL_TAGS.has(localName) ||
+        localName === 'ParagraphStyleRange' ||
+        localName === 'CharacterStyleRange' ||
+        localName === 'Content'
+      ) {
+        unsupportedSet.add(localName);
+      }
+      scanMetadataSubtree(getOrderedChildren(node, tagName));
+    }
+  };
+
+  const inspectBrChildren = (node: OrderedXmlNode, tagName: string): void => {
+    for (const child of getOrderedChildren(node, tagName)) {
+      if (!isTriviaNode(child)) {
+        unsupportedSet.add('Br');
+        break;
+      }
+    }
+  };
+
+  const walkContent = (node: OrderedXmlNode, tagName: string): void => {
+    for (const child of getOrderedChildren(node, tagName)) {
+      if ('__comment' in child) continue;
+      if ('#text' in child) {
+        const raw = String(child['#text'] ?? '');
+        if (raw) textChunks.push(decodeXmlEntities(raw));
+        continue;
+      }
+      if ('__cdata' in child) {
+        const raw = extractCdataText(child['__cdata']);
+        if (raw) textChunks.push(raw);
+        continue;
+      }
+      const childTag = getOrderedTagName(child);
+      if (!childTag || childTag.startsWith('?')) continue;
+      const localName = getLocalName(childTag);
+      unsupportedSet.add(localName);
+      walkUnsupportedContainer(getOrderedChildren(child, childTag));
+    }
+  };
+
+  const walkCharacterStyleRange = (node: OrderedXmlNode, tagName: string): void => {
+    const attrs = node[':@'];
+    if (attrs?.['@_AppliedCharacterStyle']) {
+      appliedCStyles.add(String(attrs['@_AppliedCharacterStyle']));
+    }
+    for (const child of getOrderedChildren(node, tagName)) {
+      if (isTriviaNode(child)) continue;
+      if ('#text' in child || '__cdata' in child) {
+        unsupportedSet.add('UncontainedCharacterText');
+        continue;
+      }
+      const childTag = getOrderedTagName(child);
+      if (!childTag) continue;
+      const localName = getLocalName(childTag);
+      if (localName === 'Content') {
+        walkContent(child, childTag);
+      } else if (localName === 'Br') {
+        inspectBrChildren(child, childTag);
+        paragraphMarkCount++;
+        textChunks.push('\n');
+      } else if (localName === 'Properties') {
+        scanMetadataSubtree(getOrderedChildren(child, childTag));
+      } else {
+        unsupportedSet.add(localName);
+        walkUnsupportedContainer(getOrderedChildren(child, childTag));
+      }
+    }
+  };
+
+  const walkParagraphStyleRange = (node: OrderedXmlNode, tagName: string): void => {
+    paragraphRangeCount++;
+    const attrs = node[':@'];
+    if (attrs?.['@_AppliedParagraphStyle']) {
+      appliedPStyles.add(String(attrs['@_AppliedParagraphStyle']));
+    }
+    for (const child of getOrderedChildren(node, tagName)) {
+      if (isTriviaNode(child)) continue;
+      if ('#text' in child || '__cdata' in child) {
+        unsupportedSet.add('DirectParagraphText');
+        continue;
+      }
+      const childTag = getOrderedTagName(child);
+      if (!childTag) continue;
+      const localName = getLocalName(childTag);
+      if (localName === 'CharacterStyleRange') {
+        walkCharacterStyleRange(child, childTag);
+      } else if (localName === 'Br') {
+        inspectBrChildren(child, childTag);
+        paragraphMarkCount++;
+        textChunks.push('\n');
+      } else if (localName === 'Properties') {
+        scanMetadataSubtree(getOrderedChildren(child, childTag));
+      } else {
+        unsupportedSet.add(localName);
+        walkUnsupportedContainer(getOrderedChildren(child, childTag));
+      }
+    }
+  };
+
+  const walkUnsupportedContainer = (nodes: OrderedXmlNode[]): void => {
+    for (const node of nodes) {
+      if (isTriviaNode(node) || '#text' in node || '__cdata' in node) continue;
+      const tagName = getOrderedTagName(node);
+      if (!tagName || tagName.startsWith('?')) continue;
+      const localName = getLocalName(tagName);
+      if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
+        unsupportedSet.add(localName);
+        walkUnsupportedContainer(getOrderedChildren(node, tagName));
+      } else if (localName === 'ParagraphStyleRange') {
+        walkParagraphStyleRange(node, tagName);
+      } else if (localName === 'CharacterStyleRange') {
+        walkCharacterStyleRange(node, tagName);
+      } else if (localName === 'Content') {
+        walkContent(node, tagName);
+      } else if (localName === 'Br') {
+        inspectBrChildren(node, tagName);
+        paragraphMarkCount++;
+        textChunks.push('\n');
+      } else if (STORY_METADATA_LOCAL_TAGS.has(localName)) {
+        scanMetadataSubtree(getOrderedChildren(node, tagName));
+      } else {
+        walkUnsupportedContainer(getOrderedChildren(node, tagName));
+      }
+    }
+  };
+
+  const storyChildren = getOrderedChildren(storyNode, storyTagName);
+  let seenParagraph = false;
+  let seenMetadataAfterParagraph = false;
+
+  for (const child of storyChildren) {
+    if (isTriviaNode(child)) continue;
+    if ('#text' in child || '__cdata' in child) {
+      unsupportedSet.add('DirectStoryText');
+      continue;
+    }
+    const childTag = getOrderedTagName(child);
+    if (!childTag) continue;
+    const localName = getLocalName(childTag);
+
+    if (localName === 'ParagraphStyleRange') {
+      if (seenMetadataAfterParagraph) {
+        unsupportedSet.add('InterleavedStoryMetadata');
+      }
+      seenParagraph = true;
+      walkParagraphStyleRange(child, childTag);
+    } else if (STORY_METADATA_LOCAL_TAGS.has(localName)) {
+      if (seenParagraph) {
+        seenMetadataAfterParagraph = true;
+      }
+      scanMetadataSubtree(getOrderedChildren(child, childTag));
+    } else {
+      unsupportedSet.add(localName);
+      walkUnsupportedContainer(getOrderedChildren(child, childTag));
+    }
+  }
+
+  return {
+    storyId,
+    storyTitle,
+    fullText: textChunks.join(''),
+    paragraphRangeCount,
+    paragraphMarkCount,
+    appliedParagraphStyles: Array.from(appliedPStyles),
+    appliedCharacterStyles: Array.from(appliedCStyles),
+    unsupportedConstructs: Array.from(unsupportedSet),
   };
 }
 

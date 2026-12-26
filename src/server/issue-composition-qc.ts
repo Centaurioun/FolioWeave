@@ -95,7 +95,9 @@ export async function validateIssueCompositionOutput(
     const sourceStory = sourceReport.stories.filter((story) => story.storyId === item.storyId);
     const outputStories = outputReport.stories.filter((story) => story.storyId === item.storyId);
     if (sourceStory.length !== 1 || !sourceStory[0].isActive || sourceStory[0].editSafety !== 'safe-editable') throw new Error(`QC_TARGET_STORY_NOT_ACTIVE_OR_SAFE:${item.storyId}`);
-    if (outputStories.length !== 1 || !outputStories[0].isActive || outputStories[0].editSafety !== 'safe-editable') throw new Error(`QC_OUTPUT_STORY_NOT_ACTIVE_OR_SAFE:${item.storyId}`);
+    if (outputStories.length !== 1 || !outputStories[0].isActive) throw new Error(`QC_OUTPUT_STORY_NOT_ACTIVE_OR_SAFE:${item.storyId}`);
+    if (outputStories[0].unsupportedConstructs.length > 0) throw new Error(`QC_UNSUPPORTED_STORY_STRUCTURE:${item.storyId}`);
+    if (outputStories[0].editSafety !== 'safe-editable') throw new Error(`QC_OUTPUT_STORY_NOT_ACTIVE_OR_SAFE:${item.storyId}`);
     const beforeFrames = [...sourceStory[0].referencedByFrameIds].sort();
     const afterFrames = [...outputStories[0].referencedByFrameIds].sort();
     if (JSON.stringify(beforeFrames) !== JSON.stringify(afterFrames)) throw new Error(`QC_TARGET_FRAME_IDENTITY_CHANGED:${item.storyId}`);
