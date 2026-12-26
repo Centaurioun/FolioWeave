@@ -137,6 +137,7 @@ function validateEvidence(value: unknown, expected: { projectId: string; fileId:
 async function pairLocalOwner(fetchImpl: typeof fetch, origin: string, secret: string, tokenHeader: Record<string, string>): Promise<string> {
   const response = await fetchImpl(`${origin}/api/local-identity/pair`, {
     method: 'POST',
+    redirect: 'error',
     headers: { Origin: origin, 'Content-Type': 'application/json', ...tokenHeader },
     body: JSON.stringify({ pairingSecret: secret }),
   });
@@ -150,6 +151,7 @@ async function pairLocalOwner(fetchImpl: typeof fetch, origin: string, secret: s
 async function postJson(fetchImpl: typeof fetch, url: string, body: unknown, origin: string, cookie?: string, tokenHeader: Record<string, string> = {}): Promise<Record<string, any>> {
   const response = await fetchImpl(url, {
     method: 'POST',
+    redirect: 'error',
     headers: { Origin: origin, 'Content-Type': 'application/json', ...tokenHeader, ...(cookie ? { Cookie: cookie } : {}) },
     body: JSON.stringify(body),
   });
@@ -160,7 +162,7 @@ async function postJson(fetchImpl: typeof fetch, url: string, body: unknown, ori
 }
 
 async function getJson(fetchImpl: typeof fetch, url: string, origin: string, tokenHeader: Record<string, string>): Promise<Record<string, any>> {
-  const response = await fetchImpl(url, { method: 'GET', headers: { Origin: origin, ...tokenHeader } });
+  const response = await fetchImpl(url, { method: 'GET', redirect: 'error', headers: { Origin: origin, ...tokenHeader } });
   if (!response.ok) throw new Error(`Local project lookup failed (HTTP ${response.status}); stop before readiness dispatch.`);
   const parsed: unknown = await response.json();
   if (!isRecord(parsed)) throw new Error('Local project lookup returned invalid JSON; stop before readiness dispatch.');

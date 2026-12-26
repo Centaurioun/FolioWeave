@@ -144,7 +144,7 @@ async function readEvidence(evidencePath: string): Promise<Record<string, any>> 
 
 async function pairLocalOwner(fetchImpl: typeof fetch, origin: string, secret: string, tokenHeader: Record<string, string>): Promise<string> {
   const response = await fetchImpl(`${origin}/api/local-identity/pair`, {
-    method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json', ...tokenHeader }, body: JSON.stringify({ pairingSecret: secret }),
+    method: 'POST', redirect: 'error', headers: { Origin: origin, 'Content-Type': 'application/json', ...tokenHeader }, body: JSON.stringify({ pairingSecret: secret }),
   });
   if (!response.ok) throw new Error('Local pairing was refused; verify the configured secret and running local server.');
   const value = response.headers.get('set-cookie')?.split(';', 1)[0];
@@ -154,7 +154,7 @@ async function pairLocalOwner(fetchImpl: typeof fetch, origin: string, secret: s
 
 async function postActivation(fetchImpl: typeof fetch, origin: string, cookie: string, body: unknown, tokenHeader: Record<string, string>): Promise<Record<string, any>> {
   const response = await fetchImpl(`${origin}/api/native-channel/pilot-activation`, {
-    method: 'POST', headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json', ...tokenHeader }, body: JSON.stringify(body),
+    method: 'POST', redirect: 'error', headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json', ...tokenHeader }, body: JSON.stringify(body),
   });
   if (!response.ok) throw new Error('Activation was refused.');
   const value: unknown = await response.json();
