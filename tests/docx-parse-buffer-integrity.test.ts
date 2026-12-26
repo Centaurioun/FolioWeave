@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
 import { parseDocxBuffer } from '@folioweave/docx-core';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 async function buildCustomSyntheticDocx(files: Record<string, string | Buffer>): Promise<Buffer> {
   const zip = new JSZip();
@@ -311,7 +311,8 @@ test('ProjectRepository marks live DOCX upload with unsupported constructs as pa
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-docx-upload-status-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
 
-  const repo = new ProjectRepository(root);
+  const repo = await createLeasedTestProjectRepository(root);
+  t.after(async () => releaseLeasedTestProjectRepository(repo));
   await repo.ensureInitialized();
   const project = repo.createProject({ name: 'DOCX Upload Integrity', publicationTitle: 'Test Dergi' });
 

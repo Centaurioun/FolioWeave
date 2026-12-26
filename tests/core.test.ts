@@ -27,7 +27,11 @@ import {
   buildSyntheticIdmlBuffer,
   getSampleArchetypes,
 } from '@folioweave/fixtures';
-import { projectRepository } from '../src/server/repository.ts';
+import { ProjectRepository } from '../src/server/repository.ts';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { acquireProjectWriterLease, bindProjectRepository } from '../src/server/writer-authority.ts';
 
 test('1. Importing a well-formed non-IDML ZIP is rejected with an actionable reason', async () => {
   const nonIdmlBuffer = await buildNonIdmlZipBuffer();
@@ -722,7 +726,12 @@ test('14. Phase A.5 Task 3: IDML parser traverses nested Groups, separates Maste
   }
 });
 
-test('15. Phase A.5 Task 4: Newly created user projects have a genuinely empty DesignProfile with zero sample-data contamination', async () => {
+test('15. Phase A.5 Task 4: Newly created user projects have a genuinely empty DesignProfile with zero sample-data contamination', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-core-writer-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const projectRepository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, projectRepository);
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
   await projectRepository.ensureInitialized();
 
   // Demo project retains explicit sample-only profile

@@ -12,7 +12,7 @@ import {
   buildSyntheticIdmlBuffer,
 } from '@folioweave/fixtures';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { isSafeLocalLoopbackRequest } from '../src/server/request-origin.ts';
 import { LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import { createAppServer } from '../server.ts';
@@ -87,7 +87,7 @@ async function createTestFixture(
   const dir = await mkdtemp(path.join(os.tmpdir(), 'fw-loopback-guard-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const dataRoot = path.join(dir, 'data');
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const artifactStore = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
   await artifactStore.load();

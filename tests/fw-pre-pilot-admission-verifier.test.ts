@@ -47,6 +47,7 @@ import {
 } from '../src/server/native-admission-verifier.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { runSyntheticNativePublishingCli as syntheticCli } from '../tools/native-inspector/run-native-publishing-engine.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
@@ -119,7 +120,7 @@ async function createAdmittedDurableFixture(t: test.TestContext) {
     nowMs += deltaMs;
   };
 
-  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.listProjects()[0]!;
   const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;
@@ -639,7 +640,7 @@ test('Integrated HTTP admit (IDML) + distinct DOCX + durable verifier + lifecycl
   assert.equal(createdRunDir, path.join(nestedAuthRoot, 'nested-init-01'));
 
   const now = () => Date.now();
-  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.listProjects()[0]!;
   const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;

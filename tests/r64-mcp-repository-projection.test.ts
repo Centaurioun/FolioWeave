@@ -5,6 +5,7 @@ import { mkdtempSync, readdirSync, readFileSync, lstatSync, rmSync, existsSync }
 import os from 'node:os';
 import path from 'node:path';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createRepositoryReadSnapshotSource } from '../src/server/mcp/read-repository-projection.ts';
 import { READ_SCHEMA_VERSION, type ReadBinding, type ReadIdentity } from '../src/server/mcp/read-contract.ts';
 
@@ -59,8 +60,9 @@ test('an uninitialized repository is refused without creating or initializing it
 
 test('initialized repository projection is scoped, deterministic and does not mutate persisted files', async () => {
   const temp = mkdtempSync(path.join(os.tmpdir(), 'fw-r64-projection-'));
+  let repository: ProjectRepository | undefined;
   try {
-    const repository = new ProjectRepository(path.join(temp, 'projects'));
+    repository = await createLeasedTestProjectRepository(temp);
     await repository.ensureInitialized();
     const visible = repository.createProject({ name: 'Synthetic visible', publicationTitle: 'Synthetic issue' });
     const hidden = repository.createProject({ name: 'Synthetic hidden', publicationTitle: 'Hidden issue' });
@@ -84,13 +86,17 @@ test('initialized repository projection is scoped, deterministic and does not mu
     assert.ok(changedScope);
     assert.notEqual(changedScope.revision, first.revision);
     assert.deepEqual(tree(temp), before);
-  } finally { rmSync(temp, { recursive: true, force: true }); }
+  } finally {
+    if (repository) await releaseLeasedTestProjectRepository(repository);
+    rmSync(temp, { recursive: true, force: true });
+  }
 });
 
 test('each request reads only its needed metadata and never opens editorial snapshots', async () => {
   const temp = mkdtempSync(path.join(os.tmpdir(), 'fw-r64-projection-'));
+  let repository: ProjectRepository | undefined;
   try {
-    const repository = new ProjectRepository(path.join(temp, 'projects'));
+    repository = await createLeasedTestProjectRepository(temp);
     await repository.ensureInitialized();
     const visible = repository.createProject({ name: 'Synthetic visible', publicationTitle: 'Synthetic issue' });
     const other = repository.createProject({ name: 'Synthetic other', publicationTitle: 'Other issue' });
@@ -128,5 +134,8 @@ test('each request reads only its needed metadata and never opens editorial snap
     assert.deepEqual(metadataReads, []);
     assert.deepEqual(jobReads, ['job-1']);
     assert.deepEqual(tree(temp), before);
-  } finally { rmSync(temp, { recursive: true, force: true }); }
+  } finally {
+    if (repository) await releaseLeasedTestProjectRepository(repository);
+    rmSync(temp, { recursive: true, force: true });
+  }
 });

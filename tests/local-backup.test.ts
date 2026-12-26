@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { RestorePostPublishSyncError, acquireLocalDataLease, createLocalBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
 import { verifyProjectStore } from '../src/server/backup-verifier.ts';
 import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
@@ -17,14 +18,15 @@ async function tempRoot(prefix: string) {
 test('local backup restores validated workspace and exact source bytes with private permissions', async (t) => {
   const root = await tempRoot('folioweave-backup-roundtrip-');
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const sourceRoot = path.join(root, 'source');
+  const sourceRoot = path.join(root, 'projects-v1');
   const backupPath = path.join(root, 'backup');
   const restoreRoot = path.join(root, 'restored');
   const source = await buildSyntheticDocxBuffer('simple-article');
-  const repository = new ProjectRepository(sourceRoot);
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic issue', publicationTitle: 'Test Journal' });
   const input = await repository.ingestBuffer(project.projectId, 'article.docx', source, false);
+  await releaseLeasedTestProjectRepository(repository);
 
   const result = await createLocalBackup(sourceRoot, backupPath);
   assert.equal(result.fileCount, 7);
@@ -39,7 +41,7 @@ test('local backup restores validated workspace and exact source bytes with priv
 
   const restored = await restoreLocalBackup(backupPath, restoreRoot);
   assert.equal(restored.fileCount, 7);
-  const reopened = new ProjectRepository(restoreRoot);
+  const reopened = new ProjectRepository(restoreRoot, undefined, { accessMode: 'read-only' });
   await reopened.ensureInitialized();
   assert.equal((await lstat(restoreRoot)).mode & 0o777, 0o700);
   assert.equal((await lstat(path.join(restoreRoot, 'source-bytes'))).mode & 0o777, 0o700);
@@ -53,11 +55,12 @@ test('local backup restores validated workspace and exact source bytes with priv
 test('backup refuses to overwrite an existing destination and restore refuses nonempty destinations', async (t) => {
   const root = await tempRoot('folioweave-backup-no-overwrite-');
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const sourceRoot = path.join(root, 'source');
+  const sourceRoot = path.join(root, 'projects-v1');
   const backupPath = path.join(root, 'backup');
   const existing = path.join(root, 'existing');
-  const repository = new ProjectRepository(sourceRoot);
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
+  await releaseLeasedTestProjectRepository(repository);
   await createLocalBackup(sourceRoot, backupPath);
   await assert.rejects(createLocalBackup(sourceRoot, backupPath), /exist/i);
   await mkdir(existing);
@@ -69,9 +72,10 @@ test('backup refuses to overwrite an existing destination and restore refuses no
 test('backup does not change permissions on the caller-owned parent directory', async (t) => {
   const root = await tempRoot('folioweave-backup-parent-mode-');
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const sourceRoot = path.join(root, 'source');
-  const repository = new ProjectRepository(sourceRoot);
+  const sourceRoot = path.join(root, 'projects-v1');
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
+  await releaseLeasedTestProjectRepository(repository);
   await chmod(root, 0o755);
   await createLocalBackup(sourceRoot, path.join(root, 'backup'));
   assert.equal((await lstat(root)).mode & 0o777, 0o755);
@@ -80,14 +84,15 @@ test('backup does not change permissions on the caller-owned parent directory', 
 test('restore rejects incomplete and corrupt backups before publishing a destination', async (t) => {
   const root = await tempRoot('folioweave-backup-corrupt-');
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const sourceRoot = path.join(root, 'source');
+  const sourceRoot = path.join(root, 'projects-v1');
   const backupPath = path.join(root, 'backup');
   const missingRestore = path.join(root, 'missing-restore');
   const corruptRestore = path.join(root, 'corrupt-restore');
-  const repository = new ProjectRepository(sourceRoot);
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic', publicationTitle: 'Journal' });
   const input = await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  await releaseLeasedTestProjectRepository(repository);
   await createLocalBackup(sourceRoot, backupPath);
   await rm(path.join(backupPath, 'source-bytes', `${input.file.fileId}.blob`));
   await assert.rejects(restoreLocalBackup(backupPath, missingRestore), /missing|incomplete|integrity/i);
@@ -103,10 +108,12 @@ test('restore rejects incomplete and corrupt backups before publishing a destina
 test('restore refuses symlinked backup payloads and symlinked destination roots', async (t) => {
   const root = await tempRoot('folioweave-backup-symlink-');
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'source'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
+  const sourceRoot = repository.writerAuthorityDataRoot();
+  await releaseLeasedTestProjectRepository(repository);
   const backupPath = path.join(root, 'backup');
-  await createLocalBackup(path.join(root, 'source'), backupPath);
+  await createLocalBackup(sourceRoot, backupPath);
   const outside = path.join(root, 'outside');
   await mkdir(outside);
   const payload = path.join(backupPath, 'workspace-v1.json');
@@ -124,10 +131,11 @@ test('restore refuses symlinked backup payloads and symlinked destination roots'
 test('legacy restore preserves a shared parent mode and uses the configured data-root lease for projects-v1', async (t) => {
   const root = await tempRoot('folioweave-backup-lease-parent-');
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const sourceRoot = path.join(root, 'source');
+  const sourceRoot = path.join(root, 'projects-v1');
   const backupPath = path.join(root, 'backup');
-  const repository = new ProjectRepository(sourceRoot);
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
+  await releaseLeasedTestProjectRepository(repository);
   await createLocalBackup(sourceRoot, backupPath);
 
   const sharedParent = path.join(root, 'shared-parent');
@@ -154,9 +162,10 @@ test('legacy restore preserves a shared parent mode and uses the configured data
 test('backup enforces configured byte bounds and rejects insecure source roots', async (t) => {
   const root = await tempRoot('folioweave-backup-bounds-');
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const sourceRoot = path.join(root, 'source');
-  const repository = new ProjectRepository(sourceRoot);
+  const sourceRoot = path.join(root, 'projects-v1');
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
+  await releaseLeasedTestProjectRepository(repository);
   const emptyRoot = path.join(root, 'empty');
   await mkdir(emptyRoot, { mode: 0o700 });
   await assert.rejects(createLocalBackup(emptyRoot, path.join(root, 'empty-backup')), /workspace manifest/i);
@@ -169,9 +178,10 @@ test('backup enforces configured byte bounds and rejects insecure source roots',
 test('restore rejects a backup with no completion manifest and manifest path traversal', async (t) => {
   const root = await tempRoot('folioweave-backup-manifest-');
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const sourceRoot = path.join(root, 'source');
-  const repository = new ProjectRepository(sourceRoot);
+  const sourceRoot = path.join(root, 'projects-v1');
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
+  await releaseLeasedTestProjectRepository(repository);
 
   const incomplete = path.join(root, 'incomplete');
   await createLocalBackup(sourceRoot, incomplete);
@@ -190,8 +200,8 @@ test('restore rejects a backup with no completion manifest and manifest path tra
 test('verifyProjectStore enforces strict parity with ProjectRepository for corruption, hash mismatch, foreign references, and orphan blobs', async (t) => {
   const root = await tempRoot('folioweave-verifier-parity-');
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const sourceRoot = path.join(root, 'source');
-  const repository = new ProjectRepository(sourceRoot);
+  const sourceRoot = path.join(root, 'projects-v1');
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const projectA = repository.createProject({ name: 'Project A', publicationTitle: 'Journal A' });
   const projectB = repository.createProject({ name: 'Project B', publicationTitle: 'Journal B' });
@@ -216,6 +226,7 @@ test('verifyProjectStore enforces strict parity with ProjectRepository for corru
     }],
     sectionConstraints: [{ sectionId: 'section-parity', sectionLabel: 'Parity Section', locked: false, orderIndex: 0 }],
   });
+  await releaseLeasedTestProjectRepository(repository);
 
   // Valid store passes standalone streaming verification.
   const verified = await verifyProjectStore(sourceRoot);
@@ -238,14 +249,14 @@ test('verifyProjectStore enforces strict parity with ProjectRepository for corru
   const corruptManifestDir = await cloneStore('corrupt-manifest');
   const manifestRaw = JSON.parse(await readFile(path.join(corruptManifestDir, 'workspace-v1.json'), 'utf8')) as Record<string, unknown>;
   await writeFile(path.join(corruptManifestDir, 'workspace-v1.json'), JSON.stringify({ ...manifestRaw, schemaVersion: 2 }), { mode: 0o600 });
-  await assert.rejects(new ProjectRepository(corruptManifestDir).ensureInitialized(), /Invalid project workspace manifest/i);
+  await assert.rejects(new ProjectRepository(corruptManifestDir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /Invalid project workspace manifest/i);
   await assert.rejects(verifyProjectStore(corruptManifestDir), /Invalid project workspace manifest/i);
 
   // 2. Mismatched source blob SHA-256 hash (same byte length)
   const hashMismatchDir = await cloneStore('hash-mismatch');
   const blobPath = path.join(hashMismatchDir, 'source-bytes', `${fileA.file.fileId}.blob`);
   await writeFile(blobPath, Buffer.alloc(fileA.file.sizeBytes, 0x41), { mode: 0o600 });
-  await assert.rejects(new ProjectRepository(hashMismatchDir).ensureInitialized(), /integrity check failed/i);
+  await assert.rejects(new ProjectRepository(hashMismatchDir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /integrity check failed/i);
   await assert.rejects(verifyProjectStore(hashMismatchDir), /integrity check failed/i);
 
   // 3. Foreign project reference on uploaded file
@@ -256,7 +267,7 @@ test('verifyProjectStore enforces strict parity with ProjectRepository for corru
   const targetFile = foreignFileManifest.files.find((f) => f.fileId === fileA.file.fileId)!;
   targetFile.projectId = 'project-does-not-exist';
   await writeFile(path.join(foreignFileDir, 'workspace-v1.json'), JSON.stringify(foreignFileManifest), { mode: 0o600 });
-  await assert.rejects(new ProjectRepository(foreignFileDir).ensureInitialized(), /project reference is invalid/i);
+  await assert.rejects(new ProjectRepository(foreignFileDir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /project reference is invalid/i);
   await assert.rejects(verifyProjectStore(foreignFileDir), /project reference is invalid/i);
 
   // 4. Foreign article reference in issue plan
@@ -267,7 +278,7 @@ test('verifyProjectStore enforces strict parity with ProjectRepository for corru
   const targetPlan = foreignArticleManifest.issuePlans.find(([id]) => id === planA.planId)![1];
   targetPlan.articles[0]!.articleId = fileB.article!.articleId;
   await writeFile(path.join(foreignArticleDir, 'workspace-v1.json'), JSON.stringify(foreignArticleManifest), { mode: 0o600 });
-  await assert.rejects(new ProjectRepository(foreignArticleDir).ensureInitialized(), /foreign or missing article/i);
+  await assert.rejects(new ProjectRepository(foreignArticleDir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /foreign or missing article/i);
   await assert.rejects(verifyProjectStore(foreignArticleDir), /foreign or missing article/i);
 
   // 5. Foreign targetIssueFileId in issue plan
@@ -278,7 +289,7 @@ test('verifyProjectStore enforces strict parity with ProjectRepository for corru
   const targetPlan2 = foreignTargetManifest.issuePlans.find(([id]) => id === planA.planId)![1];
   targetPlan2.articles[0]!.targetIssueFileId = fileB.file.fileId;
   await writeFile(path.join(foreignTargetDir, 'workspace-v1.json'), JSON.stringify(foreignTargetManifest), { mode: 0o600 });
-  await assert.rejects(new ProjectRepository(foreignTargetDir).ensureInitialized(), /foreign layout target/i);
+  await assert.rejects(new ProjectRepository(foreignTargetDir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /foreign layout target/i);
   await assert.rejects(verifyProjectStore(foreignTargetDir), /foreign layout target/i);
 
   // 6. Orphan source blob in source-bytes/
@@ -290,12 +301,13 @@ test('verifyProjectStore enforces strict parity with ProjectRepository for corru
 test('createLocalBackup hashes source blobs during transfer and verification and fails closed on same-size post-transfer mutation', async (t) => {
   const root = await tempRoot('folioweave-backup-verify-hash-');
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const sourceRoot = path.join(root, 'source');
+  const sourceRoot = path.join(root, 'projects-v1');
   const backupPath = path.join(root, 'backup');
-  const repository = new ProjectRepository(sourceRoot);
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Verify Hash', publicationTitle: 'Journal' });
   const input = await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  await releaseLeasedTestProjectRepository(repository);
 
   const hashEvents: Array<{ path: string; phase: string }> = [];
   const result = await createLocalBackup(sourceRoot, backupPath, {
@@ -344,11 +356,12 @@ test('createLocalBackup hashes source blobs during transfer and verification and
 test('createLocalBackup fails closed on post-verification same-size mutation, inode replacement, and symlink replacement before manifest publication', async (t) => {
   const root = await tempRoot('folioweave-backup-post-verify-');
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const sourceRoot = path.join(root, 'source');
-  const repository = new ProjectRepository(sourceRoot);
+  const sourceRoot = path.join(root, 'projects-v1');
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Post Verify', publicationTitle: 'Journal' });
   const input = await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  await releaseLeasedTestProjectRepository(repository);
   const blobRelPath = `source-bytes/${input.file.fileId}.blob`;
 
   // 1. Same-size mutation on phase: 'verify' for source blob
@@ -448,16 +461,17 @@ test('createLocalBackup fails closed on post-verification same-size mutation, in
 test('legacy restore cleans up completely on injected rename failure and retries cleanly', async (t) => {
   const root = await tempRoot('folioweave-backup-rename-fault-');
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const sourceRoot = path.join(root, 'source');
+  const sourceRoot = path.join(root, 'projects-v1');
   const backupPath = path.join(root, 'backup');
   const restoreParent = path.join(root, 'parent');
   const restoreRoot = path.join(restoreParent, 'restored');
   await mkdir(restoreParent, { mode: 0o700 });
   const source = await buildSyntheticDocxBuffer('simple-article');
-  const repository = new ProjectRepository(sourceRoot);
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Retryable', publicationTitle: 'Test Journal' });
   const input = await repository.ingestBuffer(project.projectId, 'article.docx', source, false);
+  await releaseLeasedTestProjectRepository(repository);
   await createLocalBackup(sourceRoot, backupPath);
 
   let checkedPreRenameState = false;
@@ -483,7 +497,7 @@ test('legacy restore cleans up completely on injected rename failure and retries
 
   // Immediate retry succeeds without manual cleanup
   await restoreLocalBackup(backupPath, restoreRoot);
-  const reopened = new ProjectRepository(restoreRoot);
+  const reopened = new ProjectRepository(restoreRoot, undefined, { accessMode: 'read-only' });
   await reopened.ensureInitialized();
   assert.equal((await lstat(restoreRoot)).mode & 0o777, 0o700);
   assert.deepEqual(reopened.getFileBuffer(input.file.fileId), source);
@@ -492,13 +506,14 @@ test('legacy restore cleans up completely on injected rename failure and retries
 test('legacy restore reports post-rename parent sync failure explicitly without deleting published target', async (t) => {
   const root = await tempRoot('folioweave-backup-sync-fault-');
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const sourceRoot = path.join(root, 'source');
+  const sourceRoot = path.join(root, 'projects-v1');
   const backupPath = path.join(root, 'backup');
   const restoreParent = path.join(root, 'parent');
   const restoreRoot = path.join(restoreParent, 'restored');
   await mkdir(restoreParent, { mode: 0o700 });
-  const repository = new ProjectRepository(sourceRoot);
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
+  await releaseLeasedTestProjectRepository(repository);
   await createLocalBackup(sourceRoot, backupPath);
 
   let caught: unknown;
@@ -524,7 +539,7 @@ test('legacy restore reports post-rename parent sync failure explicitly without 
   assert.equal((await lstat(restoreRoot)).mode & 0o777, 0o700);
   assert.deepEqual(await readdir(restoreParent), ['restored']);
   await assert.rejects(lstat(path.join(root, '.parent.folioweave-active.lock')), { code: 'ENOENT' });
-  const reopened = new ProjectRepository(restoreRoot);
+  const reopened = new ProjectRepository(restoreRoot, undefined, { accessMode: 'read-only' });
   await reopened.ensureInitialized();
   await assert.rejects(restoreLocalBackup(backupPath, restoreRoot), /exist/i);
 });
@@ -532,13 +547,14 @@ test('legacy restore reports post-rename parent sync failure explicitly without 
 test('legacy restore detects pre-lease target creation without modifying existing destination', async (t) => {
   const root = await tempRoot('folioweave-backup-prelease-target-');
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const sourceRoot = path.join(root, 'source');
+  const sourceRoot = path.join(root, 'projects-v1');
   const backupPath = path.join(root, 'backup');
   const restoreParent = path.join(root, 'parent');
   const restoreRoot = path.join(restoreParent, 'restored');
   await mkdir(restoreParent, { mode: 0o700 });
-  const repository = new ProjectRepository(sourceRoot);
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
+  await releaseLeasedTestProjectRepository(repository);
   await createLocalBackup(sourceRoot, backupPath);
 
   await assert.rejects(

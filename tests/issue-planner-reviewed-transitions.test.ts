@@ -20,6 +20,10 @@ import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '@folioweave/
 import { inspectIdmlBuffer } from '@folioweave/idml-core';
 import { ProjectRepository } from '../src/server/repository.ts';
 import {
+  acquireProjectWriterLease,
+  bindProjectRepository,
+} from '../src/server/writer-authority.ts';
+import {
   IssuePlanOptimizePreviewError,
   MAX_OPTIMIZE_PREVIEW_ARTICLES,
   previewIssuePlanOptimization,
@@ -302,9 +306,19 @@ test('applyIssuePlanUpdate enforces LOCKED_SECTION_MUST_BE_UNLOCKED_BEFORE_EDIT 
 
 async function makeApiContext(t: test.TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-reviewed-transitions-api-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const repositoryRoot = path.join(root, 'projects');
+  let lease: Awaited<ReturnType<typeof acquireProjectWriterLease>> | undefined;
+  let server: Server | undefined;
+  t.after(async () => {
+    if (server?.listening) {
+      await new Promise<void>((resolve, reject) => server!.close((error) => (error ? reject(error) : resolve())));
+    }
+    if (lease) await lease.release();
+    await rm(root, { recursive: true, force: true });
+  });
+  const repositoryRoot = path.join(root, 'projects-v1');
+  lease = await acquireProjectWriterLease(root, { createRoot: false, adjustRootPermissions: false });
   const repository = new ProjectRepository(repositoryRoot);
+  bindProjectRepository(lease, repository);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Reviewed Transitions API', publicationTitle: 'Synthetic Press' });
   const idml = await repository.ingestBuffer(project.projectId, 'layout.idml', await buildSyntheticIdmlBuffer('threaded-story'), false);
@@ -312,11 +326,10 @@ async function makeApiContext(t: test.TestContext) {
   const docx2 = await repository.ingestBuffer(project.projectId, 'art2.docx', await buildSyntheticDocxBuffer('complex-article'), false);
   assert.ok(idml.idmlReport && docx1.article && docx2.article);
   const app = await createAppServer({ projectRepository: repository, dataRoot: path.join(root, 'runtime') });
-  const server: Server = createServer(app as unknown as import('node:http').RequestListener);
+  server = createServer(app as unknown as import('node:http').RequestListener);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  t.after(async () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))));
   const baseUrl = `http://127.0.0.1:${address.port}`;
   const localToken = String(app.locals.localApiToken);
   tokensByBaseUrl.set(baseUrl, localToken);
@@ -538,7 +551,7 @@ test('PATCH /api/issue-plans/:id records reviewedTransition audit history across
   assert.equal(transitionsRes.json.transitions.length, 1);
   assert.equal(transitionsRes.json.transitions[0].reason, 'Söyleşi bölümü dosya içine alındı');
 
-  const reopened = new ProjectRepository(repositoryRoot);
+  const reopened = new ProjectRepository(repositoryRoot, undefined, { accessMode: 'read-only' });
   await reopened.ensureInitialized();
   const persistedTransitions = reopened.listIssuePlanTransitions('reviewed-transition-api-plan');
   assert.equal(persistedTransitions.length, 1);
@@ -931,11 +944,22 @@ test('POST /api/projects/:id/issue-plans/optimize-preview enforces project owner
 
 test('PATCH /api/issue-plans/:id rolls back both plan and transition audit record when maxManifestBytes is exceeded', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-audit-cap-rollback-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const repositoryRoot = path.join(root, 'projects');
+  let cleanupLease: Awaited<ReturnType<typeof acquireProjectWriterLease>> | undefined;
+  let cleanupServer: Server | undefined;
+  t.after(async () => {
+    if (cleanupServer?.listening) {
+      await new Promise<void>((resolve, reject) => cleanupServer!.close((error) => (error ? reject(error) : resolve())));
+    }
+    if (cleanupLease) await cleanupLease.release();
+    await rm(root, { recursive: true, force: true });
+  });
+  const repositoryRoot = path.join(root, 'projects-v1');
+  const seedLease = await acquireProjectWriterLease(root, { createRoot: false, adjustRootPermissions: false });
+  cleanupLease = seedLease;
 
   // Seed repository with a 2-section plan under default manifest cap
   const seedRepo = new ProjectRepository(repositoryRoot);
+  bindProjectRepository(seedLease, seedRepo);
   await seedRepo.ensureInitialized();
   const project = seedRepo.createProject({ name: 'Audit Cap Rollback', publicationTitle: 'Synthetic Press' });
   const docx1 = await seedRepo.ingestBuffer(project.projectId, 'cap-art1.docx', await buildSyntheticDocxBuffer('simple-article'), false);
@@ -944,6 +968,7 @@ test('PATCH /api/issue-plans/:id rolls back both plan and transition audit recor
 
   const seedApp = await createAppServer({ projectRepository: seedRepo, dataRoot: path.join(root, 'runtime-seed') });
   const seedServer: Server = createServer(seedApp as unknown as import('node:http').RequestListener);
+  cleanupServer = seedServer;
   await new Promise<void>((resolve) => seedServer.listen(0, '127.0.0.1', resolve));
   const seedAddr = seedServer.address();
   assert.ok(seedAddr && typeof seedAddr !== 'string');
@@ -969,6 +994,9 @@ test('PATCH /api/issue-plans/:id rolls back both plan and transition audit recor
   } finally {
     tokensByBaseUrl.delete(seedBaseUrl);
     await new Promise<void>((resolve, reject) => seedServer.close((error) => (error ? reject(error) : resolve())));
+    await seedLease.release();
+    cleanupServer = undefined;
+    cleanupLease = undefined;
   }
 
   // Reopen with a tight maxManifestBytes just above the current manifest size
@@ -976,7 +1004,10 @@ test('PATCH /api/issue-plans/:id rolls back both plan and transition audit recor
   const currentManifestBytes = (await stat(manifestPath)).size;
   const tightManifestLimit = currentManifestBytes + 128;
 
+  const boundedLease = await acquireProjectWriterLease(root, { createRoot: false, adjustRootPermissions: false });
+  cleanupLease = boundedLease;
   const boundedRepo = new ProjectRepository(repositoryRoot, undefined, { maxManifestBytes: tightManifestLimit });
+  bindProjectRepository(boundedLease, boundedRepo);
   await boundedRepo.ensureInitialized();
   const planBefore = boundedRepo.getIssuePlan('audit-cap-plan')!;
   assert.equal(planBefore.version, 1);
@@ -984,10 +1015,10 @@ test('PATCH /api/issue-plans/:id rolls back both plan and transition audit recor
 
   const boundedApp = await createAppServer({ projectRepository: boundedRepo, dataRoot: path.join(root, 'runtime-bounded') });
   const boundedServer: Server = createServer(boundedApp as unknown as import('node:http').RequestListener);
+  cleanupServer = boundedServer;
   await new Promise<void>((resolve) => boundedServer.listen(0, '127.0.0.1', resolve));
   const boundedAddr = boundedServer.address();
   assert.ok(boundedAddr && typeof boundedAddr !== 'string');
-  t.after(async () => new Promise<void>((resolve, reject) => boundedServer.close((error) => (error ? reject(error) : resolve()))));
   const boundedBaseUrl = `http://127.0.0.1:${boundedAddr.port}`;
   tokensByBaseUrl.set(boundedBaseUrl, String(boundedApp.locals.localApiToken));
   t.after(() => tokensByBaseUrl.delete(boundedBaseUrl));
@@ -1019,7 +1050,7 @@ test('PATCH /api/issue-plans/:id rolls back both plan and transition audit recor
   assert.deepEqual(boundedRepo.listIssuePlanTransitions('audit-cap-plan'), []);
 
   // Verify on-disk rollback across repository reopen
-  const reopenedRepo = new ProjectRepository(repositoryRoot, undefined, { maxManifestBytes: tightManifestLimit });
+  const reopenedRepo = new ProjectRepository(repositoryRoot, undefined, { maxManifestBytes: tightManifestLimit, accessMode: 'read-only' });
   await reopenedRepo.ensureInitialized();
   const persistedPlan = reopenedRepo.getIssuePlan('audit-cap-plan')!;
   assert.equal(persistedPlan.version, planBefore.version);
@@ -1029,8 +1060,19 @@ test('PATCH /api/issue-plans/:id rolls back both plan and transition audit recor
 
 test('POST /api/projects/:id/issue-plans/optimize-preview rejects with 409 SURUM_CAKISMASI when plan version advances during awaited IDML reinspection', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-preview-concurrency-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  let cleanupLease: Awaited<ReturnType<typeof acquireProjectWriterLease>> | undefined;
+  let cleanupServer: Server | undefined;
+  t.after(async () => {
+    if (cleanupServer?.listening) {
+      await new Promise<void>((resolve, reject) => cleanupServer!.close((error) => (error ? reject(error) : resolve())));
+    }
+    if (cleanupLease) await cleanupLease.release();
+    await rm(root, { recursive: true, force: true });
+  });
+  const lease = await acquireProjectWriterLease(root, { createRoot: false, adjustRootPermissions: false });
+  cleanupLease = lease;
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Preview Concurrency', publicationTitle: 'Synthetic Press' });
   const idml = await repository.ingestBuffer(project.projectId, 'layout.idml', await buildSyntheticIdmlBuffer('threaded-story'), false);
@@ -1059,10 +1101,10 @@ test('POST /api/projects/:id/issue-plans/optimize-preview rejects with 409 SURUM
     },
   });
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
+  cleanupServer = server;
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  t.after(async () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))));
   const baseUrl = `http://127.0.0.1:${address.port}`;
   tokensByBaseUrl.set(baseUrl, String(app.locals.localApiToken));
   t.after(() => tokensByBaseUrl.delete(baseUrl));
