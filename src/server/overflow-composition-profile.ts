@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { buildDocxContentLedger } from '../../packages/docx-core/src/content-ledger.ts';
+import { buildDocxContentLedger } from '../../packages/docx-core/src/index.ts';
 import {
   composeMultiFrameIdmlFromOverflowLayout,
   extractStoryParagraphsFromXml,
@@ -74,7 +74,6 @@ function isEmptySpacerLedgerParagraph(
     block.unsupportedConstructs.length === 0
   );
 }
-
 export interface OverflowSafeCompositionResult {
   buffer: Buffer;
   outputSha256: string;
@@ -126,20 +125,45 @@ export async function composeOverflowSafeV1(input: {
   if (request.mode !== 'single' || request.articles.length !== 1) throw new CompositionRefusalError('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
   const item = request.articles[0]!;
   const sourceDocxSha256 = sha256(sourceDocxBytes);
-  if (item.articleId !== article.articleId || item.docxFileId !== article.sourceFileId ||
-      item.docxSha256 !== article.sourceSha256 || sourceDocxSha256 !== article.sourceSha256 ||
-      sourceDocxSha256 !== item.docxSha256) {
+  if (
+    item.articleId !== article.articleId ||
+    item.docxFileId !== article.sourceFileId ||
+    item.docxSha256 !== article.sourceSha256 ||
+    sourceDocxSha256 !== article.sourceSha256 ||
+    sourceDocxSha256 !== item.docxSha256
+  ) {
     throw new CompositionRefusalError('OVERFLOW_SOURCE_ARTICLE_IDENTITY_MISMATCH');
   }
   const ledger = await buildDocxContentLedger(sourceDocxBytes, {
     articleId: article.articleId, sourceFileId: article.sourceFileId, fileName: 'composition-source.docx',
   });
-  if (ledger.accounting.unsupportedConstructCount > 0) throw new CompositionRefusalError('OVERFLOW_UNSUPPORTED_DOCX_CONTENT');
+  const hasEndnoteContent =
+    ledger.notes.some((note) => note.kind === 'endnote') ||
+    ledger.blocks.some((block) => block.noteReferences.some((ref) => ref.kind === 'endnote')) ||
+    article.segments.some(
+      (segment) =>
+        segment.role === 'endnote' ||
+        segment.noteKind === 'endnote' ||
+        segment.inlineFormatting.hasEndnoteRefs ||
+        (segment.referencedEndnoteIds?.length ?? 0) > 0
+    ) ||
+    (article.lossAccounting.endnotesDetected ?? 0) > 0 ||
+    (article.lossAccounting.unlinkedEndnotesCount ?? 0) > 0;
+  if (hasEndnoteContent) {
+    throw new CompositionRefusalError('OVERFLOW_UNSUPPORTED_DOCX_CONTENT:endnote');
+  }
+  if (ledger.accounting.unsupportedConstructCount > 0 || ledger.blocks.some((block) => block.kind !== 'paragraph')) {
+    throw new CompositionRefusalError('OVERFLOW_UNSUPPORTED_DOCX_CONTENT');
+  }
   const ledgerTexts = ledger.blocks
     .filter((block) => !isEmptySpacerLedgerParagraph(block))
     .map((block) => block.text);
   const segmentTexts = article.segments.map((segment) => segment.text);
-  if (ledgerTexts.length !== segmentTexts.length || ledgerTexts.some((text, index) => text !== segmentTexts[index])) {
+  if (
+    ledgerTexts.length !== segmentTexts.length ||
+    ledgerTexts.some((text, index) => text !== segmentTexts[index]) ||
+    article.segments.some((segment, index) => segment.orderIndex !== index)
+  ) {
     throw new CompositionRefusalError('OVERFLOW_SOURCE_BLOCK_BINDING_MISMATCH');
   }
   const blocks: EditorialFlowBlock[] = article.segments.map((segment, index) => ({

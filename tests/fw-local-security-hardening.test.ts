@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -11,6 +12,7 @@ import {
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../packages/idml-core/src/index.ts';
+import { createAppServer } from '../server.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import {
   APP_DISPOSITIONS,
@@ -35,7 +37,7 @@ import { isSafeLocalMutationRequest } from '../src/server/request-origin.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSampleSourceProofPdfBuffer, buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 
 const VALID_SECRET = 'fw-hardening-secret-at-least-32-chars-01';
 const SHA_A = 'a'.repeat(64);
@@ -297,7 +299,9 @@ test('FW-06-006: isSafeLocalMutationRequest rejects spoofed multi-headers, non-l
       'sec-fetch-site': 'same-origin',
     },
   }), true);
-  assert.equal(isSafeLocalMutationRequest({ method: 'HEAD', origin: 'https://attacker.example' }), true);
+  assert.equal(isSafeLocalMutationRequest({ method: 'HEAD', host: '127.0.0.1:3000' }), true);
+  assert.equal(isSafeLocalMutationRequest({ method: 'HEAD', host: '127.0.0.1:3000', origin: 'https://attacker.example' }), false);
+  assert.equal(isSafeLocalMutationRequest({ method: 'HEAD', origin: 'https://attacker.example' }), false);
 
   // Negative: multi-header arrays and comma-separated header spoofing
   assert.equal(isSafeLocalMutationRequest({
@@ -408,7 +412,151 @@ test('FW-06-006: AIConsentGrants enforces explicit opt-in, strict scope validati
 });
 
 // ---------------------------------------------------------------------------
-// 4. Shared ZIP Loader & IDML .rels XXE Hardening
+// 4. Upload Validation, Download Header Hardening & Plan Export Sanitization
+// ---------------------------------------------------------------------------
+
+test('download route blocks rejected files, sets nosniff + sandbox CSP, and restricts ?inline=1 to validated PDF/image', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'fw-download-hardening-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const projectsRoot = path.join(root, 'projects');
+  const repository = new ProjectRepository(projectsRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Download Hardening', publicationTitle: 'Journal' });
+
+  const pdfRes = await repository.ingestBuffer(project.projectId, 'proof.pdf', buildSampleSourceProofPdfBuffer(), false);
+  const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const pngRes = await repository.ingestBuffer(project.projectId, 'photo.png', validPng, false);
+  const docxRes = await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  const idmlRes = await repository.ingestBuffer(project.projectId, 'layout.idml', await buildSyntheticIdmlBuffer('minimal-valid'), false);
+  await assert.rejects(repository.ingestBuffer(project.projectId, 'bad.docx', Buffer.from('corrupt-docx'), false));
+  const rejectedFile = repository.getWorkspaceSnapshot(project.projectId)!.files.find((f) => f.originalName === 'bad.docx')!;
+  assert.equal(rejectedFile.status, 'rejected');
+
+  const app = await createAppServer({ projectRepository: repository, dataRoot: path.join(root, 'runtime') });
+  const server: Server = createServer(app as unknown as import('node:http').RequestListener);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  t.after(() => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  const sameOriginHeaders = { Origin: baseUrl, 'Sec-Fetch-Site': 'same-origin' };
+
+  // Rejected file must be refused with 403 even with ?inline=1
+  const rejectedDownload = await fetch(`${baseUrl}/api/files/${rejectedFile.fileId}/download?inline=1`, {
+    headers: sameOriginHeaders,
+  });
+  assert.equal(rejectedDownload.status, 403);
+
+  // Validated PDF allows ?inline=1 with nosniff + sandbox CSP
+  const pdfInline = await fetch(`${baseUrl}/api/files/${pdfRes.file.fileId}/download?inline=1`, {
+    headers: sameOriginHeaders,
+  });
+  assert.equal(pdfInline.status, 200);
+  assert.equal(pdfInline.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(pdfInline.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+  assert.match(pdfInline.headers.get('content-disposition') ?? '', /^inline; filename="proof\.pdf"$/);
+
+  // Validated PNG allows ?inline=1 with nosniff + sandbox CSP
+  const pngInline = await fetch(`${baseUrl}/api/files/${pngRes.file.fileId}/download?inline=1`, {
+    headers: sameOriginHeaders,
+  });
+  assert.equal(pngInline.status, 200);
+  assert.equal(pngInline.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(pngInline.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+  assert.match(pngInline.headers.get('content-disposition') ?? '', /^inline; filename="photo\.png"$/);
+
+  // Non-PDF/image files (DOCX, IDML) must force attachment even when ?inline=1 is requested
+  for (const file of [docxRes.file, idmlRes.file]) {
+    const resp = await fetch(`${baseUrl}/api/files/${file.fileId}/download?inline=1`, {
+      headers: sameOriginHeaders,
+    });
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(resp.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+    assert.match(resp.headers.get('content-disposition') ?? '', /^attachment; filename="/);
+  }
+
+  // Forged PNG upload over HTTP returns 422 and writes no .blob
+  const blobsBefore = new Set(await readdir(path.join(projectsRoot, 'source-bytes')));
+  const form = new FormData();
+  form.append('file', new Blob(['<svg onload=alert(1)>'], { type: 'image/png' }), 'evil.png');
+  const forgedUpload = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, {
+    method: 'POST',
+    body: form,
+  });
+  assert.equal(forgedUpload.status, 422);
+  assert.deepEqual(new Set(await readdir(path.join(projectsRoot, 'source-bytes'))), blobsBefore);
+});
+
+test('POST /api/issue-plans restricts planId to safe ASCII and export sanitizes legacy malicious planId without ERR_INVALID_CHAR', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'fw-planid-hardening-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const projectsRoot = path.join(root, 'projects');
+  const seedRepo = new ProjectRepository(projectsRoot);
+  await seedRepo.ensureInitialized();
+  const project = seedRepo.createProject({ name: 'Plan Export Security', publicationTitle: 'Journal' });
+
+  // Inject a legacy malicious planId directly into workspace-v1.json to verify compatibility & safe export
+  const legacyMaliciousPlanId = 'legacy"; filename="evil.html\r\nX-Injected: 1';
+  const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+    issuePlans: Array<[string, Record<string, unknown>]>;
+  };
+  const basePlan = manifest.issuePlans.find(([, value]) => value.projectId === project.projectId)![1];
+  manifest.issuePlans.push([legacyMaliciousPlanId, { ...basePlan, planId: legacyMaliciousPlanId }]);
+  await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+
+  const repository = new ProjectRepository(projectsRoot);
+  await repository.ensureInitialized();
+  assert.ok(repository.getIssuePlan(legacyMaliciousPlanId), 'legacy persisted planId must remain readable');
+
+  const app = await createAppServer({ projectRepository: repository, dataRoot: path.join(root, 'runtime') });
+  const server: Server = createServer(app as unknown as import('node:http').RequestListener);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  t.after(() => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  // Valid ASCII planId succeeds
+  const validCreate = await fetch(`${baseUrl}/api/issue-plans`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ projectId: project.projectId, planId: 'Issue_2026-01.v1' }),
+  });
+  assert.equal(validCreate.status, 201);
+
+  // Invalid / malicious planIds are rejected with 400
+  for (const badPlanId of [
+    'bad"; filename="x.html',
+    'bad\r\nX-Evil: 1',
+    '../traversal',
+    'contains spaces',
+    'a'.repeat(129),
+  ]) {
+    const res = await fetch(`${baseUrl}/api/issue-plans`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId: project.projectId, planId: badPlanId }),
+    });
+    assert.equal(res.status, 400, `expected 400 for invalid planId: ${JSON.stringify(badPlanId)}`);
+  }
+
+  // Exporting legacy malicious planId succeeds without ERR_INVALID_CHAR and sanitizes Content-Disposition
+  const exported = await fetch(`${baseUrl}/api/issue-plans/${encodeURIComponent(legacyMaliciousPlanId)}/export`);
+  assert.equal(exported.status, 200);
+  assert.equal(exported.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(exported.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+  assert.equal(exported.headers.get('x-injected'), null);
+  const disposition = exported.headers.get('content-disposition') ?? '';
+  assert.match(disposition, /^attachment; filename="issue-plan-[A-Za-z0-9._-]+-v1-[a-f0-9]{10}\.json"$/);
+  const exportedBody = await exported.json() as { issuePlan: { planId: string } };
+  assert.equal(exportedBody.issuePlan.planId, legacyMaliciousPlanId);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Shared ZIP Loader & IDML .rels XXE Hardening
 // ---------------------------------------------------------------------------
 
 function locateZipEocd(buffer: Buffer): { eocdOffset: number; cdOffset: number; cdSize: number; totalEntries: number } {
