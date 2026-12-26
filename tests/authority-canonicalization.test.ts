@@ -277,8 +277,8 @@ test('POST /api/operations/execution-authority/create-run fails closed on duplic
   // 1. Duplicate raw JSON key at top level
   const dupTopRaw = `{"scopeRequest":${JSON.stringify(baseScopeRequest)},"scopeRequest":${JSON.stringify(baseScopeRequest)}}`;
   const dupTop = await postRaw(h.baseUrl, '/api/operations/execution-authority/create-run', dupTopRaw, h.cookie);
-  assert.equal(dupTop.response.status, 409);
-  assert.equal(dupTop.body.error, 'EXECUTION_AUTHORITY_INVALID_SCOPE');
+  assert.equal(dupTop.response.status, 422);
+  assert.equal(dupTop.body.error, 'ERR_CANONICALIZATION_DUPLICATE_RAW_KEY');
   assert.equal(countSqliteRuns(h.authorityRoot), 0);
 
   // 2. Duplicate raw JSON key nested in scopeRequest
@@ -287,8 +287,8 @@ test('POST /api/operations/execution-authority/create-run fails closed on duplic
     `"compositionId":"comp-0","compositionId":"comp-1"`,
   );
   const dupNested = await postRaw(h.baseUrl, '/api/operations/execution-authority/create-run', dupNestedRaw, h.cookie);
-  assert.equal(dupNested.response.status, 409);
-  assert.equal(dupNested.body.error, 'EXECUTION_AUTHORITY_INVALID_SCOPE');
+  assert.equal(dupNested.response.status, 422);
+  assert.equal(dupNested.body.error, 'ERR_CANONICALIZATION_DUPLICATE_RAW_KEY');
   assert.equal(countSqliteRuns(h.authorityRoot), 0);
 
   // 3. Decomposed Unicode (NFD) string in scopeRequest
@@ -298,15 +298,15 @@ test('POST /api/operations/execution-authority/create-run fails closed on duplic
     JSON.stringify({ scopeRequest: { ...baseScopeRequest, compositionId: 'comp-cafe\u0301' } }),
     h.cookie,
   );
-  assert.equal(nfdRes.response.status, 409);
-  assert.equal(nfdRes.body.error, 'EXECUTION_AUTHORITY_INVALID_SCOPE');
+  assert.equal(nfdRes.response.status, 422);
+  assert.equal(nfdRes.body.error, 'ERR_CANONICALIZATION_NON_NFC_STRING');
   assert.equal(countSqliteRuns(h.authorityRoot), 0);
 
   // 4. Negative zero (-0) in scopeRequest
   const negZeroRaw = `{"scopeRequest":{"compositionId":"comp-1","fileId":${JSON.stringify(h.file.fileId)},"planId":${JSON.stringify(h.plan.planId)},"expectedVersion":-0,"operation":${JSON.stringify(h.operation)}}}`;
   const negZeroRes = await postRaw(h.baseUrl, '/api/operations/execution-authority/create-run', negZeroRaw, h.cookie);
-  assert.equal(negZeroRes.response.status, 409);
-  assert.equal(negZeroRes.body.error, 'EXECUTION_AUTHORITY_INVALID_SCOPE');
+  assert.equal(negZeroRes.response.status, 422);
+  assert.equal(negZeroRes.body.error, 'ERR_CANONICALIZATION_NEGATIVE_ZERO');
   assert.equal(countSqliteRuns(h.authorityRoot), 0);
 
   // 5. Forbidden keys (__proto__, constructor, prototype) in scopeRequest
@@ -316,8 +316,8 @@ test('POST /api/operations/execution-authority/create-run fails closed on duplic
       `"compositionId":"comp-1","${forbiddenKey}":{"polluted":true}`,
     );
     const res = await postRaw(h.baseUrl, '/api/operations/execution-authority/create-run', forbiddenRaw, h.cookie);
-    assert.equal(res.response.status, 409, `Expected 409 for forbidden key ${forbiddenKey}`);
-    assert.equal(res.body.error, 'EXECUTION_AUTHORITY_INVALID_SCOPE');
+    assert.equal(res.response.status, 422, `Expected 422 for forbidden key ${forbiddenKey}`);
+    assert.equal(res.body.error, 'ERR_CANONICALIZATION_FORBIDDEN_KEY');
     assert.equal(countSqliteRuns(h.authorityRoot), 0);
   }
 });
