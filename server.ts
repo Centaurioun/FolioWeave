@@ -62,7 +62,7 @@ import {
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
 } from './packages/fixtures/src/index.ts';
-import { ProjectRepository, projectRepository } from './src/server/repository.ts';
+import { ProjectRepository, projectRepository, sanitizeFilename } from './src/server/repository.ts';
 import { CompositionRefusalError, composeOverflowSafeV1, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
 import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
 import {
@@ -1004,16 +1004,28 @@ export async function createAppServer(options: AppServerOptions = {}) {
   // 9. GET /api/files/:fileId/download
   app.get('/api/files/:fileId/download', (req, res) => {
     const file = repository.getFile(req.params.fileId);
-    const buf = repository.getFileBuffer(req.params.fileId);
-    if (!file || !buf) {
+    if (!file) {
       return res.status(404).json({ error: 'Dosya bulunamadı.' });
     }
-    const inline = req.query.inline === '1';
+    if (file.status === 'rejected') {
+      return res.status(403).json({ error: 'Reddedilen dosyalar indirilemez.' });
+    }
+    const buf = repository.getFileBuffer(req.params.fileId);
+    if (!buf) {
+      return res.status(404).json({ error: 'Dosya bulunamadı.' });
+    }
+    const allowInline =
+      req.query.inline === '1' &&
+      file.status === 'parsed' &&
+      (file.kind === 'pdf' || file.kind === 'image');
+    const safeFilename = sanitizeFilename(file.sanitizedName);
     res.setHeader('Content-Type', file.mimeType || 'application/octet-stream');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     res.setHeader('X-Source-SHA256', file.sha256);
     res.setHeader(
       'Content-Disposition',
-      `${inline ? 'inline' : 'attachment'}; filename="${file.sanitizedName}"`
+      `${allowInline ? 'inline' : 'attachment'}; filename="${safeFilename}"`
     );
     return res.send(buf);
   });
