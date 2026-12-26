@@ -186,3 +186,58 @@ test('budget scheduling does not resolve persisted constraints by a duplicate di
     lockedStartPage: 5,
   }], [], true), /UNKNOWN_SECTION_MEMBERSHIP/);
 });
+
+test('computePlacementSchedule reports section.endPageMin >= last.endPageMin across interior parity padding and locked start-page gaps', () => {
+  const articles = buildTwentyArticleCorpus().slice(0, 2);
+  const basePlacements = planWholeIssue({
+    planId: 'folio-math-probe',
+    projectId: 'proj-1',
+    publicationId: 'pub-1',
+    issueTitle: 'Folio Math Issue',
+    issueNumber: '1',
+    targetPageBudget: 40,
+    articles,
+  }).placements;
+
+  const sameSectionPlacements = basePlacements.map((p, idx) => ({
+    ...p,
+    position: idx + 1,
+    sectionId: 'sec-shared',
+    sectionLabel: 'Dosya',
+    sectionRole: 'focus' as const,
+    estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' as const },
+  }));
+
+  // Interior recto parity padding on the second article (page 1 -> cursor 2 -> padded to page 3)
+  const paritySchedule = computePlacementSchedule(
+    sameSectionPlacements,
+    [{ sectionId: 'sec-shared', sectionLabel: 'Dosya', sectionRole: 'focus', locked: false, startPageParity: 'any' }],
+    [{ articleId: sameSectionPlacements[1]!.articleId, startPageParity: 'recto' }]
+  );
+  const paritySection = paritySchedule.sections[0]!;
+  const parityLast = paritySchedule.scheduledPlacements[paritySchedule.scheduledPlacements.length - 1]!;
+  assert.equal(parityLast.startPageMin, 3);
+  assert.equal(parityLast.endPageMin, 3);
+  assert.ok(
+    paritySection.endPageMin >= parityLast.endPageMin,
+    `expected section.endPageMin (${paritySection.endPageMin}) >= last.endPageMin (${parityLast.endPageMin})`
+  );
+  assert.equal(paritySection.endPageMin, 3);
+
+  // Interior lockedStartPage gap on the second article (page 1 -> locked to page 6)
+  const lockedGapSchedule = computePlacementSchedule(
+    sameSectionPlacements,
+    [{ sectionId: 'sec-shared', sectionLabel: 'Dosya', sectionRole: 'focus', locked: false, startPageParity: 'any' }],
+    [{ articleId: sameSectionPlacements[1]!.articleId, lockedStartPage: 6 }]
+  );
+  const lockedSection = lockedGapSchedule.sections[0]!;
+  const lockedLast = lockedGapSchedule.scheduledPlacements[lockedGapSchedule.scheduledPlacements.length - 1]!;
+  assert.equal(lockedLast.startPageMin, 6);
+  assert.equal(lockedLast.endPageMin, 6);
+  assert.ok(
+    lockedSection.endPageMin >= lockedLast.endPageMin,
+    `expected section.endPageMin (${lockedSection.endPageMin}) >= last.endPageMin (${lockedLast.endPageMin})`
+  );
+  assert.equal(lockedSection.endPageMin, 6);
+});
+

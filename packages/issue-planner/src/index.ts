@@ -383,6 +383,12 @@ export function applyIssuePlanUpdate(
     );
   }
 
+  if (patch.status === 'native-verified') {
+    throw new Error(
+      'FABRICATED_NATIVE_FIT_REJECTED: Offline issue planner cannot produce a "native-verified" issue plan without authorized Adobe InDesign execution.'
+    );
+  }
+
   const candidate: VersionedIssuePlan = {
     ...existing,
     issueTitle: patch.issueTitle ?? existing.issueTitle,

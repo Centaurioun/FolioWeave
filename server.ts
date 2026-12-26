@@ -130,7 +130,7 @@ const IssuePlanPatchRequestSchema = z.object({
   issueTitle: z.string().optional(),
   issueNumber: z.string().optional(),
   targetPageBudget: z.number().int().positive().optional(),
-  status: VersionedIssuePlanSchema.shape.status.optional(),
+  status: z.enum(['proposed', 'approved', 'processing', 'structurally-validated', 'failed']).optional(),
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),

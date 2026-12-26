@@ -626,6 +626,14 @@ export const VersionedIssuePlanSchema = z.object({
   nativeLayoutVerified: z.literal(false),
   isSampleData: z.boolean(),
 }).superRefine((plan, ctx) => {
+  if (plan.status === 'native-verified' && !plan.nativeLayoutVerified) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['status'],
+      message: 'NATIVE_VERIFIED_REQUIRES_NATIVE_LAYOUT_VERIFIED',
+    });
+  }
+
   const constraints = plan.sectionConstraints;
   if (!constraints) {
     plan.articles.forEach((article, index) => {
