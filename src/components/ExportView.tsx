@@ -337,7 +337,7 @@ export const ExportView: React.FC<{
                 className={
                   visibleRenderResult.status === 'structurally-validated'
                     ? 'text-[#137A3B] font-semibold'
-                    : 'text-[#B45309] font-semibold'
+                    : 'text-[var(--color-warning-text)] font-semibold'
                 }
               >
                 {visibleRenderResult.status}
