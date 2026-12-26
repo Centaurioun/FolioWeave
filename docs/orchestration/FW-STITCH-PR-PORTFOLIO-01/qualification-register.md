@@ -32,6 +32,18 @@ On 2026-12-26 the governance branch `codex/fw-adaptive-governance-v2` was update
 
 Preventive control: before any history-altering Git operation, inspect the current repository's root and applicable nested instructions, even when updating an isolated branch. Use forward commits for reviewable PR corrections. This record and control are a forward documentation commit.
 
+### #179 / #180 / #182 — restore publication rollback family
+
+All three exact candidate heads are based on `c6e644f7d07546173fe8bef410967950529b704a`; all reported hosted workflows passed. Isolated frozen-lockfile worktrees ran `tests/local-backup.test.ts` and `tests/local-application-backup.test.ts`: #179 passed 26/26, #180 29/29, and #182 27/27.
+
+**#179** (`42c5988745b07f9ff27ec9b21632d8ba8cc61ade`) fixes empty-directory cleanup using `rmdir`, verifies reserved target inode/device identity and emptiness, and reports rollback errors alongside rename errors. It still pre-creates the final target directory. If rollback removal itself fails, the target remains empty and future restore is blocked until cleanup.
+
+**#180** (`29be325f8e97faab6418861a889676bfc5065c69`) is technically accepted for the bounded empty-target rollback defect: it does not reserve the final target, synchronizes and secures staging, then publishes it with one directory rename. A post-rename parent sync failure raises `RestorePostPublishSyncError` and explicitly preserves the already-published target. It rechecks the parent identity and target existence before rename while holding the applicable data lease. The check and rename are still separate operations, so this is not a guarantee against non-cooperating same-user filesystem mutation between them. Its pre-publication cleanup can still leave a hidden staging directory if that cleanup itself fails; the existing tests do not inject this second failure. Acceptance covers the identified rollback defect and current contract, not those residual risks.
+
+**#182** (`788e8ad1e93e8276e5944b57e4bdbc5c58fd217b`) adds a private transaction journal and pre-restore reconciliation to remove stale staging and clean up journal state. Its tests cover synthetic valid, malformed, oversized, loose-permission, and symlinked journal states. Independent source review found that its pre-publication catch path suppresses staging-removal, journal-unlink, and parent-sync failures; if stage removal fails but journal unlink succeeds, residue loses its recovery record. After publication, journal unlink or parent-sync errors throw without an explicit already-published error type. Tests manually plant recovery states and do not simulate abrupt process termination or power loss; no actual OS crash qualification was performed. Defer this broader state machine pending a bounded correction and crash-boundary evidence.
+
+**Independent comparison and disposition:** #179 is superseded for this defect because its `rmdir` rollback improves error reporting but can still leave the reserved destination empty. #180 is accepted for the bounded defect. Both #180 and #182 retain a non-cooperating same-user path race between destination existence check and rename; the applicable local lease only serializes cooperating writers. No restore ran against user data; local tests use temporary synthetic directories.
+
 ## Active lanes
 
 ### #113 — CI trigger efficiency — accepted
