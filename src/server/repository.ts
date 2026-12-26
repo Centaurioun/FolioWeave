@@ -10,6 +10,8 @@ import {
   IssueCompositionRecord,
   IssueCompositionRecordSchema,
   IssueCompositionRecordV2Schema,
+  IssuePlanTransitionAuditRecord,
+  IssuePlanTransitionAuditRecordSchema,
   LegacyIssueCompositionRecordSchema,
   LayoutArchetype,
   ProjectRecord,
@@ -77,6 +79,7 @@ interface PersistedWorkspace {
   issuePlans: Array<[string, VersionedIssuePlan]>;
   designProfiles: Array<[string, DesignProfile]>;
   issueCompositions: Array<[string, IssueCompositionRecord]>;
+  issuePlanTransitions?: IssuePlanTransitionAuditRecord[];
   designDnaStates?: Array<[string, PersistedProjectDesignDnaState]>;
 }
 
@@ -183,6 +186,7 @@ export class ProjectRepository {
   private issuePlans = new Map<string, VersionedIssuePlan>();
   private designProfiles = new Map<string, DesignProfile>();
   private issueCompositions = new Map<string, IssueCompositionRecord>();
+  private issuePlanTransitions: IssuePlanTransitionAuditRecord[] = [];
   private designDnaStates = new Map<string, PersistedProjectDesignDnaState>();
   private filesByProject = new Map<string, Map<string, UploadedFileRecord>>();
   private idmlReportsByProject = new Map<string, Map<string, IdmlInspectionReport>>();
@@ -294,6 +298,9 @@ export class ProjectRepository {
       issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
       designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
       issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
+      ...(raw.issuePlanTransitions !== undefined
+        ? { issuePlanTransitions: raw.issuePlanTransitions.map((value) => IssuePlanTransitionAuditRecordSchema.parse(value)) }
+        : {}),
       designDnaStates: (raw.designDnaStates ?? []).map(([id, value]) => [id, PersistedProjectDesignDnaStateSchema.parse(value)]),
     };
     validateBlobsDirBeforeReading?.();
@@ -349,6 +356,13 @@ export class ProjectRepository {
     for (const [id, value] of parsed.issueCompositions) {
       if (id !== value.compositionId || !projectIds.has(value.projectId)) throw new Error('Persisted composition reference is invalid');
       this.issueCompositions.set(id, value);
+    }
+    this.issuePlanTransitions = [];
+    for (const transition of parsed.issuePlanTransitions ?? []) {
+      if (!projectIds.has(transition.projectId) || !this.issuePlans.has(transition.planId)) {
+        throw new Error('Persisted issue plan transition reference is invalid');
+      }
+      this.issuePlanTransitions.push(transition);
     }
     const seenDesignDnaProjectIds = new Set<string>();
     for (const [id, value] of parsed.designDnaStates ?? []) {
@@ -556,6 +570,7 @@ export class ProjectRepository {
     this.issuePlans.clear();
     this.designProfiles.clear();
     this.issueCompositions.clear();
+    this.issuePlanTransitions = [];
     this.designDnaStates.clear();
     this.filesByProject.clear();
     this.idmlReportsByProject.clear();
@@ -947,7 +962,7 @@ export class ProjectRepository {
         sha256,
         uploadedAt,
         status: report.status,
-        proofKind: 'approximate-idml-preview',
+        proofKind: 'approximate-structural-idml',
         statusMessage:
           report.findings.length > 0
             ? `IDML ayrıştırıldı (${report.findings.length} bulgu/uyarı mevcut).`
@@ -1208,7 +1223,11 @@ export class ProjectRepository {
     this.persist();
   }
 
-  saveIssuePlan(plan: VersionedIssuePlan): void {
+  listIssuePlanTransitions(planId: string): IssuePlanTransitionAuditRecord[] {
+    return this.issuePlanTransitions.filter((record) => record.planId === planId);
+  }
+
+  saveIssuePlan(plan: VersionedIssuePlan, transitionRecord?: IssuePlanTransitionAuditRecord): void {
     this.assertWritable();
     // Validate the persisted contract before mutating repository state. In particular,
     // section identity and membership must survive both the in-memory and manifest paths.
@@ -1223,8 +1242,17 @@ export class ProjectRepository {
         throw new Error(`SAYI_PLANI_BOLUM_KIMLIGI_BULUNAMADI:${item.sectionId}`);
       }
     }
+    const parsedTransition = transitionRecord
+      ? IssuePlanTransitionAuditRecordSchema.parse(transitionRecord)
+      : undefined;
+    if (parsedTransition && (parsedTransition.planId !== parsed.planId || parsedTransition.projectId !== parsed.projectId || parsedTransition.nextVersion !== parsed.version)) {
+      throw new Error('SAYI_PLANI_GECIS_KAYDI_KIMLIK_UYUSMAZLIGI');
+    }
     this.issuePlans.set(parsed.planId, parsed);
     this.indexIssuePlan(parsed);
+    if (parsedTransition) {
+      this.issuePlanTransitions.push(parsedTransition);
+    }
     this.bumpProjectRevision(parsed.projectId);
     this.persist();
   }
@@ -1491,6 +1519,7 @@ export class ProjectRepository {
       issuePlans: [...this.issuePlans.entries()],
       designProfiles: [...this.designProfiles.entries()],
       issueCompositions: [...this.issueCompositions.entries()],
+      ...(this.issuePlanTransitions.length > 0 ? { issuePlanTransitions: [...this.issuePlanTransitions] } : {}),
       designDnaStates: [...this.designDnaStates.entries()],
     };
     const serializedManifest = Buffer.from(JSON.stringify(workspace), 'utf8');
@@ -1769,6 +1798,7 @@ export class ProjectRepository {
     this.issuePlans = new Map(state.issuePlans);
     this.designProfiles = new Map(state.designProfiles);
     this.issueCompositions = new Map(state.issueCompositions ?? []);
+    this.issuePlanTransitions = [...(state.issuePlanTransitions ?? [])];
     this.designDnaStates = new Map(state.designDnaStates ?? []);
     this.rebuildSecondaryIndexes();
     this.derivedArchetypesCache.clear();
