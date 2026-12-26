@@ -133,3 +133,11 @@ PR #193 remains open at exact head `5e7ca544e101c29b04040bbceca2a085e917160a`, t
 ### R31 CI follow-up (2026-12-26T07:11Z)
 
 Post-merge CI `51913389544` for #185 completed successfully on `dcb4b91590ab12915dbd61206ea622b274244a4a`. Post-merge CI `51913554668` for #196 remained in progress on `1b1486eb7c0910a9e239b9eef73d35384f574a70` at this follow-up.
+
+## Forward execution checkpoint — after FW-STITCH-R31 (2026-12-26T07:56Z)
+
+The current verified main is `c90c27fc81c6d8ac3d808b688d607cc33d2c7742`, the exact squash merge of #226 from candidate head `2f1436b14624369766fcb1613f157b55bfe6ff65` onto target `9aeb0c74845885f2047bc671cb1cf340f35336af`. The merge tree matched the precomputed expected tree `6fedd01f48f3e8888bd2fcee459b4bf297cdaebc`. Post-merge CI `51918435974` completed successfully on the merge commit. #226 is integrated for packaging and direct-entrypoint identity scope; see the qualification register for exact evidence and limitations.
+
+The complete live all-state inventory is 227 PRs: 131 open, 93 merged, 3 closed, 25 open drafts, and 100 open Stitch-authored candidates; highest is #228. Newly surfaced #224, #225, #227, and #228 need problem-family assignment. Backup/restore families #179–#184, #124/#139, and #132/#147 are separately grouped in the portfolio ledger. No restore or destructive operation was run.
+
+The documentation successor is isolated on `codex/fw-stitch-r15-adaptive-governance-01` from the verified #226 merge. It extends these existing canonical records rather than creating competing ledgers. This checkpoint does not claim that its files, commit, or PR are persistent until that PR is pushed and verified.
