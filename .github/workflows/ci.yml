@@ -84,6 +84,9 @@ jobs:
       - name: Install dependencies deterministically
         run: bun install --frozen-lockfile
 
+      - name: Build production frontend bundle
+        run: bun run build
+
       - name: Resolve pinned Playwright version
         id: playwright-version
         run: |
@@ -96,7 +99,7 @@ jobs:
 
       - name: Cache Playwright Chromium binaries
         id: playwright-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
@@ -108,9 +111,6 @@ jobs:
       - name: Install Playwright Chromium OS deps (cache hit)
         if: steps.playwright-cache.outputs.cache-hit == 'true'
         run: bunx playwright install-deps chromium
-
-      - name: Build production frontend bundle
-        run: bun run build
 
       - name: Run editorial browser regression suite
         run: bun run e2e
