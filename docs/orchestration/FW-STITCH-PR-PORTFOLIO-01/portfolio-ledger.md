@@ -123,3 +123,18 @@ R28 registered `FW-STITCH-GOV-CORRECTION-001` for the erroneous prior MCP classi
 - **Contribution:** clears old project snapshot/proposal/selection references and aborts prior client-owned project reads on activation, retaining session/refresh guards; project-tags composition state to suppress stale display; preserves layout preview preference.
 - **Evidence:** isolated full suite 1,313/1,313; E2E 30/30; focused 7/7; typecheck/hygiene/build passed; independent exact-head review no blocker.
 - **State:** open draft, exact-head hosted CI in progress at observation. Residual AI proposal count/size within a single project is unbounded; no overall heap/RSS bound is claimed. See qualification register for detail.
+
+## Dated portfolio amendment — FW-STITCH-R31 (2026-12-26T07:10Z)
+
+Fresh inventory: 195 total PRs; 101 open, 91 merged, 3 closed-unmerged; 25 open drafts, 70 open Stitch-authored, 31 other open; highest #196.
+
+| Candidate | Exact head | Integration target → merge | Disposition |
+| --- | --- | --- | --- |
+| #185 governance checkpoint | `11c996b22922f478edba77bf9631a41d453f3f6d` | `4672fa3bbc12a358e2b0605c82e455f44c294184` → `dcb4b91590ab12915dbd61206ea622b274244a4a`; expected/actual tree `1d725535d2b32189e7c8c58de446ee0e6c2c0597` | `INTEGRATED_VERIFIED — GOVERNANCE_CHECKPOINT`; exact-head CI `51912392569` and independent review passed; post-merge CI `51913389544` pending at observation. |
+| #196 SRA-02 | `2f7b40b94fff962df3be5b6b5f6e6b1c1cf153a1` | Requalified against `dcb4b91590ab12915dbd61206ea622b274244a4a` → `1b1486eb7c0910a9e239b9eef73d35384f574a70`; expected/actual tree `54b95f69dd053596f093b8d827f4d30e714fa21f` | `INTEGRATED_VERIFIED — CLIENT_PROJECT_LIFECYCLE_ISOLATION`; exact-head CI `51912215768`, independent review and full local regressions passed; post-merge CI `51913554668` pending at observation. |
+
+#196 residual `FW-STITCH-RESIDUAL-SNAPSHOT-004` is classified `REDUCED BUT NOT ELIMINATED`: base proposals persisted across project changes; candidate clears on project activation but preserves same-project insertion. No numerical within-project or RSS ceiling is claimed. #193's bounded production operator-entrypoint refinement was submitted at exact head `5e7ca544e101c29b04040bbceca2a085e917160a` in issue comment `8087225505`; its revised head remains pending.
+
+### R31 CI follow-up (2026-12-26T07:11Z)
+
+#185 post-merge CI `51913389544` passed. #196 post-merge CI `51913554668` was still running at this follow-up.
