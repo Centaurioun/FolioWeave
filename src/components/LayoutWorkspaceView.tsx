@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -20,7 +20,7 @@ import {
   VersionedIssuePlan,
   IssueCompositionRequest,
 } from '../../packages/contracts/src/index.ts';
-import { EditableIssueComposerPanel, ComposerMapping } from './EditableIssueComposerPanel.tsx';
+import { EditableIssueComposerPanel } from './EditableIssueComposerPanel.tsx';
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
 import { DesignerContextSummary, DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
@@ -311,6 +311,8 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   onWorkspaceSelectionChange,
 }) => {
   const idmlFiles = useMemo(() => files.filter((f) => f.kind === 'idml'), [files]);
+  const nonSampleIdmlSources = useMemo(() => idmlFiles.filter((file) => !file.isSampleData), [idmlFiles]);
+  const nonSampleArticles = useMemo(() => articles.filter((article) => !article.isSampleData), [articles]);
   const pdfFiles = useMemo(() => files.filter((f) => f.kind === 'pdf'), [files]);
 
   const [previewMode, setPreviewMode] = useState<'idml-schematic' | 'source-pdf' | 'comparison'>('idml-schematic');
@@ -319,7 +321,6 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   const [geometryLayers, setGeometryLayers] = useState<GeometryLayers>(DEFAULT_GEOMETRY_LAYERS);
   const toggleGeometryLayer = (layer: keyof GeometryLayers) => setGeometryLayers((current) => ({ ...current, [layer]: !current[layer] }));
   const [selectedStoryId, setSelectedStoryId] = useState<string | null>(null);
-  const [composerMappings, setComposerMappings] = useState<ComposerMapping[]>([]);
   const [composerConfirmed, setComposerConfirmed] = useState(false);
   const [composerStatus, setComposerStatus] = useState<'idle' | 'loading' | 'refused' | 'success' | 'error'>('idle');
   const [composerMessage, setComposerMessage] = useState('');
@@ -378,7 +379,6 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     setSelectedFrameId(null);
     setSelectedStoryId(null);
     setValidationResult(null);
-    setComposerMappings([]);
     setComposerConfirmed(false);
     setComposerStatus('idle');
     setComposerMessage('');
@@ -490,7 +490,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     });
   };
 
-  const handleCompose = async (request: IssueCompositionRequest) => {
+  const handleCompose = useCallback(async (request: IssueCompositionRequest) => {
     if (!resolvedIdmlFileId || !onComposeIssue || !plan || request.projectId !== projectId || request.planId !== plan.planId || request.planVersion !== plan.version || request.idmlSourceFileId !== resolvedIdmlFileId) {
       setComposerStatus('refused');
       setComposerMessage('Proje, IDML kaynağı veya sayı planı teklif onayından sonra değişti.');
@@ -512,7 +512,19 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
       setComposerStatus('error');
       setComposerMessage((error as Error).message);
     }
-  };
+  }, [onComposeIssue, plan, projectId, resolvedIdmlFileId]);
+
+  const handleComposerSourceIdmlChange = useCallback((fileId: string) => {
+    onSelectIdmlFile?.(fileId);
+    setComposerConfirmed(false);
+    setComposedRecord(null);
+    setComposerStatus('idle');
+    setComposerMessage('');
+    setSelectedCompositionId('');
+    setSelectedStoryId(null);
+    setSelectedFrameId(null);
+    setSelectedSpreadIndex(0);
+  }, [onSelectIdmlFile]);
 
   const completedCompositions = [...issueCompositions]
     .filter(isCompletedIssueCompositionRecord)
@@ -596,7 +608,6 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                 setSelectedStoryId(null);
                 onWorkspaceSelectionChange?.({ fileId: e.target.value });
                 setValidationResult(null);
-                setComposerMappings([]);
                 setComposerConfirmed(false);
                 setComposedRecord(null);
                 setComposerStatus('idle');
@@ -947,25 +958,12 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
         <EditableIssueComposerPanel
           projectId={projectId}
           plan={plan}
-          idmlSources={idmlFiles.filter((file) => !file.isSampleData)}
+          idmlSources={nonSampleIdmlSources}
           sourceIdmlFileId={resolvedIdmlFileId}
-          onSourceIdmlFileIdChange={(fileId) => {
-            onSelectIdmlFile?.(fileId);
-            setComposerMappings([]);
-            setComposerConfirmed(false);
-            setComposedRecord(null);
-            setComposerStatus('idle');
-            setComposerMessage('');
-            setSelectedCompositionId('');
-            setSelectedStoryId(null);
-            setSelectedFrameId(null);
-            setSelectedSpreadIndex(0);
-          }}
-          articles={articles.filter((article) => !article.isSampleData)}
+          onSourceIdmlFileIdChange={handleComposerSourceIdmlChange}
+          articles={nonSampleArticles}
           activeStories={activeReport.stories}
           styles={activeReport.styles}
-          mappings={composerMappings}
-          onMappingsChange={setComposerMappings}
           confirmed={composerConfirmed}
           onConfirmationChange={setComposerConfirmed}
           onCompose={handleCompose}
