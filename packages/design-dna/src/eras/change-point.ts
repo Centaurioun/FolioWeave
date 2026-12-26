@@ -52,13 +52,21 @@ export function partitionDesignEras(
 
     const gridShift = prevGeom.defaultColumns !== currGeom.defaultColumns;
 
+    const marginDiff = Math.sqrt(
+      (prevGeom.defaultMarginsMm!.top - currGeom.defaultMarginsMm!.top) ** 2 +
+      (prevGeom.defaultMarginsMm!.bottom - currGeom.defaultMarginsMm!.bottom) ** 2 +
+      (prevGeom.defaultMarginsMm!.inside - currGeom.defaultMarginsMm!.inside) ** 2 +
+      (prevGeom.defaultMarginsMm!.outside - currGeom.defaultMarginsMm!.outside) ** 2
+    );
+    const marginShift = marginDiff > 2.0;
+
     const typoShift =
       prevTypo.primaryBodyFontFamily!.trim().toLowerCase() !==
         currTypo.primaryBodyFontFamily!.trim().toLowerCase() ||
       Math.abs(prevTypo.primaryBodySizePt! - currTypo.primaryBodySizePt!) > 1.0 ||
       Math.abs(prevTypo.primaryLeadingPt! - currTypo.primaryLeadingPt!) > 1.5;
 
-    const isChangePoint = trimShift || gridShift || typoShift;
+    const isChangePoint = trimShift || gridShift || marginShift || typoShift;
 
     if (isChangePoint) {
       // Finalize current era

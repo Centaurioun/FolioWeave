@@ -24,7 +24,7 @@ import { createFolioWeaveMcpServer } from '../src/server/mcp/server.ts';
 
 function baselineDeriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutArchetype[] {
   if (report.status !== 'parsed' && report.status !== 'partially-parsed') return [];
-  const normalizeSlot = (value: string) => value.toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
+  const normalizeSlot = (value: string) => value.normalize('NFC').toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
   return report.spreads
     .filter((spread) => spread.spreadType === 'document-spread')
     .map((spread, pageIndex) => {
@@ -33,20 +33,55 @@ function baselineDeriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutA
       const storyIds = new Set(textFrames.map((frame) => frame.parentStoryId).filter((id): id is string => Boolean(id)));
       const stories = report.stories.filter((story) => storyIds.has(story.storyId) && story.isActive);
       const expectedSlots = new Set<string>();
+      let hasBodyContent = false;
+      let hasInterviewSignal = false;
+      let totalWords = 0;
       for (const story of stories) {
+        totalWords += story.wordCount;
+        if (story.unsupportedConstructs.includes('Table')) expectedSlots.add('table');
+        if (story.unsupportedConstructs.includes('Footnote')) expectedSlots.add('footnote');
+        for (const styleName of [...story.appliedParagraphStyles, ...story.appliedCharacterStyles]) {
+          if (/(?:soru|cevap|r[öo]portaj|s[öo]yle[şs][iı]|[iı]nterv[iı]ew|konu[şs]mac[ıi]|speaker)/.test(normalizeSlot(styleName))) {
+            hasInterviewSignal = true;
+          }
+        }
         for (const styleName of story.appliedParagraphStyles) {
           const normalized = normalizeSlot(styleName);
-          if (/headline|title|başlık/.test(normalized)) expectedSlots.add('headline');
-          else if (/subtitle|dek|spot|altbaşlık/.test(normalized)) expectedSlots.add('subtitle');
-          else if (/byline|author|yazar/.test(normalized)) expectedSlots.add('byline');
-          else if (/quote|alıntı/.test(normalized)) expectedSlots.add('pullQuote');
-          else if (/caption|altyazı/.test(normalized)) expectedSlots.add('caption');
-          else if (/heading|ara başlık/.test(normalized)) expectedSlots.add('heading');
+          if (/(?:d[iı]pnot|footnote|sonnot|endnote)/.test(normalized)) expectedSlots.add('footnote');
+          else if (/(?:res[iı]malt[ıi]|foto(?:ğraf|graf)?alt[ıi]|altyaz[ıi]|capt[iı]on|cutl[iı]ne)/.test(normalized)) expectedSlots.add('caption');
+          else if (/(?:al[ıi]nt[ıi]|pullquote|blockquote|quote)/.test(normalized)) expectedSlots.add('pullQuote');
+          else if (/(?:yazar|[iı]mza|byl[iı]ne|author|m[üu]ell[iı]f)/.test(normalized)) expectedSlots.add('byline');
+          else if (/(?:tablo|table)/.test(normalized)) expectedSlots.add('table');
+          else if (/(?:araba[şs]l[ıi]k|b[öo]l[üu]mba[şs]l[ıi]k|sect[iı]onhead|subhead(?:[iı]ng)?|head[iı]ng|^h[2-6]$)/.test(normalized)) expectedSlots.add('heading');
+          else if (/(?:altba[şs]l[ıi]k|subt[iı]tle|deck|dek|spot|k[iı]cker|[üu]stba[şs]l[ıi]k)/.test(normalized)) expectedSlots.add('subtitle');
+          else if (/(?:anaba[şs]l[ıi]k|ba[şs]l[ıi]k|headl[iı]ne|t[iı]tle|^h1$|man[şs]et)/.test(normalized)) expectedSlots.add('headline');
+          else if (/(?:g[öo]vde|met[iı]n|body|text|paragraf|normal|d[üu]zyaz[ıi])/.test(normalized)) {
+            expectedSlots.add('body');
+            hasBodyContent = true;
+          } else {
+            hasBodyContent = true;
+          }
+        }
+        if (story.paragraphCount >= 2 || story.wordCount >= 30) {
+          hasBodyContent = true;
         }
       }
-      if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
+      if (hasBodyContent || (textFrames.length > 0 && expectedSlots.size === 0)) expectedSlots.add('body');
       if (imageFrames.length > 0) expectedSlots.add('image');
       if (expectedSlots.size === 0) expectedSlots.add('body');
+      const contentRole: LayoutArchetype['contentRole'] = hasInterviewSignal
+        ? 'interview'
+        : (textFrames.length === 0 && imageFrames.length > 0) ||
+            (imageFrames.length >= 2 && textFrames.length <= 1) ||
+            (imageFrames.length > textFrames.length && totalWords < 120)
+        ? 'photo-essay'
+        : spread.pages.length === 1 && textFrames.length > 0
+        ? 'column'
+        : spread.pages.length >= 2 && (totalWords >= 1200 || (textFrames.length >= 4 && totalWords >= 800))
+        ? 'dossier'
+        : textFrames.length > 0
+        ? 'essay'
+        : 'other';
       const columns = textFrames.map((frame) => frame.columnCount).filter((count): count is number => Number.isInteger(count) && count !== undefined && count > 0);
       const recommendedColumns = columns.length ? Math.max(1, Math.min(6, Math.round(columns.reduce((sum, count) => sum + count, 0) / columns.length))) : undefined;
       const archetypeId = `idml-${report.sha256.slice(0, 10)}-${spread.spreadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
@@ -56,7 +91,7 @@ function baselineDeriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutA
         label: `${report.fileName} · ${spread.spreadId} (${textFrames.length} metin ç.)`,
         description: `${textFrames.length} görünür metin ve ${imageFrames.length} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
         sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
-        contentRole: 'other' as const,
+        contentRole,
         expectedSlots: [...expectedSlots].sort(),
         hardConstraints: [],
         softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],
@@ -185,7 +220,7 @@ test('deriveArchetypesFromIdml matches naive quadratic baseline with Turkish tr-
   const expected = baselineDeriveArchetypesFromIdml(report);
   assert.deepEqual(actual, expected);
   assert.equal(actual.length, 3);
-  assert.deepEqual(actual[0]!.expectedSlots, ['byline', 'caption', 'heading', 'headline', 'image', 'pullQuote', 'subtitle']);
+  assert.deepEqual(actual[0]!.expectedSlots, ['body', 'byline', 'caption', 'heading', 'headline', 'image', 'pullQuote', 'subtitle']);
   assert.equal(actual[0]!.recommendedColumns, 3);
   assert.deepEqual(actual[1]!.expectedSlots, ['body']);
   assert.deepEqual(actual[2]!.expectedSlots, ['body']);

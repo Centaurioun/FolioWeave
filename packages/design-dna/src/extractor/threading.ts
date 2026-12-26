@@ -1,9 +1,16 @@
 import { IdmlStoryRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
 import { ExtractedStoryThreading } from './types.ts';
+import { usableFrameBounds } from './geometry-evidence.ts';
+
+export interface ThreadingCapacityOptions {
+  bodyPointSizePt?: number | null;
+  bodyLeadingPt?: number | null;
+}
 
 export function extractStoryThreading(
   stories: IdmlStoryRecord[],
-  textFrames: IdmlTextFrameRecord[]
+  textFrames: IdmlTextFrameRecord[],
+  options?: ThreadingCapacityOptions
 ): ExtractedStoryThreading[] {
   const frameMap = new Map<string, IdmlTextFrameRecord>();
   for (const f of textFrames) {
@@ -81,18 +88,29 @@ export function extractStoryThreading(
       continuationType = 'intra-spread';
     }
 
-    // Compute estimated word and character capacity from frame geometry
+    // Compute estimated word and character capacity from usable frame geometry
     let totalAreaPt2 = 0;
     for (const f of orderedFrames) {
-      if (f.bounds) {
-        const w = Math.max(0, f.bounds.right - f.bounds.left);
-        const h = Math.max(0, f.bounds.bottom - f.bounds.top);
+      const bounds = usableFrameBounds(f);
+      if (bounds) {
+        const w = Math.max(0, bounds.right - bounds.left);
+        const h = Math.max(0, bounds.bottom - bounds.top);
         totalAreaPt2 += w * h;
       }
     }
 
-    // Heuristic capacity: ~0.0042 words per pt^2 for 10pt text on 14pt leading
-    const estimatedWordCapacity = Math.max(50, Math.round(totalAreaPt2 * 0.0042));
+    // Calibrated heuristic capacity: ~0.0042 words per pt^2 at 10pt text on 14pt leading,
+    // scaled inversely with (bodyPointSizePt * bodyLeadingPt). No artificial floor on zero/null bounds.
+    const sizePt =
+      options?.bodyPointSizePt && Number.isFinite(options.bodyPointSizePt) && options.bodyPointSizePt > 0
+        ? options.bodyPointSizePt
+        : 10;
+    const leadingPt =
+      options?.bodyLeadingPt && Number.isFinite(options.bodyLeadingPt) && options.bodyLeadingPt > 0
+        ? options.bodyLeadingPt
+        : sizePt * 1.4;
+    const wordsPerPt2 = 0.0042 * ((10 * 14) / (sizePt * leadingPt));
+    const estimatedWordCapacity = totalAreaPt2 > 0 ? Math.round(totalAreaPt2 * wordsPerPt2) : 0;
     const estimatedCharacterCapacity = estimatedWordCapacity * 6;
 
     results.push({

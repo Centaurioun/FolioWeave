@@ -194,6 +194,7 @@ export const IdmlTextFrameRecordSchema = z.object({
   worldBounds: IdmlGeometryBoundsSchema.nullable().optional(),
   geometry: IdmlGeometryEvidenceSchema.optional(),
   columnCount: z.number().int().positive().optional(),
+  columnGutterPt: z.number().nonnegative().nullable().optional(),
   layerId: z.string().optional(),
 });
 
@@ -250,6 +251,15 @@ export const IdmlSpreadRecordSchema = z.object({
       worldBounds: IdmlGeometryBoundsSchema.nullable().optional(),
       coordinateFrame: z.enum(['raw-object', 'spread-world']).optional(),
       polygon: z.array(z.object({ x: z.number(), y: z.number() })).nullable().optional(),
+      marginsPt: z
+        .object({
+          top: z.number().nonnegative(),
+          bottom: z.number().nonnegative(),
+          inside: z.number().nonnegative(),
+          outside: z.number().nonnegative(),
+        })
+        .nullable()
+        .optional(),
     })
   ),
   textFrameIds: z.array(z.string()),

@@ -76,3 +76,87 @@ test('IDML spreads become evidence-linked candidates for real project recommenda
   assert.ok(candidates.every((candidate) => candidate.sourceEvidence[0]?.sourceFileHash === report.sha256));
   assert.ok(candidates.every((candidate) => candidate.expectedSlots.length > 0));
 });
+
+test('deriveArchetypesFromIdml classifies altbaşlık and ara başlık without başlık shadowing, retains body slot, and infers contentRole', async () => {
+  const bytes = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const baseReport = await inspectIdmlBuffer(bytes, { fileId: 'turkish-roles', fileName: 'turkish-roles.idml', isSampleData: false });
+  const docSpread = baseReport.spreads.find((s) => s.spreadType === 'document-spread')!;
+  const baseFrame = baseReport.textFrames[0]!;
+  const baseStory = baseReport.stories.find((s) => s.isActive)!;
+
+  const report = {
+    ...baseReport,
+    spreads: [
+      { ...docSpread, spreadId: 'sp_essay', pageCount: 2, pages: docSpread.pages.slice(0, 2) },
+      { ...docSpread, spreadId: 'sp_interview', pageCount: 2, pages: docSpread.pages.slice(0, 2) },
+      { ...docSpread, spreadId: 'sp_column', pageCount: 1, pages: docSpread.pages.slice(0, 1) },
+      { ...docSpread, spreadId: 'sp_photo', pageCount: 2, pages: docSpread.pages.slice(0, 2) },
+    ],
+    textFrames: [
+      { ...baseFrame, frameId: 'tf_e1', spreadId: 'sp_essay', parentStoryId: 'st_essay', isVisible: true, columnCount: 2 },
+      { ...baseFrame, frameId: 'tf_i1', spreadId: 'sp_interview', parentStoryId: 'st_interview', isVisible: true, columnCount: 2 },
+      { ...baseFrame, frameId: 'tf_c1', spreadId: 'sp_column', parentStoryId: 'st_column', isVisible: true, columnCount: 1 },
+    ],
+    imageFrames: [
+      { frameId: 'img_p1', spreadId: 'sp_photo', spreadType: 'document-spread' as const, isVisible: true, nestingDepth: 0, resolutionConfidence: 'exact' as const, linkedResourceUri: null, bounds: null },
+      { frameId: 'img_p2', spreadId: 'sp_photo', spreadType: 'document-spread' as const, isVisible: true, nestingDepth: 0, resolutionConfidence: 'exact' as const, linkedResourceUri: null, bounds: null },
+    ],
+    stories: [
+      {
+        ...baseStory,
+        storyId: 'st_essay',
+        isActive: true,
+        wordCount: 450,
+        paragraphCount: 8,
+        appliedParagraphStyles: ['Altbaşlık', 'Ara Başlık', 'Resim Altı', 'Gövde Metin'],
+        appliedCharacterStyles: [],
+        unsupportedConstructs: [],
+      },
+      {
+        ...baseStory,
+        storyId: 'st_interview',
+        isActive: true,
+        wordCount: 520,
+        paragraphCount: 12,
+        appliedParagraphStyles: ['Ana Başlık', 'Soru_Etiketi', 'Gövde Metin'],
+        appliedCharacterStyles: ['Konusmaci_Kalin'],
+        unsupportedConstructs: [],
+      },
+      {
+        ...baseStory,
+        storyId: 'st_column',
+        isActive: true,
+        wordCount: 280,
+        paragraphCount: 5,
+        appliedParagraphStyles: ['Başlık', 'Yazar'],
+        appliedCharacterStyles: [],
+        unsupportedConstructs: [],
+      },
+    ],
+  };
+
+  const derived = deriveArchetypesFromIdml(report);
+  const bySpread = new Map(derived.map((a) => [a.sourceEvidence[0]!.spreadId, a]));
+
+  const essayArch = bySpread.get('sp_essay')!;
+  assert.equal(essayArch.contentRole, 'essay');
+  // Altbaşlık -> subtitle, Ara Başlık -> heading, Resim Altı -> caption, Gövde Metin -> body (and NOT headline!)
+  assert.ok(essayArch.expectedSlots.includes('subtitle'), 'Altbaşlık must classify as subtitle');
+  assert.ok(essayArch.expectedSlots.includes('heading'), 'Ara Başlık must classify as heading');
+  assert.ok(essayArch.expectedSlots.includes('caption'), 'Resim Altı must classify as caption');
+  assert.ok(essayArch.expectedSlots.includes('body'), 'body slot must be retained alongside other slots');
+  assert.ok(!essayArch.expectedSlots.includes('headline'), 'Altbaşlık/Ara Başlık must not be shadowed into headline');
+
+  const interviewArch = bySpread.get('sp_interview')!;
+  assert.equal(interviewArch.contentRole, 'interview');
+  assert.ok(interviewArch.expectedSlots.includes('headline'));
+  assert.ok(interviewArch.expectedSlots.includes('body'));
+
+  const columnArch = bySpread.get('sp_column')!;
+  assert.equal(columnArch.contentRole, 'column');
+  assert.ok(columnArch.expectedSlots.includes('body'), 'multi-paragraph story must retain body slot alongside headline/byline');
+
+  const photoArch = bySpread.get('sp_photo')!;
+  assert.equal(photoArch.contentRole, 'photo-essay');
+  assert.deepEqual(photoArch.expectedSlots, ['image']);
+});

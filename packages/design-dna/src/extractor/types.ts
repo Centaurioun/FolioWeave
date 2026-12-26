@@ -110,6 +110,14 @@ export interface ExtractedStoryThreading {
   estimatedCharacterCapacity: number;
 }
 
+export interface ExtractedSpreadStorySignals {
+  hasTables: boolean;
+  hasFootnotes: boolean;
+  hasQuestionAnswerPattern: boolean;
+  activeStoryCount: number;
+  totalStoryWords: number;
+}
+
 export interface ExtractedSpreadFeatures {
   spreadId: string;
   spreadIndex: number;
@@ -122,6 +130,7 @@ export interface ExtractedSpreadFeatures {
   occupancy: ExtractedImageOccupancy;
   titleZone: ExtractedTitlePlacementZones;
   threads: ExtractedStoryThreading[];
+  storySignals?: ExtractedSpreadStorySignals;
 }
 
 export interface ExtractedPublicationFeatures {

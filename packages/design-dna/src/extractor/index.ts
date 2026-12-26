@@ -39,7 +39,34 @@ export function extractPublicationLayoutFeatures(
     const typography = extractTypographyHierarchy(report.stories, report.styles, textFrames);
     const occupancy = extractImageOccupancy(imageFrames, pages);
     const titleZone = extractTitlePlacementZones(textFrames, pages);
-    const threads = extractStoryThreading(report.stories, textFrames);
+    const threads = extractStoryThreading(report.stories, textFrames, {
+      bodyPointSizePt: typography.primaryBodyPointSizePt,
+      bodyLeadingPt: typography.primaryBodyLeadingPt,
+    });
+
+    const spreadStoryIds = new Set(
+      textFrames
+        .filter((f) => f.isVisible && f.spreadType === 'document-spread' && f.parentStoryId)
+        .map((f) => f.parentStoryId!)
+    );
+    const spreadActiveStories = report.stories.filter(
+      (s) => s.isActive && s.storyContext === 'document-active' && spreadStoryIds.has(s.storyId)
+    );
+    const normalizeTr = (value: string) => value.normalize('NFC').toLocaleLowerCase('tr-TR');
+    const allAppliedStylesNormalized = spreadActiveStories.flatMap((s) => [
+      ...s.appliedParagraphStyles.map(normalizeTr),
+      ...s.appliedCharacterStyles.map(normalizeTr),
+    ]);
+    const hasTables =
+      spreadActiveStories.some((s) => s.unsupportedConstructs.includes('Table')) ||
+      allAppliedStylesNormalized.some((s) => /(?:tablo|table)/.test(s));
+    const hasFootnotes =
+      spreadActiveStories.some((s) => s.unsupportedConstructs.includes('Footnote')) ||
+      typography.detectedRoles.some((r) => r.role === 'footnote');
+    const hasQuestionAnswerPattern = allAppliedStylesNormalized.some((s) =>
+      /(?:soru|cevap|r[öo]portaj|s[öo]yle[şs][iı]|[iı]nterv[iı]ew|quest[iı]on|answer|konu[şs]mac[ıi]|speaker|q&a)/.test(s)
+    );
+    const totalStoryWords = spreadActiveStories.reduce((sum, s) => sum + s.wordCount, 0);
 
     spreadFeaturesPush: spreadsFeatures.push({
       spreadId: spread.spreadId,
@@ -53,6 +80,13 @@ export function extractPublicationLayoutFeatures(
       occupancy,
       titleZone,
       threads,
+      storySignals: {
+        hasTables,
+        hasFootnotes,
+        hasQuestionAnswerPattern,
+        activeStoryCount: spreadActiveStories.length,
+        totalStoryWords,
+      },
     });
   }
 
@@ -65,16 +99,40 @@ export function extractPublicationLayoutFeatures(
   const avgWidthMm = average(allPages.map((p) => p.widthMm));
   const avgHeightMm = average(allPages.map((p) => p.heightMm));
 
-  // Most frequent column count
-  const colCounts = spreadsFeatures.map((s) => s.grid.columnCount);
-  const colCountMode =
-    colCounts.length > 0 && colCounts.every((value) => value !== null)
-      ? colCounts.filter((v): v is number => v !== null).sort(
-          (a, b) =>
-            colCounts.filter((v) => v === a).length - colCounts.filter((v) => v === b).length ||
-            a - b
-        ).pop() ?? null
-      : null;
+  // Story-weighted mode across spreads that actually observe a given token
+  const spreadWeight = (s: ExtractedSpreadFeatures) =>
+    Math.max(1, s.storySignals?.totalStoryWords ?? s.threads.reduce((sum, t) => sum + t.estimatedWordCapacity, 0));
+
+  const weightedModeString = (read: (s: ExtractedSpreadFeatures) => string | null): string | null => {
+    const tally = new Map<string, { weight: number; count: number }>();
+    for (const s of spreadsFeatures) {
+      const value = read(s);
+      if (value === null || value.trim() === '') continue;
+      const prev = tally.get(value) ?? { weight: 0, count: 0 };
+      tally.set(value, { weight: prev.weight + spreadWeight(s), count: prev.count + 1 });
+    }
+    if (tally.size === 0) return null;
+    return [...tally.entries()].sort(
+      (a, b) => b[1].weight - a[1].weight || b[1].count - a[1].count || a[0].localeCompare(b[0], 'tr-TR')
+    )[0]![0];
+  };
+
+  const weightedModeNumber = (read: (s: ExtractedSpreadFeatures) => number | null): number | null => {
+    const tally = new Map<number, { weight: number; count: number }>();
+    for (const s of spreadsFeatures) {
+      const value = read(s);
+      if (value === null || !Number.isFinite(value)) continue;
+      const prev = tally.get(value) ?? { weight: 0, count: 0 };
+      tally.set(value, { weight: prev.weight + spreadWeight(s), count: prev.count + 1 });
+    }
+    if (tally.size === 0) return null;
+    return [...tally.entries()].sort(
+      (a, b) => b[1].weight - a[1].weight || b[1].count - a[1].count || a[0] - b[0]
+    )[0]![0];
+  };
+
+  // Most frequent / story-weighted column count across text-bearing spreads
+  const colCountMode = weightedModeNumber((s) => s.grid.columnCount);
 
   // Average margins
   const topMargins = allPages.map((p) => p.marginsMm?.top ?? null);
@@ -84,24 +142,6 @@ export function extractPublicationLayoutFeatures(
 
   const avgMargin = (arr: Array<number | null>) => average(arr);
   const avgTop = avgMargin(topMargins), avgBottom = avgMargin(bottomMargins), avgInside = avgMargin(insideMargins), avgOutside = avgMargin(outsideMargins);
-
-  const primaryTypography =
-    spreadsFeatures.length > 0
-      ? spreadsFeatures[0].typography
-      : {
-          primaryBodyFontFamily: null,
-          primaryBodyPointSizePt: null,
-          primaryBodyLeadingPt: null,
-          primaryHeadingFontFamily: null,
-          primaryHeadingPointSizePt: null,
-          headlineToBodyRatio: null,
-          bodyLeadingRatio: null,
-          detectedRoles: [],
-          appliedParagraphStyles: [],
-          appliedCharacterStyles: [],
-        };
-  const consistentString = (values: Array<string | null>) => values.length > 0 && values.every((value) => value !== null && value === values[0]) ? values[0] : null;
-  const consistentNumber = (values: Array<number | null>) => values.length > 0 && values.every((value) => value !== null && value === values[0]) ? values[0] : null;
 
   return {
     issueId: report.fileId,
@@ -121,10 +161,10 @@ export function extractPublicationLayoutFeatures(
       } : null,
     },
     aggregateBaselineTypography: {
-      primaryBodyFontFamily: consistentString(spreadsFeatures.map((s) => s.typography.primaryBodyFontFamily)),
-      primaryBodySizePt: consistentNumber(spreadsFeatures.map((s) => s.typography.primaryBodyPointSizePt)),
-      primaryLeadingPt: consistentNumber(spreadsFeatures.map((s) => s.typography.primaryBodyLeadingPt)),
-      primaryHeadlineFontFamily: consistentString(spreadsFeatures.map((s) => s.typography.primaryHeadingFontFamily)),
+      primaryBodyFontFamily: weightedModeString((s) => s.typography.primaryBodyFontFamily),
+      primaryBodySizePt: weightedModeNumber((s) => s.typography.primaryBodyPointSizePt),
+      primaryLeadingPt: weightedModeNumber((s) => s.typography.primaryBodyLeadingPt),
+      primaryHeadlineFontFamily: weightedModeString((s) => s.typography.primaryHeadingFontFamily),
     },
   };
 }

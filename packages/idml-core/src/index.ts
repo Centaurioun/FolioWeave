@@ -803,6 +803,34 @@ export async function inspectIdmlBuffer(
         return { rawBounds: localBounds, worldBounds: null, polygon: null };
       }
     });
+    const parseNonNegativePt = (raw: unknown): number | null => {
+      if (raw === undefined || raw === null) return null;
+      const trimmed = String(raw).trim();
+      if (trimmed === '') return null;
+      const num = Number(trimmed);
+      return Number.isFinite(num) && num >= 0 ? num : null;
+    };
+
+    const parsePageMarginsPt = (pageNode: any) => {
+      const mpRaw = pageNode?.MarginPreference;
+      const mp = Array.isArray(mpRaw) ? mpRaw[0] : mpRaw;
+      if (!mp || typeof mp !== 'object') return null;
+      const top = parseNonNegativePt(mp['@_Top']);
+      const bottom = parseNonNegativePt(mp['@_Bottom']);
+      if (top === null || bottom === null) return null;
+      const inside = parseNonNegativePt(mp['@_Inside']);
+      const outside = parseNonNegativePt(mp['@_Outside']);
+      if (inside !== null && outside !== null) {
+        return { top, bottom, inside, outside };
+      }
+      const left = parseNonNegativePt(mp['@_Left']);
+      const right = parseNonNegativePt(mp['@_Right']);
+      if (left !== null && right !== null) {
+        return { top, bottom, inside: left, outside: right };
+      }
+      return null;
+    };
+
     const pages = pageNodes.map((p: any, idx: number) => ({
       pageId: String(p['@_Self'] || `${spreadId}_page_${idx + 1}`),
       name: String(p['@_Name'] || `${idx + 1}`),
@@ -815,6 +843,7 @@ export async function inspectIdmlBuffer(
       worldBounds: pageGeometries[idx]!.worldBounds,
       coordinateFrame: 'raw-object' as const,
       polygon: pageGeometries[idx]!.polygon,
+      marginsPt: parsePageMarginsPt(p),
     }));
 
     // Collect frames at spread level, inside nested groups, and inside page nodes if any
@@ -860,8 +889,12 @@ export async function inspectIdmlBuffer(
         const nextFrameId =
           rawNext && rawNext !== 'n' && String(rawNext).trim() !== '' ? String(rawNext) : null;
 
-        const colCountRaw = tf.TextFramePreference?.['@_TextColumnCount'];
+        const tfPref = Array.isArray(tf.TextFramePreference)
+          ? tf.TextFramePreference[0]
+          : tf.TextFramePreference;
+        const colCountRaw = tfPref?.['@_TextColumnCount'];
         const columnCount = colCountRaw ? Number(colCountRaw) : undefined;
+        const columnGutterPt = parseNonNegativePt(tfPref?.['@_TextColumnGutter']);
         const resolvedGeometry = resolveNodeBoundsInSpread(tf, item.transformChain.slice(0, -1));
         const bounds = resolvedGeometry?.rawBounds ?? null;
         const worldBounds = resolvedGeometry?.worldBounds ?? null;
@@ -947,6 +980,7 @@ export async function inspectIdmlBuffer(
           },
           columnCount:
             Number.isFinite(columnCount) && (columnCount as number) > 0 ? columnCount : undefined,
+          columnGutterPt,
           layerId,
         });
       } else {

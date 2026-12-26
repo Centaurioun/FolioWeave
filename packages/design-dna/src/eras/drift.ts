@@ -58,6 +58,11 @@ export function calculateStyleDrift(
   }
 
   const marginsChanged = marginDiff > 2.0;
+  if (marginsChanged) {
+    warnings.push(
+      `Kenar boşlukları değişti (Δ=${marginDiff.toFixed(1)}mm): [${geomA.defaultMarginsMm.top}/${geomA.defaultMarginsMm.bottom}/${geomA.defaultMarginsMm.inside}/${geomA.defaultMarginsMm.outside}mm] -> [${geomB.defaultMarginsMm.top}/${geomB.defaultMarginsMm.bottom}/${geomB.defaultMarginsMm.inside}/${geomB.defaultMarginsMm.outside}mm]`
+    );
+  }
 
   // 2. Typographic Drift
   const bodyFontChanged =
@@ -97,7 +102,7 @@ export function calculateStyleDrift(
   );
 
   let classification: 'identical' | 'compatible-evolution' | 'breaking-redesign' = 'compatible-evolution';
-  if (compositeDriftScore < 0.05 && !bodyFontChanged && !pageSizeChanged && !columnCountChanged) {
+  if (compositeDriftScore < 0.05 && !bodyFontChanged && !pageSizeChanged && !columnCountChanged && !marginsChanged) {
     classification = 'identical';
   } else if (compositeDriftScore >= 0.35 || bodyFontChanged || pageSizeChanged) {
     classification = 'breaking-redesign';
