@@ -403,3 +403,185 @@ test('missing frame bounds return null thread capacity, unknown archetype word c
   assert.equal(retrievalEval.reason?.code, 'HARD_CONSTRAINT_VIOLATION');
   assert.equal(retrievalEval.reason?.disqualificationDetail, 'word capacity unknown');
 });
+
+test('Turkish typography styles classify accurately, unmatched styles become unclassified, and eras/rules stay populated', () => {
+  const styles = [
+    { styleId: 'p-baslik', name: 'Başlık', kind: 'paragraph', basedOn: null, fontFamily: 'Display Serif', pointSize: 28, leading: '32pt' },
+    { styleId: 'p-alt', name: 'Alt Başlık', kind: 'paragraph', basedOn: null, fontFamily: 'Display Serif', pointSize: 15, leading: '19pt' },
+    { styleId: 'p-ara', name: 'Ara Başlık', kind: 'paragraph', basedOn: null, fontFamily: 'Sans Bold', pointSize: 13, leading: '16pt' },
+    { styleId: 'p-resim', name: 'Resim Altı', kind: 'paragraph', basedOn: null, fontFamily: 'Sans Regular', pointSize: 8.5, leading: '11pt' },
+    { styleId: 'p-alinti', name: 'Alıntı', kind: 'paragraph', basedOn: null, fontFamily: 'Serif Italic', pointSize: 13, leading: '17pt' },
+    { styleId: 'p-imza', name: 'İmza', kind: 'paragraph', basedOn: null, fontFamily: 'Sans Medium', pointSize: 9, leading: '12pt' },
+    { styleId: 'p-dipnot', name: 'Dipnot', kind: 'paragraph', basedOn: null, fontFamily: 'Body Serif', pointSize: 7.5, leading: '9.5pt' },
+    { styleId: 'p-govde', name: 'Gövde Metni', kind: 'paragraph', basedOn: null, fontFamily: 'Body Serif', pointSize: 10, leading: '14pt' },
+    { styleId: 'p-kutu', name: 'Kutu Notu', kind: 'paragraph', basedOn: null, fontFamily: 'Sans Regular', pointSize: 9.5, leading: '12.5pt' },
+  ];
+  const stories = [{
+    storyId: 'story-tr',
+    filePath: 'Stories/Story_tr.xml',
+    characterCount: 500,
+    wordCount: 90,
+    paragraphCount: 9,
+    sampleExcerpt: '',
+    appliedParagraphStyles: styles.map((s) => s.styleId),
+    appliedCharacterStyles: [],
+    referencedByFrameIds: ['frame-tr'],
+    referencedOnSpreadIds: ['spread-1'],
+    isActive: true,
+    storyContext: 'document-active',
+    unsupportedConstructs: [],
+  }];
+  const frames = [{
+    frameId: 'frame-tr',
+    spreadId: 'spread-1',
+    spreadType: 'document-spread',
+    isVisible: true,
+    parentStoryId: 'story-tr',
+    parentStoryResolved: true,
+    previousFrameId: null,
+    nextFrameId: null,
+    bounds: { top: 0, left: 0, bottom: 100, right: 100 },
+  }];
+
+  const result = extractTypographyHierarchy(stories as never, styles as never, frames as never);
+  const roleByStyle = new Map(result.detectedRoles.map((r) => [r.styleName, r.role]));
+
+  assert.equal(roleByStyle.get('Başlık'), 'headline');
+  assert.equal(roleByStyle.get('Alt Başlık'), 'subtitle');
+  assert.equal(roleByStyle.get('Ara Başlık'), 'heading');
+  assert.equal(roleByStyle.get('Resim Altı'), 'caption');
+  assert.equal(roleByStyle.get('Alıntı'), 'pullquote');
+  assert.equal(roleByStyle.get('İmza'), 'byline');
+  assert.equal(roleByStyle.get('Dipnot'), 'footnote');
+  assert.equal(roleByStyle.get('Gövde Metni'), 'body');
+  assert.equal(roleByStyle.get('Kutu Notu'), 'unclassified');
+
+  assert.equal(result.primaryBodyFontFamily, 'Body Serif');
+  assert.equal(result.primaryBodyPointSizePt, 10);
+  assert.equal(result.primaryBodyLeadingPt, 14);
+  assert.equal(result.primaryHeadingFontFamily, 'Display Serif');
+  assert.equal(result.primaryHeadingPointSizePt, 28);
+
+  const pub: ExtractedPublicationFeatures = {
+    issueId: 'issue-tr-1',
+    fileName: 'sayi-1.idml',
+    sha256: 'c'.repeat(64),
+    documentFingerprint: 'fp-tr-1',
+    spreads: [{
+      spreadId: 'spread-1',
+      spreadIndex: 0,
+      spreadType: 'document-spread',
+      pageCount: 1,
+      pages: [{ pageId: 'page-1', pageName: '1', pageIndex: 0, widthPt: 595, heightPt: 842, widthMm: 210, heightMm: 297, aspectRatio: 0.71, parity: 'recto', pageBounds: { top: 0, left: 0, bottom: 842, right: 595 }, marginsPt: { top: 36, bottom: 36, inside: 42, outside: 36 }, marginsMm: { top: 12.7, bottom: 12.7, inside: 14.8, outside: 12.7 }, liveAreaBounds: { top: 36, left: 42, bottom: 806, right: 559 }, liveAreaPt2: 398090, totalAreaPt2: 500990 }],
+      grid: { columnCount: 2, columnWidthPt: 250, gutterWidthPt: 17, baselineGridPt: 14, baselineGridConformance: 1, isAsymmetric: false },
+      whitespace: { totalWhitespaceRatio: 0.3, internalLiveAreaWhitespaceRatio: 0.2, marginWhitespaceRatio: 0.2, contentAreaPt2: 350000 },
+      typography: result,
+      occupancy: { imageCount: 0, totalImageAreaPt2: 0, imageOccupancyRatio: 0, hasHeroImage: false, frames: [] },
+      titleZone: { hasTitle: false, availability: 'no-candidate', titleFrameId: null, pageId: null, verticalZone: null, horizontalZone: null, normalizedCentroid: null, normalizedBounds: null },
+      threads: [],
+    }],
+    aggregateBaselineGeometry: {
+      trimWidthMm: 210,
+      trimHeightMm: 297,
+      defaultColumns: 2,
+      defaultMarginsMm: { top: 12.7, bottom: 12.7, inside: 14.8, outside: 12.7 },
+    },
+    aggregateBaselineTypography: {
+      primaryBodyFontFamily: result.primaryBodyFontFamily,
+      primaryBodySizePt: result.primaryBodyPointSizePt,
+      primaryLeadingPt: result.primaryBodyLeadingPt,
+      primaryHeadlineFontFamily: result.primaryHeadingFontFamily,
+    },
+  };
+
+  const eras = partitionDesignEras([pub], 'Türkçe Dergi', { 'issue-tr-1': 1 });
+  assert.ok(eras.length > 0, 'partitionDesignEras must emit an era when primary body typography tokens are populated');
+  const rules = synthesizeDesignRules([pub], { eraId: eras[0].eraId, contributingIssueHashes: [pub.sha256] });
+  assert.ok(rules.some((rule) => rule.predicate.metricName === 'primaryBodyPointSizePt'), 'synthesizeDesignRules must emit body typography rule');
+});
+
+test('extractTitlePlacementZones recognizes Turkish title object styles and deriveArchetypeFromSpread emits a headline slot', () => {
+  const pages = extractPageGeometries({
+    ...baseSpread,
+    pages: [{ pageId: 'page-tr', name: '1', appliedMaster: null, geometricBounds: { top: 0, left: 0, bottom: 200, right: 150 } }],
+  } as never, [], []);
+
+  for (const objectStyle of ['Başlık', 'Ana Başlık', 'ANA BAŞLIK', 'ANA BAS\u0327LIK', 'ANA BAŞLİK', 'Ana bas\u0327l\u0131k']) {
+    const titleFrame = {
+      frameId: `title-${objectStyle}`,
+      spreadId: 'spread-1',
+      spreadType: 'document-spread',
+      isVisible: true,
+      pageId: 'page-tr',
+      parentStoryId: null,
+      parentStoryResolved: false,
+      previousFrameId: null,
+      nextFrameId: null,
+      objectStyle,
+      bounds: { top: 10, left: 15, bottom: 40, right: 135 },
+    };
+
+    const titleZone = extractTitlePlacementZones([titleFrame] as never, pages);
+    assert.equal(titleZone.availability, 'observed', `Expected observed titleZone for objectStyle "${objectStyle}"`);
+    assert.equal(titleZone.hasTitle, true);
+    assert.equal(titleZone.titleFrameId, titleFrame.frameId);
+
+    const spread = {
+      spreadId: 'spread-1',
+      spreadIndex: 0,
+      spreadType: 'document-spread',
+      pageCount: 1,
+      pages,
+      grid: { columnCount: 2, columnWidthPt: 60, gutterWidthPt: 10, baselineGridPt: null, baselineGridConformance: null, isAsymmetric: null },
+      whitespace: { totalWhitespaceRatio: null, internalLiveAreaWhitespaceRatio: null, marginWhitespaceRatio: null, contentAreaPt2: null },
+      typography: { primaryBodyFontFamily: null, primaryBodyPointSizePt: null, primaryBodyLeadingPt: null, primaryHeadingFontFamily: null, primaryHeadingPointSizePt: null, headlineToBodyRatio: null, bodyLeadingRatio: null, detectedRoles: [], appliedParagraphStyles: [], appliedCharacterStyles: [] },
+      occupancy: { imageCount: 0, totalImageAreaPt2: null, imageOccupancyRatio: null, hasHeroImage: false, frames: [] },
+      titleZone,
+      threads: [],
+    };
+    const archetype = deriveArchetypeFromSpread(spread as never, 'issue-tr', 'issue-tr.idml', 'd'.repeat(64), 'era-1', 0);
+    assert.ok(archetype, 'Expected archetype derivation to succeed');
+    assert.ok(archetype.slots.some((slot) => slot.role === 'headline'), `Expected headline slot for objectStyle "${objectStyle}"`);
+  }
+});
+
+test('extractTypographyHierarchy classifies ANA BAŞLIK variants (precomposed/decomposed ş and dotted/dotless I) as headline', () => {
+  const styles = [
+    { styleId: 'p-ana-upper', name: 'ANA BAŞLIK', kind: 'paragraph', basedOn: null, fontFamily: 'Display Serif', pointSize: 11, leading: '14pt' },
+    { styleId: 'p-ana-decomposed', name: 'ANA BAS\u0327LIK', kind: 'paragraph', basedOn: null, fontFamily: 'Display Serif', pointSize: 11, leading: '14pt' },
+    { styleId: 'p-ana-dotted', name: 'ANA BAŞLİK', kind: 'paragraph', basedOn: null, fontFamily: 'Display Serif', pointSize: 11, leading: '14pt' },
+    { styleId: 'p-ana-dotless', name: 'Ana bas\u0327l\u0131k', kind: 'paragraph', basedOn: null, fontFamily: 'Display Serif', pointSize: 11, leading: '14pt' },
+  ];
+  const stories = [{
+    storyId: 'story-ana',
+    filePath: 'Stories/Story_ana.xml',
+    characterCount: 120,
+    wordCount: 20,
+    paragraphCount: 4,
+    sampleExcerpt: '',
+    appliedParagraphStyles: styles.map((s) => s.styleId),
+    appliedCharacterStyles: [],
+    referencedByFrameIds: ['frame-ana'],
+    referencedOnSpreadIds: ['spread-1'],
+    isActive: true,
+    storyContext: 'document-active',
+    unsupportedConstructs: [],
+  }];
+  const frames = [{
+    frameId: 'frame-ana',
+    spreadId: 'spread-1',
+    spreadType: 'document-spread',
+    isVisible: true,
+    parentStoryId: 'story-ana',
+    parentStoryResolved: true,
+    previousFrameId: null,
+    nextFrameId: null,
+    bounds: { top: 0, left: 0, bottom: 100, right: 100 },
+  }];
+
+  const result = extractTypographyHierarchy(stories as never, styles as never, frames as never);
+  const roleByStyle = new Map(result.detectedRoles.map((r) => [r.styleName, r.role]));
+  for (const style of styles) {
+    assert.equal(roleByStyle.get(style.name), 'headline', `Expected headline role for IDML paragraph style "${style.name}"`);
+  }
+});
