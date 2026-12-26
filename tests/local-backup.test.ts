@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { acquireLocalDataLease, createLocalBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
+import { verifyProjectStore } from '../src/server/backup-verifier.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 
 async function tempRoot(prefix: string) {
@@ -183,4 +184,132 @@ test('restore rejects a backup with no completion manifest and manifest path tra
   manifest.files[0]!.path = '../../outside.txt';
   await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
   await assert.rejects(restoreLocalBackup(traversed, path.join(root, 'traversal-restore')), /unsafe path/i);
+});
+
+test('verifyProjectStore enforces strict parity with ProjectRepository for corruption, hash mismatch, foreign references, and orphan blobs', async (t) => {
+  const root = await tempRoot('folioweave-verifier-parity-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  const projectA = repository.createProject({ name: 'Project A', publicationTitle: 'Journal A' });
+  const projectB = repository.createProject({ name: 'Project B', publicationTitle: 'Journal B' });
+  const docxA = await buildSyntheticDocxBuffer('simple-article');
+  const docxB = await buildSyntheticDocxBuffer('complex-article');
+  const fileA = await repository.ingestBuffer(projectA.projectId, 'a.docx', docxA, false);
+  const fileB = await repository.ingestBuffer(projectB.projectId, 'b.docx', docxB, false);
+  const planA = repository.getWorkspaceSnapshot(projectA.projectId)!.issuePlans[0]!;
+  repository.saveIssuePlan({
+    ...planA,
+    version: planA.version + 1,
+    articles: [{
+      articleId: fileA.article!.articleId,
+      position: 1,
+      sectionId: 'section-parity',
+      sectionLabel: 'Parity Section',
+      archetypeCandidates: ['unassigned'],
+      estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' as const },
+      bindingStatus: 'unassigned' as const,
+      locked: false,
+      reviewRequired: true,
+    }],
+    sectionConstraints: [{ sectionId: 'section-parity', sectionLabel: 'Parity Section', locked: false, orderIndex: 0 }],
+  });
+
+  // Valid store passes standalone streaming verification.
+  const verified = await verifyProjectStore(sourceRoot);
+  assert.ok(verified.projectIds.has(projectA.projectId));
+  assert.ok(verified.projectIds.has(projectB.projectId));
+
+  const cloneStore = async (name: string): Promise<string> => {
+    const dest = path.join(root, name);
+    await cp(sourceRoot, dest, { recursive: true });
+    await chmod(dest, 0o700);
+    await chmod(path.join(dest, 'source-bytes'), 0o700);
+    await chmod(path.join(dest, 'workspace-v1.json'), 0o600);
+    for (const entry of await readdir(path.join(dest, 'source-bytes'))) {
+      await chmod(path.join(dest, 'source-bytes', entry), 0o600);
+    }
+    return dest;
+  };
+
+  // 1. Corrupted manifest (invalid schemaVersion)
+  const corruptManifestDir = await cloneStore('corrupt-manifest');
+  const manifestRaw = JSON.parse(await readFile(path.join(corruptManifestDir, 'workspace-v1.json'), 'utf8')) as Record<string, unknown>;
+  await writeFile(path.join(corruptManifestDir, 'workspace-v1.json'), JSON.stringify({ ...manifestRaw, schemaVersion: 2 }), { mode: 0o600 });
+  await assert.rejects(new ProjectRepository(corruptManifestDir).ensureInitialized(), /Invalid project workspace manifest/i);
+  await assert.rejects(verifyProjectStore(corruptManifestDir), /Invalid project workspace manifest/i);
+
+  // 2. Mismatched source blob SHA-256 hash (same byte length)
+  const hashMismatchDir = await cloneStore('hash-mismatch');
+  const blobPath = path.join(hashMismatchDir, 'source-bytes', `${fileA.file.fileId}.blob`);
+  await writeFile(blobPath, Buffer.alloc(fileA.file.sizeBytes, 0x41), { mode: 0o600 });
+  await assert.rejects(new ProjectRepository(hashMismatchDir).ensureInitialized(), /integrity check failed/i);
+  await assert.rejects(verifyProjectStore(hashMismatchDir), /integrity check failed/i);
+
+  // 3. Foreign project reference on uploaded file
+  const foreignFileDir = await cloneStore('foreign-file');
+  const foreignFileManifest = JSON.parse(await readFile(path.join(foreignFileDir, 'workspace-v1.json'), 'utf8')) as {
+    files: Array<{ fileId: string; projectId: string }>;
+  };
+  const targetFile = foreignFileManifest.files.find((f) => f.fileId === fileA.file.fileId)!;
+  targetFile.projectId = 'project-does-not-exist';
+  await writeFile(path.join(foreignFileDir, 'workspace-v1.json'), JSON.stringify(foreignFileManifest), { mode: 0o600 });
+  await assert.rejects(new ProjectRepository(foreignFileDir).ensureInitialized(), /project reference is invalid/i);
+  await assert.rejects(verifyProjectStore(foreignFileDir), /project reference is invalid/i);
+
+  // 4. Foreign article reference in issue plan
+  const foreignArticleDir = await cloneStore('foreign-article');
+  const foreignArticleManifest = JSON.parse(await readFile(path.join(foreignArticleDir, 'workspace-v1.json'), 'utf8')) as {
+    issuePlans: Array<[string, { planId: string; articles: Array<{ articleId: string; targetIssueFileId?: string }> }]>;
+  };
+  const targetPlan = foreignArticleManifest.issuePlans.find(([id]) => id === planA.planId)![1];
+  targetPlan.articles[0]!.articleId = fileB.article!.articleId;
+  await writeFile(path.join(foreignArticleDir, 'workspace-v1.json'), JSON.stringify(foreignArticleManifest), { mode: 0o600 });
+  await assert.rejects(new ProjectRepository(foreignArticleDir).ensureInitialized(), /foreign or missing article/i);
+  await assert.rejects(verifyProjectStore(foreignArticleDir), /foreign or missing article/i);
+
+  // 5. Foreign targetIssueFileId in issue plan
+  const foreignTargetDir = await cloneStore('foreign-target');
+  const foreignTargetManifest = JSON.parse(await readFile(path.join(foreignTargetDir, 'workspace-v1.json'), 'utf8')) as {
+    issuePlans: Array<[string, { planId: string; articles: Array<{ articleId: string; targetIssueFileId?: string }> }]>;
+  };
+  const targetPlan2 = foreignTargetManifest.issuePlans.find(([id]) => id === planA.planId)![1];
+  targetPlan2.articles[0]!.targetIssueFileId = fileB.file.fileId;
+  await writeFile(path.join(foreignTargetDir, 'workspace-v1.json'), JSON.stringify(foreignTargetManifest), { mode: 0o600 });
+  await assert.rejects(new ProjectRepository(foreignTargetDir).ensureInitialized(), /foreign layout target/i);
+  await assert.rejects(verifyProjectStore(foreignTargetDir), /foreign layout target/i);
+
+  // 6. Orphan source blob in source-bytes/
+  const orphanBlobDir = await cloneStore('orphan-blob');
+  await writeFile(path.join(orphanBlobDir, 'source-bytes', 'file-deadbeef.blob'), Buffer.from('orphan'), { mode: 0o600 });
+  await assert.rejects(verifyProjectStore(orphanBlobDir), /untracked source bytes/i);
+});
+
+test('createLocalBackup hashes unchanged source blobs once during streaming transfer', async (t) => {
+  const root = await tempRoot('folioweave-backup-single-hash-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const backupPath = path.join(root, 'backup');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Single Hash', publicationTitle: 'Journal' });
+  const input = await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+
+  const hashEvents: Array<{ path: string; phase: string }> = [];
+  await createLocalBackup(sourceRoot, backupPath, {
+    onFileHashed: (event) => hashEvents.push(event),
+  });
+
+  const blobEvents = hashEvents.filter((e) => e.path.endsWith('.blob'));
+  assert.ok(blobEvents.length >= 1);
+  assert.equal(blobEvents.some((e) => e.phase !== 'transfer'), false, 'unchanged blobs must only be hashed in transfer phase');
+  const counts = new Map<string, number>();
+  for (const event of blobEvents) {
+    counts.set(event.path, (counts.get(event.path) ?? 0) + 1);
+  }
+  assert.equal(counts.get(`source-bytes/${input.file.fileId}.blob`), 1);
+  for (const [blobPath, count] of counts) {
+    assert.equal(count, 1, `expected ${blobPath} to be hashed once, got ${count}`);
+  }
 });
