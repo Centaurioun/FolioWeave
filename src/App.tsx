@@ -619,6 +619,7 @@ export default function App() {
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><QualityControlView
               idmlReports={snapshot.idmlReports}
               articles={snapshot.articles}
+              articleTypographyAudits={snapshot.articleTypographyAudits}
               plan={activeIssuePlan}
               onOpenFinding={openDesignerSelection}
             /></Suspense>

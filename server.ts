@@ -40,6 +40,17 @@ import {
   validateIssuePlanProposal,
 } from './packages/issue-planner/src/index.ts';
 import {
+  computeLayoutConstraintHash,
+  LayoutConstraintContractSchema,
+  verifyLayoutConstraintContractIntegrity,
+  type LayoutConstraintContract,
+  type WritingDirection,
+} from './packages/issue-planner/src/server-guards.ts';
+import {
+  guardPaginationPlanProposal,
+  type SourceProseSnapshot,
+} from './packages/story-flow/src/index.ts';
+import {
   AdobeInDesignUxpRendererAdapter,
   DryRunStructuralRendererAdapter,
 } from './packages/renderer-contracts/src/index.ts';
@@ -112,16 +123,26 @@ const upload = multer({
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
 const indesignAdapter = new AdobeInDesignUxpRendererAdapter();
 
+const SourceProseSnapshotSchema = z.object({
+  articleId: z.string().min(1),
+  blockIds: z.array(z.string().min(1)),
+  wordCount: z.number().int().min(0),
+}).strict();
+
 const IssuePlanCreateRequestSchema = z.object({
   projectId: z.string().min(1),
   planId: z.string().optional(),
   publicationId: z.string().optional(),
   issueTitle: z.string().optional(),
   issueNumber: z.string().optional(),
+  expectedVersion: z.number().int().positive().optional(),
   targetPageBudget: z.number().int().positive().optional(),
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.optional(),
+  nativeLayoutVerified: z.boolean().optional(),
+  proposedProse: z.array(SourceProseSnapshotSchema).optional(),
+  expectedLayoutConstraintSha256: z.string().min(1).optional(),
   isSampleData: z.boolean().optional(),
 }).strict();
 
@@ -134,7 +155,95 @@ const IssuePlanPatchRequestSchema = z.object({
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
+  nativeLayoutVerified: z.boolean().optional(),
+  proposedProse: z.array(SourceProseSnapshotSchema).optional(),
+  expectedLayoutConstraintSha256: z.string().min(1).optional(),
 }).strict();
+
+function deriveSourceProseSnapshotsForPlan(
+  plan: VersionedIssuePlan,
+  repository: ProjectRepository
+): SourceProseSnapshot[] {
+  const seen = new Set<string>();
+  const snapshots: SourceProseSnapshot[] = [];
+  for (const item of plan.articles) {
+    if (seen.has(item.articleId)) continue;
+    const article = repository.getArticle(item.articleId);
+    const sourceFile = article ? repository.getFile(article.sourceFileId) : undefined;
+    if (!article || sourceFile?.projectId !== plan.projectId) continue;
+    seen.add(item.articleId);
+    snapshots.push({
+      articleId: article.articleId,
+      blockIds: article.segments.map((segment) => segment.sourceBlockId),
+      wordCount: article.lossAccounting.totalWordsExtracted,
+    });
+  }
+  return snapshots;
+}
+
+function buildValidatedLayoutConstraintContract(
+  plan: VersionedIssuePlan,
+  repository: ProjectRepository
+): { layoutConstraintContract: LayoutConstraintContract; canonicalSha256: string } {
+  const sourceDocumentFingerprints: Record<string, string> = {};
+  let hasLtr = false;
+  let hasRtl = false;
+  let hasMixed = false;
+
+  for (const item of plan.articles) {
+    const article = repository.getArticle(item.articleId);
+    const sourceFile = article ? repository.getFile(article.sourceFileId) : undefined;
+    if (article && sourceFile?.projectId === plan.projectId) {
+      sourceDocumentFingerprints[`article:${article.articleId}`] = article.sourceSha256;
+      const audit = repository.getArticleTypographyAudit(article);
+      const detected = audit?.scriptDirectionality.detectedDirection;
+      if (detected === 'mixed') hasMixed = true;
+      else if (detected === 'rtl') hasRtl = true;
+      else if (detected === 'ltr') hasLtr = true;
+    }
+    if (item.targetIssueFileId) {
+      const targetFile = repository.getFile(item.targetIssueFileId);
+      if (targetFile && targetFile.projectId === plan.projectId) {
+        sourceDocumentFingerprints[`file:${targetFile.fileId}`] = targetFile.sha256;
+      }
+    }
+  }
+
+  const writingDirection: WritingDirection = hasMixed || (hasLtr && hasRtl)
+    ? 'mixed'
+    : hasRtl
+      ? 'rtl'
+      : 'ltr';
+
+  const lockedArticles = plan.articles
+    .filter((item) => item.locked)
+    .map((item) => ({
+      articleId: item.articleId,
+      lockedPosition: item.position,
+      ...(item.sectionLabel ? { lockedSectionLabel: item.sectionLabel } : {}),
+      ...(item.archetypeCandidates[0] ? { lockedArchetypeId: item.archetypeCandidates[0] } : {}),
+      ...(item.targetIssueFileId !== undefined ? { targetIssueFileId: item.targetIssueFileId } : {}),
+      ...(item.targetStoryId !== undefined ? { targetStoryId: item.targetStoryId } : {}),
+    }));
+
+  const layoutConstraintContract = LayoutConstraintContractSchema.parse({
+    schemaVersion: SCHEMA_VERSION,
+    planId: plan.planId,
+    projectId: plan.projectId,
+    expectedPlanVersion: plan.version,
+    targetPageBudget: plan.targetPageBudget,
+    writingDirection,
+    typographyLocale: 'tr-TR',
+    evidenceClassification: 'heuristic-unmeasured',
+    nativeLayoutVerified: false,
+    sourceDocumentFingerprints,
+    sectionConstraints: plan.sectionConstraints ?? [],
+    lockedArticles,
+    notes: [],
+  });
+  const canonicalSha256 = computeLayoutConstraintHash(layoutConstraintContract);
+  return { layoutConstraintContract, canonicalSha256 };
+}
 
 function acceptsGzip(acceptEncoding: string | undefined): boolean {
   if (!acceptEncoding) return false;
@@ -1132,10 +1241,32 @@ export async function createAppServer(options: AppServerOptions = {}) {
       };
 
       const { warnings } = validateIssuePlanProposal(newPlan, context);
+      const sourceProse = deriveSourceProseSnapshotsForPlan(newPlan, repository);
+      const paginationGuard = guardPaginationPlanProposal({
+        plan: payload.nativeLayoutVerified === true
+          ? ({ ...newPlan, nativeLayoutVerified: true } as unknown as VersionedIssuePlan)
+          : newPlan,
+        expectedVersion: payload.expectedVersion ?? 1,
+        sourceProse,
+        proposedProse: payload.proposedProse ?? sourceProse,
+      });
+      const { layoutConstraintContract, canonicalSha256 } = buildValidatedLayoutConstraintContract(newPlan, repository);
+      if (payload.expectedLayoutConstraintSha256 !== undefined) {
+        verifyLayoutConstraintContractIntegrity(layoutConstraintContract, payload.expectedLayoutConstraintSha256);
+      }
+      const mergedWarnings = [...new Set([...warnings, ...paginationGuard.warnings])];
       repository.saveIssuePlan(newPlan);
-      return res.status(201).json({ plan: newPlan, warnings });
+      return res.status(201).json({
+        plan: newPlan,
+        warnings: mergedWarnings,
+        paginationGuard,
+        layoutConstraintContract,
+        canonicalSha256,
+      });
     } catch (err) {
-      return res.status(422).json({ error: (err as Error).message });
+      const msg = (err as Error).message;
+      const status = msg.includes('SURUM_CAKISMASI') ? 409 : 422;
+      return res.status(status).json({ error: msg });
     }
   });
 
@@ -1181,8 +1312,29 @@ export async function createAppServer(options: AppServerOptions = {}) {
         context
       );
 
+      const sourceProse = deriveSourceProseSnapshotsForPlan(plan, repository);
+      const paginationGuard = guardPaginationPlanProposal({
+        plan: payload.nativeLayoutVerified === true
+          ? ({ ...plan, nativeLayoutVerified: true } as unknown as VersionedIssuePlan)
+          : plan,
+        expectedVersion: payload.expectedVersion + 1,
+        sourceProse,
+        proposedProse: payload.proposedProse ?? sourceProse,
+      });
+      const { layoutConstraintContract, canonicalSha256 } = buildValidatedLayoutConstraintContract(plan, repository);
+      if (payload.expectedLayoutConstraintSha256 !== undefined) {
+        verifyLayoutConstraintContractIntegrity(layoutConstraintContract, payload.expectedLayoutConstraintSha256);
+      }
+      const mergedWarnings = [...new Set([...warnings, ...paginationGuard.warnings])];
+
       repository.saveIssuePlan(plan);
-      return res.json({ plan, warnings });
+      return res.json({
+        plan,
+        warnings: mergedWarnings,
+        paginationGuard,
+        layoutConstraintContract,
+        canonicalSha256,
+      });
     } catch (err) {
       const msg = (err as Error).message;
       const status = msg.includes('SURUM_CAKISMASI') ? 409 : 422;
@@ -1196,15 +1348,29 @@ export async function createAppServer(options: AppServerOptions = {}) {
     if (!plan) {
       return res.status(404).json({ error: 'Dışa aktarılacak sayı planı bulunamadı.' });
     }
+    const { layoutConstraintContract, canonicalSha256 } = buildValidatedLayoutConstraintContract(plan, repository);
+    const expectedConstraintSha = typeof req.query.expectedLayoutConstraintSha256 === 'string'
+      ? req.query.expectedLayoutConstraintSha256.trim()
+      : '';
+    if (expectedConstraintSha) {
+      try {
+        verifyLayoutConstraintContractIntegrity(layoutConstraintContract, expectedConstraintSha);
+      } catch (err) {
+        return res.status(422).json({ error: (err as Error).message, nativeLayoutVerified: false });
+      }
+    }
     const exportPayload = {
       exportMetadata: {
         exportedAt: new Date().toISOString(),
         validationStatus: 'schema-and-target-validated',
         nativeLayoutVerified: false,
+        layoutConstraintSha256: canonicalSha256,
         warning:
           'Sayfa tahminleri sezgiseldir (heuristic-unmeasured). Gerçek dizgi provası için yerel Adobe InDesign adaptörü (Faz D) gereklidir.',
       },
       issuePlan: plan,
+      layoutConstraintContract,
+      canonicalSha256,
     };
     const jsonBytes = Buffer.from(JSON.stringify(exportPayload, null, 2), 'utf8');
     const exportHash = crypto.createHash('sha256').update(jsonBytes).digest('hex').slice(0, 10);

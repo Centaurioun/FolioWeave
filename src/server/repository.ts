@@ -26,6 +26,12 @@ import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../../packages/docx-core/src/index.ts';
 import { deriveArchetypesFromIdml, estimateHeuristicPageRange } from '../../packages/issue-planner/src/index.ts';
 import {
+  auditTurkishTypography,
+  detectUnicodeScriptsAndDirection,
+  type ScriptDirectionalityReport,
+  type TurkishTypographyAuditReport,
+} from '../../packages/issue-planner/src/server-guards.ts';
+import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
@@ -33,11 +39,23 @@ import {
   getSampleDesignProfile,
 } from '../../packages/fixtures/src/index.ts';
 
+export interface ArticleTypographyDirectionAudit {
+  articleId: string;
+  sourceFileId: string;
+  sourceSha256: string;
+  turkishTypography: TurkishTypographyAuditReport;
+  scriptDirectionality: ScriptDirectionalityReport;
+  proseUnchanged: true;
+  nativeHyphenationVerified: false;
+  nativeLayoutVerified: false;
+}
+
 export interface ProjectWorkspaceSnapshot {
   project: ProjectRecord;
   files: UploadedFileRecord[];
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
+  articleTypographyAudits?: Record<string, ArticleTypographyDirectionAudit>;
   issuePlans: VersionedIssuePlan[];
   issueCompositions: IssueCompositionRecord[];
   designProfile: DesignProfile;
@@ -73,6 +91,7 @@ export class ProjectRepository {
   private designProfiles = new Map<string, DesignProfile>();
   private issueCompositions = new Map<string, IssueCompositionRecord>();
   private derivedArchetypeCache = new Map<string, { sha256: string; archetypes: LayoutArchetype[] }>();
+  private articleTypographyAudits = new Map<string, ArticleTypographyDirectionAudit>();
   private committedWorkspace: PersistedWorkspace | null = null;
   private committedFileBuffers = new Map<string, Buffer>();
   private persistenceUncertain = false;
@@ -115,6 +134,7 @@ export class ProjectRepository {
   private async initializeWorkspace(): Promise<void> {
     if (this.initialized) return;
     this.derivedArchetypeCache.clear();
+    this.articleTypographyAudits.clear();
     mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
     const rootStat = lstatSync(this.dataRoot);
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
@@ -453,6 +473,34 @@ export class ProjectRepository {
     return record;
   }
 
+  private computeArticleTypographyAudit(article: StructuredArticle): ArticleTypographyDirectionAudit {
+    const proseText = article.segments.map((segment) => segment.text).join('\n');
+    const turkishTypography = auditTurkishTypography(proseText);
+    const scriptDirectionality = detectUnicodeScriptsAndDirection(proseText);
+    return {
+      articleId: article.articleId,
+      sourceFileId: article.sourceFileId,
+      sourceSha256: article.sourceSha256,
+      turkishTypography,
+      scriptDirectionality,
+      proseUnchanged: true,
+      nativeHyphenationVerified: false,
+      nativeLayoutVerified: false,
+    };
+  }
+
+  getArticleTypographyAudit(articleOrId: StructuredArticle | string): ArticleTypographyDirectionAudit | undefined {
+    const article = typeof articleOrId === 'string' ? this.articles.get(articleOrId) : articleOrId;
+    if (!article) return undefined;
+    const cached = this.articleTypographyAudits.get(article.articleId);
+    if (cached && cached.sourceSha256 === article.sourceSha256) {
+      return cached;
+    }
+    const computed = this.computeArticleTypographyAudit(article);
+    this.articleTypographyAudits.set(article.articleId, computed);
+    return computed;
+  }
+
   getWorkspaceSnapshot(projectId: string): ProjectWorkspaceSnapshot | null {
     const project = this.projects.get(projectId);
     if (!project) return null;
@@ -468,6 +516,13 @@ export class ProjectRepository {
     const articles = Array.from(this.articles.values()).filter((a) =>
       fileIds.has(a.sourceFileId)
     );
+    const articleTypographyAudits: Record<string, ArticleTypographyDirectionAudit> = {};
+    for (const article of articles) {
+      const audit = this.getArticleTypographyAudit(article);
+      if (audit) {
+        articleTypographyAudits[article.articleId] = audit;
+      }
+    }
     const issuePlans = Array.from(this.issuePlans.values()).filter(
       (p) => p.projectId === projectId
     );
@@ -490,6 +545,7 @@ export class ProjectRepository {
       files,
       idmlReports,
       articles,
+      articleTypographyAudits,
       issuePlans,
       issueCompositions,
       designProfile: workspaceDesignProfile,
@@ -506,6 +562,7 @@ export class ProjectRepository {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    typographyAudit?: ArticleTypographyDirectionAudit;
   }> {
     if (!this.initialized && !this.initializing) await this.ensureInitialized();
     if (!this.projects.has(projectId)) {
@@ -638,8 +695,10 @@ export class ProjectRepository {
         };
         this.files.set(fileId, record);
         this.articles.set(articleId, article);
+        const typographyAudit = this.computeArticleTypographyAudit(article);
+        this.articleTypographyAudits.set(articleId, typographyAudit);
         this.persist();
-        return { file: record, article };
+        return { file: record, article, typographyAudit };
       } catch (err) {
         const record: UploadedFileRecord = {
           fileId,
@@ -905,6 +964,7 @@ export class ProjectRepository {
     this.designProfiles = new Map(state.designProfiles);
     this.issueCompositions = new Map(state.issueCompositions ?? []);
     this.derivedArchetypeCache.clear();
+    this.articleTypographyAudits.clear();
   }
 }
 
