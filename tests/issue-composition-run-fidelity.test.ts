@@ -42,12 +42,25 @@ const EMPHASIS_MAPPINGS: IssueCompositionEmphasisStyleMappings = {
   boldItalic: 'CharacterStyle/Kalin_Italik',
 };
 
+const tokensByOrigin = new Map<string, string>();
+const rawFetch = globalThis.fetch;
+function fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const url = typeof input === 'string' ? new URL(input) : input instanceof URL ? input : new URL(input.url);
+  const token = tokensByOrigin.get(url.origin);
+  if (!token) return rawFetch(input, init);
+  const headers = new Headers(init?.headers);
+  if (!headers.has('X-FolioWeave-Local-Token')) headers.set('X-FolioWeave-Local-Token', token);
+  return rawFetch(input, { ...init, headers });
+}
+
 async function listen(app: Express) {
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return { server, baseUrl: `http://127.0.0.1:${address.port}` };
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  tokensByOrigin.set(baseUrl, String(app.locals.localApiToken));
+  return { server, baseUrl };
 }
 
 async function withFullEmphasisCharacterStyles(idmlBuffer: Buffer): Promise<Buffer> {
