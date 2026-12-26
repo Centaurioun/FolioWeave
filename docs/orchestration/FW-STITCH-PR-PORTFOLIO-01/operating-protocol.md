@@ -33,7 +33,7 @@ Use isolated worktrees and dependency directories for qualification. Preserve th
 
 ## Integration executor and historical blocker
 
-`FW-STITCH-BLOCKER-001` records the earlier GitHub connector merge HTTP 403. Under FW-STITCH-R19, the existing authenticated GitHub CLI was qualified as the canonical integration executor by the exact-head #113 merge and successful post-merge CI. Retire the campaign integration hold after that verification; preserve the connector error and its unresolved cause as historical evidence. Continue using exact-head guards, target and expected-tree checks, normal repository permissions, and post-merge verification. Never use alternate accounts, unauthorized credentials, admin bypass, force-push, or weakened protections.
+`FW-STITCH-BLOCKER-001` records the earlier GitHub connector merge HTTP 403. FW-STITCH-R19 historically qualified the authenticated GitHub CLI through the exact-head #113 merge and successful post-merge CI. The current R15 directive says the blocker remains active and no alternate executor has been established. Treat the current state as `AUTHORITY_RECONCILIATION_REQUIRED — INTEGRATIONS PAUSED` until the Co-Owner reconciles the executor conflict. Preserve R19 and the connector error as dated historical evidence. If the hold is lifted, use exact-head guards, target and expected-tree checks, normal repository permissions, and post-merge verification. Never use alternate accounts, unauthorized credentials, admin bypass, force-push, or weakened protections.
 
 ## Governance incident control
 
@@ -142,3 +142,19 @@ R28 withdrew the incorrect #187 MCP classification. Preserve R25–R27 as dated 
 ### Exact #187 integration gate
 
 For #187, test the clean production-only frozen Bun install and the actual `NODE_ENV=production` start path under supported Node 22. Use a fresh synthetic data root and HOME, loopback-only listener, ephemeral test port, and blocked external browser requests. Confirm UI and health response, static asset loading, absence of browser errors, and shutdown/lease release. The test process must not see real projects, native integrations, live MCP clients, provisioning, or approval execution. An independent exact-head source review remains required. Integration is conditional on that gate, exact live head/target, expected tree, hosted CI and post-merge verification.
+
+## Forward operating amendment — FW-STITCH adaptive execution (2026-12-26)
+
+Treat the former three-slot Stitch refinement limit as an adaptive starting point. Launch another refinement only when the problem, changed contracts, independent verification capacity, and returned-revision backlog show the work is independent and can be qualified safely. Reassess after two unsuccessful rounds; permit another bounded round only when a concrete expected benefit and acceptance criteria remain credible. Otherwise narrow, change approach, implement directly, consolidate, defer, or reject with evidence.
+
+Before repository work, compare identity tuples for every candidate: repository, PR, exact head, title, target, changed files, and problem/contract domain. Group by architectural contribution and dependencies; candidates sharing a file are not necessarily equivalent, and candidates with similar titles are not necessarily compatible. Reuse evidence only after source identity and target-impact checks. Maintain one integration executor and record exact target, head, expected tree, CI, independent review where risk requires it, and post-merge verification.
+
+For backup, recovery, persistence, and execution-authority work, prefer synthetic isolated fixtures and read-only source analysis. Never run restore against user data as a qualification shortcut. Keep archive rollback, corpus memory scaling, authority-state semantics, and artifact audit/remediation as separate but intersecting problem families. A passing workflow or Stitch self-report does not close a family-level finding.
+
+Refresh full paginated all-state PR inventory at each consolidated checkpoint. Report snapshot counts and the query time; the original #112–#178 cohort is not a complete current portfolio. Carry high-risk unresolved findings forward while other independent work proceeds. Close a campaign blocker only after the exact supported executor path and its required evidence are observed.
+
+### FW-STITCH-R32 integration authority and merge-method reconciliation
+
+R32 resolves the R15/R19/R20/R27–R30 chronology: `FW-STITCH-BLOCKER-001` is resolved and the authenticated GitHub CLI is the canonical executor. Routine qualified integrations resume under standing authority; no further Owner action is required for the executor. Keep the historical #226 merge-method question separate from executor authority. Repository settings allow squash, branch protection was absent, no rulesets were returned, and no mandatory merge-method clause was found in the searched repository instructions or campaign records. Until the preferred method is clarified, use the previously qualified standard merge-commit command for future integrations. Do not revert, reset, rewrite history, or create a compensating merge for #226 based only on the method question.
+
+For each checkpoint, maintain a compact effective-authority register with the current rule, governing ruling, superseded status, scope, restrictions, and escalation trigger. Historical rulings remain immutable evidence; a later explicit ruling may change their effective status. Do not create a competing authority hierarchy.
