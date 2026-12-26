@@ -210,6 +210,7 @@ async function setupCliQualificationHarness(t: test.TestContext) {
       headers: {
         'Content-Type': 'application/json',
         Origin: baseUrl,
+        'X-FolioWeave-Local-Token': String(app.locals.localApiToken),
         ...(cookie ? { Cookie: cookie } : {}),
       },
       body: JSON.stringify(body),
@@ -391,6 +392,18 @@ test('CLI qualification: positive run via --data-root transitions durable job qu
   const outputScope = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', runId);
   const { job, claimBinding, signingApproval } = await h.admitViaHttp('op-cli-happy', 'idem-cli-happy', outputScope);
 
+  const priorApprovalKey = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
+  const priorApprovalKeyFile = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
+  t.after(() => {
+    if (priorApprovalKey === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
+    else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = priorApprovalKey;
+    if (priorApprovalKeyFile === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
+    else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE = priorApprovalKeyFile;
+  });
+  await writeFile(path.join(h.dataRoot, 'native-approval-hmac.key'), `${APPROVAL_KEY}\n`, { mode: 0o600 });
+  delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
+  delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
+
   const dispatchedSteps: string[] = [];
   const result = await runNativePublishingCli(
     [
@@ -408,12 +421,16 @@ test('CLI qualification: positive run via --data-root transitions durable job qu
       admissionClaimVerifier: verifySyntheticNativeClaim,
       jobLifecycleHooks: h.jobLifecycleHooks,
       semanticContext: h.semanticContext,
-      runner: h.createMappedRunner((step) => dispatchedSteps.push(step)),
+      runner: h.createMappedRunner((step) => {
+        assert.equal(process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY, undefined);
+        dispatchedSteps.push(step);
+      }),
       printStdout: false,
     },
   );
 
   assert.equal(result.receipt.ok, true);
+  assert.equal(process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY, undefined);
   assert.ok(result.receipt.jobDispatchReceipt);
   assert.equal(result.receipt.jobDispatchReceipt.jobId, job.jobId);
   assert.equal(result.receipt.jobDispatchReceipt.previousState, 'queued');

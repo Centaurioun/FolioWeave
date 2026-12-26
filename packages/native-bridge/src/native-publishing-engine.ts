@@ -1238,11 +1238,12 @@ export async function executeCoordinatedNativePublishingPipeline(
 // fall back to the AppleEvent runner.
 export async function executeSyntheticNativePublishingPipeline(
   request: NativePublishingRequest,
+  verifyApproval?: VerifyNativePublishingApproval,
 ): Promise<NativePublishingEngineReceipt> {
   if (!process.env.NODE_TEST_CONTEXT || typeof request.options?.runner !== 'function') {
     throw new Error('ERR_SYNTHETIC_NATIVE_TEST_RUNNER_REQUIRED');
   }
-  return await executeNativePublishingPipelineInternal(request);
+  return await executeNativePublishingPipelineInternal(request, undefined, undefined, undefined, verifyApproval);
 }
 
 async function executeNativePublishingPipelineInternal(
