@@ -1694,6 +1694,10 @@ export {
   type CachedRawZipEntryMeta,
 } from './archive-cache.ts';
 
+// Raw ZIP utilities: only `parseRawZipArchive` is invoked in production (best-effort optional
+// `rawEntryMeta` collection after `inspectIdmlArchiveSession`). `readRawZipEntryDecompressed`
+// and `writeDeterministicZip` are standalone exports with NO production callers in this candidate
+// (not used by production backup or archive writing) and require separate qualification.
 export {
   computeCrc32,
   DETERMINISTIC_ZIP_DOS_DATE,

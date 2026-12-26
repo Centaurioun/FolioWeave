@@ -5,7 +5,16 @@ export const DETERMINISTIC_ZIP_DOS_TIME = 0x0000; // 00:00:00
 export const DETERMINISTIC_ZIP_DOS_DATE = ((2000 - 1980) << 9) | (1 << 5) | 1; // 2000-01-01 = 0x2821
 
 /**
- * Explicit ZIP-format compatibility limits for this opt-in streaming reader/writer.
+ * Explicit ZIP-format compatibility limits and production-scope boundaries for this
+ * standalone streaming ZIP utility module.
+ *
+ * Production usage in this candidate is strictly limited to best-effort optional
+ * raw-entry metadata extraction via `parseRawZipArchive` after `inspectIdmlArchiveSession`
+ * succeeds (errors are caught and metadata is omitted). `readRawZipEntryDecompressed` and
+ * `writeDeterministicZip` have NO production callers in this candidate (not used by
+ * production IDML composition, backup, or archive writing) and require separate
+ * implementation qualification before any production wiring.
+ *
  * Synthetic FolioWeave fixtures do NOT establish compatibility with Adobe InDesign-produced
  * IDML archives or broad third-party DOCX archives.
  */
@@ -20,6 +29,14 @@ export const STREAMING_ZIP_COMPATIBILITY_LIMITS = Object.freeze({
   indesignProducedIdmlVerified: false,
   broadDocxArchivesVerified: false,
   validationScope: 'synthetic-folioweave-fixtures-only' as const,
+  productionUsage: 'optional-idml-raw-entry-metadata-only' as const,
+  standaloneUncalledExports: Object.freeze([
+    'readRawZipEntryDecompressed',
+    'writeDeterministicZip',
+  ] as const),
+  productionWriterPathEnabled: false,
+  productionBackupPathEnabled: false,
+  requiresSeparateQualificationBeforeProductionWiring: true,
 });
 
 export interface RawZipEntry {
@@ -80,8 +97,13 @@ export function computeCrc32(data: Buffer): number {
 /**
  * Parses and validates a ZIP archive's Central Directory and Local File Headers
  * up front without decompressing any entries. Enforces all FolioWeave ZIP security
- * bounds (size, entry count, Zip-Slip path traversal, single-entry limit,
- * zip-bomb compression ratio, and total uncompressed size).
+ * bounds (size, entry count, Zip-Slip path traversal, duplicate paths, single-entry
+ * limit, zip-bomb compression ratio, and total uncompressed size) and rejects
+ * malformed structures, ZIP64, multi-disk, encrypted, or unsupported-method archives
+ * fail-closed without uncaught buffer-read RangeErrors.
+ *
+ * Production scope: used only for best-effort optional raw-entry metadata extraction
+ * in `getOrInspectIdmlSnapshot` after `inspectIdmlArchiveSession` succeeds.
  */
 export function parseRawZipArchive(
   buffer: Buffer,
@@ -161,9 +183,9 @@ export function parseRawZipArchive(
   }
 
   const cdEnd = cdOffset + cdSize;
-  if (cdEnd > buffer.byteLength) {
+  if (cdOffset > eocdOffset || cdEnd > eocdOffset || cdEnd > buffer.byteLength) {
     throw new Error(
-      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin sınırları dosya boyutunu aşıyor.`
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin sınırları dosya boyutunu veya EOCD konumunu aşıyor.`
     );
   }
 
@@ -190,6 +212,7 @@ export function parseRawZipArchive(
     const fileNameLen = buffer.readUInt16LE(offset + 28);
     const extraLen = buffer.readUInt16LE(offset + 30);
     const commentLen = buffer.readUInt16LE(offset + 32);
+    const entryDiskStart = buffer.readUInt16LE(offset + 34);
     const localHeaderOffset = buffer.readUInt32LE(offset + 42);
 
     const nextOffset = offset + 46 + fileNameLen + extraLen + commentLen;
@@ -198,6 +221,21 @@ export function parseRawZipArchive(
     }
 
     const rawEntryName = buffer.toString('utf8', offset + 46, offset + 46 + fileNameLen);
+    if (
+      compressedSize === 0xffffffff ||
+      uncompressedSize === 0xffffffff ||
+      localHeaderOffset === 0xffffffff ||
+      entryDiskStart === 0xffff
+    ) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: "${rawEntryName}" için ZIP64 girdi başlıkları desteklenmiyor.`
+      );
+    }
+    if (entryDiskStart !== 0) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: "${rawEntryName}" çok diskli ZIP girdisi desteklenmiyor (disk: ${entryDiskStart}).`
+      );
+    }
     if (isUnsafeZipPath(rawEntryName)) {
       throw new Error(
         `GUVENSIZ_ARSIV_YOLU: Arşiv içinde geçersiz veya dizin aşımı (Zip-Slip) içeren yol tespit edildi: "${rawEntryName}".`
@@ -249,7 +287,7 @@ export function parseRawZipArchive(
     }
 
     // Validate Local File Header and compute compressed payload slice
-    if (localHeaderOffset + 30 > buffer.byteLength) {
+    if (localHeaderOffset + 30 > cdOffset || localHeaderOffset + 30 > buffer.byteLength) {
       throw new Error(
         `BOZUK_${limits.archiveLabel}_ARSIVI: "${rawEntryName}" yerel dosya başlığı arşiv sınırlarını aşıyor.`
       );
@@ -264,7 +302,11 @@ export function parseRawZipArchive(
     const localExtraLen = buffer.readUInt16LE(localHeaderOffset + 28);
     const dataOffset = localHeaderOffset + 30 + localFileNameLen + localExtraLen;
 
-    if (dataOffset + compressedSize > buffer.byteLength) {
+    if (
+      dataOffset > cdOffset ||
+      dataOffset + compressedSize > cdOffset ||
+      dataOffset + compressedSize > buffer.byteLength
+    ) {
       throw new Error(
         `BOZUK_${limits.archiveLabel}_ARSIVI: "${rawEntryName}" sıkıştırılmış veri aralığı arşiv sınırlarını aşıyor.`
       );
@@ -304,8 +346,12 @@ export function parseRawZipArchive(
 }
 
 /**
- * Streams and decompresses a single RawZipEntry with strict per-chunk byte,
+ * Standalone single-entry streaming decompressor with strict per-chunk byte,
  * compression-ratio, total-uncompressed-size, and CRC32 verification.
+ *
+ * STANDALONE / UNCALLED IN PRODUCTION: This export has NO production callers in this
+ * candidate (not wired into production IDML/DOCX parsing, backup, or archive pipelines)
+ * and requires separate implementation qualification before any production wiring.
  */
 export async function readRawZipEntryDecompressed(
   entry: RawZipEntry,
@@ -413,9 +459,13 @@ export async function readRawZipEntryDecompressed(
 }
 
 /**
- * Writes a deterministic ZIP archive with pinned DOS timestamps (2000-01-01T00:00:00Z),
+ * Standalone deterministic ZIP writer with pinned DOS timestamps (2000-01-01T00:00:00Z),
  * UNIX attributes, no synthesized directory entries, and zero-recompression passthrough
  * support for untouched compressed entries.
+ *
+ * STANDALONE / UNCALLED IN PRODUCTION: This export has NO production callers in this
+ * candidate (not wired into production IDML composition, backup, or archive writing)
+ * and requires separate implementation qualification before any production wiring.
  */
 export function writeDeterministicZip(entries: readonly ZipWriteEntry[]): Buffer {
   const localParts: Buffer[] = [];

@@ -349,7 +349,20 @@ test('streaming ZIP passthrough: selective single-entry decompression, determini
   assert.equal(bundleParsed.entries.get('manifest.json')!.compressionMethod, 8);
 });
 
-test('ZIP-format compatibility limits: plainly declared and unsupported formats rejected fail-closed', async () => {
+function assertBoundedRejection(fn: () => unknown, pattern: RegExp, label: string): void {
+  assert.throws(fn, (err: unknown) => {
+    assert.ok(err instanceof Error, `${label}: expected Error instance`);
+    assert.equal(
+      err instanceof RangeError,
+      false,
+      `${label}: must not throw uncaught RangeError (got: ${err.message})`
+    );
+    assert.match(err.message, pattern, `${label}: unexpected error message "${err.message}"`);
+    return true;
+  });
+}
+
+test('ZIP-format compatibility limits: plainly declared, standalone scope labeled, and unsupported formats rejected fail-closed', async () => {
   // Explicit limits contract: synthetic fixtures do NOT establish InDesign IDML or broad DOCX compatibility
   assert.equal(STREAMING_ZIP_COMPATIBILITY_LIMITS.indesignProducedIdmlVerified, false);
   assert.equal(STREAMING_ZIP_COMPATIBILITY_LIMITS.broadDocxArchivesVerified, false);
@@ -359,21 +372,373 @@ test('ZIP-format compatibility limits: plainly declared and unsupported formats 
   assert.equal(STREAMING_ZIP_COMPATIBILITY_LIMITS.validationScope, 'synthetic-folioweave-fixtures-only');
   assert.deepEqual([...STREAMING_ZIP_COMPATIBILITY_LIMITS.supportedCompressionMethods], [0, 8]);
 
-  // Encrypted entry (GPBF bit 0 = 1) must be rejected fail-closed
+  // Explicit production scope contract: only optional metadata extraction is wired; writer/decompressor are standalone
+  assert.equal(STREAMING_ZIP_COMPATIBILITY_LIMITS.productionUsage, 'optional-idml-raw-entry-metadata-only');
+  assert.deepEqual(
+    [...STREAMING_ZIP_COMPATIBILITY_LIMITS.standaloneUncalledExports],
+    ['readRawZipEntryDecompressed', 'writeDeterministicZip']
+  );
+  assert.equal(STREAMING_ZIP_COMPATIBILITY_LIMITS.productionWriterPathEnabled, false);
+  assert.equal(STREAMING_ZIP_COMPATIBILITY_LIMITS.productionBackupPathEnabled, false);
+  assert.equal(STREAMING_ZIP_COMPATIBILITY_LIMITS.requiresSeparateQualificationBeforeProductionWiring, true);
+
   const validZip = writeDeterministicZip([
     { kind: 'uncompressed', path: 'test.xml', data: Buffer.from('<root/>', 'utf8'), compression: 'STORE' },
   ]);
-  const encryptedZip = Buffer.from(validZip);
-  // Find Central Directory header signature 0x02014b50 and set GPBF bit 0 at offset +8
-  const cdSigOffset = encryptedZip.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+  const cdSigOffset = validZip.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+  const eocdOffset = validZip.indexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
   assert.ok(cdSigOffset > 0);
+  assert.ok(eocdOffset > cdSigOffset);
+
+  // Encrypted entry (GPBF bit 0 = 1) must be rejected fail-closed
+  const encryptedZip = Buffer.from(validZip);
   encryptedZip.writeUInt16LE(0x0001, cdSigOffset + 8);
-  assert.throws(() => parseRawZipArchive(encryptedZip, IDML_LIMITS), /şifreli ZIP girdileri desteklenmiyor/);
+  assertBoundedRejection(
+    () => parseRawZipArchive(encryptedZip, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*şifreli ZIP girdileri desteklenmiyor/,
+    'encrypted entry'
+  );
 
   // Unsupported compression method (e.g. Deflate64 = 9) must be rejected fail-closed
   const deflate64Zip = Buffer.from(validZip);
   deflate64Zip.writeUInt16LE(9, cdSigOffset + 10);
-  assert.throws(() => parseRawZipArchive(deflate64Zip, IDML_LIMITS), /desteklenmeyen sıkıştırma yöntemi/);
+  assertBoundedRejection(
+    () => parseRawZipArchive(deflate64Zip, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*desteklenmeyen sıkıştırma yöntemi/,
+    'unsupported compression method'
+  );
+
+  // ZIP64 declarations (EOCD sentinels and entry-level sentinels) must be rejected fail-closed
+  const zip64TotalEntries = Buffer.from(validZip);
+  zip64TotalEntries.writeUInt16LE(0xffff, eocdOffset + 8);
+  zip64TotalEntries.writeUInt16LE(0xffff, eocdOffset + 10);
+  assertBoundedRejection(
+    () => parseRawZipArchive(zip64TotalEntries, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*ZIP64/,
+    'ZIP64 EOCD entry count sentinel'
+  );
+
+  const zip64CdSize = Buffer.from(validZip);
+  zip64CdSize.writeUInt32LE(0xffffffff, eocdOffset + 12);
+  assertBoundedRejection(
+    () => parseRawZipArchive(zip64CdSize, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*ZIP64/,
+    'ZIP64 EOCD central directory size sentinel'
+  );
+
+  const zip64CdOffset = Buffer.from(validZip);
+  zip64CdOffset.writeUInt32LE(0xffffffff, eocdOffset + 16);
+  assertBoundedRejection(
+    () => parseRawZipArchive(zip64CdOffset, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*ZIP64/,
+    'ZIP64 EOCD central directory offset sentinel'
+  );
+
+  const zip64EntryLocalOffset = Buffer.from(validZip);
+  zip64EntryLocalOffset.writeUInt32LE(0xffffffff, cdSigOffset + 42);
+  assertBoundedRejection(
+    () => parseRawZipArchive(zip64EntryLocalOffset, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*ZIP64/,
+    'ZIP64 entry localHeaderOffset sentinel'
+  );
+
+  const zip64EntryUncompressed = Buffer.from(validZip);
+  zip64EntryUncompressed.writeUInt32LE(0xffffffff, cdSigOffset + 24);
+  assertBoundedRejection(
+    () => parseRawZipArchive(zip64EntryUncompressed, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*ZIP64/,
+    'ZIP64 entry uncompressedSize sentinel'
+  );
+
+  // Multi-disk declarations (EOCD disk numbers and CD entry diskNumberStart) must be rejected fail-closed
+  const multiDiskEocd = Buffer.from(validZip);
+  multiDiskEocd.writeUInt16LE(1, eocdOffset + 4);
+  assertBoundedRejection(
+    () => parseRawZipArchive(multiDiskEocd, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*Çok diskli ZIP arşivleri desteklenmiyor/,
+    'multi-disk EOCD diskNumber'
+  );
+
+  const multiDiskCdStart = Buffer.from(validZip);
+  multiDiskCdStart.writeUInt16LE(1, eocdOffset + 6);
+  assertBoundedRejection(
+    () => parseRawZipArchive(multiDiskCdStart, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*Çok diskli ZIP arşivleri desteklenmiyor/,
+    'multi-disk EOCD cdStartDisk'
+  );
+
+  const multiDiskEntry = Buffer.from(validZip);
+  multiDiskEntry.writeUInt16LE(1, cdSigOffset + 34);
+  assertBoundedRejection(
+    () => parseRawZipArchive(multiDiskEntry, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*çok diskli ZIP girdisi desteklenmiyor/,
+    'multi-disk CD entry diskNumberStart'
+  );
+});
+
+test('parseRawZipArchive malformed-input boundary: truncated/missing EOCD, inconsistent CD/EOCD bounds, truncated CD records, invalid LFH/data ranges, and security bounds reject fail-closed without RangeError', async () => {
+  const singleEntryZip = writeDeterministicZip([
+    { kind: 'uncompressed', path: 'test.xml', data: Buffer.from('<root>hello</root>', 'utf8'), compression: 'STORE' },
+  ]);
+  const twoEntryZip = writeDeterministicZip([
+    { kind: 'uncompressed', path: 'a.xml', data: Buffer.from('<a/>', 'utf8'), compression: 'STORE' },
+    { kind: 'uncompressed', path: 'b.xml', data: Buffer.from('<b/>', 'utf8'), compression: 'STORE' },
+  ]);
+
+  const cdSigOffset = singleEntryZip.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+  const eocdOffset = singleEntryZip.indexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  const twoEocdOffset = twoEntryZip.indexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  assert.ok(cdSigOffset > 0 && eocdOffset > cdSigOffset && twoEocdOffset > 0);
+
+  // 1. Truncated / missing EOCD
+  assertBoundedRejection(
+    () => parseRawZipArchive(Buffer.alloc(0), IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*çok kısa/,
+    'empty buffer'
+  );
+  assertBoundedRejection(
+    () => parseRawZipArchive(singleEntryZip.subarray(0, 21), IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*çok kısa/,
+    'archive shorter than 22 bytes'
+  );
+  assertBoundedRejection(
+    () => parseRawZipArchive(Buffer.alloc(64, 0x41), IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*EOCD/,
+    'missing EOCD signature'
+  );
+  assertBoundedRejection(
+    () => parseRawZipArchive(singleEntryZip.subarray(0, singleEntryZip.byteLength - 5), IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*EOCD/,
+    'truncated EOCD record'
+  );
+  const truncatedEocdComment = Buffer.from(singleEntryZip);
+  truncatedEocdComment.writeUInt16LE(10, eocdOffset + 20);
+  assertBoundedRejection(
+    () => parseRawZipArchive(truncatedEocdComment, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*EOCD/,
+    'EOCD comment length exceeding buffer'
+  );
+
+  // 2. Inconsistent EOCD entry counts or central-directory bounds
+  const mismatchedDiskEntries = Buffer.from(singleEntryZip);
+  mismatchedDiskEntries.writeUInt16LE(1, eocdOffset + 8);
+  mismatchedDiskEntries.writeUInt16LE(2, eocdOffset + 10);
+  assertBoundedRejection(
+    () => parseRawZipArchive(mismatchedDiskEntries, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*EOCD girdi sayıları tutarsız/,
+    'EOCD entriesOnDisk !== totalEntriesDeclared'
+  );
+
+  const zeroDeclaredEntries = Buffer.from(singleEntryZip);
+  zeroDeclaredEntries.writeUInt16LE(0, eocdOffset + 8);
+  zeroDeclaredEntries.writeUInt16LE(0, eocdOffset + 10);
+  assertBoundedRejection(
+    () => parseRawZipArchive(zeroDeclaredEntries, IDML_LIMITS),
+    /BOS_IDML_ARSIVI:/,
+    'EOCD zero declared entries'
+  );
+
+  const inflatedEntryCount = Buffer.from(singleEntryZip);
+  inflatedEntryCount.writeUInt16LE(2, eocdOffset + 8);
+  inflatedEntryCount.writeUInt16LE(2, eocdOffset + 10);
+  assertBoundedRejection(
+    () => parseRawZipArchive(inflatedEntryCount, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*Merkezi Dizin bütünlüğü bozuk/,
+    'EOCD declares more entries than CD contains'
+  );
+
+  const deflatedEntryCount = Buffer.from(twoEntryZip);
+  deflatedEntryCount.writeUInt16LE(1, twoEocdOffset + 8);
+  deflatedEntryCount.writeUInt16LE(1, twoEocdOffset + 10);
+  assertBoundedRejection(
+    () => parseRawZipArchive(deflatedEntryCount, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*Merkezi Dizin bütünlüğü bozuk/,
+    'EOCD declares fewer entries than CD contains'
+  );
+
+  const cdBoundsPastEof = Buffer.from(singleEntryZip);
+  cdBoundsPastEof.writeUInt32LE(singleEntryZip.byteLength + 100, eocdOffset + 12);
+  assertBoundedRejection(
+    () => parseRawZipArchive(cdBoundsPastEof, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*Merkezi Dizin sınırları/,
+    'CD size exceeds buffer length'
+  );
+
+  const cdOverlapsEocd = Buffer.from(singleEntryZip);
+  const actualCdSize = singleEntryZip.readUInt32LE(eocdOffset + 12);
+  cdOverlapsEocd.writeUInt32LE(actualCdSize + 4, eocdOffset + 12);
+  assertBoundedRejection(
+    () => parseRawZipArchive(cdOverlapsEocd, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*Merkezi Dizin sınırları/,
+    'CD bounds overlap EOCD'
+  );
+
+  const cdOffsetPastEocd = Buffer.from(singleEntryZip);
+  cdOffsetPastEocd.writeUInt32LE(eocdOffset + 4, eocdOffset + 16);
+  cdOffsetPastEocd.writeUInt32LE(4, eocdOffset + 12);
+  assertBoundedRejection(
+    () => parseRawZipArchive(cdOffsetPastEocd, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*Merkezi Dizin sınırları/,
+    'CD offset past EOCD'
+  );
+
+  // 3. Truncated central-directory records and invalid CD signature
+  const truncatedCdHeader = Buffer.from(singleEntryZip);
+  truncatedCdHeader.writeUInt32LE(20, eocdOffset + 12);
+  assertBoundedRejection(
+    () => parseRawZipArchive(truncatedCdHeader, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*Merkezi Dizin bütünlüğü bozuk/,
+    'truncated CD fixed header (< 46 bytes)'
+  );
+
+  const truncatedCdFilename = Buffer.from(singleEntryZip);
+  truncatedCdFilename.writeUInt32LE(48, eocdOffset + 12); // 46 + 2 < 46 + 8 ("test.xml")
+  assertBoundedRejection(
+    () => parseRawZipArchive(truncatedCdFilename, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*Bozuk ZIP dosya adı alanı/,
+    'truncated CD filename field'
+  );
+
+  const inflatedCdFilenameLen = Buffer.from(singleEntryZip);
+  inflatedCdFilenameLen.writeUInt16LE(500, cdSigOffset + 28);
+  assertBoundedRejection(
+    () => parseRawZipArchive(inflatedCdFilenameLen, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*Bozuk ZIP dosya adı alanı/,
+    'CD fileNameLen exceeds cdEnd'
+  );
+
+  const inflatedCdExtraLen = Buffer.from(singleEntryZip);
+  inflatedCdExtraLen.writeUInt16LE(500, cdSigOffset + 30);
+  assertBoundedRejection(
+    () => parseRawZipArchive(inflatedCdExtraLen, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*Bozuk ZIP dosya adı alanı/,
+    'CD extraLen exceeds cdEnd'
+  );
+
+  const badCdSignature = Buffer.from(singleEntryZip);
+  badCdSignature.writeUInt32LE(0x02014b99, cdSigOffset);
+  assertBoundedRejection(
+    () => parseRawZipArchive(badCdSignature, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*Merkezi Dizin başlık imzası geçersiz/,
+    'invalid CD signature'
+  );
+
+  // 4. Invalid / truncated local-header or compressed-data ranges
+  const lfhOffsetPastEof = Buffer.from(singleEntryZip);
+  lfhOffsetPastEof.writeUInt32LE(singleEntryZip.byteLength + 16, cdSigOffset + 42);
+  assertBoundedRejection(
+    () => parseRawZipArchive(lfhOffsetPastEof, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*yerel dosya başlığı arşiv sınırlarını aşıyor/,
+    'localHeaderOffset past EOF'
+  );
+
+  const lfhTruncatedBeforeCd = Buffer.from(singleEntryZip);
+  lfhTruncatedBeforeCd.writeUInt32LE(cdSigOffset - 10, cdSigOffset + 42);
+  assertBoundedRejection(
+    () => parseRawZipArchive(lfhTruncatedBeforeCd, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*yerel dosya başlığı arşiv sınırlarını aşıyor/,
+    'truncated 30-byte local header overlapping CD'
+  );
+
+  const badLfhSignature = Buffer.from(singleEntryZip);
+  badLfhSignature.writeUInt32LE(0x04034b99, 0);
+  assertBoundedRejection(
+    () => parseRawZipArchive(badLfhSignature, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*yerel dosya başlığı imzası geçersiz/,
+    'invalid LFH signature'
+  );
+
+  const inflatedLfhExtraLen = Buffer.from(singleEntryZip);
+  inflatedLfhExtraLen.writeUInt16LE(200, 28);
+  assertBoundedRejection(
+    () => parseRawZipArchive(inflatedLfhExtraLen, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*sıkıştırılmış veri aralığı arşiv sınırlarını aşıyor/,
+    'LFH extra length pushes dataOffset past CD/EOF'
+  );
+
+  const compressedRangeOverlapsCd = Buffer.from(singleEntryZip);
+  compressedRangeOverlapsCd.writeUInt32LE(40, cdSigOffset + 20);
+  assertBoundedRejection(
+    () => parseRawZipArchive(compressedRangeOverlapsCd, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*sıkıştırılmış veri aralığı arşiv sınırlarını aşıyor/,
+    'compressed data range overlaps Central Directory'
+  );
+
+  const compressedRangePastEof = Buffer.from(singleEntryZip);
+  compressedRangePastEof.writeUInt32LE(singleEntryZip.byteLength + 100, cdSigOffset + 20);
+  assertBoundedRejection(
+    () => parseRawZipArchive(compressedRangePastEof, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*sıkıştırılmış veri aralığı arşiv sınırlarını aşıyor/,
+    'compressed data range exceeds buffer length'
+  );
+
+  // 5. Retained security bounds on parseRawZipArchive: path traversal, duplicate path, size, and ratio
+  const traversalZip = writeDeterministicZip([
+    { kind: 'uncompressed', path: '../evil.xml', data: Buffer.from('<x/>', 'utf8'), compression: 'STORE' },
+  ]);
+  assertBoundedRejection(
+    () => parseRawZipArchive(traversalZip, IDML_LIMITS),
+    /GUVENSIZ_ARSIV_YOLU:/,
+    'path traversal (..)'
+  );
+
+  const absolutePathZip = writeDeterministicZip([
+    { kind: 'uncompressed', path: '/etc/passwd', data: Buffer.from('x', 'utf8'), compression: 'STORE' },
+  ]);
+  assertBoundedRejection(
+    () => parseRawZipArchive(absolutePathZip, IDML_LIMITS),
+    /GUVENSIZ_ARSIV_YOLU:/,
+    'absolute path traversal'
+  );
+
+  const duplicatePathZip = writeDeterministicZip([
+    { kind: 'uncompressed', path: 'dup.xml', data: Buffer.from('<a/>', 'utf8'), compression: 'STORE' },
+    { kind: 'uncompressed', path: 'dup.xml', data: Buffer.from('<b/>', 'utf8'), compression: 'STORE' },
+  ]);
+  assertBoundedRejection(
+    () => parseRawZipArchive(duplicatePathZip, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI:.*yinelenen girdi yolu/,
+    'duplicate Central Directory path'
+  );
+
+  assertBoundedRejection(
+    () => parseRawZipArchive(singleEntryZip, { ...IDML_LIMITS, maxCompressedBytes: 10 }),
+    /BOYUT_SINIRI_ASILDI:/,
+    'maxCompressedBytes bound'
+  );
+
+  assertBoundedRejection(
+    () => parseRawZipArchive(twoEntryZip, { ...IDML_LIMITS, maxEntries: 1 }),
+    /GIRIS_SINIRI_ASILDI:/,
+    'maxEntries bound'
+  );
+
+  assertBoundedRejection(
+    () => parseRawZipArchive(singleEntryZip, { ...IDML_LIMITS, maxSingleEntryUncompressedBytes: 4 }),
+    /GIRIS_ACILMIS_BOYUT_ASILDI:/,
+    'maxSingleEntryUncompressedBytes bound'
+  );
+
+  assertBoundedRejection(
+    () => parseRawZipArchive(twoEntryZip, { ...IDML_LIMITS, maxUncompressedBytes: 5 }),
+    /TOPLAM_ACILMIS_BOYUT_ASILDI:/,
+    'maxUncompressedBytes bound'
+  );
+
+  const ratioBombZip = writeDeterministicZip([
+    {
+      kind: 'uncompressed',
+      path: 'bomb.xml',
+      data: Buffer.from('A'.repeat(256 * 1024), 'utf8'),
+      compression: 'DEFLATE',
+      compressionLevel: 9,
+    },
+  ]);
+  assertBoundedRejection(
+    () => parseRawZipArchive(ratioBombZip, { ...IDML_LIMITS, maxCompressionRatio: 50 }),
+    /ZIP_BOMBASI_TESPITI:/,
+    'maxCompressionRatio bound'
+  );
 });
 
 test('bounded LRU cache eviction: stays within configured maxBytes cap under distinct-archive churn', async () => {
