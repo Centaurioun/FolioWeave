@@ -10,7 +10,7 @@ import type { NativeDerivativeMaterializer } from '../native-derivative-material
 import type { NativeJobStore } from '../native-job-store.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { TrustedNativeCatalog } from '../trusted-native-catalog.ts';
-import { canonicalJson, getCookie, hasSameOriginLoopbackRequest } from './shared.ts';
+import { canonicalJson, getCookie, type LoopbackRequestGuards } from './shared.ts';
 
 export interface NativeReadinessRouteDependencies {
   repository: ProjectRepository;
@@ -19,6 +19,7 @@ export interface NativeReadinessRouteDependencies {
   localPairing: LocalPairing;
   materializer: NativeDerivativeMaterializer;
   dataRoot: string;
+  guards: LoopbackRequestGuards;
   readinessSnapshotLookup?: ProjectRepository['getWorkspaceSnapshot'];
   now?: () => number;
 }
@@ -27,13 +28,13 @@ export function registerNativeReadinessRoutes(
   app: express.Express,
   deps: NativeReadinessRouteDependencies
 ): void {
-  const { repository, artifactStore, jobStore, localPairing, materializer, dataRoot } = deps;
+  const { repository, artifactStore, jobStore, localPairing, materializer, dataRoot, guards } = deps;
 
   // Synthetic readiness only. The route resolves IDs through current application state,
   // requires a paired same-origin loopback session, and never enables native inspection or mutation.
   app.post('/api/native-readiness', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) return res.status(403).json({ error: 'LOCAL_READINESS_ORIGIN_REQUIRED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
+    if (!guards.isSameOriginLoopbackBrowserRequest(req)) return res.status(403).json({ error: 'LOCAL_READINESS_ORIGIN_REQUIRED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
     let readinessJobResult: Awaited<ReturnType<NativeJobStore['get']>> = null;

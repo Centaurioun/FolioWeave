@@ -6,30 +6,19 @@ import { UxpRuntimeVersionSchema } from '../../../packages/native-bridge/src/ind
 import type { LocalPairing } from '../local-pairing.ts';
 import { MAX_CHANNEL_REPORT_BYTES, type NativeHostChannelService } from '../native-channel-service.ts';
 import type { NativeDiscoverySessionStore } from '../native-discovery-session.ts';
-import { isLoopbackHostAndOrigin } from '../strict-json-object.ts';
-import { getCookie } from './shared.ts';
+import { getCookie, type LoopbackRequestGuards } from './shared.ts';
 
 export interface NativeChannelAndDiscoveryRouteDependencies {
   nativeChannel: NativeHostChannelService;
   nativeDiscovery: NativeDiscoverySessionStore;
   localPairing: LocalPairing;
-  discoveryEndpointOrigin: string;
-  discoveryHost: string;
+  guards: LoopbackRequestGuards;
   nativeDiscoveryEnabled?: boolean;
   now?: () => number;
 }
 
 const discoveryDisabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false } as const;
 const operatorCapabilities = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false } as const;
-
-function makeDiscoveryGuards(discoveryHost: string, discoveryEndpointOrigin: string) {
-  const isDiscoveryRequest = (req: express.Request): boolean => req.get('host') === discoveryHost &&
-    req.get('origin') === discoveryEndpointOrigin && req.get('sec-fetch-site') === 'same-origin';
-  const isDiscoveryStatusReadRequest = (req: express.Request): boolean => req.get('host') === discoveryHost &&
-    req.get('sec-fetch-site') === 'same-origin' &&
-    (req.get('origin') === undefined || req.get('origin') === discoveryEndpointOrigin);
-  return { isDiscoveryRequest, isDiscoveryStatusReadRequest };
-}
 
 /**
  * Registers raw-body native channel & discovery routes that MUST run before express.json().
@@ -38,13 +27,13 @@ export function registerNativeChannelAndDiscoveryRawRoutes(
   app: express.Express,
   deps: NativeChannelAndDiscoveryRouteDependencies
 ): void {
-  const { nativeChannel, nativeDiscovery, localPairing, discoveryEndpointOrigin, discoveryHost } = deps;
-  const { isDiscoveryRequest, isDiscoveryStatusReadRequest } = makeDiscoveryGuards(discoveryHost, discoveryEndpointOrigin);
+  const { nativeChannel, nativeDiscovery, localPairing, guards } = deps;
+  const { discoveryEndpointOrigin, isStandardLoopbackApiRequest, isDiscoveryRequest, isDiscoveryStatusReadRequest } = guards;
 
   app.post('/api/native-channel/report', express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }), async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false, nativeCommandDispatches: 0 as const };
-    if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_HOST_ORIGIN_REQUIRED', ...disabled });
+    if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_HOST_ORIGIN_REQUIRED', ...disabled });
     if (!req.is('application/json')) return res.status(415).json({ error: 'NATIVE_CHANNEL_JSON_REQUIRED', ...disabled });
     const authorization = req.get('authorization');
     const bearer = authorization && /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authorization)?.[1];
@@ -126,8 +115,8 @@ export function registerNativeChannelAndDiscoveryJsonRoutes(
   app: express.Express,
   deps: NativeChannelAndDiscoveryRouteDependencies
 ): void {
-  const { nativeChannel, nativeDiscovery, localPairing, discoveryEndpointOrigin, discoveryHost } = deps;
-  const { isDiscoveryRequest, isDiscoveryStatusReadRequest } = makeDiscoveryGuards(discoveryHost, discoveryEndpointOrigin);
+  const { nativeChannel, nativeDiscovery, localPairing, guards } = deps;
+  const { isStandardLoopbackApiRequest, isDiscoveryRequest, isDiscoveryStatusReadRequest } = guards;
 
   app.post('/api/native-discovery/activation', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -188,7 +177,7 @@ export function registerNativeChannelAndDiscoveryJsonRoutes(
   app.post('/api/native-channel/pilot-activation', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
-    if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
+    if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
     const allowedKeys = ['jobId', 'expectedHostVersion', 'expectedUxpVersion', 'confirmReadOnly'];
@@ -216,7 +205,7 @@ export function registerNativeChannelAndDiscoveryJsonRoutes(
   app.post('/api/native-channel/sessions/:sessionId/revoke', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
-    if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
+    if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
     const jobId = req.body?.jobId;
@@ -231,7 +220,7 @@ export function registerNativeChannelAndDiscoveryJsonRoutes(
   app.get('/api/native-channel/sessions/:jobId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
-    if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
+    if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
     const status = await nativeChannel.status(req.params.jobId);

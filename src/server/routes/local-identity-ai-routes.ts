@@ -3,14 +3,13 @@ import { suggestArticleArchetypeWithGemini } from '../../../packages/ai-provider
 import { AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE, type AIConsentGrants } from '../ai-consent.ts';
 import type { LocalPairing } from '../local-pairing.ts';
 import type { ProjectRepository } from '../repository.ts';
-import { getCookie, hasSameOriginLoopbackRequest } from './shared.ts';
+import { getCookie, type LoopbackRequestGuards } from './shared.ts';
 
 export interface LocalIdentityAndAiRouteDependencies {
   repository: ProjectRepository;
   localPairing: LocalPairing;
   aiConsentGrants: AIConsentGrants;
-  discoveryEndpointOrigin: string;
-  discoveryHost: string;
+  guards: LoopbackRequestGuards;
   aiSuggestionProvider?: typeof suggestArticleArchetypeWithGemini;
   now?: () => number;
 }
@@ -19,7 +18,7 @@ export function registerLocalIdentityAndAiRoutes(
   app: express.Express,
   deps: LocalIdentityAndAiRouteDependencies
 ): void {
-  const { repository, localPairing, aiConsentGrants, discoveryEndpointOrigin, discoveryHost } = deps;
+  const { repository, localPairing, aiConsentGrants, guards } = deps;
 
   app.get('/api/ai/disclosure', (_req, res) =>
     res.json({
@@ -34,8 +33,7 @@ export function registerLocalIdentityAndAiRoutes(
   // Local pairing authenticates possession of a configured workstation secret, not an OS account.
   app.get('/api/local-identity/status', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (req.get('host') !== discoveryHost || req.get('sec-fetch-site') !== 'same-origin' ||
-        (req.get('origin') !== undefined && req.get('origin') !== discoveryEndpointOrigin)) {
+    if (!guards.isDiscoveryStatusReadRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
     }
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
@@ -44,7 +42,7 @@ export function registerLocalIdentityAndAiRoutes(
 
   app.post('/api/local-identity/pair', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!guards.isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
     }
     if (!localPairing.enabled) {
@@ -66,7 +64,7 @@ export function registerLocalIdentityAndAiRoutes(
 
   app.post('/api/local-identity/unpair', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!guards.isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
     }
     const sessionToken = getCookie(req, 'folio_local_session');

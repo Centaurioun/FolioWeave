@@ -41,8 +41,8 @@ import type { ProjectRepository } from '../repository.ts';
 import {
   getCookie,
   getOperationContext,
-  hasSameOriginLoopbackRequest,
   mutatingOperationCapabilities,
+  type LoopbackRequestGuards,
 } from './shared.ts';
 
 export interface ExecutionAuthorityWiringDependencies {
@@ -52,6 +52,7 @@ export interface ExecutionAuthorityWiringDependencies {
   localPairing: LocalPairing;
   approvalHmacKey: string | undefined;
   executionAuthorityRoot: string;
+  guards: LoopbackRequestGuards;
   now?: () => number;
 }
 
@@ -332,7 +333,7 @@ export function registerExecutionAuthorityWiring(
   }
 
   registerExecutionAuthorityRoutes(app, {
-    authenticate: (req) => hasSameOriginLoopbackRequest(req)
+    authenticate: (req) => deps.guards.isSameOriginLoopbackBrowserRequest(req)
       ? localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId ?? null : null,
     resolveScope: async (value) => executionProjection(await resolveExecutionDescriptor(value)),
     openAuthority: () => {

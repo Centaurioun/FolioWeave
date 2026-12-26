@@ -29,12 +29,13 @@ import type { LocalArtifactStore } from '../artifact-store.ts';
 import type { LocalPairing } from '../local-pairing.ts';
 import { IdempotencyConflictError, type NativeJobStore } from '../native-job-store.ts';
 import type { ProjectRepository } from '../repository.ts';
+import { strictJsonPreflightMiddleware } from '../strict-json-preflight.ts';
 import type { ScopeResolvers } from './execution-authority-wiring.ts';
 import {
   getCookie,
   getOperationContext,
-  hasSameOriginLoopbackRequest,
   isMutatingOperation,
+  type LoopbackRequestGuards,
 } from './shared.ts';
 
 export interface OperationRouteDependencies {
@@ -46,6 +47,7 @@ export interface OperationRouteDependencies {
   localPairing: LocalPairing;
   approvalHmacKey: string | undefined;
   resolvers: ScopeResolvers;
+  guards: LoopbackRequestGuards;
   now?: () => number;
 }
 
@@ -65,9 +67,9 @@ export function registerOperationRoutes(
   } = deps;
   const { ensureSourceArtifactForFile, resolveNativePublishingScope, buildApprovalScope } = resolvers;
 
-  app.post('/api/operations/approvals', async (req, res) => {
+  app.post('/api/operations/approvals', strictJsonPreflightMiddleware, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!deps.guards.isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED', nativeMutationEnabled: false });
     }
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
@@ -163,7 +165,7 @@ export function registerOperationRoutes(
 
   app.post('/api/operations/approvals/:approvalId/revoke', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!deps.guards.isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED' });
     }
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
@@ -263,7 +265,7 @@ export function registerOperationRoutes(
   app.post('/api/operations/admit', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeMutationEnabled: false, nativeCommandDispatches: 0 as const };
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!deps.guards.isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_ADMISSION_ORIGIN_REQUIRED', ...disabled });
     }
     const body = req.body;

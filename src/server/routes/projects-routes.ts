@@ -17,9 +17,8 @@ import type { LocalArtifactStore } from '../artifact-store.ts';
 import type { LocalPairing } from '../local-pairing.ts';
 import type { NativeJobStore } from '../native-job-store.ts';
 import { type ProjectRepository, sanitizeFilename } from '../repository.ts';
-import { isSafeLocalMutationRequest } from '../request-origin.ts';
 import { StoryFlowServiceError, type StoryFlowReviewService } from '../story-flow-service.ts';
-import { hasSupportedDownloadRequestContext } from './shared.ts';
+import type { LoopbackRequestGuards } from './shared.ts';
 
 function expectedSourceMimeType(kind: string): string | undefined {
   switch (kind) {
@@ -53,6 +52,7 @@ export interface ProjectRouteDependencies {
   claimJournal: ApprovalClaimJournal;
   localPairing: LocalPairing;
   storyFlowReviewService: StoryFlowReviewService;
+  guards: LoopbackRequestGuards;
   dryRunAdapter: DryRunStructuralRendererAdapter;
   indesignAdapter: AdobeInDesignUxpRendererAdapter;
   upload: multer.Multer;
@@ -156,7 +156,7 @@ export function registerProjectRoutes(
 
   // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.
   app.post('/api/projects/:projectId/story-flow/analysis', async (req, res) => {
-    if (!isSafeLocalMutationRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
+    if (!deps.guards.isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
     res.setHeader('Cache-Control', 'no-store');
     try {
       const result = await storyFlowReviewService.analyze(req.params.projectId, req.body);
@@ -172,7 +172,7 @@ export function registerProjectRoutes(
 
   // Continuation evaluation is read-only and never creates an approval, job, artifact, or native operation.
   app.post('/api/projects/:projectId/story-flow/continuation', async (req, res) => {
-    if (!isSafeLocalMutationRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
+    if (!deps.guards.isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
     res.setHeader('Cache-Control', 'no-store');
     try {
       const result = await storyFlowReviewService.continuation(req.params.projectId, req.body);
@@ -315,7 +315,7 @@ export function registerProjectRoutes(
 
   // 9. GET /api/files/:fileId/download
   app.get('/api/files/:fileId/download', (req, res) => {
-    if (!hasSupportedDownloadRequestContext(req)) {
+    if (!deps.guards.isSupportedDownloadRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
     }
     const file = repository.getFile(req.params.fileId);
@@ -377,6 +377,7 @@ export function registerProjectRoutes(
       const isJson = !isZip && /^[\s\uFEFF]*[\[{]/.test(bytes.subarray(0, 128).toString('utf8'));
       const extension = isIdml ? 'idml' : isZip ? 'zip' : isJson ? 'json' : 'bin';
       res.setHeader('Content-Type', isIdml ? 'application/vnd.adobe.indesign-idml-package' : isZip ? 'application/zip' : isJson ? 'application/json; charset=utf-8' : 'application/octet-stream');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('X-Artifact-SHA256', metadata.sha256);
       res.setHeader('X-Validation-Status', metadata.validationStatus);
       const fileName = metadata.kind === 'report' ? `folio-${metadata.artifactId}-qc.${extension}` : `folio-${metadata.artifactId}.${extension}`;
