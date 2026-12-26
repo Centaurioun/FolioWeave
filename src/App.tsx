@@ -12,8 +12,8 @@ import {
   Layers,
   LayoutGrid,
   Settings,
-  Upload,
 } from 'lucide-react';
+import { FileUploadButton } from './components/FileUploadButton.tsx';
 import {
   NAV_SECTIONS,
   SYNTHETIC_FIXTURES,
@@ -243,6 +243,7 @@ export default function App() {
           {/* Global Status / Error Notification Banner */}
           {statusBanner && (
             <div
+              id="global-status-banner"
               role={statusBanner.type === 'error' ? 'alert' : 'status'}
               aria-live={statusBanner.type === 'error' ? 'assertive' : 'polite'}
               className={`p-3.5 rounded-md border text-xs flex items-center justify-between gap-3 ${
@@ -364,23 +365,13 @@ export default function App() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 shrink-0">
-                  <label className="cursor-pointer inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-[#9A3412] hover:bg-[#7C2D12] rounded-md transition-colors whitespace-nowrap shrink-0">
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>Gerçek Dosya Yükle (.idml, .docx, .pdf)</span>
-                    <input
-                      type="file"
-                      accept=".idml,.docx,.pdf,.png,.jpg,.indd,.zip"
-                      className="hidden"
-                      disabled={isBusy}
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) {
-                          void handleUploadFile(f);
-                          e.target.value = '';
-                        }
-                      }}
-                    />
-                  </label>
+                  <FileUploadButton
+                    label="Gerçek Dosya Yükle (.idml, .docx, .pdf)"
+                    accept=".idml,.docx,.pdf,.png,.jpg,.indd,.zip"
+                    disabled={isBusy}
+                    statusId={statusBanner ? 'global-status-banner' : undefined}
+                    onSelectFile={handleUploadFile}
+                  />
                 </div>
               </div>
 
