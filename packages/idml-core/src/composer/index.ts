@@ -3,9 +3,8 @@ import JSZip from 'jszip';
 import { XMLBuilder, XMLValidator } from 'fast-xml-parser';
 import {
   assertXmlSafeNoEntities,
-  inspectIdmlBuffer,
-  loadAndValidateZipArchive,
-  type ZipSecurityLimits,
+  inspectIdmlArchiveSession,
+  type ValidatedArchiveSession,
 } from '../index.ts';
 import {
   UNSUPPORTED_STORY_LOCAL_TAGS,
@@ -55,17 +54,20 @@ export interface ComposeIdmlStoryResult {
 export interface ComposeIdmlStoriesRequest {
   source: Buffer;
   replacements: Array<{ storyId: string; paragraphs: Array<string | ComposeIdmlParagraph>; paragraphStyleId?: string; characterStyleId?: string }>;
+  /** Optional pre-validated archive session for `source`; SHA-256 is verified against `source`. */
+  sourceSession?: ValidatedArchiveSession;
 }
 
 export interface ComposeIdmlStoriesResult extends Omit<ComposeIdmlStoryResult, 'changedStoryId'> {
   changedStoryIds: string[];
 }
 
-const zipLimits: ZipSecurityLimits = {
-  archiveLabel: 'IDML', maxCompressedBytes: 25 * 1024 * 1024,
-  maxUncompressedBytes: 80 * 1024 * 1024, maxSingleEntryUncompressedBytes: 25 * 1024 * 1024,
-  maxEntries: 1500, maxCompressionRatio: 120,
-};
+export interface ComposeIdmlStoriesWithSessionsResult {
+  result: ComposeIdmlStoriesResult;
+  sourceSession: ValidatedArchiveSession;
+  outputSession: ValidatedArchiveSession;
+}
+
 // ZIP timestamps have a two-second DOS resolution. Pin every entry to a stable,
 // ZIP-valid epoch so retries of the same approved composition produce identical
 // package bytes even when they run in a later process.
@@ -468,30 +470,44 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
   return built;
 }
 
-/** Validate and compose a set of active Stories from the same immutable source archive. */
-export async function composeIdmlStories(request: ComposeIdmlStoriesRequest): Promise<ComposeIdmlStoriesResult> {
+/**
+ * Validate and compose a set of active Stories from the same immutable source archive,
+ * returning both the composition result and the validated source/output archive sessions
+ * so downstream structural QC can reuse them without re-decompressing either ZIP.
+ */
+export async function composeIdmlStoriesWithSessions(
+  request: ComposeIdmlStoriesRequest
+): Promise<ComposeIdmlStoriesWithSessionsResult> {
   if (!request || !Buffer.isBuffer(request.source) || !Array.isArray(request.replacements) || request.replacements.length === 0) throw new Error('At least one Story replacement is required.');
   const ids = request.replacements.map((item) => item?.storyId);
   if (ids.some((id) => typeof id !== 'string' || !id || id.includes('/') || id.includes('\\') || id.includes('\0')) || new Set(ids).size !== ids.length) throw new Error('Duplicate or unsafe Story target.');
 
   // Read and validate the source exactly once. All replacement XML is derived from
   // these original entry bytes; the archive is rebuilt only after every target passes.
-  const report = await inspectIdmlBuffer(request.source, { fileId: 'batch-source', fileName: 'source.idml' });
-  const sourceEntries = (await loadAndValidateZipArchive(request.source, zipLimits)).entries;
+  let sourceSession: ValidatedArchiveSession;
+  if (request.sourceSession) {
+    if (request.sourceSession.sha256 !== sha256(request.source)) {
+      throw new Error('ARCHIVE_SESSION_SHA256_MISMATCH: Provided sourceSession does not match source buffer.');
+    }
+    sourceSession = request.sourceSession;
+  } else {
+    sourceSession = await inspectIdmlArchiveSession(request.source, { fileId: 'batch-source', fileName: 'source.idml' });
+  }
+  const sourceEntries = sourceSession.entries;
   const targetXml = new Map<string, Buffer>();
   for (const replacement of request.replacements) {
-    const matches = report.stories.filter((story) => story.storyId === replacement.storyId);
+    const matches = sourceSession.storiesById.get(replacement.storyId) ?? [];
     if (matches.length !== 1) throw new Error(`Target Story is missing or ambiguous: ${replacement.storyId}`);
-    const target = matches[0];
+    const target = matches[0]!;
     if (!target.isActive || target.storyContext !== 'document-active' || target.editSafety !== 'safe-editable') {
       throw new Error(`Target Story is not an active editable document Story (${target.storyId}/${target.storyContext}/${target.editSafety}).`);
     }
     const paragraphs = normalizeParagraphs({ paragraphs: replacement.paragraphs, paragraphStyleId: replacement.paragraphStyleId, characterStyleId: replacement.characterStyleId });
     for (const paragraph of paragraphs) {
-      if (!report.styles.some((style) => style.styleId === paragraph.paragraphStyleId && style.kind === 'paragraph')) throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
-      if (paragraph.characterStyleId && !report.styles.some((style) => style.styleId === paragraph.characterStyleId && style.kind === 'character')) throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
+      if (!sourceSession.paragraphStyleIds.has(paragraph.paragraphStyleId)) throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
+      if (paragraph.characterStyleId && !sourceSession.characterStyleIds.has(paragraph.characterStyleId)) throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
       for (const run of paragraph.characterRuns ?? []) {
-        if (run.characterStyleId && !report.styles.some((style) => style.styleId === run.characterStyleId && style.kind === 'character')) {
+        if (run.characterStyleId && !sourceSession.characterStyleIds.has(run.characterStyleId)) {
           throw new Error(`Character style ID does not resolve to a document character style: ${run.characterStyleId}`);
         }
       }
@@ -513,29 +529,35 @@ export async function composeIdmlStories(request: ComposeIdmlStoriesRequest): Pr
     createFolders: false,
   });
   const output = await zip.generateAsync({ type: 'nodebuffer', mimeType: 'application/vnd.adobe.indesign-idml-package', compression: 'DEFLATE', compressionOptions: { level: 6 } });
-  const outReport = await inspectIdmlBuffer(output, { fileId: 'batch-output', fileName: 'composed.idml' });
+  const outputSession = await inspectIdmlArchiveSession(output, { fileId: 'batch-output', fileName: 'composed.idml' });
   for (const item of request.replacements) {
-    const before = report.stories.find((story) => story.storyId === item.storyId)!;
-    const after = outReport.stories.filter((story) => story.storyId === item.storyId);
-    if (after.length !== 1 || !after[0].isActive || after[0].storyContext !== 'document-active' || after[0].editSafety !== 'safe-editable') throw new Error(`Output Story failed independent structural reinspection: ${item.storyId}`);
-    if (JSON.stringify(after[0].referencedByFrameIds) !== JSON.stringify(before.referencedByFrameIds)) throw new Error(`Output Story frame identities changed: ${item.storyId}`);
-    const zipPath = after[0].filePath;
+    const before = sourceSession.storiesById.get(item.storyId)![0]!;
+    const after = outputSession.storiesById.get(item.storyId) ?? [];
+    if (after.length !== 1 || !after[0]!.isActive || after[0]!.storyContext !== 'document-active' || after[0]!.editSafety !== 'safe-editable') throw new Error(`Output Story failed independent structural reinspection: ${item.storyId}`);
+    if (JSON.stringify(after[0]!.referencedByFrameIds) !== JSON.stringify(before.referencedByFrameIds)) throw new Error(`Output Story frame identities changed: ${item.storyId}`);
+    const zipPath = after[0]!.filePath;
     if (!targetXml.has(zipPath)) throw new Error(`Output Story path identity changed: ${item.storyId}`);
   }
-  const after = await loadAndValidateZipArchive(output, zipLimits);
   for (const [path, entry] of sourceEntries) {
-    const result = after.entries.get(path);
+    const result = outputSession.entries.get(path);
     if (!result) throw new Error(`Output package entry was removed: ${path}`);
     if (targetXml.has(path)) {
       if (!result.buffer.equals(targetXml.get(path)!)) throw new Error(`Output Story failed byte-level replacement verification: ${path}`);
     } else if (!result.buffer.equals(entry.buffer)) throw new Error(`Untouched IDML package entry changed: ${path}`);
   }
-  for (const path of after.entries.keys()) if (!sourceEntries.has(path)) throw new Error(`Output package entry was added: ${path}`);
-  return {
-    buffer: output, sourceSha256: sha256(request.source), outputSha256: sha256(output), changedStoryIds: [...ids],
+  for (const path of outputSession.entries.keys()) if (!sourceEntries.has(path)) throw new Error(`Output package entry was added: ${path}`);
+  const result: ComposeIdmlStoriesResult = {
+    buffer: output, sourceSha256: sourceSession.sha256, outputSha256: outputSession.sha256, changedStoryIds: [...ids],
     warnings: ['Structural validation only; native InDesign layout and overset were not measured.'],
     overset: 'not-measured', nativeLayoutVerified: false, proofLabel: 'approximate-structural-idml',
   };
+  return { result, sourceSession, outputSession };
+}
+
+/** Validate and compose a set of active Stories from the same immutable source archive. */
+export async function composeIdmlStories(request: ComposeIdmlStoriesRequest): Promise<ComposeIdmlStoriesResult> {
+  const { result } = await composeIdmlStoriesWithSessions(request);
+  return result;
 }
 
 export async function composeIdmlStory(request: ComposeIdmlStoryRequest): Promise<ComposeIdmlStoryResult> {
