@@ -82,9 +82,9 @@ test('canceled IDs remain retired and bounded while distinct ID types remain ind
     assert.equal(window.complete(1), false);
     assert.equal(window.complete('1'), true);
     assert.throws(() => window.start(1));
-    for (let id = 2; id <= 256; id++) { window.start(id); window.cancel(id); }
-    window.start(257);
-    assert.throws(() => window.cancel(257));
+    for (let id = 2; id <= 255; id++) { window.start(id); window.cancel(id); }
+    // Both completed and canceled IDs consume the retirement budget.
+    assert.throws(() => window.start(257));
   } finally { window.clear(); }
 });
 
@@ -121,7 +121,7 @@ test('malformed cancellation closes the transport', async () => {
   await transport.close();
 });
 
-for (const id of [0, ''] as const) {
+for (const id of [''] as const) {
   test('rejects unsupported cancellation ID ' + JSON.stringify(id) + ' at stdio ingress', async () => {
     const c = channel(), input = new PassThrough(), output = new PassThrough();
     const running = forwardReadIpcStdio(c.port, input, output);
@@ -154,7 +154,7 @@ test('ordinary request ID zero remains valid', async () => {
   await transport.close();
 });
 
-for (const id of [0, ''] as const) {
+for (const id of [''] as const) {
   test('rejects unsupported incoming cancellation ID ' + JSON.stringify(id), async () => {
     const c = channel(), transport = createReadIpcRpcTransport(c.port);
     const delivered: unknown[] = [];
@@ -169,3 +169,16 @@ for (const id of [0, ''] as const) {
     await transport.close();
   });
 }
+
+test('numeric zero cancellation traverses IPC and retires its request', async () => {
+  const c = channel(), transport = createReadIpcRpcTransport(c.port);
+  const delivered: unknown[] = [];
+  transport.onmessage = m => delivered.push(m);
+  await transport.start();
+  await c.deliver(request(0));
+  await c.deliver(cancel(0));
+  assert.deepEqual(delivered, [request(0), cancel(0)]);
+  await transport.send(response(0));
+  assert.deepEqual(c.sent, []);
+  await transport.close();
+});

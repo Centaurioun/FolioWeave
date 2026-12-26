@@ -16,10 +16,13 @@ import {
 } from '../../renderer-contracts/src/native-inspection.ts';
 import { normalizeNativeInspectorReport } from '../../renderer-contracts/src/native-inspector-report-normalizer.ts';
 import type { DurableHostLockHandle } from './durable-host-lock.ts';
+import { buildScrubbedChildEnv } from './child-env.ts';
 import { resolveNativeTarget, type TrustedTargetEvidence } from './target-resolver.ts';
 
 const PACKAGE_DIR = path.dirname(fileURLToPath(import.meta.url));
-export const DEFAULT_WORKSPACE_ROOT = path.resolve(PACKAGE_DIR, '../../..');
+export const DEFAULT_WORKSPACE_ROOT = path.basename(PACKAGE_DIR) === 'dist-server'
+  ? path.resolve(PACKAGE_DIR, '..')
+  : path.resolve(PACKAGE_DIR, '../../..');
 export const DEFAULT_HOST_RUNTIME_JSX_PATH = path.join(
   DEFAULT_WORKSPACE_ROOT,
   'tools',
@@ -567,7 +570,7 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
               shell: false,
               stdio: ['ignore', 'pipe', 'pipe'],
               windowsHide: true,
-              env: { PATH: '/usr/bin:/bin' },
+              env: buildScrubbedChildEnv(),
             });
           } catch (error) {
             rejectClose(error);

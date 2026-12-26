@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { JobProgressPanel } from './JobProgressPanel.tsx';
-import type { NativeJobSummary } from '../lib/api.ts';
+import type { NativeJobSummary, ProjectDesignDnaSummaryDto } from '../lib/api.ts';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -11,6 +11,8 @@ import {
   Play,
   Server,
   ShieldAlert,
+  ShieldCheck,
+  Sparkles,
 } from 'lucide-react';
 import {
   DesignProfile,
@@ -51,197 +53,725 @@ export function resolveFindingWorkspaceSelection(report: IdmlInspectionReport, t
 // 03. TASARIM DNA'SI VIEW
 // ---------------------------------------------------------------------------
 
+function formatReviewBadge(status: string): { label: string; className: string } {
+  if (status === 'approved' || status === 'verified') {
+    return {
+      label: 'Onaylandı',
+      className: 'bg-[#E6F4F1] text-[#004F51] border border-[#99D5CF]',
+    };
+  }
+  if (status === 'rejected') {
+    return {
+      label: 'Reddedildi',
+      className: 'bg-[#FEE2E2] text-[#991B1B] border border-[#FCA5A5]',
+    };
+  }
+  if (status === 'sample-only' || status === 'sample') {
+    return {
+      label: 'Örnek Veri',
+      className: 'bg-[#F5EFE6] text-[#57534E] border border-[#E7E2D8]',
+    };
+  }
+  return {
+    label: 'İnceleme Bekliyor',
+    className: 'bg-[#FFEDD5] text-[#9A3412] border border-[#FDBA74]',
+  };
+}
+
+function formatDriftClassification(classification: 'identical' | 'compatible-evolution' | 'breaking-redesign'): string {
+  if (classification === 'identical') return 'Özdeş Dönem';
+  if (classification === 'compatible-evolution') return 'Uyumlu Evrim';
+  return 'Kırıcı Yeniden Tasarım';
+}
+
 export const DesignDnaView: React.FC<{
   designProfile: DesignProfile;
+  designDna?: ProjectDesignDnaSummaryDto;
   articles?: StructuredArticle[];
-}> = ({ designProfile, articles = [] }) => {
+  idmlCount?: number;
+  isBusy?: boolean;
+  onExtractDesignDna?: (options?: { eraId?: string; eraLabel?: string }) => Promise<void> | void;
+  onReviewRule?: (
+    ruleId: string,
+    payload: {
+      decision: 'approved' | 'rejected';
+      actorId: string;
+      reason: string;
+      expectedEraId?: string;
+      expectedStateVersion: number;
+    }
+  ) => Promise<void> | void;
+  onReviewArchetype?: (
+    archetypeId: string,
+    payload: {
+      decision: 'approved' | 'rejected';
+      actorId: string;
+      reason: string;
+      expectedEraId?: string;
+      expectedStateVersion: number;
+    }
+  ) => Promise<void> | void;
+  onRecordOverride?: (payload: {
+    articleId?: string;
+    targetDesignEraId: string;
+    selectedDesignEraId: string;
+    selectedArchetypeId: string;
+    actorId: string;
+    reason: string;
+    overrideKind?: 're-rank-selection' | 'manual-replacement' | 'reject-recommendation';
+    expectedStateVersion: number;
+  }) => Promise<unknown> | void;
+}> = ({
+  designProfile,
+  designDna,
+  articles = [],
+  idmlCount = 0,
+  isBusy = false,
+  onExtractDesignDna,
+  onReviewRule,
+  onReviewArchetype,
+  onRecordOverride,
+}) => {
+  const activeEraId = designDna?.activeEraId ?? 'era-2026-default';
+  const [selectedEraId, setSelectedEraId] = useState<string>(activeEraId);
+  const [selectedArticleId, setSelectedArticleId] = useState<string>(articles[0]?.articleId ?? '');
+  const [selectedOverrideArchetypeId, setSelectedOverrideArchetypeId] = useState<string>('');
+  const [overrideReason, setOverrideReason] = useState<string>('');
+  const [overrideFeedback, setOverrideFeedback] = useState<string | null>(null);
+  const [overrideError, setOverrideError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedEraId(activeEraId);
+  }, [activeEraId]);
+
+  useEffect(() => {
+    if (articles.length > 0 && !articles.some((a) => a.articleId === selectedArticleId)) {
+      setSelectedArticleId(articles[0].articleId);
+    }
+  }, [articles, selectedArticleId]);
+
+  const richRulesById = new Map((designDna?.rules ?? []).map((r) => [r.ruleId, r]));
+  const richArchetypesById = new Map((designDna?.archetypes ?? []).map((a) => [a.archetypeId, a]));
+
+  const approvedSameEraArchetypes = (designDna?.archetypes ?? []).filter(
+    (arch) =>
+      arch.designEraId === selectedEraId &&
+      arch.status === 'approved' &&
+      arch.provenance.reviewLifecycleStatus === 'approved'
+  );
+
+  useEffect(() => {
+    if (
+      approvedSameEraArchetypes.length > 0 &&
+      !approvedSameEraArchetypes.some((a) => a.archetypeId === selectedOverrideArchetypeId)
+    ) {
+      setSelectedOverrideArchetypeId(approvedSameEraArchetypes[0].archetypeId);
+    } else if (approvedSameEraArchetypes.length === 0 && selectedOverrideArchetypeId) {
+      setSelectedOverrideArchetypeId('');
+    }
+  }, [approvedSameEraArchetypes, selectedOverrideArchetypeId]);
+
   const recommendations = articles.map((article) => ({
     article,
     options: recommendArchetypes(article, designProfile.archetypes),
   }));
+
+  const eraOptions =
+    designDna && designDna.eras.length > 0
+      ? designDna.eras.map((era) => ({ id: era.eraId, label: era.label }))
+      : [{ id: activeEraId, label: activeEraId }];
+
+  const canMutateProject = !designProfile.isSampleData && !isBusy;
+
+  const handleOverrideSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setOverrideFeedback(null);
+    setOverrideError(null);
+    if (!onRecordOverride || !designDna) return;
+    if (!selectedOverrideArchetypeId) {
+      setOverrideError('Değişiklik kaydı için aynı dönemden onaylı bir arketip seçilmelidir.');
+      return;
+    }
+    if (!overrideReason.trim()) {
+      setOverrideError('Lütfen kısa bir editoryal gerekçe girin.');
+      return;
+    }
+    try {
+      await onRecordOverride({
+        ...(selectedArticleId ? { articleId: selectedArticleId } : {}),
+        targetDesignEraId: selectedEraId,
+        selectedDesignEraId: selectedEraId,
+        selectedArchetypeId: selectedOverrideArchetypeId,
+        actorId: 'editor-workbench',
+        reason: overrideReason.trim(),
+        expectedStateVersion: designDna.stateVersion,
+      });
+      setOverrideReason('');
+      setOverrideFeedback('Editoryal değişiklik kaydı yerel oturuma ve özet zincirine işlendi.');
+    } catch (err) {
+      setOverrideError((err as Error).message);
+    }
+  };
+
   return (
-    <div className="space-y-8">
-      <div className="pb-6 border-b border-[#E7E2D8]">
-        <p className="text-xs uppercase tracking-widest text-[#625C56] mb-1">
-          03. Tasarım DNA&apos;sı ve Mizanpaj Arketip Kütüphanesi
-        </p>
-        <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
-          {designProfile.publicationName}
-        </h1>
-        <p className="text-sm text-[#57534E] mt-1 max-w-2xl">
-          Dergi kimliğini oluşturan tipografik sabitler, ızgara (grid) kuralları ve kaynak sayfalara referans veren mizanpaj arketipleri.
-        </p>
+    <div className="space-y-6 max-w-[1120px]">
+      {/* Top Workspace Header */}
+      <div className="pb-5 border-b border-[#E7E2D8] flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4">
+        <div>
+          <span className="inline-block font-mono text-[11px] font-medium text-[#9A3412] bg-[#FFEDD5] px-2 py-0.5 rounded mb-2">
+            03 / TASARIM DNA&apos;SI VE MİZANPAJ ARKETİP KÜTÜPHANESİ
+          </span>
+          <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
+            {designProfile.publicationName}
+          </h1>
+          <p className="text-sm text-[#57534E] mt-1">
+            Ölçümlenmiş tipografi, sayfa geometrisi ve ızgara kuralları
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <label className="sr-only" htmlFor="design-dna-era-select">
+            Dönem Seçimi
+          </label>
+          <select
+            id="design-dna-era-select"
+            aria-label="Dönem Seçimi"
+            value={selectedEraId}
+            onChange={(e) => setSelectedEraId(e.target.value)}
+            className="bg-white border border-[#E7E2D8] rounded-md px-3 py-2 text-xs font-medium text-[#1C1917] focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+          >
+            {eraOptions.map((era) => (
+              <option key={era.id} value={era.id}>
+                Dönem: {era.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            disabled={!canMutateProject || !onExtractDesignDna || idmlCount === 0}
+            onClick={() => onExtractDesignDna?.({ eraId: selectedEraId })}
+            className="inline-flex items-center gap-2 bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium px-4 py-2 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412] focus:ring-offset-1"
+          >
+            <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Tasarım DNA&apos;sını Çıkar</span>
+          </button>
+        </div>
       </div>
 
-      {/* Evidence boundary */}
-      <div className="p-4 bg-[#FEF3C7] border border-[#F59E0B] rounded-md text-xs text-[#92400E] flex items-start gap-3">
-        <Info className="w-4 h-4 shrink-0 mt-0.5" />
+      {/* Evidence Boundary Banner */}
+      <div className="p-4 bg-[#FFF7ED] border border-[#FDBA74] rounded-lg text-xs text-[#7C2D12] flex items-start gap-3">
+        <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-[#9A3412]" aria-hidden="true" />
         <div className="space-y-1">
-          <div className="font-semibold">
-            Kanıta Dayalı Öneriler · Gerçek Stil Ölçümleri Ayrı Tutulur
-          </div>
           {designProfile.isSampleData ? (
             <p>
-              Aşağıdaki <code className="font-mono">DesignProfile</code> ve arketipler <strong>örnek şablon verisidir (<code className="font-mono">status: &quot;sample-only&quot;</code>)</strong>. Aşağıdaki öneriler yalnızca görüntülenen makale yapısıyla arketip rol/yuva eşleşmesini sıralar; gerçek projelere aktarılmaz.
+              <strong className="font-semibold">Kanıt Sınırı (Örnek Veri):</strong> Aşağıdaki{' '}
+              <code className="font-mono">DesignProfile</code> ve arketipler örnek şablon verisidir (
+              <code className="font-mono">status: &quot;sample-only&quot;</code>). Gerçek bir kullanıcı projesi
+              oluşturup <code className="font-mono">.idml</code> dosyası içe aktardığınızda deterministik
+              Tasarım DNA çıkarımı ve inceleme kontrolleri etkinleşir.
             </p>
           ) : (
             <p>
-              Bu proje <strong>kullanıcı projesidir (<code className="font-mono">isSampleData: false</code>)</strong>. IDML geometrisi, stil örnekleri ve DOCX blok rolleri kaynak verisine dayanır. Öneri puanı deterministik yapısal sıralamadır; tasarım uyumu, dizgi sığması veya otomatik öğrenilmiş stil olarak yorumlanamaz.
+              <strong className="font-semibold">Kanıt Sınırı:</strong> Bu çalışma gerçek bir kullanıcı
+              projesidir (<code className="font-mono">isSampleData: false</code>). Tüm ölçümler IDML
+              kaynağından deterministik olarak çıkarılmıştır; çevrimdışı köken doğrulaması yerel InDesign
+              incelemesi tamamlanana kadar doğrulanmamış kabul edilir (
+              <code className="font-mono">
+                isVerifiedRealProvenance: {String(designDna?.offlineProvenanceVerified ?? false)} ·
+                calibratedNativeMeasurement: false
+              </code>
+              ).
             </p>
           )}
         </div>
       </div>
 
-      <section className="space-y-3" aria-labelledby="article-recommendations-heading">
-        <h2 id="article-recommendations-heading" className="text-base font-semibold text-[#1C1917]">
-          Makale İçin Arketip Önerileri ({articles.length})
-        </h2>
-        {articles.length === 0 ? (
-          <p className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs text-[#57534E]">
-            Öneri oluşturmak için bu projede ayrıştırılmış DOCX makalesi gerekir.
-          </p>
-        ) : recommendations.map(({ article, options }) => (
-          <article key={article.articleId} className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-2">
-            <h3 className="font-semibold text-sm text-[#1C1917]">{article.title}</h3>
-            {options.length === 0 ? (
-              <p className="text-xs text-[#57534E]">Kaynak kanıtı bulunan arketip yok; öneri üretilemedi.</p>
-            ) : options.map((option) => (
-              <div key={option.archetypeId} className="p-3 bg-white border border-[#E7E2D8] rounded text-xs space-y-1.5">
-                <div className="flex items-center justify-between gap-3">
-                  <strong className="text-[#1C1917]">{option.label}</strong>
-                  <span className="font-mono text-[#9A3412]">Yapısal puan {option.score} · inceleme gerekli</span>
+      {/* Era Drift Readout */}
+      {designDna && designDna.driftReports.length > 0 && (
+        <section
+          aria-labelledby="era-drift-heading"
+          className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-lg space-y-2.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 id="era-drift-heading" className="text-sm font-semibold text-[#1C1917]">
+              Dönemler Arası Stil Kayması (Era Drift)
+            </h2>
+            <span className="font-mono text-[11px] text-[#57534E]">
+              Aynı dönem yalıtımı etkin · {designDna.driftReports.length} karşılaştırma
+            </span>
+          </div>
+          <div className="space-y-2">
+            {designDna.driftReports.map((report) => (
+              <div
+                key={report.reportId}
+                className="p-3 bg-white border border-[#E7E2D8] rounded-md text-xs space-y-1"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono font-medium text-[#1C1917]">
+                    {report.fromEraId} → {report.toEraId}
+                  </span>
+                  <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-[#FFEDD5] text-[#9A3412]">
+                    {formatDriftClassification(report.classification)} · skor:{' '}
+                    {report.compositeDriftScore}
+                  </span>
                 </div>
-                <p className="text-[#57534E]">{option.rationale}</p>
-                <p className="text-[#57534E]">{option.evidence.join(' · ')}</p>
-                <p className="font-mono text-[11px] text-[#625C56]">
-                  Kaynak: {option.sourceEvidence.map((ref) => `${ref.issueId}, s.${ref.pageIndex} (${ref.sourceFileHash.slice(0, 12)}…)`).join(' · ')}
-                </p>
+                {report.warnings.length > 0 && (
+                  <ul className="list-disc pl-4 text-[#57534E] space-y-0.5">
+                    {report.warnings.map((warning, idx) => (
+                      <li key={idx}>{warning}</li>
+                    ))}
+                  </ul>
+                )}
               </div>
             ))}
-          </article>
-        ))}
+          </div>
+        </section>
+      )}
+
+      {/* Measured Style Readout Strip */}
+      <section aria-label="Ölçümlenmiş Stil Değerleri">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="bg-white border border-[#E7E2D8] rounded-lg px-4 py-3">
+            <span className="text-[11px] font-medium text-[#57534E] block mb-1">Sayfa Boyutu</span>
+            <span className="text-sm font-mono tabular-nums font-semibold text-[#1C1917]">
+              {designProfile.pageDimensionsMm
+                ? `${designProfile.pageDimensionsMm.width} × ${designProfile.pageDimensionsMm.height} mm`
+                : 'Henüz ölçülmedi'}
+            </span>
+          </div>
+          <div className="bg-white border border-[#E7E2D8] rounded-lg px-4 py-3">
+            <span className="text-[11px] font-medium text-[#57534E] block mb-1">
+              Ana Metin / Satır Aralığı
+            </span>
+            <span className="text-sm font-mono tabular-nums font-semibold text-[#1C1917]">
+              {designProfile.globalTokens.primaryBodySizePt !== null &&
+              designProfile.globalTokens.primaryLeadingPt !== null
+                ? `${designProfile.globalTokens.primaryBodySizePt} pt / ${designProfile.globalTokens.primaryLeadingPt} pt`
+                : 'Henüz ölçülmedi'}
+            </span>
+          </div>
+          <div className="bg-white border border-[#E7E2D8] rounded-lg px-4 py-3">
+            <span className="text-[11px] font-medium text-[#57534E] block mb-1">Yazıtipi Ailesi</span>
+            <span className="text-sm font-mono font-semibold text-[#1C1917]">
+              {designProfile.globalTokens.fontFamilies.length > 0
+                ? designProfile.globalTokens.fontFamilies.join(' · ')
+                : 'Henüz çıkarılmadı'}
+            </span>
+          </div>
+          <div className="bg-white border border-[#E7E2D8] rounded-lg px-4 py-3">
+            <span className="text-[11px] font-medium text-[#57534E] block mb-1">
+              Izgara ve Kenar Boşluğu
+            </span>
+            <span className="text-sm font-mono tabular-nums font-semibold text-[#1C1917]">
+              {designProfile.globalTokens.columnGrid}
+            </span>
+          </div>
+        </div>
       </section>
 
-      {/* Global Style Tokens */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-4 p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs">
-        <div>
-          <span className="text-[#625C56] block">Sayfa Boyutu (mm)</span>
-          <span className="text-base font-mono tabular-nums font-semibold text-[#1C1917]">
-            {designProfile.pageDimensionsMm
-              ? `${designProfile.pageDimensionsMm.width} × ${designProfile.pageDimensionsMm.height} mm`
-              : 'Henüz ölçülmedi'}
+      {/* Tasarım Kuralları Section */}
+      <section aria-labelledby="tasarim-kurallari-baslik" className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2
+            id="tasarim-kurallari-baslik"
+            className="text-lg font-serif-editorial font-semibold text-[#1C1917]"
+          >
+            Tasarım Kuralları
+          </h2>
+          <span className="font-mono text-xs text-[#57534E] tabular-nums">
+            {designProfile.rules.length} kural listeleniyor
           </span>
         </div>
-        <div>
-          <span className="text-[#625C56] block">Ana Gövde Puntosu / Satır Aralığı</span>
-          <span className="text-base font-mono tabular-nums font-semibold text-[#1C1917]">
-            {designProfile.globalTokens.primaryBodySizePt !== null &&
-            designProfile.globalTokens.primaryLeadingPt !== null
-              ? `${designProfile.globalTokens.primaryBodySizePt} pt / ${designProfile.globalTokens.primaryLeadingPt} pt`
-              : 'Henüz ölçülmedi'}
-          </span>
-        </div>
-        <div>
-          <span className="text-[#625C56] block">Yazı Tipi Aileleri</span>
-          <span className="font-semibold text-[#1C1917]">
-            {designProfile.globalTokens.fontFamilies.length > 0
-              ? designProfile.globalTokens.fontFamilies.join(' · ')
-              : 'Henüz çıkarılmadı'}
-          </span>
-        </div>
-        <div>
-          <span className="text-[#625C56] block">Izgara ve Marj Sistemi</span>
-          <span className="font-mono text-[#1C1917]">{designProfile.globalTokens.columnGrid}</span>
-        </div>
-      </div>
-
-      {/* Hard and Soft Rules */}
-      <div className="space-y-3">
-        <h2 className="text-base font-semibold text-[#1C1917]">
-          Tasarım Kuralları (Katı ve Esnek Kısıtlar · {designProfile.rules.length})
-        </h2>
         {designProfile.rules.length === 0 ? (
-          <div className="p-6 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs text-[#57534E]">
-            Bu projede henüz kaynakla desteklenen veya onaylanmış tasarım kuralı yok. İçe aktarılan IDML ve DOCX kanıtı incelemeye hazır olduğunda kurallar kullanıcı incelemesiyle eklenebilir.
+          <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-lg text-xs text-[#57534E]">
+            Bu projede henüz kaynakla desteklenen veya onaylanmış tasarım kuralı yok. İçe aktarılan IDML
+            kaynağı hazır olduğunda üstteki <strong>Tasarım DNA&apos;sını Çıkar</strong> eylemiyle aday
+            kuralları üretebilirsiniz.
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {designProfile.rules.map((rule) => (
-              <div
-                key={rule.ruleId}
-                className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-2 text-xs"
-              >
-                <div className="flex items-center justify-between font-mono tabular-nums text-[#57534E]">
-                  <span>
-                    {rule.ruleId} · [{rule.status}]
-                  </span>
-                  <span
-                    className={
-                      rule.enforcement === 'hard'
-                        ? 'text-[#9A3412] font-semibold'
-                        : 'text-[#1E3A8A] font-medium'
-                    }
-                  >
-                    {rule.enforcement === 'hard' ? 'KATI KURAL (Hard)' : 'ESNEK KURAL (Soft)'}
-                  </span>
+          <div className="space-y-3">
+            {designProfile.rules.map((rule) => {
+              const richRule = richRulesById.get(rule.ruleId);
+              const badge = formatReviewBadge(richRule?.provenance.reviewLifecycleStatus ?? rule.status);
+              const canReviewThisRule = canMutateProject && Boolean(onReviewRule) && Boolean(richRule) && Boolean(designDna);
+              return (
+                <div
+                  key={rule.ruleId}
+                  className="bg-white border border-[#E7E2D8] rounded-lg px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                >
+                  <div className="space-y-1 min-w-0">
+                    <h3 className="text-base font-serif-editorial font-semibold text-[#1C1917]">
+                      {rule.title}
+                    </h3>
+                    <p className="text-xs text-[#57534E]">{rule.rationale}</p>
+                    <div className="font-mono text-[11px] text-[#625C56] tabular-nums">
+                      {rule.sourceReferences.join(' · ')} · Destek: {rule.supportCount} ·{' '}
+                      {rule.enforcement === 'hard' ? 'Katı' : 'Esnek'} · kalibre edilmemiş
+                    </div>
+                    {richRule?.provenance.reviewedBy && (
+                      <div className="font-mono text-[11px] text-[#57534E]">
+                        İnceleyen: {richRule.provenance.reviewedBy}
+                        {richRule.provenance.reviewNote ? ` · ${richRule.provenance.reviewNote}` : ''}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <span className={`font-medium text-[11px] px-2.5 py-1 rounded ${badge.className}`}>
+                      {badge.label}
+                    </span>
+                    {!designProfile.isSampleData && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={!canReviewThisRule}
+                          onClick={() =>
+                            designDna &&
+                            onReviewRule?.(rule.ruleId, {
+                              decision: 'approved',
+                              actorId: 'editor-workbench',
+                              reason: 'Editör tarafından yerel inceleme ile onaylandı.',
+                              expectedEraId: selectedEraId,
+                              expectedStateVersion: designDna.stateVersion,
+                            })
+                          }
+                          className="border border-[#E7E2D8] bg-white hover:bg-[#FBF9F5] disabled:opacity-50 text-[#1C1917] text-xs font-medium px-3 py-1.5 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+                        >
+                          Onayla
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canReviewThisRule}
+                          onClick={() =>
+                            designDna &&
+                            onReviewRule?.(rule.ruleId, {
+                              decision: 'rejected',
+                              actorId: 'editor-workbench',
+                              reason: 'Editör tarafından yerel inceleme ile reddedildi.',
+                              expectedEraId: selectedEraId,
+                              expectedStateVersion: designDna.stateVersion,
+                            })
+                          }
+                          className="border border-[#E7E2D8] bg-white hover:bg-[#FBF9F5] disabled:opacity-50 text-[#57534E] text-xs font-medium px-3 py-1.5 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+                        >
+                          Reddet
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
-                <h3 className="text-sm font-semibold text-[#1C1917]">{rule.title}</h3>
-                <p className="text-[#44403C] leading-relaxed">{rule.rationale}</p>
-                <div className="pt-1 text-[11px] font-mono text-[#625C56]">
-                  Kaynak Kanıtı: {rule.sourceReferences.join(' · ')} (Destek: {rule.supportCount})
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
-      </div>
+      </section>
 
-      {/* Layout Archetypes Catalog */}
-      <div className="space-y-3">
-        <h2 className="text-base font-semibold text-[#1C1917]">
-          Kayıtlı Mizanpaj Arketipleri ({designProfile.archetypes.length})
-        </h2>
+      {/* Kayıtlı Mizanpaj Arketipleri Section */}
+      <section aria-labelledby="arketip-listesi-baslik" className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2
+            id="arketip-listesi-baslik"
+            className="text-lg font-serif-editorial font-semibold text-[#1C1917]"
+          >
+            Kayıtlı Mizanpaj Arketipleri
+          </h2>
+          <span className="font-mono text-xs text-[#57534E] tabular-nums">
+            {designProfile.archetypes.length} arketip tanımlı
+          </span>
+        </div>
         {designProfile.archetypes.length === 0 ? (
-          <div className="p-6 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs text-[#57534E]">
-            Bu projede henüz kaynakla desteklenen mizanpaj arketipi yok. Makaleler sayı planına eklenebilir; arketip seçimi için kaynağı ve kanıtı olan bir aday gerekir.
+          <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-lg text-xs text-[#57534E]">
+            Bu projede henüz kaynakla desteklenen mizanpaj arketipi yok. Geçerli bir{' '}
+            <code className="font-mono">.idml</code> arşivi içe aktarıp çıkarım çalıştırdığınızda
+            adaylar burada listelenir.
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {designProfile.archetypes.map((arch) => (
-              <div
-                key={arch.archetypeId}
-                className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-2.5 text-xs"
-              >
-                <div className="flex items-center justify-between font-mono tabular-nums text-[#57534E]">
-                  <span>ID: {arch.archetypeId}</span>
-                  <span className="text-[#9A3412] font-semibold">
-                    Durum: {arch.status} · Rol: {arch.contentRole}
-                  </span>
+            {designProfile.archetypes.map((arch) => {
+              const richArch = richArchetypesById.get(arch.archetypeId);
+              const lifecycle = richArch?.provenance.reviewLifecycleStatus ?? arch.status;
+              const badge = formatReviewBadge(lifecycle);
+              const isApproved = lifecycle === 'approved';
+              const canReviewThisArch =
+                canMutateProject && Boolean(onReviewArchetype) && Boolean(richArch) && Boolean(designDna);
+              const primaryEv = arch.sourceEvidence[0];
+              return (
+                <div
+                  key={arch.archetypeId}
+                  className="bg-white border border-[#E7E2D8] rounded-lg p-5 flex flex-col justify-between gap-4"
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <h3 className="text-base font-serif-editorial font-semibold text-[#1C1917]">
+                        {arch.label}
+                      </h3>
+                      <span
+                        className={`font-medium text-[11px] px-2.5 py-0.5 rounded shrink-0 ${badge.className}`}
+                      >
+                        {badge.label}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#57534E]">
+                      {arch.description || `Rol: ${arch.contentRole} · Yuvalar: ${arch.expectedSlots.join(', ')}`}
+                    </p>
+                    <div className="font-mono text-[11px] text-[#625C56]">
+                      Yuvalar: {arch.expectedSlots.join(' · ')}
+                    </div>
+                    {!isApproved && !designProfile.isSampleData && (
+                      <p className="text-[11px] text-[#9A3412]">
+                        Onaylanmamış adaylar katı kısıt eşleşmesine (<code className="font-mono">evaluateHardConstraints</code>) dahil edilmez.
+                      </p>
+                    )}
+                    {richArch?.provenance.reviewedBy && (
+                      <div className="font-mono text-[11px] text-[#57534E]">
+                        İnceleyen: {richArch.provenance.reviewedBy}
+                        {richArch.provenance.reviewNote ? ` · ${richArch.provenance.reviewNote}` : ''}
+                      </div>
+                    )}
+                  </div>
+                  <div className="pt-3 border-t border-[#E7E2D8] flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] text-[#625C56] tabular-nums">
+                      {primaryEv
+                        ? `${primaryEv.issueId}, s.${primaryEv.pageIndex} · #${primaryEv.sourceFileHash.slice(0, 8)}`
+                        : arch.archetypeId}
+                    </span>
+                    {!designProfile.isSampleData && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={!canReviewThisArch}
+                          onClick={() =>
+                            designDna &&
+                            onReviewArchetype?.(arch.archetypeId, {
+                              decision: 'approved',
+                              actorId: 'editor-workbench',
+                              reason: 'Editör tarafından yerel inceleme ile onaylandı.',
+                              expectedEraId: selectedEraId,
+                              expectedStateVersion: designDna.stateVersion,
+                            })
+                          }
+                          className="border border-[#E7E2D8] bg-white hover:bg-[#FBF9F5] disabled:opacity-50 text-[#1C1917] text-[11px] font-medium px-2.5 py-1 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+                        >
+                          Onayla
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canReviewThisArch}
+                          onClick={() =>
+                            designDna &&
+                            onReviewArchetype?.(arch.archetypeId, {
+                              decision: 'rejected',
+                              actorId: 'editor-workbench',
+                              reason: 'Editör tarafından yerel inceleme ile reddedildi.',
+                              expectedEraId: selectedEraId,
+                              expectedStateVersion: designDna.stateVersion,
+                            })
+                          }
+                          className="border border-[#E7E2D8] bg-white hover:bg-[#FBF9F5] disabled:opacity-50 text-[#57534E] text-[11px] font-medium px-2.5 py-1 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+                        >
+                          Reddet
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
-                <h3 className="text-base font-serif-editorial font-semibold text-[#1C1917]">
-                  {arch.label}
-                </h3>
-                {arch.description && <p className="text-[#44403C]">{arch.description}</p>}
-                <div className="text-[#57534E] font-mono">
-                  Beklenen Yuvalar (Slots): <strong>{arch.expectedSlots.join(' · ')}</strong>
-                </div>
-                <div className="text-[#57534E] font-mono">
-                  Katı Kısıtlar: {arch.hardConstraints.join(' · ')}
-                </div>
-                <div className="pt-1 border-t border-[#E7E2D8] text-[11px] font-mono text-[#625C56]">
-                  Kaynak Kanıtı:{' '}
-                  {arch.sourceEvidence
-                    .map(
-                      (ev) =>
-                        `${ev.issueId} / Sayfa ${ev.pageIndex} (Hash: ${ev.sourceFileHash})`
-                    )
-                    .join(' · ')}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
-      </div>
+      </section>
+
+      {/* Makale İçin Arketip Önerileri & Editoryal Değişiklik Kaydı */}
+      <section
+        aria-labelledby="arketip-onerileri-baslik"
+        className="bg-white border border-[#E7E2D8] rounded-lg p-6 space-y-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E7E2D8]">
+          <div>
+            <h2
+              id="arketip-onerileri-baslik"
+              className="text-lg font-serif-editorial font-semibold text-[#1C1917]"
+            >
+              Makale İçin Arketip Önerileri
+            </h2>
+            <p className="text-xs text-[#57534E] mt-0.5">
+              Editoryal Değişiklik Kaydı — Seçili makale şablonu için aynı dönemden alternatif mizanpaj önerisi
+            </p>
+          </div>
+          <span className="font-mono text-[11px] text-[#57534E]">
+            {designDna
+              ? designDna.chainVerification.valid
+                ? `Açık Kayıt · Zincir Doğrulandı (${designDna.chainVerification.count})`
+                : 'Zincir Doğrulama Hatası'
+              : 'Açık Kayıt'}
+          </span>
+        </div>
+
+        {/* Inline Editorial Override Form */}
+        {!designProfile.isSampleData && (
+          <form onSubmit={handleOverrideSubmit} className="space-y-3">
+            {articles.length > 0 && (
+              <div>
+                <label
+                  htmlFor="override-article-select"
+                  className="block text-xs font-medium text-[#1C1917] mb-1"
+                >
+                  Hedef Makale
+                </label>
+                <select
+                  id="override-article-select"
+                  value={selectedArticleId}
+                  onChange={(e) => setSelectedArticleId(e.target.value)}
+                  className="w-full sm:w-auto min-w-[260px] bg-white border border-[#E7E2D8] rounded-md px-3 py-2 text-xs text-[#1C1917] focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+                >
+                  {articles.map((article) => (
+                    <option key={article.articleId} value={article.articleId}>
+                      {article.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
+              <div className="lg:col-span-4">
+                <label
+                  htmlFor="replacement-archetype"
+                  className="block text-xs font-medium text-[#1C1917] mb-1"
+                >
+                  Yerine Önerilen Arketip
+                </label>
+                <select
+                  id="replacement-archetype"
+                  value={selectedOverrideArchetypeId}
+                  onChange={(e) => setSelectedOverrideArchetypeId(e.target.value)}
+                  disabled={approvedSameEraArchetypes.length === 0 || !canMutateProject}
+                  className="w-full bg-white border border-[#E7E2D8] rounded-md px-3 py-2 text-xs text-[#1C1917] disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+                >
+                  {approvedSameEraArchetypes.length === 0 ? (
+                    <option value="">Önce aynı dönemden bir arketip onaylayın</option>
+                  ) : (
+                    approvedSameEraArchetypes.map((arch) => (
+                      <option key={arch.archetypeId} value={arch.archetypeId}>
+                        {arch.label}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+              <div className="lg:col-span-6">
+                <label
+                  htmlFor="editorial-rationale"
+                  className="block text-xs font-medium text-[#1C1917] mb-1"
+                >
+                  Editoryal Gerekçe
+                </label>
+                <input
+                  id="editorial-rationale"
+                  type="text"
+                  value={overrideReason}
+                  onChange={(e) => setOverrideReason(e.target.value)}
+                  placeholder="Örn: Mimari çizimlerin tam genişlikte okunabilmesi için sütun birleştirme"
+                  className="w-full bg-white border border-[#E7E2D8] rounded-md px-3 py-2 text-xs text-[#1C1917] placeholder:text-[#78716C] focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+                />
+              </div>
+              <div className="lg:col-span-2">
+                <button
+                  type="submit"
+                  disabled={!canMutateProject || approvedSameEraArchetypes.length === 0}
+                  className="w-full bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium px-4 py-2 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+                >
+                  Değişikliği Kaydet
+                </button>
+              </div>
+            </div>
+
+            {overrideFeedback && (
+              <p role="status" className="text-xs text-[#00696A] font-medium">
+                {overrideFeedback}
+              </p>
+            )}
+            {overrideError && (
+              <p role="alert" className="text-xs text-[#991B1B] font-medium">
+                {overrideError}
+              </p>
+            )}
+          </form>
+        )}
+
+        {/* Override Trace Audit History */}
+        {designDna && designDna.overrideTraces.length > 0 && (
+          <div className="space-y-2 pt-3 border-t border-[#E7E2D8]">
+            <h3 className="text-xs font-semibold text-[#1C1917]">
+              Editoryal Değişiklik İzleri (Hash Zinciri · {designDna.overrideTraces.length})
+            </h3>
+            <div className="space-y-2">
+              {designDna.overrideTraces.map((trace) => (
+                <div
+                  key={trace.traceId}
+                  className="p-3 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                >
+                  <div className="space-y-0.5">
+                    <div className="font-medium text-[#1C1917]">
+                      Seçilen Arketip: <code className="font-mono">{trace.selectedArchetypeId}</code>{' '}
+                      <span className="text-[#57534E]">({trace.selectedDesignEraId})</span>
+                    </div>
+                    <p className="text-[#57534E]">{trace.reason}</p>
+                  </div>
+                  <div className="font-mono text-[11px] text-[#625C56] tabular-nums shrink-0">
+                    #{trace.auditSha256.slice(0, 12)} · mutatesHistoricalVectors: false
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Article Structural Recommendations */}
+        <div className="space-y-2 pt-3 border-t border-[#E7E2D8]">
+          <h3 className="text-xs font-semibold text-[#1C1917]">
+            Makale Bazlı Yapısal Sıralama ({articles.length})
+          </h3>
+          {articles.length === 0 ? (
+            <p className="p-3 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs text-[#57534E]">
+              Öneri oluşturmak için bu projede ayrıştırılmış DOCX makalesi gerekir.
+            </p>
+          ) : (
+            recommendations.map(({ article, options }) => (
+              <article
+                key={article.articleId}
+                className="p-3 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-2"
+              >
+                <h4 className="font-semibold text-xs text-[#1C1917]">{article.title}</h4>
+                {options.length === 0 ? (
+                  <p className="text-xs text-[#57534E]">
+                    Kaynak kanıtı bulunan arketip yok; öneri üretilemedi.
+                  </p>
+                ) : (
+                  options.map((option) => (
+                    <div
+                      key={option.archetypeId}
+                      className="p-2.5 bg-white border border-[#E7E2D8] rounded text-xs space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <strong className="text-[#1C1917]">{option.label}</strong>
+                        <span className="font-mono text-[#9A3412]">
+                          Yapısal puan {option.score} · inceleme gerekli
+                        </span>
+                      </div>
+                      <p className="text-[#57534E]">{option.rationale}</p>
+                      <p className="font-mono text-[11px] text-[#625C56]">
+                        Kaynak:{' '}
+                        {option.sourceEvidence
+                          .map((ref) => `${ref.issueId}, s.${ref.pageIndex} (${ref.sourceFileHash.slice(0, 12)}…)`)
+                          .join(' · ')}
+                      </p>
+                    </div>
+                  ))
+                )}
+              </article>
+            ))
+          )}
+        </div>
+      </section>
     </div>
   );
 };
@@ -249,6 +779,195 @@ export const DesignDnaView: React.FC<{
 // ---------------------------------------------------------------------------
 // 07. KALİTE KONTROL (PREFLIGHT & CONSISTENCY) VIEW
 // ---------------------------------------------------------------------------
+
+export interface DocxAccountabilitySummary {
+  articleCount: number;
+  totalSourceBlocks: number;
+  preservedBlocks: number;
+  reviewRequiredBlocks: number;
+  unsupportedBlocks: number;
+  unlinkedFootnotesCount: number;
+  warningsCount: number;
+  inconsistentArticlesCount: number;
+  hasIssues: boolean;
+  status: 'empty' | 'complete' | 'review-required';
+  label: string;
+  detail: string;
+  toneClass: string;
+}
+
+const isNonNegativeInt = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
+export function summarizeDocxAccountability(
+  articles: readonly StructuredArticle[],
+): DocxAccountabilitySummary {
+  if (articles.length === 0) {
+    return {
+      articleCount: 0,
+      totalSourceBlocks: 0,
+      preservedBlocks: 0,
+      reviewRequiredBlocks: 0,
+      unsupportedBlocks: 0,
+      unlinkedFootnotesCount: 0,
+      warningsCount: 0,
+      inconsistentArticlesCount: 0,
+      hasIssues: false,
+      status: 'empty',
+      label: 'Henüz DOCX yazması yok',
+      detail: '',
+      toneClass: 'text-[#625C56]',
+    };
+  }
+
+  let totalSourceBlocks = 0;
+  let preservedBlocks = 0;
+  let reviewRequiredBlocks = 0;
+  let unsupportedBlocks = 0;
+  let unlinkedFootnotesCount = 0;
+  let unlinkedEndnotesCount = 0;
+  let warningsCount = 0;
+  let inconsistentArticlesCount = 0;
+
+  for (const article of articles) {
+    const la = article?.lossAccounting as Partial<StructuredArticle['lossAccounting']> | undefined;
+    const hasValidTotals =
+      Boolean(la) &&
+      isNonNegativeInt(la?.totalSourceBlocks) &&
+      isNonNegativeInt(la?.preservedBlocks) &&
+      isNonNegativeInt(la?.reviewRequiredBlocks) &&
+      isNonNegativeInt(la?.unsupportedBlocks) &&
+      (la?.unlinkedFootnotesCount === undefined || isNonNegativeInt(la.unlinkedFootnotesCount)) &&
+      (la?.unlinkedEndnotesCount === undefined || isNonNegativeInt(la.unlinkedEndnotesCount)) &&
+      Array.isArray(la?.warnings);
+
+    if (isNonNegativeInt(la?.totalSourceBlocks)) totalSourceBlocks += la.totalSourceBlocks;
+    if (isNonNegativeInt(la?.preservedBlocks)) preservedBlocks += la.preservedBlocks;
+    if (isNonNegativeInt(la?.reviewRequiredBlocks)) reviewRequiredBlocks += la.reviewRequiredBlocks;
+    if (isNonNegativeInt(la?.unsupportedBlocks)) unsupportedBlocks += la.unsupportedBlocks;
+    if (isNonNegativeInt(la?.unlinkedFootnotesCount)) unlinkedFootnotesCount += la.unlinkedFootnotesCount;
+    if (isNonNegativeInt(la?.unlinkedEndnotesCount)) unlinkedEndnotesCount += la.unlinkedEndnotesCount;
+    if (Array.isArray(la?.warnings)) warningsCount += la.warnings.length;
+
+    if (!hasValidTotals) {
+      inconsistentArticlesCount += 1;
+      continue;
+    }
+
+    const accountedBlocks =
+      la!.preservedBlocks! + la!.reviewRequiredBlocks! + la!.unsupportedBlocks!;
+    if (la!.totalSourceBlocks! === 0 || accountedBlocks !== la!.totalSourceBlocks!) {
+      inconsistentArticlesCount += 1;
+    }
+  }
+
+  const issueParts: string[] = [];
+  if (unsupportedBlocks > 0) issueParts.push(`${unsupportedBlocks} desteklenmeyen blok`);
+  if (reviewRequiredBlocks > 0) issueParts.push(`${reviewRequiredBlocks} inceleme gereken blok`);
+  if (unlinkedFootnotesCount > 0) issueParts.push(`${unlinkedFootnotesCount} eşleşmemiş dipnot`);
+  if (unlinkedEndnotesCount > 0) issueParts.push(`${unlinkedEndnotesCount} eşleşmemiş sonnot`);
+  if (warningsCount > 0) issueParts.push(`${warningsCount} uyarı`);
+  if (inconsistentArticlesCount > 0) {
+    issueParts.push(`${inconsistentArticlesCount} makalede tutarsız blok muhasebesi`);
+  }
+
+  if (issueParts.length > 0 || totalSourceBlocks === 0 || preservedBlocks !== totalSourceBlocks) {
+    return {
+      articleCount: articles.length,
+      totalSourceBlocks,
+      preservedBlocks,
+      reviewRequiredBlocks,
+      unsupportedBlocks,
+      unlinkedFootnotesCount,
+      warningsCount,
+      inconsistentArticlesCount,
+      hasIssues: true,
+      status: 'review-required',
+      label: 'İnceleme Gerekli',
+      detail: issueParts.length > 0 ? issueParts.join(' · ') : 'Blok muhasebesi doğrulanamadı',
+      toneClass: 'text-[#B45309]',
+    };
+  }
+
+  return {
+    articleCount: articles.length,
+    totalSourceBlocks,
+    preservedBlocks,
+    reviewRequiredBlocks: 0,
+    unsupportedBlocks: 0,
+    unlinkedFootnotesCount: 0,
+    warningsCount: 0,
+    inconsistentArticlesCount: 0,
+    hasIssues: false,
+    status: 'complete',
+    label: '%100 (Sessiz silme yok)',
+    detail: '',
+    toneClass: 'text-[#137A3B]',
+  };
+}
+
+export interface RenderStatusPresentation {
+  panelState: string;
+  statusClassName: string;
+  badgeLabel: string;
+  isVisuallyVerified: boolean;
+  isNativeAppVerified: boolean;
+  notice: string | null;
+}
+
+export function getRenderStatusPresentation(
+  status: string,
+  jobState?: string,
+): RenderStatusPresentation {
+  if (status === 'visually-verified') {
+    return {
+      panelState: jobState ?? 'succeeded',
+      statusClassName: 'text-[#137A3B] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: true,
+      isNativeAppVerified: false,
+      notice: null,
+    };
+  }
+  if (status === 'native-app-verified') {
+    return {
+      panelState: jobState ?? 'succeeded',
+      statusClassName: 'text-[#137A3B] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: false,
+      isNativeAppVerified: true,
+      notice: null,
+    };
+  }
+  if (status === 'structurally-validated') {
+    return {
+      panelState: jobState && jobState !== 'succeeded' ? jobState : 'structurally-validated',
+      statusClassName: 'text-[#B45309] font-semibold',
+      badgeLabel: `${status} (Yerel InDesign doğrulaması yapılmadı)`,
+      isVisuallyVerified: false,
+      isNativeAppVerified: false,
+      notice: 'Yapısal ön doğrulama tamamlandı; yerel Adobe InDesign doğrulaması henüz yapılmadı.',
+    };
+  }
+  if (status === 'failed') {
+    return {
+      panelState: jobState ?? 'failed',
+      statusClassName: 'text-[#DC2626] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: false,
+      isNativeAppVerified: false,
+      notice: null,
+    };
+  }
+  return {
+    panelState: jobState ?? status,
+    statusClassName: 'text-[#B45309] font-semibold',
+    badgeLabel: status,
+    isVisuallyVerified: false,
+    isNativeAppVerified: false,
+    notice: null,
+  };
+}
 
 export const QualityControlView: React.FC<{
   idmlReports: Record<string, IdmlInspectionReport>;
@@ -261,10 +980,8 @@ export const QualityControlView: React.FC<{
     r.findings.map((f) => ({ ...f, fileName: r.fileName, report: r }))
   );
   const totalOrphanStories = reportList.reduce((s, r) => s + r.counts.storiesOrphan, 0);
-  const totalDocxWarnings = articles.reduce(
-    (s, a) => s + a.lossAccounting.warnings.length,
-    0
-  );
+  const docxAccountability = summarizeDocxAccountability(articles);
+  const totalDocxWarnings = docxAccountability.warningsCount;
 
   return (
     <div className="space-y-8">
@@ -287,13 +1004,18 @@ export const QualityControlView: React.FC<{
         </div>
         <div>
           <span className="text-[#625C56] block">DOCX Metin Hesap Verebilirliği</span>
-          <span className="text-base font-mono tabular-nums font-semibold text-[#137A3B]">
-            %100 (Sessiz silme yok)
+          <span className={`text-base font-mono tabular-nums font-semibold ${docxAccountability.toneClass}`}>
+            {docxAccountability.label}
           </span>
+          {docxAccountability.detail && (
+            <span className="block mt-0.5 text-[11px] font-mono tabular-nums text-[#92400E]">
+              {docxAccountability.detail}
+            </span>
+          )}
         </div>
         <div>
           <span className="text-[#625C56] block">DOCX İnceleme Uyarıları</span>
-          <span className="text-base font-mono tabular-nums font-semibold text-[#D97706]">
+          <span className="text-base font-mono tabular-nums font-semibold text-[var(--color-warning-text)]">
             {totalDocxWarnings} uyarı
           </span>
         </div>
@@ -310,7 +1032,12 @@ export const QualityControlView: React.FC<{
         <h2 className="text-base font-semibold text-[#1C1917]">
           1. IDML Yapısal ve Referans Bulguları ({allFindings.length})
         </h2>
-        {allFindings.length === 0 ? (
+        {reportList.length === 0 ? (
+          <p className="text-xs text-[#57534E] flex items-center gap-1.5">
+            <Info className="w-4 h-4 shrink-0" aria-hidden="true" />
+            Henüz gerçek IDML sayısı içe aktarılmadı (No real IDML issue imported).
+          </p>
+        ) : allFindings.length === 0 ? (
           <p className="text-xs text-[#137A3B] flex items-center gap-1.5">
             <CheckCircle2 className="w-4 h-4" />
             Tüm IDML paketleri hatasız doğrulandı.
@@ -366,13 +1093,19 @@ export const QualityControlView: React.FC<{
                     {a.sourceSha256.slice(0, 14)}…
                   </td>
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right">
-                    {a.lossAccounting.totalSourceBlocks}
+                    {isNonNegativeInt(a.lossAccounting?.totalSourceBlocks)
+                      ? a.lossAccounting.totalSourceBlocks
+                      : '—'}
                   </td>
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#137A3B]">
-                    {a.lossAccounting.preservedBlocks}
+                    {isNonNegativeInt(a.lossAccounting?.preservedBlocks)
+                      ? a.lossAccounting.preservedBlocks
+                      : '—'}
                   </td>
-                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#D97706]">
-                    {a.lossAccounting.reviewRequiredBlocks}
+                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[var(--color-warning-text)]">
+                    {isNonNegativeInt(a.lossAccounting?.reviewRequiredBlocks)
+                      ? a.lossAccounting.reviewRequiredBlocks
+                      : '—'}
                   </td>
                 </tr>
               ))}
@@ -398,18 +1131,20 @@ export const QualityControlView: React.FC<{
 // 08. DIŞA AKTARIM (EXPORTS & RENDER ADAPTERS) VIEW
 // ---------------------------------------------------------------------------
 
+type DurableInspectionResult = {
+  jobId: string;
+  status: string;
+  job?: { jobId: string; state: string; jobVersion: number };
+  artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
+  warnings: string[];
+};
+
 export const ExportView: React.FC<{
   projectId: string;
   plan: VersionedIssuePlan | null;
   idmlReports: Record<string, IdmlInspectionReport>;
   files: UploadedFileRecord[];
-  onRunRenderJob: (adapterId: string, sourceFileId: string, idempotencyKey: string) => Promise<{
-    jobId: string;
-    status: string;
-    job?: { jobId: string; state: string; jobVersion: number };
-    artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
-    warnings: string[];
-  }>;
+  onRunRenderJob: (adapterId: string, sourceFileId: string, idempotencyKey: string) => Promise<DurableInspectionResult>;
   onGenerateProductionOutput: (sourceFileId: string, idempotencyKey: string) => Promise<{
     jobId: string;
     status: string;
@@ -421,12 +1156,14 @@ export const ExportView: React.FC<{
   isBusy: boolean;
 }> = ({ projectId, plan, idmlReports, files, onRunRenderJob, onGenerateProductionOutput, onLoadJobHistory, isBusy }) => {
   const [renderResult, setRenderResult] = useState<{
-    jobId: string;
-    status: string;
-    job?: { jobId: string; state: string; jobVersion: number };
-    artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
-    warnings: string[];
+    projectId: string;
+    result: DurableInspectionResult;
   } | null>(null);
+  const [renderError, setRenderError] = useState<{
+    projectId: string;
+    message: string;
+  } | null>(null);
+  const [runningInspectionProjectId, setRunningInspectionProjectId] = useState<string | null>(null);
   const [productionResult, setProductionResult] = useState<{
     jobId: string;
     status: string;
@@ -440,6 +1177,12 @@ export const ExportView: React.FC<{
   const [isLoadingJobHistory, setIsLoadingJobHistory] = useState(false);
   const [jobHistoryError, setJobHistoryError] = useState<string | null>(null);
   const jobHistoryRequestId = useRef(0);
+  const projectEpochRef = useRef(0);
+  const inspectionRequestIdRef = useRef(0);
+
+  const visibleRenderResult = renderResult?.projectId === projectId ? renderResult.result : null;
+  const visibleRenderError = renderError?.projectId === projectId ? renderError.message : null;
+  const isRunningInspection = runningInspectionProjectId === projectId;
 
   const refreshJobHistory = async () => {
     const requestId = ++jobHistoryRequestId.current;
@@ -456,9 +1199,21 @@ export const ExportView: React.FC<{
   };
 
   useEffect(() => {
+    projectEpochRef.current += 1;
+    inspectionRequestIdRef.current += 1;
+    setRenderResult(null);
+    setRenderError(null);
+    setRunningInspectionProjectId(null);
+    setProductionResult(null);
+    setProductionError(null);
+    setIsGeneratingProduction(false);
     setJobHistory([]);
     void refreshJobHistory();
-    return () => { jobHistoryRequestId.current += 1; };
+    return () => {
+      jobHistoryRequestId.current += 1;
+      projectEpochRef.current += 1;
+      inspectionRequestIdRef.current += 1;
+    };
   }, [projectId]);
 
   const reportList = Object.values(idmlReports);
@@ -466,23 +1221,49 @@ export const ExportView: React.FC<{
     files.find((file) => file.kind === 'idml')?.fileId;
   const handleGenerateProductionOutput = async () => {
     if (!sourceFileId) return;
+    const operationEpoch = projectEpochRef.current;
     setProductionError(null);
     setIsGeneratingProduction(true);
     try {
-      setProductionResult(await onGenerateProductionOutput(sourceFileId, globalThis.crypto.randomUUID()));
+      const result = await onGenerateProductionOutput(sourceFileId, globalThis.crypto.randomUUID());
+      if (operationEpoch !== projectEpochRef.current) return;
+      setProductionResult(result);
       await refreshJobHistory();
     } catch (error) {
+      if (operationEpoch !== projectEpochRef.current) return;
       setProductionError((error as Error).message);
     } finally {
-      setIsGeneratingProduction(false);
+      if (operationEpoch === projectEpochRef.current) {
+        setIsGeneratingProduction(false);
+      }
     }
   };
-  const runDurableInspection = (adapterId: string) => {
-    if (!sourceFileId) return Promise.reject(new Error('IDML kaynak dosyası bulunamadı.'));
-    return onRunRenderJob(adapterId, sourceFileId, globalThis.crypto.randomUUID()).then(async (result) => {
+  const handleRunDurableInspection = async (adapterId: string) => {
+    const targetProjectId = projectId;
+    const operationEpoch = projectEpochRef.current;
+    const requestId = ++inspectionRequestIdRef.current;
+    if (!sourceFileId) {
+      setRenderError({ projectId: targetProjectId, message: 'IDML kaynak dosyası bulunamadı.' });
+      return;
+    }
+    setRenderError(null);
+    setRunningInspectionProjectId(targetProjectId);
+    try {
+      const result = await onRunRenderJob(adapterId, sourceFileId, globalThis.crypto.randomUUID());
+      if (operationEpoch !== projectEpochRef.current || requestId !== inspectionRequestIdRef.current) return;
+      setRenderResult({ projectId: targetProjectId, result });
       await refreshJobHistory();
-      return result;
-    });
+    } catch (error) {
+      if (operationEpoch !== projectEpochRef.current || requestId !== inspectionRequestIdRef.current) return;
+      setRenderError({
+        projectId: targetProjectId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      if (operationEpoch === projectEpochRef.current && requestId === inspectionRequestIdRef.current) {
+        setRunningInspectionProjectId(null);
+      }
+    }
   };
 
   const handleDownloadReport = (rep: IdmlInspectionReport) => {
@@ -627,12 +1408,9 @@ export const ExportView: React.FC<{
             </p>
             <button
               type="button"
-              disabled={isBusy}
-              onClick={async () => {
-                const res = await runDurableInspection('dry-run-structural-validator');
-                setRenderResult(res);
-              }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#1C1917] hover:bg-[#292524] rounded whitespace-nowrap"
+              disabled={isBusy || isRunningInspection}
+              onClick={() => void handleRunDurableInspection('dry-run-structural-validator')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#1C1917] hover:bg-[#292524] disabled:opacity-50 rounded whitespace-nowrap"
             >
               <Play className="w-3.5 h-3.5" />
               <span>Yapısal Dry-Run Doğrulamasını Çalıştır</span>
@@ -648,12 +1426,9 @@ export const ExportView: React.FC<{
             </p>
             <button
               type="button"
-              disabled={isBusy}
-              onClick={async () => {
-                const res = await runDurableInspection('adobe-indesign-uxp-bridge');
-                setRenderResult(res);
-              }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#9A3412] border border-[#9A3412] hover:bg-[#FFEDD5] rounded whitespace-nowrap"
+              disabled={isBusy || isRunningInspection}
+              onClick={() => void handleRunDurableInspection('adobe-indesign-uxp-bridge')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#9A3412] border border-[#9A3412] hover:bg-[#FFEDD5] disabled:opacity-50 rounded whitespace-nowrap"
             >
               <ShieldAlert className="w-3.5 h-3.5" />
               <span>InDesign Adaptör Durumunu Sorgula</span>
@@ -661,37 +1436,53 @@ export const ExportView: React.FC<{
           </div>
         </div>
 
-        {renderResult && (
-          <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
-            <JobProgressPanel jobId={renderResult.job?.jobId ?? renderResult.jobId} state={renderResult.job?.state ?? (renderResult.status === 'structurally-validated' || renderResult.status === 'visually-verified' ? 'succeeded' : renderResult.status)} jobVersion={renderResult.job?.jobVersion} warnings={renderResult.warnings} />
-            <div>
-              <strong>İş Kimliği (jobId):</strong> {renderResult.jobId} ·{' '}
-              <strong>Durum (RenderStatus):</strong>{' '}
-              <span
-                className={
-                  renderResult.status === 'structurally-validated'
-                    ? 'text-[#137A3B] font-semibold'
-                    : 'text-[#B45309] font-semibold'
-                }
-              >
-                {renderResult.status}
-              </span>
-            </div>
-            <div>
-              <strong>Üretilen Çıktılar (Artifacts):</strong>{' '}
-              {renderResult.artifacts.length === 0
-                ? 'Yok (Yerel InDesign bağlı değil)'
-                : renderResult.artifacts
-                    .map((a) => `${a.fileId} [${a.kind} / ${a.validationStatus}]`)
-                    .join(', ')}
-            </div>
-            {renderResult.warnings.map((w, i) => (
-              <div key={i} className="text-[#92400E]">
-                Uyarı: {w}
-              </div>
-            ))}
-          </div>
+        {visibleRenderError && (
+          <p role="alert" className="text-xs text-[#DC2626]">
+            {visibleRenderError}
+          </p>
         )}
+
+        {visibleRenderResult && (() => {
+          const presentation = getRenderStatusPresentation(
+            visibleRenderResult.status,
+            visibleRenderResult.job?.state,
+          );
+          return (
+            <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
+              <JobProgressPanel
+                jobId={visibleRenderResult.job?.jobId ?? visibleRenderResult.jobId}
+                state={presentation.panelState}
+                jobVersion={visibleRenderResult.job?.jobVersion}
+                warnings={visibleRenderResult.warnings}
+              />
+              <div>
+                <strong>İş Kimliği (jobId):</strong> {visibleRenderResult.jobId} ·{' '}
+                <strong>Durum (RenderStatus):</strong>{' '}
+                <span className={presentation.statusClassName}>
+                  {presentation.badgeLabel}
+                </span>
+              </div>
+              {presentation.notice && (
+                <div className="text-[#92400E]">
+                  {presentation.notice}
+                </div>
+              )}
+              <div>
+                <strong>Üretilen Çıktılar (Artifacts):</strong>{' '}
+                {visibleRenderResult.artifacts.length === 0
+                  ? 'Yok (Yerel InDesign bağlı değil)'
+                  : visibleRenderResult.artifacts
+                      .map((a) => `${a.fileId} [${a.kind} / ${a.validationStatus}]`)
+                      .join(', ')}
+              </div>
+              {visibleRenderResult.warnings.map((w, i) => (
+                <div key={i} className="text-[#92400E]">
+                  Uyarı: {w}
+                </div>
+              ))}
+            </div>
+          );
+        })()}
       </div>
     </div>
   );

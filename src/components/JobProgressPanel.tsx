@@ -1,10 +1,18 @@
 import React from 'react';
 
-type JobState = 'queued' | 'running' | 'succeeded' | 'failed' | 'unknown-outcome' | 'reconciliation-required';
+type JobState =
+  | 'queued'
+  | 'running'
+  | 'structurally-validated'
+  | 'succeeded'
+  | 'failed'
+  | 'unknown-outcome'
+  | 'reconciliation-required';
 
 const STATE_LABELS: Record<JobState, string> = {
   queued: 'Kuyrukta',
   running: 'Çalışıyor',
+  'structurally-validated': 'Yapısal doğrulandı (Yerel InDesign doğrulanmadı)',
   succeeded: 'Tamamlandı',
   failed: 'Başarısız',
   'unknown-outcome': 'Sonuç bilinmiyor',
