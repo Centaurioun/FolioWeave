@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, writeFile, readdir } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, writeFile, readdir, mkdir, symlink, link, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -404,4 +404,402 @@ test('V2 composition lifecycle and artifact identities survive restart with job 
   assert.equal(reopened.findCompositionByRequestDigest(project.projectId, record.requestDigest)?.jobId, 'job-v2-test');
   assert.throws(() => reopened.saveIssueComposition({ ...record, lifecycleStatus: 'reconciliation-required', ...artifactIds, updatedAt: now }), /LIFECYCLE_TRANSITION_INVALID/);
   assert.throws(() => reopened.saveIssueComposition({ ...record, lifecycleStatus: 'completed', ...artifactIds, derivativeSha256: crypto.createHash('sha256').update('different').digest('hex'), updatedAt: now }), /ARTIFACT_IDENTITY_CHANGED/);
+});
+
+const VALID_PNG_HEADER = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+function makeValidPng(totalBytes: number, fillByte = 0x2a): Buffer {
+  assert.ok(totalBytes >= VALID_PNG_HEADER.length);
+  return Buffer.concat([VALID_PNG_HEADER, Buffer.alloc(totalBytes - VALID_PNG_HEADER.length, fillByte)]);
+}
+
+test('startup reconciliation accounts for legacy unsupported/rejected retained blobs and unreferenced blobs without modifying them', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-storage-reconcile-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  const first = new ProjectRepository(root);
+  await first.ensureInitialized();
+  const project = first.createProject({ name: 'Legacy Storage', publicationTitle: 'Journal' });
+
+  // Create unsupported (.indd) and rejected (.docx) manifest records, then plant legacy physical .blob files
+  const legacyUnsupportedPayload = Buffer.alloc(4096, 0x41);
+  const indd = await first.ingestBuffer(project.projectId, 'legacy.indd', legacyUnsupportedPayload, false);
+  const legacyRejectedPayload = Buffer.alloc(2048, 0x42);
+  await assert.rejects(first.ingestBuffer(project.projectId, 'legacy-broken.docx', legacyRejectedPayload, false));
+  const rejectedRecord = first.getWorkspaceSnapshot(project.projectId)!.files.find((f) => f.originalName === 'legacy-broken.docx')!;
+
+  const blobsDir = path.join(root, 'source-bytes');
+  const legacyUnsupportedBlobPath = path.join(blobsDir, `${indd.file.fileId}.blob`);
+  const legacyRejectedBlobPath = path.join(blobsDir, `${rejectedRecord.fileId}.blob`);
+  const unreferencedBlobPath = path.join(blobsDir, 'file-deadbeef.blob');
+  const unreferencedPayload = Buffer.alloc(1024, 0x43);
+
+  await writeFile(legacyUnsupportedBlobPath, legacyUnsupportedPayload, { mode: 0o600 });
+  await writeFile(legacyRejectedBlobPath, legacyRejectedPayload, { mode: 0o600 });
+  await writeFile(unreferencedBlobPath, unreferencedPayload, { mode: 0o600 });
+
+  const baselineActiveBytes = first.getSourceStorageAccounting().activeBytes;
+  const expectedRetained = legacyUnsupportedPayload.byteLength + legacyRejectedPayload.byteLength;
+  const expectedUnreferenced = unreferencedPayload.byteLength;
+  const expectedTotal = baselineActiveBytes + expectedRetained + expectedUnreferenced;
+
+  // Reopen with exact cap leaving 512 bytes of headroom
+  const reopened = new ProjectRepository(root, undefined, { maxStoredBytes: expectedTotal + 512 });
+  await reopened.ensureInitialized();
+
+  const accounting = reopened.getSourceStorageAccounting();
+  assert.equal(accounting.reliable, true);
+  assert.equal(accounting.unreliableReason, null);
+  assert.equal(accounting.writerConcurrencyModel, 'single-process-single-repository-instance');
+  assert.equal(accounting.activeBytes, baselineActiveBytes);
+  assert.equal(accounting.retainedLegacyBytes, expectedRetained);
+  assert.equal(accounting.retainedLegacyBlobCount, 2);
+  assert.equal(accounting.unreferencedBytes, expectedUnreferenced);
+  assert.equal(accounting.unreferencedBlobCount, 1);
+  assert.equal(accounting.totalAccountedBytes, expectedTotal);
+
+  // Legacy records remain inaccessible via getFileBuffer and untouched on disk
+  assert.equal(reopened.getFile(indd.file.fileId)?.status, 'unsupported');
+  assert.equal(reopened.getFileBuffer(indd.file.fileId), undefined);
+  assert.equal(reopened.getFile(rejectedRecord.fileId)?.status, 'rejected');
+  assert.equal(reopened.getFileBuffer(rejectedRecord.fileId), undefined);
+  assert.deepEqual(await readFile(legacyUnsupportedBlobPath), legacyUnsupportedPayload);
+  assert.deepEqual(await readFile(legacyRejectedBlobPath), legacyRejectedPayload);
+  assert.deepEqual(await readFile(unreferencedBlobPath), unreferencedPayload);
+
+  // Exact byte-limit boundary: 513 bytes refused, 512 bytes admitted, next 16 bytes refused
+  const blobsBeforeRefusal = new Set(await readdir(blobsDir));
+  await assert.rejects(
+    reopened.ingestBuffer(project.projectId, 'one-over.png', makeValidPng(513), false),
+    /CALISMA_ALANI_DEPOLAMA_LIMITI_ASILDI/,
+  );
+  assert.deepEqual(new Set(await readdir(blobsDir)), blobsBeforeRefusal);
+
+  const exactFit = await reopened.ingestBuffer(project.projectId, 'exact-fit.png', makeValidPng(512), false);
+  assert.equal(exactFit.file.status, 'parsed');
+  assert.equal(reopened.getSourceStorageAccounting().totalAccountedBytes, expectedTotal + 512);
+  assert.equal(reopened.getSourceStorageAccounting().activeBytes, baselineActiveBytes + 512);
+
+  await assert.rejects(
+    reopened.ingestBuffer(project.projectId, 'after-exact-cap.png', makeValidPng(16), false),
+    /CALISMA_ALANI_DEPOLAMA_LIMITI_ASILDI/,
+  );
+});
+
+test('maxStoredFiles preserves logical active file-count semantics while retained and unreferenced blobs count toward maxStoredBytes', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-logical-count-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  const first = new ProjectRepository(root);
+  await first.ensureInitialized();
+  const project = first.createProject({ name: 'Logical Count', publicationTitle: 'Journal' });
+  const indd = await first.ingestBuffer(project.projectId, 'legacy.indd', Buffer.alloc(500, 0x11), false);
+  await writeFile(path.join(root, 'source-bytes', `${indd.file.fileId}.blob`), Buffer.alloc(500, 0x11), { mode: 0o600 });
+  await writeFile(path.join(root, 'source-bytes', 'file-11223344.blob'), Buffer.alloc(600, 0x22), { mode: 0o600 });
+
+  // 5 demo active files exist; allow 6 active files so 1 more active upload must succeed despite 2 extra non-active blobs on disk
+  const reopened = new ProjectRepository(root, undefined, { maxStoredFiles: 6, maxStoredBytes: 10 * 1024 * 1024 });
+  await reopened.ensureInitialized();
+  const before = reopened.getSourceStorageAccounting();
+  assert.equal(before.activeFileCount, 5);
+  assert.equal(before.retainedLegacyBlobCount, 1);
+  assert.equal(before.unreferencedBlobCount, 1);
+
+  await reopened.ingestBuffer(project.projectId, 'sixth-active.png', makeValidPng(64), false);
+  assert.equal(reopened.getSourceStorageAccounting().activeFileCount, 6);
+
+  await assert.rejects(
+    reopened.ingestBuffer(project.projectId, 'seventh-active.png', makeValidPng(64), false),
+    /CALISMA_ALANI_DOSYA_LIMITI_ASILDI/,
+  );
+});
+
+test('concurrent admissions within a single ProjectRepository instance enforce maxStoredBytes without oversubscription', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-concurrent-admission-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  const seed = new ProjectRepository(root);
+  await seed.ensureInitialized();
+  const project = seed.createProject({ name: 'Concurrency', publicationTitle: 'Journal' });
+  const baselineBytes = seed.getSourceStorageAccounting().totalAccountedBytes;
+
+  const docxPayload = await buildSyntheticDocxBuffer('simple-article');
+  const cap = baselineBytes + docxPayload.byteLength * 2;
+  const repo = new ProjectRepository(root, undefined, { maxStoredBytes: cap });
+  await repo.ensureInitialized();
+
+  // Launch 5 concurrent async DOCX admissions; at most 2 can fit under maxStoredBytes
+  const outcomes = await Promise.allSettled(
+    Array.from({ length: 5 }, (_, index) =>
+      repo.ingestBuffer(project.projectId, `concurrent-${index}.docx`, docxPayload, false),
+    ),
+  );
+  const fulfilled = outcomes.filter((r) => r.status === 'fulfilled');
+  const rejected = outcomes.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+  assert.equal(fulfilled.length, 2);
+  assert.equal(rejected.length, 3);
+  for (const failure of rejected) {
+    assert.match(String(failure.reason), /CALISMA_ALANI_DEPOLAMA_LIMITI_ASILDI/);
+  }
+  const accounting = repo.getSourceStorageAccounting();
+  assert.equal(accounting.totalAccountedBytes, cap);
+  assert.equal(accounting.unreferencedBytes, 0);
+  const diskBlobs = await readdir(path.join(root, 'source-bytes'));
+  assert.equal(diskBlobs.length, accounting.activeFileCount);
+});
+
+test('definite pre-commit failure restores byte accounting on confirmed unlink while uncertain post-rename durability retains bytes', async (t) => {
+  // 1. Definite pre-commit failures (manifest-write and manifest-rename) with confirmed unlink
+  for (const stage of ['manifest-write', 'manifest-rename'] as const) {
+    const root = await mkdtemp(path.join(os.tmpdir(), `folioweave-precommit-${stage}-`));
+    t.after(async () => rm(root, { recursive: true, force: true }));
+    let activeFault: string | null = null;
+    const repo = new ProjectRepository(root, (current) => {
+      if (current === activeFault) throw new Error(`injected ${current}`);
+    });
+    await repo.ensureInitialized();
+    const project = repo.createProject({ name: 'Precommit', publicationTitle: 'Journal' });
+    const before = repo.getSourceStorageAccounting();
+    const blobsBefore = new Set(await readdir(path.join(root, 'source-bytes')));
+
+    activeFault = stage;
+    await assert.rejects(repo.ingestBuffer(project.projectId, 'rollback.png', makeValidPng(256), false), /injected/);
+    activeFault = null;
+
+    const after = repo.getSourceStorageAccounting();
+    assert.equal(after.activeBytes, before.activeBytes);
+    assert.equal(after.unreferencedBytes, 0);
+    assert.equal(after.totalAccountedBytes, before.totalAccountedBytes);
+    assert.equal(after.reliable, true);
+    assert.deepEqual(new Set(await readdir(path.join(root, 'source-bytes'))), blobsBefore);
+  }
+
+  // 2. Uncertain post-rename durability (manifest-directory-fsync) preserves blob and retains its bytes in accounting
+  const uncertainRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-uncertain-durability-'));
+  t.after(async () => rm(uncertainRoot, { recursive: true, force: true }));
+  let failDirSync = false;
+  const repo = new ProjectRepository(uncertainRoot, (stage) => {
+    if (stage === 'manifest-directory-fsync' && failDirSync) throw new Error('injected dir fsync');
+  });
+  await repo.ensureInitialized();
+  const project = repo.createProject({ name: 'Uncertain', publicationTitle: 'Journal' });
+  const before = repo.getSourceStorageAccounting();
+  const payload = makeValidPng(384);
+
+  failDirSync = true;
+  await assert.rejects(repo.ingestBuffer(project.projectId, 'uncertain.png', payload, false), /injected dir fsync/);
+  failDirSync = false;
+
+  const afterFailure = repo.getSourceStorageAccounting();
+  assert.equal(afterFailure.activeBytes, before.activeBytes);
+  assert.equal(afterFailure.unreferencedBytes, payload.byteLength);
+  assert.equal(afterFailure.unreferencedBlobCount, 1);
+  assert.equal(afterFailure.totalAccountedBytes, before.totalAccountedBytes + payload.byteLength);
+  assert.equal(afterFailure.reliable, false);
+  assert.equal(afterFailure.unreliableReason, 'PERSISTENCE_STATE_UNCERTAIN');
+
+  // Existing data remains readable, new writes fail closed
+  assert.ok(repo.getWorkspaceSnapshot(project.projectId));
+  await assert.rejects(
+    repo.ingestBuffer(project.projectId, 'blocked.png', makeValidPng(32), false),
+    /PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED/,
+  );
+
+  // Restart reconciles the renamed manifest and promotes the preserved .blob into activeBytes
+  const reopened = new ProjectRepository(uncertainRoot);
+  await reopened.ensureInitialized();
+  const reconciled = reopened.getSourceStorageAccounting();
+  assert.equal(reconciled.reliable, true);
+  assert.equal(reconciled.unreferencedBytes, 0);
+  assert.equal(reconciled.activeBytes, before.activeBytes + payload.byteLength);
+  assert.equal(reconciled.totalAccountedBytes, before.totalAccountedBytes + payload.byteLength);
+});
+
+test('failed blob cleanup retains unreferenced bytes against quota until subsequent reconciliation observes cleanup', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-failed-cleanup-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  const seed = new ProjectRepository(root);
+  await seed.ensureInitialized();
+  const project = seed.createProject({ name: 'Cleanup Fault', publicationTitle: 'Journal' });
+  const baselineBytes = seed.getSourceStorageAccounting().totalAccountedBytes;
+
+  let failManifestWrite = false;
+  let failBlobCleanup = false;
+  const payloadSize = 512;
+  const repo = new ProjectRepository(
+    root,
+    (stage) => {
+      if (stage === 'manifest-write' && failManifestWrite) throw new Error('injected manifest-write');
+      if (stage === 'blob-cleanup' && failBlobCleanup) throw new Error('injected blob-cleanup');
+    },
+    { maxStoredBytes: baselineBytes + payloadSize },
+  );
+  await repo.ensureInitialized();
+  const blobsBefore = new Set(await readdir(path.join(root, 'source-bytes')));
+
+  failManifestWrite = true;
+  failBlobCleanup = true;
+  await assert.rejects(repo.ingestBuffer(project.projectId, 'leaked.png', makeValidPng(payloadSize), false), /injected manifest-write/);
+  failManifestWrite = false;
+  failBlobCleanup = false;
+
+  const afterFailedCleanup = repo.getSourceStorageAccounting();
+  assert.equal(afterFailedCleanup.activeBytes, baselineBytes);
+  assert.equal(afterFailedCleanup.unreferencedBytes, payloadSize);
+  assert.equal(afterFailedCleanup.unreferencedBlobCount, 1);
+  assert.equal(afterFailedCleanup.totalAccountedBytes, baselineBytes + payloadSize);
+
+  // Quota must refuse a new upload because the uncleaned .blob still consumes the remaining capacity
+  await assert.rejects(
+    repo.ingestBuffer(project.projectId, 'cannot-fit.png', makeValidPng(64), false),
+    /CALISMA_ALANI_DEPOLAMA_LIMITI_ASILDI/,
+  );
+
+  // Reconciling while the leaked .blob still exists on disk confirms it remains accounted
+  const stillLeaked = repo.reconcileSourceStorageAccounting();
+  assert.equal(stillLeaked.unreferencedBytes, payloadSize);
+  assert.equal(stillLeaked.unreferencedBlobCount, 1);
+  assert.equal(stillLeaked.reliable, true);
+
+  // Restart also discovers and accounts for the leaked .blob
+  const reopened = new ProjectRepository(root, undefined, { maxStoredBytes: baselineBytes + payloadSize });
+  await reopened.ensureInitialized();
+  assert.equal(reopened.getSourceStorageAccounting().unreferencedBytes, payloadSize);
+  await assert.rejects(
+    reopened.ingestBuffer(project.projectId, 'still-blocked.png', makeValidPng(64), false),
+    /CALISMA_ALANI_DEPOLAMA_LIMITI_ASILDI/,
+  );
+
+  // After manual operator removal of the orphan .blob, reconciliation reclaims quota cleanly
+  const blobsAfter = await readdir(path.join(root, 'source-bytes'));
+  const leakedName = blobsAfter.find((name) => !blobsBefore.has(name))!;
+  assert.ok(leakedName);
+  await unlink(path.join(root, 'source-bytes', leakedName));
+
+  const reclaimed = repo.reconcileSourceStorageAccounting();
+  assert.equal(reclaimed.unreferencedBytes, 0);
+  assert.equal(reclaimed.unreferencedBlobCount, 0);
+  assert.equal(reclaimed.totalAccountedBytes, baselineBytes);
+
+  const admitted = await repo.ingestBuffer(project.projectId, 'now-fits.png', makeValidPng(payloadSize), false);
+  assert.equal(admitted.file.status, 'parsed');
+});
+
+test('existing over-limit projects remain readable while new storage-increasing writes are refused', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-over-limit-readable-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  const first = new ProjectRepository(root);
+  await first.ensureInitialized();
+  const project = first.createProject({ name: 'Existing Over Limit', publicationTitle: 'Journal' });
+  const savedPng = makeValidPng(1024, 0x5a);
+  const uploaded = await first.ingestBuffer(project.projectId, 'existing.png', savedPng, false);
+
+  // Reopen with a cap far below current physical storage
+  const reopened = new ProjectRepository(root, undefined, { maxStoredBytes: 64 });
+  await reopened.ensureInitialized();
+
+  assert.equal(reopened.listProjects().some((p) => p.projectId === project.projectId), true);
+  const snapshot = reopened.getWorkspaceSnapshot(project.projectId);
+  assert.ok(snapshot);
+  assert.deepEqual(reopened.getFileBuffer(uploaded.file.fileId), savedPng);
+  assert.ok(reopened.getSourceStorageAccounting().totalAccountedBytes > 64);
+
+  await assert.rejects(
+    reopened.ingestBuffer(project.projectId, 'new-blocked.png', makeValidPng(32), false),
+    /CALISMA_ALANI_DEPOLAMA_LIMITI_ASILDI/,
+  );
+});
+
+test('unexpected symlinks, non-regular entries, hard-linked blobs, and metadata inconsistencies fail closed for writes without exposing paths or modifying data', async (t) => {
+  const cases: Array<{
+    name: string;
+    expectedReason: string;
+    setup: (root: string, blobsDir: string, projectId: string, repo: ProjectRepository) => Promise<string>;
+  }> = [
+    {
+      name: 'unexpected symlink',
+      expectedReason: 'UNEXPECTED_SYMLINK_IN_SOURCE_STORAGE',
+      setup: async (root, blobsDir) => {
+        const externalSecret = path.join(root, 'secret-outside-target.txt');
+        await writeFile(externalSecret, 'TOP_SECRET_CONTENT_DO_NOT_LEAK', { mode: 0o600 });
+        await symlink(externalSecret, path.join(blobsDir, 'file-aaaaaaaa.blob'));
+        return externalSecret;
+      },
+    },
+    {
+      name: 'unexpected non-regular entry (subdirectory)',
+      expectedReason: 'UNEXPECTED_NON_REGULAR_ENTRY_IN_SOURCE_STORAGE',
+      setup: async (_root, blobsDir) => {
+        const nestedDir = path.join(blobsDir, 'unexpected-subdir.blob');
+        await mkdir(nestedDir, { mode: 0o700 });
+        return nestedDir;
+      },
+    },
+    {
+      name: 'hard-linked blob entry',
+      expectedReason: 'HARD_LINKED_SOURCE_BLOB_DETECTED',
+      setup: async (root, blobsDir) => {
+        const externalTarget = path.join(root, 'hardlink-origin.bin');
+        await writeFile(externalTarget, Buffer.alloc(128, 0x77), { mode: 0o600 });
+        await link(externalTarget, path.join(blobsDir, 'file-bbbbbbbb.blob'));
+        return externalTarget;
+      },
+    },
+    {
+      name: 'retained legacy blob size metadata mismatch',
+      expectedReason: 'RETAINED_LEGACY_BLOB_SIZE_MISMATCH',
+      setup: async (_root, blobsDir, projectId, repo) => {
+        const indd = await repo.ingestBuffer(projectId, 'mismatch.indd', Buffer.alloc(300, 0x33), false);
+        const legacyPath = path.join(blobsDir, `${indd.file.fileId}.blob`);
+        // Manifest records 300 bytes, physical blob on disk is 150 bytes
+        await writeFile(legacyPath, Buffer.alloc(150, 0x33), { mode: 0o600 });
+        return legacyPath;
+      },
+    },
+  ];
+
+  for (const testCase of cases) {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-unexpected-fs-'));
+    t.after(async () => rm(root, { recursive: true, force: true }));
+
+    const first = new ProjectRepository(root);
+    await first.ensureInitialized();
+    const project = first.createProject({ name: `Case ${testCase.name}`, publicationTitle: 'Journal' });
+    const existingPng = makeValidPng(128, 0x61);
+    const existingFile = await first.ingestBuffer(project.projectId, 'readable.png', existingPng, false);
+
+    const blobsDir = path.join(root, 'source-bytes');
+    const plantedPath = await testCase.setup(root, blobsDir, project.projectId, first);
+    const entriesBeforeReopen = new Set(await readdir(blobsDir));
+
+    const reopened = new ProjectRepository(root);
+    await reopened.ensureInitialized();
+
+    // Existing data remains readable and no historical/planted entries were deleted
+    assert.deepEqual(reopened.getFileBuffer(existingFile.file.fileId), existingPng, `${testCase.name}: existing project must stay readable`);
+    assert.deepEqual(new Set(await readdir(blobsDir)), entriesBeforeReopen, `${testCase.name}: must not delete unexpected entries`);
+
+    const accounting = reopened.getSourceStorageAccounting();
+    assert.equal(accounting.reliable, false, `${testCase.name}: accounting must be marked unreliable`);
+    assert.equal(accounting.unreliableReason, testCase.expectedReason, `${testCase.name}: reason code mismatch`);
+
+    // New storage-increasing writes fail closed without leaking sensitive paths or contents
+    let thrownMessage = '';
+    await assert.rejects(
+      async () => {
+        try {
+          await reopened.ingestBuffer(project.projectId, 'blocked-write.png', makeValidPng(64), false);
+        } catch (err) {
+          thrownMessage = (err as Error).message;
+          throw err;
+        }
+      },
+      /CALISMA_ALANI_DEPOLAMA_MUHASEBESI_GUVENILIR_DEGIL/,
+    );
+    assert.equal(thrownMessage.includes(root), false, `${testCase.name}: error must not leak dataRoot path`);
+    assert.equal(thrownMessage.includes(plantedPath), false, `${testCase.name}: error must not leak planted path`);
+    assert.equal(thrownMessage.includes('TOP_SECRET_CONTENT'), false, `${testCase.name}: error must not leak file contents`);
+    assert.deepEqual(new Set(await readdir(blobsDir)), entriesBeforeReopen, `${testCase.name}: failed write must not create new blobs`);
+  }
 });
