@@ -409,18 +409,20 @@ export const QualityControlView: React.FC<{
 // 08. DIŞA AKTARIM (EXPORTS & RENDER ADAPTERS) VIEW
 // ---------------------------------------------------------------------------
 
+type DurableInspectionResult = {
+  jobId: string;
+  status: string;
+  job?: { jobId: string; state: string; jobVersion: number };
+  artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
+  warnings: string[];
+};
+
 export const ExportView: React.FC<{
   projectId: string;
   plan: VersionedIssuePlan | null;
   idmlReports: Record<string, IdmlInspectionReport>;
   files: UploadedFileRecord[];
-  onRunRenderJob: (adapterId: string, sourceFileId: string, idempotencyKey: string) => Promise<{
-    jobId: string;
-    status: string;
-    job?: { jobId: string; state: string; jobVersion: number };
-    artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
-    warnings: string[];
-  }>;
+  onRunRenderJob: (adapterId: string, sourceFileId: string, idempotencyKey: string) => Promise<DurableInspectionResult>;
   onGenerateProductionOutput: (sourceFileId: string, idempotencyKey: string) => Promise<{
     jobId: string;
     status: string;
@@ -432,12 +434,14 @@ export const ExportView: React.FC<{
   isBusy: boolean;
 }> = ({ projectId, plan, idmlReports, files, onRunRenderJob, onGenerateProductionOutput, onLoadJobHistory, isBusy }) => {
   const [renderResult, setRenderResult] = useState<{
-    jobId: string;
-    status: string;
-    job?: { jobId: string; state: string; jobVersion: number };
-    artifacts: Array<{ kind: string; fileId: string; sha256: string; validationStatus: string }>;
-    warnings: string[];
+    projectId: string;
+    result: DurableInspectionResult;
   } | null>(null);
+  const [renderError, setRenderError] = useState<{
+    projectId: string;
+    message: string;
+  } | null>(null);
+  const [runningInspectionProjectId, setRunningInspectionProjectId] = useState<string | null>(null);
   const [productionResult, setProductionResult] = useState<{
     jobId: string;
     status: string;
@@ -451,6 +455,12 @@ export const ExportView: React.FC<{
   const [isLoadingJobHistory, setIsLoadingJobHistory] = useState(false);
   const [jobHistoryError, setJobHistoryError] = useState<string | null>(null);
   const jobHistoryRequestId = useRef(0);
+  const projectEpochRef = useRef(0);
+  const inspectionRequestIdRef = useRef(0);
+
+  const visibleRenderResult = renderResult?.projectId === projectId ? renderResult.result : null;
+  const visibleRenderError = renderError?.projectId === projectId ? renderError.message : null;
+  const isRunningInspection = runningInspectionProjectId === projectId;
 
   const refreshJobHistory = async () => {
     const requestId = ++jobHistoryRequestId.current;
@@ -467,9 +477,21 @@ export const ExportView: React.FC<{
   };
 
   useEffect(() => {
+    projectEpochRef.current += 1;
+    inspectionRequestIdRef.current += 1;
+    setRenderResult(null);
+    setRenderError(null);
+    setRunningInspectionProjectId(null);
+    setProductionResult(null);
+    setProductionError(null);
+    setIsGeneratingProduction(false);
     setJobHistory([]);
     void refreshJobHistory();
-    return () => { jobHistoryRequestId.current += 1; };
+    return () => {
+      jobHistoryRequestId.current += 1;
+      projectEpochRef.current += 1;
+      inspectionRequestIdRef.current += 1;
+    };
   }, [projectId]);
 
   const reportList = Object.values(idmlReports);
@@ -477,23 +499,49 @@ export const ExportView: React.FC<{
     files.find((file) => file.kind === 'idml')?.fileId;
   const handleGenerateProductionOutput = async () => {
     if (!sourceFileId) return;
+    const operationEpoch = projectEpochRef.current;
     setProductionError(null);
     setIsGeneratingProduction(true);
     try {
-      setProductionResult(await onGenerateProductionOutput(sourceFileId, globalThis.crypto.randomUUID()));
+      const result = await onGenerateProductionOutput(sourceFileId, globalThis.crypto.randomUUID());
+      if (operationEpoch !== projectEpochRef.current) return;
+      setProductionResult(result);
       await refreshJobHistory();
     } catch (error) {
+      if (operationEpoch !== projectEpochRef.current) return;
       setProductionError((error as Error).message);
     } finally {
-      setIsGeneratingProduction(false);
+      if (operationEpoch === projectEpochRef.current) {
+        setIsGeneratingProduction(false);
+      }
     }
   };
-  const runDurableInspection = (adapterId: string) => {
-    if (!sourceFileId) return Promise.reject(new Error('IDML kaynak dosyası bulunamadı.'));
-    return onRunRenderJob(adapterId, sourceFileId, globalThis.crypto.randomUUID()).then(async (result) => {
+  const handleRunDurableInspection = async (adapterId: string) => {
+    const targetProjectId = projectId;
+    const operationEpoch = projectEpochRef.current;
+    const requestId = ++inspectionRequestIdRef.current;
+    if (!sourceFileId) {
+      setRenderError({ projectId: targetProjectId, message: 'IDML kaynak dosyası bulunamadı.' });
+      return;
+    }
+    setRenderError(null);
+    setRunningInspectionProjectId(targetProjectId);
+    try {
+      const result = await onRunRenderJob(adapterId, sourceFileId, globalThis.crypto.randomUUID());
+      if (operationEpoch !== projectEpochRef.current || requestId !== inspectionRequestIdRef.current) return;
+      setRenderResult({ projectId: targetProjectId, result });
       await refreshJobHistory();
-      return result;
-    });
+    } catch (error) {
+      if (operationEpoch !== projectEpochRef.current || requestId !== inspectionRequestIdRef.current) return;
+      setRenderError({
+        projectId: targetProjectId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      if (operationEpoch === projectEpochRef.current && requestId === inspectionRequestIdRef.current) {
+        setRunningInspectionProjectId(null);
+      }
+    }
   };
 
   const handleDownloadReport = (rep: IdmlInspectionReport) => {
@@ -638,12 +686,9 @@ export const ExportView: React.FC<{
             </p>
             <button
               type="button"
-              disabled={isBusy}
-              onClick={async () => {
-                const res = await runDurableInspection('dry-run-structural-validator');
-                setRenderResult(res);
-              }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#1C1917] hover:bg-[#292524] rounded whitespace-nowrap"
+              disabled={isBusy || isRunningInspection}
+              onClick={() => void handleRunDurableInspection('dry-run-structural-validator')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#1C1917] hover:bg-[#292524] disabled:opacity-50 rounded whitespace-nowrap"
             >
               <Play className="w-3.5 h-3.5" />
               <span>Yapısal Dry-Run Doğrulamasını Çalıştır</span>
@@ -659,12 +704,9 @@ export const ExportView: React.FC<{
             </p>
             <button
               type="button"
-              disabled={isBusy}
-              onClick={async () => {
-                const res = await runDurableInspection('adobe-indesign-uxp-bridge');
-                setRenderResult(res);
-              }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#9A3412] border border-[#9A3412] hover:bg-[#FFEDD5] rounded whitespace-nowrap"
+              disabled={isBusy || isRunningInspection}
+              onClick={() => void handleRunDurableInspection('adobe-indesign-uxp-bridge')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#9A3412] border border-[#9A3412] hover:bg-[#FFEDD5] disabled:opacity-50 rounded whitespace-nowrap"
             >
               <ShieldAlert className="w-3.5 h-3.5" />
               <span>InDesign Adaptör Durumunu Sorgula</span>
@@ -672,31 +714,37 @@ export const ExportView: React.FC<{
           </div>
         </div>
 
-        {renderResult && (
+        {visibleRenderError && (
+          <p role="alert" className="text-xs text-[#DC2626]">
+            {visibleRenderError}
+          </p>
+        )}
+
+        {visibleRenderResult && (
           <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
-            <JobProgressPanel jobId={renderResult.job?.jobId ?? renderResult.jobId} state={renderResult.job?.state ?? (renderResult.status === 'structurally-validated' || renderResult.status === 'visually-verified' ? 'succeeded' : renderResult.status)} jobVersion={renderResult.job?.jobVersion} warnings={renderResult.warnings} />
+            <JobProgressPanel jobId={visibleRenderResult.job?.jobId ?? visibleRenderResult.jobId} state={visibleRenderResult.job?.state ?? (visibleRenderResult.status === 'structurally-validated' || visibleRenderResult.status === 'visually-verified' ? 'succeeded' : visibleRenderResult.status)} jobVersion={visibleRenderResult.job?.jobVersion} warnings={visibleRenderResult.warnings} />
             <div>
-              <strong>İş Kimliği (jobId):</strong> {renderResult.jobId} ·{' '}
+              <strong>İş Kimliği (jobId):</strong> {visibleRenderResult.jobId} ·{' '}
               <strong>Durum (RenderStatus):</strong>{' '}
               <span
                 className={
-                  renderResult.status === 'structurally-validated'
+                  visibleRenderResult.status === 'structurally-validated'
                     ? 'text-[#137A3B] font-semibold'
                     : 'text-[var(--color-warning-text)] font-semibold'
                 }
               >
-                {renderResult.status}
+                {visibleRenderResult.status}
               </span>
             </div>
             <div>
               <strong>Üretilen Çıktılar (Artifacts):</strong>{' '}
-              {renderResult.artifacts.length === 0
+              {visibleRenderResult.artifacts.length === 0
                 ? 'Yok (Yerel InDesign bağlı değil)'
-                : renderResult.artifacts
+                : visibleRenderResult.artifacts
                     .map((a) => `${a.fileId} [${a.kind} / ${a.validationStatus}]`)
                     .join(', ')}
             </div>
-            {renderResult.warnings.map((w, i) => (
+            {visibleRenderResult.warnings.map((w, i) => (
               <div key={i} className="text-[#92400E]">
                 Uyarı: {w}
               </div>
