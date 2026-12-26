@@ -9,6 +9,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { createAppServer } from '../server.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
+import { LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import {
   acquireLocalDataLease,
   auditApplicationArtifacts,
@@ -28,7 +29,9 @@ async function startServer(options: Parameters<typeof createAppServer>[0]) {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return { server, baseUrl: `http://127.0.0.1:${address.port}` };
+  const localApiToken = app.locals.localApiToken as string;
+  assert.ok(localApiToken, 'app.locals.localApiToken must be initialized');
+  return { server, baseUrl: `http://127.0.0.1:${address.port}`, localApiToken };
 }
 
 async function stopServer(server: Server) {
@@ -82,7 +85,7 @@ test('GET /api/artifacts/audit requires local pairing when enabled and returns s
   await writeFile(orphanZPath, Buffer.from('orphan-z'), { mode: 0o600 });
   await writeFile(orphanAPath, Buffer.from('orphan-a'), { mode: 0o600 });
 
-  const { server, baseUrl } = await startServer({
+  const { server, baseUrl, localApiToken } = await startServer({
     dataRoot,
     projectRepository: repository,
     artifactStore: artifacts,
@@ -91,15 +94,23 @@ test('GET /api/artifacts/audit requires local pairing when enabled and returns s
   });
   t.after(() => stopServer(server));
 
-  // Unauthenticated request must fail with 401 LOCAL_PAIRING_REQUIRED.
-  const unauthRes = await fetch(`${baseUrl}/api/artifacts/audit`);
+  const tokenHeaders = { [LOCAL_API_TOKEN_HEADER]: localApiToken };
+
+  // Request without the per-boot local API token must fail closed with 403.
+  const noTokenRes = await fetch(`${baseUrl}/api/artifacts/audit`);
+  assert.equal(noTokenRes.status, 403);
+
+  // Unauthenticated request (with local API token, without pairing session) must fail with 401 LOCAL_PAIRING_REQUIRED.
+  const unauthRes = await fetch(`${baseUrl}/api/artifacts/audit`, {
+    headers: tokenHeaders,
+  });
   assert.equal(unauthRes.status, 401);
   assert.deepEqual(await unauthRes.json(), { error: 'LOCAL_PAIRING_REQUIRED' });
 
   // Pair via /api/local-identity/pair and capture session cookie.
   const pairRes = await fetch(`${baseUrl}/api/local-identity/pair`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    headers: { ...tokenHeaders, 'Content-Type': 'application/json', Origin: baseUrl },
     body: JSON.stringify({ pairingSecret: PAIRING_SECRET }),
   });
   assert.equal(pairRes.status, 200);
@@ -107,7 +118,7 @@ test('GET /api/artifacts/audit requires local pairing when enabled and returns s
   assert.ok(cookieHeader && cookieHeader.startsWith('folio_local_session='));
 
   const authRes = await fetch(`${baseUrl}/api/artifacts/audit`, {
-    headers: { Cookie: cookieHeader },
+    headers: { ...tokenHeaders, Cookie: cookieHeader },
   });
   assert.equal(authRes.status, 200);
   assert.equal(authRes.headers.get('cache-control'), 'no-store');

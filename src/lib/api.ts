@@ -199,7 +199,7 @@ export const api = {
   },
 
   auditArtifacts(signal?: AbortSignal): Promise<ArtifactAuditResponse> {
-    return fetch('/api/artifacts/audit', { cache: 'no-store', signal }).then((r) =>
+    return apiFetch('/api/artifacts/audit', { cache: 'no-store', signal }).then((r) =>
       handleJson<ArtifactAuditResponse>(r)
     );
   },
