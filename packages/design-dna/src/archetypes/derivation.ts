@@ -11,7 +11,7 @@ export function deriveArchetypeFromSpread(spread:ExtractedSpreadFeatures,issueId
  const frameIds=[spread.titleZone.titleFrameId,...spread.threads.flatMap(t=>t.frameIdsOrdered),...spread.occupancy.frames.map(f=>f.frameId)].filter((id):id is string=>Boolean(id));
  const uniqueFrameIds=[...new Set(frameIds)].sort();
  if(!primary.pageBounds||uniqueFrameIds.length===0)return null;
- const contentRole:EditorialContentRole=spread.occupancy.imageOccupancyRatio!==null&&spread.occupancy.imageOccupancyRatio>=0.45?'photo-essay':spread.occupancy.hasHeroImage&&spread.threads.length>=2?'interview':!isSpread?'column':spread.threads.some(t=>t.estimatedWordCapacity>1500)?'dossier':'essay';
+ const contentRole:EditorialContentRole=spread.occupancy.imageOccupancyRatio!==null&&spread.occupancy.imageOccupancyRatio>=0.45?'photo-essay':spread.occupancy.hasHeroImage&&spread.threads.length>=2?'interview':!isSpread?'column':spread.threads.some(t=>t.estimatedWordCapacity!==null&&t.estimatedWordCapacity>1500)?'dossier':'essay';
  const slots:ArchetypeSlot[]=[];
  if(spread.titleZone.availability==='observed'&&spread.titleZone.normalizedBounds){slots.push({slotId:`slot-title-${spread.spreadId}`,role:'headline',isRequired:true,relativeBounds:spread.titleZone.normalizedBounds,coordinateSpace:'page',columnSpan:spread.grid.columnCount??undefined,targetFrameId:spread.titleZone.titleFrameId??undefined,pageId:spread.titleZone.pageId??undefined});}
  const boundedPages=spread.pages.filter((page)=>page.pageBounds!==null);
@@ -25,8 +25,9 @@ export function deriveArchetypeFromSpread(spread:ExtractedSpreadFeatures,issueId
    if(Object.values(normalized).every((n)=>n>=0&&n<=1))slots.push({slotId:`slot-image-${image.frameId}`,role:image.isHero?'hero-image':'secondary-image',isRequired:image.isHero,relativeBounds:{top:Number(normalized.top.toFixed(4)),left:Number(normalized.left.toFixed(4)),bottom:Number(normalized.bottom.toFixed(4)),right:Number(normalized.right.toFixed(4))},coordinateSpace:'page',targetFrameId:image.frameId,pageId:image.pageId});
   }
  }
- const capacity=spread.threads.reduce((sum,t)=>sum+t.estimatedWordCapacity,0);
- const wordCapacityEstimate=capacity>0?capacity:null;
+ const measuredCapacities=spread.threads.map((t)=>t.estimatedWordCapacity).filter((value):value is number=>value!==null);
+ const capacity=measuredCapacities.reduce((sum,value)=>sum+value,0);
+ const wordCapacityEstimate=measuredCapacities.length>0&&capacity>0?capacity:null;
  const provenance:LayoutProvenance={issueId,issueFileName:fileName,sourceSha256:sha256,spreadId:spread.spreadId,pageId:spread.titleZone.pageId??primary.pageId,storyId:spread.threads[0]?.storyId,frameIds:uniqueFrameIds,extractedAt:options.extractedAt??DETERMINISTIC_EXTRACTION_TIMESTAMP,reviewLifecycleStatus:'inferred'};
  const positive=(value:number|null)=>value!==null&&value>0?value:undefined;
  const ratio=(value:number|null)=>value===null?undefined:Math.max(0,Math.min(1,value));

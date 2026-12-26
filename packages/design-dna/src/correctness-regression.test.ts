@@ -6,6 +6,8 @@ import { partitionDesignEras } from './eras/change-point.ts';
 import { extractImageOccupancy } from './extractor/occupancy.ts';
 import { extractWhitespaceMetrics } from './extractor/whitespace.ts';
 import { extractTitlePlacementZones } from './extractor/zones.ts';
+import { extractStoryThreading } from './extractor/threading.ts';
+import { extractPublicationLayoutFeatures } from './extractor/index.ts';
 import { deriveArchetypeFromSpread } from './archetypes/derivation.ts';
 import { toOfflinePlanningArchetype } from './planning-compat.ts';
 import { synthesizeDesignRules } from './archetypes/rules.ts';
@@ -180,4 +182,216 @@ test('ambiguous or missing image page ownership does not fall back to a differen
   const pages=extractPageGeometries({...baseSpread,pages:[{pageId:'left',name:'same',appliedMaster:null,geometricBounds:{top:0,left:0,bottom:100,right:100}},{pageId:'right',name:'same',appliedMaster:null,geometricBounds:{top:0,left:110,bottom:100,right:210}}]} as never,[],[]);
   const image={frameId:'unassigned',spreadId:'spread-1',spreadType:'document-spread',isVisible:true,pageName:'unknown',linkedResourceUri:null,bounds:{top:10,left:10,bottom:20,right:20}} as never;
   assert.equal(extractImageOccupancy([image],pages).imageOccupancyRatio,null);
+});
+
+test('extractPublicationLayoutFeatures resolves cross-spread story threads across spreads', () => {
+  const report = {
+    schemaVersion: '1.0.0',
+    fileId: 'cross-spread-issue',
+    fileName: 'cross-spread.idml',
+    sha256: 'a'.repeat(64),
+    documentFingerprint: 'fp-cross-spread',
+    spreads: [
+      {
+        spreadId: 'spread-1',
+        filePath: 'Spreads/Spread_1.xml',
+        spreadType: 'document-spread',
+        pageCount: 1,
+        pages: [{ pageId: 'page-1', name: '1', appliedMaster: null, geometricBounds: { top: 0, left: 0, bottom: 800, right: 600 } }],
+        textFrameIds: ['frame-1'],
+        imageFrameIds: [],
+      },
+      {
+        spreadId: 'spread-2',
+        filePath: 'Spreads/Spread_2.xml',
+        spreadType: 'document-spread',
+        pageCount: 1,
+        pages: [{ pageId: 'page-2', name: '2', appliedMaster: null, geometricBounds: { top: 0, left: 0, bottom: 800, right: 600 } }],
+        textFrameIds: ['frame-2'],
+        imageFrameIds: [],
+      },
+    ],
+    stories: [
+      {
+        storyId: 'story-cross',
+        filePath: 'Stories/Story_cross.xml',
+        characterCount: 1200,
+        wordCount: 200,
+        paragraphCount: 4,
+        sampleExcerpt: 'Cross spread story',
+        appliedParagraphStyles: [],
+        appliedCharacterStyles: [],
+        referencedByFrameIds: ['frame-1', 'frame-2'],
+        referencedOnSpreadIds: ['spread-1', 'spread-2'],
+        isActive: true,
+        storyContext: 'document-active',
+        unsupportedConstructs: [],
+      },
+    ],
+    textFrames: [
+      {
+        frameId: 'frame-1',
+        spreadId: 'spread-1',
+        spreadType: 'document-spread',
+        pageId: 'page-1',
+        pageName: '1',
+        isVisible: true,
+        parentStoryId: 'story-cross',
+        parentStoryResolved: true,
+        previousFrameId: null,
+        nextFrameId: 'frame-2',
+        bounds: { top: 50, left: 50, bottom: 550, right: 350 },
+      },
+      {
+        frameId: 'frame-2',
+        spreadId: 'spread-2',
+        spreadType: 'document-spread',
+        pageId: 'page-2',
+        pageName: '2',
+        isVisible: true,
+        parentStoryId: 'story-cross',
+        parentStoryResolved: true,
+        previousFrameId: 'frame-1',
+        nextFrameId: null,
+        bounds: { top: 50, left: 50, bottom: 550, right: 350 },
+      },
+    ],
+    imageFrames: [],
+    styles: [],
+  };
+
+  const features = extractPublicationLayoutFeatures(report as never);
+  assert.equal(features.spreads.length, 2);
+  for (const spread of features.spreads) {
+    assert.equal(spread.threads.length, 1);
+    const [thread] = spread.threads;
+    assert.equal(thread.storyId, 'story-cross');
+    assert.equal(thread.continuationType, 'cross-spread');
+    assert.deepEqual(thread.frameIdsOrdered, ['frame-1', 'frame-2']);
+    assert.equal(thread.frameCount, 2);
+    assert.equal(thread.pageSpanCount, 2);
+    assert.equal(thread.isReciprocal, true);
+    assert.equal(thread.hasCycle, false);
+    assert.equal(thread.estimatedWordCapacity, Math.round(300000 * 0.0042));
+    assert.equal(thread.estimatedCharacterCapacity, Math.round(300000 * 0.0042) * 6);
+  }
+
+  // Backward compatibility: two-argument extractStoryThreading continues to work
+  const directThreads = extractStoryThreading(report.stories as never, report.textFrames as never);
+  assert.equal(directThreads.length, 1);
+  assert.equal(directThreads[0].continuationType, 'cross-spread');
+  assert.deepEqual(directThreads[0].frameIdsOrdered, ['frame-1', 'frame-2']);
+});
+
+test('extractStoryThreading returns null capacities for missing or degenerate frame bounds', () => {
+  const story = {
+    storyId: 'story-unmeasured',
+    filePath: 'Stories/Story_u.xml',
+    characterCount: 100,
+    wordCount: 20,
+    paragraphCount: 1,
+    sampleExcerpt: '',
+    appliedParagraphStyles: [],
+    appliedCharacterStyles: [],
+    referencedByFrameIds: ['frame-missing'],
+    referencedOnSpreadIds: ['spread-1'],
+    isActive: true,
+    storyContext: 'document-active',
+    unsupportedConstructs: [],
+  };
+  const missingBoundsFrame = {
+    frameId: 'frame-missing',
+    spreadId: 'spread-1',
+    spreadType: 'document-spread',
+    pageId: 'page-1',
+    pageName: '1',
+    isVisible: true,
+    parentStoryId: 'story-unmeasured',
+    parentStoryResolved: true,
+    previousFrameId: null,
+    nextFrameId: null,
+    bounds: null,
+  };
+  const degenerateBoundsFrame = {
+    ...missingBoundsFrame,
+    frameId: 'frame-degenerate',
+    bounds: { top: 100, left: 50, bottom: 100, right: 20 },
+  };
+
+  const [missingThread] = extractStoryThreading([story] as never, [missingBoundsFrame] as never);
+  assert.equal(missingThread.estimatedWordCapacity, null);
+  assert.equal(missingThread.estimatedCharacterCapacity, null);
+
+  const [degenerateThread] = extractStoryThreading([story] as never, [degenerateBoundsFrame] as never);
+  assert.equal(degenerateThread.estimatedWordCapacity, null);
+  assert.equal(degenerateThread.estimatedCharacterCapacity, null);
+});
+
+test('deriveArchetypeFromSpread marks wordCapacity unknown and omits word hard constraints when thread capacities are null', () => {
+  const pages = [
+    {
+      pageId: 'page-1',
+      pageName: '1',
+      pageIndex: 0,
+      widthPt: 600,
+      heightPt: 800,
+      widthMm: 211.7,
+      heightMm: 282.2,
+      aspectRatio: 0.75,
+      parity: 'single' as const,
+      pageBounds: { top: 0, left: 0, bottom: 800, right: 600 },
+      marginsPt: null,
+      marginsMm: null,
+      liveAreaBounds: null,
+      liveAreaPt2: null,
+      totalAreaPt2: 480000,
+    },
+  ];
+  const spread = {
+    spreadId: 'spread-unmeasured',
+    spreadIndex: 0,
+    spreadType: 'document-spread' as const,
+    pageCount: 1,
+    pages,
+    grid: { columnCount: null, columnWidthPt: null, gutterWidthPt: null, baselineGridPt: null, baselineGridConformance: null, isAsymmetric: null },
+    whitespace: { totalWhitespaceRatio: null, internalLiveAreaWhitespaceRatio: null, marginWhitespaceRatio: null, contentAreaPt2: null },
+    typography: {
+      primaryBodyFontFamily: null,
+      primaryBodyPointSizePt: null,
+      primaryBodyLeadingPt: null,
+      primaryHeadingFontFamily: null,
+      primaryHeadingPointSizePt: null,
+      headlineToBodyRatio: null,
+      bodyLeadingRatio: null,
+      detectedRoles: [],
+      appliedParagraphStyles: [],
+      appliedCharacterStyles: [],
+    },
+    occupancy: { imageCount: 0, totalImageAreaPt2: null, imageOccupancyRatio: null, hasHeroImage: false, frames: [] },
+    titleZone: { hasTitle: false, availability: 'no-candidate' as const, titleFrameId: null, pageId: null, verticalZone: null, horizontalZone: null, normalizedCentroid: null, normalizedBounds: null },
+    threads: [
+      {
+        storyId: 'story-unmeasured',
+        isActive: true,
+        storyContext: 'document-active' as const,
+        frameCount: 1,
+        frameIdsOrdered: ['frame-missing'],
+        pageSpanCount: 1,
+        continuationType: 'single-page' as const,
+        hasCycle: false,
+        isReciprocal: true,
+        estimatedWordCapacity: null,
+        estimatedCharacterCapacity: null,
+      },
+    ],
+  };
+
+  const archetype = deriveArchetypeFromSpread(spread, 'issue-u', 'issue-u.idml', 'b'.repeat(64), 'era-1', 0);
+  assert.ok(archetype, 'Archetype should still be derived with frame provenance');
+  assert.equal(archetype.measurementAvailability?.wordCapacity, 'unknown');
+  assert.equal(archetype.hardConstraints.minWords, undefined);
+  assert.equal(archetype.hardConstraints.maxWords, undefined);
+  assert.equal(archetype.softConstraints.optimalWords, undefined);
+  assert.equal(archetype.metrics.wordCapacityEstimate, undefined);
+  assert.equal(archetype.metrics.characterCapacityEstimate, undefined);
 });

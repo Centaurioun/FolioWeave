@@ -3,10 +3,11 @@ import { ExtractedStoryThreading } from './types.ts';
 
 export function extractStoryThreading(
   stories: IdmlStoryRecord[],
-  textFrames: IdmlTextFrameRecord[]
+  textFrames: IdmlTextFrameRecord[],
+  allTextFrames: IdmlTextFrameRecord[] = textFrames
 ): ExtractedStoryThreading[] {
   const frameMap = new Map<string, IdmlTextFrameRecord>();
-  for (const f of textFrames) {
+  for (const f of allTextFrames) {
     frameMap.set(f.frameId, f);
   }
 
@@ -18,9 +19,13 @@ export function extractStoryThreading(
   const results: ExtractedStoryThreading[] = [];
 
   for (const story of activeStories) {
-    // Collect all text frames belonging to this story
-    const storyFrames = textFrames.filter((f) => f.parentStoryId === story.storyId);
-    if (storyFrames.length === 0) continue;
+    // Only emit stories that have at least one frame on the current spread
+    const spreadStoryFrames = textFrames.filter((f) => f.parentStoryId === story.storyId);
+    if (spreadStoryFrames.length === 0) continue;
+
+    // Collect all text frames belonging to this story across the publication
+    const allStoryFrames = allTextFrames.filter((f) => f.parentStoryId === story.storyId);
+    const storyFrames = allStoryFrames.length > 0 ? allStoryFrames : spreadStoryFrames;
 
     // Find head frame (frame with no previousFrameId, or previousFrameId not in storyFrames)
     const storyFrameIds = new Set(storyFrames.map((f) => f.frameId));
@@ -87,13 +92,18 @@ export function extractStoryThreading(
       if (f.bounds) {
         const w = Math.max(0, f.bounds.right - f.bounds.left);
         const h = Math.max(0, f.bounds.bottom - f.bounds.top);
-        totalAreaPt2 += w * h;
+        const area = w * h;
+        if (Number.isFinite(area) && area > 0) {
+          totalAreaPt2 += area;
+        }
       }
     }
 
     // Heuristic capacity: ~0.0042 words per pt^2 for 10pt text on 14pt leading
-    const estimatedWordCapacity = Math.max(50, Math.round(totalAreaPt2 * 0.0042));
-    const estimatedCharacterCapacity = estimatedWordCapacity * 6;
+    const estimatedWordCapacity =
+      totalAreaPt2 > 0 ? Math.round(totalAreaPt2 * 0.0042) : null;
+    const estimatedCharacterCapacity =
+      estimatedWordCapacity !== null ? estimatedWordCapacity * 6 : null;
 
     results.push({
       storyId: story.storyId,
