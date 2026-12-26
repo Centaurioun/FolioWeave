@@ -48,19 +48,20 @@ export class LocalArtifactStore {
     this.jobStateLookup = options.jobStateLookup;
   }
 
-  async load(): Promise<void> {
+  async load(options: { readOnly?: boolean } = {}): Promise<void> {
     if (this.loaded) return;
-    await this.ensureSafeDirectory(this.root);
+    const readOnly = options.readOnly === true;
+    await this.ensureSafeDirectory(this.root, readOnly);
     this.root = await realpath(this.root);
-    await this.ensureSafeDirectory(join(this.root, 'objects'));
-    await this.ensureSafeDirectory(join(this.root, 'objects', 'source'));
-    await this.ensureSafeDirectory(join(this.root, 'objects', 'derivative'));
-    await this.ensureSafeDirectory(join(this.root, 'objects', 'report'));
+    await this.ensureSafeDirectory(join(this.root, 'objects'), readOnly);
+    await this.ensureSafeDirectory(join(this.root, 'objects', 'source'), readOnly);
+    await this.ensureSafeDirectory(join(this.root, 'objects', 'derivative'), readOnly);
+    await this.ensureSafeDirectory(join(this.root, 'objects', 'report'), readOnly);
     const manifestPath = join(this.root, MANIFEST);
     try {
       this.artifacts = await this.readManifest(manifestPath);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || readOnly) throw error;
       this.artifacts = new Map();
       await this.persistManifest(this.artifacts);
     }
@@ -474,9 +475,11 @@ export class LocalArtifactStore {
     } finally { await file.close(); }
   }
 
-  private async ensureSafeDirectory(path: string): Promise<void> {
+  private async ensureSafeDirectory(path: string, readOnly = false): Promise<void> {
     const absolute = resolve(path);
-    await mkdir(absolute, { recursive: true, mode: 0o700 });
+    if (!readOnly) {
+      await mkdir(absolute, { recursive: true, mode: 0o700 });
+    }
     const stat = await lstat(absolute);
     if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0) {
       throw new Error(`Unsafe or non-private artifact directory: ${absolute}`);

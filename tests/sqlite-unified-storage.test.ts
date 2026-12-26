@@ -293,7 +293,9 @@ test('POST /api/projects/:projectId/files streams upload once to unified LocalAr
   assert.deepEqual(await readdir(path.join(dataRoot, '.upload-tmp')), []);
 
   // Verify download returns exact source bytes from unified store
-  const dlRes = await fetch(`${baseUrl}/api/files/${uploadJson.file.fileId}/download`);
+  const dlRes = await fetch(`${baseUrl}/api/files/${uploadJson.file.fileId}/download`, {
+    headers: { 'sec-fetch-site': 'same-origin' },
+  });
   assert.equal(dlRes.status, 200);
   assert.equal(dlRes.headers.get('x-source-sha256'), sha256(idmlBytes));
   const dlBytes = Buffer.from(await dlRes.arrayBuffer());

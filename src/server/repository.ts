@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import {
   constants as fsConstants,
@@ -81,9 +82,21 @@ interface LegacyPersistedWorkspace {
 
 export type RepositoryFaultStage = 'manifest-write' | 'manifest-rename' | 'manifest-directory-fsync';
 
+export type ProjectRepositoryAccessMode = 'read-write' | 'read-only';
+
+export class WorkspaceNotInitializedError extends Error {
+  readonly code = 'WORKSPACE_NOT_INITIALIZED';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorkspaceNotInitializedError';
+  }
+}
+
 export interface ProjectRepositoryOptions {
   fault?: (stage: RepositoryFaultStage) => void;
   artifactStore?: LocalArtifactStore;
+  accessMode?: ProjectRepositoryAccessMode;
 }
 
 export const WORKSPACE_DB_FILENAME = 'workspace-v1.sqlite';
@@ -262,21 +275,37 @@ export class ProjectRepository {
   private initializationPromise: Promise<void> | null = null;
   private dataRoot: string;
   private readonly fault?: (stage: RepositoryFaultStage) => void;
+  private readonly accessModeValue: ProjectRepositoryAccessMode;
 
   constructor(
     dataRoot = path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1'),
     faultOrOptions?: ((stage: RepositoryFaultStage) => void) | ProjectRepositoryOptions,
+    options: ProjectRepositoryOptions = {},
   ) {
     if (!path.isAbsolute(dataRoot)) throw new Error('Project data root must be absolute');
     this.dataRoot = path.resolve(dataRoot);
     if (typeof faultOrOptions === 'function') {
       this.fault = faultOrOptions;
-    } else if (faultOrOptions) {
-      this.fault = faultOrOptions.fault;
-      if (faultOrOptions.artifactStore) {
-        this.primaryArtifactStore = faultOrOptions.artifactStore;
+      this.accessModeValue = options.accessMode ?? 'read-write';
+      if (options.artifactStore) {
+        this.primaryArtifactStore = options.artifactStore;
+      }
+    } else {
+      const mergedOptions = { ...faultOrOptions, ...options };
+      this.fault = mergedOptions.fault;
+      this.accessModeValue = mergedOptions.accessMode ?? 'read-write';
+      if (mergedOptions.artifactStore) {
+        this.primaryArtifactStore = mergedOptions.artifactStore;
       }
     }
+  }
+
+  get accessMode(): ProjectRepositoryAccessMode {
+    return this.accessModeValue;
+  }
+
+  get isReadOnly(): boolean {
+    return this.accessModeValue === 'read-only';
   }
 
   get isInitialized(): boolean {
@@ -312,7 +341,7 @@ export class ProjectRepository {
     if (this.initialized) return;
     if (this.initializationPromise) return this.initializationPromise;
     this.initializing = true;
-    this.initializationPromise = this.initializeWorkspace().finally(() => {
+    this.initializationPromise = this.initializeWorkspace(this.isReadOnly).finally(() => {
       this.initializing = false;
       if (!this.initialized) {
         this.initializationPromise = null;
@@ -322,7 +351,7 @@ export class ProjectRepository {
   }
 
   checkpoint(): void {
-    if (!this.db) return;
+    if (!this.db || this.isReadOnly) return;
     this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     const dbPath = this.getDatabasePath();
     ensurePrivateMode(dbPath);
@@ -332,10 +361,12 @@ export class ProjectRepository {
 
   close(): void {
     if (!this.db) return;
-    try {
-      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-    } catch {
-      // Best-effort checkpoint during close.
+    if (!this.isReadOnly) {
+      try {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      } catch {
+        // Best-effort checkpoint during close.
+      }
     }
     this.db.close();
     this.db = null;
@@ -358,18 +389,18 @@ export class ProjectRepository {
     return this.primaryArtifactStore;
   }
 
-  private async ensureExistingArtifactStoreIfPresent(): Promise<void> {
+  private async ensureExistingArtifactStoreIfPresent(readOnly = false): Promise<void> {
     if (this.primaryArtifactStore && !this.primaryArtifactStore.isLoaded) {
-      await this.primaryArtifactStore.load();
+      await this.primaryArtifactStore.load({ readOnly });
     }
     const embeddedRoot = path.join(this.dataRoot, 'artifacts-v1');
     if (existsSync(embeddedRoot)) {
       if (!this.primaryArtifactStore) {
         this.primaryArtifactStore = new LocalArtifactStore(embeddedRoot);
-        await this.primaryArtifactStore.load();
+        await this.primaryArtifactStore.load({ readOnly });
       } else if (this.primaryArtifactStore.getRoot() !== embeddedRoot && !this.fallbackArtifactStore) {
         this.fallbackArtifactStore = new LocalArtifactStore(embeddedRoot);
-        await this.fallbackArtifactStore.load();
+        await this.fallbackArtifactStore.load({ readOnly });
       }
     }
   }
@@ -384,15 +415,19 @@ export class ProjectRepository {
     return this.primaryArtifactStore ?? this.fallbackArtifactStore;
   }
 
-  private async initializeWorkspace(): Promise<void> {
+  private async initializeWorkspace(readOnly = false): Promise<void> {
     if (this.initialized) return;
     this.derivedArchetypeCache.clear();
-    mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
-    const rootStat = lstatSync(this.dataRoot);
-    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
-      throw new Error('Unsafe project persistence root');
+    if (readOnly) {
+      this.requireExistingPrivateDirectory(this.dataRoot, 'project persistence root');
+    } else {
+      mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
+      const rootStat = lstatSync(this.dataRoot);
+      if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+        throw new Error('Unsafe project persistence root');
+      }
+      if ((rootStat.mode & 0o077) !== 0) chmodSync(this.dataRoot, 0o700);
     }
-    if ((rootStat.mode & 0o077) !== 0) chmodSync(this.dataRoot, 0o700);
 
     const dbPath = this.getDatabasePath();
     const legacyManifestPath = path.join(this.dataRoot, LEGACY_MANIFEST_FILENAME);
@@ -402,14 +437,22 @@ export class ProjectRepository {
       validatePrivateDatabaseFile(dbPath);
       dbExists = true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        if (readOnly) this.resetUninitializedState();
+        throw error;
+      }
     }
 
     if (dbExists) {
-      await this.ensureExistingArtifactStoreIfPresent();
-      this.openExistingDatabase(dbPath);
-      this.initialized = true;
-      return;
+      try {
+        await this.ensureExistingArtifactStoreIfPresent(readOnly);
+        this.openExistingDatabase(dbPath, readOnly);
+        this.initialized = true;
+        return;
+      } catch (error) {
+        if (readOnly) this.resetUninitializedState();
+        throw error;
+      }
     }
 
     let legacyExists = false;
@@ -417,12 +460,27 @@ export class ProjectRepository {
       lstatSync(legacyManifestPath);
       legacyExists = true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        if (readOnly) this.resetUninitializedState();
+        throw error;
+      }
+    }
+
+    if (readOnly) {
+      this.resetUninitializedState();
+      if (legacyExists) {
+        throw new Error(
+          `Legacy project workspace manifest (${LEGACY_MANIFEST_FILENAME}) cannot be migrated or read during read-only initialization; start the application once first.`,
+        );
+      }
+      throw new WorkspaceNotInitializedError(
+        `WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (${WORKSPACE_DB_FILENAME} database is missing); start the application once before launching MCP.`,
+      );
     }
 
     if (legacyExists) {
       await this.migrateLegacyWorkspace(legacyManifestPath, dbPath);
-      this.openExistingDatabase(dbPath);
+      this.openExistingDatabase(dbPath, false);
       this.initialized = true;
       return;
     }
@@ -433,17 +491,26 @@ export class ProjectRepository {
     this.initialized = true;
   }
 
-  private openExistingDatabase(dbPath: string): void {
+  private openExistingDatabase(dbPath: string, readOnly = false): void {
     validatePrivateDatabaseFile(dbPath);
-    const db = new DatabaseSync(dbPath);
+    const hasWal = existsSync(`${dbPath}-wal`);
+    const db = readOnly
+      ? hasWal
+        ? new DatabaseSync(dbPath, { readOnly: true })
+        : new DatabaseSync(`${pathToFileURL(dbPath).href}?mode=ro&immutable=1`, { readOnly: true })
+      : new DatabaseSync(dbPath);
     try {
-      db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;');
-      const modeRow = db.prepare('PRAGMA journal_mode').get() as DbRow | undefined;
-      if (String(modeRow?.journal_mode ?? '').toLowerCase() !== 'wal') {
-        db.exec('PRAGMA journal_mode = WAL;');
-        ensurePrivateMode(dbPath);
-        ensurePrivateMode(`${dbPath}-wal`);
-        ensurePrivateMode(`${dbPath}-shm`);
+      if (readOnly) {
+        db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+      } else {
+        db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;');
+        const modeRow = db.prepare('PRAGMA journal_mode').get() as DbRow | undefined;
+        if (String(modeRow?.journal_mode ?? '').toLowerCase() !== 'wal') {
+          db.exec('PRAGMA journal_mode = WAL;');
+          ensurePrivateMode(dbPath);
+          ensurePrivateMode(`${dbPath}-wal`);
+          ensurePrivateMode(`${dbPath}-shm`);
+        }
       }
       const versionRow = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as DbRow | undefined;
       if (!versionRow || String(versionRow.value) !== WORKSPACE_SCHEMA_VERSION) {
@@ -998,6 +1065,7 @@ export class ProjectRepository {
   }
 
   private runWriteTransaction<T>(fn: () => T, onPostCommitUncertain?: () => void): T {
+    this.assertWritable();
     if (!this.db) {
       this.ensureDatabaseOpenForWrite();
     }
@@ -1040,6 +1108,42 @@ export class ProjectRepository {
       this.derivedArchetypeCache.clear();
       throw error;
     }
+  }
+
+  private requireExistingPrivateDirectory(directory: string, label: string): void {
+    let metadata;
+    try {
+      metadata = lstatSync(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new WorkspaceNotInitializedError(`WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (${label} is missing); start the application once before launching MCP.`);
+      }
+      throw error;
+    }
+    if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
+      throw new Error(`Unsafe ${label}`);
+    }
+    if ((metadata.mode & 0o077) !== 0) {
+      throw new Error(`Unsafe ${label} permissions (read-only initialization will not repair permissions)`);
+    }
+  }
+
+  private resetUninitializedState(): void {
+    if (this.db) {
+      try {
+        this.db.close();
+      } catch {
+        // Ignore close error during reset.
+      }
+      this.db = null;
+    }
+    this.stmts = null;
+    this.derivedArchetypeCache.clear();
+    this.initialized = false;
+  }
+
+  private assertWritable(): void {
+    if (this.isReadOnly) throw new Error('REPOSITORY_READ_ONLY');
   }
 
   listProjects(): ProjectRecord[] {
@@ -1137,6 +1241,7 @@ export class ProjectRepository {
     publicationTitle: string;
     issnOrCode?: string;
   }): ProjectRecord {
+    this.assertWritable();
     const projectId = `proj-${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
     const record: ProjectRecord = {
@@ -1256,6 +1361,7 @@ export class ProjectRepository {
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
   }> {
+    this.assertWritable();
     if (!this.initialized && !this.initializing) await this.ensureInitialized();
     const stmts = this.requireStatements();
     if (!stmts.getProject.get(projectId)) {
@@ -1500,6 +1606,7 @@ export class ProjectRepository {
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
   }> {
+    this.assertWritable();
     if (!this.initialized && !this.initializing) await this.ensureInitialized();
     const stmts = this.requireStatements();
     if (!stmts.getProject.get(projectId)) {
@@ -1661,6 +1768,7 @@ export class ProjectRepository {
   }
 
   saveIssueComposition(record: IssueCompositionRecord): void {
+    this.assertWritable();
     const parsed = IssueCompositionRecordSchema.parse(record);
     const projectRow = this.requireStatements().getProject.get(parsed.projectId) as DbRow | undefined;
     const project = projectRow ? (JSON.parse(String(projectRow.record_json)) as ProjectRecord) : undefined;
@@ -1766,6 +1874,9 @@ export class ProjectRepository {
   }
 
   saveIssuePlan(plan: VersionedIssuePlan): void {
+    this.assertWritable();
+    // Validate the persisted contract before mutating repository state. In particular,
+    // section identity and membership must survive both the in-memory and database paths.
     const parsed = VersionedIssuePlanSchema.parse(plan);
     const existing = this.getIssuePlan(parsed.planId);
     if (existing && existing.projectId !== parsed.projectId) {
