@@ -14,7 +14,9 @@ import {
 } from '../../packages/contracts/src/index.ts';
 import {
   compileDocxFidelity,
+  hasParagraphContent,
   prepareCharacterRunMapping,
+  type DocxFidelityBlock,
   type DocxFidelityCompilationResult,
   type DocxFidelityParagraphBlock,
   type DocxFidelityRun,
@@ -73,6 +75,23 @@ function resolveEmphasisKey(formatting: DocxFidelityRun['formatting']): keyof Om
   return null;
 }
 
+export function hasCompiledBlockContent(block: DocxFidelityBlock): boolean {
+  if (block.kind !== 'paragraph') {
+    return true;
+  }
+  return (
+    hasParagraphContent({
+      text: block.text,
+      revisionCount: block.revisions.length,
+      hasMedia: block.media.length > 0,
+      hasNoteReferences: block.noteReferences.length > 0,
+      unsupportedConstructCount: block.unsupportedConstructs.length,
+    }) ||
+    block.hyperlinks.length > 0 ||
+    block.fieldReferences.length > 0
+  );
+}
+
 /**
  * Compile a DOCX manuscript buffer into the authoritative versioned
  * CompiledManuscriptCompositionContract and canonical DocxLossAccountingReport digest.
@@ -95,7 +114,8 @@ export async function compileArticleForComposition(input: {
   const lossReport = compilation.lossReport;
   const lossReportDigest = computeDocxLossReportDigest(lossReport);
 
-  const blocks: CompiledManuscriptBlock[] = compilation.ir.blocks.map((block, index) => {
+  const projectedIrBlocks = compilation.ir.blocks.filter(hasCompiledBlockContent);
+  const blocks: CompiledManuscriptBlock[] = projectedIrBlocks.map((block, index) => {
     const segment = article.segments[index];
     const role = segment?.role ?? (block.kind === 'table' ? 'table' : block.kind === 'unsupported' ? 'unsupported' : 'body');
     const sourceBlockId = segment?.sourceBlockId ?? block.id;
@@ -254,14 +274,15 @@ export async function validateAndResolveCompiledArticle(input: {
   }
 
   // 4. Verify exact block alignment and zero silent prose rewrites
-  if (ir.blocks.length !== article.segments.length || ir.blocks.length !== requested.blocks.length) {
+  const projectedIrBlocks = ir.blocks.filter(hasCompiledBlockContent);
+  if (projectedIrBlocks.length !== article.segments.length || projectedIrBlocks.length !== requested.blocks.length) {
     throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
   }
 
   const paragraphs: ComposeIdmlParagraph[] = [];
 
-  for (let index = 0; index < ir.blocks.length; index++) {
-    const irBlock = ir.blocks[index] as DocxFidelityParagraphBlock;
+  for (let index = 0; index < projectedIrBlocks.length; index++) {
+    const irBlock = projectedIrBlocks[index] as DocxFidelityParagraphBlock;
     const segment = article.segments[index]!;
     const reqBlock = requested.blocks[index]!;
 
