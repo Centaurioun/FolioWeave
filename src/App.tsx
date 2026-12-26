@@ -63,6 +63,8 @@ export default function App() {
     designerSelection,
     setDesignerSelection,
     aiProposals,
+    aiLoadingByArticleId,
+    aiErrorByArticleId,
     isBusy,
     statusBanner,
     clearStatusBanner,
@@ -86,6 +88,8 @@ export default function App() {
     handleValidateOperation,
     openDesignerSelection,
     handleRequestAISuggestion,
+    handleRequestOfflineSuggestion,
+    handleCancelAISuggestion,
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,
@@ -570,7 +574,12 @@ export default function App() {
               onUploadDocx={handleUploadFile}
               onLoadFixture={handleLoadFixture}
               onRequestAISuggestion={handleRequestAISuggestion}
+              onRequestOfflineSuggestion={handleRequestOfflineSuggestion}
+              onCancelAISuggestion={handleCancelAISuggestion}
+              onReviewArchetypes={() => requestNavigation('tasarim-dnasi')}
               aiProposalsByArticleId={aiProposals}
+              aiLoadingByArticleId={aiLoadingByArticleId}
+              aiErrorByArticleId={aiErrorByArticleId}
               aiAvailable={Boolean(health?.aiProvider.available)}
               aiNotice={health?.aiProvider.notice ?? ''}
               isBusy={isBusy}
@@ -604,6 +613,12 @@ export default function App() {
               onSelectPdfFile={setSelectedPdfFileId}
               onValidateOperation={handleValidateOperation}
               onRequestAISuggestion={handleRequestAISuggestion}
+              onRequestOfflineSuggestion={handleRequestOfflineSuggestion}
+              onCancelAISuggestion={handleCancelAISuggestion}
+              onReviewArchetypes={() => requestNavigation('tasarim-dnasi')}
+              aiProposalsByArticleId={aiProposals}
+              aiLoadingByArticleId={aiLoadingByArticleId}
+              aiErrorByArticleId={aiErrorByArticleId}
               aiAvailable={Boolean(health?.aiProvider.available)}
               isBusy={isBusy}
               plan={activeIssuePlan ?? undefined}

@@ -503,12 +503,15 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
   const [designerSelection, setDesignerSelection] = useState<DesignerWorkspaceSelection | null>(null);
   const [aiProposals, setAiProposals] = useState<Record<string, AIArticleProposal>>({});
+  const [aiLoadingByArticleId, setAiLoadingByArticleId] = useState<Record<string, boolean>>({});
+  const [aiErrorByArticleId, setAiErrorByArticleId] = useState<Record<string, string>>({});
 
   // UI states
   const [isBusy, setIsBusy] = useState<boolean>(false);
   const [statusBanner, setStatusBanner] = useState<StatusBannerState | null>(null);
   const sessionControllerRef = useRef<WorkspaceSessionController | null>(null);
   const snapshotRequestRef = useRef<AbortController | null>(null);
+  const aiAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
   if (sessionControllerRef.current === null) {
     sessionControllerRef.current = createWorkspaceSessionController(selectedProjectId, setIsBusy);
   }
@@ -579,9 +582,15 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     (nextProjectId: string) => {
       snapshotRequestRef.current?.abort();
       snapshotRequestRef.current = null;
+      for (const controller of aiAbortControllersRef.current.values()) {
+        controller.abort();
+      }
+      aiAbortControllersRef.current.clear();
       sessionController.activateProject(nextProjectId);
       setSnapshot(null);
       setAiProposals({});
+      setAiLoadingByArticleId({});
+      setAiErrorByArticleId({});
       resetProjectSelectionState();
       setSelectedProjectId(nextProjectId);
     },
@@ -962,43 +971,171 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     requestNavigation('mizanpaj-calisma-alani');
   };
 
-  const handleRequestAISuggestion = async (articleId: string) => {
-    const op = sessionController.beginOperation({ trackBusy: true });
+  const handleCancelAISuggestion = useCallback((articleId: string) => {
+    const controller = aiAbortControllersRef.current.get(articleId);
+    if (controller) {
+      controller.abort();
+      aiAbortControllersRef.current.delete(articleId);
+    }
+    setAiLoadingByArticleId((prev) => {
+      if (!prev[articleId]) return prev;
+      const next = { ...prev };
+      delete next[articleId];
+      return next;
+    });
+  }, []);
+
+  const handleRequestOfflineSuggestion = async (articleId: string, fallbackReason?: string) => {
+    const op = sessionController.beginOperation({ trackBusy: false });
+    aiAbortControllersRef.current.get(articleId)?.abort();
+    const controller = new AbortController();
+    aiAbortControllersRef.current.set(articleId, controller);
+    setAiLoadingByArticleId((prev) => ({ ...prev, [articleId]: true }));
+    setAiErrorByArticleId((prev) => {
+      if (!(articleId in prev)) return prev;
+      const next = { ...prev };
+      delete next[articleId];
+      return next;
+    });
     setStatusBanner(null);
+
     try {
-      const { grant } = await apiClient.consentToAISuggestion({
-        projectId: op.session.projectId,
-        articleId,
-      });
-      if (!op.isCurrent()) return;
-      const res = await apiClient.suggestArticleWithAI({
-        projectId: op.session.projectId,
-        articleId,
-        grant,
-      });
+      const res = await apiClient.suggestArticleOffline(
+        {
+          projectId: op.session.projectId,
+          articleId,
+          ...(fallbackReason ? { fallbackReason } : {}),
+        },
+        { signal: controller.signal }
+      );
       if (!op.isCurrent()) return;
       setAiProposals((prev) => ({
         ...prev,
         [articleId]: res.proposal,
       }));
       setStatusBanner({
-        type: 'success',
-        text: `Gemini (${health?.aiProvider.configuredModel}) makale için mizanpaj arketipi önerisini üretti.`,
+        type: res.proposal.matchStatus === 'matched' ? 'success' : 'info',
+        text:
+          res.proposal.matchStatus === 'matched'
+            ? 'Yerel deterministik sıralama makale için mizanpaj arketipi adaylarını üretti (dış ağ çağrısı yapılmadı).'
+            : 'Yerel deterministik inceleme uygun bir arketip eşleşmesi bulamadı; tasarımcı incelemesi gerekir.',
       });
     } catch (err) {
       if (!op.isCurrent()) return;
-      if ((err as Error).message === 'AI_CONSENT_CANCELLED') {
+      const code = (err as Error).message;
+      if (code === 'AI_REQUEST_CANCELLED') {
+        setStatusBanner({
+          type: 'info',
+          text: 'Yerel deterministik öneri isteği iptal edildi.',
+        });
+        return;
+      }
+      const message =
+        code === 'AI_REQUEST_TIMEOUT'
+          ? 'Yerel deterministik öneri isteği zaman aşımına uğradı.'
+          : code;
+      setAiErrorByArticleId((prev) => ({ ...prev, [articleId]: message }));
+      setStatusBanner({
+        type: 'info',
+        text: message,
+      });
+    } finally {
+      if (aiAbortControllersRef.current.get(articleId) === controller) {
+        aiAbortControllersRef.current.delete(articleId);
+      }
+      setAiLoadingByArticleId((prev) => {
+        if (!prev[articleId]) return prev;
+        const next = { ...prev };
+        delete next[articleId];
+        return next;
+      });
+      op.finish();
+    }
+  };
+
+  const handleRequestAISuggestion = async (articleId: string) => {
+    if (!health?.aiProvider.available) {
+      await handleRequestOfflineSuggestion(articleId, 'GEMINI_API_KEY yapılandırılmamış');
+      return;
+    }
+
+    const op = sessionController.beginOperation({ trackBusy: false });
+    aiAbortControllersRef.current.get(articleId)?.abort();
+    const controller = new AbortController();
+    aiAbortControllersRef.current.set(articleId, controller);
+    setAiLoadingByArticleId((prev) => ({ ...prev, [articleId]: true }));
+    setAiErrorByArticleId((prev) => {
+      if (!(articleId in prev)) return prev;
+      const next = { ...prev };
+      delete next[articleId];
+      return next;
+    });
+    setStatusBanner(null);
+
+    try {
+      const { grant } = await apiClient.consentToAISuggestion({
+        projectId: op.session.projectId,
+        articleId,
+      });
+      if (!op.isCurrent() || controller.signal.aborted) return;
+      const res = await apiClient.suggestArticleWithAI(
+        {
+          projectId: op.session.projectId,
+          articleId,
+          grant,
+        },
+        { signal: controller.signal }
+      );
+      if (!op.isCurrent()) return;
+      setAiProposals((prev) => ({
+        ...prev,
+        [articleId]: res.proposal,
+      }));
+      setStatusBanner({
+        type: res.proposal.matchStatus === 'matched' ? 'success' : 'info',
+        text:
+          res.proposal.matchStatus === 'matched'
+            ? `Gemini (${health?.aiProvider.configuredModel}) makale için mizanpaj arketipi önerisini üretti.`
+            : `Gemini (${health?.aiProvider.configuredModel}) uygun bir arketip eşleşmesi bulamadı; tasarımcı incelemesi gerekir.`,
+      });
+    } catch (err) {
+      if (!op.isCurrent()) return;
+      const code = (err as Error).message;
+      if (code === 'AI_CONSENT_CANCELLED') {
         setStatusBanner({
           type: 'info',
           text: 'Gemini isteği iptal edildi; hiçbir makale verisi gönderilmedi.',
         });
         return;
       }
+      if (code === 'AI_REQUEST_CANCELLED') {
+        setStatusBanner({
+          type: 'info',
+          text: 'Gemini öneri isteği iptal edildi.',
+        });
+        return;
+      }
+      const message =
+        code === 'AI_REQUEST_TIMEOUT'
+          ? 'Gemini isteği zaman aşımına uğradı. İsterseniz tek tıkla yerel deterministik öneriyi kullanabilirsiniz.'
+          : code === 'AI_PROVIDER_UNAVAILABLE'
+            ? 'Gemini sağlayıcısı kullanılamıyor. İsterseniz yerel deterministik öneriyi kullanabilirsiniz.'
+            : 'Gemini isteği tamamlanamadı. İsterseniz tek tıkla yerel deterministik öneriyi kullanabilirsiniz.';
+      setAiErrorByArticleId((prev) => ({ ...prev, [articleId]: message }));
       setStatusBanner({
         type: 'info',
-        text: (err as Error).message,
+        text: message,
       });
     } finally {
+      if (aiAbortControllersRef.current.get(articleId) === controller) {
+        aiAbortControllersRef.current.delete(articleId);
+      }
+      setAiLoadingByArticleId((prev) => {
+        if (!prev[articleId]) return prev;
+        const next = { ...prev };
+        delete next[articleId];
+        return next;
+      });
       op.finish();
     }
   };
@@ -1047,6 +1184,8 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     designerSelection,
     setDesignerSelection,
     aiProposals,
+    aiLoadingByArticleId,
+    aiErrorByArticleId,
     isBusy,
     statusBanner,
     clearStatusBanner: () => setStatusBanner(null),
@@ -1070,6 +1209,8 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     handleValidateOperation,
     openDesignerSelection,
     handleRequestAISuggestion,
+    handleRequestOfflineSuggestion,
+    handleCancelAISuggestion,
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,

@@ -17,6 +17,8 @@ import {
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 
+export const AI_SUGGESTION_CLIENT_TIMEOUT_MS = 20_000;
+
 export interface HealthResponse {
   status: string;
   phase: string;
@@ -309,16 +311,108 @@ export const api = {
     return fetch(`/api/compositions/${encodeURIComponent(compositionId)}?${query}`).then((response) => handleJson(response));
   },
 
-  suggestArticleWithAI(payload: {
-    projectId: string;
-    articleId: string;
-    grant: string;
-  }): Promise<{ proposal: AIArticleProposal }> {
-    return fetch('/api/ai/suggest-article', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }).then((r) => handleJson<{ proposal: AIArticleProposal }>(r));
+  async suggestArticleWithAI(
+    payload: {
+      projectId: string;
+      articleId: string;
+      grant: string;
+    },
+    options: { signal?: AbortSignal; timeoutMs?: number } = {}
+  ): Promise<{ proposal: AIArticleProposal }> {
+    const timeoutMs =
+      typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+        ? options.timeoutMs
+        : AI_SUGGESTION_CLIENT_TIMEOUT_MS;
+    const controller = new AbortController();
+    let timedOut = false;
+
+    const onCallerAbort = () => controller.abort();
+    if (options.signal) {
+      if (options.signal.aborted) {
+        throw new Error('AI_REQUEST_CANCELLED');
+      }
+      options.signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    try {
+      const response = await fetch('/api/ai/suggest-article', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      return await handleJson<{ proposal: AIArticleProposal }>(response);
+    } catch (error) {
+      if (timedOut) {
+        throw new Error('AI_REQUEST_TIMEOUT');
+      }
+      if (options.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+        throw new Error('AI_REQUEST_CANCELLED');
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onCallerAbort);
+      }
+    }
+  },
+
+  async suggestArticleOffline(
+    payload: {
+      projectId: string;
+      articleId: string;
+      fallbackReason?: string;
+    },
+    options: { signal?: AbortSignal; timeoutMs?: number } = {}
+  ): Promise<{ proposal: AIArticleProposal }> {
+    const timeoutMs =
+      typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+        ? options.timeoutMs
+        : AI_SUGGESTION_CLIENT_TIMEOUT_MS;
+    const controller = new AbortController();
+    let timedOut = false;
+
+    const onCallerAbort = () => controller.abort();
+    if (options.signal) {
+      if (options.signal.aborted) {
+        throw new Error('AI_REQUEST_CANCELLED');
+      }
+      options.signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    try {
+      const response = await fetch('/api/ai/suggest-article-offline', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      return await handleJson<{ proposal: AIArticleProposal }>(response);
+    } catch (error) {
+      if (timedOut) {
+        throw new Error('AI_REQUEST_TIMEOUT');
+      }
+      if (options.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+        throw new Error('AI_REQUEST_CANCELLED');
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onCallerAbort);
+      }
+    }
   },
 
   async consentToAISuggestion(payload: { projectId: string; articleId: string }): Promise<{ grant: string; expiresInMs: number }> {

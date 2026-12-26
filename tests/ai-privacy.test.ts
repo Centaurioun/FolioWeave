@@ -39,7 +39,7 @@ test('AI endpoint denies by default, requires disclosure, and consumes explicit 
   const imported = await repository.ingestBuffer(project.projectId, 'synthetic.docx', await buildSyntheticDocxBuffer('simple-article'), false);
   assert.ok(imported.article);
   let calls = 0;
-  const app = await createAppServer({ projectRepository: repository, dataRoot: path.join(root, 'runtime'), aiSuggestionProvider: async (article) => { calls++; return { schemaVersion: '1.0.0', articleId: article.articleId, suggestedEditorialType: 'essay', recommendedArchetypeIds: [], rationale: '', confidence: 0.5, unknowns: [], reviewRequired: true }; } });
+  const app = await createAppServer({ projectRepository: repository, dataRoot: path.join(root, 'runtime'), aiSuggestionProvider: async (article) => { calls++; return { schemaVersion: '1.0.0', articleId: article.articleId, suggestedEditorialType: 'essay', recommendedArchetypeIds: [], rationale: 'Uygun arketip bulunamadı.', confidence: 0, unknowns: [], reviewRequired: true, source: 'gemini', matchStatus: 'no-match' }; } });
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address(); assert.ok(address && typeof address !== 'string');
@@ -120,9 +120,14 @@ test('Gemini empty or invalid choices produce explicit no-match and never select
   process.env.GEMINI_API_KEY = 'synthetic-test-key';
   t.after(() => { if (oldKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = oldKey; });
   for (const choices of [[], [0, 999, -1, 1.5], ['unknown-template']]) {
-    await assert.rejects(suggestArticleArchetypeWithGemini(article, getSampleArchetypes(), {
+    const proposal = await suggestArticleArchetypeWithGemini(article, getSampleArchetypes(), {
       generateContent: async () => ({ text: JSON.stringify({ suggestedEditorialType: 'essay', recommendedArchetypeIds: choices,
         rationale: 'No supported candidate', confidence: 0, unknowns: ['no-match'] }) }),
-    }), /AI_NO_MATCH/);
+    });
+    assert.equal(proposal.matchStatus, 'no-match');
+    assert.equal(proposal.source, 'gemini');
+    assert.deepEqual(proposal.recommendedArchetypeIds, []);
+    assert.equal(proposal.confidence, 0);
+    assert.equal(proposal.reviewRequired, true);
   }
 });

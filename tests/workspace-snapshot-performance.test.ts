@@ -344,6 +344,8 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
       confidence: 0.5,
       unknowns: [],
       reviewRequired: true,
+      source: 'gemini',
+      matchStatus: 'matched',
     }),
   });
   const server = app.listen(0, '127.0.0.1');

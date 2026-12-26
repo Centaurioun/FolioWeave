@@ -19,7 +19,12 @@ interface ManuscriptLibraryViewProps {
   onUploadDocx: (file: File) => Promise<void>;
   onLoadFixture: (fixtureKey: string) => Promise<void>;
   onRequestAISuggestion: (articleId: string) => Promise<void>;
+  onRequestOfflineSuggestion?: (articleId: string, fallbackReason?: string) => Promise<void>;
+  onCancelAISuggestion?: (articleId: string) => void;
+  onReviewArchetypes?: () => void;
   aiProposalsByArticleId: Record<string, AIArticleProposal>;
+  aiLoadingByArticleId?: Record<string, boolean>;
+  aiErrorByArticleId?: Record<string, string>;
   aiAvailable: boolean;
   aiNotice: string;
   isBusy: boolean;
@@ -32,7 +37,12 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
   onUploadDocx,
   onLoadFixture,
   onRequestAISuggestion,
+  onRequestOfflineSuggestion,
+  onCancelAISuggestion,
+  onReviewArchetypes,
   aiProposalsByArticleId,
+  aiLoadingByArticleId = {},
+  aiErrorByArticleId = {},
   aiAvailable,
   aiNotice,
   isBusy,
@@ -61,6 +71,12 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
 
   const currentProposal = currentArticle
     ? aiProposalsByArticleId[currentArticle.articleId]
+    : undefined;
+  const isCurrentSuggestionLoading = currentArticle
+    ? Boolean(aiLoadingByArticleId[currentArticle.articleId])
+    : false;
+  const currentSuggestionError = currentArticle
+    ? aiErrorByArticleId[currentArticle.articleId]
     : undefined;
 
   return (
@@ -199,36 +215,138 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                   </p>
                 </div>
 
-                {/* Opt-in AI Suggestion Action */}
+                {/* Opt-in AI or Local Deterministic Suggestion Action */}
                 <div className="flex flex-col items-end gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void onRequestAISuggestion(currentArticle.articleId)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded-md transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Sparkles className="w-3.5 h-3.5 text-[#9A3412]" />
-                    <span>Gemini ile Arketip Öner (İsteğe Bağlı)</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isCurrentSuggestionLoading}
+                      onClick={() => void onRequestAISuggestion(currentArticle.articleId)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-[#9A3412]" />
+                      <span>
+                        {isCurrentSuggestionLoading
+                          ? 'Öneri hazırlanıyor…'
+                          : aiAvailable
+                            ? 'Gemini ile Arketip Öner (İsteğe Bağlı)'
+                            : 'Yerel Deterministik Arketip Öner'}
+                      </span>
+                    </button>
+                    {isCurrentSuggestionLoading && onCancelAISuggestion && (
+                      <button
+                        type="button"
+                        onClick={() => onCancelAISuggestion(currentArticle.articleId)}
+                        className="px-3 py-2 text-xs font-medium text-[#9A3412] bg-white border border-[#D6CEBE] hover:bg-[#F5F1E8] rounded-md transition-colors whitespace-nowrap shrink-0"
+                      >
+                        İptal Et
+                      </button>
+                    )}
+                  </div>
                   <span className="text-[11px] text-[#625C56] max-w-xs text-right">
-                    {aiAvailable ? 'Sunucu anahtarı hazır' : 'GEMINI_API_KEY gerekli — deterministik mod aktif'}
+                    {aiAvailable
+                      ? 'Sunucu anahtarı hazır (açık onay gerektirir)'
+                      : 'GEMINI_API_KEY tanımlı değil — yerel deterministik öneri onay gerektirmez'}
                   </span>
                 </div>
               </div>
 
-              {/* AI Proposal Box if requested */}
-              {currentProposal && (
-                <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded-md space-y-2 text-xs">
-                  <div className="flex items-center justify-between font-mono tabular-nums text-[#1C1917]">
-                    <strong>GEMINI YAPISAL ÖNERİSİ (Onay Bekliyor)</strong>
-                    <span>Güven: {(currentProposal.confidence * 100).toFixed(0)}%</span>
+              {/* Suggestion Failure & One-Click Offline Fallback */}
+              {currentSuggestionError && (
+                <div className="p-3.5 bg-[#FBF9F5] border border-[#D6CEBE] rounded-md flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                  <div className="text-[#44403C]">
+                    <strong className="text-[#1C1917] block mb-0.5">Öneri isteği tamamlanamadı</strong>
+                    <span>{currentSuggestionError}</span>
                   </div>
-                  <p className="text-[#292524]">{currentProposal.rationale}</p>
-                  <div className="font-mono text-[#57534E]">
-                    Önerilen Tür: <strong>{currentProposal.suggestedEditorialType}</strong> · Aday Arketipler:{' '}
-                    <strong>{currentProposal.recommendedArchetypeIds.join(', ')}</strong>
-                  </div>
+                  {onRequestOfflineSuggestion && (
+                    <button
+                      type="button"
+                      disabled={isCurrentSuggestionLoading}
+                      onClick={() =>
+                        void onRequestOfflineSuggestion(
+                          currentArticle.articleId,
+                          'Gemini isteği başarısız oldu veya zaman aşımına uğradı'
+                        )
+                      }
+                      className="px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded transition-colors whitespace-nowrap shrink-0"
+                    >
+                      Yerel Deterministik Öneri Kullan
+                    </button>
+                  )}
                 </div>
+              )}
+
+              {/* AI / Deterministic Proposal Box if requested */}
+              {currentProposal && (
+                currentProposal.matchStatus === 'no-match' ? (
+                  <div
+                    role="status"
+                    className="p-4 bg-[#F5F2EB] border border-[#D6CEBE] rounded-md space-y-2.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[#1C1917]">
+                      <div className="flex items-center gap-2">
+                        <strong className="font-mono">
+                          BELİRSİZ EŞLEŞME — UYGUN ARKETİP BULUNAMADI
+                        </strong>
+                        <span className="px-2 py-0.5 rounded bg-white border border-[#D6CEBE] font-mono text-[11px] text-[#44403C]">
+                          {currentProposal.source === 'gemini' ? 'Gemini' : 'Yerel Deterministik'}
+                        </span>
+                      </div>
+                      <span className="font-mono text-[#625C56]">Manuel İnceleme Gerekli</span>
+                    </div>
+                    <p className="text-[#292524]">{currentProposal.rationale}</p>
+                    {currentProposal.fallbackReason && (
+                      <p className="text-[11px] text-[#625C56] font-mono">
+                        Yedek mod nedeni: {currentProposal.fallbackReason}
+                      </p>
+                    )}
+                    {currentProposal.unknowns.length > 0 && (
+                      <ul className="list-disc list-inside text-[#57534E] space-y-0.5">
+                        {currentProposal.unknowns.map((item, idx) => (
+                          <li key={idx}>{item}</li>
+                        ))}
+                      </ul>
+                    )}
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => onReviewArchetypes?.()}
+                        className="px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-white border border-[#D6CEBE] hover:bg-[#EBE6DF] rounded transition-colors"
+                      >
+                        Arketipleri Manuel İncele
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded-md space-y-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-[#1C1917]">
+                      <div className="flex items-center gap-2">
+                        <strong>
+                          {currentProposal.source === 'gemini'
+                            ? 'GEMINI YAPISAL ÖNERİSİ (Onay Bekliyor)'
+                            : 'YEREL DETERMİNİSTİK ÖNERİ (Onay Bekliyor)'}
+                        </strong>
+                        <span className="px-2 py-0.5 rounded bg-white border border-[#D6CEBE] text-[11px] text-[#44403C]">
+                          {currentProposal.source === 'gemini' ? 'Gemini' : 'Yerel Deterministik'}
+                        </span>
+                      </div>
+                      <span>
+                        {currentProposal.source === 'gemini' ? 'Güven' : 'Yapısal Puan'}:{' '}
+                        {(currentProposal.confidence * 100).toFixed(0)}%
+                      </span>
+                    </div>
+                    <p className="text-[#292524]">{currentProposal.rationale}</p>
+                    {currentProposal.fallbackReason && (
+                      <p className="text-[11px] text-[#625C56] font-mono">
+                        Yedek mod nedeni: {currentProposal.fallbackReason}
+                      </p>
+                    )}
+                    <div className="font-mono text-[#57534E]">
+                      Önerilen Tür: <strong>{currentProposal.suggestedEditorialType}</strong> · Aday Arketipler:{' '}
+                      <strong>{currentProposal.recommendedArchetypeIds.join(', ')}</strong>
+                    </div>
+                  </div>
+                )
               )}
 
               {/* Loss Accounting Strip */}
