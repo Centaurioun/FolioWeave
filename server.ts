@@ -1129,6 +1129,59 @@ export async function createAppServer(options: AppServerOptions = {}) {
     }
   });
 
+  const persistCommittedSourceArtifact = async (
+    projectId: string,
+    file: NonNullable<ReturnType<typeof repository.getFile>>,
+    bytes: Buffer
+  ): Promise<{
+    artifact: Awaited<ReturnType<typeof artifactStore.putSource>> | null;
+    artifactStorage:
+      | { status: 'stored'; artifactId: string; alreadyPresent?: boolean }
+      | { status: 'failed'; retryable: boolean; error: string };
+  }> => {
+    try {
+      const existing = (await artifactStore.list()).find(
+        (item) =>
+          item.kind === 'source' &&
+          item.projectId === projectId &&
+          item.sha256 === file.sha256 &&
+          item.sizeBytes === file.sizeBytes
+      );
+      if (existing) {
+        return {
+          artifact: existing,
+          artifactStorage: {
+            status: 'stored',
+            artifactId: existing.artifactId,
+            alreadyPresent: true,
+          },
+        };
+      }
+      const artifact = await artifactStore.putSource({ projectId, bytes });
+      if (artifact.sha256 !== file.sha256 || artifact.sizeBytes !== file.sizeBytes) {
+        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
+      }
+      return {
+        artifact,
+        artifactStorage: {
+          status: 'stored',
+          artifactId: artifact.artifactId,
+          alreadyPresent: false,
+        },
+      };
+    } catch (err) {
+      const message = (err as Error).message;
+      return {
+        artifact: null,
+        artifactStorage: {
+          status: 'failed',
+          retryable: !/poisoned/i.test(message),
+          error: message,
+        },
+      };
+    }
+  };
+
   // 5. POST /api/projects/:projectId/files (Multipart upload)
   app.post('/api/projects/:projectId/files', upload.single('file'), async (req, res) => {
     try {
@@ -1143,16 +1196,53 @@ export async function createAppServer(options: AppServerOptions = {}) {
         req.file.buffer,
         false
       );
-      const artifact = await artifactStore.putSource({ projectId, bytes: req.file.buffer });
-      if (artifact.sha256 !== result.file.sha256 || artifact.sizeBytes !== result.file.sizeBytes) {
-        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
-      }
-      return res.status(201).json({ ...result, artifact });
+      const { artifact, artifactStorage } = await persistCommittedSourceArtifact(
+        projectId,
+        result.file,
+        req.file.buffer
+      );
+      return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
       return res.status(422).json({
         error: (err as Error).message,
       });
     }
+  });
+
+  // 5b. POST /api/projects/:projectId/files/:fileId/artifact-sync (Idempotent recovery for post-commit artifact-store failures)
+  app.post('/api/projects/:projectId/files/:fileId/artifact-sync', async (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'ARTIFACT_SYNC_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const { projectId, fileId } = req.params;
+    const file = repository.getFile(fileId);
+    if (!file || file.projectId !== projectId) {
+      return res.status(404).json({ error: 'DOSYA_BULUNAMADI: İstenen dosya bu projede bulunamadı.' });
+    }
+    if (file.status === 'rejected' || file.status === 'unsupported') {
+      return res.status(422).json({
+        error: 'DOSYA_KABUL_EDILMEDI: Reddedilen veya desteklenmeyen dosya için artifakt senkronizasyonu yapılamaz.',
+      });
+    }
+    const bytes = repository.getFileBuffer(fileId);
+    if (!bytes) {
+      return res.status(404).json({ error: 'KAYNAK_BAYT_BULUNAMADI: Dosyanın kalıcı baytları bulunamadı.' });
+    }
+    const actualSha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    if (actualSha256 !== file.sha256 || bytes.byteLength !== file.sizeBytes) {
+      return res.status(422).json({ error: 'PERSISTED_SOURCE_INTEGRITY_MISMATCH' });
+    }
+    const { artifact, artifactStorage } = await persistCommittedSourceArtifact(projectId, file, bytes);
+    if (artifactStorage.status === 'failed' || !artifact) {
+      return res.status(503).json({
+        file,
+        artifact: null,
+        artifactStorage,
+        error: artifactStorage.status === 'failed' ? artifactStorage.error : 'ARTIFACT_SYNC_FAILED',
+      });
+    }
+    return res.status(200).json({ file, artifact, artifactStorage });
   });
 
   // 6. POST /api/projects/:projectId/fixtures (Generate & ingest a synthetic redistributable fixture)
@@ -1226,11 +1316,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
         buffer,
         true // marked as synthetic sample/test fixture
       );
-      const artifact = await artifactStore.putSource({ projectId, bytes: buffer });
-      if (artifact.sha256 !== result.file.sha256 || artifact.sizeBytes !== result.file.sizeBytes) {
-        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
-      }
-      return res.status(201).json({ ...result, artifact });
+      const { artifact, artifactStorage } = await persistCommittedSourceArtifact(
+        projectId,
+        result.file,
+        buffer
+      );
+      return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
       return res.status(422).json({
         error: (err as Error).message,

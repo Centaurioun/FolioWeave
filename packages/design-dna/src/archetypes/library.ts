@@ -11,6 +11,17 @@ import {
 import { DETERMINISTIC_EXTRACTION_TIMESTAMP } from '../canonical.ts';
 import { assertNoCrossEraContamination, filterByDesignEraStrict } from '../eras/barrier.ts';
 
+/**
+ * Human review transition input for Design DNA archetypes and rules.
+ *
+ * Contract:
+ * - Review decisions are intentionally reversible (`inferred-candidate` → `approved` | `rejected`,
+ *   `approved` ↔ `rejected`, and repeated same-decision re-reviews are all permitted).
+ * - `provenance.reviewedBy` and `provenance.reviewNote` store ONLY the latest review decision
+ *   metadata (current state); this store does not persist an append-only review history ledger.
+ * - Items with `status === 'sample-only'` or `provenance.reviewLifecycleStatus === 'sample'`
+ *   are immutable and always refuse review transitions (`DESIGN_DNA_SAMPLE_IMMUTABLE`).
+ */
 export interface DesignDnaReviewTransitionInput {
   decision: 'approved' | 'rejected';
   actorId: string;

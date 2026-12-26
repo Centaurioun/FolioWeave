@@ -230,6 +230,10 @@ export const api = {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    artifact?: { artifactId: string; sha256: string; sizeBytes: number } | null;
+    artifactStorage?:
+      | { status: 'stored'; artifactId: string; alreadyPresent?: boolean }
+      | { status: 'failed'; retryable: boolean; error: string };
     designDnaExtraction?:
       | { status: 'completed'; stateVersion: number }
       | { status: 'failed'; retryable: boolean; error: string }
@@ -245,10 +249,38 @@ export const api = {
         file: UploadedFileRecord;
         idmlReport?: IdmlInspectionReport;
         article?: StructuredArticle;
+        artifact?: { artifactId: string; sha256: string; sizeBytes: number } | null;
+        artifactStorage?:
+          | { status: 'stored'; artifactId: string; alreadyPresent?: boolean }
+          | { status: 'failed'; retryable: boolean; error: string };
         designDnaExtraction?:
           | { status: 'completed'; stateVersion: number }
           | { status: 'failed'; retryable: boolean; error: string }
           | { status: 'skipped' };
+      }>(r)
+    );
+  },
+
+  syncCommittedFileArtifact(
+    projectId: string,
+    fileId: string
+  ): Promise<{
+    file: UploadedFileRecord;
+    artifact: { artifactId: string; sha256: string; sizeBytes: number };
+    artifactStorage: { status: 'stored'; artifactId: string; alreadyPresent?: boolean };
+  }> {
+    return apiFetch(
+      `/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/artifact-sync`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      }
+    ).then((r) =>
+      handleJson<{
+        file: UploadedFileRecord;
+        artifact: { artifactId: string; sha256: string; sizeBytes: number };
+        artifactStorage: { status: 'stored'; artifactId: string; alreadyPresent?: boolean };
       }>(r)
     );
   },

@@ -373,6 +373,8 @@ test('3. End-to-end server Design DNA extraction, token & origin guards, stale-v
       const initialBundleCheck = validateDesignDnaConstraintBundle(await readonlyBundleRes.json());
       assert.equal(initialBundleCheck.valid, true);
       const initialBundle = initialBundleCheck.bundle;
+      assert.equal(initialBundle.corpusOrigin, 'local-project');
+      assert.equal(initialBundle.calibrationStatus, 'uncalibrated-local-project');
       assert.equal(initialBundle.calibratedNativeMeasurement, false);
       assert.equal(initialBundle.designEraId, afterAutoIngest.activeEraId);
       assert.equal(repo.getDesignDnaSummary(created.projectId)?.stateVersion, afterAutoIngest.stateVersion);
@@ -881,7 +883,11 @@ test('6. Two-project isolation regression: extraction, review, overrides, and qu
       const bundleA = bundleACheck.bundle;
       const bundleB = bundleBCheck.bundle;
 
-      // Source hashes and publication identities are strictly isolated
+      // Source hashes and publication identities are strictly isolated, and labeled local-project (never synthetic)
+      assert.equal(bundleA.corpusOrigin, 'local-project');
+      assert.equal(bundleA.calibrationStatus, 'uncalibrated-local-project');
+      assert.equal(bundleB.corpusOrigin, 'local-project');
+      assert.equal(bundleB.calibrationStatus, 'uncalibrated-local-project');
       assert.deepEqual(bundleA.sourceCorpusHashes, [idmlA.file.sha256.toLowerCase()]);
       assert.deepEqual(bundleB.sourceCorpusHashes, [idmlB.file.sha256.toLowerCase()]);
       assert.equal(bundleA.publicationName, 'Mimarlık Dergisi');
@@ -1275,6 +1281,563 @@ test('8. Reload fails closed when persisted Design DNA state is swapped, duplica
       /PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH/,
       'foreign source provenance hashes'
     );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('9. Post-commit artifactStore.putSource() failure returns truthful accepted response with separately reported artifactStorage failure and idempotent recovery without duplicate ingest', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-artifact-fault-'));
+  try {
+    const projectsRoot = path.join(tmpDir, 'projects-v1');
+    const artifactsRoot = path.join(tmpDir, 'artifacts-v1');
+    const repo = new ProjectRepository(projectsRoot);
+
+    let failArtifactWrite = true;
+    const artifactStore = new LocalArtifactStore(artifactsRoot, {
+      fault: (point) => {
+        if (failArtifactWrite && point === 'artifact-write') {
+          failArtifactWrite = false;
+          throw new Error('injected post-commit artifact-write failure');
+        }
+      },
+    });
+    const app = await createAppServer({
+      dataRoot: tmpDir,
+      projectRepository: repo,
+      artifactStore,
+    });
+    const localApiToken = String(app.locals.localApiToken);
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const localHeaders = {
+      'Content-Type': 'application/json',
+      Origin: baseUrl,
+      [LOCAL_API_TOKEN_HEADER]: localApiToken,
+    };
+
+    try {
+      const project = repo.createProject({
+        name: 'Artifact Fault Recovery Project',
+        publicationTitle: 'Artifakt Dergisi',
+      });
+      const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
+
+      // Case A: putSource() throws after repository.ingestBuffer() has durably committed
+      const formA = new FormData();
+      formA.append(
+        'file',
+        new Blob([new Uint8Array(idmlBuf)], { type: 'application/octet-stream' }),
+        'sayi91_forma01.idml'
+      );
+      const uploadRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, {
+        method: 'POST',
+        headers: {
+          Origin: baseUrl,
+          [LOCAL_API_TOKEN_HEADER]: localApiToken,
+        },
+        body: formA,
+      });
+
+      assert.equal(uploadRes.status, 201, 'Committed repository ingest must NOT return 422 when putSource() fails');
+      const uploadBody = await uploadRes.json();
+      assert.ok(uploadBody.file?.fileId);
+      assert.equal(uploadBody.idmlReport?.fileId, uploadBody.file.fileId);
+      assert.equal(uploadBody.designDnaExtraction?.status, 'completed');
+      assert.equal(uploadBody.artifact, null);
+      assert.equal(uploadBody.artifactStorage?.status, 'failed');
+      assert.equal(uploadBody.artifactStorage?.retryable, true);
+      assert.match(uploadBody.artifactStorage?.error ?? '', /injected post-commit artifact-write failure/);
+
+      // Repository committed state is durable across disk reload and artifact store has zero orphaned entries
+      assert.equal((await artifactStore.list()).length, 0);
+      const reloadedRepo = new ProjectRepository(projectsRoot);
+      await reloadedRepo.ensureInitialized();
+      const reloadedFiles = reloadedRepo.getWorkspaceSnapshot(project.projectId)?.files ?? [];
+      assert.equal(reloadedFiles.length, 1);
+      assert.equal(reloadedFiles[0]?.fileId, uploadBody.file.fileId);
+
+      // Idempotent recovery via POST /api/projects/:projectId/files/:fileId/artifact-sync
+      const syncRes1 = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/files/${encodeURIComponent(uploadBody.file.fileId)}/artifact-sync`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({}),
+        }
+      );
+      assert.equal(syncRes1.status, 200);
+      const syncBody1 = await syncRes1.json();
+      assert.equal(syncBody1.file.fileId, uploadBody.file.fileId);
+      assert.equal(syncBody1.artifactStorage.status, 'stored');
+      assert.equal(syncBody1.artifactStorage.alreadyPresent, false);
+      assert.equal(syncBody1.artifact.sha256, uploadBody.file.sha256);
+      assert.equal(syncBody1.artifact.sizeBytes, uploadBody.file.sizeBytes);
+
+      // Second recovery call is strictly idempotent: returns same artifactId, creates no duplicate artifact or fileId
+      const syncRes2 = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/files/${encodeURIComponent(uploadBody.file.fileId)}/artifact-sync`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({}),
+        }
+      );
+      assert.equal(syncRes2.status, 200);
+      const syncBody2 = await syncRes2.json();
+      assert.equal(syncBody2.artifact.artifactId, syncBody1.artifact.artifactId);
+      assert.equal(syncBody2.artifactStorage.alreadyPresent, true);
+      assert.equal((await artifactStore.list()).length, 1, 'Idempotent sync must not create duplicate artifacts');
+      assert.equal(
+        repo.getWorkspaceSnapshot(project.projectId)?.files.length,
+        1,
+        'Artifact recovery must not create a duplicate fileId in repository'
+      );
+
+      // Stored artifact bytes match repository committed bytes
+      const storedBytes = await artifactStore.read(syncBody1.artifact.artifactId);
+      const repoBytes = repo.getFileBuffer(uploadBody.file.fileId);
+      assert.ok(repoBytes);
+      assert.equal(Buffer.compare(storedBytes, repoBytes), 0);
+
+      // Case B: putSource() returns mismatched digest/size after commit (simulated via spy)
+      const originalPutSource = artifactStore.putSource.bind(artifactStore);
+      let injectMismatchOnce = true;
+      artifactStore.putSource = async (input) => {
+        if (injectMismatchOnce) {
+          injectMismatchOnce = false;
+          const real = await originalPutSource(input);
+          return { ...real, sha256: '0'.repeat(64) };
+        }
+        return originalPutSource(input);
+      };
+
+      const idmlBuf2 = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+      const formB = new FormData();
+      formB.append(
+        'file',
+        new Blob([new Uint8Array(idmlBuf2)], { type: 'application/octet-stream' }),
+        'sayi92_forma02.idml'
+      );
+      const mismatchRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, {
+        method: 'POST',
+        headers: {
+          Origin: baseUrl,
+          [LOCAL_API_TOKEN_HEADER]: localApiToken,
+        },
+        body: formB,
+      });
+      assert.equal(mismatchRes.status, 201, 'Digest mismatch after repo commit must report truthful 201 with artifactStorage failed');
+      const mismatchBody = await mismatchRes.json();
+      assert.equal(mismatchBody.artifact, null);
+      assert.equal(mismatchBody.artifactStorage?.status, 'failed');
+      assert.equal(mismatchBody.artifactStorage?.error, 'PERSISTED_SOURCE_INTEGRITY_MISMATCH');
+
+      // Recovery on Case B finds the already-stored valid artifact idempotently without duplicating ingest
+      const syncMismatch = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/files/${encodeURIComponent(mismatchBody.file.fileId)}/artifact-sync`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({}),
+        }
+      );
+      assert.equal(syncMismatch.status, 200);
+      const syncMismatchBody = await syncMismatch.json();
+      assert.equal(syncMismatchBody.artifact.sha256, mismatchBody.file.sha256);
+      assert.equal(repo.getWorkspaceSnapshot(project.projectId)?.files.length, 2);
+    } finally {
+      server.close();
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('10. Local-project DesignDnaConstraintBundle enforces local-analysis-only boundary, refuses synthetic mislabeling, and preserves read-only bundle export', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-bundle-origin-'));
+  try {
+    const projectsRoot = path.join(tmpDir, 'projects-v1');
+    const repo = new ProjectRepository(projectsRoot);
+    await repo.ensureInitialized();
+
+    const project = repo.createProject({
+      name: 'Yerel Analiz Projesi',
+      publicationTitle: 'Yerel Dergi',
+    });
+    const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
+    const ingested = await repo.ingestBuffer(project.projectId, 'yerel_01.idml', idmlBuf, false);
+
+    const summaryBefore = repo.getDesignDnaSummary(project.projectId);
+    assert.ok(summaryBefore);
+
+    // 1. Project-derived bundle uses local-project / uncalibrated-local-project (never synthetic)
+    const bundle = repo.buildProjectDesignDnaBundle(project.projectId);
+    assert.ok(bundle);
+    assert.equal(bundle.corpusOrigin, 'local-project');
+    assert.equal(bundle.calibrationStatus, 'uncalibrated-local-project');
+    assert.equal(bundle.calibratedNativeMeasurement, false);
+    assert.deepEqual(bundle.sourceCorpusHashes, [ingested.file.sha256.toLowerCase()]);
+    assert.equal(validateDesignDnaConstraintBundle(bundle).valid, true);
+
+    // Read-only invariant: building bundle never mutates stateVersion or lastExtractedAt
+    const summaryAfter = repo.getDesignDnaSummary(project.projectId);
+    assert.equal(summaryAfter?.stateVersion, summaryBefore.stateVersion);
+    assert.equal(summaryAfter?.lastExtractedAt, summaryBefore.lastExtractedAt);
+
+    // 2. Local-project bundles refuse synthetic-output / tracked-fixture targetUsage
+    assert.throws(
+      () =>
+        buildDesignDnaConstraintBundle({
+          bundleId: 'bad-local-synthetic-target',
+          designEraId: bundle.designEraId,
+          publicationName: bundle.publicationName,
+          corpusOrigin: 'local-project',
+          targetUsage: 'synthetic-output',
+          archetypes: bundle.archetypes,
+          rules: bundle.rules,
+          sourceCorpusHashes: bundle.sourceCorpusHashes,
+        }),
+      /PRIVATE_CORPUS_SYNTHETIC_LEAKAGE/
+    );
+    assert.throws(
+      () =>
+        buildDesignDnaConstraintBundle({
+          bundleId: 'bad-local-tracked-target',
+          designEraId: bundle.designEraId,
+          publicationName: bundle.publicationName,
+          corpusOrigin: 'local-project',
+          targetUsage: 'tracked-fixture',
+          archetypes: bundle.archetypes,
+          rules: bundle.rules,
+          sourceCorpusHashes: bundle.sourceCorpusHashes,
+        }),
+      /PRIVATE_CORPUS_SYNTHETIC_LEAKAGE/
+    );
+
+    // 3. Local-project bundles cannot claim uncalibrated-synthetic, calibrated-real-held-out, or heldOutCalibrationEvidence
+    assert.throws(
+      () =>
+        buildDesignDnaConstraintBundle({
+          bundleId: 'bad-local-synth-status',
+          designEraId: bundle.designEraId,
+          publicationName: bundle.publicationName,
+          corpusOrigin: 'local-project',
+          calibrationStatus: 'uncalibrated-synthetic',
+          archetypes: bundle.archetypes,
+          rules: bundle.rules,
+          sourceCorpusHashes: bundle.sourceCorpusHashes,
+        }),
+      /INVALID_DESIGN_DNA_CONSTRAINT_BUNDLE/
+    );
+    assert.throws(
+      () =>
+        buildDesignDnaConstraintBundle({
+          bundleId: 'bad-local-cal-status',
+          designEraId: bundle.designEraId,
+          publicationName: bundle.publicationName,
+          corpusOrigin: 'local-project',
+          calibrationStatus: 'calibrated-real-held-out',
+          heldOutCalibrationEvidence: {
+            heldOutIssueCount: 5,
+            calibrationReceiptSha256: 'a'.repeat(64),
+            calibratedAt: '2026-12-26T00:00:00.000Z',
+          },
+          archetypes: bundle.archetypes,
+          rules: bundle.rules,
+          sourceCorpusHashes: bundle.sourceCorpusHashes,
+        }),
+      /INVALID_DESIGN_DNA_CONSTRAINT_BUNDLE/
+    );
+
+    // 4. Tampering corpusOrigin on a validated bundle fails validation
+    assert.equal(
+      validateDesignDnaConstraintBundle({ ...bundle, corpusOrigin: 'synthetic' }).valid,
+      false
+    );
+
+    // 5. Downstream consumer (toOfflinePlanningLibrary + LiveDesignDnaAdapter) remains compatible & uncalibrated
+    const planningLib = toOfflinePlanningLibrary(bundle);
+    const adapter = new LiveDesignDnaAdapter(planningLib);
+    assert.equal(adapter.isAvailable(), true);
+    assert.equal(isVerifiedRealProvenance(), false);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('11. Review transition semantics contract: reversible latest-decision overwrite (approved<->rejected, repeated same decision), sample-only refusal, stale-version 409, and reload persistence', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-review-contract-'));
+  try {
+    const projectsRoot = path.join(tmpDir, 'projects-v1');
+    const repo = new ProjectRepository(projectsRoot);
+    const app = await createAppServer({
+      dataRoot: tmpDir,
+      projectRepository: repo,
+    });
+    const localApiToken = String(app.locals.localApiToken);
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const localHeaders = {
+      'Content-Type': 'application/json',
+      Origin: baseUrl,
+      [LOCAL_API_TOKEN_HEADER]: localApiToken,
+    };
+
+    try {
+      const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
+
+      // 1. Store-level contract: sample-only refusal
+      const sampleReport = await inspectIdmlBuffer(idmlBuf, {
+        fileId: 'sample-refusal-01',
+        fileName: 'minimal-valid.idml',
+        isSampleData: true,
+      });
+      const sampleFeatures = extractPublicationLayoutFeatures(sampleReport);
+      const sampleArch = deriveLayoutArchetypes(sampleFeatures, 'era-sample')[0];
+      const sampleRule = synthesizeDesignRules([sampleFeatures], {
+        eraId: 'era-sample',
+        contributingIssueHashes: [sampleReport.sha256],
+      })[0];
+      const sampleStore = new ArchetypeLibraryStore('lib-sample', 'Sample');
+      sampleStore.registerArchetype({
+        ...sampleArch,
+        status: 'sample-only',
+        provenance: { ...sampleArch.provenance, reviewLifecycleStatus: 'sample' },
+      });
+      sampleStore.registerRule({
+        ...sampleRule,
+        status: 'sample-only',
+        provenance: { ...sampleRule.provenance, reviewLifecycleStatus: 'sample' },
+      });
+      assert.throws(
+        () =>
+          sampleStore.reviewArchetype(sampleArch.archetypeId, {
+            decision: 'approved',
+            actorId: 'editor-1',
+            reason: 'Örnek veri onay denemesi',
+          }),
+        /DESIGN_DNA_SAMPLE_IMMUTABLE/
+      );
+      assert.throws(
+        () =>
+          sampleStore.reviewRule(sampleRule.ruleId, {
+            decision: 'approved',
+            actorId: 'editor-1',
+            reason: 'Örnek veri kural onay denemesi',
+          }),
+        /DESIGN_DNA_SAMPLE_IMMUTABLE/
+      );
+
+      // 2. HTTP-level sample project refusal (project-demo-mizan)
+      const sampleHttpRes = await fetch(
+        `${baseUrl}/api/projects/project-demo-mizan/design-dna/rules/any-rule/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-1',
+            reason: 'Örnek proje kural denemesi',
+            expectedStateVersion: 1,
+          }),
+        }
+      );
+      assert.equal(sampleHttpRes.status, 422);
+      assert.match((await sampleHttpRes.json()).error ?? '', /ORNEK_PROJE_SALT_OKUNUR/);
+
+      // 3. Real project: inferred -> approved -> rejected -> repeated rejected -> approved
+      const project = repo.createProject({
+        name: 'İnceleme Semantiği Projesi',
+        publicationTitle: 'Semantik Dergi',
+      });
+      await repo.ingestBuffer(project.projectId, 'semantik_01.idml', idmlBuf, false);
+      const initial = repo.getDesignDnaSummary(project.projectId);
+      assert.ok(initial);
+      const targetArch = initial.archetypes[0];
+      const targetRule = initial.rules[0];
+      assert.ok(targetArch && targetRule);
+
+      const evalReq = {
+        schemaVersion: SCHEMA_VERSION,
+        requestId: 'req-review-sem',
+        targetDesignEraId: initial.activeEraId,
+        editorialContentRole: targetArch.contentRole,
+        manuscriptMetrics: {
+          wordCount: targetArch.softConstraints.optimalWords ?? Math.max(200, targetArch.hardConstraints.minWords ?? 200),
+          characterCount: (targetArch.softConstraints.optimalWords ?? 400) * 6,
+          paragraphCount: 4,
+          imageCount: targetArch.hardConstraints.minImages,
+          tableCount: 0,
+          footnoteCount: 0,
+          hasSubtitle: false,
+          hasByline: false,
+          pullquoteCount: 0,
+        },
+        editorialPreferences: {
+          targetPageBudget: targetArch.pageCount,
+          allowPageBudgetFlexibility: true,
+          minimumConfidenceThreshold: 0.4,
+        },
+      };
+
+      // Step A: inferred-candidate -> approved
+      const v1 = initial.stateVersion;
+      const approveRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/archetypes/${encodeURIComponent(targetArch.archetypeId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-alpha',
+            reason: 'İlk onay kararı',
+            expectedStateVersion: v1,
+          }),
+        }
+      );
+      assert.equal(approveRes.status, 200);
+      const afterApprove = await approveRes.json();
+      assert.equal(afterApprove.archetype.status, 'approved');
+      assert.equal(afterApprove.archetype.provenance.reviewLifecycleStatus, 'approved');
+      assert.equal(afterApprove.archetype.provenance.reviewedBy, 'editor-alpha');
+      assert.equal(afterApprove.archetype.provenance.reviewNote, 'İlk onay kararı');
+      assert.equal(afterApprove.designDna.stateVersion, v1 + 1);
+      assert.equal(evaluateHardConstraints(afterApprove.archetype, evalReq).passed, true);
+
+      // Step B: approved -> rejected (reversible transition overwrites latest reviewedBy/reviewNote)
+      const v2 = afterApprove.designDna.stateVersion;
+      const rejectRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/archetypes/${encodeURIComponent(targetArch.archetypeId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'rejected',
+            actorId: 'editor-beta',
+            reason: 'Onay geri çekildi',
+            expectedStateVersion: v2,
+          }),
+        }
+      );
+      assert.equal(rejectRes.status, 200);
+      const afterReject = await rejectRes.json();
+      assert.equal(afterReject.archetype.status, 'rejected');
+      assert.equal(afterReject.archetype.provenance.reviewLifecycleStatus, 'rejected');
+      assert.equal(afterReject.archetype.provenance.reviewedBy, 'editor-beta');
+      assert.equal(afterReject.archetype.provenance.reviewNote, 'Onay geri çekildi');
+      assert.equal(afterReject.designDna.stateVersion, v2 + 1);
+      assert.equal(evaluateHardConstraints(afterReject.archetype, evalReq).passed, false);
+
+      // Step C: repeated same decision (rejected -> rejected) updates latest metadata & increments stateVersion
+      const v3 = afterReject.designDna.stateVersion;
+      const repeatRejectRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/archetypes/${encodeURIComponent(targetArch.archetypeId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'rejected',
+            actorId: 'editor-gamma',
+            reason: 'Güncellenmiş ret gerekçesi',
+            expectedStateVersion: v3,
+          }),
+        }
+      );
+      assert.equal(repeatRejectRes.status, 200);
+      const afterRepeat = await repeatRejectRes.json();
+      assert.equal(afterRepeat.archetype.status, 'rejected');
+      assert.equal(afterRepeat.archetype.provenance.reviewedBy, 'editor-gamma');
+      assert.equal(afterRepeat.archetype.provenance.reviewNote, 'Güncellenmiş ret gerekçesi');
+      assert.equal(afterRepeat.designDna.stateVersion, v3 + 1);
+
+      // Step D: stale expectedStateVersion is rejected with 409 without overwriting latest decision
+      const staleRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/archetypes/${encodeURIComponent(targetArch.archetypeId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'stale-editor',
+            reason: 'Bayat sürüm denemesi',
+            expectedStateVersion: v2,
+          }),
+        }
+      );
+      assert.equal(staleRes.status, 409);
+      const staleBody = await staleRes.json();
+      assert.equal(staleBody.currentStateVersion, v3 + 1);
+      assert.match(staleBody.error ?? '', /DESIGN_DNA_VERSION_CONFLICT/);
+
+      // Step E: Same reversible & repeated semantics on rules (approved -> rejected -> repeated rejected)
+      const ruleApprove = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/rules/${encodeURIComponent(targetRule.ruleId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-alpha',
+            reason: 'Kural onayı',
+            expectedStateVersion: v3 + 1,
+          }),
+        }
+      );
+      assert.equal(ruleApprove.status, 200);
+      const afterRuleApprove = await ruleApprove.json();
+      const ruleReject = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/rules/${encodeURIComponent(targetRule.ruleId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'rejected',
+            actorId: 'editor-beta',
+            reason: 'Kural reddi',
+            expectedStateVersion: afterRuleApprove.designDna.stateVersion,
+          }),
+        }
+      );
+      assert.equal(ruleReject.status, 200);
+      const afterRuleReject = await ruleReject.json();
+      assert.equal(afterRuleReject.rule.status, 'rejected');
+      assert.equal(afterRuleReject.rule.provenance.reviewedBy, 'editor-beta');
+      assert.equal(afterRuleReject.rule.provenance.reviewNote, 'Kural reddi');
+
+      // Step F: Disk reload preserves latest decision & stateVersion and still rejects stale versions
+      const reloadedRepo = new ProjectRepository(projectsRoot);
+      await reloadedRepo.ensureInitialized();
+      const reloadedSummary = reloadedRepo.getDesignDnaSummary(project.projectId);
+      assert.ok(reloadedSummary);
+      assert.equal(reloadedSummary.stateVersion, afterRuleReject.designDna.stateVersion);
+      const reloadedArch = reloadedSummary.archetypes.find((a) => a.archetypeId === targetArch.archetypeId);
+      const reloadedRule = reloadedSummary.rules.find((r) => r.ruleId === targetRule.ruleId);
+      assert.equal(reloadedArch?.status, 'rejected');
+      assert.equal(reloadedArch?.provenance.reviewedBy, 'editor-gamma');
+      assert.equal(reloadedArch?.provenance.reviewNote, 'Güncellenmiş ret gerekçesi');
+      assert.equal(reloadedRule?.status, 'rejected');
+      assert.equal(reloadedRule?.provenance.reviewedBy, 'editor-beta');
+      assert.equal(reloadedRule?.provenance.reviewNote, 'Kural reddi');
+      assert.throws(
+        () =>
+          reloadedRepo.reviewDesignDnaArchetype(project.projectId, targetArch.archetypeId, {
+            decision: 'approved',
+            actorId: 'editor-stale-reload',
+            reason: 'Reload sonrası bayat sürüm',
+            expectedStateVersion: v1,
+          }),
+        /DESIGN_DNA_VERSION_CONFLICT/
+      );
+    } finally {
+      server.close();
+    }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

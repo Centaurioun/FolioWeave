@@ -725,6 +725,16 @@ export function buildProjectDesignDnaSummary(
   };
 }
 
+/**
+ * Strictly read-only builder for a project-derived DesignDnaConstraintBundle.
+ * Uses `corpusOrigin: 'local-project'`, `calibrationStatus: 'uncalibrated-local-project'`,
+ * and `targetUsage: 'local-analysis'` so non-sample user project data is never
+ * mislabeled as synthetic or admitted into synthetic-output/tracked-fixture paths.
+ *
+ * Note: `sourceCorpusHashes` binds references to IDML digests owned by the project and
+ * `contentSha256` is a canonical integrity digest of the bundle body; neither claims to
+ * cryptographically authenticate all derived layout metadata or native calibration.
+ */
 export function buildProjectDesignDnaConstraintBundle(params: {
   projectId: string;
   publicationName: string;
@@ -750,7 +760,9 @@ export function buildProjectDesignDnaConstraintBundle(params: {
     bundleId: `bundle-${params.projectId}-${targetEraId}`,
     designEraId: targetEraId,
     publicationName: params.publicationName,
-    corpusOrigin: 'synthetic',
+    corpusOrigin: 'local-project',
+    calibrationStatus: 'uncalibrated-local-project',
+    targetUsage: 'local-analysis',
     archetypes: eraArchetypes,
     rules: eraRules,
     sourceCorpusHashes,
