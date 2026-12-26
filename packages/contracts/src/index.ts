@@ -391,6 +391,7 @@ export const ContentSegmentRoleSchema = z.enum([
   'caption',
   'table',
   'footnote',
+  'endnote',
   'unsupported',
 ]);
 
@@ -420,6 +421,7 @@ export const ContentSegmentSchema = z.object({
     hasUnderline: z.boolean(),
     hasLinks: z.boolean(),
     hasFootnoteRefs: z.boolean(),
+    hasEndnoteRefs: z.boolean().optional(),
     isPartialRunFormatting: z.boolean().default(false),
   }),
   paragraphFormatting: z
@@ -432,7 +434,10 @@ export const ContentSegmentSchema = z.object({
   unsupportedFormattingFlags: z.array(z.string()).default([]),
   revisions: z.array(DocxTrackedRevisionSchema).default([]),
   referencedFootnoteIds: z.array(z.string()).default([]),
+  referencedEndnoteIds: z.array(z.string()).optional(),
   footnoteId: z.string().nullable().optional(),
+  endnoteId: z.string().nullable().optional(),
+  noteKind: z.enum(['footnote', 'endnote']).nullable().optional(),
   parentBlockId: z.string().nullable().optional(),
   tableMetadata: z
     .object({
@@ -456,6 +461,8 @@ export const DocxLossAccountingSchema = z.object({
   totalWordsExtracted: z.number().int().nonnegative(),
   footnotesDetected: z.number().int().nonnegative(),
   unlinkedFootnotesCount: z.number().int().nonnegative().default(0),
+  endnotesDetected: z.number().int().nonnegative().optional(),
+  unlinkedEndnotesCount: z.number().int().nonnegative().optional(),
   trackedInsertionsCount: z.number().int().nonnegative().default(0),
   trackedDeletionsCount: z.number().int().nonnegative().default(0),
   tablesDetected: z.number().int().nonnegative(),
@@ -600,6 +607,9 @@ export const CompositionProfileRefSchema = z.object({
   profileContentSha256: z.string().regex(/^[a-f0-9]{64}$/),
 }).strict();
 export type CompositionProfileRef = z.infer<typeof CompositionProfileRefSchema>;
+
+export const SAFE_ISSUE_PLAN_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+export const SafeIssuePlanIdSchema = z.string().regex(SAFE_ISSUE_PLAN_ID_PATTERN, 'INVALID_ISSUE_PLAN_ID');
 
 export const VersionedIssuePlanSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
@@ -2474,6 +2484,7 @@ export const ArticleRoleSchema = z.enum([
   'caption',
   'table',
   'footnote',
+  'endnote',
   'reference',
   'unsupported',
 ]);

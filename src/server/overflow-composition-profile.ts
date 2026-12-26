@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
-import type { DocxFidelityBlock } from '../../packages/docx-core/src/index.ts';
+import { buildDocxContentLedger, projectDocxLedgerParagraphs } from '../../packages/docx-core/src/index.ts';
 import {
   composeMultiFrameIdmlFromOverflowLayout,
   extractStoryParagraphsFromXml,
 } from '../../packages/idml-core/src/composer/multi-frame.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
-import { analyzeStoryFlows, DEFAULT_TURKISH_TYPOGRAPHY_LOCK, solveOverflowLayout, type EditorialFlowBlock } from '../../packages/story-flow/src/index.ts';
+import { analyzeStoryFlows, DEFAULT_TURKISH_TYPOGRAPHY_LOCK, solveOverflowLayout } from '../../packages/story-flow/src/index.ts';
 import { canonicalizeIssueCompositionProposal, type CompositionProfileRef, type IssueCompositionRequest } from '../../packages/contracts/src/index.ts';
 import type { StructuredArticle } from '../../packages/contracts/src/index.ts';
 import { compileAndMapArticleParagraphRuns } from './issue-composition-run-fidelity.ts';
@@ -63,24 +63,6 @@ export function resolveOverflowSafeProfile(reference: CompositionProfileRef): ty
   return OVERFLOW_SAFE_V1_PROFILE_CONTENT;
 }
 
-function mapFidelityBlock(block: DocxFidelityBlock): EditorialFlowBlock {
-  const style = (block.kind === 'paragraph' ? block.styleName ?? '' : '').toLowerCase();
-  let role: EditorialFlowBlock['role'] = 'body';
-  let headingLevel: number | null = null;
-  if (block.kind !== 'paragraph' || block.classification === 'unsupported') role = 'unsupported';
-  else if (style === 'title' || style === 'baslik' || style === 'headline') { role = 'headline'; headingLevel = 1; }
-  else if (style === 'subtitle' || style === 'altbaslik' || style === 'deck') { role = 'subtitle'; headingLevel = 2; }
-  else if (style.includes('byline') || style.includes('author') || style.includes('yazar')) role = 'byline';
-  else if (style.includes('lead') || style.includes('spot')) role = 'lead';
-  else if (style.includes('quote') || style.includes('alinti') || style.includes('pullquote')) role = 'pullQuote';
-  else {
-    const match = style.match(/heading\s*([1-6])/i) || style.match(/^h([1-6])$/i);
-    if (match) { role = 'heading'; headingLevel = Number(match[1]); }
-  }
-  return { sourceBlockId: block.id, orderIndex: block.sourceOrder, role, text: block.text,
-    styleName: block.kind === 'paragraph' ? block.styleName ?? null : null, headingLevel };
-}
-
 export interface OverflowSafeCompositionResult {
   buffer: Buffer;
   outputSha256: string;
@@ -131,35 +113,70 @@ export async function composeOverflowSafeV1(input: {
   const profile = resolveOverflowSafeProfile(reference);
   if (request.mode !== 'single' || request.articles.length !== 1) throw new CompositionRefusalError('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
   const item = request.articles[0]!;
-  if (item.articleId !== article.articleId || item.docxFileId !== article.sourceFileId || item.docxSha256 !== article.sourceSha256) {
+  const sourceDocxSha256 = sha256(sourceDocxBytes);
+  if (
+    item.articleId !== article.articleId ||
+    item.docxFileId !== article.sourceFileId ||
+    item.docxSha256 !== article.sourceSha256 ||
+    sourceDocxSha256 !== article.sourceSha256 ||
+    sourceDocxSha256 !== item.docxSha256
+  ) {
     throw new CompositionRefusalError('OVERFLOW_SOURCE_ARTICLE_IDENTITY_MISMATCH');
   }
+  const ledger = await buildDocxContentLedger(sourceDocxBytes, {
+    articleId: article.articleId, sourceFileId: article.sourceFileId, fileName: 'composition-source.docx',
+  });
+  const hasEndnoteContent =
+    ledger.notes.some((note) => note.kind === 'endnote') ||
+    ledger.blocks.some((block) => block.noteReferences.some((ref) => ref.kind === 'endnote')) ||
+    article.segments.some(
+      (segment) =>
+        segment.role === 'endnote' ||
+        segment.noteKind === 'endnote' ||
+        segment.inlineFormatting.hasEndnoteRefs ||
+        (segment.referencedEndnoteIds?.length ?? 0) > 0
+    ) ||
+    (article.lossAccounting.endnotesDetected ?? 0) > 0 ||
+    (article.lossAccounting.unlinkedEndnotesCount ?? 0) > 0;
+  if (hasEndnoteContent) {
+    throw new CompositionRefusalError('OVERFLOW_UNSUPPORTED_DOCX_CONTENT:endnote');
+  }
+  if (ledger.accounting.unsupportedConstructCount > 0 || ledger.blocks.some((block) => block.kind !== 'paragraph')) {
+    throw new CompositionRefusalError('OVERFLOW_UNSUPPORTED_DOCX_CONTENT');
+  }
+  const projection = projectDocxLedgerParagraphs(ledger.blocks);
+  if (
+    projection.blocks.length !== article.segments.length ||
+    projection.blocks.some((projected, index) => {
+      const segment = article.segments[index];
+      return (
+        !segment ||
+        projected.segmentBlockId !== segment.sourceBlockId ||
+        projected.orderIndex !== segment.orderIndex ||
+        projected.role !== segment.role ||
+        projected.text !== segment.text
+      );
+    })
+  ) {
+    throw new CompositionRefusalError('OVERFLOW_SOURCE_BLOCK_BINDING_MISMATCH');
+  }
+  if (
+    projection.blocks.length !== item.blocks.length ||
+    projection.blocks.some(
+      (projected, index) =>
+        projected.segmentBlockId !== item.blocks[index]?.sourceBlockId ||
+        projected.orderIndex !== item.blocks[index]?.orderIndex ||
+        projected.role !== item.blocks[index]?.role
+    )
+  ) {
+    throw new CompositionRefusalError('OVERFLOW_SOURCE_BLOCK_BINDING_MISMATCH');
+  }
+  const blocks = projection.flowBlocks;
+
   const report = await inspectIdmlBuffer(sourceIdmlBytes, { fileId: request.idmlSourceFileId, fileName: 'composition-source.idml' });
   if (report.sha256 !== request.idmlSourceSha256) throw new CompositionRefusalError('OVERFLOW_SOURCE_IDML_HASH_MISMATCH');
   const paragraphStyleIds = new Set(report.styles.filter((style) => style.kind === 'paragraph').map((style) => style.styleId));
   const characterStyleIds = new Set(report.styles.filter((style) => style.kind === 'character').map((style) => style.styleId));
-
-  let mappedRunResult: Awaited<ReturnType<typeof compileAndMapArticleParagraphRuns>>;
-  try {
-    mappedRunResult = await compileAndMapArticleParagraphRuns({
-      requested: item,
-      article,
-      sourceDocxBytes,
-      validCharacterStyleIds: characterStyleIds,
-    });
-  } catch (error) {
-    const code = (error as Error).message;
-    if (code.startsWith('COMPOSITION_CHARACTER_STYLE_INVALID:') || code.startsWith('COMPOSITION_EMPHASIS_STYLE_MAPPING_REQUIRED:') || code.startsWith('COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:')) {
-      throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_UNRESOLVED:${code}`);
-    }
-    throw new CompositionRefusalError('OVERFLOW_UNSUPPORTED_DOCX_CONTENT');
-  }
-
-  const blocks = mappedRunResult.compilation.ir.blocks.map(mapFidelityBlock);
-  if (blocks.length !== item.blocks.length || blocks.some((block, index) =>
-    `block-${index + 1}` !== item.blocks[index]?.sourceBlockId || block.orderIndex !== item.blocks[index]?.orderIndex || block.role !== item.blocks[index]?.role)) {
-    throw new CompositionRefusalError('OVERFLOW_SOURCE_BLOCK_BINDING_MISMATCH');
-  }
 
   const story = report.stories.filter((candidate) => candidate.storyId === item.targetStoryId && candidate.isActive && candidate.storyContext === 'document-active' && candidate.editSafety === 'safe-editable');
   const activeFrames = report.textFrames.filter((frame) => frame.parentStoryId === item.targetStoryId && frame.isVisible && frame.spreadType === 'document-spread');
@@ -202,6 +219,21 @@ export async function composeOverflowSafeV1(input: {
         (mapping.characterStyleId !== undefined && !characterStyleIds.has(mapping.characterStyleId))) {
       throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_UNRESOLVED:${role}`);
     }
+  }
+  let mappedRunResult: Awaited<ReturnType<typeof compileAndMapArticleParagraphRuns>>;
+  try {
+    mappedRunResult = await compileAndMapArticleParagraphRuns({
+      requested: item,
+      article,
+      sourceDocxBytes,
+      validCharacterStyleIds: characterStyleIds,
+    });
+  } catch (error) {
+    const code = (error as Error).message;
+    if (code.startsWith('COMPOSITION_CHARACTER_STYLE_INVALID:') || code.startsWith('COMPOSITION_EMPHASIS_STYLE_MAPPING_REQUIRED:') || code.startsWith('COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:')) {
+      throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_UNRESOLVED:${code}`);
+    }
+    throw new CompositionRefusalError('OVERFLOW_UNSUPPORTED_DOCX_CONTENT');
   }
   const mappedParagraphs = mappedRunResult.paragraphs;
   const composed = await composeMultiFrameIdmlFromOverflowLayout(sourceIdmlBytes, layout, {

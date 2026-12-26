@@ -5,6 +5,7 @@ import type {
 } from '../../packages/contracts/src/index.ts';
 import {
   compileDocxFidelity,
+  hasParagraphContent,
   prepareCharacterRunMapping,
   type DocxFidelityCompilationResult,
   type DocxFidelityParagraphBlock,
@@ -111,6 +112,17 @@ function assertSupportedCompiledDocument(
         throw new Error(`COMPOSITION_DOCX_FORMAT_OR_REVISION_UNSUPPORTED:${articleId}:${block.id}`);
       }
     }
+    if (
+      !hasParagraphContent({
+        text: block.text,
+        revisionCount: block.revisions.length,
+        hasMedia: block.media.length > 0,
+        hasNoteReferences: block.noteReferences.length > 0,
+        unsupportedConstructCount: block.unsupportedConstructs.length,
+      })
+    ) {
+      continue;
+    }
     paragraphs.push(block);
   }
   return paragraphs;
@@ -186,12 +198,14 @@ export async function compileAndMapArticleParagraphRuns(input: {
   const emphasisMap = requested.emphasisStyleMappings;
   const paragraphs: MappedCompositionParagraph[] = [];
 
+  let previousSourceOrder = -1;
   for (let index = 0; index < compiledBlocks.length; index++) {
     const irBlock = compiledBlocks[index]!;
     const segment = article.segments[index]!;
-    if (irBlock.sourceOrder !== index || irBlock.text !== segment.text) {
+    if (irBlock.sourceOrder <= previousSourceOrder || irBlock.text !== segment.text) {
       throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${articleId}`);
     }
+    previousSourceOrder = irBlock.sourceOrder;
 
     // Explicitly verify contiguous UTF-16 and Unicode code-point run coverage.
     const verifiedRunMap = prepareCharacterRunMapping({
