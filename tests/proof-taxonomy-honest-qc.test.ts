@@ -329,14 +329,19 @@ test('QualityControlView renders amber non-green warning state with exact counts
   }
 });
 
-test('ExportView render status presentation keeps structurally-validated amber and reserves green strictly for native/visual verification', () => {
+test('ExportView render status presentation separates visual and native-app verification predicates while preserving displayed status labels', () => {
   const structural = getRenderStatusPresentation('structurally-validated', 'succeeded');
-  assert.equal(structural.isNativeVerified, false);
+  assert.equal(structural.isVisuallyVerified, false);
+  assert.equal(structural.isNativeAppVerified, false);
+  assert.equal('isNativeVerified' in structural, false);
   assert.equal(structural.panelState, 'structurally-validated');
   assert.match(structural.statusClassName, /text-\[#B45309\]/);
   assert.doesNotMatch(structural.statusClassName, /text-\[#137A3B\]/);
-  assert.match(structural.badgeLabel, /Yerel InDesign doğrulaması yapılmadı/);
-  assert.ok(structural.notice);
+  assert.equal(structural.badgeLabel, 'structurally-validated (Yerel InDesign doğrulaması yapılmadı)');
+  assert.equal(
+    structural.notice,
+    'Yapısal ön doğrulama tamamlandı; yerel Adobe InDesign doğrulaması henüz yapılmadı.',
+  );
 
   const panelHtml = renderToStaticMarkup(React.createElement(JobProgressPanel, {
     jobId: 'job-dryrun-1',
@@ -346,14 +351,89 @@ test('ExportView render status presentation keeps structurally-validated amber a
   assert.match(panelHtml, /Yapısal doğrulandı \(Yerel InDesign doğrulanmadı\)/);
   assert.doesNotMatch(panelHtml, /İş durumu: Tamamlandı\./);
 
-  for (const verifiedStatus of ['visually-verified', 'native-app-verified'] as const) {
-    const verified = getRenderStatusPresentation(verifiedStatus, 'succeeded');
-    assert.equal(verified.isNativeVerified, true);
-    assert.match(verified.statusClassName, /text-\[#137A3B\]/);
-    assert.equal(verified.panelState, 'succeeded');
-  }
+  const visuallyVerified = getRenderStatusPresentation('visually-verified', 'succeeded');
+  assert.equal(visuallyVerified.isVisuallyVerified, true);
+  assert.equal(visuallyVerified.isNativeAppVerified, false);
+  assert.equal('isNativeVerified' in visuallyVerified, false);
+  assert.match(visuallyVerified.statusClassName, /text-\[#137A3B\]/);
+  assert.equal(visuallyVerified.badgeLabel, 'visually-verified');
+  assert.equal(visuallyVerified.panelState, 'succeeded');
+  assert.equal(visuallyVerified.notice, null);
 
-  const unconfigured = getRenderStatusPresentation('not-configured');
-  assert.equal(unconfigured.isNativeVerified, false);
-  assert.doesNotMatch(unconfigured.statusClassName, /text-\[#137A3B\]/);
+  const nativeAppVerified = getRenderStatusPresentation('native-app-verified', 'succeeded');
+  assert.equal(nativeAppVerified.isVisuallyVerified, false);
+  assert.equal(nativeAppVerified.isNativeAppVerified, true);
+  assert.equal('isNativeVerified' in nativeAppVerified, false);
+  assert.match(nativeAppVerified.statusClassName, /text-\[#137A3B\]/);
+  assert.equal(nativeAppVerified.badgeLabel, 'native-app-verified');
+  assert.equal(nativeAppVerified.panelState, 'succeeded');
+  assert.equal(nativeAppVerified.notice, null);
+
+  const failed = getRenderStatusPresentation('failed');
+  assert.equal(failed.isVisuallyVerified, false);
+  assert.equal(failed.isNativeAppVerified, false);
+  assert.match(failed.statusClassName, /text-\[#DC2626\]/);
+  assert.equal(failed.badgeLabel, 'failed');
+  assert.equal(failed.panelState, 'failed');
+  assert.equal(failed.notice, null);
+
+  for (const nonVerifiedStatus of ['not-configured', 'queued', 'running', 'native-produced-unreviewed'] as const) {
+    const nonVerified = getRenderStatusPresentation(nonVerifiedStatus);
+    assert.equal(nonVerified.isVisuallyVerified, false);
+    assert.equal(nonVerified.isNativeAppVerified, false);
+    assert.equal(nonVerified.badgeLabel, nonVerifiedStatus);
+    assert.doesNotMatch(nonVerified.statusClassName, /text-\[#137A3B\]/);
+    assert.equal(nonVerified.notice, null);
+  }
+});
+
+test('presentation predicate refinement preserves canonical proof taxonomy and proof-promotion guards unchanged', () => {
+  assert.deepEqual(CanonicalProofKindSchema.options, [
+    'approximate-structural-idml',
+    'source-proof-pdf',
+    'native-produced-unreviewed',
+    'native-app-verified',
+  ]);
+  assert.equal(CanonicalProofKindSchema.safeParse('visually-verified').success, false);
+  assert.equal(OfflineProofKindSchema.safeParse('visually-verified').success, false);
+
+  const preflight = evaluatePrintVisualPreflight({
+    assertedPrintReady: false,
+    nativePdfBinaryAvailable: false,
+    nativeFontBinariesAvailable: false,
+  });
+  const artifact = {
+    role: 'derivative' as const,
+    path: 'derivatives/native-draft.pdf',
+    mediaType: 'application/pdf',
+    bytes: Buffer.from('%PDF-1.7 synthetic'),
+  };
+
+  assert.throws(() => {
+    buildOfflineProofBundle({
+      bundleId: 'bundle-forged-native-verified',
+      createdAt: '2026-12-25T00:00:00.000Z',
+      projectId: 'proj-1',
+      proofKind: 'native-app-verified',
+      rendererId: 'dry-run-structural-validator',
+      rendererKind: 'structural',
+      nativeLayoutVerified: true,
+      artifacts: [artifact],
+      preflight,
+    });
+  }, /Forged native-app-verified claim rejected/);
+
+  assert.throws(() => {
+    buildOfflineProofBundle({
+      bundleId: 'bundle-unreviewed-promoted-true',
+      createdAt: '2026-12-25T00:00:00.000Z',
+      projectId: 'proj-1',
+      proofKind: 'native-produced-unreviewed',
+      rendererId: 'adobe-indesign-uxp-bridge',
+      rendererKind: 'native-indesign',
+      nativeLayoutVerified: true,
+      artifacts: [artifact],
+      preflight,
+    });
+  }, /nativeLayoutVerified|native-app-verified/i);
 });

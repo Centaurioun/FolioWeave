@@ -910,7 +910,8 @@ export interface RenderStatusPresentation {
   panelState: string;
   statusClassName: string;
   badgeLabel: string;
-  isNativeVerified: boolean;
+  isVisuallyVerified: boolean;
+  isNativeAppVerified: boolean;
   notice: string | null;
 }
 
@@ -918,12 +919,23 @@ export function getRenderStatusPresentation(
   status: string,
   jobState?: string,
 ): RenderStatusPresentation {
-  if (status === 'visually-verified' || status === 'native-app-verified') {
+  if (status === 'visually-verified') {
     return {
       panelState: jobState ?? 'succeeded',
       statusClassName: 'text-[#137A3B] font-semibold',
       badgeLabel: status,
-      isNativeVerified: true,
+      isVisuallyVerified: true,
+      isNativeAppVerified: false,
+      notice: null,
+    };
+  }
+  if (status === 'native-app-verified') {
+    return {
+      panelState: jobState ?? 'succeeded',
+      statusClassName: 'text-[#137A3B] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: false,
+      isNativeAppVerified: true,
       notice: null,
     };
   }
@@ -932,7 +944,8 @@ export function getRenderStatusPresentation(
       panelState: jobState && jobState !== 'succeeded' ? jobState : 'structurally-validated',
       statusClassName: 'text-[#B45309] font-semibold',
       badgeLabel: `${status} (Yerel InDesign doğrulaması yapılmadı)`,
-      isNativeVerified: false,
+      isVisuallyVerified: false,
+      isNativeAppVerified: false,
       notice: 'Yapısal ön doğrulama tamamlandı; yerel Adobe InDesign doğrulaması henüz yapılmadı.',
     };
   }
@@ -941,7 +954,8 @@ export function getRenderStatusPresentation(
       panelState: jobState ?? 'failed',
       statusClassName: 'text-[#DC2626] font-semibold',
       badgeLabel: status,
-      isNativeVerified: false,
+      isVisuallyVerified: false,
+      isNativeAppVerified: false,
       notice: null,
     };
   }
@@ -949,7 +963,8 @@ export function getRenderStatusPresentation(
     panelState: jobState ?? status,
     statusClassName: 'text-[#B45309] font-semibold',
     badgeLabel: status,
-    isNativeVerified: false,
+    isVisuallyVerified: false,
+    isNativeAppVerified: false,
     notice: null,
   };
 }
