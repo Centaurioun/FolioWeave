@@ -173,3 +173,29 @@ The actual controller response `FW-STITCH-EXCHANGE-0050` is the effective R32 ru
 ## Forward inventory amendment — R33 closures and qualification receipt (2026-12-26T08:35Z)
 
 After closing #179 and #182, the complete all-state query returned 229 PRs: 129 open, 95 merged, 5 closed, and 26 open drafts; 97 open Stitch-authored and 32 other open. #230 is highest. This includes the new draft governance receipt #230. #181, #183 and #184 remain open, conflict with the current source history, and are not yet current-target qualified.
+
+## Forward portfolio amendment — FW-STITCH-R37 (2026-12-26)
+
+The latest complete `gh pr list --state all --limit 500` query returned 232 PRs through #233: 128 open, 97 merged, 7 closed, and 27 open drafts; 95 open Stitch-authored and 33 other open. Current `main` is `dacb22dd18f3afa0521c3ba8cf0660bfef8a2491`. This supersedes prior inventory counts only; historical family identities and receipts remain intact.
+
+| PR / family | Current evidence and exact identity | R37 disposition |
+| --- | --- | --- |
+| #231 SRA contract | Integrated at `dacb22dd18f3afa0521c3ba8cf0660bfef8a2491`; expected tree and pre/post-merge CI verified. | `INTEGRATED_VERIFIED — SRA-03/04 CONTRACT_ACCEPTED — NO_RUNTIME_RESOURCE_BOUND_ESTABLISHED`. |
+| #184 backup integrity | Accepted R2 head `7369e32257b8bd4873ab98acd9d28da627bfef9d`; merge `6e63b0166567def33a2913b3a90b496a66dfe666`; expected tree `7c4f649fabd7c16b457d09823cbb5cb0730284bc`. | Integrated through the canonical exact-head CLI lane. Post-merge Node 22 CI `51933352430` passed. |
+| #233 #184 threat-model clarification | Closed after target comparison showed its branch history would drop unrelated current documentation. | Wording preserved by fresh current-main comment-only PR #235 at `4136cc612f8e5e05f68e8187078289b65cd82928`; CI `51933471953` passed. |
+| #232 read-only MCP successor | Exact accepted head `87352c670b7d0e888d7d2702c12bae24ee9bfe76`; merge `e22f10b30695012507dafe95874fc114783be86f`; hosted Node 22 CI `51931126364` passed, including stdio preflight tests; expected target tree `df1f58e21349a0e7b22255dce5d5fdb40e1639ff`. | Integrated and independently qualified. Post-merge CI `51933596846` passed. Residual `FW-MCP-READONLY-RESIDUAL-001` remains; OS-enforced read-only mount compatibility is unestablished. The earlier local Node 22 preflight failure remains unresolved; Node 26 evidence is supplementary only. |
+| #193 packaging/UI alternative | Exact head `74566c11c5d3d1be841825d032e700ad23203152`; measured initial gzip closure reduction was about 2.05 kB / 2.4%, with no demonstrated startup or navigation benefit. | Closed unmerged under R37-D as `NOT_SELECTED — MODEST_INCREMENTAL_BENEFIT / INSUFFICIENT_OPERATIONAL_JUSTIFICATION`; not wholly superseded or classified defective. Preserve lazy-loading/UI split measurements as future research. |
+| #183 backup alternative | Still requires comparison against the accepted #184 contribution. | `POST-SUCCESSOR CONTRIBUTION REVIEW`; defer until #184 integration can be performed through the authorized lane. |
+| Original #119 | Contains upload-hardening/quota contributions beyond the #232 read-only extraction. | `PARTIAL SUCCESSOR — DISPOSITION PENDING`; reassess after verified #232 integration. |
+
+R37 sets SRA implementation readiness as the highest strategic lane. The canonical architecture record now includes current-source writer-path and bounded-access findings; production routes and consumer migration remain unauthorized.
+
+## FW-STITCH-R38 authority and portfolio amendment (2026-12-26)
+
+R38 reaffirmed R19/R20, R32 and the authority reconciliation integrated by #229: authenticated GitHub CLI is the canonical executor; the historical connector HTTP 403 is not an active blocker. `FW-STITCH-GOV-FINDING-003 — REPEATED_EFFECTIVE_AUTHORITY_RESOLUTION_FAILURE` records the recurrence in treating the resolved restriction as active. Future blocker decisions must resolve the README authority summary and dated qualification receipts before asserting a current hold. No standalone authority-only PR is needed; this amendment is part of the batched SRA governance checkpoint.
+
+The exact-head serialized lane integrated #184 and #232. #184 is `6e63b0166567def33a2913b3a90b496a66dfe666` with expected tree `7c4f649fabd7c16b457d09823cbb5cb0730284bc`; post-merge CI was running. #232 is `e22f10b30695012507dafe95874fc114783be86f` with expected tree `df1f58e21349a0e7b22255dce5d5fdb40e1639ff`; post-merge CI was pending. #233 was closed because its two-tree comparison against current main included stale documentation changes; its intended wording is in current-main PR #235, comment-only and under CI. #234 remains the SRA readiness checkpoint; its prior hosted CI passed, and this amendment needs updated branch CI.
+
+After R38's comparative review, #183 was closed unmerged as `NOT_SELECTED — NO_MEASURED_INCREMENTAL_BENEFIT / CURRENT_CONTRACT_REGRESSION`. Its bounded worker pipeline remains research only pending a measured bottleneck and a design that preserves #184's persisted-file integrity and #232's current repository contract. The original PR's current-target merge tree had conflicts in `src/server/local-backup.ts`, `src/server/repository.ts`, and both backup test files.
+
+The 2026-12-26T10:24Z all-state inventory query returned 234 PRs: 126 open, 99 merged, 9 closed, 26 open drafts, 93 open Stitch-authored and 33 other open; highest #235. This snapshot followed #183 closure, #184/#232 integration, #233 closure and #234/#235 creation. Re-query before later portfolio decisions.
