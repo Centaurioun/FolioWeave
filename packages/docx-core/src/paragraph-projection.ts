@@ -1,3 +1,4 @@
+import { collapseStyleName, normalizeStyleName } from '../../contracts/src/style-normalization.ts';
 import type { EditorialFlowBlock, EditorialFlowBlockRole } from '../../story-flow/src/index.ts';
 import type { ContentLedgerBlock } from './content-ledger.ts';
 
@@ -82,27 +83,37 @@ export function inferDocxParagraphRoleAndHeading(
   text: string,
   nonEmptyParagraphIndex: number
 ): { role: EditorialFlowBlockRole; headingLevel: number | null } {
-  const s = (styleVal ?? '').toLowerCase();
+  const s = normalizeStyleName(styleVal);
+  const collapsed = collapseStyleName(styleVal);
   const trimmedForHeuristic = text.trim();
-  if (s === 'title' || s === 'baslik' || s === 'headline') {
+  if (s === 'title' || s === 'baslik' || collapsed === 'anabaslik' || s === 'headline') {
     return { role: 'headline', headingLevel: 1 };
   }
-  if (s === 'subtitle' || s === 'altbaslik' || s === 'deck') {
+  if (s === 'subtitle' || collapsed === 'altbaslik' || s === 'deck' || s === 'dek') {
     return { role: 'subtitle', headingLevel: 2 };
   }
-  if (s.includes('byline') || s.includes('author') || s.includes('yazar')) {
+  if (collapsed === 'arabaslik') {
+    return { role: 'heading', headingLevel: 2 };
+  }
+  if (s.includes('byline') || s.includes('author') || s.includes('yazar') || s.includes('imza')) {
     return { role: 'byline', headingLevel: null };
   }
-  if (s.includes('quote') || s.includes('alinti') || s.includes('pullquote')) {
+  if (s.includes('quote') || s.includes('alinti') || collapsed.includes('pullquote')) {
     return { role: 'pullQuote', headingLevel: null };
   }
-  if (s.includes('caption') || s.includes('resimalti') || s.includes('figure')) {
+  if (
+    s.includes('caption') ||
+    collapsed.includes('resimalti') ||
+    collapsed.includes('altyazi') ||
+    collapsed.includes('fotografalti') ||
+    s.includes('figure')
+  ) {
     return { role: 'caption', headingLevel: null };
   }
   if (s.includes('lead') || s.includes('spot')) {
     return { role: 'lead', headingLevel: null };
   }
-  const headingMatch = s.match(/heading\s*([1-6])/i) || s.match(/^h([1-6])$/i);
+  const headingMatch = s.match(/heading\s*([1-6])/) || s.match(/^h([1-6])$/);
   if (headingMatch) {
     const level = Number(headingMatch[1]);
     if (level === 1 && nonEmptyParagraphIndex === 0) {
