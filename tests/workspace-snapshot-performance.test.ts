@@ -203,7 +203,9 @@ test('ProjectRepository memoizes derived archetypes and invalidates on sha256 ch
     await repo.ensureInitialized();
     const project = repo.createProject({ name: 'Cache Test', publicationTitle: 'Cache Pub' });
     const idmlBuf = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
-    const ingested = await repo.ingestBuffer(project.projectId, 'issue.idml', idmlBuf, false);
+    // Pass isSampleData=true so ingestBuffer skips persisted Design DNA auto-extraction
+    // and exercises the fallback derivedArchetypeCache memoization path.
+    const ingested = await repo.ingestBuffer(project.projectId, 'issue.idml', idmlBuf, true);
     const fileId = ingested.file.fileId;
 
     const snap1 = repo.getWorkspaceSnapshot(project.projectId)!;
@@ -256,10 +258,11 @@ test('GET /api/projects/:projectId gzip-compresses when requested and falls back
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   const baseUrl = `http://127.0.0.1:${address.port}`;
+  const localApiToken = String(app.locals.localApiToken);
 
   try {
     const gzipRes = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
-      headers: { 'Accept-Encoding': 'gzip, deflate' },
+      headers: { 'Accept-Encoding': 'gzip, deflate', 'X-FolioWeave-Local-Token': localApiToken },
     });
     assert.equal(gzipRes.statusCode, 200);
     assert.equal(gzipRes.headers['content-encoding'], 'gzip');
@@ -267,14 +270,14 @@ test('GET /api/projects/:projectId gzip-compresses when requested and falls back
     assert.equal(gzipRes.headers['vary'], 'Accept-Encoding');
 
     const plainRes = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
-      headers: { 'Accept-Encoding': 'identity' },
+      headers: { 'Accept-Encoding': 'identity', 'X-FolioWeave-Local-Token': localApiToken },
     });
     assert.equal(plainRes.statusCode, 200);
     assert.equal(plainRes.headers['content-encoding'], undefined);
     assert.equal(plainRes.headers['vary'], 'Accept-Encoding');
 
     const refusedGzipRes = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
-      headers: { 'Accept-Encoding': 'gzip;q=0' },
+      headers: { 'Accept-Encoding': 'gzip;q=0', 'X-FolioWeave-Local-Token': localApiToken },
     });
     assert.equal(refusedGzipRes.statusCode, 200);
     assert.equal(refusedGzipRes.headers['content-encoding'], undefined);
@@ -285,7 +288,7 @@ test('GET /api/projects/:projectId gzip-compresses when requested and falls back
     assert.ok(gzipRes.body.byteLength < plainRes.body.byteLength);
 
     const missingRes = await rawHttpRequest(baseUrl, '/api/projects/does-not-exist', {
-      headers: { 'Accept-Encoding': 'gzip' },
+      headers: { 'Accept-Encoding': 'gzip', 'X-FolioWeave-Local-Token': localApiToken },
     });
     assert.equal(missingRes.statusCode, 404);
   } finally {
@@ -351,6 +354,8 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   const baseUrl = `http://127.0.0.1:${address.port}`;
+  const authHeaders = { 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) };
+  const jsonHeaders = { 'Content-Type': 'application/json', ...authHeaders };
 
   // Forbid getWorkspaceSnapshot for all narrow routes and MCP overview below
   repository.getWorkspaceSnapshot = () => {
@@ -359,18 +364,22 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
 
   try {
     // 1. GET /api/render-jobs
-    const jobsRes = await fetch(`${baseUrl}/api/render-jobs?projectId=${project.projectId}`);
+    const jobsRes = await fetch(`${baseUrl}/api/render-jobs?projectId=${project.projectId}`, {
+      headers: authHeaders,
+    });
     assert.equal(jobsRes.status, 200);
     assert.deepEqual((await jobsRes.json()).jobs, []);
 
-    const jobsMissing = await fetch(`${baseUrl}/api/render-jobs?projectId=missing-proj`);
+    const jobsMissing = await fetch(`${baseUrl}/api/render-jobs?projectId=missing-proj`, {
+      headers: authHeaders,
+    });
     assert.equal(jobsMissing.status, 404);
     assert.equal((await jobsMissing.json()).error, 'PROJECT_NOT_FOUND');
 
     // 2. POST /api/render-jobs
     const createJobRes = await fetch(`${baseUrl}/api/render-jobs`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         projectId: project.projectId,
         issuePlanId: updatedPlan.planId,
@@ -382,7 +391,7 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
 
     const badJobRes = await fetch(`${baseUrl}/api/render-jobs`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         projectId: project.projectId,
         issuePlanId: 'nonexistent-plan',
@@ -396,7 +405,7 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
     // 3. POST /api/ai/consent & POST /api/ai/suggest-article
     const consentRes = await fetch(`${baseUrl}/api/ai/consent`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         projectId: project.projectId,
         articleId: docxIngest.article!.articleId,
@@ -410,7 +419,7 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
 
     const suggestRes = await fetch(`${baseUrl}/api/ai/suggest-article`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         projectId: project.projectId,
         articleId: docxIngest.article!.articleId,
@@ -423,7 +432,7 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
 
     const missingArticleRes = await fetch(`${baseUrl}/api/ai/consent`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         projectId: project.projectId,
         articleId: 'missing-article',
@@ -437,7 +446,7 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
     // 4. POST /api/operations/validate
     const validateRes = await fetch(`${baseUrl}/api/operations/validate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         fileId: idmlIngest.file.fileId,
         operation: {
@@ -458,7 +467,7 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
     // 5. POST /api/issue-plans/:id/production-output
     const prodRes = await fetch(`${baseUrl}/api/issue-plans/${updatedPlan.planId}/production-output`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         projectId: project.projectId,
         layoutFileId: idmlIngest.file.fileId,

@@ -101,13 +101,20 @@ test('isolates durable inspection results, errors, and loading state across A ->
   const projectAName = `[Inspection Isolation A] ${suffix}`;
   const projectBName = `[Inspection Isolation B] ${suffix}`;
 
+  const rootHtml = await (await page.request.get('/')).text();
+  const localApiToken = rootHtml.match(/<meta\s+name="folioweave-local-token"\s+content="([^"]+)"/i)?.[1] ?? '';
+  expect(localApiToken.length).toBeGreaterThan(0);
+  const apiHeaders = { 'X-FolioWeave-Local-Token': localApiToken };
+
   const createProjectWithIdml = async (name: string, fixtureKey: string) => {
     const createRes = await page.request.post('/api/projects', {
+      headers: apiHeaders,
       data: { name, publicationTitle: 'Inspection Isolation Press' },
     });
     expect(createRes.ok()).toBeTruthy();
     const project = (await createRes.json()).project as { projectId: string; name: string };
     const fixtureRes = await page.request.post(`/api/projects/${project.projectId}/fixtures`, {
+      headers: apiHeaders,
       data: { fixtureKey },
     });
     expect(fixtureRes.ok()).toBeTruthy();
