@@ -19,7 +19,7 @@
     "goal-a:inspect-native": "tsx tools/native-inspector/run-goal-a-task-02.ts",
     "native:approval-key:init": "tsx tools/native-inspector/init-native-approval-key.ts",
     "backup:local": "tsx tools/local-backup.ts",
-    "authority:provision": "tsx tools/native-inspector/provision-execution-authority.ts",
+    "authority:provision": "node --import tsx tools/native-inspector/provision-execution-authority.ts",
     "native:recover": "tsx tools/native-inspector/run-coordinated-recovery.ts",
     "clean": "rm -rf dist",
     "hygiene:check": "tsx scripts/check-toolchain-hygiene.ts",
