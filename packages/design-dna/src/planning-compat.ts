@@ -37,6 +37,7 @@ export function toOfflinePlanningArchetype(
 
 export const DesignDnaCalibrationStatusSchema = z.enum([
   'uncalibrated-synthetic',
+  'uncalibrated-local-project',
   'uncalibrated-real-held-out',
   'calibrated-real-held-out',
 ]);
@@ -74,7 +75,7 @@ export const DesignDnaConstraintBundleBodySchema = z.object({
   bundleId: z.string().min(1),
   designEraId: z.string().min(1),
   publicationName: z.string().min(1),
-  corpusOrigin: z.enum(['synthetic', 'real-held-out']),
+  corpusOrigin: z.enum(['synthetic', 'local-project', 'real-held-out']),
   calibrationStatus: DesignDnaCalibrationStatusSchema,
   calibratedNativeMeasurement: z.literal(false),
   sourceCorpusHashes: z.array(z.string().regex(SHA256_HEX_RE)).min(1),
@@ -113,13 +114,32 @@ export const DesignDnaConstraintBundleSchema = DesignDnaConstraintBundleBodySche
         message: 'Synthetic corpus bundles cannot claim heldOutCalibrationEvidence.',
       });
     }
-  } else {
-    if (bundle.calibrationStatus === 'uncalibrated-synthetic') {
+  } else if (bundle.corpusOrigin === 'local-project') {
+    if (bundle.calibrationStatus !== 'uncalibrated-local-project') {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['calibrationStatus'],
         message:
-          'Real held-out corpus bundles cannot be labeled calibrationStatus="uncalibrated-synthetic".',
+          'Local project bundles must carry calibrationStatus="uncalibrated-local-project".',
+      });
+    }
+    if (bundle.heldOutCalibrationEvidence !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['heldOutCalibrationEvidence'],
+        message: 'Local project bundles cannot claim heldOutCalibrationEvidence.',
+      });
+    }
+  } else {
+    if (
+      bundle.calibrationStatus === 'uncalibrated-synthetic' ||
+      bundle.calibrationStatus === 'uncalibrated-local-project'
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['calibrationStatus'],
+        message:
+          'Real held-out corpus bundles cannot be labeled calibrationStatus="uncalibrated-synthetic" or "uncalibrated-local-project".',
       });
     }
     if (
@@ -200,7 +220,7 @@ export interface BuildDesignDnaConstraintBundleParams {
   bundleId: string;
   designEraId: string;
   publicationName: string;
-  corpusOrigin: 'synthetic' | 'real-held-out';
+  corpusOrigin: 'synthetic' | 'local-project' | 'real-held-out';
   calibrationStatus?: DesignDnaCalibrationStatus;
   archetypes: ReadonlyArray<ProvenanceRichLayoutArchetype>;
   rules: ReadonlyArray<SynthesizedDesignRule>;
@@ -222,6 +242,16 @@ export function buildDesignDnaConstraintBundle(
   // Enforce strict era barrier before bundling
   assertNoCrossEraContamination(params.designEraId, params.archetypes);
   assertNoCrossEraContamination(params.designEraId, params.rules);
+
+  if (
+    params.corpusOrigin === 'local-project' &&
+    params.targetUsage !== undefined &&
+    params.targetUsage !== 'local-analysis'
+  ) {
+    throw new Error(
+      `PRIVATE_CORPUS_SYNTHETIC_LEAKAGE: Local project DesignDnaConstraintBundle is restricted to targetUsage="local-analysis" (got "${params.targetUsage}").`
+    );
+  }
 
   const inferredTargetUsage: DesignDnaCorpusTargetUsage =
     params.targetUsage ??
@@ -282,7 +312,9 @@ export function buildDesignDnaConstraintBundle(
     params.calibrationStatus ??
     (params.corpusOrigin === 'synthetic'
       ? 'uncalibrated-synthetic'
-      : 'uncalibrated-real-held-out');
+      : params.corpusOrigin === 'local-project'
+        ? 'uncalibrated-local-project'
+        : 'uncalibrated-real-held-out');
 
   const sortedArchetypes = [...params.archetypes].sort((a, b) =>
     a.archetypeId.localeCompare(b.archetypeId)

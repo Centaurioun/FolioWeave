@@ -42,6 +42,7 @@ import { ExecutionAuthorityFacade } from './src/server/services/execution-author
 import { RenderJobService } from './src/server/services/render-job-service.ts';
 import { registerPostJsonNativeRoutes, registerPreJsonNativeRoutes } from './src/server/routes/native-routes.ts';
 import { registerProjectRoutes } from './src/server/routes/project-routes.ts';
+import { registerDesignDnaRoutes } from './src/server/routes/design-dna-routes.ts';
 import { registerFileArtifactRoutes } from './src/server/routes/file-artifact-routes.ts';
 import { registerIssuePlanRoutes } from './src/server/routes/issue-plan-routes.ts';
 import { registerLocalIdentityRoutes } from './src/server/routes/local-identity-routes.ts';
@@ -241,6 +242,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   registerAiRoutes(app, ctx);
   registerPostJsonNativeRoutes(app, ctx, nativeReadiness);
   registerProjectRoutes(app, ctx);
+  registerDesignDnaRoutes(app, ctx);
   registerFileArtifactRoutes(app, ctx);
   registerIssuePlanRoutes(app, ctx);
   registerLocalIdentityRoutes(app, ctx);
