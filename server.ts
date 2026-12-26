@@ -2,8 +2,8 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import { gzipSync } from 'node:zlib';
-import { types as nodeTypes } from 'node:util';
+import { gzip } from 'node:zlib';
+import { promisify, types as nodeTypes } from 'node:util';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, lstat, readFile } from 'node:fs/promises';
 import express from 'express';
@@ -56,6 +56,11 @@ import {
   type AdmissionClaimBinding,
   type VerifyNativePublishingApproval,
 } from './packages/native-bridge/src/native-publishing-engine.ts';
+import {
+  PaginationError,
+  SNAPSHOT_MAX_RESPONSE_BYTES,
+  negotiateAcceptEncoding,
+} from './src/server/pagination.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
 import {
   buildNonIdmlZipBuffer,
@@ -137,20 +142,7 @@ const IssuePlanPatchRequestSchema = z.object({
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
 }).strict();
 
-function acceptsGzip(acceptEncoding: string | undefined): boolean {
-  if (!acceptEncoding) return false;
-  for (const part of acceptEncoding.split(',')) {
-    const [encoding, ...params] = part.trim().toLowerCase().split(';');
-    if (encoding?.trim() !== 'gzip') continue;
-    const qParam = params.find((param) => param.trim().startsWith('q='));
-    if (qParam) {
-      const q = Number.parseFloat(qParam.trim().slice(2));
-      if (Number.isNaN(q) || q <= 0) return false;
-    }
-    return true;
-  }
-  return false;
-}
+const gzipAsync = promisify(gzip);
 
 export interface AppServerOptions {
   approvalStore?: LocalApprovalStore;
@@ -171,6 +163,8 @@ export interface AppServerOptions {
   nativeDiscoveryEndpointOrigin?: string;
   /** Test seam; never configured by production callers. */
   aiSuggestionProvider?: typeof suggestArticleArchetypeWithGemini;
+  /** Optional lower-only cap override for legacy GET /api/projects/:projectId snapshot responses. */
+  snapshotMaxResponseBytes?: number;
 }
 
 function getDefaultDataRoot(): string {
@@ -826,11 +820,47 @@ export async function createAppServer(options: AppServerOptions = {}) {
     }
   });
 
-  const sendJsonWithOptionalGzip = (req: express.Request, res: express.Response, payload: unknown) => {
-    const json = JSON.stringify(payload);
+  const effectiveSnapshotMaxBytes =
+    typeof options.snapshotMaxResponseBytes === 'number' &&
+    Number.isInteger(options.snapshotMaxResponseBytes) &&
+    options.snapshotMaxResponseBytes > 0
+      ? Math.min(options.snapshotMaxResponseBytes, SNAPSHOT_MAX_RESPONSE_BYTES)
+      : SNAPSHOT_MAX_RESPONSE_BYTES;
+
+  const extractPaginationQuery = (req: express.Request) => ({
+    cursor: typeof req.query.cursor === 'string' ? req.query.cursor : undefined,
+    limit: typeof req.query.limit === 'string' ? req.query.limit : undefined,
+    maxBytes: typeof req.query.maxBytes === 'string' ? req.query.maxBytes : undefined,
+  });
+
+  const handlePaginationError = (res: express.Response, err: unknown) => {
+    if (err instanceof PaginationError) {
+      return res.status(err.statusCode).json({
+        error: err.code,
+        message: err.message,
+        ...(err.details ?? {}),
+      });
+    }
+    throw err;
+  };
+
+  const sendJsonWithOptionalGzip = async (
+    req: express.Request,
+    res: express.Response,
+    payload: unknown,
+    preSerialized = false
+  ) => {
     res.setHeader('Vary', 'Accept-Encoding');
-    if (acceptsGzip(req.header('accept-encoding'))) {
-      const compressed = gzipSync(Buffer.from(json, 'utf8'));
+    const negotiated = negotiateAcceptEncoding(req.header('accept-encoding'));
+    if (negotiated.notAcceptable) {
+      return res.status(406).json({
+        error: 'NOT_ACCEPTABLE_ENCODING',
+        message: 'Desteklenen içerik kodlamaları yalnızca gzip ve identity değerleridir.',
+      });
+    }
+    const json = preSerialized ? (payload as string) : JSON.stringify(payload);
+    if (negotiated.encoding === 'gzip') {
+      const compressed = await gzipAsync(Buffer.from(json, 'utf8'));
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Content-Encoding', 'gzip');
       res.setHeader('Content-Length', String(compressed.byteLength));
@@ -839,48 +869,70 @@ export async function createAppServer(options: AppServerOptions = {}) {
     return res.type('application/json; charset=utf-8').status(200).send(json);
   };
 
-  // 4. GET /api/projects/:projectId (full snapshot — preserved for backward compatibility)
-  app.get('/api/projects/:projectId', (req, res) => {
-    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
-    if (!snap) {
-      return res.status(404).json({ error: 'Proje bulunamadı.' });
+  // 4. GET /api/projects/:projectId (full snapshot — preserved for backward compatibility with aggregate response cap)
+  app.get('/api/projects/:projectId', async (req, res) => {
+    try {
+      const bounded = repository.getWorkspaceSnapshotBounded(
+        req.params.projectId,
+        effectiveSnapshotMaxBytes
+      );
+      if (!bounded) {
+        return res.status(404).json({ error: 'Proje bulunamadı.' });
+      }
+      return await sendJsonWithOptionalGzip(req, res, bounded.json, true);
+    } catch (err) {
+      return handlePaginationError(res, err);
     }
-    res.setHeader('Vary', 'Accept-Encoding');
-    if (acceptsGzip(req.header('accept-encoding'))) {
-      const compressed = gzipSync(Buffer.from(JSON.stringify(snap), 'utf8'));
-      res.setHeader('Content-Encoding', 'gzip');
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Length', String(compressed.byteLength));
-      return res.status(200).end(compressed);
-    }
-    return res.json(snap);
   });
 
-  // 4a. GET /api/projects/:projectId/summary (lightweight workspace summary with optional gzip)
-  app.get('/api/projects/:projectId/summary', (req, res) => {
-    const summary = repository.getWorkspaceSummary(req.params.projectId);
-    if (!summary) {
-      return res.status(404).json({ error: 'Proje bulunamadı.' });
+  // 4a. GET /api/projects/:projectId/summary (paginated workspace summary with revision-bound cursor and optional async gzip)
+  app.get('/api/projects/:projectId/summary', async (req, res) => {
+    try {
+      const summary = repository.getWorkspaceSummaryPage(
+        req.params.projectId,
+        extractPaginationQuery(req)
+      );
+      if (!summary) {
+        return res.status(404).json({ error: 'Proje bulunamadı.' });
+      }
+      return await sendJsonWithOptionalGzip(req, res, summary);
+    } catch (err) {
+      return handlePaginationError(res, err);
     }
-    return sendJsonWithOptionalGzip(req, res, summary);
   });
 
-  // 4b. GET /api/projects/:projectId/articles/:articleId (on-demand full article detail)
-  app.get('/api/projects/:projectId/articles/:articleId', (req, res) => {
-    const article = repository.getProjectArticle(req.params.projectId, req.params.articleId);
-    if (!article) {
-      return res.status(404).json({ error: 'Makale bulunamadı.' });
+  // 4b. GET /api/projects/:projectId/articles/:articleId (paginated on-demand full article detail)
+  app.get('/api/projects/:projectId/articles/:articleId', async (req, res) => {
+    try {
+      const article = repository.getProjectArticlePage(
+        req.params.projectId,
+        req.params.articleId,
+        extractPaginationQuery(req)
+      );
+      if (!article) {
+        return res.status(404).json({ error: 'Makale bulunamadı.' });
+      }
+      return await sendJsonWithOptionalGzip(req, res, article);
+    } catch (err) {
+      return handlePaginationError(res, err);
     }
-    return sendJsonWithOptionalGzip(req, res, article);
   });
 
-  // 4c. GET /api/projects/:projectId/idml-reports/:fileId (on-demand full IDML inspection report)
-  app.get('/api/projects/:projectId/idml-reports/:fileId', (req, res) => {
-    const report = repository.getProjectIdmlReport(req.params.projectId, req.params.fileId);
-    if (!report) {
-      return res.status(404).json({ error: 'IDML inceleme raporu bulunamadı.' });
+  // 4c. GET /api/projects/:projectId/idml-reports/:fileId (paginated on-demand full IDML inspection report)
+  app.get('/api/projects/:projectId/idml-reports/:fileId', async (req, res) => {
+    try {
+      const report = repository.getProjectIdmlReportPage(
+        req.params.projectId,
+        req.params.fileId,
+        extractPaginationQuery(req)
+      );
+      if (!report) {
+        return res.status(404).json({ error: 'IDML inceleme raporu bulunamadı.' });
+      }
+      return await sendJsonWithOptionalGzip(req, res, report);
+    } catch (err) {
+      return handlePaginationError(res, err);
     }
-    return sendJsonWithOptionalGzip(req, res, report);
   });
 
   // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.

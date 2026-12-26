@@ -14,6 +14,9 @@ import {
   IssueCompositionRecordV2Schema,
   LegacyIssueCompositionRecordSchema,
   LayoutArchetype,
+  PaginatedArticleDetail,
+  PaginatedIdmlInspectionReport,
+  PaginationMeta,
   ProjectRecord,
   ProjectRecordSchema,
   SCHEMA_VERSION,
@@ -25,6 +28,18 @@ import {
   VersionedIssuePlanSchema,
   WorkspaceSummary,
 } from '../../packages/contracts/src/index.ts';
+import {
+  ARTICLE_DETAIL_MAX_RECORDS,
+  DETAIL_MAX_BYTES,
+  IDML_DETAIL_MAX_RECORDS,
+  PaginationError,
+  SNAPSHOT_MAX_RESPONSE_BYTES,
+  SUMMARY_MAX_BYTES,
+  SUMMARY_MAX_RECORDS,
+  decodeAndValidatePaginationCursor,
+  encodePaginationCursor,
+  resolvePaginationBounds,
+} from './pagination.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../../packages/docx-core/src/index.ts';
 import { deriveArchetypesFromIdml, estimateHeuristicPageRange } from '../../packages/issue-planner/src/index.ts';
@@ -92,6 +107,12 @@ export class ProjectRepository {
   private issuePlans = new Map<string, VersionedIssuePlan>();
   private designProfiles = new Map<string, DesignProfile>();
   private issueCompositions = new Map<string, IssueCompositionRecord>();
+  private projectFileIds = new Map<string, string[]>();
+  private projectIdmlFileIds = new Map<string, string[]>();
+  private projectArticleIds = new Map<string, string[]>();
+  private projectIssuePlanIds = new Map<string, string[]>();
+  private projectIssueCompositionIds = new Map<string, string[]>();
+  private projectRevisions = new Map<string, number>();
   private derivedArchetypesCache = new Map<string, { sha256: string; archetypes: LayoutArchetype[] }>();
   private committedWorkspace: PersistedWorkspace | null = null;
   private committedFileBuffers = new Map<string, Buffer>();
@@ -220,6 +241,7 @@ export class ProjectRepository {
         this.issueCompositions.set(id, value);
       }
       this.initialized = true;
+      this.rebuildProjectIndexes();
       this.rememberCommittedWorkspace(parsed);
       return;
     } catch (error) {
@@ -239,6 +261,7 @@ export class ProjectRepository {
     };
     this.projects.set(demoProjectId, demoProject);
     this.designProfiles.set(demoProjectId, getSampleDesignProfile());
+    this.ensureProjectIndex(demoProjectId);
 
     // 1. Seed real parsed synthetic IDML #1 (two-stories-with-orphan)
     const idmlBuf1 = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
@@ -323,8 +346,92 @@ export class ProjectRepository {
     };
 
     this.issuePlans.set(demoPlan.planId, demoPlan);
+    this.indexIssuePlan(demoProjectId, demoPlan.planId);
     this.initialized = true;
     this.persist();
+  }
+
+  private ensureProjectIndex(projectId: string): void {
+    if (!this.projectFileIds.has(projectId)) this.projectFileIds.set(projectId, []);
+    if (!this.projectIdmlFileIds.has(projectId)) this.projectIdmlFileIds.set(projectId, []);
+    if (!this.projectArticleIds.has(projectId)) this.projectArticleIds.set(projectId, []);
+    if (!this.projectIssuePlanIds.has(projectId)) this.projectIssuePlanIds.set(projectId, []);
+    if (!this.projectIssueCompositionIds.has(projectId)) this.projectIssueCompositionIds.set(projectId, []);
+    if (!this.projectRevisions.has(projectId)) this.projectRevisions.set(projectId, 1);
+  }
+
+  private bumpProjectRevision(projectId: string): void {
+    this.projectRevisions.set(projectId, (this.projectRevisions.get(projectId) ?? 0) + 1);
+  }
+
+  private indexFile(projectId: string, fileId: string): void {
+    this.ensureProjectIndex(projectId);
+    const list = this.projectFileIds.get(projectId)!;
+    if (!list.includes(fileId)) list.push(fileId);
+  }
+
+  private indexIdmlFile(projectId: string, fileId: string): void {
+    this.ensureProjectIndex(projectId);
+    const list = this.projectIdmlFileIds.get(projectId)!;
+    if (!list.includes(fileId)) list.push(fileId);
+  }
+
+  private indexArticle(projectId: string, articleId: string): void {
+    this.ensureProjectIndex(projectId);
+    const list = this.projectArticleIds.get(projectId)!;
+    if (!list.includes(articleId)) list.push(articleId);
+  }
+
+  private indexIssuePlan(projectId: string, planId: string): void {
+    this.ensureProjectIndex(projectId);
+    const list = this.projectIssuePlanIds.get(projectId)!;
+    if (!list.includes(planId)) list.push(planId);
+  }
+
+  private indexIssueComposition(projectId: string, compositionId: string): void {
+    this.ensureProjectIndex(projectId);
+    const list = this.projectIssueCompositionIds.get(projectId)!;
+    if (!list.includes(compositionId)) list.push(compositionId);
+  }
+
+  private rebuildProjectIndexes(bumpExistingRevisions = false): void {
+    const previousRevisions = new Map(this.projectRevisions);
+    this.projectFileIds.clear();
+    this.projectIdmlFileIds.clear();
+    this.projectArticleIds.clear();
+    this.projectIssuePlanIds.clear();
+    this.projectIssueCompositionIds.clear();
+    this.projectRevisions.clear();
+
+    for (const projectId of this.projects.keys()) {
+      this.ensureProjectIndex(projectId);
+      const prev = previousRevisions.get(projectId) ?? 0;
+      this.projectRevisions.set(projectId, bumpExistingRevisions ? prev + 1 : Math.max(1, prev));
+    }
+    for (const file of this.files.values()) {
+      this.indexFile(file.projectId, file.fileId);
+      if (this.idmlReports.has(file.fileId)) {
+        this.indexIdmlFile(file.projectId, file.fileId);
+      }
+    }
+    for (const article of this.articles.values()) {
+      const sourceFile = this.files.get(article.sourceFileId);
+      if (sourceFile) {
+        this.indexArticle(sourceFile.projectId, article.articleId);
+      }
+    }
+    for (const plan of this.issuePlans.values()) {
+      this.indexIssuePlan(plan.projectId, plan.planId);
+    }
+    for (const composition of this.issueCompositions.values()) {
+      this.indexIssueComposition(composition.projectId, composition.compositionId);
+    }
+  }
+
+  getProjectRevision(projectId: string): string | null {
+    if (!this.projects.has(projectId)) return null;
+    const rev = this.projectRevisions.get(projectId) ?? 1;
+    return `rev-${rev}`;
   }
 
   listProjects(): ProjectRecord[] {
@@ -353,9 +460,9 @@ export class ProjectRepository {
     const designProfile = this.designProfiles.get(projectId);
     if (!designProfile) return [];
     const derived: LayoutArchetype[] = [];
-    for (const file of this.files.values()) {
-      if (file.projectId !== projectId) continue;
-      const report = this.idmlReports.get(file.fileId);
+    const idmlFileIds = this.projectIdmlFileIds.get(projectId) ?? [];
+    for (const fileId of idmlFileIds) {
+      const report = this.idmlReports.get(fileId);
       if (report) {
         derived.push(...this.getDerivedArchetypes(report));
       }
@@ -372,28 +479,24 @@ export class ProjectRepository {
     const project = this.projects.get(projectId);
     if (!project) return null;
     const files: UploadedFileRecord[] = [];
-    const fileIds = new Set<string>();
-    let idmlReports = 0;
-    for (const file of this.files.values()) {
-      if (file.projectId !== projectId) continue;
-      files.push(file);
-      fileIds.add(file.fileId);
-      if (this.idmlReports.has(file.fileId)) idmlReports++;
+    for (const fileId of this.projectFileIds.get(projectId) ?? []) {
+      const file = this.files.get(fileId);
+      if (file) files.push(file);
     }
-    let articles = 0;
-    for (const article of this.articles.values()) {
-      if (fileIds.has(article.sourceFileId)) articles++;
-    }
-    const issuePlans = Array.from(this.issuePlans.values()).filter((p) => p.projectId === projectId);
-    let compositions = 0;
-    for (const record of this.issueCompositions.values()) {
-      if (record.projectId === projectId) compositions++;
+    const issuePlans: VersionedIssuePlan[] = [];
+    for (const planId of this.projectIssuePlanIds.get(projectId) ?? []) {
+      const plan = this.issuePlans.get(planId);
+      if (plan) issuePlans.push(plan);
     }
     return {
       project,
       files,
       issuePlans,
-      counts: { idmlReports, articles, compositions },
+      counts: {
+        idmlReports: (this.projectIdmlFileIds.get(projectId) ?? []).length,
+        articles: (this.projectArticleIds.get(projectId) ?? []).length,
+        compositions: (this.projectIssueCompositionIds.get(projectId) ?? []).length,
+      },
     };
   }
 
@@ -402,13 +505,11 @@ export class ProjectRepository {
     if (!this.initialized) return null;
     const project = this.projects.get(projectId);
     if (!project) return null;
-    let fileCount = 0;
-    let issuePlanCount = 0;
-    for (const file of this.files.values()) if (file.projectId === projectId) fileCount++;
-    for (const plan of this.issuePlans.values()) if (plan.projectId === projectId) issuePlanCount++;
     return {
       projectId: project.projectId, name: project.name, publicationTitle: project.publicationTitle,
-      createdAt: project.createdAt, isSampleData: project.isSampleData, fileCount, issuePlanCount,
+      createdAt: project.createdAt, isSampleData: project.isSampleData,
+      fileCount: (this.projectFileIds.get(projectId) ?? []).length,
+      issuePlanCount: (this.projectIssuePlanIds.get(projectId) ?? []).length,
     };
   }
 
@@ -467,6 +568,8 @@ export class ProjectRepository {
       isSampleData: false,
     };
     this.issuePlans.set(initialPlan.planId, initialPlan);
+    this.ensureProjectIndex(projectId);
+    this.indexIssuePlan(projectId, initialPlan.planId);
 
     this.persist();
 
@@ -477,20 +580,30 @@ export class ProjectRepository {
     const project = this.projects.get(projectId);
     if (!project) return null;
 
-    const files = Array.from(this.files.values()).filter((f) => f.projectId === projectId);
-    const idmlReports: Record<string, IdmlInspectionReport> = {};
-    for (const f of files) {
-      const rep = this.idmlReports.get(f.fileId);
-      if (rep) idmlReports[f.fileId] = rep;
+    const files: UploadedFileRecord[] = [];
+    for (const fileId of this.projectFileIds.get(projectId) ?? []) {
+      const file = this.files.get(fileId);
+      if (file) files.push(file);
     }
 
-    const fileIds = new Set(files.map((f) => f.fileId));
-    const articles = Array.from(this.articles.values()).filter((a) =>
-      fileIds.has(a.sourceFileId)
-    );
-    const issuePlans = Array.from(this.issuePlans.values()).filter(
-      (p) => p.projectId === projectId
-    );
+    const idmlReports: Record<string, IdmlInspectionReport> = {};
+    for (const fileId of this.projectIdmlFileIds.get(projectId) ?? []) {
+      const rep = this.idmlReports.get(fileId);
+      if (rep) idmlReports[fileId] = rep;
+    }
+
+    const articles: StructuredArticle[] = [];
+    for (const articleId of this.projectArticleIds.get(projectId) ?? []) {
+      const article = this.articles.get(articleId);
+      if (article) articles.push(article);
+    }
+
+    const issuePlans: VersionedIssuePlan[] = [];
+    for (const planId of this.projectIssuePlanIds.get(projectId) ?? []) {
+      const plan = this.issuePlans.get(planId);
+      if (plan) issuePlans.push(plan);
+    }
+
     const issueCompositions = this.listIssueCompositions(projectId);
     const designProfile = this.designProfiles.get(projectId);
     if (!designProfile) {
@@ -515,47 +628,359 @@ export class ProjectRepository {
     };
   }
 
-  getWorkspaceSummary(projectId: string): WorkspaceSummary | null {
+  /**
+   * Bounded legacy snapshot builder that enforces an aggregate UTF-8 byte cap
+   * before full serialization so unbounded projects fail fast with HTTP 413.
+   */
+  getWorkspaceSnapshotBounded(
+    projectId: string,
+    maxBytes = SNAPSHOT_MAX_RESPONSE_BYTES
+  ): { snapshot: ProjectWorkspaceSnapshot; json: string; byteLength: number } | null {
     const project = this.projects.get(projectId);
     if (!project) return null;
 
-    const files: UploadedFileRecord[] = [];
-    const fileIds = new Set<string>();
-    const idmlReports: Record<string, IdmlInspectionReportSummary> = {};
-    const derivedArchetypes: LayoutArchetype[] = [];
-
-    for (const f of this.files.values()) {
-      if (f.projectId !== projectId) continue;
-      files.push(f);
-      fileIds.add(f.fileId);
-      const rep = this.idmlReports.get(f.fileId);
-      if (rep) {
-        idmlReports[f.fileId] = summarizeIdmlInspectionReport(rep);
-        derivedArchetypes.push(...this.getDerivedArchetypes(rep));
-      }
-    }
-
-    const articles: ArticleSummary[] = [];
-    for (const article of this.articles.values()) {
-      if (fileIds.has(article.sourceFileId)) {
-        articles.push(summarizeStructuredArticle(article));
-      }
-    }
-
-    const issuePlans: VersionedIssuePlan[] = [];
-    for (const plan of this.issuePlans.values()) {
-      if (plan.projectId === projectId) issuePlans.push(plan);
-    }
-
-    const issueCompositions = this.listIssueCompositions(projectId);
     const designProfile = this.designProfiles.get(projectId);
     if (!designProfile) {
       throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
     }
 
+    const emptyShell: ProjectWorkspaceSnapshot = {
+      project,
+      files: [],
+      idmlReports: {},
+      articles: [],
+      issuePlans: [],
+      issueCompositions: [],
+      designProfile: { ...designProfile, archetypes: [] },
+      archetypes: [],
+    };
+    let estimatedBytes = Buffer.byteLength(JSON.stringify(emptyShell), 'utf8');
+    const assertWithinCap = (delta: number) => {
+      estimatedBytes += delta;
+      if (estimatedBytes > maxBytes) {
+        throw new PaginationError(
+          'SNAPSHOT_RESPONSE_LIMIT_EXCEEDED',
+          413,
+          `Tam çalışma alanı anlık görüntüsü ${maxBytes} bayt sınırını aşıyor; sayfalı /summary ve detay uç noktalarını kullanın.`,
+          { maxBytes }
+        );
+      }
+    };
+
+    const files: UploadedFileRecord[] = [];
+    for (const fileId of this.projectFileIds.get(projectId) ?? []) {
+      const file = this.files.get(fileId);
+      if (!file) continue;
+      assertWithinCap(Buffer.byteLength(JSON.stringify(file), 'utf8') + (files.length > 0 ? 1 : 0));
+      files.push(file);
+    }
+
+    const idmlReports: Record<string, IdmlInspectionReport> = {};
+    let idmlEntryCount = 0;
+    const derivedArchetypes: LayoutArchetype[] = [];
+    for (const fileId of this.projectIdmlFileIds.get(projectId) ?? []) {
+      const rep = this.idmlReports.get(fileId);
+      if (!rep) continue;
+      const entryBytes =
+        Buffer.byteLength(JSON.stringify(fileId), 'utf8') +
+        1 +
+        Buffer.byteLength(JSON.stringify(rep), 'utf8') +
+        (idmlEntryCount > 0 ? 1 : 0);
+      assertWithinCap(entryBytes);
+      idmlReports[fileId] = rep;
+      idmlEntryCount++;
+      derivedArchetypes.push(...this.getDerivedArchetypes(rep));
+    }
+
+    const articles: StructuredArticle[] = [];
+    for (const articleId of this.projectArticleIds.get(projectId) ?? []) {
+      const article = this.articles.get(articleId);
+      if (!article) continue;
+      assertWithinCap(Buffer.byteLength(JSON.stringify(article), 'utf8') + (articles.length > 0 ? 1 : 0));
+      articles.push(article);
+    }
+
+    const issuePlans: VersionedIssuePlan[] = [];
+    for (const planId of this.projectIssuePlanIds.get(projectId) ?? []) {
+      const plan = this.issuePlans.get(planId);
+      if (!plan) continue;
+      assertWithinCap(Buffer.byteLength(JSON.stringify(plan), 'utf8') + (issuePlans.length > 0 ? 1 : 0));
+      issuePlans.push(plan);
+    }
+
+    const issueCompositions: IssueCompositionRecord[] = [];
+    for (const compositionId of this.projectIssueCompositionIds.get(projectId) ?? []) {
+      const record = this.issueCompositions.get(compositionId);
+      if (!record) continue;
+      assertWithinCap(Buffer.byteLength(JSON.stringify(record), 'utf8') + (issueCompositions.length > 0 ? 1 : 0));
+      issueCompositions.push(record);
+    }
+
+    const allArchetypes = [...designProfile.archetypes, ...derivedArchetypes];
+    for (let i = 0; i < allArchetypes.length; i++) {
+      // Archetypes appear twice in legacy snapshot (designProfile.archetypes + top-level archetypes)
+      assertWithinCap((Buffer.byteLength(JSON.stringify(allArchetypes[i]), 'utf8') + (i > 0 ? 1 : 0)) * 2);
+    }
+
     const workspaceDesignProfile: DesignProfile = {
       ...designProfile,
-      archetypes: [...designProfile.archetypes, ...derivedArchetypes],
+      archetypes: allArchetypes,
+    };
+
+    const snapshot: ProjectWorkspaceSnapshot = {
+      project,
+      files,
+      idmlReports,
+      articles,
+      issuePlans,
+      issueCompositions,
+      designProfile: workspaceDesignProfile,
+      archetypes: allArchetypes,
+    };
+
+    const json = JSON.stringify(snapshot);
+    const byteLength = Buffer.byteLength(json, 'utf8');
+    if (byteLength > maxBytes) {
+      throw new PaginationError(
+        'SNAPSHOT_RESPONSE_LIMIT_EXCEEDED',
+        413,
+        `Tam çalışma alanı anlık görüntüsü ${maxBytes} bayt sınırını aşıyor; sayfalı /summary ve detay uç noktalarını kullanın.`,
+        { maxBytes, byteLength }
+      );
+    }
+    return { snapshot, json, byteLength };
+  }
+
+  getWorkspaceSummary(
+    projectId: string,
+    options?: { cursor?: string; limit?: string | number; maxBytes?: string | number }
+  ): WorkspaceSummary | null {
+    return this.getWorkspaceSummaryPage(projectId, options);
+  }
+
+  getWorkspaceSummaryPage(
+    projectId: string,
+    options: { cursor?: string; limit?: string | number; maxBytes?: string | number } = {}
+  ): WorkspaceSummary | null {
+    const project = this.projects.get(projectId);
+    if (!project) return null;
+
+    const designProfile = this.designProfiles.get(projectId);
+    if (!designProfile) {
+      throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
+    }
+
+    const revision = this.getProjectRevision(projectId)!;
+    const bounds = resolvePaginationBounds(options, SUMMARY_MAX_RECORDS, SUMMARY_MAX_BYTES);
+    const summaryKeys = [
+      'files',
+      'idmlReports',
+      'articles',
+      'issuePlans',
+      'issueCompositions',
+      'archetypes',
+    ] as const;
+
+    const offsets = decodeAndValidatePaginationCursor(options.cursor, {
+      projectId,
+      currentRevision: revision,
+      resource: 'summary',
+      allowedKeys: summaryKeys,
+    });
+
+    const fileIdList = this.projectFileIds.get(projectId) ?? [];
+    const idmlFileIdList = this.projectIdmlFileIds.get(projectId) ?? [];
+    const articleIdList = this.projectArticleIds.get(projectId) ?? [];
+    const issuePlanIdList = this.projectIssuePlanIds.get(projectId) ?? [];
+    const issueCompositionIdList = this.projectIssueCompositionIds.get(projectId) ?? [];
+
+    const allArchetypes: LayoutArchetype[] = [...designProfile.archetypes];
+    for (const fileId of idmlFileIdList) {
+      const rep = this.idmlReports.get(fileId);
+      if (rep) {
+        allArchetypes.push(...this.getDerivedArchetypes(rep));
+      }
+    }
+
+    const totals = {
+      files: fileIdList.length,
+      idmlReports: idmlFileIdList.length,
+      articles: articleIdList.length,
+      issuePlans: issuePlanIdList.length,
+      issueCompositions: issueCompositionIdList.length,
+      archetypes: allArchetypes.length,
+    };
+
+    const worstCaseCursor = encodePaginationCursor({
+      v: 1,
+      projectId,
+      revision,
+      resource: 'summary',
+      offsets: totals,
+    });
+    const baseEnvelope: WorkspaceSummary = {
+      project,
+      files: [],
+      idmlReports: {},
+      articles: [],
+      issuePlans: [],
+      issueCompositions: [],
+      designProfile: {
+        ...designProfile,
+        archetypes: [],
+      },
+      pagination: {
+        projectRevision: revision,
+        hasMore: true,
+        nextCursor: worstCaseCursor,
+        returnedRecords: bounds.maxRecords,
+        maxRecords: bounds.maxRecords,
+        maxBytes: bounds.maxBytes,
+        totals,
+      },
+    };
+
+    let usedBytes = Buffer.byteLength(JSON.stringify(baseEnvelope), 'utf8');
+    let returnedRecords = 0;
+    let stopped = false;
+
+    const nextOffsets: Record<string, number> = { ...offsets };
+    const files: UploadedFileRecord[] = [];
+    const idmlReports: Record<string, IdmlInspectionReportSummary> = {};
+    const articles: ArticleSummary[] = [];
+    const issuePlans: VersionedIssuePlan[] = [];
+    const issueCompositions: IssueCompositionRecord[] = [];
+    const archetypes: LayoutArchetype[] = [];
+
+    const tryAcceptBytes = (deltaBytes: number, collection: string): boolean => {
+      if (returnedRecords + 1 > bounds.maxRecords) {
+        stopped = true;
+        return false;
+      }
+      if (usedBytes + deltaBytes > bounds.maxBytes) {
+        if (returnedRecords === 0) {
+          throw new PaginationError(
+            'SINGLE_RECORD_EXCEEDS_BYTE_CEILING',
+            413,
+            `Tek bir ${collection} kaydı belirtilen ${bounds.maxBytes} bayt sınırını aşıyor.`,
+            { collection, requiredBytes: usedBytes + deltaBytes, maxBytes: bounds.maxBytes }
+          );
+        }
+        stopped = true;
+        return false;
+      }
+      usedBytes += deltaBytes;
+      returnedRecords++;
+      return true;
+    };
+
+    // 1. files
+    for (let i = nextOffsets.files; !stopped && i < fileIdList.length; i++) {
+      const file = this.files.get(fileIdList[i]!);
+      if (!file) {
+        nextOffsets.files = i + 1;
+        continue;
+      }
+      const delta = Buffer.byteLength(JSON.stringify(file), 'utf8') + (files.length > 0 ? 1 : 0);
+      if (!tryAcceptBytes(delta, 'files')) break;
+      files.push(file);
+      nextOffsets.files = i + 1;
+    }
+
+    // 2. idmlReports (summarized lazily per item)
+    let idmlAddedCount = 0;
+    for (let i = nextOffsets.idmlReports; !stopped && i < idmlFileIdList.length; i++) {
+      const fileId = idmlFileIdList[i]!;
+      const rep = this.idmlReports.get(fileId);
+      if (!rep) {
+        nextOffsets.idmlReports = i + 1;
+        continue;
+      }
+      const summarized = summarizeIdmlInspectionReport(rep);
+      const delta =
+        Buffer.byteLength(JSON.stringify(fileId), 'utf8') +
+        1 +
+        Buffer.byteLength(JSON.stringify(summarized), 'utf8') +
+        (idmlAddedCount > 0 ? 1 : 0);
+      if (!tryAcceptBytes(delta, 'idmlReports')) break;
+      idmlReports[fileId] = summarized;
+      idmlAddedCount++;
+      nextOffsets.idmlReports = i + 1;
+    }
+
+    // 3. articles (summarized lazily per item)
+    for (let i = nextOffsets.articles; !stopped && i < articleIdList.length; i++) {
+      const article = this.articles.get(articleIdList[i]!);
+      if (!article) {
+        nextOffsets.articles = i + 1;
+        continue;
+      }
+      const summarized = summarizeStructuredArticle(article);
+      const delta = Buffer.byteLength(JSON.stringify(summarized), 'utf8') + (articles.length > 0 ? 1 : 0);
+      if (!tryAcceptBytes(delta, 'articles')) break;
+      articles.push(summarized);
+      nextOffsets.articles = i + 1;
+    }
+
+    // 4. issuePlans
+    for (let i = nextOffsets.issuePlans; !stopped && i < issuePlanIdList.length; i++) {
+      const plan = this.issuePlans.get(issuePlanIdList[i]!);
+      if (!plan) {
+        nextOffsets.issuePlans = i + 1;
+        continue;
+      }
+      const delta = Buffer.byteLength(JSON.stringify(plan), 'utf8') + (issuePlans.length > 0 ? 1 : 0);
+      if (!tryAcceptBytes(delta, 'issuePlans')) break;
+      issuePlans.push(plan);
+      nextOffsets.issuePlans = i + 1;
+    }
+
+    // 5. issueCompositions
+    for (let i = nextOffsets.issueCompositions; !stopped && i < issueCompositionIdList.length; i++) {
+      const comp = this.issueCompositions.get(issueCompositionIdList[i]!);
+      if (!comp) {
+        nextOffsets.issueCompositions = i + 1;
+        continue;
+      }
+      const delta = Buffer.byteLength(JSON.stringify(comp), 'utf8') + (issueCompositions.length > 0 ? 1 : 0);
+      if (!tryAcceptBytes(delta, 'issueCompositions')) break;
+      issueCompositions.push(comp);
+      nextOffsets.issueCompositions = i + 1;
+    }
+
+    // 6. archetypes
+    for (let i = nextOffsets.archetypes; !stopped && i < allArchetypes.length; i++) {
+      const archetype = allArchetypes[i]!;
+      const delta = Buffer.byteLength(JSON.stringify(archetype), 'utf8') + (archetypes.length > 0 ? 1 : 0);
+      if (!tryAcceptBytes(delta, 'archetypes')) break;
+      archetypes.push(archetype);
+      nextOffsets.archetypes = i + 1;
+    }
+
+    const hasMore =
+      nextOffsets.files < totals.files ||
+      nextOffsets.idmlReports < totals.idmlReports ||
+      nextOffsets.articles < totals.articles ||
+      nextOffsets.issuePlans < totals.issuePlans ||
+      nextOffsets.issueCompositions < totals.issueCompositions ||
+      nextOffsets.archetypes < totals.archetypes;
+
+    const pagination: PaginationMeta = {
+      projectRevision: revision,
+      hasMore,
+      nextCursor: hasMore
+        ? encodePaginationCursor({
+            v: 1,
+            projectId,
+            revision,
+            resource: 'summary',
+            offsets: nextOffsets,
+          })
+        : null,
+      returnedRecords,
+      maxRecords: bounds.maxRecords,
+      maxBytes: bounds.maxBytes,
+      totals,
     };
 
     return {
@@ -565,7 +990,11 @@ export class ProjectRepository {
       articles,
       issuePlans,
       issueCompositions,
-      designProfile: workspaceDesignProfile,
+      designProfile: {
+        ...designProfile,
+        archetypes,
+      },
+      pagination,
     };
   }
 
@@ -625,6 +1054,8 @@ export class ProjectRepository {
         isSampleData,
       };
       this.files.set(fileId, record);
+      this.indexFile(projectId, fileId);
+      this.bumpProjectRevision(projectId);
       this.persist();
       return { file: record };
     }
@@ -656,6 +1087,9 @@ export class ProjectRepository {
         };
         this.files.set(fileId, record);
         this.idmlReports.set(fileId, report);
+        this.indexFile(projectId, fileId);
+        this.indexIdmlFile(projectId, fileId);
+        this.bumpProjectRevision(projectId);
         this.persist();
         return { file: record, idmlReport: report };
       } catch (err) {
@@ -675,6 +1109,8 @@ export class ProjectRepository {
           isSampleData,
         };
         this.files.set(fileId, record);
+        this.indexFile(projectId, fileId);
+        this.bumpProjectRevision(projectId);
         this.persist();
         throw err;
       }
@@ -710,6 +1146,9 @@ export class ProjectRepository {
         };
         this.files.set(fileId, record);
         this.articles.set(articleId, article);
+        this.indexFile(projectId, fileId);
+        this.indexArticle(projectId, articleId);
+        this.bumpProjectRevision(projectId);
         this.persist();
         return { file: record, article };
       } catch (err) {
@@ -729,6 +1168,8 @@ export class ProjectRepository {
           isSampleData,
         };
         this.files.set(fileId, record);
+        this.indexFile(projectId, fileId);
+        this.bumpProjectRevision(projectId);
         this.persist();
         throw err;
       }
@@ -758,6 +1199,8 @@ export class ProjectRepository {
         isSampleData,
       };
       this.files.set(fileId, record);
+      this.indexFile(projectId, fileId);
+      this.bumpProjectRevision(projectId);
       this.persist();
       return { file: record };
     }
@@ -780,6 +1223,8 @@ export class ProjectRepository {
         isSampleData,
       };
       this.files.set(fileId, record);
+      this.indexFile(projectId, fileId);
+      this.bumpProjectRevision(projectId);
       this.persist();
       return { file: record };
     }
@@ -810,11 +1255,237 @@ export class ProjectRepository {
     return article;
   }
 
+  getProjectArticlePage(
+    projectId: string,
+    articleId: string,
+    options: { cursor?: string; limit?: string | number; maxBytes?: string | number } = {}
+  ): PaginatedArticleDetail | null {
+    const article = this.getProjectArticle(projectId, articleId);
+    if (!article) return null;
+
+    const revision = this.getProjectRevision(projectId)!;
+    const bounds = resolvePaginationBounds(options, ARTICLE_DETAIL_MAX_RECORDS, DETAIL_MAX_BYTES);
+    const resource = `article:${articleId}`;
+    const offsets = decodeAndValidatePaginationCursor(options.cursor, {
+      projectId,
+      currentRevision: revision,
+      resource,
+      allowedKeys: ['segments'],
+    });
+
+    const totals = { segments: article.segments.length };
+    const worstCaseCursor = encodePaginationCursor({
+      v: 1,
+      projectId,
+      revision,
+      resource,
+      offsets: totals,
+    });
+
+    const baseEnvelope: PaginatedArticleDetail = {
+      ...article,
+      segments: [],
+      pagination: {
+        projectRevision: revision,
+        hasMore: true,
+        nextCursor: worstCaseCursor,
+        returnedRecords: bounds.maxRecords,
+        maxRecords: bounds.maxRecords,
+        maxBytes: bounds.maxBytes,
+        totals,
+      },
+    };
+
+    let usedBytes = Buffer.byteLength(JSON.stringify(baseEnvelope), 'utf8');
+    let returnedRecords = 0;
+    const segments: StructuredArticle['segments'] = [];
+    let nextOffset = offsets.segments;
+
+    for (let i = offsets.segments; i < article.segments.length; i++) {
+      if (returnedRecords + 1 > bounds.maxRecords) break;
+      const seg = article.segments[i]!;
+      const delta = Buffer.byteLength(JSON.stringify(seg), 'utf8') + (segments.length > 0 ? 1 : 0);
+      if (usedBytes + delta > bounds.maxBytes) {
+        if (returnedRecords === 0) {
+          throw new PaginationError(
+            'SINGLE_RECORD_EXCEEDS_BYTE_CEILING',
+            413,
+            `Tek bir makale bloğu (${seg.sourceBlockId}) belirtilen ${bounds.maxBytes} bayt sınırını aşıyor.`,
+            { sourceBlockId: seg.sourceBlockId, requiredBytes: usedBytes + delta, maxBytes: bounds.maxBytes }
+          );
+        }
+        break;
+      }
+      usedBytes += delta;
+      returnedRecords++;
+      segments.push(seg);
+      nextOffset = i + 1;
+    }
+
+    const hasMore = nextOffset < totals.segments;
+    return {
+      ...article,
+      segments,
+      pagination: {
+        projectRevision: revision,
+        hasMore,
+        nextCursor: hasMore
+          ? encodePaginationCursor({
+              v: 1,
+              projectId,
+              revision,
+              resource,
+              offsets: { segments: nextOffset },
+            })
+          : null,
+        returnedRecords,
+        maxRecords: bounds.maxRecords,
+        maxBytes: bounds.maxBytes,
+        totals,
+      },
+    };
+  }
+
   getProjectIdmlReport(projectId: string, fileId: string): IdmlInspectionReport | null {
     if (!this.projects.has(projectId)) return null;
     const file = this.files.get(fileId);
     if (!file || file.projectId !== projectId || file.kind !== 'idml') return null;
     return this.idmlReports.get(fileId) ?? null;
+  }
+
+  getProjectIdmlReportPage(
+    projectId: string,
+    fileId: string,
+    options: { cursor?: string; limit?: string | number; maxBytes?: string | number } = {}
+  ): PaginatedIdmlInspectionReport | null {
+    const report = this.getProjectIdmlReport(projectId, fileId);
+    if (!report) return null;
+
+    const revision = this.getProjectRevision(projectId)!;
+    const bounds = resolvePaginationBounds(options, IDML_DETAIL_MAX_RECORDS, DETAIL_MAX_BYTES);
+    const resource = `idml:${fileId}`;
+    const detailKeys = ['spreads', 'stories', 'textFrames', 'imageFrames', 'zipManifest'] as const;
+    const offsets = decodeAndValidatePaginationCursor(options.cursor, {
+      projectId,
+      currentRevision: revision,
+      resource,
+      allowedKeys: detailKeys,
+    });
+
+    const totals = {
+      spreads: report.spreads.length,
+      stories: report.stories.length,
+      textFrames: report.textFrames.length,
+      imageFrames: report.imageFrames.length,
+      zipManifest: report.zipManifest.length,
+    };
+
+    const worstCaseCursor = encodePaginationCursor({
+      v: 1,
+      projectId,
+      revision,
+      resource,
+      offsets: totals,
+    });
+
+    const baseEnvelope: PaginatedIdmlInspectionReport = {
+      ...report,
+      spreads: [],
+      stories: [],
+      textFrames: [],
+      imageFrames: [],
+      zipManifest: [],
+      pagination: {
+        projectRevision: revision,
+        hasMore: true,
+        nextCursor: worstCaseCursor,
+        returnedRecords: bounds.maxRecords,
+        maxRecords: bounds.maxRecords,
+        maxBytes: bounds.maxBytes,
+        totals,
+      },
+    };
+
+    let usedBytes = Buffer.byteLength(JSON.stringify(baseEnvelope), 'utf8');
+    let returnedRecords = 0;
+    let stopped = false;
+    const nextOffsets: Record<string, number> = { ...offsets };
+
+    const spreads: IdmlInspectionReport['spreads'] = [];
+    const stories: IdmlInspectionReport['stories'] = [];
+    const textFrames: IdmlInspectionReport['textFrames'] = [];
+    const imageFrames: IdmlInspectionReport['imageFrames'] = [];
+    const zipManifest: IdmlInspectionReport['zipManifest'] = [];
+
+    const appendFrom = <T>(
+      collectionKey: (typeof detailKeys)[number],
+      source: readonly T[],
+      target: T[]
+    ) => {
+      for (let i = nextOffsets[collectionKey]!; !stopped && i < source.length; i++) {
+        if (returnedRecords + 1 > bounds.maxRecords) {
+          stopped = true;
+          break;
+        }
+        const item = source[i]!;
+        const delta = Buffer.byteLength(JSON.stringify(item), 'utf8') + (target.length > 0 ? 1 : 0);
+        if (usedBytes + delta > bounds.maxBytes) {
+          if (returnedRecords === 0) {
+            throw new PaginationError(
+              'SINGLE_RECORD_EXCEEDS_BYTE_CEILING',
+              413,
+              `Tek bir IDML ${collectionKey} kaydı belirtilen ${bounds.maxBytes} bayt sınırını aşıyor.`,
+              { collection: collectionKey, requiredBytes: usedBytes + delta, maxBytes: bounds.maxBytes }
+            );
+          }
+          stopped = true;
+          break;
+        }
+        usedBytes += delta;
+        returnedRecords++;
+        target.push(item);
+        nextOffsets[collectionKey] = i + 1;
+      }
+    };
+
+    appendFrom('spreads', report.spreads, spreads);
+    appendFrom('stories', report.stories, stories);
+    appendFrom('textFrames', report.textFrames, textFrames);
+    appendFrom('imageFrames', report.imageFrames, imageFrames);
+    appendFrom('zipManifest', report.zipManifest, zipManifest);
+
+    const hasMore =
+      nextOffsets.spreads! < totals.spreads ||
+      nextOffsets.stories! < totals.stories ||
+      nextOffsets.textFrames! < totals.textFrames ||
+      nextOffsets.imageFrames! < totals.imageFrames ||
+      nextOffsets.zipManifest! < totals.zipManifest;
+
+    return {
+      ...report,
+      spreads,
+      stories,
+      textFrames,
+      imageFrames,
+      zipManifest,
+      pagination: {
+        projectRevision: revision,
+        hasMore,
+        nextCursor: hasMore
+          ? encodePaginationCursor({
+              v: 1,
+              projectId,
+              revision,
+              resource,
+              offsets: nextOffsets,
+            })
+          : null,
+        returnedRecords,
+        maxRecords: bounds.maxRecords,
+        maxBytes: bounds.maxBytes,
+        totals,
+      },
+    };
   }
 
   getFile(fileId: string): UploadedFileRecord | undefined {
@@ -846,7 +1517,12 @@ export class ProjectRepository {
   }
 
   listIssueCompositions(projectId: string): IssueCompositionRecord[] {
-    return [...this.issueCompositions.values()].filter((record) => record.projectId === projectId);
+    const result: IssueCompositionRecord[] = [];
+    for (const compositionId of this.projectIssueCompositionIds.get(projectId) ?? []) {
+      const record = this.issueCompositions.get(compositionId);
+      if (record) result.push(record);
+    }
+    return result;
   }
 
   findCompositionByRequestDigest(projectId: string, requestDigest: string): IssueCompositionRecord | undefined {
@@ -912,6 +1588,8 @@ export class ProjectRepository {
       return;
     }
     this.issueCompositions.set(parsed.compositionId, parsed);
+    this.indexIssueComposition(parsed.projectId, parsed.compositionId);
+    this.bumpProjectRevision(parsed.projectId);
     this.persist();
   }
 
@@ -930,6 +1608,8 @@ export class ProjectRepository {
       }
     }
     this.issuePlans.set(parsed.planId, parsed);
+    this.indexIssuePlan(parsed.projectId, parsed.planId);
+    this.bumpProjectRevision(parsed.projectId);
     this.persist();
   }
 
@@ -1005,6 +1685,7 @@ export class ProjectRepository {
     this.designProfiles = new Map(state.designProfiles);
     this.issueCompositions = new Map(state.issueCompositions ?? []);
     this.derivedArchetypesCache.clear();
+    this.rebuildProjectIndexes(true);
   }
 }
 

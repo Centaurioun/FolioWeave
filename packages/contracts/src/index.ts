@@ -3717,6 +3717,18 @@ export const IdmlInspectionReportSummarySchema = IdmlInspectionReportSchema.omit
 
 export type IdmlInspectionReportSummary = z.infer<typeof IdmlInspectionReportSummarySchema>;
 
+export const PaginationMetaSchema = z.object({
+  projectRevision: z.string().min(1),
+  hasMore: z.boolean(),
+  nextCursor: z.string().min(1).nullable(),
+  returnedRecords: z.number().int().nonnegative(),
+  maxRecords: z.number().int().positive(),
+  maxBytes: z.number().int().positive(),
+  totals: z.record(z.string(), z.number().int().nonnegative()),
+});
+
+export type PaginationMeta = z.infer<typeof PaginationMetaSchema>;
+
 export const WorkspaceSummarySchema = z.object({
   project: ProjectRecordSchema,
   files: z.array(UploadedFileRecordSchema),
@@ -3725,7 +3737,20 @@ export const WorkspaceSummarySchema = z.object({
   issuePlans: z.array(VersionedIssuePlanSchema),
   issueCompositions: z.array(IssueCompositionRecordSchema),
   designProfile: DesignProfileSchema,
+  pagination: PaginationMetaSchema.optional(),
 });
 
 export type WorkspaceSummary = z.infer<typeof WorkspaceSummarySchema>;
+
+export const PaginatedArticleDetailSchema = StructuredArticleSchema.extend({
+  pagination: PaginationMetaSchema,
+});
+
+export type PaginatedArticleDetail = z.infer<typeof PaginatedArticleDetailSchema>;
+
+export const PaginatedIdmlInspectionReportSchema = IdmlInspectionReportSchema.extend({
+  pagination: PaginationMetaSchema,
+});
+
+export type PaginatedIdmlInspectionReport = z.infer<typeof PaginatedIdmlInspectionReportSchema>;
 

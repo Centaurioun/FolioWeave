@@ -4,8 +4,12 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   buildProductionSteps,
+  createWorkspaceSessionController,
+  loadSessionSafeIdmlReportDetail,
   makeDetailCacheKey,
+  pruneDetailCacheForProject,
   resolveRequiredDetailTargets,
+  upsertBoundedDetailCache,
 } from '../src/hooks/useFolioWeaveWorkbench.ts';
 import { IdmlInspectorView } from '../src/components/IdmlInspectorView.tsx';
 import { ManuscriptLibraryView } from '../src/components/ManuscriptLibraryView.tsx';
@@ -413,3 +417,109 @@ test('workbench views render cleanly from WorkspaceSummary and display loading s
   assert.match(qcHtml, /ORPHAN_STORY/);
   assert.match(qcHtml, /1 yetim öykü/);
 });
+
+test('detail caches evict foreign-project entries and enforce LRU bounds for the active project', () => {
+  let cache: Record<string, string> = {};
+  cache = upsertBoundedDetailCache(cache, makeDetailCacheKey('proj-A', 'item-1', 'sha1'), 'v1', 'proj-A', 2);
+  cache = upsertBoundedDetailCache(cache, makeDetailCacheKey('proj-A', 'item-2', 'sha2'), 'v2', 'proj-A', 2);
+  assert.equal(Object.keys(cache).length, 2);
+
+  // Inserting a 3rd entry evicts the oldest entry (item-1)
+  cache = upsertBoundedDetailCache(cache, makeDetailCacheKey('proj-A', 'item-3', 'sha3'), 'v3', 'proj-A', 2);
+  assert.deepEqual(Object.keys(cache), [
+    makeDetailCacheKey('proj-A', 'item-2', 'sha2'),
+    makeDetailCacheKey('proj-A', 'item-3', 'sha3'),
+  ]);
+
+  // Attempting to insert a foreign-project key is ignored and does not pollute proj-A
+  cache = upsertBoundedDetailCache(cache, makeDetailCacheKey('proj-B', 'item-9', 'sha9'), 'v9', 'proj-A', 2);
+  assert.deepEqual(Object.keys(cache), [
+    makeDetailCacheKey('proj-A', 'item-2', 'sha2'),
+    makeDetailCacheKey('proj-A', 'item-3', 'sha3'),
+  ]);
+
+  // Switching active project to proj-B immediately evicts all proj-A entries
+  const afterSwitch = pruneDetailCacheForProject(cache, 'proj-B', 2);
+  assert.deepEqual(afterSwitch, {});
+
+  // Summary reconciliation prunes stale SHA keys no longer present in the project
+  const allowed = new Set([makeDetailCacheKey('proj-A', 'item-3', 'sha3')]);
+  const pruned = pruneDetailCacheForProject(cache, 'proj-A', 2, allowed);
+  assert.deepEqual(Object.keys(pruned), [makeDetailCacheKey('proj-A', 'item-3', 'sha3')]);
+});
+
+test('A->B stale export detail loading aborts, returns null, and never pollutes Project B cache', async () => {
+  const sessionController = createWorkspaceSessionController('proj-A');
+  const controllerA = new AbortController();
+  const fakeReportA = {
+    ...makeSummaryFixture().idmlReports['file-idml-1']!,
+    zipManifest: [],
+    spreads: [],
+    stories: [],
+    textFrames: [],
+    imageFrames: [],
+  } as IdmlInspectionReport;
+
+  let resolveFetchA!: (report: IdmlInspectionReport) => void;
+  const fetchPromiseA = new Promise<IdmlInspectionReport>((resolve) => {
+    resolveFetchA = resolve;
+  });
+
+  const cachedByKey: Record<string, IdmlInspectionReport> = {};
+  let observedSignal: AbortSignal | undefined;
+  let onLoadedCalled = false;
+
+  const exportDetailPromise = loadSessionSafeIdmlReportDetail({
+    projectId: 'proj-A',
+    fileId: 'file-idml-1',
+    sha256: fakeReportA.sha256,
+    sessionController,
+    signal: controllerA.signal,
+    getCached: (key) => cachedByKey[key],
+    fetchReport: async (_pid, _fid, signal) => {
+      observedSignal = signal;
+      return fetchPromiseA;
+    },
+    onLoaded: (key, report) => {
+      onLoadedCalled = true;
+      cachedByKey[key] = report;
+    },
+  });
+
+  // Switch active project A -> B while Project A's export detail fetch is still in flight
+  controllerA.abort();
+  sessionController.activateProject('proj-B');
+
+  // Even if the underlying fetch later resolves with Project A's full report:
+  resolveFetchA(fakeReportA);
+  const resultAfterSwitch = await exportDetailPromise;
+
+  assert.equal(observedSignal?.aborted, true, 'Project A export detail request signal must be aborted on switch');
+  assert.equal(resultAfterSwitch, null, 'Stale Project A export detail must resolve to null after A->B switch');
+  assert.equal(onLoadedCalled, false, 'Stale Project A export detail must not write into Project B cache');
+  assert.deepEqual(cachedByKey, {});
+
+  // Also verify session check alone blocks stale completion even without AbortSignal
+  const sessionController2 = createWorkspaceSessionController('proj-A');
+  let resolveFetch2!: (report: IdmlInspectionReport) => void;
+  const fetchPromise2 = new Promise<IdmlInspectionReport>((resolve) => {
+    resolveFetch2 = resolve;
+  });
+  let onLoaded2 = false;
+  const exportPromise2 = loadSessionSafeIdmlReportDetail({
+    projectId: 'proj-A',
+    fileId: 'file-idml-1',
+    sha256: fakeReportA.sha256,
+    sessionController: sessionController2,
+    getCached: () => undefined,
+    fetchReport: () => fetchPromise2,
+    onLoaded: () => {
+      onLoaded2 = true;
+    },
+  });
+  sessionController2.activateProject('proj-B');
+  resolveFetch2(fakeReportA);
+  assert.equal(await exportPromise2, null);
+  assert.equal(onLoaded2, false);
+});
+

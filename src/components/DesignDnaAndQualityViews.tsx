@@ -540,13 +540,14 @@ export const ExportView: React.FC<{
   };
 
   const handleDownloadReport = async (rep: IdmlInspectionReport | IdmlInspectionReportSummary) => {
+    const operationEpoch = projectEpochRef.current;
     const fullReport =
       'spreads' in rep
         ? rep
         : onDownloadIdmlReport
         ? await onDownloadIdmlReport(rep.fileId)
         : rep;
-    if (!fullReport) return;
+    if (!fullReport || operationEpoch !== projectEpochRef.current) return;
     const blob = new Blob([JSON.stringify(fullReport, null, 2)], {
       type: 'application/json;charset=utf-8',
     });

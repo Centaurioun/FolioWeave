@@ -1,5 +1,5 @@
-import { performance } from 'node:perf_hooks';
-import { createServer, type Server } from 'node:http';
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
+import http, { createServer, type Server } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,10 +13,36 @@ function round2(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
+function toMB(bytes: number): number {
+  return round2(bytes / (1024 * 1024));
+}
+
 function median(values: number[]): number {
+  if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+function rawHttpGet(
+  baseUrl: string,
+  reqPath: string,
+  headers: Record<string, string> = {}
+): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const req = http.get(`${baseUrl}${reqPath}`, { headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      res.on('end', () =>
+        resolve({
+          statusCode: res.statusCode ?? 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks),
+        })
+      );
+    });
+    req.on('error', reject);
+  });
 }
 
 async function buildMultiSpreadIdml(pageCount: number, issueTag: string): Promise<Buffer> {
@@ -140,23 +166,96 @@ async function buildLargeSyntheticDocx(articleIndex: number, paragraphCount = 30
   return zip.generateAsync({ type: 'nodebuffer' });
 }
 
-async function runScenario(issueCount: number) {
-  const tempRoot = await mkdtemp(path.join(os.tmpdir(), `fw-summary-bench-${issueCount}-`));
+interface ScenarioConfig {
+  label: string;
+  idmlCount: number;
+  idmlPages: number;
+  articlesPerIssue: number;
+  paragraphsPerArticle: number;
+}
+
+async function fetchAllPaginated(
+  baseUrl: string,
+  basePath: string,
+  acceptEncoding: string
+): Promise<{
+  pageCount: number;
+  maxPageRawBytes: number;
+  totalRawBytes: number;
+  maxPageWireBytes: number;
+  totalWireBytes: number;
+  elapsedMs: number;
+}> {
+  let cursor: string | null = null;
+  let pageCount = 0;
+  let maxPageRawBytes = 0;
+  let totalRawBytes = 0;
+  let maxPageWireBytes = 0;
+  let totalWireBytes = 0;
+  const start = performance.now();
+
+  do {
+    const reqPath = cursor ? `${basePath}?cursor=${encodeURIComponent(cursor)}` : basePath;
+    const res = await rawHttpGet(baseUrl, reqPath, { 'Accept-Encoding': acceptEncoding });
+    if (res.statusCode !== 200) {
+      throw new Error(`Expected 200 for ${reqPath}, got ${res.statusCode}`);
+    }
+    const wireBytes = res.body.byteLength;
+    const rawBuf = res.headers['content-encoding'] === 'gzip' ? zlib.gunzipSync(res.body) : res.body;
+    const rawBytes = rawBuf.byteLength;
+    maxPageWireBytes = Math.max(maxPageWireBytes, wireBytes);
+    totalWireBytes += wireBytes;
+    maxPageRawBytes = Math.max(maxPageRawBytes, rawBytes);
+    totalRawBytes += rawBytes;
+    const parsed = JSON.parse(rawBuf.toString('utf8')) as {
+      pagination?: { hasMore: boolean; nextCursor: string | null };
+    };
+    cursor = parsed.pagination?.hasMore ? parsed.pagination.nextCursor : null;
+    pageCount++;
+  } while (cursor);
+
+  return {
+    pageCount,
+    maxPageRawBytes,
+    totalRawBytes,
+    maxPageWireBytes,
+    totalWireBytes,
+    elapsedMs: round2(performance.now() - start),
+  };
+}
+
+async function runScenario(config: ScenarioConfig) {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), `fw-summary-bench-${config.label}-`));
   const repository = new ProjectRepository(path.join(tempRoot, 'projects-v1'));
   await repository.ensureInitialized();
   const project = repository.createProject({
-    name: `Benchmark ${issueCount}-Issue Workspace`,
+    name: `Benchmark ${config.label}`,
     publicationTitle: 'FolioWeave Synthetic Quarterly',
   });
 
   try {
-    for (let i = 1; i <= issueCount; i++) {
-      const idmlBuf = await buildMultiSpreadIdml(64, `issue${i}`);
-      await repository.ingestBuffer(project.projectId, `synthetic_issue_${i}_64p.idml`, idmlBuf, true);
-      for (let a = 1; a <= 12; a++) {
-        const idx = (i - 1) * 12 + a;
-        const docxBuf = await buildLargeSyntheticDocx(idx, 30);
-        await repository.ingestBuffer(project.projectId, `synthetic_article_${idx}.docx`, docxBuf, true);
+    let firstIdmlFileId = '';
+    let firstArticleId = '';
+
+    for (let i = 1; i <= config.idmlCount; i++) {
+      const idmlBuf = await buildMultiSpreadIdml(config.idmlPages, `issue${i}`);
+      const idmlRes = await repository.ingestBuffer(
+        project.projectId,
+        `synthetic_issue_${i}_${config.idmlPages}p.idml`,
+        idmlBuf,
+        true
+      );
+      if (!firstIdmlFileId) firstIdmlFileId = idmlRes.file.fileId;
+      for (let a = 1; a <= config.articlesPerIssue; a++) {
+        const idx = (i - 1) * config.articlesPerIssue + a;
+        const docxBuf = await buildLargeSyntheticDocx(idx, config.paragraphsPerArticle);
+        const docxRes = await repository.ingestBuffer(
+          project.projectId,
+          `synthetic_article_${idx}.docx`,
+          docxBuf,
+          true
+        );
+        if (!firstArticleId && docxRes.article) firstArticleId = docxRes.article.articleId;
       }
     }
 
@@ -173,62 +272,129 @@ async function runScenario(issueCount: number) {
 
     try {
       // Warmup
-      repository.getWorkspaceSnapshot(project.projectId);
-      repository.getWorkspaceSummary(project.projectId);
+      repository.getWorkspaceSummaryPage(project.projectId);
 
-      const runs = 15;
-      const snapshotTimes: number[] = [];
-      const summaryTimes: number[] = [];
-      let snapshotJson = '';
-      let summaryJson = '';
+      let peakHeapBytes = process.memoryUsage().heapUsed;
+      let peakRssBytes = process.memoryUsage().rss;
+      const sampleMemory = () => {
+        const mem = process.memoryUsage();
+        if (mem.heapUsed > peakHeapBytes) peakHeapBytes = mem.heapUsed;
+        if (mem.rss > peakRssBytes) peakRssBytes = mem.rss;
+      };
 
-      for (let r = 0; r < runs; r++) {
-        const t0 = performance.now();
-        snapshotJson = JSON.stringify(repository.getWorkspaceSnapshot(project.projectId));
-        snapshotTimes.push(performance.now() - t0);
+      const eld = monitorEventLoopDelay({ resolution: 10 });
+      eld.enable();
 
-        const t1 = performance.now();
-        summaryJson = JSON.stringify(repository.getWorkspaceSummary(project.projectId));
-        summaryTimes.push(performance.now() - t1);
+      // 1. Legacy snapshot HTTP check (capped at 1 MiB -> returns 413 on large workspaces)
+      const legacySnapshotRes = await rawHttpGet(
+        baseUrl,
+        `/api/projects/${encodeURIComponent(project.projectId)}`,
+        { 'Accept-Encoding': 'identity' }
+      );
+      sampleMemory();
+      const legacySnapshotGzipRes = await rawHttpGet(
+        baseUrl,
+        `/api/projects/${encodeURIComponent(project.projectId)}`,
+        { 'Accept-Encoding': 'gzip' }
+      );
+      sampleMemory();
+
+      // 2. Paginated summary benchmark (5 full HTTP runs with gzip)
+      const summaryLatenciesMs: number[] = [];
+      let lastSummaryStats = await fetchAllPaginated(
+        baseUrl,
+        `/api/projects/${encodeURIComponent(project.projectId)}/summary`,
+        'gzip'
+      );
+      sampleMemory();
+      for (let r = 0; r < 5; r++) {
+        lastSummaryStats = await fetchAllPaginated(
+          baseUrl,
+          `/api/projects/${encodeURIComponent(project.projectId)}/summary`,
+          'gzip'
+        );
+        summaryLatenciesMs.push(lastSummaryStats.elapsedMs);
+        sampleMemory();
       }
 
-      const snapshotRawBytes = Buffer.byteLength(snapshotJson, 'utf8');
-      const summaryRawBytes = Buffer.byteLength(summaryJson, 'utf8');
-      const snapshotGzipBytes = zlib.gzipSync(Buffer.from(snapshotJson, 'utf8')).byteLength;
-      const summaryGzipBytes = zlib.gzipSync(Buffer.from(summaryJson, 'utf8')).byteLength;
+      // 3. Paginated article detail benchmark
+      const articleDetailStats = await fetchAllPaginated(
+        baseUrl,
+        `/api/projects/${encodeURIComponent(project.projectId)}/articles/${encodeURIComponent(firstArticleId)}`,
+        'gzip'
+      );
+      sampleMemory();
 
-      // Verify HTTP wire sizes as well
-      const httpSnapshotRes = await fetch(`${baseUrl}/api/projects/${encodeURIComponent(project.projectId)}`, {
-        headers: { 'Accept-Encoding': 'identity' },
-      });
-      const httpSummaryRes = await fetch(`${baseUrl}/api/projects/${encodeURIComponent(project.projectId)}/summary`, {
-        headers: { 'Accept-Encoding': 'identity' },
-      });
-      const httpSnapshotBytes = Buffer.byteLength(await httpSnapshotRes.text(), 'utf8');
-      const httpSummaryBytes = Buffer.byteLength(await httpSummaryRes.text(), 'utf8');
+      // 4. Paginated IDML report detail benchmark
+      const idmlDetailStats = await fetchAllPaginated(
+        baseUrl,
+        `/api/projects/${encodeURIComponent(project.projectId)}/idml-reports/${encodeURIComponent(firstIdmlFileId)}`,
+        'gzip'
+      );
+      sampleMemory();
+
+      eld.disable();
+
+      const nsToMs = (ns: number) => round2(ns / 1e6);
+      const legacyRawBytes =
+        legacySnapshotRes.statusCode === 200 ? legacySnapshotRes.body.byteLength : null;
+      const legacyGzipBytes =
+        legacySnapshotGzipRes.statusCode === 200 ? legacySnapshotGzipRes.body.byteLength : null;
 
       return {
-        issueCount,
-        idmlCount: issueCount,
-        articleCount: issueCount * 12,
-        snapshot: {
-          rawBytes: snapshotRawBytes,
-          rawKB: round2(snapshotRawBytes / 1024),
-          gzipBytes: snapshotGzipBytes,
-          gzipKB: round2(snapshotGzipBytes / 1024),
-          httpUncompressedBytes: httpSnapshotBytes,
-          buildAndSerializeMedianMs: round2(median(snapshotTimes)),
+        label: config.label,
+        idmlCount: config.idmlCount,
+        idmlPagesEach: config.idmlPages,
+        articleCount: config.idmlCount * config.articlesPerIssue,
+        paragraphsPerArticle: config.paragraphsPerArticle,
+        legacySnapshot: {
+          httpStatus: legacySnapshotRes.statusCode,
+          rawBytes: legacyRawBytes,
+          rawKB: legacyRawBytes !== null ? round2(legacyRawBytes / 1024) : null,
+          gzipBytes: legacyGzipBytes,
+          gzipKB: legacyGzipBytes !== null ? round2(legacyGzipBytes / 1024) : null,
         },
-        summary: {
-          rawBytes: summaryRawBytes,
-          rawKB: round2(summaryRawBytes / 1024),
-          gzipBytes: summaryGzipBytes,
-          gzipKB: round2(summaryGzipBytes / 1024),
-          httpUncompressedBytes: httpSummaryBytes,
-          buildAndSerializeMedianMs: round2(median(summaryTimes)),
+        summaryPaginated: {
+          pageCount: lastSummaryStats.pageCount,
+          maxPageRawBytes: lastSummaryStats.maxPageRawBytes,
+          maxPageRawKB: round2(lastSummaryStats.maxPageRawBytes / 1024),
+          totalRawBytes: lastSummaryStats.totalRawBytes,
+          totalRawKB: round2(lastSummaryStats.totalRawBytes / 1024),
+          maxPageGzipBytes: lastSummaryStats.maxPageWireBytes,
+          totalGzipBytes: lastSummaryStats.totalWireBytes,
+          totalGzipKB: round2(lastSummaryStats.totalWireBytes / 1024),
+          medianTraversalMs: round2(median(summaryLatenciesMs)),
         },
-        rawReductionPct: round2((1 - summaryRawBytes / snapshotRawBytes) * 100),
-        gzipReductionPct: round2((1 - summaryGzipBytes / snapshotGzipBytes) * 100),
+        articleDetailPaginated: {
+          pageCount: articleDetailStats.pageCount,
+          maxPageRawBytes: articleDetailStats.maxPageRawBytes,
+          maxPageRawKB: round2(articleDetailStats.maxPageRawBytes / 1024),
+          totalRawBytes: articleDetailStats.totalRawBytes,
+          totalGzipBytes: articleDetailStats.totalWireBytes,
+          elapsedMs: articleDetailStats.elapsedMs,
+        },
+        idmlDetailPaginated: {
+          pageCount: idmlDetailStats.pageCount,
+          maxPageRawBytes: idmlDetailStats.maxPageRawBytes,
+          maxPageRawKB: round2(idmlDetailStats.maxPageRawBytes / 1024),
+          totalRawBytes: idmlDetailStats.totalRawBytes,
+          totalGzipBytes: idmlDetailStats.totalWireBytes,
+          elapsedMs: idmlDetailStats.elapsedMs,
+        },
+        rawReductionVsLegacyPct:
+          legacyRawBytes !== null
+            ? round2((1 - lastSummaryStats.totalRawBytes / legacyRawBytes) * 100)
+            : null,
+        memory: {
+          peakHeapUsedMB: toMB(peakHeapBytes),
+          peakRssMB: toMB(peakRssBytes),
+        },
+        eventLoopDelayMs: {
+          mean: nsToMs(eld.mean),
+          p95: nsToMs(eld.percentile(95)),
+          p99: nsToMs(eld.percentile(99)),
+          max: nsToMs(eld.max),
+        },
       };
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -239,8 +405,42 @@ async function runScenario(issueCount: number) {
 }
 
 async function main() {
-  const results = [await runScenario(1), await runScenario(3)];
-  console.log(JSON.stringify({ benchmark: 'workspace-snapshot-vs-summary', results }, null, 2));
+  const scenarios: ScenarioConfig[] = [
+    {
+      label: '1-issue-baseline',
+      idmlCount: 1,
+      idmlPages: 64,
+      articlesPerIssue: 12,
+      paragraphsPerArticle: 30,
+    },
+    {
+      label: '3-issue-baseline',
+      idmlCount: 3,
+      idmlPages: 64,
+      articlesPerIssue: 12,
+      paragraphsPerArticle: 30,
+    },
+    {
+      label: '6-issue-large-workspace',
+      idmlCount: 6,
+      idmlPages: 64,
+      articlesPerIssue: 12,
+      paragraphsPerArticle: 30,
+    },
+    {
+      label: 'single-large-detail',
+      idmlCount: 1,
+      idmlPages: 192,
+      articlesPerIssue: 1,
+      paragraphsPerArticle: 350,
+    },
+  ];
+
+  const results = [];
+  for (const scenario of scenarios) {
+    results.push(await runScenario(scenario));
+  }
+  console.log(JSON.stringify({ benchmark: 'workspace-bounded-pagination', results }, null, 2));
 }
 
 main().catch((error) => {

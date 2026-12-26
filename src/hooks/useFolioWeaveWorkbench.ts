@@ -247,8 +247,92 @@ export function resolvePreferredProjectId(
   return projects[0]?.projectId ?? '';
 }
 
+export const MAX_CACHED_ARTICLE_DETAILS = 6;
+export const MAX_CACHED_IDML_REPORT_DETAILS = 4;
+
 export function makeDetailCacheKey(projectId: string, id: string, sha256: string): string {
   return `${projectId}:${id}:${sha256}`;
+}
+
+export function pruneDetailCacheForProject<T>(
+  cache: Record<string, T>,
+  activeProjectId: string,
+  maxEntries: number,
+  allowedKeys?: ReadonlySet<string>
+): Record<string, T> {
+  if (!activeProjectId || maxEntries <= 0) return {};
+  const prefix = `${activeProjectId}:`;
+  const matchingEntries = Object.entries(cache).filter(
+    ([key]) => key.startsWith(prefix) && (!allowedKeys || allowedKeys.has(key))
+  );
+  const bounded =
+    matchingEntries.length > maxEntries
+      ? matchingEntries.slice(matchingEntries.length - maxEntries)
+      : matchingEntries;
+  return Object.fromEntries(bounded);
+}
+
+export function upsertBoundedDetailCache<T>(
+  cache: Record<string, T>,
+  key: string,
+  value: T,
+  activeProjectId: string,
+  maxEntries: number
+): Record<string, T> {
+  if (!activeProjectId || maxEntries <= 0) return {};
+  const prefix = `${activeProjectId}:`;
+  if (!key.startsWith(prefix)) {
+    return pruneDetailCacheForProject(cache, activeProjectId, maxEntries);
+  }
+  const entries = Object.entries(cache).filter(
+    ([existingKey]) => existingKey.startsWith(prefix) && existingKey !== key
+  );
+  entries.push([key, value]);
+  const bounded = entries.length > maxEntries ? entries.slice(entries.length - maxEntries) : entries;
+  return Object.fromEntries(bounded);
+}
+
+export async function loadSessionSafeIdmlReportDetail(input: {
+  projectId: string;
+  fileId: string;
+  sha256: string;
+  sessionController: WorkspaceSessionController;
+  signal?: AbortSignal;
+  getCached: (key: string) => IdmlInspectionReport | undefined;
+  fetchReport: (
+    projectId: string,
+    fileId: string,
+    signal?: AbortSignal
+  ) => Promise<IdmlInspectionReport>;
+  onLoaded: (key: string, report: IdmlInspectionReport) => void;
+}): Promise<IdmlInspectionReport | null> {
+  const session = input.sessionController.getCurrentSession();
+  if (session.projectId !== input.projectId || input.signal?.aborted) {
+    return null;
+  }
+  const cacheKey = makeDetailCacheKey(input.projectId, input.fileId, input.sha256);
+  const cached = input.getCached(cacheKey);
+  if (cached) {
+    return cached;
+  }
+  try {
+    const full = await input.fetchReport(input.projectId, input.fileId, input.signal);
+    if (input.signal?.aborted || !input.sessionController.isSessionCurrent(session)) {
+      return null;
+    }
+    const resolvedKey = makeDetailCacheKey(input.projectId, full.fileId, full.sha256);
+    input.onLoaded(resolvedKey, full);
+    return full;
+  } catch (err) {
+    if (
+      input.signal?.aborted ||
+      !input.sessionController.isSessionCurrent(session) ||
+      (err instanceof Error && err.name === 'AbortError')
+    ) {
+      return null;
+    }
+    throw err;
+  }
 }
 
 export function resolveRequiredDetailTargets(input: {
@@ -609,6 +693,13 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     sessionControllerRef.current = createWorkspaceSessionController(selectedProjectId, setIsBusy);
   }
   const sessionController = sessionControllerRef.current;
+  const projectAbortControllerRef = useRef<AbortController>(new AbortController());
+
+  useEffect(() => {
+    return () => {
+      projectAbortControllerRef.current.abort();
+    };
+  }, []);
 
   const loadedIdmlReports = useMemo(() => {
     if (!activeSummary) return {} as Record<string, IdmlInspectionReport>;
@@ -733,7 +824,12 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
 
   const activateProjectSession = useCallback(
     (nextProjectId: string) => {
+      projectAbortControllerRef.current.abort();
+      projectAbortControllerRef.current = new AbortController();
       sessionController.activateProject(nextProjectId);
+      idmlReportDetailCacheRef.current = {};
+      setArticleDetailCache({});
+      setIdmlReportDetailCache({});
       setSelectedProjectId(nextProjectId);
     },
     [sessionController]
@@ -841,6 +937,34 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         }
         const nextSummary = await apiClient.getProjectSummary(projectId);
         if (!refresh.isCurrent()) return false;
+        const allowedArticleKeys = new Set(
+          nextSummary.articles.map((article) =>
+            makeDetailCacheKey(nextSummary.project.projectId, article.articleId, article.sourceSha256)
+          )
+        );
+        const allowedIdmlKeys = new Set(
+          Object.values(nextSummary.idmlReports).map((report) =>
+            makeDetailCacheKey(nextSummary.project.projectId, report.fileId, report.sha256)
+          )
+        );
+        setArticleDetailCache((prev) =>
+          pruneDetailCacheForProject(
+            prev,
+            nextSummary.project.projectId,
+            MAX_CACHED_ARTICLE_DETAILS,
+            allowedArticleKeys
+          )
+        );
+        setIdmlReportDetailCache((prev) => {
+          const pruned = pruneDetailCacheForProject(
+            prev,
+            nextSummary.project.projectId,
+            MAX_CACHED_IDML_REPORT_DETAILS,
+            allowedIdmlKeys
+          );
+          idmlReportDetailCacheRef.current = pruned;
+          return pruned;
+        });
         setSummary(nextSummary);
         setSelectedFileId((current) =>
           reconcileWorkspaceFileSelection(nextSummary.files, {
@@ -986,8 +1110,16 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         .then((fetched) => {
           if (cancelled || controller.signal.aborted || !sessionController.isSessionCurrent(session)) return;
           setArticleDetailCache((prev) => {
-            const next = { ...prev };
-            for (const entry of fetched) next[entry.key] = entry.article;
+            let next = prev;
+            for (const entry of fetched) {
+              next = upsertBoundedDetailCache(
+                next,
+                entry.key,
+                entry.article,
+                projectId,
+                MAX_CACHED_ARTICLE_DETAILS
+              );
+            }
             return next;
           });
         })
@@ -1022,8 +1154,17 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         .then((fetched) => {
           if (cancelled || controller.signal.aborted || !sessionController.isSessionCurrent(session)) return;
           setIdmlReportDetailCache((prev) => {
-            const next = { ...prev };
-            for (const entry of fetched) next[entry.key] = entry.report;
+            let next = prev;
+            for (const entry of fetched) {
+              next = upsertBoundedDetailCache(
+                next,
+                entry.key,
+                entry.report,
+                projectId,
+                MAX_CACHED_IDML_REPORT_DETAILS
+              );
+            }
+            idmlReportDetailCacheRef.current = next;
             return next;
           });
         })
@@ -1084,7 +1225,15 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
           res.article.sourceSha256
         );
         const article = res.article;
-        setArticleDetailCache((prev) => ({ ...prev, [key]: article }));
+        setArticleDetailCache((prev) =>
+          upsertBoundedDetailCache(
+            prev,
+            key,
+            article,
+            op.session.projectId,
+            MAX_CACHED_ARTICLE_DETAILS
+          )
+        );
       }
       if (res.idmlReport) {
         const key = makeDetailCacheKey(
@@ -1093,8 +1242,17 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
           res.idmlReport.sha256
         );
         const report = res.idmlReport;
-        idmlReportDetailCacheRef.current = { ...idmlReportDetailCacheRef.current, [key]: report };
-        setIdmlReportDetailCache((prev) => ({ ...prev, [key]: report }));
+        setIdmlReportDetailCache((prev) => {
+          const next = upsertBoundedDetailCache(
+            prev,
+            key,
+            report,
+            op.session.projectId,
+            MAX_CACHED_IDML_REPORT_DETAILS
+          );
+          idmlReportDetailCacheRef.current = next;
+          return next;
+        });
       }
       const refreshed = await refreshWorkspace(op.session.projectId, op.session);
       if (!op.isCurrent() || !refreshed) return;
@@ -1206,17 +1364,30 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       const projectId = activeSummary.project.projectId;
       const reportSummary = activeSummary.idmlReports[fileId];
       if (!reportSummary) return null;
-      const key = makeDetailCacheKey(projectId, fileId, reportSummary.sha256);
-      const cached = idmlReportDetailCache[key];
-      if (cached) return cached;
-      const full = await apiClient.getProjectIdmlReport(projectId, fileId);
-      setIdmlReportDetailCache((prev) => ({
-        ...prev,
-        [makeDetailCacheKey(projectId, full.fileId, full.sha256)]: full,
-      }));
-      return full;
+      return loadSessionSafeIdmlReportDetail({
+        projectId,
+        fileId,
+        sha256: reportSummary.sha256,
+        sessionController,
+        signal: projectAbortControllerRef.current.signal,
+        getCached: (key) => idmlReportDetailCacheRef.current[key],
+        fetchReport: (pid, fid, sig) => apiClient.getProjectIdmlReport(pid, fid, sig),
+        onLoaded: (key, full) => {
+          setIdmlReportDetailCache((prev) => {
+            const next = upsertBoundedDetailCache(
+              prev,
+              key,
+              full,
+              projectId,
+              MAX_CACHED_IDML_REPORT_DETAILS
+            );
+            idmlReportDetailCacheRef.current = next;
+            return next;
+          });
+        },
+      });
     },
-    [activeSummary, apiClient, idmlReportDetailCache]
+    [activeSummary, apiClient, sessionController]
   );
 
   const handleSaveIssuePlan = async (

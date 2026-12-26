@@ -11,6 +11,8 @@ import {
   IssueCompositionRecordV2,
   IssueCompositionRequest,
   LayoutArchetype,
+  PaginatedArticleDetail,
+  PaginatedIdmlInspectionReport,
   ProjectRecord,
   StoryContinuationPlanningResult,
   StoryFlowAnalysis,
@@ -20,7 +22,41 @@ import {
   WorkspaceSummary,
 } from '../../packages/contracts/src/index.ts';
 
-export type { ArticleSummary, IdmlInspectionReportSummary, WorkspaceSummary };
+export type {
+  ArticleSummary,
+  IdmlInspectionReportSummary,
+  PaginatedArticleDetail,
+  PaginatedIdmlInspectionReport,
+  WorkspaceSummary,
+};
+
+export interface PaginationQueryOptions {
+  cursor?: string;
+  limit?: number;
+  maxBytes?: number;
+  signal?: AbortSignal;
+}
+
+function buildPaginationQueryString(options?: PaginationQueryOptions): string {
+  if (!options) return '';
+  const params = new URLSearchParams();
+  if (options.cursor) params.set('cursor', options.cursor);
+  if (options.limit !== undefined) params.set('limit', String(options.limit));
+  if (options.maxBytes !== undefined) params.set('maxBytes', String(options.maxBytes));
+  const query = params.toString();
+  return query ? `?${query}` : '';
+}
+
+class ApiHttpError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
+    this.code = code;
+  }
+}
 
 export interface HealthResponse {
   status: string;
@@ -130,7 +166,12 @@ export interface StoryFlowRequestIdentity {
 async function handleJson<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `İstek başarısız oldu (HTTP ${res.status})`);
+    const code = typeof data.error === 'string' ? data.error : undefined;
+    const message =
+      (typeof data.message === 'string' && data.message) ||
+      (typeof data.error === 'string' && data.error) ||
+      `İstek başarısız oldu (HTTP ${res.status})`;
+    throw new ApiHttpError(res.status, message, code);
   }
   return data as T;
 }
@@ -162,32 +203,173 @@ export const api = {
     );
   },
 
-  getProjectSummary(projectId: string, signal?: AbortSignal): Promise<WorkspaceSummary> {
-    return fetch(`/api/projects/${encodeURIComponent(projectId)}/summary`, {
-      signal,
+  getProjectSummaryPage(
+    projectId: string,
+    options?: PaginationQueryOptions
+  ): Promise<WorkspaceSummary> {
+    const query = buildPaginationQueryString(options);
+    return fetch(`/api/projects/${encodeURIComponent(projectId)}/summary${query}`, {
+      signal: options?.signal,
     }).then((r) => handleJson<WorkspaceSummary>(r));
   },
 
-  getProjectArticle(
+  async getProjectSummary(projectId: string, signal?: AbortSignal): Promise<WorkspaceSummary> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const first = await this.getProjectSummaryPage(projectId, { signal });
+        if (!first.pagination?.hasMore || !first.pagination.nextCursor) {
+          return first;
+        }
+        const files = [...first.files];
+        const idmlReports: Record<string, IdmlInspectionReportSummary> = { ...first.idmlReports };
+        const articles = [...first.articles];
+        const issuePlans = [...first.issuePlans];
+        const issueCompositions = [...first.issueCompositions];
+        const archetypes = [...first.designProfile.archetypes];
+        let cursor: string | null = first.pagination.nextCursor;
+        let lastPagination = first.pagination;
+
+        while (cursor) {
+          const page = await this.getProjectSummaryPage(projectId, { cursor, signal });
+          files.push(...page.files);
+          Object.assign(idmlReports, page.idmlReports);
+          articles.push(...page.articles);
+          issuePlans.push(...page.issuePlans);
+          issueCompositions.push(...page.issueCompositions);
+          archetypes.push(...page.designProfile.archetypes);
+          lastPagination = page.pagination ?? lastPagination;
+          cursor = page.pagination?.hasMore ? page.pagination.nextCursor : null;
+        }
+
+        return {
+          ...first,
+          files,
+          idmlReports,
+          articles,
+          issuePlans,
+          issueCompositions,
+          designProfile: {
+            ...first.designProfile,
+            archetypes,
+          },
+          pagination: {
+            ...lastPagination,
+            hasMore: false,
+            nextCursor: null,
+          },
+        };
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 409 && err.code === 'STALE_PAGINATION_CURSOR' && attempt === 0) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error('Çalışma alanı özeti tutarlı bir sürümde yüklenemedi.');
+  },
+
+  getProjectArticlePage(
+    projectId: string,
+    articleId: string,
+    options?: PaginationQueryOptions
+  ): Promise<PaginatedArticleDetail> {
+    const query = buildPaginationQueryString(options);
+    return fetch(
+      `/api/projects/${encodeURIComponent(projectId)}/articles/${encodeURIComponent(articleId)}${query}`,
+      { signal: options?.signal }
+    ).then((r) => handleJson<PaginatedArticleDetail>(r));
+  },
+
+  async getProjectArticle(
     projectId: string,
     articleId: string,
     signal?: AbortSignal
   ): Promise<StructuredArticle> {
-    return fetch(
-      `/api/projects/${encodeURIComponent(projectId)}/articles/${encodeURIComponent(articleId)}`,
-      { signal }
-    ).then((r) => handleJson<StructuredArticle>(r));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const first = await this.getProjectArticlePage(projectId, articleId, { signal });
+        if (!first.pagination?.hasMore || !first.pagination.nextCursor) {
+          const { pagination: _pagination, ...article } = first;
+          return article;
+        }
+        const segments = [...first.segments];
+        let cursor: string | null = first.pagination.nextCursor;
+        while (cursor) {
+          const page = await this.getProjectArticlePage(projectId, articleId, { cursor, signal });
+          segments.push(...page.segments);
+          cursor = page.pagination?.hasMore ? page.pagination.nextCursor : null;
+        }
+        const { pagination: _pagination, ...article } = first;
+        return {
+          ...article,
+          segments,
+        };
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 409 && err.code === 'STALE_PAGINATION_CURSOR' && attempt === 0) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error('Makale içeriği tutarlı bir sürümde yüklenemedi.');
   },
 
-  getProjectIdmlReport(
+  getProjectIdmlReportPage(
+    projectId: string,
+    fileId: string,
+    options?: PaginationQueryOptions
+  ): Promise<PaginatedIdmlInspectionReport> {
+    const query = buildPaginationQueryString(options);
+    return fetch(
+      `/api/projects/${encodeURIComponent(projectId)}/idml-reports/${encodeURIComponent(fileId)}${query}`,
+      { signal: options?.signal }
+    ).then((r) => handleJson<PaginatedIdmlInspectionReport>(r));
+  },
+
+  async getProjectIdmlReport(
     projectId: string,
     fileId: string,
     signal?: AbortSignal
   ): Promise<IdmlInspectionReport> {
-    return fetch(
-      `/api/projects/${encodeURIComponent(projectId)}/idml-reports/${encodeURIComponent(fileId)}`,
-      { signal }
-    ).then((r) => handleJson<IdmlInspectionReport>(r));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const first = await this.getProjectIdmlReportPage(projectId, fileId, { signal });
+        if (!first.pagination?.hasMore || !first.pagination.nextCursor) {
+          const { pagination: _pagination, ...report } = first;
+          return report;
+        }
+        const spreads = [...first.spreads];
+        const stories = [...first.stories];
+        const textFrames = [...first.textFrames];
+        const imageFrames = [...first.imageFrames];
+        const zipManifest = [...first.zipManifest];
+        let cursor: string | null = first.pagination.nextCursor;
+        while (cursor) {
+          const page = await this.getProjectIdmlReportPage(projectId, fileId, { cursor, signal });
+          spreads.push(...page.spreads);
+          stories.push(...page.stories);
+          textFrames.push(...page.textFrames);
+          imageFrames.push(...page.imageFrames);
+          zipManifest.push(...page.zipManifest);
+          cursor = page.pagination?.hasMore ? page.pagination.nextCursor : null;
+        }
+        const { pagination: _pagination, ...report } = first;
+        return {
+          ...report,
+          spreads,
+          stories,
+          textFrames,
+          imageFrames,
+          zipManifest,
+        };
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 409 && err.code === 'STALE_PAGINATION_CURSOR' && attempt === 0) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error('IDML inceleme raporu tutarlı bir sürümde yüklenemedi.');
   },
 
   analyzeStoryFlow(projectId: string, payload: StoryFlowRequestIdentity, signal?: AbortSignal): Promise<StoryFlowAnalysisResponse> {
