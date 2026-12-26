@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -42,6 +42,31 @@ test('CLI token reader accepts only a private active token file and does not dis
     assert.equal(error.message.includes(unsafeToken), false);
     return true;
   });
+  await rm(tokenPath);
+  const realTokenPath = path.join(dataRoot, 'real-local-api-token');
+  await writeFile(realTokenPath, `${LOCAL_API_TOKEN}\n`, { mode: 0o600, flag: 'wx' });
+  await symlink(realTokenPath, tokenPath);
+  await assert.rejects(readLocalApiToken(dataRoot), /unavailable or unsafe/);
+});
+
+test('pilot preparation fails closed before any request when the documented token file is absent or unsafe', async (t) => {
+  const { root, pilotRoot, dataRoot } = await workspace();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await rm(path.join(dataRoot, 'local-api-token'));
+  let calls = 0;
+  const fetchImpl: typeof fetch = async () => { calls += 1; return new Response(); };
+  await assert.rejects(
+    () => prepareSyntheticPilot({
+      baseUrl: BASE_URL,
+      pairingSecret: SECRET,
+      outputDir: path.join(pilotRoot, 'missing-token'),
+      workspaceRoot: root,
+      dataRoot,
+      fetchImpl,
+    }),
+    /active local API token is unavailable or unsafe/,
+  );
+  assert.equal(calls, 0, 'missing token must fail before the first API request');
 });
 
 async function mkdirPrivate(directory: string) {

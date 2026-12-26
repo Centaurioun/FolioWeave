@@ -269,7 +269,7 @@ test('per-boot capability token is required on GET and POST API routes including
 
 test('API capability guard matches Express case-insensitive routes before dispatch', async (t) => {
   const f = await startFixture(t);
-  const routeCases = ['/api/projects', '/API/projects', '/Api/Projects', '/aPi/projects'];
+  const routeCases = ['/api/projects', '/API/projects', '/Api/Projects', '/aPi/projects', '/API/PROJECTS/', '/API/projects?view=synthetic'];
   const apiRoot = await sendRawHttp(f.port, {
     method: 'GET', path: '/API', headers: { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin' },
   });
