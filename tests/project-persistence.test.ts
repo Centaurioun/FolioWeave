@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, writeFile, readdir, mkdir, symlink, link, unlink, chmod, lstat } from 'node:fs/promises';
+import { chmod, lstat, link, mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -32,6 +32,99 @@ test('projects, original source bytes, parsed data, and plans survive repository
   assert.deepEqual(reopened.getFileBuffer(idmlResult.file.fileId), idml);
   assert.deepEqual(reopened.getFileBuffer(docxResult.file.fileId), docx);
   assert.equal(reopened.getFile(idmlResult.file.fileId)?.sha256, crypto.createHash('sha256').update(idml).digest('hex'));
+});
+
+test('read-only repository initialization never bootstraps, repairs, or changes an existing workspace', async (t) => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'folioweave-readonly-project-store-'));
+  t.after(async () => rm(base, { recursive: true, force: true }));
+
+  const missingRoot = path.join(base, 'missing-root');
+  const missing = new ProjectRepository(missingRoot, undefined, { accessMode: 'read-only' });
+  await assert.rejects(() => missing.ensureInitialized(), (error: unknown) =>
+    error instanceof Error && 'code' in error && error.code === 'WORKSPACE_NOT_INITIALIZED');
+  assert.equal((await readdir(base)).includes('missing-root'), false);
+
+  const orphanRoot = path.join(base, 'orphan-root');
+  const orphanBlobs = path.join(orphanRoot, 'source-bytes');
+  await mkdir(orphanBlobs, { recursive: true, mode: 0o700 });
+  const orphanPath = path.join(orphanBlobs, 'file-deadbeef.blob');
+  await writeFile(orphanPath, Buffer.from('orphan synthetic bytes'), { mode: 0o600 });
+  const orphanBefore = await readFile(orphanPath);
+  const orphanInventoryBefore = (await readdir(orphanBlobs)).sort();
+  const noManifest = new ProjectRepository(orphanRoot, undefined, { accessMode: 'read-only' });
+  await assert.rejects(() => noManifest.ensureInitialized(), (error: unknown) =>
+    error instanceof Error && 'code' in error && error.code === 'WORKSPACE_NOT_INITIALIZED');
+  assert.deepEqual((await readdir(orphanBlobs)).sort(), orphanInventoryBefore);
+  assert.deepEqual(await readFile(orphanPath), orphanBefore);
+  await assert.rejects(lstat(path.join(orphanRoot, 'workspace-v1.json')), { code: 'ENOENT' });
+
+  const incompleteRoot = path.join(base, 'incomplete-root');
+  await mkdir(incompleteRoot, { mode: 0o700 });
+  const incomplete = new ProjectRepository(incompleteRoot, undefined, { accessMode: 'read-only' });
+  await assert.rejects(() => incomplete.ensureInitialized(), (error: unknown) =>
+    error instanceof Error && 'code' in error && error.code === 'WORKSPACE_NOT_INITIALIZED');
+  assert.deepEqual(await readdir(incompleteRoot), []);
+
+  const staleRoot = path.join(base, 'stale-root');
+  const staleBlobs = path.join(staleRoot, 'source-bytes');
+  await mkdir(staleBlobs, { recursive: true, mode: 0o700 });
+  const staleManifest = path.join(staleRoot, 'workspace-v1.json');
+  const staleBytes = Buffer.from('{"schemaVersion":99,"projects":[]}');
+  await writeFile(staleManifest, staleBytes, { mode: 0o600 });
+  const stale = new ProjectRepository(staleRoot, undefined, { accessMode: 'read-only' });
+  await assert.rejects(() => stale.ensureInitialized(), /Invalid project workspace manifest/);
+  assert.deepEqual(await readFile(staleManifest), staleBytes);
+  assert.deepEqual(await readdir(staleRoot), ['source-bytes', 'workspace-v1.json']);
+
+  const missingBlobRoot = path.join(base, 'missing-blob-root');
+  const missingBlobWriter = new ProjectRepository(missingBlobRoot);
+  await missingBlobWriter.ensureInitialized();
+  const missingBlobProject = missingBlobWriter.createProject({ name: 'Partial store', publicationTitle: 'Synthetic Journal' });
+  const missingBlobDocx = await buildSyntheticDocxBuffer('simple-article');
+  const missingBlobFile = await missingBlobWriter.ingestBuffer(missingBlobProject.projectId, 'missing.docx', missingBlobDocx, false);
+  const missingBlobPath = path.join(missingBlobRoot, 'source-bytes', `${missingBlobFile.file.fileId}.blob`);
+  const missingBlobManifest = path.join(missingBlobRoot, 'workspace-v1.json');
+  const missingBlobManifestBefore = await readFile(missingBlobManifest);
+  await rm(missingBlobPath);
+  const missingBlobReader = new ProjectRepository(missingBlobRoot, undefined, { accessMode: 'read-only' });
+  await assert.rejects(() => missingBlobReader.ensureInitialized(), { code: 'ENOENT' });
+  await assert.rejects(lstat(missingBlobPath), { code: 'ENOENT' });
+  assert.deepEqual(await readFile(missingBlobManifest), missingBlobManifestBefore);
+
+  const validRoot = path.join(base, 'valid-root');
+  const appRepository = new ProjectRepository(validRoot);
+  await appRepository.ensureInitialized();
+  const project = appRepository.createProject({ name: 'Read-only test', publicationTitle: 'Synthetic Journal' });
+  const docx = await buildSyntheticDocxBuffer('simple-article');
+  const file = await appRepository.ingestBuffer(project.projectId, 'source.docx', docx, false);
+  const manifestPath = path.join(validRoot, 'workspace-v1.json');
+  const blobsDir = path.join(validRoot, 'source-bytes');
+  const manifestBefore = await readFile(manifestPath);
+  const inventoryBefore = (await readdir(blobsDir)).sort();
+  const sourceBefore = await readFile(path.join(blobsDir, `${file.file.fileId}.blob`));
+
+  const firstReader = new ProjectRepository(validRoot, undefined, { accessMode: 'read-only' });
+  const secondReader = new ProjectRepository(validRoot, undefined, { accessMode: 'read-only' });
+  await Promise.all([firstReader.ensureInitialized(), secondReader.ensureInitialized()]);
+  assert.equal(firstReader.listProjects().some((record) => record.projectId === project.projectId), true);
+  assert.equal(secondReader.getWorkspaceSnapshot(project.projectId)?.files.length, 1);
+  assert.equal(firstReader.isReadOnly, true);
+  assert.throws(() => firstReader.createProject({ name: 'blocked', publicationTitle: 'blocked' }), /REPOSITORY_READ_ONLY/);
+  await assert.rejects(() => firstReader.ingestBuffer(project.projectId, 'blocked.docx', docx, false), /REPOSITORY_READ_ONLY/);
+  assert.throws(() => firstReader.saveIssuePlan({
+    ...firstReader.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!,
+    version: firstReader.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!.version + 1,
+  }), /REPOSITORY_READ_ONLY/);
+
+  assert.deepEqual(await readFile(manifestPath), manifestBefore);
+  assert.deepEqual((await readdir(blobsDir)).sort(), inventoryBefore);
+  assert.deepEqual(await readFile(path.join(blobsDir, `${file.file.fileId}.blob`)), sourceBefore);
+
+  await chmod(validRoot, 0o755);
+  t.after(async () => chmod(validRoot, 0o700).catch(() => undefined));
+  const looseReader = new ProjectRepository(validRoot, undefined, { accessMode: 'read-only' });
+  await assert.rejects(() => looseReader.ensureInitialized(), /read-only initialization will not repair permissions/i);
+  assert.equal((await lstat(validRoot)).mode & 0o777, 0o755);
 });
 
 test('persisted section constraints and article section identities survive manifest reload', async (t) => {

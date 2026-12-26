@@ -224,9 +224,8 @@ test('startStdioMcpServer never binds transport on preflight failure and serves 
   assert.equal(transportCreated, false);
 
   const validDir = makeTempDir(t, 'folioweave-mcp-valid-');
-  const appRepo = new ProjectRepository(path.join(validDir, 'projects-v1'));
-  await appRepo.ensureInitialized();
-
+  const appRepository = new ProjectRepository(path.join(validDir, 'projects-v1'));
+  await appRepository.ensureInitialized();
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const started = await startStdioMcpServer({
     env: { FOLIOWEAVE_DATA_DIR: validDir },
@@ -287,6 +286,7 @@ test('stdio subprocess fails closed with structured stderr and zero stdout befor
 
   const corruptRoot = path.join(base, 'corrupt-workspace');
   mkdirSync(path.join(corruptRoot, 'projects-v1'), { recursive: true, mode: 0o700 });
+  mkdirSync(path.join(corruptRoot, 'projects-v1', 'source-bytes'), { mode: 0o700 });
   writeFileSync(path.join(corruptRoot, 'projects-v1', 'workspace-v1.json'), '{not-valid-json', { mode: 0o600 });
 
   const cases: Array<{ name: string; dataDir: string | undefined; expectedCode: string }> = [
@@ -330,7 +330,12 @@ test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWE
   await repo.ingestBuffer(project.projectId, 'synthetic-article.docx', docxBuffer, false);
 
   const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
+  const blobsDir = path.join(projectsRoot, 'source-bytes');
   const manifestBeforeHash = crypto.createHash('sha256').update(readFileSync(manifestPath)).digest('hex');
+  const blobsBefore = readdirSync(blobsDir).sort().map((name) => ({
+    name,
+    sha256: crypto.createHash('sha256').update(readFileSync(path.join(blobsDir, name))).digest('hex'),
+  }));
 
   const childEnv: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
@@ -389,6 +394,40 @@ test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWE
 
   const manifestAfterHash = crypto.createHash('sha256').update(readFileSync(manifestPath)).digest('hex');
   assert.equal(manifestAfterHash, manifestBeforeHash);
+  const blobsAfter = readdirSync(blobsDir).sort().map((name) => ({
+    name,
+    sha256: crypto.createHash('sha256').update(readFileSync(path.join(blobsDir, name))).digest('hex'),
+  }));
+  assert.deepEqual(blobsAfter, blobsBefore, 'all MCP read tools preserve the source blob inventory and bytes');
+});
+
+test('stdio MCP initialization fails closed on an uninitialized workspace without creating storage or binding transport', async (t) => {
+  const dataDir = makeTempDir(t, 'folioweave-mcp-uninitialized-');
+  const projectsRoot = path.join(dataDir, 'projects-v1');
+  let transportCreated = false;
+  await assert.rejects(() => startStdioMcpServer({
+    env: { FOLIOWEAVE_DATA_DIR: dataDir },
+    createTransport: () => {
+      transportCreated = true;
+      return InMemoryTransport.createLinkedPair()[1];
+    },
+  }), (error: unknown) => error instanceof McpPreflightError && error.code === 'WORKSPACE_NOT_INITIALIZED');
+  assert.equal(transportCreated, false);
+  assert.equal(existsSync(projectsRoot), false);
+
+  const orphanRoot = path.join(dataDir, 'orphan-projects-v1');
+  const blobsDir = path.join(orphanRoot, 'source-bytes');
+  mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
+  const orphan = path.join(blobsDir, 'file-deadbeef.blob');
+  writeFileSync(orphan, Buffer.from('orphan synthetic bytes'), { mode: 0o600 });
+  const before = readFileSync(orphan);
+  const entriesBefore = readdirSync(blobsDir).sort();
+  const readOnly = new ProjectRepository(orphanRoot, undefined, { accessMode: 'read-only' });
+  await assert.rejects(() => readOnly.ensureInitialized(), (error: unknown) =>
+    error instanceof Error && 'code' in error && error.code === 'WORKSPACE_NOT_INITIALIZED');
+  assert.deepEqual(readdirSync(blobsDir).sort(), entriesBefore);
+  assert.deepEqual(readFileSync(orphan), before);
+  assert.equal(existsSync(path.join(orphanRoot, 'workspace-v1.json')), false);
 });
 
 function snapshotSourceBytesInventory(blobsDir: string): {
