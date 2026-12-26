@@ -4,8 +4,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { gzipSync } from 'node:zlib';
 import { types as nodeTypes } from 'node:util';
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { mkdir, lstat, readFile } from 'node:fs/promises';
+import { lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { mkdir, lstat, readFile, writeFile } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
 import { z } from 'zod';
@@ -29,6 +29,8 @@ import {
   IssueCompositionRequestSchema,
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
+  SAFE_ISSUE_PLAN_ID_PATTERN,
+  SafeIssuePlanIdSchema,
   SCHEMA_VERSION,
   type StructuredArticle,
   validateStoryTarget,
@@ -83,7 +85,18 @@ import { runSyntheticReadinessWorker } from './packages/native-bridge/src/synthe
 import { NativeHostChannelService, MAX_CHANNEL_REPORT_BYTES } from './src/server/native-channel-service.ts';
 import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
 import { UxpRuntimeVersionSchema } from './packages/native-bridge/src/host-discovery-protocol.ts';
+import { captureRawBodyText, strictJsonPreflightMiddleware } from './src/server/strict-json-preflight.ts';
 import { isSafeLocalLoopbackRequest, parseCanonicalLoopbackOrigin } from './src/server/request-origin.ts';
+import {
+  buildLocalApiTokenCookieHeader,
+  countRawHeaderOccurrences,
+  generateLocalApiToken,
+  injectLocalApiTokenIntoHtml,
+  isValidLocalApiToken,
+  isWellFormedLocalApiToken,
+  LOCAL_API_TOKEN_COOKIE,
+  LOCAL_API_TOKEN_HEADER_LOWER,
+} from './src/server/local-api-token.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
 import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
@@ -112,9 +125,19 @@ const upload = multer({
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
 const indesignAdapter = new AdobeInDesignUxpRendererAdapter();
 
+const DOWNLOAD_CSP_HEADER = "default-src 'none'; sandbox";
+
+function sanitizeExportPlanIdToken(planId: string): string {
+  const sanitized = planId.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '_').slice(0, 80);
+  return sanitized || 'plan';
+}
+
 const IssuePlanCreateRequestSchema = z.object({
   projectId: z.string().min(1),
-  planId: z.string().optional(),
+  planId: z.preprocess(
+    (value) => (typeof value === 'string' ? value.trim() : value),
+    z.union([z.literal(''), SafeIssuePlanIdSchema]).optional(),
+  ),
   publicationId: z.string().optional(),
   issueTitle: z.string().optional(),
   issueNumber: z.string().optional(),
@@ -166,7 +189,11 @@ export interface AppServerOptions {
   projectRepository?: ProjectRepository;
   now?: () => number;
   nativeDiscoveryEnabled?: boolean;
-  /** Canonical loopback origin (`http://127.0.0.1:<port>`) matching the active listening port; defaults to `http://127.0.0.1:3000` for discovery/status checks when omitted. */
+  /** Bound loopback port for host and discovery origin validation (defaults to 3000 in startServer). */
+  port?: number;
+  /** Optional explicit per-boot capability token (defaults to a random 256-bit token). */
+  localApiToken?: string;
+  /** Canonical loopback origin (`http://127.0.0.1:<port>`) matching the active listening port; defaults to `http://127.0.0.1:<port|3000>` when omitted. */
   nativeDiscoveryEndpointOrigin?: string;
   /** Test seam; never configured by production callers. */
   aiSuggestionProvider?: typeof suggestArticleArchetypeWithGemini;
@@ -408,6 +435,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
     now: options.now ? () => new Date(options.now!()) : undefined,
   });
 
+  if (options.port !== undefined && (!Number.isInteger(options.port) || options.port < 1 || options.port > 65_535)) {
+    throw new Error('Server port must be an integer between 1 and 65535');
+  }
+  const localApiToken = options.localApiToken ?? generateLocalApiToken();
+  if (!isWellFormedLocalApiToken(localApiToken)) {
+    throw new Error('localApiToken must be a high-entropy URL-safe capability token');
+  }
   const discoveryDisabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false } as const;
   const parsedConfiguredLoopbackOrigin = options.nativeDiscoveryEndpointOrigin !== undefined
     ? parseCanonicalLoopbackOrigin(options.nativeDiscoveryEndpointOrigin)
@@ -415,24 +449,50 @@ export async function createAppServer(options: AppServerOptions = {}) {
   if (options.nativeDiscoveryEndpointOrigin !== undefined && !parsedConfiguredLoopbackOrigin) {
     throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
   }
-  const configuredLoopbackOrigin = parsedConfiguredLoopbackOrigin?.origin;
+  const explicitPortOrigin = options.port !== undefined ? `http://${LOCAL_SERVER_HOST}:${options.port}` : undefined;
+  const configuredLoopbackOrigin = parsedConfiguredLoopbackOrigin?.origin ?? explicitPortOrigin;
   const discoveryEndpointOrigin = configuredLoopbackOrigin ?? 'http://127.0.0.1:3000';
-  const isStandardLoopbackApiRequest = (req: express.Request): boolean =>
-    isSafeLocalLoopbackRequest(req, {
+  const resolveExpectedOrigin = (req: express.Request): string | undefined => {
+    if (configuredLoopbackOrigin) return configuredLoopbackOrigin;
+    if (req.path.startsWith('/api/native-discovery/') || req.path === '/api/local-identity/status') {
+      return discoveryEndpointOrigin;
+    }
+    const socketPort = req.socket?.localPort;
+    return typeof socketPort === 'number' && Number.isInteger(socketPort) && socketPort >= 1 && socketPort <= 65_535
+      ? `http://${LOCAL_SERVER_HOST}:${socketPort}`
+      : undefined;
+  };
+  const isBearerNativeCallbackRoute = (req: express.Request): boolean =>
+    (req.path === '/api/native-channel/report' && req.method === 'POST') ||
+    (req.path === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'));
+  const isBrowserNavigableDownloadRoute = (req: express.Request): boolean =>
+    req.method === 'GET' && (
+      /^\/api\/files\/[^/]+\/download$/.test(req.path) ||
+      /^\/api\/artifacts\/[^/]+\/download$/.test(req.path) ||
+      /^\/api\/issue-plans\/[^/]+\/export$/.test(req.path)
+    );
+  const isStandardLoopbackApiRequest = (req: express.Request): boolean => {
+    const expectedOrigin = resolveExpectedOrigin(req);
+    return isSafeLocalLoopbackRequest(req, {
       policy: 'standard-api',
       requireHost: true,
-      ...(configuredLoopbackOrigin ? { expectedOrigin: configuredLoopbackOrigin } : {}),
+      ...(expectedOrigin ? { expectedOrigin } : {}),
     });
-  const isSameOriginLoopbackBrowserRequest = (req: express.Request): boolean =>
-    isSafeLocalLoopbackRequest(req, {
+  };
+  const isSameOriginLoopbackBrowserRequest = (req: express.Request): boolean => {
+    const expectedOrigin = resolveExpectedOrigin(req);
+    return isSafeLocalLoopbackRequest(req, {
       policy: 'same-origin-browser',
-      ...(configuredLoopbackOrigin ? { expectedOrigin: configuredLoopbackOrigin } : {}),
+      ...(expectedOrigin ? { expectedOrigin } : {}),
     });
-  const isSupportedDownloadRequest = (req: express.Request): boolean =>
-    isSafeLocalLoopbackRequest(req, {
+  };
+  const isSupportedDownloadRequest = (req: express.Request): boolean => {
+    const expectedOrigin = resolveExpectedOrigin(req);
+    return isSafeLocalLoopbackRequest(req, {
       policy: 'source-download',
-      ...(configuredLoopbackOrigin ? { expectedOrigin: configuredLoopbackOrigin } : {}),
+      ...(expectedOrigin ? { expectedOrigin } : {}),
     });
+  };
   const isDiscoveryRequest = (req: express.Request): boolean =>
     isSafeLocalLoopbackRequest(req, {
       policy: 'discovery-mutation',
@@ -445,12 +505,27 @@ export async function createAppServer(options: AppServerOptions = {}) {
     });
 
   const app = express();
+  app.locals.localApiToken = localApiToken;
+  app.locals.resolveExpectedOrigin = resolveExpectedOrigin;
   app.use((req, res, next) => {
-    if (req.path === '/api' || req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
-    if ((req.path === '/api' || req.path.startsWith('/api/')) && !isStandardLoopbackApiRequest(req)) {
+    if (req.path !== '/api' && !req.path.startsWith('/api/')) return next();
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
     }
-    next();
+    if (!isBearerNativeCallbackRoute(req)) {
+      if (countRawHeaderOccurrences(req.rawHeaders, LOCAL_API_TOKEN_HEADER_LOWER) > 1) {
+        return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+      }
+      const headerToken = req.headers[LOCAL_API_TOKEN_HEADER_LOWER];
+      const validHeaderToken = isValidLocalApiToken(headerToken, localApiToken);
+      const validDownloadCookieToken = !validHeaderToken && isBrowserNavigableDownloadRoute(req) &&
+        isValidLocalApiToken(getCookie(req, LOCAL_API_TOKEN_COOKIE), localApiToken);
+      if (!validHeaderToken && !validDownloadCookieToken) {
+        return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+      }
+    }
+    return next();
   });
   app.post('/api/native-channel/report', express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }), async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -527,16 +602,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
   app.use(express.json({
     limit: '5mb',
-    verify: (req, _res, buf, encoding) => {
-      const normalizedEncoding = (encoding || 'utf-8').toLowerCase();
-      if (normalizedEncoding !== 'utf-8' && normalizedEncoding !== 'utf8') {
-        throw new Error('INVALID_UTF8_ENCODING');
-      }
-      (req as express.Request & { rawBodyText?: string }).rawBodyText = new TextDecoder('utf-8', {
-        fatal: true,
-        ignoreBOM: true,
-      }).decode(buf);
-    },
+    verify: captureRawBodyText,
   }));
   app.get('/api/ai/disclosure', (_req, res) => res.json({ provider: 'Google Gemini API', purpose: AI_CONSENT_PURPOSE, scope: AI_CONSENT_SCOPE, retention: AI_CONSENT_RETENTION, disclosureVersion: 'gemini-minimized-v1' }));
   app.post('/api/native-discovery/activation', async (req, res) => {
@@ -1053,7 +1119,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const safeFilename = sanitizeFilename(file.sanitizedName);
     res.setHeader('Content-Type', trustedAttachmentMetadata ? file.mimeType : 'application/octet-stream');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Content-Security-Policy', DOWNLOAD_CSP_HEADER);
     res.setHeader('X-Source-SHA256', file.sha256);
     res.setHeader(
       'Content-Disposition',
@@ -1079,6 +1145,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const extension = isIdml ? 'idml' : isZip ? 'zip' : isJson ? 'json' : 'bin';
       res.setHeader('Content-Type', isIdml ? 'application/vnd.adobe.indesign-idml-package' : isZip ? 'application/zip' : isJson ? 'application/json; charset=utf-8' : 'application/octet-stream');
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', DOWNLOAD_CSP_HEADER);
       res.setHeader('X-Artifact-SHA256', metadata.sha256);
       res.setHeader('X-Validation-Status', metadata.validationStatus);
       const fileName = metadata.kind === 'report' ? `folio-${metadata.artifactId}-qc.${extension}` : `folio-${metadata.artifactId}.${extension}`;
@@ -1154,6 +1221,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const projectId = payload.projectId;
       const context = repository.getValidationContextForProject(projectId);
       const requestedPlanId = typeof payload?.planId === 'string' ? payload.planId.trim() : '';
+      if (requestedPlanId && !SAFE_ISSUE_PLAN_ID_PATTERN.test(requestedPlanId)) {
+        return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_ID' });
+      }
       const planId = requestedPlanId || `plan-${crypto.randomUUID().slice(0, 8)}`;
       if (repository.getIssuePlan(planId)) return res.status(409).json({ error: 'ISSUE_PLAN_ID_ALREADY_EXISTS' });
 
@@ -1253,9 +1323,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
     };
     const jsonBytes = Buffer.from(JSON.stringify(exportPayload, null, 2), 'utf8');
     const exportHash = crypto.createHash('sha256').update(jsonBytes).digest('hex').slice(0, 10);
-    const filename = `issue-plan-${plan.planId}-v${plan.version}-${exportHash}.json`;
+    const safePlanId = sanitizeExportPlanIdToken(plan.planId);
+    const filename = `issue-plan-${safePlanId}-v${plan.version}-${exportHash}.json`;
 
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', DOWNLOAD_CSP_HEADER);
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     return res.send(jsonBytes);
   });
@@ -1804,7 +1877,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     ...(options.now ? { now: options.now } : {}),
   });
 
-  app.post('/api/operations/approvals', async (req, res) => {
+  app.post('/api/operations/approvals', strictJsonPreflightMiddleware, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED', nativeMutationEnabled: false });
@@ -2490,6 +2563,72 @@ export async function createAppServer(options: AppServerOptions = {}) {
   return app;
 }
 
+export async function attachSpaFrontend(
+  app: express.Express,
+  options: {
+    mode: 'vite' | 'static';
+    distPath?: string;
+    indexHtmlPath?: string;
+    hmr?: boolean;
+    createViteServer?: typeof import('vite').createServer;
+  },
+): Promise<{ close: () => Promise<void> }> {
+  const localApiToken = app.locals.localApiToken as string | undefined;
+  if (!isWellFormedLocalApiToken(localApiToken)) {
+    throw new Error('App server is missing a valid per-boot local API capability token');
+  }
+  const resolveExpectedOrigin = app.locals.resolveExpectedOrigin as ((req: express.Request) => string | undefined) | undefined;
+  const sendInjectedHtml = (req: express.Request, res: express.Response, html: string) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const expectedOrigin = resolveExpectedOrigin?.(req);
+    if (!isSafeLocalLoopbackRequest(req, {
+      policy: 'standard-api',
+      requireHost: true,
+      ...(expectedOrigin ? { expectedOrigin } : {}),
+    })) {
+      return res.status(403).type('text/plain').send('SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
+    }
+    res.setHeader('Set-Cookie', buildLocalApiTokenCookieHeader(localApiToken));
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(200).send(injectLocalApiTokenIntoHtml(html, localApiToken));
+  };
+
+  if (options.mode === 'vite') {
+    const createViteServer = options.createViteServer ?? (await import('vite')).createServer;
+    const vite = await createViteServer({
+      server: { middlewareMode: true, ...(options.hmr === false ? { hmr: false } : {}) },
+      appType: 'custom',
+    });
+    app.use(vite.middlewares);
+    const indexPath = path.resolve(options.indexHtmlPath ?? path.join(process.cwd(), 'index.html'));
+    app.get('*', async (req, res, next) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+      try {
+        const rawHtml = await readFile(indexPath, 'utf8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        return sendInjectedHtml(req, res, transformed);
+      } catch (error) {
+        return next(error);
+      }
+    });
+    return { close: () => vite.close() };
+  }
+
+  const distPath = path.resolve(options.distPath ?? path.join(process.cwd(), 'dist'));
+  const indexPath = path.join(distPath, 'index.html');
+  app.use(express.static(distPath, { index: false }));
+  app.get('*', async (req, res, next) => {
+    if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+    try {
+      const rawHtml = await readFile(indexPath, 'utf8');
+      return sendInjectedHtml(req, res, rawHtml);
+    } catch (error) {
+      return next(error);
+    }
+  });
+  return { close: async () => {} };
+}
+
 async function startServer() {
   const dataRoot = getDefaultDataRoot();
   const approvalKey = await loadNativeApprovalKey({ dataRoot });
@@ -2497,55 +2636,70 @@ async function startServer() {
     process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   }
   const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
+  const tokenFilePath = path.join(dataRoot, 'local-api-token');
+  const cleanupTokenFile = () => {
+    try { unlinkSync(tokenFilePath); } catch { /* ignore if already removed */ }
+  };
   let readIpcHost: HostReadIpcHandle | undefined;
   try {
-    const parsedPort = Number(process.env.PORT);
-    const port = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65_535 ? parsedPort : 3000;
+    const port = process.env.PORT ? Number(process.env.PORT) : 3000;
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+      throw new Error(`Invalid PORT value: ${process.env.PORT}`);
+    }
     const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
     const jobStore = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
     const app = await createAppServer({
       dataRoot,
-      nativeDiscoveryEndpointOrigin: `http://${LOCAL_SERVER_HOST}:${port}`,
+      port,
       projectRepository: repository,
       jobStore,
       ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
     });
+    const localApiToken = app.locals.localApiToken as string;
+    await writeFile(tokenFilePath, `${localApiToken}\n`, { mode: 0o600 });
     readIpcHost = await startHostReadIpcServer({ dataRoot, repository, jobStore });
 
+    let spa: { close: () => Promise<void> };
     if (process.env.NODE_ENV !== 'production') {
       const { createServer: createViteServer } = await import('vite');
-      const vite = await createViteServer({
-        server: { middlewareMode: true },
-        appType: 'spa',
+      spa = await attachSpaFrontend(app, {
+        mode: 'vite',
+        createViteServer,
       });
-      app.use(vite.middlewares);
     } else {
-      const distPath = path.resolve(process.cwd(), 'dist');
-      app.use(express.static(distPath));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distPath, 'index.html'));
+      spa = await attachSpaFrontend(app, {
+        mode: 'static',
+        distPath: path.resolve(process.cwd(), 'dist'),
       });
     }
 
     const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
+    const cleanupSync = () => {
+      cleanupTokenFile();
+      lease.releaseSync();
+    };
     let closeHostPromise: Promise<void> | undefined;
     const closeHostResources = () => {
       return closeHostPromise ??= (async () => {
         try {
           await readIpcHost?.close();
         } finally {
-          lease.releaseSync();
+          cleanupSync();
         }
       })();
     };
     const shutdown = (signal: NodeJS.Signals) => {
       listener.close(() => {
-        void closeHostResources().finally(() => {
-          process.removeListener(signal, handleSignal);
-          process.kill(process.pid, signal);
-        });
+        void spa.close()
+          .catch(() => {})
+          .finally(() => {
+            void closeHostResources().finally(() => {
+              process.removeListener(signal, handleSignal);
+              process.kill(process.pid, signal);
+            });
+          });
       });
     };
     const handleSignal = () => shutdown('SIGTERM');
@@ -2555,9 +2709,10 @@ async function startServer() {
     listener.once('close', () => {
       void closeHostResources().catch(() => {});
     });
-    process.once('exit', lease.releaseSync);
+    process.once('exit', cleanupSync);
   } catch (error) {
     await readIpcHost?.close().catch(() => {});
+    cleanupTokenFile();
     lease.releaseSync();
     throw error;
   }

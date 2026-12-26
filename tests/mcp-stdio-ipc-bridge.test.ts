@@ -129,11 +129,15 @@ test('BV2: mcp:stdio connects to a live server.ts host holding acquireLocalDataL
   });
 
   const sessionFile = path.join(dataRoot, MCP_IPC_DIR_NAME, MCP_IPC_SESSION_FILE_NAME);
+  const tokenFile = path.join(dataRoot, 'local-api-token');
   let ready = false;
   for (let i = 0; i < 120; i += 1) {
     if (hostProc.exitCode !== null || hostProc.signalCode !== null) break;
-    if (existsSync(sessionFile)) {
-      const health = await fetch(`http://127.0.0.1:${port}/api/health`).catch(() => null);
+    if (existsSync(sessionFile) && existsSync(tokenFile)) {
+      const token = readFileSync(tokenFile, 'utf8').trim();
+      const health = await fetch(`http://127.0.0.1:${port}/api/health`, {
+        headers: { 'X-FolioWeave-Local-Token': token },
+      }).catch(() => null);
       if (health?.ok) { ready = true; break; }
     }
     await new Promise((resolve) => setTimeout(resolve, 50));

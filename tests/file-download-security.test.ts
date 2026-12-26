@@ -11,6 +11,7 @@ import {
   buildSyntheticDocxBuffer,
 } from '../packages/fixtures/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { LOCAL_API_TOKEN_COOKIE, LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import { createAppServer } from '../server.ts';
 
 async function listen(app: Express) {
@@ -40,12 +41,26 @@ test('source downloads block rejected files and apply safe browser headers and i
     await buildSyntheticDocxBuffer('simple-article'),
     false,
   );
-  const masqueradingImage = await repository.ingestBuffer(
+  const masqueradingSvgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+  await assert.rejects(repository.ingestBuffer(
     project.projectId,
     'not-really-an-image.png',
-    Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'),
+    masqueradingSvgBytes,
+    false,
+  ));
+  // Simulate a legacy persisted image record whose bytes do not carry a valid PNG signature
+  // so download-time defense-in-depth remains exercised even after ingest-time signature validation.
+  const legacyPngSeed = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(Math.max(0, masqueradingSvgBytes.length - 8)),
+  ]);
+  const masqueradingImage = await repository.ingestBuffer(
+    project.projectId,
+    'legacy-masquerading-image.png',
+    legacyPngSeed,
     false,
   );
+  masqueradingSvgBytes.copy(repository.getFileBuffer(masqueradingImage.file.fileId)!);
   const png = await repository.ingestBuffer(
     project.projectId,
     'pixel.png',
@@ -81,7 +96,9 @@ test('source downloads block rejected files and apply safe browser headers and i
   const target = await listen(app);
   t.after(async () => new Promise<void>((resolve, reject) =>
     target.server.close((error) => error ? reject(error) : resolve())));
-  const sameOriginHeaders = { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin' };
+  const localApiToken = app.locals.localApiToken as string;
+  const tokenHeader = { [LOCAL_API_TOKEN_HEADER]: localApiToken };
+  const sameOriginHeaders = { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin', ...tokenHeader };
   const localFetch = (url: string, init: RequestInit = {}) => fetch(url, {
     ...init,
     headers: { ...sameOriginHeaders, ...(init.headers as Record<string, string> | undefined) },
@@ -105,7 +122,7 @@ test('source downloads block rejected files and apply safe browser headers and i
   for (const item of contextCases) {
     if (item.name === 'matching Origin with mismatched Host') {
       const response = await new Promise<number>((resolve, reject) => {
-        const request = httpRequest(downloadUrl, { headers: item.headers }, (incoming) => {
+        const request = httpRequest(downloadUrl, { headers: { ...tokenHeader, ...item.headers } }, (incoming) => {
           incoming.resume();
           incoming.once('end', () => resolve(incoming.statusCode ?? 0));
         });
@@ -114,7 +131,7 @@ test('source downloads block rejected files and apply safe browser headers and i
       });
       assert.equal(response, item.expected, item.name);
     } else {
-      const response = await fetch(downloadUrl, { headers: item.headers });
+      const response = await fetch(downloadUrl, { headers: { ...tokenHeader, ...item.headers } });
       assert.equal(response.status, item.expected, item.name);
     }
   }
@@ -146,7 +163,7 @@ test('source downloads block rejected files and apply safe browser headers and i
   assert.equal(inlineDocx.status, 200);
   assert.match(inlineDocx.headers.get('content-disposition') ?? '', /^attachment; filename="[a-zA-Z0-9._-]+"$/);
 
-  assert.equal(masqueradingImage.file.status, 'parsed', 'current ingest labels image files from extension without decoding');
+  assert.equal(masqueradingImage.file.status, 'parsed', 'legacy persisted image record simulates pre-validation data');
   const inlineMasqueradingImage = await localFetch(`${target.baseUrl}/api/files/${masqueradingImage.file.fileId}/download?inline=1`);
   assert.equal(inlineMasqueradingImage.status, 200);
   assert.match(inlineMasqueradingImage.headers.get('content-disposition') ?? '', /^attachment; filename="[a-zA-Z0-9._-]+"$/, 'unvalidated SVG bytes must not enter an inline image path');
@@ -202,6 +219,13 @@ test('source downloads block rejected files and apply safe browser headers and i
   const browser = await chromium.launch({ headless: true });
   t.after(async () => browser.close());
   const page = await browser.newPage();
+  await page.context().addCookies([{
+    name: LOCAL_API_TOKEN_COOKIE,
+    value: localApiToken,
+    url: `${target.baseUrl}/api`,
+    httpOnly: true,
+    sameSite: 'Strict',
+  }]);
   await page.goto(`${target.baseUrl}/api/health`);
   for (const fileId of [pdf.file.fileId, png.file.fileId, jpeg.file.fileId]) {
     const previewUrl = `${target.baseUrl}/api/files/${fileId}/download?inline=1`;
