@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { link, lstat, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { acquireLocalDataLease, createApplicationBackup, restoreApplicationBackup } from '../src/server/local-backup.ts';
+import { RestorePostPublishSyncError, acquireLocalDataLease, createApplicationBackup, restoreApplicationBackup } from '../src/server/local-backup.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
@@ -518,4 +518,125 @@ test('application restore aborts concurrent workers cleanly and leaves zero stag
   );
   assert.equal(endBytes, 0, 'all chunk buffers must be released before restore error returns');
   await assertRestoreFailureLeavesNoResidue(root, target);
+});
+
+test('application restore cleans up completely on injected rename failure and retries cleanly', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-rename-fault-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle, report, reportBytes } = await applicationBackupWithReport(root);
+  const target = path.join(root, 'restored');
+
+  let checkedPreRenameState = false;
+  await assert.rejects(
+    restoreApplicationBackup(bundle, target, {
+      fault: async (point) => {
+        if (point === 'before-publish-rename') {
+          await assert.rejects(lstat(target), { code: 'ENOENT' });
+          const stagedName = (await readdir(root)).find((name) => name.startsWith('.restored.restore-'));
+          assert.ok(stagedName, 'expected staged directory before rename');
+          assert.equal((await lstat(path.join(root, stagedName))).mode & 0o777, 0o700);
+          checkedPreRenameState = true;
+          throw new Error('Simulated application rename failure');
+        }
+      },
+    }),
+    /Simulated application rename failure/,
+  );
+  assert.equal(checkedPreRenameState, true);
+  await assertRestoreFailureLeavesNoResidue(root, target);
+
+  // Immediate retry succeeds without manual cleanup
+  await restoreApplicationBackup(bundle, target);
+  assert.equal((await lstat(target)).mode & 0o777, 0o700);
+  const restored = new LocalArtifactStore(path.join(target, 'artifacts-v1'));
+  await restored.load();
+  assert.deepEqual(await restored.read(report.artifactId), reportBytes);
+});
+
+test('application restore reports post-rename parent sync failure explicitly without deleting published target', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-sync-fault-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle, report, reportBytes } = await applicationBackupWithReport(root);
+  const target = path.join(root, 'restored');
+
+  let caught: unknown;
+  try {
+    await restoreApplicationBackup(bundle, target, {
+      fault: (point) => {
+        if (point === 'after-publish-rename-before-parent-sync') {
+          throw new Error('Simulated application parent sync EIO');
+        }
+      },
+    });
+    assert.fail('expected RestorePostPublishSyncError');
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught instanceof RestorePostPublishSyncError);
+  assert.equal(caught.published, true);
+  assert.equal(caught.target, path.join(await realpath(root), 'restored'));
+  assert.equal(caught.parent, await realpath(root));
+  assert.match(caught.message, /Simulated application parent sync EIO/);
+
+  // Published target remains intact, no staging directory or stale lease lock remains
+  assert.equal((await lstat(target)).mode & 0o777, 0o700);
+  const entries = await readdir(root);
+  assert.equal(entries.some((entry) => entry.startsWith('.restored.restore-')), false);
+  await assert.rejects(lstat(path.join(root, '.restored.folioweave-active.lock')), { code: 'ENOENT' });
+  const restored = new LocalArtifactStore(path.join(target, 'artifacts-v1'));
+  await restored.load();
+  assert.deepEqual(await restored.read(report.artifactId), reportBytes);
+  await assert.rejects(restoreApplicationBackup(bundle, target), /exist/i);
+});
+
+test('application restore detects pre-lease target creation under the lease before staging', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-prelease-target-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle } = await applicationBackupWithReport(root);
+  const target = path.join(root, 'restored');
+  const sentinel = path.join(target, 'created-before-lease.txt');
+
+  await assert.rejects(
+    restoreApplicationBackup(bundle, target, {
+      fault: async (point) => {
+        if (point === 'before-acquire-lease') {
+          await mkdir(target, { mode: 0o755 });
+          await chmod(target, 0o755);
+          await writeFile(sentinel, 'preserve-existing', { mode: 0o600 });
+        }
+      },
+    }),
+    /already exist/i,
+  );
+  assert.equal((await lstat(target)).mode & 0o777, 0o755);
+  assert.equal(await readFile(sentinel, 'utf8'), 'preserve-existing');
+  const entries = await readdir(root);
+  assert.equal(entries.some((entry) => entry.startsWith('.restored.restore-')), false);
+  await assert.rejects(lstat(path.join(root, '.restored.folioweave-active.lock')), { code: 'ENOENT' });
+});
+
+test('application restore rejects parent path symlink swap before publishing', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-parent-swap-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle } = await applicationBackupWithReport(root);
+  const restoreParent = path.join(root, 'parent');
+  const movedParent = path.join(root, 'parent-moved');
+  await mkdir(restoreParent, { mode: 0o700 });
+  const target = path.join(restoreParent, 'restored');
+
+  await assert.rejects(
+    restoreApplicationBackup(bundle, target, {
+      fault: async (point) => {
+        if (point === 'after-acquire-lease-before-stage') {
+          await rename(restoreParent, movedParent);
+          await symlink(movedParent, restoreParent);
+        }
+      },
+    }),
+    /changed or already exists/i,
+  );
+  await assert.rejects(lstat(path.join(movedParent, 'restored')), { code: 'ENOENT' });
+  const movedEntries = await readdir(movedParent);
+  assert.equal(movedEntries.some((entry) => entry.startsWith('.restored.restore-')), false);
+  await assert.rejects(lstat(path.join(movedParent, '.restored.folioweave-active.lock')), { code: 'ENOENT' });
 });
