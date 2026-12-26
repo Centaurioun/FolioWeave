@@ -24,6 +24,7 @@ This index catalogs **active engineering contracts and operational specification
 | Document | Role | Scope |
 |---|---|---|
 | [docs/workflows/local-research-workspace.md](workflows/local-research-workspace.md) | Stage 0 local research workspace playbook | Git ignore rules, `.local/` topology, and stage boundaries for external research inputs. |
+| [docs/workflows/story-structural-qc-limitation.md](workflows/story-structural-qc-limitation.md) | Story structural QC operator limitation | Post-#153 Story child allowlist (`ParagraphStyleRange`, `Properties`, `StoryPreference`, `InCopyExportOption`), source-vs-output metadata skeleton QC (`QC_STORY_METADATA_CHANGED`), rejected non-allowlisted Story children (`QC_UNSUPPORTED_STORY_STRUCTURE`), and structural-only `nativeLayoutVerified: false` boundaries. |
 | [docs/designs/package2-story-flow.md](designs/package2-story-flow.md) | Story Flow package design | Design boundary for `packages/story-flow` read-only graph analysis and hypothetical continuation planning. |
 
 ### Active Orchestration & Frozen Contract Ledger (`docs/orchestration/`)
