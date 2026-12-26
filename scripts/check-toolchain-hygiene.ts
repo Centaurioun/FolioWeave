@@ -44,6 +44,7 @@ const SKIPPED_DIRS = new Set([
   'node_modules',
   '.git',
   'dist',
+  'dist-server',
   'build',
   'coverage',
   '.local',
@@ -430,6 +431,14 @@ export function checkScriptTargets(repositoryRoot: string, manifest: PackageMani
     return issues;
   }
 
+  const buildOutputs = new Set<string>();
+  for (const buildScript of [scripts.build, scripts['build:server']]) {
+    if (typeof buildScript !== 'string') continue;
+    for (const match of buildScript.matchAll(/--outfile=([^\s]+)/g)) {
+      buildOutputs.add(match[1].replace(/^[\"']|[\"']$/g, ''));
+    }
+  }
+
   for (const [scriptName, value] of Object.entries(scripts)) {
     if (typeof value !== 'string') continue;
 
@@ -441,6 +450,7 @@ export function checkScriptTargets(repositoryRoot: string, manifest: PackageMani
     }
 
     for (const target of extractScriptFileTargets(value)) {
+      if (buildOutputs.has(target)) continue;
       const targetPath = join(repositoryRoot, target);
       if (!existsSync(targetPath)) {
         issues.push({
