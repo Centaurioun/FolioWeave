@@ -52,6 +52,24 @@ import {
   getSampleDesignProfile,
 } from '../../packages/fixtures/src/index.ts';
 import { LocalArtifactStore } from './artifact-store.ts';
+import {
+  ArchetypeLibraryStore,
+  EditorialOverrideTrace,
+  type DesignDnaConstraintBundle,
+} from '../../packages/design-dna/src/index.ts';
+import {
+  AutoDesignDnaExtractionStatus,
+  PersistedProjectDesignDnaState,
+  PersistedProjectDesignDnaStateSchema,
+  ProjectDesignDnaSummary,
+  appendProjectEditorialOverride,
+  assertDesignDnaStateVersion,
+  buildProjectDesignDnaConstraintBundle,
+  buildProjectDesignDnaSummary,
+  extractProjectDesignDna,
+  syncDesignProfileFromLibrary,
+  validatePersistedProjectDesignDnaState,
+} from './design-dna-state.ts';
 
 export interface ProjectWorkspaceSnapshot {
   project: ProjectRecord;
@@ -62,6 +80,7 @@ export interface ProjectWorkspaceSnapshot {
   issueCompositions: IssueCompositionRecord[];
   designProfile: DesignProfile;
   archetypes: LayoutArchetype[];
+  designDna?: ProjectDesignDnaSummary;
 }
 
 export function sanitizeFilename(rawName: string): string {
@@ -78,6 +97,7 @@ interface LegacyPersistedWorkspace {
   issuePlans: Array<[string, VersionedIssuePlan]>;
   designProfiles: Array<[string, DesignProfile]>;
   issueCompositions: Array<[string, IssueCompositionRecord]>;
+  designDnaStates?: Array<[string, PersistedProjectDesignDnaState]>;
 }
 
 export type RepositoryFaultStage =
@@ -214,6 +234,10 @@ CREATE TABLE IF NOT EXISTS issue_compositions (
   UNIQUE(project_id, request_digest)
 );
 CREATE INDEX IF NOT EXISTS idx_issue_compositions_project_id ON issue_compositions(project_id);
+CREATE TABLE IF NOT EXISTS design_dna_states (
+  project_id TEXT PRIMARY KEY REFERENCES projects(project_id),
+  state_json TEXT NOT NULL
+);
 `;
 
 interface PreparedStatements {
@@ -239,6 +263,8 @@ interface PreparedStatements {
   upsertIssuePlan: StatementSync;
   getDesignProfile: StatementSync;
   upsertDesignProfile: StatementSync;
+  getDesignDnaState: StatementSync;
+  upsertDesignDnaState: StatementSync;
   getIssueComposition: StatementSync;
   listIssueCompositionsByProject: StatementSync;
   countIssueCompositionsByProject: StatementSync;
@@ -642,6 +668,11 @@ export class ProjectRepository {
       if (!versionRow || String(versionRow.value) !== WORKSPACE_SCHEMA_VERSION) {
         throw new Error('Invalid project workspace database schema version');
       }
+      if (!readOnly) {
+        db.exec(
+          'CREATE TABLE IF NOT EXISTS design_dna_states (project_id TEXT PRIMARY KEY REFERENCES projects(project_id), state_json TEXT NOT NULL);',
+        );
+      }
       this.db = db;
       this.stmts = this.prepareStatements(db);
       this.validatePersistedMetadataOnStartup();
@@ -694,12 +725,14 @@ export class ProjectRepository {
     const stmts = this.requireStatements();
     const projectRows = stmts.listProjects.all() as DbRow[];
     const projectIds = new Set<string>();
+    const projectsById = new Map<string, ProjectRecord>();
     for (const row of projectRows) {
       const project = ProjectRecordSchema.parse(JSON.parse(String(row.record_json)));
       if (project.projectId !== String(row.project_id)) {
         throw new Error('Persisted project identity mismatch');
       }
       projectIds.add(project.projectId);
+      projectsById.set(project.projectId, project);
     }
 
     if (this.getPersistedMetadataBytes() > this.maxManifestBytes) {
@@ -762,6 +795,36 @@ export class ProjectRepository {
         }
       }
     }
+
+    const hasDesignDnaTable = Boolean(
+      this.db!.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'design_dna_states'").get(),
+    );
+    if (hasDesignDnaTable) {
+      const designDnaRows = this.db!.prepare('SELECT project_id, state_json FROM design_dna_states').all() as DbRow[];
+      const seenDesignDnaProjectIds = new Set<string>();
+      for (const row of designDnaRows) {
+        const id = String(row.project_id);
+        if (seenDesignDnaProjectIds.has(id)) {
+          throw new Error(`Persisted Design DNA state contains duplicate project key: ${id}`);
+        }
+        const ownerProject = projectsById.get(id);
+        if (!ownerProject) {
+          throw new Error('Persisted Design DNA state project reference is invalid');
+        }
+        seenDesignDnaProjectIds.add(id);
+        const state = PersistedProjectDesignDnaStateSchema.parse(JSON.parse(String(row.state_json)));
+        const ownedIdmlReports = (stmts.listIdmlReportsByProject.all(id) as DbRow[]).map(
+          (reportRow) => JSON.parse(String(reportRow.report_json)) as IdmlInspectionReport,
+        );
+        validatePersistedProjectDesignDnaState({
+          projectId: ownerProject.projectId,
+          publicationName: ownerProject.publicationTitle,
+          isSampleData: ownerProject.isSampleData,
+          ownedIdmlReports,
+          state,
+        });
+      }
+    }
   }
 
   private async migrateLegacyWorkspace(legacyManifestPath: string, dbPath: string): Promise<void> {
@@ -806,6 +869,7 @@ export class ProjectRepository {
       issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
       designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
       issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
+      designDnaStates: (raw.designDnaStates ?? []).map(([id, value]) => [id, PersistedProjectDesignDnaStateSchema.parse(value)]),
     };
 
     const projectIds = new Set(parsed.projects.map((project) => project.projectId));
@@ -858,6 +922,28 @@ export class ProjectRepository {
       if (id !== value.compositionId || !projectIds.has(value.projectId)) {
         throw new Error('Persisted composition reference is invalid');
       }
+    }
+    const projectsById = new Map(parsed.projects.map((project) => [project.projectId, project]));
+    const seenDesignDnaProjectIds = new Set<string>();
+    for (const [id, value] of parsed.designDnaStates ?? []) {
+      if (seenDesignDnaProjectIds.has(id)) {
+        throw new Error(`Persisted Design DNA state contains duplicate project key: ${id}`);
+      }
+      const ownerProject = projectsById.get(id);
+      if (!ownerProject) {
+        throw new Error('Persisted Design DNA state project reference is invalid');
+      }
+      seenDesignDnaProjectIds.add(id);
+      const ownedIdmlReports = parsed.idmlReports
+        .map(([, report]) => report)
+        .filter((report) => filesById.get(report.fileId)?.projectId === id);
+      validatePersistedProjectDesignDnaState({
+        projectId: ownerProject.projectId,
+        publicationName: ownerProject.publicationTitle,
+        isSampleData: ownerProject.isSampleData,
+        ownedIdmlReports,
+        state: value,
+      });
     }
 
     const blobsDir = path.join(this.dataRoot, LEGACY_SOURCES_DIR);
@@ -977,6 +1063,12 @@ export class ProjectRepository {
         );
         for (const [id, composition] of parsed.issueCompositions) {
           insertComposition.run(id, composition.projectId, composition.jobId, composition.requestDigest, JSON.stringify(composition));
+        }
+        const insertDesignDna = tempDb.prepare(
+          'INSERT INTO design_dna_states(project_id, state_json) VALUES (?, ?)',
+        );
+        for (const [id, state] of parsed.designDnaStates ?? []) {
+          insertDesignDna.run(id, JSON.stringify(state));
         }
         tempDb.exec('COMMIT;');
       } catch (error) {
@@ -1109,6 +1201,9 @@ export class ProjectRepository {
   }
 
   private prepareStatements(db: DatabaseSync): PreparedStatements {
+    const hasDesignDnaTable = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'design_dna_states'").get(),
+    );
     return {
       listProjects: db.prepare('SELECT project_id, record_json FROM projects ORDER BY rowid ASC'),
       getProject: db.prepare('SELECT record_json FROM projects WHERE project_id = ?'),
@@ -1150,6 +1245,15 @@ export class ProjectRepository {
         `INSERT INTO design_profiles(project_id, profile_json) VALUES (?, ?)
          ON CONFLICT(project_id) DO UPDATE SET profile_json = excluded.profile_json`,
       ),
+      getDesignDnaState: hasDesignDnaTable
+        ? db.prepare('SELECT state_json FROM design_dna_states WHERE project_id = ?')
+        : db.prepare('SELECT NULL AS state_json WHERE 0'),
+      upsertDesignDnaState: hasDesignDnaTable
+        ? db.prepare(
+            `INSERT INTO design_dna_states(project_id, state_json) VALUES (?, ?)
+             ON CONFLICT(project_id) DO UPDATE SET state_json = excluded.state_json`,
+          )
+        : db.prepare('SELECT NULL WHERE 0'),
       getIssueComposition: db.prepare('SELECT record_json FROM issue_compositions WHERE composition_id = ?'),
       listIssueCompositionsByProject: db.prepare(
         'SELECT record_json FROM issue_compositions WHERE project_id = ? ORDER BY rowid ASC',
@@ -1174,7 +1278,11 @@ export class ProjectRepository {
           (SELECT COALESCE(SUM(LENGTH(CAST(article_json AS BLOB))), 0) FROM articles) +
           (SELECT COALESCE(SUM(LENGTH(CAST(plan_json AS BLOB))), 0) FROM issue_plans) +
           (SELECT COALESCE(SUM(LENGTH(CAST(profile_json AS BLOB))), 0) FROM design_profiles) +
-          (SELECT COALESCE(SUM(LENGTH(CAST(record_json AS BLOB))), 0) FROM issue_compositions) AS total_bytes
+          (SELECT COALESCE(SUM(LENGTH(CAST(record_json AS BLOB))), 0) FROM issue_compositions)${
+            hasDesignDnaTable
+              ? ' +\n          (SELECT COALESCE(SUM(LENGTH(CAST(state_json AS BLOB))), 0) FROM design_dna_states)'
+              : ''
+          } AS total_bytes
       `),
     };
   }
@@ -1600,11 +1708,50 @@ export class ProjectRepository {
     return archetypes;
   }
 
+  private getDesignDnaState(projectId: string): PersistedProjectDesignDnaState | undefined {
+    if (!this.stmts || this.uncertainHiddenProjectIds.has(projectId)) return undefined;
+    const row = this.stmts.getDesignDnaState.get(projectId) as DbRow | undefined;
+    if (!row || row.state_json === null || row.state_json === undefined) return undefined;
+    return JSON.parse(String(row.state_json)) as PersistedProjectDesignDnaState;
+  }
+
+  private runAutoDesignDnaExtraction(
+    projectId: string,
+    isSampleData: boolean,
+    report: IdmlInspectionReport,
+  ): AutoDesignDnaExtractionStatus {
+    const ownerProject = this.getProject(projectId);
+    if (
+      !isSampleData &&
+      ownerProject &&
+      !ownerProject.isSampleData &&
+      report.spreads.some((spread) => spread.spreadType === 'document-spread')
+    ) {
+      try {
+        const extracted = this.extractDesignDna(projectId);
+        return {
+          status: 'completed',
+          stateVersion: extracted.designDna.stateVersion,
+        };
+      } catch (extractionError) {
+        return {
+          status: 'failed',
+          retryable: !this.persistenceUncertain,
+          error: (extractionError as Error).message,
+        };
+      }
+    }
+    return { status: 'skipped' };
+  }
+
   getProjectArchetypes(projectId: string): LayoutArchetype[] {
     if (!this.stmts || this.uncertainHiddenProjectIds.has(projectId)) return [];
     const profileRow = this.stmts.getDesignProfile.get(projectId) as DbRow | undefined;
     if (!profileRow) return [];
     const designProfile = JSON.parse(String(profileRow.profile_json)) as DesignProfile;
+    if (this.getDesignDnaState(projectId)) {
+      return designProfile.archetypes;
+    }
     const derived: LayoutArchetype[] = [];
     for (const row of this.stmts.listIdmlReportsByProject.all(projectId) as DbRow[]) {
       const report = JSON.parse(String(row.report_json)) as IdmlInspectionReport;
@@ -1753,13 +1900,18 @@ export class ProjectRepository {
     }
     const designProfile = JSON.parse(String(profileRow.profile_json)) as DesignProfile;
 
-    const derivedArchetypes = Object.values(idmlReports).flatMap((report) =>
-      this.getDerivedArchetypesForReport(report)
-    );
-    const workspaceDesignProfile: DesignProfile = {
-      ...designProfile,
-      archetypes: [...designProfile.archetypes, ...derivedArchetypes],
-    };
+    const persistedDesignDna = this.getDesignDnaState(projectId);
+    const workspaceDesignProfile: DesignProfile = persistedDesignDna
+      ? designProfile
+      : {
+          ...designProfile,
+          archetypes: [
+            ...designProfile.archetypes,
+            ...Object.values(idmlReports).flatMap((report) =>
+              this.getDerivedArchetypesForReport(report)
+            ),
+          ],
+        };
 
     return {
       project,
@@ -1770,6 +1922,9 @@ export class ProjectRepository {
       issueCompositions,
       designProfile: workspaceDesignProfile,
       archetypes: workspaceDesignProfile.archetypes,
+      ...(persistedDesignDna
+        ? { designDna: buildProjectDesignDnaSummary(persistedDesignDna) }
+        : {}),
     };
   }
 
@@ -1783,6 +1938,7 @@ export class ProjectRepository {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    designDnaExtraction?: AutoDesignDnaExtractionStatus;
   }> {
     this.assertWritable();
     if (!this.initialized && !this.initializing) await this.ensureInitialized();
@@ -1928,7 +2084,8 @@ export class ProjectRepository {
           isSampleData,
         };
         persistFile(record, artifact.artifactId, { idmlReport: report });
-        return { file: record, idmlReport: report };
+        const designDnaExtraction = this.runAutoDesignDnaExtraction(projectId, isSampleData, report);
+        return { file: record, idmlReport: report, designDnaExtraction };
       } catch (err) {
         const record: UploadedFileRecord = {
           fileId,
@@ -2137,6 +2294,7 @@ export class ProjectRepository {
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
     artifact?: NativeArtifactMetadata;
+    designDnaExtraction?: AutoDesignDnaExtractionStatus;
   }> {
     this.assertWritable();
     if (!this.initialized) await this.ensureInitialized();
@@ -2236,7 +2394,8 @@ export class ProjectRepository {
         isSampleData,
       };
       const artifact = await this.publishAndPersistAcceptedSource(projectId, record, { sourceFilePath }, { idmlReport: report }, targetArtifactStore);
-      return { file: record, idmlReport: report, artifact };
+      const designDnaExtraction = this.runAutoDesignDnaExtraction(projectId, isSampleData, report);
+      return { file: record, idmlReport: report, artifact, designDnaExtraction };
     }
 
     if (lower.endsWith('.docx')) {
@@ -2346,6 +2505,7 @@ export class ProjectRepository {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    designDnaExtraction?: AutoDesignDnaExtractionStatus;
   }> {
     this.assertWritable();
     if (!this.initialized) await this.ensureInitialized();
@@ -2361,6 +2521,7 @@ export class ProjectRepository {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    designDnaExtraction?: AutoDesignDnaExtractionStatus;
   }> {
     this.assertWritable();
     const stmts = this.requireStatements();
@@ -2458,7 +2619,8 @@ export class ProjectRepository {
         isSampleData,
       };
       await this.publishAndPersistAcceptedSource(projectId, record, { bytes: immutableBytes }, { idmlReport: report });
-      return { file: record, idmlReport: report };
+      const designDnaExtraction = this.runAutoDesignDnaExtraction(projectId, isSampleData, report);
+      return { file: record, idmlReport: report, designDnaExtraction };
     }
 
     if (lower.endsWith('.docx')) {
@@ -2843,6 +3005,253 @@ export class ProjectRepository {
       knownArticleIds: new Set(snap.articles.map((a) => a.articleId)),
       knownArchetypeIds: new Set(snap.archetypes.map((a) => a.archetypeId)),
       inspectedIdmlByFileId: new Map(Object.entries(snap.idmlReports)),
+    };
+  }
+  getDesignDnaSummary(projectId: string, eraId?: string): ProjectDesignDnaSummary | null {
+    if (!this.hasProject(projectId)) return null;
+    const state = this.getDesignDnaState(projectId);
+    if (!state) return null;
+    return buildProjectDesignDnaSummary(state, eraId);
+  }
+
+  /** Strictly read-only: builds and validates a DesignDnaConstraintBundle without mutating state. */
+  buildProjectDesignDnaBundle(projectId: string, eraId?: string): DesignDnaConstraintBundle | null {
+    const project = this.getProject(projectId);
+    if (!project || project.isSampleData) return null;
+    const state = this.getDesignDnaState(projectId);
+    if (!state) return null;
+    return buildProjectDesignDnaConstraintBundle({
+      projectId,
+      publicationName: project.publicationTitle,
+      state,
+      eraId,
+    });
+  }
+
+  extractDesignDna(
+    projectId: string,
+    options?: { eraId?: string; eraLabel?: string }
+  ): { designProfile: DesignProfile; designDna: ProjectDesignDnaSummary } {
+    this.assertWritable();
+    const project = this.getProject(projectId);
+    if (!project) {
+      throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
+    }
+    if (project.isSampleData) {
+      throw new Error(
+        'ORNEK_PROJE_SALT_OKUNUR: Örnek proje üzerinde Tasarım DNA çıkarımı çalıştırılamaz.'
+      );
+    }
+    const stmts = this.requireStatements();
+    const profileRow = stmts.getDesignProfile.get(projectId) as DbRow | undefined;
+    if (!profileRow) {
+      throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}"`);
+    }
+    const existingProfile = JSON.parse(String(profileRow.profile_json)) as DesignProfile;
+    const reports = (stmts.listIdmlReportsByProject.all(projectId) as DbRow[]).map(
+      (row) => JSON.parse(String(row.report_json)) as IdmlInspectionReport,
+    );
+
+    const { state, designProfile } = extractProjectDesignDna({
+      projectId,
+      publicationName: project.publicationTitle,
+      reports,
+      existingProfile,
+      existingState: this.getDesignDnaState(projectId),
+      eraId: options?.eraId,
+      eraLabel: options?.eraLabel,
+    });
+
+    this.runWriteTransaction(() => {
+      const s = this.requireStatements();
+      s.upsertDesignDnaState.run(projectId, JSON.stringify(state));
+      s.upsertDesignProfile.run(projectId, JSON.stringify(designProfile));
+    });
+
+    return {
+      designProfile,
+      designDna: buildProjectDesignDnaSummary(state),
+    };
+  }
+
+  reviewDesignDnaRule(
+    projectId: string,
+    ruleId: string,
+    input: {
+      decision: 'approved' | 'rejected';
+      actorId: string;
+      reason: string;
+      expectedEraId?: string;
+      expectedStateVersion: number;
+    }
+  ) {
+    this.assertWritable();
+    const project = this.getProject(projectId);
+    if (!project) {
+      throw new Error(`PROJE_BULUNAMADI: "${projectId}"`);
+    }
+    if (project.isSampleData) {
+      throw new Error('ORNEK_PROJE_SALT_OKUNUR: Örnek proje kuralları değiştirilemez.');
+    }
+    const stmts = this.requireStatements();
+    const state = this.getDesignDnaState(projectId);
+    const profileRow = stmts.getDesignProfile.get(projectId) as DbRow | undefined;
+    if (!state || !profileRow) {
+      throw new Error('DESIGN_DNA_NOT_EXTRACTED: Önce Tasarım DNA çıkarımı çalıştırılmalıdır.');
+    }
+    const existingProfile = JSON.parse(String(profileRow.profile_json)) as DesignProfile;
+    assertDesignDnaStateVersion(state, input.expectedStateVersion);
+
+    const store = ArchetypeLibraryStore.fromJSON(state.library);
+    const updatedRule = store.reviewRule(ruleId, {
+      decision: input.decision,
+      actorId: input.actorId,
+      reason: input.reason,
+      expectedEraId: input.expectedEraId ?? state.activeEraId,
+    });
+    const nextState: PersistedProjectDesignDnaState = PersistedProjectDesignDnaStateSchema.parse({
+      ...state,
+      stateVersion: state.stateVersion + 1,
+      library: store.toJSON(),
+    });
+    const nextProfile = syncDesignProfileFromLibrary({
+      existingProfile,
+      state: nextState,
+    });
+
+    this.runWriteTransaction(() => {
+      const s = this.requireStatements();
+      s.upsertDesignDnaState.run(projectId, JSON.stringify(nextState));
+      s.upsertDesignProfile.run(projectId, JSON.stringify(nextProfile));
+    });
+
+    return {
+      rule: updatedRule,
+      designProfile: nextProfile,
+      designDna: buildProjectDesignDnaSummary(nextState, input.expectedEraId ?? nextState.activeEraId),
+    };
+  }
+
+  reviewDesignDnaArchetype(
+    projectId: string,
+    archetypeId: string,
+    input: {
+      decision: 'approved' | 'rejected';
+      actorId: string;
+      reason: string;
+      expectedEraId?: string;
+      expectedStateVersion: number;
+    }
+  ) {
+    this.assertWritable();
+    const project = this.getProject(projectId);
+    if (!project) {
+      throw new Error(`PROJE_BULUNAMADI: "${projectId}"`);
+    }
+    if (project.isSampleData) {
+      throw new Error('ORNEK_PROJE_SALT_OKUNUR: Örnek proje arketipleri değiştirilemez.');
+    }
+    const stmts = this.requireStatements();
+    const state = this.getDesignDnaState(projectId);
+    const profileRow = stmts.getDesignProfile.get(projectId) as DbRow | undefined;
+    if (!state || !profileRow) {
+      throw new Error('DESIGN_DNA_NOT_EXTRACTED: Önce Tasarım DNA çıkarımı çalıştırılmalıdır.');
+    }
+    const existingProfile = JSON.parse(String(profileRow.profile_json)) as DesignProfile;
+    assertDesignDnaStateVersion(state, input.expectedStateVersion);
+
+    const store = ArchetypeLibraryStore.fromJSON(state.library);
+    const updatedArchetype = store.reviewArchetype(archetypeId, {
+      decision: input.decision,
+      actorId: input.actorId,
+      reason: input.reason,
+      expectedEraId: input.expectedEraId ?? state.activeEraId,
+    });
+    const nextState: PersistedProjectDesignDnaState = PersistedProjectDesignDnaStateSchema.parse({
+      ...state,
+      stateVersion: state.stateVersion + 1,
+      library: store.toJSON(),
+    });
+    const nextProfile = syncDesignProfileFromLibrary({
+      existingProfile,
+      state: nextState,
+    });
+
+    this.runWriteTransaction(() => {
+      const s = this.requireStatements();
+      s.upsertDesignDnaState.run(projectId, JSON.stringify(nextState));
+      s.upsertDesignProfile.run(projectId, JSON.stringify(nextProfile));
+    });
+
+    return {
+      archetype: updatedArchetype,
+      designProfile: nextProfile,
+      designDna: buildProjectDesignDnaSummary(nextState, input.expectedEraId ?? nextState.activeEraId),
+    };
+  }
+
+  recordDesignDnaOverride(
+    projectId: string,
+    input: {
+      articleId?: string;
+      targetDesignEraId: string;
+      selectedDesignEraId: string;
+      selectedArchetypeId: string;
+      actorId: string;
+      reason: string;
+      overrideKind?: 're-rank-selection' | 'manual-replacement' | 'reject-recommendation';
+      expectedStateVersion: number;
+    }
+  ): {
+    trace: EditorialOverrideTrace;
+    chainVerification: { valid: true; count: number } | { valid: false; error: string };
+    designDna: ProjectDesignDnaSummary;
+  } {
+    this.assertWritable();
+    const project = this.getProject(projectId);
+    if (!project) {
+      throw new Error(`PROJE_BULUNAMADI: "${projectId}"`);
+    }
+    if (project.isSampleData) {
+      throw new Error('ORNEK_PROJE_SALT_OKUNUR: Örnek proje üzerinde editoryal değişiklik kaydedilemez.');
+    }
+    const state = this.getDesignDnaState(projectId);
+    if (!state) {
+      throw new Error('DESIGN_DNA_NOT_EXTRACTED: Önce Tasarım DNA çıkarımı çalıştırılmalıdır.');
+    }
+    assertDesignDnaStateVersion(state, input.expectedStateVersion);
+
+    let article: StructuredArticle | undefined;
+    if (input.articleId) {
+      const candidate = this.getArticle(input.articleId);
+      const sourceFile = candidate ? this.getFile(candidate.sourceFileId) : undefined;
+      if (!candidate || sourceFile?.projectId !== projectId) {
+        throw new Error(`MAKALE_BULUNAMADI: "${input.articleId}" bu projede bulunamadı.`);
+      }
+      article = candidate;
+    }
+
+    const { state: nextState, trace, chainVerification } = appendProjectEditorialOverride({
+      state,
+      expectedStateVersion: input.expectedStateVersion,
+      article,
+      targetDesignEraId: input.targetDesignEraId,
+      selectedDesignEraId: input.selectedDesignEraId,
+      selectedArchetypeId: input.selectedArchetypeId,
+      actorId: input.actorId,
+      reason: input.reason,
+      overrideKind: input.overrideKind,
+    });
+
+    this.runWriteTransaction(() => {
+      const s = this.requireStatements();
+      s.upsertDesignDnaState.run(projectId, JSON.stringify(nextState));
+    });
+
+    return {
+      trace,
+      chainVerification,
+      designDna: buildProjectDesignDnaSummary(nextState, input.targetDesignEraId),
     };
   }
 }
