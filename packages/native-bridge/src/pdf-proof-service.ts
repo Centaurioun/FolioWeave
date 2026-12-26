@@ -9,6 +9,7 @@ import {
   verifyAndHashRegularFile,
   type AppleEventScriptRunner,
 } from './appleevent-runner.ts';
+import { buildScrubbedChildEnv } from './child-env.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -824,6 +825,7 @@ export async function inspectExportedPdfFile(
         shell: false,
         timeout: POPPLER_TIMEOUT_MS,
         maxBuffer: POPPLER_MAX_BUFFER_BYTES,
+        env: buildScrubbedChildEnv(),
       });
       infoStdout = String(infoRes.stdout ?? '');
 
@@ -831,6 +833,7 @@ export async function inspectExportedPdfFile(
         shell: false,
         timeout: POPPLER_TIMEOUT_MS,
         maxBuffer: POPPLER_MAX_BUFFER_BYTES,
+        env: buildScrubbedChildEnv(),
       });
       textStdout = String(textRes.stdout ?? '');
     } catch (error) {
