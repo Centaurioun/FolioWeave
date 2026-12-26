@@ -26,9 +26,9 @@ test('package.json sets NODE_ENV=production in start and separates runtime vs bu
     devDependencies: Record<string, string>;
   };
 
-  assert.match(pkg.scripts.start, /^NODE_ENV=production\s+node\s+--import\s+tsx\s+server\.ts$/);
-  assert.ok(pkg.dependencies.tsx, 'tsx must be in dependencies for production runtime scripts');
-  assert.equal(pkg.devDependencies.tsx, undefined, 'tsx must not remain in devDependencies');
+  assert.equal(pkg.scripts.start, 'NODE_ENV=production node dist-server/server.js');
+  assert.equal(pkg.dependencies.tsx, undefined, 'tsx must not be required in production dependencies');
+  assert.ok(pkg.devDependencies.tsx, 'tsx must remain in devDependencies for source-only scripts');
 
   for (const buildPkg of ['vite', '@vitejs/plugin-react', '@tailwindcss/vite']) {
     assert.equal(pkg.dependencies[buildPkg], undefined, `${buildPkg} must not be in production dependencies`);
