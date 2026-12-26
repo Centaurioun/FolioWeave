@@ -76,6 +76,7 @@ export interface ProjectRepositoryOptions {
 export interface ProjectRepositoryLimits extends ProjectRepositoryOptions {
   maxStoredFiles?: number;
   maxStoredBytes?: number;
+  maxManifestBytes?: number;
 }
 
 export class WorkspaceNotInitializedError extends Error {
@@ -180,6 +181,7 @@ export class ProjectRepository {
   private dataRoot: string;
   private readonly maxStoredFiles: number;
   private readonly maxStoredBytes: number;
+  private readonly maxManifestBytes: number;
   private readonly accessModeValue: ProjectRepositoryAccessMode;
 
   constructor(
@@ -191,6 +193,17 @@ export class ProjectRepository {
     this.dataRoot = path.resolve(dataRoot);
     this.maxStoredFiles = limits.maxStoredFiles ?? DEFAULT_MAX_WORKSPACE_STORED_FILES;
     this.maxStoredBytes = limits.maxStoredBytes ?? DEFAULT_MAX_WORKSPACE_STORED_BYTES;
+    if (
+      limits.maxManifestBytes !== undefined &&
+      (!Number.isSafeInteger(limits.maxManifestBytes) ||
+        limits.maxManifestBytes <= 0 ||
+        limits.maxManifestBytes > MAX_WORKSPACE_MANIFEST_BYTES)
+    ) {
+      throw new Error(
+        `Invalid maxManifestBytes limit: must be a positive integer <= ${MAX_WORKSPACE_MANIFEST_BYTES}`,
+      );
+    }
+    this.maxManifestBytes = limits.maxManifestBytes ?? MAX_WORKSPACE_MANIFEST_BYTES;
     this.accessModeValue = limits.accessMode ?? 'read-write';
   }
 
@@ -234,7 +247,7 @@ export class ProjectRepository {
     if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1 || (manifestStat.mode & 0o077) !== 0) {
       throw new Error('Unsafe persisted project manifest');
     }
-    if (manifestStat.size > MAX_WORKSPACE_MANIFEST_BYTES) throw new Error('Persisted project manifest exceeds the supported size limit');
+    if (manifestStat.size > this.maxManifestBytes) throw new Error('Persisted project manifest exceeds the supported size limit');
     const manifestFd = openSync(manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
     let manifestBytes: string;
     try { manifestBytes = readFileSync(manifestFd, 'utf8'); } finally { closeSync(manifestFd); }
@@ -1115,6 +1128,13 @@ export class ProjectRepository {
       designProfiles: [...this.designProfiles.entries()],
       issueCompositions: [...this.issueCompositions.entries()],
     };
+    const serializedManifest = Buffer.from(JSON.stringify(workspace), 'utf8');
+    if (serializedManifest.byteLength > this.maxManifestBytes) {
+      this.restoreCommittedWorkspace();
+      throw new Error(
+        `CALISMA_ALANI_MANIFEST_LIMITI_ASILDI: Çalışma alanı manifest boyutu (${serializedManifest.byteLength} bayt) desteklenen sınırı (${this.maxManifestBytes} bayt) aşıyor.`,
+      );
+    }
     const target = path.join(this.dataRoot, 'workspace-v1.json');
     const temporary = path.join(this.dataRoot, `.workspace-${crypto.randomUUID()}.tmp`);
     let renamed = false;
@@ -1122,7 +1142,7 @@ export class ProjectRepository {
       this.fault?.('manifest-write');
       const fd = openSync(temporary, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
       try {
-        writeFileSync(fd, JSON.stringify(workspace));
+        writeFileSync(fd, serializedManifest);
         fsyncSync(fd);
       } finally { closeSync(fd); }
       this.fault?.('manifest-rename');
@@ -1360,7 +1380,12 @@ export class ProjectRepository {
 
   private rememberCommittedWorkspace(workspace: PersistedWorkspace): void {
     this.committedWorkspace = structuredClone(workspace);
-    this.committedFileBuffers = new Map(this.fileBuffers);
+    const nextCommittedBuffers = new Map<string, Buffer>();
+    for (const [id, bytes] of this.fileBuffers.entries()) {
+      const existingCommitted = this.committedFileBuffers.get(id);
+      nextCommittedBuffers.set(id, existingCommitted ?? Buffer.from(bytes));
+    }
+    this.committedFileBuffers = nextCommittedBuffers;
     this.committedActiveBlobBytes = this.activeBlobBytes;
   }
 
@@ -1369,7 +1394,9 @@ export class ProjectRepository {
     const state = this.committedWorkspace;
     this.projects = new Map(state.projects.map((value) => [value.projectId, value]));
     this.files = new Map(state.files.map((value) => [value.fileId, value]));
-    this.fileBuffers = new Map(this.committedFileBuffers);
+    this.fileBuffers = new Map(
+      [...this.committedFileBuffers.entries()].map(([id, bytes]) => [id, Buffer.from(bytes)]),
+    );
     this.activeBlobBytes = this.committedActiveBlobBytes;
     this.idmlReports = new Map(state.idmlReports);
     this.articles = new Map(state.articles);

@@ -407,7 +407,7 @@ test('workspace file count and byte quotas block accepted uploads before writing
   assert.deepEqual(new Set(await readdir(path.join(byteRoot, 'source-bytes'))), blobsBeforeOversized);
 });
 
-test('repeated persist() calls share immutable buffer references without cloning and preserve rollback isolation', async (t) => {
+test('repeated persist() calls preserve live buffer references and restore isolated copies on rollback', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-buffer-sharing-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
   let failWrite = false;
@@ -425,9 +425,9 @@ test('repeated persist() calls share immutable buffer references without cloning
   repository.createProject({ name: 'Second Project', publicationTitle: 'Journal 2' });
   repository.createProject({ name: 'Third Project', publicationTitle: 'Journal 3' });
   const afterPersistRef = repository.getFileBuffer(ingested.file.fileId);
-  assert.equal(afterPersistRef, firstRef, 'persist() must not clone immutable upload buffers');
+  assert.equal(afterPersistRef, firstRef, 'ordinary persist() must not churn live buffer references');
 
-  // Trigger rollback on manifest-write failure: existing buffer reference stays intact and failed blob is cleaned up
+  // Trigger rollback on manifest-write failure: committed bytes are restored as an isolated copy and failed blob is cleaned up
   const blobsBeforeFailure = new Set(await readdir(path.join(root, 'source-bytes')));
   failWrite = true;
   await assert.rejects(
@@ -435,7 +435,10 @@ test('repeated persist() calls share immutable buffer references without cloning
     /injected manifest-write failure/,
   );
   failWrite = false;
-  assert.equal(repository.getFileBuffer(ingested.file.fileId), firstRef);
+  const restoredRef = repository.getFileBuffer(ingested.file.fileId);
+  assert.ok(restoredRef);
+  assert.notEqual(restoredRef, firstRef, 'rollback must restore an isolated copy from the committed snapshot');
+  assert.deepEqual(restoredRef, validPng);
   assert.deepEqual(new Set(await readdir(path.join(root, 'source-bytes'))), blobsBeforeFailure);
 });
 
@@ -960,5 +963,201 @@ test('FW-STITCH-REF-004-R2: read-only ProjectRepository fails closed on uninitia
     /Unsafe project source storage directory permissions/i,
   );
   assert.equal((await lstat(blobsDir)).mode & 0o777, 0o755);
+});
+
+test('FW-STITCH-R43 (1): mutating a buffer returned by getFileBuffer() cannot corrupt the committed snapshot across pre-commit rollback', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-r43-buffer-rollback-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  let failStage: 'manifest-write' | 'manifest-rename' | null = null;
+  const repository = new ProjectRepository(root, (stage) => {
+    if (failStage !== null && stage === failStage) {
+      throw new Error(`injected ${stage} failure`);
+    }
+  });
+  await repository.ensureInitialized();
+
+  const project = repository.createProject({ name: 'Rollback Isolation', publicationTitle: 'Synthetic Journal' });
+  const originalBytes = makeValidPng(64);
+  const expectedSha256 = crypto.createHash('sha256').update(originalBytes).digest('hex');
+  const ingested = await repository.ingestBuffer(project.projectId, 'immutable.png', originalBytes, false);
+  assert.equal(ingested.file.sha256, expectedSha256);
+
+  // Mutate the caller-held Buffer returned by getFileBuffer()
+  const returned = repository.getFileBuffer(ingested.file.fileId);
+  assert.ok(returned);
+  returned[0] ^= 0xff;
+  returned[returned.length - 1] ^= 0x55;
+
+  // Even after an intermediate successful persist(), the committed snapshot must stay isolated
+  repository.createProject({ name: 'Intermediate Commit', publicationTitle: 'Synthetic Journal 2' });
+
+  // Force a pre-commit manifest-write failure and verify live state, disk digest/metadata, and reopened repo
+  const blobsBeforeFailure = (await readdir(path.join(root, 'source-bytes'))).sort();
+  failStage = 'manifest-write';
+  await assert.rejects(
+    repository.ingestBuffer(project.projectId, 'failed-upload.png', makeValidPng(32), false),
+    /injected manifest-write failure/,
+  );
+  failStage = null;
+
+  const restoredLive = repository.getFileBuffer(ingested.file.fileId);
+  assert.ok(restoredLive);
+  assert.deepEqual(restoredLive, originalBytes);
+  assert.equal(crypto.createHash('sha256').update(restoredLive).digest('hex'), expectedSha256);
+  assert.equal(repository.getFile(ingested.file.fileId)?.sha256, expectedSha256);
+  assert.equal(repository.getFile(ingested.file.fileId)?.sizeBytes, originalBytes.byteLength);
+  assert.deepEqual((await readdir(path.join(root, 'source-bytes'))).sort(), blobsBeforeFailure);
+
+  // Mutate the newly restored buffer again and force a manifest-rename failure to prove restore copied out safely
+  restoredLive[1] ^= 0xaa;
+  failStage = 'manifest-rename';
+  assert.throws(
+    () => repository.createProject({ name: 'Should Roll Back', publicationTitle: 'Rollback' }),
+    /injected manifest-rename failure/,
+  );
+  failStage = null;
+
+  const restoredSecond = repository.getFileBuffer(ingested.file.fileId);
+  assert.ok(restoredSecond);
+  assert.deepEqual(restoredSecond, originalBytes);
+  assert.equal(crypto.createHash('sha256').update(restoredSecond).digest('hex'), expectedSha256);
+
+  // Verify on-disk blob and manifest metadata match originalBytes
+  const diskBlob = await readFile(path.join(root, 'source-bytes', `${ingested.file.fileId}.blob`));
+  assert.deepEqual(diskBlob, originalBytes);
+  const manifest = JSON.parse(await readFile(path.join(root, 'workspace-v1.json'), 'utf8')) as {
+    files: Array<{ fileId: string; sha256: string; sizeBytes: number }>;
+  };
+  const persistedRecord = manifest.files.find((entry) => entry.fileId === ingested.file.fileId);
+  assert.ok(persistedRecord);
+  assert.equal(persistedRecord.sha256, expectedSha256);
+  assert.equal(persistedRecord.sizeBytes, originalBytes.byteLength);
+
+  // Reopened repository must load cleanly and return the exact original bytes
+  const reopened = new ProjectRepository(root);
+  await reopened.ensureInitialized();
+  assert.deepEqual(reopened.getFileBuffer(ingested.file.fileId), originalBytes);
+  assert.equal(reopened.getFile(ingested.file.fileId)?.sha256, expectedSha256);
+});
+
+test('FW-STITCH-R43 (2): bounded manifest limit prevents repeated rejected/unsupported uploads from creating an unopenable manifest', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-r43-manifest-bound-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  // Invalid maxManifestBytes values are rejected at construction time
+  assert.throws(() => new ProjectRepository(root, undefined, { maxManifestBytes: 0 }), /Invalid maxManifestBytes/);
+  assert.throws(() => new ProjectRepository(root, undefined, { maxManifestBytes: -10 }), /Invalid maxManifestBytes/);
+  assert.throws(
+    () => new ProjectRepository(root, undefined, { maxManifestBytes: 64 * 1024 * 1024 + 1 }),
+    /Invalid maxManifestBytes/,
+  );
+
+  // Bootstrap a valid workspace and measure its baseline manifest size
+  const bootstrap = new ProjectRepository(root);
+  await bootstrap.ensureInitialized();
+  const project = bootstrap.createProject({ name: 'Manifest Bound', publicationTitle: 'Synthetic Journal' });
+  const manifestPath = path.join(root, 'workspace-v1.json');
+  const blobsDir = path.join(root, 'source-bytes');
+  const baselineSize = (await lstat(manifestPath)).size;
+  const baselineBlobs = (await readdir(blobsDir)).sort();
+
+  // Configure a small deterministic manifest ceiling above baseline (room for a few metadata records, not unbounded growth)
+  const smallManifestLimit = baselineSize + 2200;
+  const repo = new ProjectRepository(root, undefined, { maxManifestBytes: smallManifestLimit });
+  await repo.ensureInitialized();
+
+  // 1. Unsupported .indd and rejected .idml/.docx records stay explicit and never persist blobs while under the limit
+  const inddRes = await repo.ingestBuffer(
+    project.projectId,
+    'unsupported-01.indd',
+    Buffer.from('synthetic binary indd payload'),
+    false,
+  );
+  assert.equal(inddRes.file.status, 'unsupported');
+  assert.equal(repo.getFileBuffer(inddRes.file.fileId), undefined);
+
+  await assert.rejects(
+    repo.ingestBuffer(project.projectId, 'rejected-01.docx', Buffer.from('not-a-valid-docx'), false),
+    /ZIP|DOCX|arşiv|imza/i,
+  );
+  await assert.rejects(
+    repo.ingestBuffer(project.projectId, 'rejected-01.idml', Buffer.from('not-a-valid-idml'), false),
+    /ZIP|IDML|arşiv|imza/i,
+  );
+  assert.deepEqual((await readdir(blobsDir)).sort(), baselineBlobs, 'rejected/unsupported uploads must not persist source blobs');
+
+  // 2. Repeated unsupported/rejected uploads must eventually hit CALISMA_ALANI_MANIFEST_LIMITI_ASILDI
+  //    before publishing a manifest exceeding smallManifestLimit
+  let hitUnsupportedLimit = false;
+  for (let i = 0; i < 30; i += 1) {
+    const manifestBefore = await readFile(manifestPath);
+    const filesBefore = repo.getWorkspaceSnapshot(project.projectId)!.files.map((f) => f.fileId);
+    try {
+      const res = await repo.ingestBuffer(
+        project.projectId,
+        `repeated-unsupported-${String(i).padStart(2, '0')}.indt`,
+        Buffer.from(`synthetic indt ${i}`),
+        false,
+      );
+      assert.equal(res.file.status, 'unsupported');
+      assert.ok((await lstat(manifestPath)).size <= smallManifestLimit);
+    } catch (error) {
+      assert.match((error as Error).message, /CALISMA_ALANI_MANIFEST_LIMITI_ASILDI/);
+      hitUnsupportedLimit = true;
+      // Failed over-limit operation must leave prior manifest and in-memory state coherent
+      assert.deepEqual(await readFile(manifestPath), manifestBefore);
+      assert.deepEqual(
+        repo.getWorkspaceSnapshot(project.projectId)!.files.map((f) => f.fileId),
+        filesBefore,
+      );
+      break;
+    }
+  }
+  assert.equal(hitUnsupportedLimit, true, 'repeated unsupported uploads must be bounded by maxManifestBytes');
+
+  // 3. A subsequent rejected IDML/DOCX upload when already at the ceiling also fails closed without mutating manifest, memory, or blobs
+  const lastValidManifest = await readFile(manifestPath);
+  const lastValidFileIds = repo.getWorkspaceSnapshot(project.projectId)!.files.map((f) => f.fileId);
+  assert.ok(lastValidManifest.byteLength <= smallManifestLimit);
+
+  await assert.rejects(
+    repo.ingestBuffer(project.projectId, 'over-limit-rejected.docx', Buffer.from('still-not-a-docx'), false),
+    /CALISMA_ALANI_MANIFEST_LIMITI_ASILDI/,
+  );
+  await assert.rejects(
+    repo.ingestBuffer(project.projectId, 'over-limit-rejected.idml', Buffer.from('still-not-an-idml'), false),
+    /CALISMA_ALANI_MANIFEST_LIMITI_ASILDI/,
+  );
+
+  // 4. An accepted upload that would exceed maxManifestBytes also rolls back and cleans up its .blob
+  const accountingBeforeAccepted = repo.getSourceStorageAccounting();
+  await assert.rejects(
+    repo.ingestBuffer(project.projectId, 'over-limit-valid.png', makeValidPng(64), false),
+    /CALISMA_ALANI_MANIFEST_LIMITI_ASILDI/,
+  );
+
+  assert.deepEqual(await readFile(manifestPath), lastValidManifest);
+  assert.deepEqual(
+    repo.getWorkspaceSnapshot(project.projectId)!.files.map((f) => f.fileId),
+    lastValidFileIds,
+  );
+  assert.deepEqual((await readdir(blobsDir)).sort(), baselineBlobs);
+  assert.deepEqual(repo.getSourceStorageAccounting(), accountingBeforeAccepted);
+
+  // 5. Reopening with both the configured small limit and the default startup limit must succeed cleanly
+  const reopenedSmall = new ProjectRepository(root, undefined, { maxManifestBytes: smallManifestLimit });
+  await reopenedSmall.ensureInitialized();
+  const reopenedFiles = reopenedSmall.getWorkspaceSnapshot(project.projectId)!.files;
+  assert.deepEqual(reopenedFiles.map((f) => f.fileId), lastValidFileIds);
+  assert.ok(reopenedFiles.some((f) => f.status === 'unsupported'));
+  assert.ok(reopenedFiles.some((f) => f.status === 'rejected'));
+
+  const reopenedDefault = new ProjectRepository(root);
+  await reopenedDefault.ensureInitialized();
+  assert.deepEqual(
+    reopenedDefault.getWorkspaceSnapshot(project.projectId)!.files.map((f) => f.fileId),
+    lastValidFileIds,
+  );
 });
 
