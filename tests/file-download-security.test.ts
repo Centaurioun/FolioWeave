@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,7 +27,7 @@ test('source downloads block rejected files and apply safe browser headers and i
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-file-download-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
 
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  let repository = new ProjectRepository(path.join(root, 'projects'));
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Download security', publicationTitle: 'Synthetic' });
   const pdf = await repository.ingestBuffer(
@@ -41,12 +42,54 @@ test('source downloads block rejected files and apply safe browser headers and i
     await buildSyntheticDocxBuffer('simple-article'),
     false,
   );
-  const masqueradingImage = await repository.ingestBuffer(
+  const masqueradingSvgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+  await assert.rejects(repository.ingestBuffer(
     project.projectId,
     'not-really-an-image.png',
-    Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'),
+    masqueradingSvgBytes,
+    false,
+  ));
+  // Simulate a legacy persisted image record whose bytes do not carry a valid PNG signature
+  // so download-time defense-in-depth remains exercised even after ingest-time signature validation.
+  const legacyPngSeed = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(Math.max(0, masqueradingSvgBytes.length - 8)),
+  ]);
+  const masqueradingImage = await repository.ingestBuffer(
+    project.projectId,
+    'legacy-masquerading-image.png',
+    legacyPngSeed,
     false,
   );
+  const masqueradingArtifactId = repository.getFileArtifactId(masqueradingImage.file.fileId)!;
+  const masqueradingSha256 = crypto.createHash('sha256').update(masqueradingSvgBytes).digest('hex');
+  repository.close();
+  const projectsDir = path.join(root, 'projects');
+  await writeFile(
+    path.join(projectsDir, 'artifacts-v1', 'objects', 'source', `${masqueradingArtifactId}.blob`),
+    masqueradingSvgBytes,
+    { mode: 0o600 },
+  );
+  const artifactManifestPath = path.join(projectsDir, 'artifacts-v1', 'artifact-manifest-v1.json');
+  const artifactManifest = JSON.parse(await readFile(artifactManifestPath, 'utf8')) as {
+    schemaVersion: 1;
+    artifacts: Array<{ artifactId: string; sha256: string; sizeBytes: number }>;
+  };
+  const artEntry = artifactManifest.artifacts.find((entry) => entry.artifactId === masqueradingArtifactId)!;
+  artEntry.sha256 = masqueradingSha256;
+  artEntry.sizeBytes = masqueradingSvgBytes.byteLength;
+  await writeFile(artifactManifestPath, JSON.stringify(artifactManifest), { mode: 0o600 });
+  const seedDb = new DatabaseSync(path.join(projectsDir, 'workspace-v1.sqlite'));
+  const updatedRecord = { ...masqueradingImage.file, sha256: masqueradingSha256, sizeBytes: masqueradingSvgBytes.byteLength };
+  seedDb.prepare('UPDATE files SET sha256 = ?, size_bytes = ?, record_json = ? WHERE file_id = ?').run(
+    masqueradingSha256,
+    masqueradingSvgBytes.byteLength,
+    JSON.stringify(updatedRecord),
+    masqueradingImage.file.fileId,
+  );
+  seedDb.close();
+  repository = new ProjectRepository(projectsDir);
+  await repository.ensureInitialized();
   const png = await repository.ingestBuffer(
     project.projectId,
     'pixel.png',
@@ -147,7 +190,7 @@ test('source downloads block rejected files and apply safe browser headers and i
   assert.equal(inlineDocx.status, 200);
   assert.match(inlineDocx.headers.get('content-disposition') ?? '', /^attachment; filename="[a-zA-Z0-9._-]+"$/);
 
-  assert.equal(masqueradingImage.file.status, 'parsed', 'current ingest labels image files from extension without decoding');
+  assert.equal(masqueradingImage.file.status, 'parsed', 'legacy persisted image record simulates pre-validation data');
   const inlineMasqueradingImage = await localFetch(`${target.baseUrl}/api/files/${masqueradingImage.file.fileId}/download?inline=1`);
   assert.equal(inlineMasqueradingImage.status, 200);
   assert.match(inlineMasqueradingImage.headers.get('content-disposition') ?? '', /^attachment; filename="[a-zA-Z0-9._-]+"$/, 'unvalidated SVG bytes must not enter an inline image path');

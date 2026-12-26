@@ -80,6 +80,48 @@ export class LocalArtifactStore {
     return this.serialize(async () => this.put(input, 'source'));
   }
 
+  /**
+   * Removes a freshly published source artifact when its referencing metadata transaction
+   * fails before commit. Never deletes if `beforeUnlink` throws; returns retained bytes
+   * when unlink cannot be confirmed.
+   */
+  async discardUnreferencedSource(
+    artifactId: string,
+    beforeUnlink?: () => void,
+  ): Promise<{ unlinked: boolean; retainedBytes: number }> {
+    return this.serialize(async () => {
+      this.requireWritable();
+      const metadata = this.artifacts.get(artifactId);
+      if (!metadata || metadata.kind !== 'source') {
+        return { unlinked: true, retainedBytes: 0 };
+      }
+      const objectFilePath = this.objectPath(metadata);
+      const next = new Map(this.artifacts);
+      next.delete(artifactId);
+      await this.persistManifest(next);
+      this.artifacts = next;
+      try {
+        beforeUnlink?.();
+        await unlink(objectFilePath);
+        return { unlinked: true, retainedBytes: 0 };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          return { unlinked: true, retainedBytes: 0 };
+        }
+        let retainedBytes = metadata.sizeBytes;
+        try {
+          const st = lstatSync(objectFilePath);
+          if (st.isFile() && !st.isSymbolicLink() && Number.isSafeInteger(st.size) && st.size >= 0) {
+            retainedBytes = Math.max(st.size, metadata.sizeBytes);
+          }
+        } catch {
+          // Keep conservative metadata.sizeBytes fallback when stat fails.
+        }
+        return { unlinked: false, retainedBytes };
+      }
+    });
+  }
+
   async putDerivative(input: { projectId: string; sourceArtifactId: string; jobId: string; bytes: Buffer; validationStatus?: ValidationStatus; cleanupEligible?: boolean }): Promise<NativeArtifactMetadata> {
     return this.serialize(async () => {
       this.requireLoaded();

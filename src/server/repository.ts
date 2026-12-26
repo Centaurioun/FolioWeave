@@ -80,12 +80,18 @@ interface LegacyPersistedWorkspace {
   issueCompositions: Array<[string, IssueCompositionRecord]>;
 }
 
-export type RepositoryFaultStage = 'manifest-write' | 'manifest-rename' | 'manifest-directory-fsync';
+export type RepositoryFaultStage =
+  | 'manifest-write'
+  | 'manifest-rename'
+  | 'manifest-directory-fsync'
+  | 'blob-cleanup';
+
+export type ProjectRepositoryFaultStage = RepositoryFaultStage;
 
 export type ProjectRepositoryAccessMode = 'read-write' | 'read-only';
 
 export class WorkspaceNotInitializedError extends Error {
-  readonly code = 'WORKSPACE_NOT_INITIALIZED';
+  readonly code = 'WORKSPACE_NOT_INITIALIZED' as const;
 
   constructor(message: string) {
     super(message);
@@ -97,6 +103,50 @@ export interface ProjectRepositoryOptions {
   fault?: (stage: RepositoryFaultStage) => void;
   artifactStore?: LocalArtifactStore;
   accessMode?: ProjectRepositoryAccessMode;
+  maxStoredFiles?: number;
+  maxStoredBytes?: number;
+  maxManifestBytes?: number;
+}
+
+export interface ProjectRepositoryLimits extends ProjectRepositoryOptions {}
+
+export type SourceStorageAccountingUnreliableReason =
+  | 'REPOSITORY_NOT_INITIALIZED'
+  | 'PERSISTENCE_STATE_UNCERTAIN'
+  | 'SOURCE_STORAGE_DIRECTORY_UNREADABLE'
+  | 'SOURCE_STORAGE_ENTRY_STAT_FAILED'
+  | 'UNEXPECTED_SYMLINK_IN_SOURCE_STORAGE'
+  | 'UNEXPECTED_NON_REGULAR_ENTRY_IN_SOURCE_STORAGE'
+  | 'UNEXPECTED_NON_BLOB_ENTRY_IN_SOURCE_STORAGE'
+  | 'HARD_LINKED_SOURCE_BLOB_DETECTED'
+  | 'DUPLICATE_INODE_SOURCE_BLOB_DETECTED'
+  | 'INVALID_SOURCE_BLOB_SIZE_METADATA'
+  | 'ACTIVE_BLOB_METADATA_INCONSISTENCY'
+  | 'ACTIVE_BLOB_MISSING_ON_DISK'
+  | 'RETAINED_LEGACY_BLOB_SIZE_MISMATCH'
+  | 'MANIFEST_ACTIVE_BLOB_STATE_MISMATCH'
+  | 'STORAGE_ACCOUNTING_OVERFLOW';
+
+export interface SourceStorageAccountingSnapshot {
+  /** Regular .blob bytes belonging to active, accessible source records. */
+  activeBytes: number;
+  /** Regular .blob bytes belonging to manifest-linked rejected/unsupported legacy records. */
+  retainedLegacyBytes: number;
+  /** Regular .blob bytes not linked to any active record (orphans, failed cleanup, uncertain durability). */
+  unreferencedBytes: number;
+  /** Sum of all accounted physical regular .blob file lengths contributing to maxStoredBytes admission. */
+  totalAccountedBytes: number;
+  /** Logical count of active accessible stored source files (governs maxStoredFiles). */
+  activeFileCount: number;
+  /** Count of manifest-linked retained legacy .blob files on disk. */
+  retainedLegacyBlobCount: number;
+  /** Count of unreferenced or uncertain-outcome .blob files accounted on disk. */
+  unreferencedBlobCount: number;
+  maxStoredFiles: number;
+  maxStoredBytes: number;
+  reliable: boolean;
+  unreliableReason: SourceStorageAccountingUnreliableReason | null;
+  writerConcurrencyModel: 'single-process-single-repository-instance';
 }
 
 export const WORKSPACE_DB_FILENAME = 'workspace-v1.sqlite';
@@ -106,6 +156,10 @@ const SOURCE_FILE_ID = /^file-[a-f0-9]{8}$/;
 const SAFE_ARTIFACT_ID = /^art_[a-f0-9-]{36}$/;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
 const MAX_WORKSPACE_MANIFEST_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MAX_WORKSPACE_STORED_FILES = 256;
+const DEFAULT_MAX_WORKSPACE_STORED_BYTES = 256 * 1024 * 1024;
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
 const WORKSPACE_SCHEMA_VERSION = '1';
 
 const WORKSPACE_SCHEMA_SQL = `
@@ -121,7 +175,7 @@ CREATE TABLE IF NOT EXISTS projects (
 CREATE TABLE IF NOT EXISTS files (
   file_id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(project_id),
-  artifact_id TEXT NOT NULL,
+  artifact_id TEXT,
   sha256 TEXT NOT NULL,
   size_bytes INTEGER NOT NULL,
   kind TEXT NOT NULL,
@@ -192,6 +246,7 @@ interface PreparedStatements {
   findCompositionByJobId: StatementSync;
   upsertIssueComposition: StatementSync;
   listAllFiles: StatementSync;
+  getPersistedMetadataBytes: StatementSync;
 }
 
 type DbRow = Record<string, string | number | null>;
@@ -229,16 +284,54 @@ function fsyncDirectorySync(dirPath: string): void {
   }
 }
 
-function sniffPdfHeaderFromFile(filePath: string): boolean {
+function sniffFilePrefixFromFile(filePath: string, expected: Buffer): boolean {
   const stat = lstatSync(filePath);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0) {
     throw new Error('Unsafe source upload file');
   }
   const fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
   try {
-    const header = Buffer.alloc(5);
-    const bytesRead = readSync(fd, header, 0, 5, 0);
-    return bytesRead === 5 && header.toString('ascii') === '%PDF-';
+    const header = Buffer.alloc(expected.length);
+    const bytesRead = readSync(fd, header, 0, expected.length, 0);
+    return bytesRead === expected.length && header.equals(expected);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function sniffPdfHeaderFromFile(filePath: string): boolean {
+  return sniffFilePrefixFromFile(filePath, Buffer.from('%PDF-', 'ascii'));
+}
+
+function sniffPngHeaderFromFile(filePath: string): boolean {
+  return sniffFilePrefixFromFile(filePath, PNG_MAGIC);
+}
+
+function sniffJpegHeaderFromFile(filePath: string): boolean {
+  return sniffFilePrefixFromFile(filePath, JPEG_MAGIC);
+}
+
+function hashPrivateSourceFileSync(filePath: string): { sha256: string; sizeBytes: number } {
+  const before = lstatSync(filePath);
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
+    throw new Error('Unsafe source upload file');
+  }
+  const fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    const after = fstatSync(fd);
+    if (!after.isFile() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino) {
+      throw new Error('Source upload file changed during read');
+    }
+    const hasher = crypto.createHash('sha256');
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let sizeBytes = 0;
+    while (true) {
+      const bytesRead = readSync(fd, chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      hasher.update(chunk.subarray(0, bytesRead));
+      sizeBytes += bytesRead;
+    }
+    return { sha256: hasher.digest('hex'), sizeBytes };
   } finally {
     closeSync(fd);
   }
@@ -267,6 +360,15 @@ export class ProjectRepository {
   private primaryArtifactStore: LocalArtifactStore | null = null;
   private fallbackArtifactStore: LocalArtifactStore | null = null;
   private derivedArchetypeCache = new Map<string, { sha256: string; archetypes: LayoutArchetype[] }>();
+  private activeBlobBytes = 0;
+  private activeFileCount = 0;
+  private retainedLegacyBlobBytes = 0;
+  private retainedLegacyBlobCount = 0;
+  private unreferencedBlobBytes = 0;
+  private unreferencedBlobCount = 0;
+  private accountingReliable = false;
+  private accountingUnreliableReason: SourceStorageAccountingUnreliableReason | null = null;
+  private admissionQueue: Promise<void> = Promise.resolve();
   private persistenceUncertain = false;
   private uncertainHiddenProjectIds = new Set<string>();
   private uncertainCompositionOverrides = new Map<string, IssueCompositionRecord | undefined>();
@@ -276,6 +378,9 @@ export class ProjectRepository {
   private dataRoot: string;
   private readonly fault?: (stage: RepositoryFaultStage) => void;
   private readonly accessModeValue: ProjectRepositoryAccessMode;
+  private readonly maxStoredFiles: number;
+  private readonly maxStoredBytes: number;
+  private readonly maxManifestBytes: number;
 
   constructor(
     dataRoot = path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1'),
@@ -284,20 +389,31 @@ export class ProjectRepository {
   ) {
     if (!path.isAbsolute(dataRoot)) throw new Error('Project data root must be absolute');
     this.dataRoot = path.resolve(dataRoot);
+    let mergedOptions: ProjectRepositoryOptions;
     if (typeof faultOrOptions === 'function') {
       this.fault = faultOrOptions;
-      this.accessModeValue = options.accessMode ?? 'read-write';
-      if (options.artifactStore) {
-        this.primaryArtifactStore = options.artifactStore;
-      }
+      mergedOptions = options;
     } else {
-      const mergedOptions = { ...faultOrOptions, ...options };
+      mergedOptions = { ...faultOrOptions, ...options };
       this.fault = mergedOptions.fault;
-      this.accessModeValue = mergedOptions.accessMode ?? 'read-write';
-      if (mergedOptions.artifactStore) {
-        this.primaryArtifactStore = mergedOptions.artifactStore;
-      }
     }
+    this.accessModeValue = mergedOptions.accessMode ?? 'read-write';
+    if (mergedOptions.artifactStore) {
+      this.primaryArtifactStore = mergedOptions.artifactStore;
+    }
+    this.maxStoredFiles = mergedOptions.maxStoredFiles ?? DEFAULT_MAX_WORKSPACE_STORED_FILES;
+    this.maxStoredBytes = mergedOptions.maxStoredBytes ?? DEFAULT_MAX_WORKSPACE_STORED_BYTES;
+    if (
+      mergedOptions.maxManifestBytes !== undefined &&
+      (!Number.isSafeInteger(mergedOptions.maxManifestBytes) ||
+        mergedOptions.maxManifestBytes <= 0 ||
+        mergedOptions.maxManifestBytes > MAX_WORKSPACE_MANIFEST_BYTES)
+    ) {
+      throw new Error(
+        `Invalid maxManifestBytes limit: must be a positive integer <= ${MAX_WORKSPACE_MANIFEST_BYTES}`,
+      );
+    }
+    this.maxManifestBytes = mergedOptions.maxManifestBytes ?? MAX_WORKSPACE_MANIFEST_BYTES;
   }
 
   get accessMode(): ProjectRepositoryAccessMode {
@@ -326,6 +442,9 @@ export class ProjectRepository {
       this.fallbackArtifactStore = this.primaryArtifactStore;
     }
     this.primaryArtifactStore = store;
+    if (this.initialized && this.stmts) {
+      this.reconcileSourceStorageDirectory();
+    }
   }
 
   configureDataRoot(root: string): void {
@@ -377,14 +496,20 @@ export class ProjectRepository {
   }
 
   private async ensureArtifactStoreLoaded(): Promise<LocalArtifactStore> {
+    let loadedNow = false;
     if (!this.primaryArtifactStore) {
       this.primaryArtifactStore = new LocalArtifactStore(path.join(this.dataRoot, 'artifacts-v1'));
     }
     if (!this.primaryArtifactStore.isLoaded) {
       await this.primaryArtifactStore.load();
+      loadedNow = true;
     }
     if (this.fallbackArtifactStore && !this.fallbackArtifactStore.isLoaded) {
       await this.fallbackArtifactStore.load();
+      loadedNow = true;
+    }
+    if (loadedNow && this.initialized && this.stmts) {
+      this.reconcileSourceStorageDirectory();
     }
     return this.primaryArtifactStore;
   }
@@ -487,6 +612,7 @@ export class ProjectRepository {
 
     await this.ensureArtifactStoreLoaded();
     this.createFreshDatabase(dbPath);
+    this.reconcileSourceStorageDirectory();
     await this.seedDemoWorkspace();
     this.initialized = true;
   }
@@ -519,6 +645,7 @@ export class ProjectRepository {
       this.db = db;
       this.stmts = this.prepareStatements(db);
       this.validatePersistedMetadataOnStartup();
+      this.reconcileSourceStorageDirectory();
     } catch (error) {
       try { db.close(); } catch { /* ignore close error */ }
       this.db = null;
@@ -575,25 +702,30 @@ export class ProjectRepository {
       projectIds.add(project.projectId);
     }
 
+    if (this.getPersistedMetadataBytes() > this.maxManifestBytes) {
+      throw new Error('Persisted project manifest exceeds the supported size limit');
+    }
+
     const fileRows = stmts.listAllFiles.all() as DbRow[];
     const fileProjectById = new Map<string, string>();
     for (const row of fileRows) {
       const fileId = String(row.file_id);
       const projectId = String(row.project_id);
-      const artifactId = String(row.artifact_id);
+      const artifactId = row.artifact_id === null || row.artifact_id === undefined ? null : String(row.artifact_id);
       const sha256 = String(row.sha256);
       const sizeBytes = Number(row.size_bytes);
+      const parsed = UploadedFileRecordSchema.parse(JSON.parse(String(row.record_json)));
+      const isInactive = parsed.status === 'rejected' || parsed.status === 'unsupported';
       if (
         !SOURCE_FILE_ID.test(fileId) ||
         !projectIds.has(projectId) ||
-        !SAFE_ARTIFACT_ID.test(artifactId) ||
+        (artifactId !== null ? !SAFE_ARTIFACT_ID.test(artifactId) : !isInactive) ||
         !SHA256_HEX.test(sha256) ||
         !Number.isSafeInteger(sizeBytes) ||
         sizeBytes < 0
       ) {
         throw new Error('Persisted source file identity or project reference is invalid');
       }
-      const parsed = UploadedFileRecordSchema.parse(JSON.parse(String(row.record_json)));
       if (
         parsed.fileId !== fileId ||
         parsed.projectId !== projectId ||
@@ -642,7 +774,7 @@ export class ProjectRepository {
     ) {
       throw new Error('Unsafe persisted project manifest');
     }
-    if (manifestStat.size > MAX_WORKSPACE_MANIFEST_BYTES) {
+    if (manifestStat.size > this.maxManifestBytes) {
       throw new Error('Persisted project manifest exceeds the supported size limit');
     }
     const manifestFd = openSync(legacyManifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
@@ -729,7 +861,10 @@ export class ProjectRepository {
     }
 
     const blobsDir = path.join(this.dataRoot, LEGACY_SOURCES_DIR);
-    if (parsed.files.length > 0) {
+    const activeLegacyFiles = parsed.files.filter(
+      (file) => file.status !== 'rejected' && file.status !== 'unsupported',
+    );
+    if (activeLegacyFiles.length > 0) {
       const blobDirStat = lstatSync(blobsDir);
       if (!blobDirStat.isDirectory() || blobDirStat.isSymbolicLink() || (blobDirStat.mode & 0o077) !== 0) {
         throw new Error('Unsafe project source storage directory');
@@ -737,8 +872,12 @@ export class ProjectRepository {
     }
 
     const artifactStore = await this.ensureArtifactStoreLoaded();
-    const artifactIdsByFileId = new Map<string, string>();
+    const artifactIdsByFileId = new Map<string, string | null>();
     for (const file of parsed.files) {
+      if (file.status === 'rejected' || file.status === 'unsupported') {
+        artifactIdsByFileId.set(file.fileId, null);
+        continue;
+      }
       const blobPath = path.join(blobsDir, `${file.fileId}.blob`);
       const blobStat = lstatSync(blobPath);
       if (!blobStat.isFile() || blobStat.isSymbolicLink() || blobStat.nlink !== 1 || (blobStat.mode & 0o077) !== 0) {
@@ -806,7 +945,7 @@ export class ProjectRepository {
           insertFile.run(
             file.fileId,
             file.projectId,
-            artifactIdsByFileId.get(file.fileId)!,
+            artifactIdsByFileId.get(file.fileId) ?? null,
             file.sha256,
             file.sizeBytes,
             file.kind,
@@ -897,19 +1036,19 @@ export class ProjectRepository {
     });
 
     const idmlBuf1 = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
-    const resIdml1 = await this.ingestBuffer(demoProjectId, 'sayi48_forma02_yetim_oykulu.idml', idmlBuf1, true);
+    const resIdml1 = await this.ingestBufferInternal(demoProjectId, 'sayi48_forma02_yetim_oykulu.idml', idmlBuf1, true);
 
     const idmlBuf2 = await buildSyntheticIdmlBuffer('threaded-story');
-    await this.ingestBuffer(demoProjectId, 'sayi47_forma03_zincirli_akis.idml', idmlBuf2, true);
+    await this.ingestBufferInternal(demoProjectId, 'sayi47_forma03_zincirli_akis.idml', idmlBuf2, true);
 
     const docxBuf1 = await buildSyntheticDocxBuffer('simple-article');
-    const resDocx1 = await this.ingestBuffer(demoProjectId, 'makale01_anadolu_brutalizm.docx', docxBuf1, true);
+    const resDocx1 = await this.ingestBufferInternal(demoProjectId, 'makale01_anadolu_brutalizm.docx', docxBuf1, true);
 
     const docxBuf2 = await buildSyntheticDocxBuffer('complex-article');
-    const resDocx2 = await this.ingestBuffer(demoProjectId, 'makale02_kursun_hurufat_soylesi.docx', docxBuf2, true);
+    const resDocx2 = await this.ingestBufferInternal(demoProjectId, 'makale02_kursun_hurufat_soylesi.docx', docxBuf2, true);
 
     const pdfBuf = buildSampleSourceProofPdfBuffer();
-    await this.ingestBuffer(demoProjectId, 'sayi48_s24_25_kaynak_prova.pdf', pdfBuf, true);
+    await this.ingestBufferInternal(demoProjectId, 'sayi48_s24_25_kaynak_prova.pdf', pdfBuf, true);
 
     const archetypes = getSampleArchetypes();
     const art1 = resDocx1.article!;
@@ -1027,6 +1166,16 @@ export class ProjectRepository {
          ON CONFLICT(composition_id) DO UPDATE SET record_json = excluded.record_json`,
       ),
       listAllFiles: db.prepare('SELECT file_id, project_id, artifact_id, sha256, size_bytes, kind, record_json FROM files ORDER BY rowid ASC'),
+      getPersistedMetadataBytes: db.prepare(`
+        SELECT
+          (SELECT COALESCE(SUM(LENGTH(CAST(record_json AS BLOB))), 0) FROM projects) +
+          (SELECT COALESCE(SUM(LENGTH(CAST(record_json AS BLOB))), 0) FROM files) +
+          (SELECT COALESCE(SUM(LENGTH(CAST(report_json AS BLOB))), 0) FROM idml_reports) +
+          (SELECT COALESCE(SUM(LENGTH(CAST(article_json AS BLOB))), 0) FROM articles) +
+          (SELECT COALESCE(SUM(LENGTH(CAST(plan_json AS BLOB))), 0) FROM issue_plans) +
+          (SELECT COALESCE(SUM(LENGTH(CAST(profile_json AS BLOB))), 0) FROM design_profiles) +
+          (SELECT COALESCE(SUM(LENGTH(CAST(record_json AS BLOB))), 0) FROM issue_compositions) AS total_bytes
+      `),
     };
   }
 
@@ -1060,6 +1209,7 @@ export class ProjectRepository {
       throw new Error('Legacy workspace requires async ensureInitialized() before writing');
     } else {
       this.createFreshDatabase(dbPath);
+      this.reconcileSourceStorageDirectory();
     }
     this.initialized = true;
   }
@@ -1079,6 +1229,12 @@ export class ProjectRepository {
     try {
       this.fault?.('manifest-write');
       const result = fn();
+      const metadataBytes = this.getPersistedMetadataBytes();
+      if (metadataBytes > this.maxManifestBytes) {
+        throw new Error(
+          `CALISMA_ALANI_MANIFEST_LIMITI_ASILDI: Çalışma alanı manifest boyutu (${metadataBytes} bayt) desteklenen sınırı (${this.maxManifestBytes} bayt) aşıyor.`,
+        );
+      }
       this.fault?.('manifest-rename');
       db.exec('COMMIT;');
       committed = true;
@@ -1139,11 +1295,278 @@ export class ProjectRepository {
     }
     this.stmts = null;
     this.derivedArchetypeCache.clear();
+    this.activeBlobBytes = 0;
+    this.activeFileCount = 0;
+    this.retainedLegacyBlobBytes = 0;
+    this.retainedLegacyBlobCount = 0;
+    this.unreferencedBlobBytes = 0;
+    this.unreferencedBlobCount = 0;
+    this.accountingReliable = false;
+    this.accountingUnreliableReason = null;
     this.initialized = false;
   }
 
   private assertWritable(): void {
-    if (this.isReadOnly) throw new Error('REPOSITORY_READ_ONLY');
+    if (this.isReadOnly) {
+      throw new Error('REPOSITORY_READ_ONLY: Bu depo salt okunur kipte açıldı; yazma işlemleri engellendi.');
+    }
+  }
+
+  getPersistedMetadataBytes(): number {
+    if (!this.stmts) return 0;
+    const row = this.stmts.getPersistedMetadataBytes.get() as DbRow | undefined;
+    return Number(row?.total_bytes ?? 0);
+  }
+
+  /**
+   * Returns a path-free aggregate view of physical regular `.blob` byte accounting and logical
+   * active file count for this repository instance.
+   */
+  getSourceStorageAccounting(): SourceStorageAccountingSnapshot {
+    const totalAccountedBytes = this.activeBlobBytes + this.retainedLegacyBlobBytes + this.unreferencedBlobBytes;
+    const reliable = this.initialized && this.accountingReliable && !this.persistenceUncertain;
+    const unreliableReason: SourceStorageAccountingUnreliableReason | null = !this.initialized
+      ? 'REPOSITORY_NOT_INITIALIZED'
+      : this.persistenceUncertain
+        ? 'PERSISTENCE_STATE_UNCERTAIN'
+        : this.accountingUnreliableReason;
+    return {
+      activeBytes: this.activeBlobBytes,
+      retainedLegacyBytes: this.retainedLegacyBlobBytes,
+      unreferencedBytes: this.unreferencedBlobBytes,
+      totalAccountedBytes,
+      activeFileCount: this.activeFileCount,
+      retainedLegacyBlobCount: this.retainedLegacyBlobCount,
+      unreferencedBlobCount: this.unreferencedBlobCount,
+      maxStoredFiles: this.maxStoredFiles,
+      maxStoredBytes: this.maxStoredBytes,
+      reliable,
+      unreliableReason,
+      writerConcurrencyModel: 'single-process-single-repository-instance',
+    };
+  }
+
+  /**
+   * Non-destructively reconciles unified source artifact `.blob` file lengths against the
+   * repository's persisted SQLite metadata without modifying historical files.
+   */
+  reconcileSourceStorageAccounting(): SourceStorageAccountingSnapshot {
+    if (!this.initialized) {
+      return this.getSourceStorageAccounting();
+    }
+    this.reconcileSourceStorageDirectory();
+    return this.getSourceStorageAccounting();
+  }
+
+  private getSourceStorageDirectories(): string[] {
+    const dirs = new Set<string>();
+    if (this.primaryArtifactStore) {
+      dirs.add(path.join(this.primaryArtifactStore.getRoot(), 'objects', 'source'));
+    }
+    if (this.fallbackArtifactStore) {
+      dirs.add(path.join(this.fallbackArtifactStore.getRoot(), 'objects', 'source'));
+    }
+    if (dirs.size === 0) {
+      dirs.add(path.join(this.dataRoot, 'artifacts-v1', 'objects', 'source'));
+    }
+    return [...dirs];
+  }
+
+  private reconcileSourceStorageDirectory(): void {
+    const stmts = this.stmts;
+    if (!stmts) {
+      this.accountingReliable = false;
+      this.accountingUnreliableReason = 'REPOSITORY_NOT_INITIALIZED';
+      return;
+    }
+
+    const fileRows = stmts.listAllFiles.all() as DbRow[];
+    const activeByArtifactId = new Map<string, { fileId: string; sizeBytes: number }>();
+    const activeByFileId = new Map<string, { artifactId: string; sizeBytes: number }>();
+    const inactiveByFileId = new Map<string, { sizeBytes: number }>();
+    for (const row of fileRows) {
+      const fileId = String(row.file_id);
+      const sizeBytes = Number(row.size_bytes);
+      const artifactId = row.artifact_id === null || row.artifact_id === undefined ? null : String(row.artifact_id);
+      const record = JSON.parse(String(row.record_json)) as UploadedFileRecord;
+      if (record.status === 'rejected' || record.status === 'unsupported' || artifactId === null) {
+        inactiveByFileId.set(fileId, { sizeBytes });
+      } else {
+        activeByArtifactId.set(artifactId, { fileId, sizeBytes });
+        activeByFileId.set(fileId, { artifactId, sizeBytes });
+      }
+    }
+
+    let activeBytes = 0;
+    let retainedLegacyBytes = 0;
+    let retainedLegacyBlobCount = 0;
+    let unreferencedBytes = 0;
+    let unreferencedBlobCount = 0;
+    let unreliableReason: SourceStorageAccountingUnreliableReason | null = null;
+    const recordUnreliable = (reason: SourceStorageAccountingUnreliableReason) => {
+      if (unreliableReason === null) unreliableReason = reason;
+    };
+
+    const seenActiveArtifactIds = new Set<string>();
+    const seenInodes = new Set<string>();
+    const sourceDirs = this.getSourceStorageDirectories();
+
+    for (const blobsDir of sourceDirs) {
+      let entries: string[];
+      try {
+        entries = readdirSync(blobsDir);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && activeByArtifactId.size === 0) {
+          continue;
+        }
+        this.accountingReliable = false;
+        this.accountingUnreliableReason = 'SOURCE_STORAGE_DIRECTORY_UNREADABLE';
+        return;
+      }
+
+      for (const entryName of entries) {
+        const entryPath = path.join(blobsDir, entryName);
+        let st;
+        try {
+          st = lstatSync(entryPath);
+        } catch {
+          recordUnreliable('SOURCE_STORAGE_ENTRY_STAT_FAILED');
+          continue;
+        }
+
+        if (st.isSymbolicLink()) {
+          recordUnreliable('UNEXPECTED_SYMLINK_IN_SOURCE_STORAGE');
+          continue;
+        }
+        if (!st.isFile()) {
+          recordUnreliable('UNEXPECTED_NON_REGULAR_ENTRY_IN_SOURCE_STORAGE');
+          continue;
+        }
+        if (!entryName.endsWith('.blob')) {
+          recordUnreliable('UNEXPECTED_NON_BLOB_ENTRY_IN_SOURCE_STORAGE');
+          continue;
+        }
+        if (st.nlink !== 1) {
+          recordUnreliable('HARD_LINKED_SOURCE_BLOB_DETECTED');
+          continue;
+        }
+        if (!Number.isSafeInteger(st.size) || st.size < 0) {
+          recordUnreliable('INVALID_SOURCE_BLOB_SIZE_METADATA');
+          continue;
+        }
+        if (st.ino !== 0) {
+          const inodeKey = `${st.dev}:${st.ino}`;
+          if (seenInodes.has(inodeKey)) {
+            recordUnreliable('DUPLICATE_INODE_SOURCE_BLOB_DETECTED');
+            continue;
+          }
+          seenInodes.add(inodeKey);
+        }
+
+        const stem = entryName.slice(0, -'.blob'.length);
+        const activeByArt = activeByArtifactId.get(stem);
+        if (activeByArt !== undefined) {
+          if (st.size !== activeByArt.sizeBytes) {
+            recordUnreliable('ACTIVE_BLOB_METADATA_INCONSISTENCY');
+          }
+          activeBytes += st.size;
+          seenActiveArtifactIds.add(stem);
+          continue;
+        }
+
+        const inactiveRecord = inactiveByFileId.get(stem);
+        if (inactiveRecord !== undefined) {
+          retainedLegacyBytes += st.size;
+          retainedLegacyBlobCount += 1;
+          if (st.size !== inactiveRecord.sizeBytes) {
+            recordUnreliable('RETAINED_LEGACY_BLOB_SIZE_MISMATCH');
+          }
+          continue;
+        }
+
+        if (activeByFileId.has(stem)) {
+          unreferencedBytes += st.size;
+          unreferencedBlobCount += 1;
+          recordUnreliable('MANIFEST_ACTIVE_BLOB_STATE_MISMATCH');
+          continue;
+        }
+
+        unreferencedBytes += st.size;
+        unreferencedBlobCount += 1;
+      }
+    }
+
+    if (seenActiveArtifactIds.size !== activeByArtifactId.size) {
+      recordUnreliable('ACTIVE_BLOB_MISSING_ON_DISK');
+    }
+
+    const total = activeBytes + retainedLegacyBytes + unreferencedBytes;
+    if (
+      !Number.isSafeInteger(activeBytes) ||
+      !Number.isSafeInteger(retainedLegacyBytes) ||
+      !Number.isSafeInteger(unreferencedBytes) ||
+      !Number.isSafeInteger(total)
+    ) {
+      recordUnreliable('STORAGE_ACCOUNTING_OVERFLOW');
+    }
+
+    this.activeBlobBytes = activeBytes;
+    this.activeFileCount = activeByArtifactId.size;
+    this.retainedLegacyBlobBytes = retainedLegacyBytes;
+    this.retainedLegacyBlobCount = retainedLegacyBlobCount;
+    this.unreferencedBlobBytes = unreferencedBytes;
+    this.unreferencedBlobCount = unreferencedBlobCount;
+    this.accountingReliable = unreliableReason === null;
+    this.accountingUnreliableReason = unreliableReason;
+  }
+
+  private assertWorkspaceQuota(incomingBytes: number): void {
+    if (this.persistenceUncertain) {
+      throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
+    }
+    if (!this.accountingReliable) {
+      throw new Error(
+        `CALISMA_ALANI_DEPOLAMA_MUHASEBESI_GUVENILIR_DEGIL: Kaynak depolama muhasebesi doğrulanamadı (${this.accountingUnreliableReason ?? 'UNKNOWN'}); yeni depolama artıran yazmalar durduruldu.`,
+      );
+    }
+    if (this.activeFileCount + 1 > this.maxStoredFiles) {
+      throw new Error(
+        `CALISMA_ALANI_DOSYA_LIMITI_ASILDI: Çalışma alanında en fazla ${this.maxStoredFiles} kaynak dosya saklanabilir.`,
+      );
+    }
+    const totalAccountedBytes = this.activeBlobBytes + this.retainedLegacyBlobBytes + this.unreferencedBlobBytes;
+    if (
+      !Number.isSafeInteger(totalAccountedBytes) ||
+      !Number.isSafeInteger(incomingBytes) ||
+      incomingBytes < 0 ||
+      totalAccountedBytes > Number.MAX_SAFE_INTEGER - incomingBytes
+    ) {
+      this.accountingReliable = false;
+      this.accountingUnreliableReason = 'STORAGE_ACCOUNTING_OVERFLOW';
+      throw new Error(
+        'CALISMA_ALANI_DEPOLAMA_MUHASEBESI_GUVENILIR_DEGIL: Kaynak depolama muhasebesi doğrulanamadı (STORAGE_ACCOUNTING_OVERFLOW); yeni depolama artıran yazmalar durduruldu.',
+      );
+    }
+    if (totalAccountedBytes + incomingBytes > this.maxStoredBytes) {
+      throw new Error(
+        `CALISMA_ALANI_DEPOLAMA_LIMITI_ASILDI: Çalışma alanı depolama kotası (${this.maxStoredBytes} bayt) aşıldı.`,
+      );
+    }
+  }
+
+  private async serializeAdmission<T>(operation: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const prior = this.admissionQueue;
+    this.admissionQueue = prior.then(() => next);
+    await prior;
+    try {
+      return await operation();
+    } finally {
+      release();
+    }
   }
 
   listProjects(): ProjectRecord[] {
@@ -1389,12 +1812,32 @@ export class ProjectRepository {
 
     if (lower.endsWith('.pdf')) {
       const hasValidPdfHeader = source?.bytes
-        ? source.bytes.subarray(0, 5).toString('ascii') === '%PDF-'
+        ? source.bytes.length >= 5 && source.bytes.subarray(0, 5).toString('ascii') === '%PDF-'
         : source?.sourceFilePath
           ? sniffPdfHeaderFromFile(source.sourceFilePath)
           : (await resolveBytesForParsing()).subarray(0, 5).toString('ascii') === '%PDF-';
       if (!hasValidPdfHeader) {
         throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
+      }
+    }
+    if (lower.endsWith('.png')) {
+      const hasValidPngHeader = source?.bytes
+        ? source.bytes.length >= PNG_MAGIC.length && source.bytes.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)
+        : source?.sourceFilePath
+          ? sniffPngHeaderFromFile(source.sourceFilePath)
+          : (await resolveBytesForParsing()).subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC);
+      if (!hasValidPngHeader) {
+        throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .png olmasına rağmen geçerli PNG imzası taşımıyor.');
+      }
+    }
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+      const hasValidJpegHeader = source?.bytes
+        ? source.bytes.length >= JPEG_MAGIC.length && source.bytes.subarray(0, JPEG_MAGIC.length).equals(JPEG_MAGIC)
+        : source?.sourceFilePath
+          ? sniffJpegHeaderFromFile(source.sourceFilePath)
+          : (await resolveBytesForParsing()).subarray(0, JPEG_MAGIC.length).equals(JPEG_MAGIC);
+      if (!hasValidJpegHeader) {
+        throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .jpg/.jpeg olmasına rağmen geçerli JPEG imzası taşımıyor.');
       }
     }
 
@@ -1405,6 +1848,7 @@ export class ProjectRepository {
 
     const persistFile = (
       record: UploadedFileRecord,
+      artifactId: string | null,
       extras?: { idmlReport?: IdmlInspectionReport; article?: StructuredArticle },
     ) => {
       this.runWriteTransaction(() => {
@@ -1412,7 +1856,7 @@ export class ProjectRepository {
         s.insertFile.run(
           record.fileId,
           record.projectId,
-          artifact.artifactId,
+          artifactId,
           record.sha256,
           record.sizeBytes,
           record.kind,
@@ -1430,6 +1874,10 @@ export class ProjectRepository {
           );
         }
       });
+      if (artifactId !== null) {
+        this.activeBlobBytes += record.sizeBytes;
+        this.activeFileCount += 1;
+      }
     };
 
     if (lower.endsWith('.indd') || lower.endsWith('.indt')) {
@@ -1449,7 +1897,7 @@ export class ProjectRepository {
           'Doğrudan .indd/.indt ikili (binary) dosyaları tarayıcıda ayrıştırılamaz. Lütfen InDesign üzerinden .idml olarak dışa aktarın veya Faz D yerel InDesign UXP adaptörünü bekleyin.',
         isSampleData,
       };
-      persistFile(record);
+      persistFile(record, null);
       return { file: record };
     }
 
@@ -1479,7 +1927,7 @@ export class ProjectRepository {
               : 'IDML yapısal olarak eksiksiz ayrıştırıldı.',
           isSampleData,
         };
-        persistFile(record, { idmlReport: report });
+        persistFile(record, artifact.artifactId, { idmlReport: report });
         return { file: record, idmlReport: report };
       } catch (err) {
         const record: UploadedFileRecord = {
@@ -1497,7 +1945,7 @@ export class ProjectRepository {
           statusMessage: (err as Error).message,
           isSampleData,
         };
-        persistFile(record);
+        persistFile(record, null);
         throw err;
       }
     }
@@ -1527,7 +1975,7 @@ export class ProjectRepository {
           statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
           isSampleData,
         };
-        persistFile(record, { article });
+        persistFile(record, artifact.artifactId, { article });
         return { file: record, article };
       } catch (err) {
         const record: UploadedFileRecord = {
@@ -1545,7 +1993,7 @@ export class ProjectRepository {
           statusMessage: (err as Error).message,
           isSampleData,
         };
-        persistFile(record);
+        persistFile(record, null);
         throw err;
       }
     }
@@ -1566,7 +2014,7 @@ export class ProjectRepository {
         statusMessage: 'Kullanıcı tarafından sağlanan kaynak PDF provası (Source Proof).',
         isSampleData,
       };
-      persistFile(record);
+      persistFile(record, artifact.artifactId);
       return { file: record };
     }
 
@@ -1587,8 +2035,301 @@ export class ProjectRepository {
         statusMessage: 'Görsel varlığı kaynak bütünlüğü korunarak kaydedildi.',
         isSampleData,
       };
-      persistFile(record);
+      persistFile(record, artifact.artifactId);
       return { file: record };
+    }
+
+    throw new Error(
+      `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg.`,
+    );
+  }
+
+  private persistMetadataOnlyFile(record: UploadedFileRecord): void {
+    this.runWriteTransaction(() => {
+      const s = this.requireStatements();
+      s.insertFile.run(
+        record.fileId,
+        record.projectId,
+        null,
+        record.sha256,
+        record.sizeBytes,
+        record.kind,
+        JSON.stringify(record),
+      );
+    });
+  }
+
+  private async publishAndPersistAcceptedSource(
+    projectId: string,
+    record: UploadedFileRecord,
+    input: { bytes: Buffer } | { sourceFilePath: string },
+    extras?: { idmlReport?: IdmlInspectionReport; article?: StructuredArticle },
+    targetArtifactStore?: LocalArtifactStore,
+  ): Promise<NativeArtifactMetadata> {
+    return this.serializeAdmission(async () => {
+      this.assertWorkspaceQuota(record.sizeBytes);
+      const artifactStore = targetArtifactStore ?? (await this.ensureArtifactStoreLoaded());
+      if (!artifactStore.isLoaded) {
+        await artifactStore.load();
+      }
+      const artifact =
+        'bytes' in input
+          ? await artifactStore.putSource({ projectId, bytes: input.bytes })
+          : await artifactStore.putSource({ projectId, sourceFilePath: input.sourceFilePath });
+      if (artifact.sha256 !== record.sha256 || artifact.sizeBytes !== record.sizeBytes) {
+        await artifactStore.discardUnreferencedSource(artifact.artifactId);
+        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
+      }
+      try {
+        this.runWriteTransaction(() => {
+          const s = this.requireStatements();
+          s.insertFile.run(
+            record.fileId,
+            record.projectId,
+            artifact.artifactId,
+            record.sha256,
+            record.sizeBytes,
+            record.kind,
+            JSON.stringify(record),
+          );
+          if (extras?.idmlReport) {
+            s.insertIdmlReport.run(record.fileId, extras.idmlReport.sha256, JSON.stringify(extras.idmlReport));
+          }
+          if (extras?.article) {
+            s.insertArticle.run(
+              extras.article.articleId,
+              extras.article.sourceFileId,
+              extras.article.sourceSha256,
+              JSON.stringify(extras.article),
+            );
+          }
+        });
+      } catch (error) {
+        if (this.persistenceUncertain) {
+          this.unreferencedBlobBytes += record.sizeBytes;
+          this.unreferencedBlobCount += 1;
+        } else {
+          const cleanup = await artifactStore.discardUnreferencedSource(
+            artifact.artifactId,
+            () => this.fault?.('blob-cleanup'),
+          );
+          if (!cleanup.unlinked) {
+            this.unreferencedBlobBytes += cleanup.retainedBytes;
+            this.unreferencedBlobCount += 1;
+          }
+        }
+        throw error;
+      }
+      this.activeBlobBytes += record.sizeBytes;
+      this.activeFileCount += 1;
+      return artifact;
+    });
+  }
+
+  async ingestFilePath(
+    projectId: string,
+    originalName: string,
+    sourceFilePath: string,
+    isSampleData: boolean,
+    targetArtifactStore?: LocalArtifactStore,
+  ): Promise<{
+    file: UploadedFileRecord;
+    idmlReport?: IdmlInspectionReport;
+    article?: StructuredArticle;
+    artifact?: NativeArtifactMetadata;
+  }> {
+    this.assertWritable();
+    if (!this.initialized) await this.ensureInitialized();
+    const stmts = this.requireStatements();
+    if (!stmts.getProject.get(projectId)) {
+      throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
+    }
+
+    const sanitizedName = sanitizeFilename(originalName);
+    const lower = sanitizedName.toLowerCase();
+    if (!/\.(idml|zip|docx|pdf|png|jpe?g|indt|indd)$/.test(lower)) {
+      throw new Error(
+        `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg, .indd.`,
+      );
+    }
+    if (lower.endsWith('.pdf') && !sniffPdfHeaderFromFile(sourceFilePath)) {
+      throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
+    }
+    if (lower.endsWith('.png') && !sniffPngHeaderFromFile(sourceFilePath)) {
+      throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .png olmasına rağmen geçerli PNG imzası taşımıyor.');
+    }
+    if ((lower.endsWith('.jpg') || lower.endsWith('.jpeg')) && !sniffJpegHeaderFromFile(sourceFilePath)) {
+      throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .jpg/.jpeg olmasına rağmen geçerli JPEG imzası taşımıyor.');
+    }
+
+    const fileId = `file-${crypto.randomUUID().slice(0, 8)}`;
+    const uploadedAt = new Date().toISOString();
+
+    if (lower.endsWith('.indd') || lower.endsWith('.indt')) {
+      const { sha256, sizeBytes } = hashPrivateSourceFileSync(sourceFilePath);
+      const record: UploadedFileRecord = {
+        fileId,
+        projectId,
+        originalName,
+        sanitizedName,
+        kind: 'unsupported',
+        mimeType: 'application/x-indesign',
+        sizeBytes,
+        sha256,
+        uploadedAt,
+        status: 'unsupported',
+        proofKind: 'none',
+        statusMessage:
+          'Doğrudan .indd/.indt ikili (binary) dosyaları tarayıcıda ayrıştırılamaz. Lütfen InDesign üzerinden .idml olarak dışa aktarın veya Faz D yerel InDesign UXP adaptörünü bekleyin.',
+        isSampleData,
+      };
+      this.persistMetadataOnlyFile(record);
+      return { file: record };
+    }
+
+    if (lower.endsWith('.idml') || lower.endsWith('.zip')) {
+      const buffer = readPrivateSourceFileSync(sourceFilePath);
+      const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+      const sizeBytes = buffer.byteLength;
+      let report: IdmlInspectionReport;
+      try {
+        report = await inspectIdmlBuffer(buffer, {
+          fileId,
+          fileName: sanitizedName,
+          isSampleData,
+        });
+      } catch (err) {
+        const record: UploadedFileRecord = {
+          fileId,
+          projectId,
+          originalName,
+          sanitizedName,
+          kind: 'idml',
+          mimeType: 'application/octet-stream',
+          sizeBytes,
+          sha256,
+          uploadedAt,
+          status: 'rejected',
+          proofKind: 'none',
+          statusMessage: (err as Error).message,
+          isSampleData,
+        };
+        this.persistMetadataOnlyFile(record);
+        throw err;
+      }
+      const record: UploadedFileRecord = {
+        fileId,
+        projectId,
+        originalName,
+        sanitizedName,
+        kind: 'idml',
+        mimeType: 'application/vnd.adobe.indesign-idml-package',
+        sizeBytes,
+        sha256,
+        uploadedAt,
+        status: report.status,
+        proofKind: 'approximate-idml-preview',
+        statusMessage:
+          report.findings.length > 0
+            ? `IDML ayrıştırıldı (${report.findings.length} bulgu/uyarı mevcut).`
+            : 'IDML yapısal olarak eksiksiz ayrıştırıldı.',
+        isSampleData,
+      };
+      const artifact = await this.publishAndPersistAcceptedSource(projectId, record, { sourceFilePath }, { idmlReport: report }, targetArtifactStore);
+      return { file: record, idmlReport: report, artifact };
+    }
+
+    if (lower.endsWith('.docx')) {
+      const buffer = readPrivateSourceFileSync(sourceFilePath);
+      const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+      const sizeBytes = buffer.byteLength;
+      const articleId = `art-${crypto.randomUUID().slice(0, 8)}`;
+      let article: StructuredArticle;
+      try {
+        article = await parseDocxBuffer(buffer, {
+          articleId,
+          sourceFileId: fileId,
+          fileName: sanitizedName,
+          isSampleData,
+        });
+      } catch (err) {
+        const record: UploadedFileRecord = {
+          fileId,
+          projectId,
+          originalName,
+          sanitizedName,
+          kind: 'docx',
+          mimeType: 'application/octet-stream',
+          sizeBytes,
+          sha256,
+          uploadedAt,
+          status: 'rejected',
+          proofKind: 'none',
+          statusMessage: (err as Error).message,
+          isSampleData,
+        };
+        this.persistMetadataOnlyFile(record);
+        throw err;
+      }
+      const record: UploadedFileRecord = {
+        fileId,
+        projectId,
+        originalName,
+        sanitizedName,
+        kind: 'docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes,
+        sha256,
+        uploadedAt,
+        status: article.lossAccounting.unsupportedBlocks > 0 ? 'partially-parsed' : 'parsed',
+        proofKind: 'none',
+        statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
+        isSampleData,
+      };
+      const artifact = await this.publishAndPersistAcceptedSource(projectId, record, { sourceFilePath }, { article }, targetArtifactStore);
+      return { file: record, article, artifact };
+    }
+
+    const { sha256, sizeBytes } = hashPrivateSourceFileSync(sourceFilePath);
+    if (lower.endsWith('.pdf')) {
+      const record: UploadedFileRecord = {
+        fileId,
+        projectId,
+        originalName,
+        sanitizedName,
+        kind: 'pdf',
+        mimeType: 'application/pdf',
+        sizeBytes,
+        sha256,
+        uploadedAt,
+        status: 'parsed',
+        proofKind: 'source-proof-pdf',
+        statusMessage: 'Kullanıcı tarafından sağlanan kaynak PDF provası (Source Proof).',
+        isSampleData,
+      };
+      const artifact = await this.publishAndPersistAcceptedSource(projectId, record, { sourceFilePath }, undefined, targetArtifactStore);
+      return { file: record, artifact };
+    }
+
+    if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+      const mimeType = lower.endsWith('.png') ? 'image/png' : 'image/jpeg';
+      const record: UploadedFileRecord = {
+        fileId,
+        projectId,
+        originalName,
+        sanitizedName,
+        kind: 'image',
+        mimeType,
+        sizeBytes,
+        sha256,
+        uploadedAt,
+        status: 'parsed',
+        proofKind: 'none',
+        statusMessage: 'Görsel varlığı kaynak bütünlüğü korunarak kaydedildi.',
+        isSampleData,
+      };
+      const artifact = await this.publishAndPersistAcceptedSource(projectId, record, { sourceFilePath }, undefined, targetArtifactStore);
+      return { file: record, artifact };
     }
 
     throw new Error(
@@ -1607,7 +2348,21 @@ export class ProjectRepository {
     article?: StructuredArticle;
   }> {
     this.assertWritable();
-    if (!this.initialized && !this.initializing) await this.ensureInitialized();
+    if (!this.initialized) await this.ensureInitialized();
+    return this.ingestBufferInternal(projectId, originalName, buffer, isSampleData);
+  }
+
+  private async ingestBufferInternal(
+    projectId: string,
+    originalName: string,
+    buffer: Buffer,
+    isSampleData: boolean,
+  ): Promise<{
+    file: UploadedFileRecord;
+    idmlReport?: IdmlInspectionReport;
+    article?: StructuredArticle;
+  }> {
+    this.assertWritable();
     const stmts = this.requireStatements();
     if (!stmts.getProject.get(projectId)) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
@@ -1620,13 +2375,184 @@ export class ProjectRepository {
         `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg, .indd.`,
       );
     }
-    if (lower.endsWith('.pdf') && buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+    if (lower.endsWith('.pdf') && (buffer.length < 5 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-')) {
       throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
     }
+    if (lower.endsWith('.png') && (buffer.length < PNG_MAGIC.length || !buffer.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC))) {
+      throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .png olmasına rağmen geçerli PNG imzası taşımıyor.');
+    }
+    if ((lower.endsWith('.jpg') || lower.endsWith('.jpeg')) && (buffer.length < JPEG_MAGIC.length || !buffer.subarray(0, JPEG_MAGIC.length).equals(JPEG_MAGIC))) {
+      throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .jpg/.jpeg olmasına rağmen geçerli JPEG imzası taşımıyor.');
+    }
 
-    const artifactStore = await this.ensureArtifactStoreLoaded();
-    const artifact = await artifactStore.putSource({ projectId, bytes: buffer });
-    return this.ingestPublishedSource(projectId, originalName, artifact, isSampleData, { bytes: buffer });
+    const immutableBytes = Buffer.from(buffer);
+    const sha256 = crypto.createHash('sha256').update(immutableBytes).digest('hex');
+    const sizeBytes = immutableBytes.byteLength;
+    const fileId = `file-${crypto.randomUUID().slice(0, 8)}`;
+    const uploadedAt = new Date().toISOString();
+
+    if (lower.endsWith('.indd') || lower.endsWith('.indt')) {
+      const record: UploadedFileRecord = {
+        fileId,
+        projectId,
+        originalName,
+        sanitizedName,
+        kind: 'unsupported',
+        mimeType: 'application/x-indesign',
+        sizeBytes,
+        sha256,
+        uploadedAt,
+        status: 'unsupported',
+        proofKind: 'none',
+        statusMessage:
+          'Doğrudan .indd/.indt ikili (binary) dosyaları tarayıcıda ayrıştırılamaz. Lütfen InDesign üzerinden .idml olarak dışa aktarın veya Faz D yerel InDesign UXP adaptörünü bekleyin.',
+        isSampleData,
+      };
+      this.persistMetadataOnlyFile(record);
+      return { file: record };
+    }
+
+    if (lower.endsWith('.idml') || lower.endsWith('.zip')) {
+      let report: IdmlInspectionReport;
+      try {
+        report = await inspectIdmlBuffer(immutableBytes, {
+          fileId,
+          fileName: sanitizedName,
+          isSampleData,
+        });
+      } catch (err) {
+        const record: UploadedFileRecord = {
+          fileId,
+          projectId,
+          originalName,
+          sanitizedName,
+          kind: 'idml',
+          mimeType: 'application/octet-stream',
+          sizeBytes,
+          sha256,
+          uploadedAt,
+          status: 'rejected',
+          proofKind: 'none',
+          statusMessage: (err as Error).message,
+          isSampleData,
+        };
+        this.persistMetadataOnlyFile(record);
+        throw err;
+      }
+      const record: UploadedFileRecord = {
+        fileId,
+        projectId,
+        originalName,
+        sanitizedName,
+        kind: 'idml',
+        mimeType: 'application/vnd.adobe.indesign-idml-package',
+        sizeBytes,
+        sha256,
+        uploadedAt,
+        status: report.status,
+        proofKind: 'approximate-idml-preview',
+        statusMessage:
+          report.findings.length > 0
+            ? `IDML ayrıştırıldı (${report.findings.length} bulgu/uyarı mevcut).`
+            : 'IDML yapısal olarak eksiksiz ayrıştırıldı.',
+        isSampleData,
+      };
+      await this.publishAndPersistAcceptedSource(projectId, record, { bytes: immutableBytes }, { idmlReport: report });
+      return { file: record, idmlReport: report };
+    }
+
+    if (lower.endsWith('.docx')) {
+      const articleId = `art-${crypto.randomUUID().slice(0, 8)}`;
+      let article: StructuredArticle;
+      try {
+        article = await parseDocxBuffer(immutableBytes, {
+          articleId,
+          sourceFileId: fileId,
+          fileName: sanitizedName,
+          isSampleData,
+        });
+      } catch (err) {
+        const record: UploadedFileRecord = {
+          fileId,
+          projectId,
+          originalName,
+          sanitizedName,
+          kind: 'docx',
+          mimeType: 'application/octet-stream',
+          sizeBytes,
+          sha256,
+          uploadedAt,
+          status: 'rejected',
+          proofKind: 'none',
+          statusMessage: (err as Error).message,
+          isSampleData,
+        };
+        this.persistMetadataOnlyFile(record);
+        throw err;
+      }
+      const record: UploadedFileRecord = {
+        fileId,
+        projectId,
+        originalName,
+        sanitizedName,
+        kind: 'docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes,
+        sha256,
+        uploadedAt,
+        status: article.lossAccounting.unsupportedBlocks > 0 ? 'partially-parsed' : 'parsed',
+        proofKind: 'none',
+        statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
+        isSampleData,
+      };
+      await this.publishAndPersistAcceptedSource(projectId, record, { bytes: immutableBytes }, { article });
+      return { file: record, article };
+    }
+
+    if (lower.endsWith('.pdf')) {
+      const record: UploadedFileRecord = {
+        fileId,
+        projectId,
+        originalName,
+        sanitizedName,
+        kind: 'pdf',
+        mimeType: 'application/pdf',
+        sizeBytes,
+        sha256,
+        uploadedAt,
+        status: 'parsed',
+        proofKind: 'source-proof-pdf',
+        statusMessage: 'Kullanıcı tarafından sağlanan kaynak PDF provası (Source Proof).',
+        isSampleData,
+      };
+      await this.publishAndPersistAcceptedSource(projectId, record, { bytes: immutableBytes });
+      return { file: record };
+    }
+
+    if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+      const mimeType = lower.endsWith('.png') ? 'image/png' : 'image/jpeg';
+      const record: UploadedFileRecord = {
+        fileId,
+        projectId,
+        originalName,
+        sanitizedName,
+        kind: 'image',
+        mimeType,
+        sizeBytes,
+        sha256,
+        uploadedAt,
+        status: 'parsed',
+        proofKind: 'none',
+        statusMessage: 'Görsel varlığı kaynak bütünlüğü korunarak kaydedildi.',
+        isSampleData,
+      };
+      await this.publishAndPersistAcceptedSource(projectId, record, { bytes: immutableBytes });
+      return { file: record };
+    }
+
+    throw new Error(
+      `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg.`,
+    );
   }
 
   getFile(fileId: string): UploadedFileRecord | undefined {
@@ -1638,13 +2564,13 @@ export class ProjectRepository {
   getFileArtifactId(fileId: string): string | undefined {
     if (!this.stmts) return undefined;
     const row = this.stmts.getFile.get(fileId) as DbRow | undefined;
-    return row ? String(row.artifact_id) : undefined;
+    return row && row.artifact_id !== null && row.artifact_id !== undefined ? String(row.artifact_id) : undefined;
   }
 
   getFileBuffer(fileId: string): Buffer | undefined {
     if (!this.stmts) return undefined;
     const row = this.stmts.getFile.get(fileId) as DbRow | undefined;
-    if (!row) return undefined;
+    if (!row || row.artifact_id === null || row.artifact_id === undefined) return undefined;
     const artifactId = String(row.artifact_id);
     const expectedSha256 = String(row.sha256);
     const expectedSize = Number(row.size_bytes);
@@ -1660,7 +2586,7 @@ export class ProjectRepository {
   async readFileBuffer(fileId: string): Promise<Buffer | undefined> {
     if (!this.stmts) return undefined;
     const row = this.stmts.getFile.get(fileId) as DbRow | undefined;
-    if (!row) return undefined;
+    if (!row || row.artifact_id === null || row.artifact_id === undefined) return undefined;
     const artifactId = String(row.artifact_id);
     const expectedSha256 = String(row.sha256);
     const expectedSize = Number(row.size_bytes);
@@ -1682,6 +2608,9 @@ export class ProjectRepository {
     const stmts = this.requireStatements();
     const rows = stmts.listAllFiles.all() as DbRow[];
     for (const row of rows) {
+      if (row.artifact_id === null || row.artifact_id === undefined) {
+        continue;
+      }
       const fileId = String(row.file_id);
       const artifactId = String(row.artifact_id);
       const expectedSha256 = String(row.sha256);

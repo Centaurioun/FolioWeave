@@ -29,6 +29,8 @@ import {
   IssueCompositionRequestSchema,
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
+  SAFE_ISSUE_PLAN_ID_PATTERN,
+  SafeIssuePlanIdSchema,
   SCHEMA_VERSION,
   type StructuredArticle,
   validateStoryTarget,
@@ -169,23 +171,48 @@ function createPrivateTempUploadStorage(resolveUploadDir: () => string): multer.
   };
 }
 
-function sniffPdfHeader(filePath: string): boolean {
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
+
+function sniffFilePrefix(filePath: string, expected: Buffer): boolean {
   const fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
   try {
-    const header = Buffer.alloc(5);
-    const bytesRead = readSync(fd, header, 0, 5, 0);
-    return bytesRead === 5 && header.toString('ascii') === '%PDF-';
+    const header = Buffer.alloc(expected.length);
+    const bytesRead = readSync(fd, header, 0, expected.length, 0);
+    return bytesRead === expected.length && header.equals(expected);
   } finally {
     closeSync(fd);
   }
 }
 
+function sniffPdfHeader(filePath: string): boolean {
+  return sniffFilePrefix(filePath, Buffer.from('%PDF-', 'ascii'));
+}
+
+function sniffPngHeader(filePath: string): boolean {
+  return sniffFilePrefix(filePath, PNG_MAGIC);
+}
+
+function sniffJpegHeader(filePath: string): boolean {
+  return sniffFilePrefix(filePath, JPEG_MAGIC);
+}
+
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
 const indesignAdapter = new AdobeInDesignUxpRendererAdapter();
 
+const DOWNLOAD_CSP_HEADER = "default-src 'none'; sandbox";
+
+function sanitizeExportPlanIdToken(planId: string): string {
+  const sanitized = planId.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '_').slice(0, 80);
+  return sanitized || 'plan';
+}
+
 const IssuePlanCreateRequestSchema = z.object({
   projectId: z.string().min(1),
-  planId: z.string().optional(),
+  planId: z.preprocess(
+    (value) => (typeof value === 'string' ? value.trim() : value),
+    z.union([z.literal(''), SafeIssuePlanIdSchema]).optional(),
+  ),
   publicationId: z.string().optional(),
   issueTitle: z.string().optional(),
   issueNumber: z.string().optional(),
@@ -981,18 +1008,17 @@ export async function createAppServer(options: AppServerOptions = {}) {
       if (lower.endsWith('.pdf') && !sniffPdfHeader(tempFilePath)) {
         throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
       }
-      const artifact = await artifactStore.putSource({ projectId, sourceFilePath: tempFilePath });
-      const result = await repository.ingestPublishedSource(
-        projectId,
-        originalName,
-        artifact,
-        false,
-        { sourceFilePath: tempFilePath },
-      );
-      if (artifact.sha256 !== result.file.sha256 || artifact.sizeBytes !== result.file.sizeBytes) {
+      if (lower.endsWith('.png') && !sniffPngHeader(tempFilePath)) {
+        throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .png olmasına rağmen geçerli PNG imzası taşımıyor.');
+      }
+      if ((lower.endsWith('.jpg') || lower.endsWith('.jpeg')) && !sniffJpegHeader(tempFilePath)) {
+        throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .jpg/.jpeg olmasına rağmen geçerli JPEG imzası taşımıyor.');
+      }
+      const result = await repository.ingestFilePath(projectId, originalName, tempFilePath, false, artifactStore);
+      if (result.artifact && (result.artifact.sha256 !== result.file.sha256 || result.artifact.sizeBytes !== result.file.sizeBytes)) {
         throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
       }
-      return res.status(201).json({ ...result, artifact });
+      return res.status(201).json(result);
     } catch (err) {
       return res.status(422).json({
         error: (err as Error).message,
@@ -1148,7 +1174,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const safeFilename = sanitizeFilename(file.sanitizedName);
     res.setHeader('Content-Type', trustedAttachmentMetadata ? file.mimeType : 'application/octet-stream');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Content-Security-Policy', DOWNLOAD_CSP_HEADER);
     res.setHeader('X-Source-SHA256', file.sha256);
     res.setHeader(
       'Content-Disposition',
@@ -1174,6 +1200,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const extension = isIdml ? 'idml' : isZip ? 'zip' : isJson ? 'json' : 'bin';
       res.setHeader('Content-Type', isIdml ? 'application/vnd.adobe.indesign-idml-package' : isZip ? 'application/zip' : isJson ? 'application/json; charset=utf-8' : 'application/octet-stream');
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', DOWNLOAD_CSP_HEADER);
       res.setHeader('X-Artifact-SHA256', metadata.sha256);
       res.setHeader('X-Validation-Status', metadata.validationStatus);
       const fileName = metadata.kind === 'report' ? `folio-${metadata.artifactId}-qc.${extension}` : `folio-${metadata.artifactId}.${extension}`;
@@ -1249,6 +1276,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const projectId = payload.projectId;
       const context = repository.getValidationContextForProject(projectId);
       const requestedPlanId = typeof payload?.planId === 'string' ? payload.planId.trim() : '';
+      if (requestedPlanId && !SAFE_ISSUE_PLAN_ID_PATTERN.test(requestedPlanId)) {
+        return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_ID' });
+      }
       const planId = requestedPlanId || `plan-${crypto.randomUUID().slice(0, 8)}`;
       if (repository.getIssuePlan(planId)) return res.status(409).json({ error: 'ISSUE_PLAN_ID_ALREADY_EXISTS' });
 
@@ -1348,9 +1378,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
     };
     const jsonBytes = Buffer.from(JSON.stringify(exportPayload, null, 2), 'utf8');
     const exportHash = crypto.createHash('sha256').update(jsonBytes).digest('hex').slice(0, 10);
-    const filename = `issue-plan-${plan.planId}-v${plan.version}-${exportHash}.json`;
+    const safePlanId = sanitizeExportPlanIdToken(plan.planId);
+    const filename = `issue-plan-${safePlanId}-v${plan.version}-${exportHash}.json`;
 
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', DOWNLOAD_CSP_HEADER);
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     return res.send(jsonBytes);
   });
