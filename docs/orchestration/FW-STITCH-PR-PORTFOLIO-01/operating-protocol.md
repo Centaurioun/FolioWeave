@@ -1,6 +1,6 @@
 # Adaptive Engineering Governance v2
 
-Status date: 2026-12-26. This is a dated campaign protocol, not a rewrite of earlier project governance.
+Status date: 2026-12-26. This is a dated campaign protocol, not a rewrite of earlier project governance. Root and nested repository instructions remain binding; this campaign record cannot override them or any protected historical boundary.
 
 ## Decision model
 
@@ -32,3 +32,7 @@ Use isolated worktrees and dependency directories for qualification. Preserve th
 ## Integration blocker
 
 `FW-STITCH-BLOCKER-001`: a previous legitimate GitHub merge operation returned HTTP 403. Integration remains blocked until a supported permission or connection remediation is established. Do not use alternate accounts, credentials, endpoints, or mutation paths to bypass the restriction. If a supported repair requires a user-controlled login or permission action, provide one consolidated and specific handoff.
+
+## Governance incident control
+
+`FW-STITCH-INCIDENT-002`: a force-push updated the isolated governance branch despite the repository's explicit prohibition. The branch remains at the resulting commit; no second history rewrite will be used to reverse it. Future PR corrections use forward commits. Before any history-altering Git command, reread the applicable repository instructions and verify that the operation is allowed.
