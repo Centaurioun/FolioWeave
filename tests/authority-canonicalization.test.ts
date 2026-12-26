@@ -58,6 +58,19 @@ async function postRaw(baseUrl: string, route: string, rawJson: string, cookie?:
   return { response, body: (await response.json()) as Record<string, unknown> };
 }
 
+async function postRawBytes(baseUrl: string, route: string, rawBytes: Buffer, cookie?: string, contentType = 'application/json') {
+  const response = await fetch(`${baseUrl}${route}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': contentType,
+      Origin: baseUrl,
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
+    body: new Uint8Array(rawBytes),
+  });
+  return { response, body: (await response.json()) as Record<string, unknown> };
+}
+
 async function pair(baseUrl: string) {
   const res = await postRaw(baseUrl, '/api/local-identity/pair', JSON.stringify({ pairingSecret: PAIRING_SECRET }));
   assert.equal(res.response.status, 200);
@@ -459,4 +472,93 @@ test('valid UTF-8 NFC operation maintains exact digest parity across approval is
     expiresAt: new Date(Date.now() + 300_000).toISOString(),
   }, HMAC_KEY);
   assert.match(signed.signature, /^[a-f0-9]{64}$/);
+});
+
+test('POST /api/operations/approvals and /api/operations/execution-authority/create-run reject malformed UTF-8 wire bytes before JSON parse with zero persisted rows', async (t) => {
+  const h = await createApprovalHarness(t);
+
+  const malformedCases: Array<{ label: string; bytes: number[] }> = [
+    { label: 'invalid lead byte 0xff', bytes: [0xff] },
+    { label: 'truncated 2-byte sequence 0xc3', bytes: [0xc3] },
+    { label: 'UTF-8 encoded lone surrogate 0xed 0xa0 0x80', bytes: [0xed, 0xa0, 0x80] },
+    { label: 'overlong 2-byte sequence 0xc0 0xaf', bytes: [0xc0, 0xaf] },
+  ];
+
+  const approvalTemplate = JSON.stringify({
+    fileId: h.file.fileId,
+    operation: { ...h.operation, operationId: '__RAW_BYTE_SLOT__' },
+    planId: h.plan.planId,
+    expectedVersion: h.plan.version,
+    expiresInSeconds: 300,
+  });
+  const [approvalPrefix, approvalSuffix] = approvalTemplate.split('__RAW_BYTE_SLOT__');
+  assert.ok(approvalPrefix !== undefined && approvalSuffix !== undefined);
+
+  const authorityTemplate = JSON.stringify({
+    scopeRequest: {
+      compositionId: '__RAW_BYTE_SLOT__',
+      fileId: h.file.fileId,
+      planId: h.plan.planId,
+      expectedVersion: h.plan.version,
+      operation: h.operation,
+    },
+  });
+  const [authorityPrefix, authoritySuffix] = authorityTemplate.split('__RAW_BYTE_SLOT__');
+  assert.ok(authorityPrefix !== undefined && authoritySuffix !== undefined);
+
+  for (const { label, bytes } of malformedCases) {
+    const rawApprovalBytes = Buffer.concat([
+      Buffer.from(approvalPrefix, 'utf8'),
+      Buffer.from('op-wire-', 'utf8'),
+      Buffer.from(bytes),
+      Buffer.from('-test', 'utf8'),
+      Buffer.from(approvalSuffix, 'utf8'),
+    ]);
+    // Confirm the synthetic bytes would have formed syntactically valid JSON if decoded lossily with Buffer.toString('utf8')
+    assert.doesNotThrow(() => JSON.parse(rawApprovalBytes.toString('utf8')), `Expected lossy UTF-8 JSON for ${label}`);
+
+    const approvalRes = await postRawBytes(h.baseUrl, '/api/operations/approvals', rawApprovalBytes, h.cookie);
+    assert.equal(approvalRes.response.status, 400, `Expected 400 for approval malformed UTF-8 (${label})`);
+    assert.equal(approvalRes.body.error, 'API_REQUEST_INVALID');
+    assert.equal((await h.approvalStore.reload()).length, 0);
+
+    const rawAuthorityBytes = Buffer.concat([
+      Buffer.from(authorityPrefix, 'utf8'),
+      Buffer.from('comp-wire-', 'utf8'),
+      Buffer.from(bytes),
+      Buffer.from('-test', 'utf8'),
+      Buffer.from(authoritySuffix, 'utf8'),
+    ]);
+    assert.doesNotThrow(() => JSON.parse(rawAuthorityBytes.toString('utf8')), `Expected lossy UTF-8 JSON for ${label}`);
+
+    const authorityRes = await postRawBytes(h.baseUrl, '/api/operations/execution-authority/create-run', rawAuthorityBytes, h.cookie);
+    assert.equal(authorityRes.response.status, 400, `Expected 400 for execution-authority malformed UTF-8 (${label})`);
+    assert.equal(authorityRes.body.error, 'API_REQUEST_INVALID');
+    assert.equal(countSqliteRuns(h.authorityRoot), 0);
+  }
+
+  // Non-UTF-8 charset (utf-16le) must also fail closed before JSON parse
+  const utf16Approval = Buffer.from(approvalTemplate.replace('__RAW_BYTE_SLOT__', 'op-utf16'), 'utf16le');
+  const utf16ApprovalRes = await postRawBytes(
+    h.baseUrl,
+    '/api/operations/approvals',
+    utf16Approval,
+    h.cookie,
+    'application/json; charset=utf-16le',
+  );
+  assert.equal(utf16ApprovalRes.response.status, 400);
+  assert.equal(utf16ApprovalRes.body.error, 'API_REQUEST_INVALID');
+  assert.equal((await h.approvalStore.reload()).length, 0);
+
+  const utf16Authority = Buffer.from(authorityTemplate.replace('__RAW_BYTE_SLOT__', 'comp-utf16'), 'utf16le');
+  const utf16AuthorityRes = await postRawBytes(
+    h.baseUrl,
+    '/api/operations/execution-authority/create-run',
+    utf16Authority,
+    h.cookie,
+    'application/json; charset=utf-16le',
+  );
+  assert.equal(utf16AuthorityRes.response.status, 400);
+  assert.equal(utf16AuthorityRes.body.error, 'API_REQUEST_INVALID');
+  assert.equal(countSqliteRuns(h.authorityRoot), 0);
 });

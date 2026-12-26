@@ -489,8 +489,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
   app.use(express.json({
     limit: '5mb',
-    verify: (req, _res, buf) => {
-      (req as express.Request & { rawBodyText?: string }).rawBodyText = buf.toString('utf8');
+    verify: (req, _res, buf, encoding) => {
+      const normalizedEncoding = (encoding || 'utf-8').toLowerCase();
+      if (normalizedEncoding !== 'utf-8' && normalizedEncoding !== 'utf8') {
+        throw new Error('INVALID_UTF8_ENCODING');
+      }
+      (req as express.Request & { rawBodyText?: string }).rawBodyText = new TextDecoder('utf-8', {
+        fatal: true,
+        ignoreBOM: true,
+      }).decode(buf);
     },
   }));
   app.get('/api/ai/disclosure', (_req, res) => res.json({ provider: 'Google Gemini API', purpose: AI_CONSENT_PURPOSE, scope: AI_CONSENT_SCOPE, retention: AI_CONSENT_RETENTION, disclosureVersion: 'gemini-minimized-v1' }));
