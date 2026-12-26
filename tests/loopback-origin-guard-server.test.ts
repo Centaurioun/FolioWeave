@@ -6,7 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Express } from 'express';
 import test from 'node:test';
-import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import {
+  buildSampleSourceProofPdfBuffer,
+  buildSyntheticDocxBuffer,
+  buildSyntheticIdmlBuffer,
+} from '../packages/fixtures/src/index.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { isSafeLocalLoopbackRequest } from '../src/server/request-origin.ts';
@@ -93,8 +97,10 @@ async function createTestFixture(
   });
   const idmlBytes = await buildSyntheticIdmlBuffer('minimal-valid');
   const docxBytes = await buildSyntheticDocxBuffer('simple-article');
+  const pdfBytes = buildSampleSourceProofPdfBuffer();
   const idmlIngested = await repository.ingestBuffer(project.projectId, 'layout.idml', idmlBytes, false);
   const docxIngested = await repository.ingestBuffer(project.projectId, 'article.docx', docxBytes, false);
+  const pdfIngested = await repository.ingestBuffer(project.projectId, 'proof.pdf', pdfBytes, false);
   const sourceArtifact = await artifactStore.putSource({
     projectId: project.projectId,
     bytes: idmlBytes,
@@ -128,6 +134,7 @@ async function createTestFixture(
     project,
     idmlFile: idmlIngested.file,
     docxFile: docxIngested.file,
+    pdfFile: pdfIngested.file,
     artifact: sourceArtifact,
     article,
     plan,
@@ -158,7 +165,11 @@ test('DNS rebinding: GET read, download, and export routes reject non-loopback a
     assert.equal(crossSiteFetch.status, 403, `${route} must reject Sec-Fetch-Site: cross-site`);
 
     const validCliRead = await httpCall(f.port, 'GET', route, { Host: f.host });
-    assert.equal(validCliRead.status, 200, `${route} must allow origin-less local CLI request on ${f.host}`);
+    if (route === `/api/files/${f.idmlFile.fileId}/download`) {
+      assert.equal(validCliRead.status, 403, `${route} requires same-origin Origin or Sec-Fetch-Site: same-origin`);
+    } else {
+      assert.equal(validCliRead.status, 200, `${route} must allow origin-less local CLI request on ${f.host}`);
+    }
 
     const validBrowserRead = await httpCall(f.port, 'GET', route, {
       Host: f.host,
@@ -342,24 +353,25 @@ test('custom port: createAppServer bound to http://127.0.0.1:4123 accepts 127.0.
   assert.equal(operatorBody.endpoint, 'http://127.0.0.1:4123/api/native-discovery/report');
 });
 
-test('inline downloads include X-Content-Type-Options: nosniff and Content-Security-Policy: sandbox', async (t) => {
+test('inline downloads include X-Content-Type-Options: nosniff and Content-Security-Policy: default-src \'none\'; sandbox', async (t) => {
   const f = await createTestFixture(t);
 
-  const inlineRes = await httpCall(f.port, 'GET', `/api/files/${f.idmlFile.fileId}/download?inline=1`, {
+  const inlineRes = await httpCall(f.port, 'GET', `/api/files/${f.pdfFile.fileId}/download?inline=1`, {
     Host: f.host,
     'Sec-Fetch-Site': 'same-origin',
   });
   assert.equal(inlineRes.status, 200);
   assert.equal(inlineRes.headers['x-content-type-options'], 'nosniff');
-  assert.equal(inlineRes.headers['content-security-policy'], 'sandbox');
+  assert.equal(inlineRes.headers['content-security-policy'], "default-src 'none'; sandbox");
   assert.match(String(inlineRes.headers['content-disposition']), /^inline;/);
 
   const attachmentRes = await httpCall(f.port, 'GET', `/api/files/${f.idmlFile.fileId}/download`, {
     Host: f.host,
+    'Sec-Fetch-Site': 'same-origin',
   });
   assert.equal(attachmentRes.status, 200);
   assert.equal(attachmentRes.headers['x-content-type-options'], 'nosniff');
-  assert.equal(attachmentRes.headers['content-security-policy'], undefined);
+  assert.equal(attachmentRes.headers['content-security-policy'], "default-src 'none'; sandbox");
   assert.match(String(attachmentRes.headers['content-disposition']), /^attachment;/);
 });
 

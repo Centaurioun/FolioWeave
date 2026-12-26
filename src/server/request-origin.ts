@@ -15,6 +15,7 @@ export interface MutationRequestOrigin {
 export type LoopbackRequestPolicy =
   | 'standard-api'
   | 'same-origin-browser'
+  | 'source-download'
   | 'discovery-mutation'
   | 'discovery-status-read';
 
@@ -120,6 +121,7 @@ export function parseCanonicalLoopbackOrigin(origin: string): CanonicalLoopbackO
  * Policy modes:
  * - `standard-api`: canonical `127.0.0.1:<port>` Host, optional Origin/Referer/Sec-Fetch-Site (`same-origin` or `none`).
  * - `same-origin-browser`: requires canonical Host and matching Origin; validates Referer and Sec-Fetch-Site when present.
+ * - `source-download`: requires canonical Host and either matching Origin (with Sec-Fetch-Site absent or `same-origin`) or `Sec-Fetch-Site: same-origin`; validates Referer when present.
  * - `discovery-mutation`: requires Host and Origin matching `expectedOrigin` and `Sec-Fetch-Site: same-origin`.
  * - `discovery-status-read`: requires Host matching `expectedOrigin`, `Sec-Fetch-Site: same-origin`, and optional Origin matching `expectedOrigin`.
  */
@@ -157,7 +159,11 @@ export function isSafeLocalLoopbackRequest(
   } else if (fetchSite.present) {
     if (fetchSite.invalid) return false;
     const normalizedSite = fetchSite.value.toLowerCase();
-    if (normalizedSite !== 'same-origin' && normalizedSite !== 'none') return false;
+    if (policy === 'source-download') {
+      if (normalizedSite !== 'same-origin') return false;
+    } else if (normalizedSite !== 'same-origin' && normalizedSite !== 'none') {
+      return false;
+    }
   }
 
   const host = parseSingleHeader(rawHost, { maxLength: 256 });
@@ -178,6 +184,9 @@ export function isSafeLocalLoopbackRequest(
   let originPort: number | null = null;
   if (!origin.present) {
     if (requireOrigin) return false;
+    if (policy === 'source-download' && (!fetchSite.present || fetchSite.invalid || fetchSite.value.toLowerCase() !== 'same-origin')) {
+      return false;
+    }
   } else {
     if (origin.invalid || !host.present || hostPort === null) return false;
     const originMatch = CANONICAL_LOOPBACK_ORIGIN.exec(origin.value);
