@@ -9,7 +9,6 @@ import { mkdir, lstat, readFile, writeFile } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
 import { z } from 'zod';
-import { createServer as createViteServer } from 'vite';
 import {
   CompositionProfileRefSchema,
   APPROVAL_CONSUMPTION_CONTRACT_ID,
@@ -2526,6 +2525,7 @@ export async function attachSpaFrontend(
     distPath?: string;
     indexHtmlPath?: string;
     hmr?: boolean;
+    createViteServer?: typeof import('vite').createServer;
   },
 ): Promise<{ close: () => Promise<void> }> {
   const localApiToken = app.locals.localApiToken as string | undefined;
@@ -2553,6 +2553,7 @@ export async function attachSpaFrontend(
   };
 
   if (options.mode === 'vite') {
+    const createViteServer = options.createViteServer ?? (await import('vite')).createServer;
     const vite = await createViteServer({
       server: { middlewareMode: true, ...(options.hmr === false ? { hmr: false } : {}) },
       appType: 'custom',
@@ -2611,10 +2612,19 @@ async function startServer() {
     const localApiToken = app.locals.localApiToken as string;
     await writeFile(tokenFilePath, `${localApiToken}\n`, { mode: 0o600 });
 
-    const spa = await attachSpaFrontend(app, {
-      mode: process.env.NODE_ENV !== 'production' ? 'vite' : 'static',
-      distPath: path.resolve(process.cwd(), 'dist'),
-    });
+    let spa: { close: () => Promise<void> };
+    if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
+      spa = await attachSpaFrontend(app, {
+        mode: 'vite',
+        createViteServer,
+      });
+    } else {
+      spa = await attachSpaFrontend(app, {
+        mode: 'static',
+        distPath: path.resolve(process.cwd(), 'dist'),
+      });
+    }
 
     const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
