@@ -35,6 +35,25 @@ export function isBrowserNavigableDownloadRoute(req: express.Request): boolean {
   );
 }
 
+const READ_ONLY_API_ROUTES: ReadonlyArray<[string, RegExp]> = [
+  ['GET', /^\/api\/health$/], ['GET', /^\/api\/projects$/], ['GET', /^\/api\/projects\/[^/]+$/],
+  ['GET', /^\/api\/files\/[^/]+\/inspection$/], ['GET', /^\/api\/files\/[^/]+\/articles$/],
+  ['GET', /^\/api\/files\/[^/]+\/download$/], ['GET', /^\/api\/artifacts\/[^/]+\/download$/],
+  ['GET', /^\/api\/compositions\/[^/]+$/], ['GET', /^\/api\/issue-plans\/[^/]+$/],
+  ['GET', /^\/api\/issue-plans\/[^/]+\/export$/], ['GET', /^\/api\/render-jobs$/],
+  ['GET', /^\/api\/local-identity\/status$/], ['GET', /^\/api\/native-discovery\/operator-status$/],
+  ['GET', /^\/api\/native-discovery\/sessions$/], ['GET', /^\/api\/native-discovery\/sessions\/[^/]+$/],
+  ['GET', /^\/api\/native-channel\/sessions\/[^/]+$/], ['GET', /^\/api\/ai\/disclosure$/],
+];
+
+export function createReadOnlyApiGuardMiddleware(): express.RequestHandler {
+  return (req, res, next) => {
+    if (!req.path.startsWith('/api/')) return next();
+    if (READ_ONLY_API_ROUTES.some(([method, route]) => req.method === method && route.test(req.path))) return next();
+    return res.status(403).json({ error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
+  };
+}
+
 export function createLoopbackRequestGuards(
   nativeDiscoveryEndpointOrigin?: string,
   port?: number,
