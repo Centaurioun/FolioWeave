@@ -56,6 +56,7 @@ async function makeContext(t: test.TestContext) {
   );
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
+    localApiToken: String(app.locals.localApiToken),
     project,
     repository,
     idml,
@@ -66,20 +67,24 @@ async function makeContext(t: test.TestContext) {
 
 async function request(
   baseUrl: string,
+  localApiToken: string,
   method: 'POST' | 'PATCH' | 'GET',
   route: string,
   body?: unknown
 ) {
   const response = await fetch(`${baseUrl}${route}`, {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-FolioWeave-Local-Token': localApiToken,
+    },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   return { response, json: (await response.json()) as Record<string, any> };
 }
 
 test('POST /api/projects/:id/issue-plans/optimize-preview returns deterministic schedules, parity padding, and diagnostics without mutating the saved plan', async (t) => {
-  const { baseUrl, project, repository, article1, article2 } = await makeContext(t);
+  const { baseUrl, localApiToken, project, repository, article1, article2 } = await makeContext(t);
 
   const savedPlan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
   const initialVersion = savedPlan.version;
@@ -139,6 +144,7 @@ test('POST /api/projects/:id/issue-plans/optimize-preview returns deterministic 
 
   const first = await request(
     baseUrl,
+    localApiToken,
     'POST',
     `/api/projects/${project.projectId}/issue-plans/optimize-preview`,
     previewPayload
@@ -165,6 +171,7 @@ test('POST /api/projects/:id/issue-plans/optimize-preview returns deterministic 
   // Second call must be byte-for-byte deterministic
   const second = await request(
     baseUrl,
+    localApiToken,
     'POST',
     `/api/projects/${project.projectId}/issue-plans/optimize-preview`,
     previewPayload
@@ -179,11 +186,12 @@ test('POST /api/projects/:id/issue-plans/optimize-preview returns deterministic 
 });
 
 test('POST /api/projects/:id/issue-plans/optimize-preview enforces 250-article bound, strict schema, and project article ownership', async (t) => {
-  const { baseUrl, project, repository, article1 } = await makeContext(t);
+  const { baseUrl, localApiToken, project, repository, article1 } = await makeContext(t);
 
   // Unknown field -> 400
   const unknownField = await request(
     baseUrl,
+    localApiToken,
     'POST',
     `/api/projects/${project.projectId}/issue-plans/optimize-preview`,
     {
@@ -198,6 +206,7 @@ test('POST /api/projects/:id/issue-plans/optimize-preview enforces 250-article b
   // Empty articles -> 422
   const empty = await request(
     baseUrl,
+    localApiToken,
     'POST',
     `/api/projects/${project.projectId}/issue-plans/optimize-preview`,
     {
@@ -211,6 +220,7 @@ test('POST /api/projects/:id/issue-plans/optimize-preview enforces 250-article b
   // > 250 articles -> 422
   const tooMany = await request(
     baseUrl,
+    localApiToken,
     'POST',
     `/api/projects/${project.projectId}/issue-plans/optimize-preview`,
     {
@@ -244,6 +254,7 @@ test('POST /api/projects/:id/issue-plans/optimize-preview enforces 250-article b
   assert.ok(foreignDocx.article);
   const foreign = await request(
     baseUrl,
+    localApiToken,
     'POST',
     `/api/projects/${project.projectId}/issue-plans/optimize-preview`,
     {
@@ -268,6 +279,7 @@ test('POST /api/projects/:id/issue-plans/optimize-preview enforces 250-article b
   // Non-existent project -> 404
   const missingProject = await request(
     baseUrl,
+    localApiToken,
     'POST',
     '/api/projects/non-existent-project/issue-plans/optimize-preview',
     {
@@ -290,8 +302,8 @@ test('POST /api/projects/:id/issue-plans/optimize-preview enforces 250-article b
 });
 
 test('PATCH /api/issue-plans/:id still rejects persisted section removals and membership changes', async (t) => {
-  const { baseUrl, project, article1 } = await makeContext(t);
-  const created = await request(baseUrl, 'POST', '/api/issue-plans', {
+  const { baseUrl, localApiToken, project, article1 } = await makeContext(t);
+  const created = await request(baseUrl, localApiToken, 'POST', '/api/issue-plans', {
     projectId: project.projectId,
     planId: 'persisted-lock-check',
     issueTitle: 'Locked sections test',
@@ -322,7 +334,7 @@ test('PATCH /api/issue-plans/:id still rejects persisted section removals and me
   });
   assert.equal(created.response.status, 201, JSON.stringify(created.json));
 
-  const removeSection = await request(baseUrl, 'PATCH', '/api/issue-plans/persisted-lock-check', {
+  const removeSection = await request(baseUrl, localApiToken, 'PATCH', '/api/issue-plans/persisted-lock-check', {
     expectedVersion: created.json.plan.version,
     articles: [
       {
@@ -335,7 +347,7 @@ test('PATCH /api/issue-plans/:id still rejects persisted section removals and me
   assert.equal(removeSection.response.status, 422);
   assert.match(String(removeSection.json.error), /SECTION_IDENTITY_REMOVAL_REQUIRES_REVIEW/);
 
-  const changeMembership = await request(baseUrl, 'PATCH', '/api/issue-plans/persisted-lock-check', {
+  const changeMembership = await request(baseUrl, localApiToken, 'PATCH', '/api/issue-plans/persisted-lock-check', {
     expectedVersion: created.json.plan.version,
     articles: [
       {
