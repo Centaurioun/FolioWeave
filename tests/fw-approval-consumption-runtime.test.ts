@@ -35,9 +35,11 @@ import { LocalApprovalStore, type ApprovalScope } from '../src/server/approval-s
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import { IdempotencyConflictError, NativeJobStore } from '../src/server/native-job-store.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 const PAIRING_SECRET = 'locally-configured-pairing-secret-0123456789abcdef';
+
+const tokensByBaseUrl = new Map<string, string>();
 
 async function startTestServer(options: Parameters<typeof createAppServer>[0]) {
   const app = await createAppServer(options);
@@ -45,7 +47,9 @@ async function startTestServer(options: Parameters<typeof createAppServer>[0]) {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return { server, baseUrl: `http://127.0.0.1:${address.port}` };
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  tokensByBaseUrl.set(baseUrl, String(app.locals.localApiToken));
+  return { server, baseUrl };
 }
 
 async function stopTestServer(server: Server) {
@@ -58,6 +62,7 @@ async function postRawJson(baseUrl: string, route: string, rawJson: string, cook
     headers: {
       'Content-Type': 'application/json',
       Origin: baseUrl,
+      'X-FolioWeave-Local-Token': tokensByBaseUrl.get(baseUrl) ?? '',
       ...(cookie ? { Cookie: cookie } : {}),
     },
     body: rawJson,
@@ -113,7 +118,7 @@ async function createRuntimeHarness(t: test.TestContext, initialNowMs = Date.par
     nowMs += deltaMs;
   };
 
-  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.listProjects()[0]!;
   const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;
