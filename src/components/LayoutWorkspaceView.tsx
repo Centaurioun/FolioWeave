@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -311,6 +311,8 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   onWorkspaceSelectionChange,
 }) => {
   const idmlFiles = useMemo(() => files.filter((f) => f.kind === 'idml'), [files]);
+  const realIdmlSources = useMemo(() => idmlFiles.filter((file) => !file.isSampleData), [idmlFiles]);
+  const realArticles = useMemo(() => articles.filter((article) => !article.isSampleData), [articles]);
   const pdfFiles = useMemo(() => files.filter((f) => f.kind === 'pdf'), [files]);
 
   const [previewMode, setPreviewMode] = useState<'idml-schematic' | 'source-pdf' | 'comparison'>('idml-schematic');
@@ -348,6 +350,19 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     [pdfFiles, selectedPdfFileId]
   );
   const resolvedPdfFileId = activePdfFile?.fileId ?? '';
+
+  const handleComposerSourceIdmlFileIdChange = useCallback((fileId: string) => {
+    onSelectIdmlFile?.(fileId);
+    setComposerMappings([]);
+    setComposerConfirmed(false);
+    setComposedRecord(null);
+    setComposerStatus('idle');
+    setComposerMessage('');
+    setSelectedCompositionId('');
+    setSelectedStoryId(null);
+    setSelectedFrameId(null);
+    setSelectedSpreadIndex(0);
+  }, [onSelectIdmlFile]);
 
   const activeReport = useMemo(() => {
     return resolvedIdmlFileId ? idmlReports[resolvedIdmlFileId] : undefined;
@@ -944,21 +959,10 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
         <EditableIssueComposerPanel
           projectId={projectId}
           plan={plan}
-          idmlSources={idmlFiles.filter((file) => !file.isSampleData)}
+          idmlSources={realIdmlSources}
           sourceIdmlFileId={resolvedIdmlFileId}
-          onSourceIdmlFileIdChange={(fileId) => {
-            onSelectIdmlFile?.(fileId);
-            setComposerMappings([]);
-            setComposerConfirmed(false);
-            setComposedRecord(null);
-            setComposerStatus('idle');
-            setComposerMessage('');
-            setSelectedCompositionId('');
-            setSelectedStoryId(null);
-            setSelectedFrameId(null);
-            setSelectedSpreadIndex(0);
-          }}
-          articles={articles.filter((article) => !article.isSampleData)}
+          onSourceIdmlFileIdChange={handleComposerSourceIdmlFileIdChange}
+          articles={realArticles}
           activeStories={activeReport.stories}
           styles={activeReport.styles}
           mappings={composerMappings}

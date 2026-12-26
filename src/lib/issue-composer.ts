@@ -1,0 +1,579 @@
+import {
+  ContentSegment,
+  digestIssueCompositionProposal,
+  IdmlStoryRecord,
+  IdmlStyleRecord,
+  IssueCompositionRequest,
+  IssueCompositionRequestSchema,
+  SCHEMA_VERSION,
+  StructuredArticle,
+  UploadedFileRecord,
+  VersionedIssuePlan,
+} from '../../packages/contracts/src/index.ts';
+
+export interface ComposerMapping {
+  articleId: string;
+  sourceBlockId: string;
+  storyId: string;
+  styleId: string | null;
+  characterStyleId?: string | null;
+}
+
+export type ComposerBlockStatusFilter = 'all' | 'mapped' | 'unmapped' | 'blocked';
+export type ComposerPageSize = 25 | 50;
+
+export interface ComposerBlockFilterState {
+  role: string;
+  status: ComposerBlockStatusFilter;
+  search: string;
+}
+
+export interface RoleStyleSummary {
+  role: string;
+  paragraphStyleId: string | null;
+  characterStyleId: string | null;
+  blockCount: number;
+  consistent: boolean;
+}
+
+export interface ArticleReadinessItem {
+  article: StructuredArticle;
+  blocks: ContentSegment[];
+  mappingByBlockId: Map<string, ComposerMapping>;
+  roleSummaries: RoleStyleSummary[];
+  targetStoryId: string;
+  storyCount: number;
+  ready: boolean;
+  blockedCount: number;
+  unmappedCount: number;
+  roleStylesConsistent: boolean;
+}
+
+export interface PaginationSlice<T> {
+  items: T[];
+  page: number;
+  pageSize: number;
+  totalItems: number;
+  totalPages: number;
+  startIndex: number;
+  endIndex: number;
+}
+
+export function blockIsBlocked(block: ContentSegment): boolean {
+  return (
+    block.preservationStatus !== 'preserved' ||
+    block.unsupportedFormattingFlags.length > 0 ||
+    block.inlineFormatting.isPartialRunFormatting ||
+    block.inlineFormatting.hasLinks ||
+    block.inlineFormatting.hasFootnoteRefs ||
+    block.role === 'table' ||
+    block.role === 'footnote' ||
+    block.role === 'endnote' ||
+    block.role === 'unsupported' ||
+    block.revisions.length > 0
+  );
+}
+
+export function blockNeedsCharacterStyle(block: ContentSegment): boolean {
+  return (
+    block.inlineFormatting.hasBold ||
+    block.inlineFormatting.hasItalic ||
+    block.inlineFormatting.hasUnderline ||
+    block.paragraphFormatting?.hasParagraphDefaultBold === true ||
+    block.paragraphFormatting?.hasParagraphDefaultItalic === true
+  );
+}
+
+export function isBlockMapped(block: ContentSegment, mapping: ComposerMapping | undefined): boolean {
+  if (!mapping?.storyId || !mapping.styleId) return false;
+  if (blockNeedsCharacterStyle(block) && !mapping.characterStyleId) return false;
+  return true;
+}
+
+export function makeMappingKey(articleId: string, sourceBlockId: string): string {
+  return `${articleId}\u0000${sourceBlockId}`;
+}
+
+export function getSortedArticleBlocks(article: StructuredArticle): ContentSegment[] {
+  return [...article.segments].sort((a, b) => a.orderIndex - b.orderIndex);
+}
+
+export function getActiveEditableStories(stories: IdmlStoryRecord[]): IdmlStoryRecord[] {
+  return stories.filter(
+    (story) =>
+      story.isActive &&
+      story.editSafety === 'safe-editable' &&
+      story.unsupportedConstructs.length === 0
+  );
+}
+
+export function indexMappingsByArticleAndBlock(
+  mappings: ComposerMapping[]
+): Map<string, ComposerMapping> {
+  const index = new Map<string, ComposerMapping>();
+  for (const mapping of mappings) {
+    index.set(makeMappingKey(mapping.articleId, mapping.sourceBlockId), mapping);
+  }
+  return index;
+}
+
+export function indexStoriesById(stories: IdmlStoryRecord[]): Map<string, IdmlStoryRecord> {
+  const index = new Map<string, IdmlStoryRecord>();
+  for (const story of stories) {
+    index.set(story.storyId, story);
+  }
+  return index;
+}
+
+export function indexStylesById(styles: IdmlStyleRecord[]): Map<string, IdmlStyleRecord> {
+  const index = new Map<string, IdmlStyleRecord>();
+  for (const style of styles) {
+    index.set(style.styleId, style);
+  }
+  return index;
+}
+
+export function buildOtherArticleStoryIds(
+  mappings: ComposerMapping[],
+  selectedArticleIdSet: Set<string>,
+  currentArticleId: string
+): Set<string> {
+  const used = new Set<string>();
+  for (const mapping of mappings) {
+    if (
+      mapping.storyId &&
+      mapping.articleId !== currentArticleId &&
+      selectedArticleIdSet.has(mapping.articleId)
+    ) {
+      used.add(mapping.storyId);
+    }
+  }
+  return used;
+}
+
+export function computeArticleReadiness(
+  selectedArticles: StructuredArticle[],
+  mappingsByArticleAndBlock: Map<string, ComposerMapping>
+): ArticleReadinessItem[] {
+  return selectedArticles.map((article) => {
+    const blocks = getSortedArticleBlocks(article);
+    const mappingByBlockId = new Map<string, ComposerMapping>();
+    const storyIds = new Set<string>();
+    const roleTracker = new Map<
+      string,
+      {
+        signature: string | null;
+        paragraphStyleId: string | null;
+        characterStyleId: string | null;
+        blockCount: number;
+        consistent: boolean;
+      }
+    >();
+
+    let blockedCount = 0;
+    let unmappedCount = 0;
+    let roleStylesConsistent = true;
+
+    for (const block of blocks) {
+      const mapping = mappingsByArticleAndBlock.get(
+        makeMappingKey(article.articleId, block.sourceBlockId)
+      );
+      if (mapping) {
+        mappingByBlockId.set(block.sourceBlockId, mapping);
+        if (mapping.storyId) {
+          storyIds.add(mapping.storyId);
+        }
+      }
+
+      const blocked = blockIsBlocked(block);
+      if (blocked) {
+        blockedCount += 1;
+      }
+
+      if (!isBlockMapped(block, mapping)) {
+        unmappedCount += 1;
+      }
+
+      let tracker = roleTracker.get(block.role);
+      if (!tracker) {
+        tracker = {
+          signature: null,
+          paragraphStyleId: null,
+          characterStyleId: null,
+          blockCount: 0,
+          consistent: true,
+        };
+        roleTracker.set(block.role, tracker);
+      }
+      tracker.blockCount += 1;
+
+      if (mapping?.styleId) {
+        const signature = `${mapping.styleId}/${mapping.characterStyleId ?? ''}`;
+        if (tracker.signature === null) {
+          tracker.signature = signature;
+          tracker.paragraphStyleId = mapping.styleId;
+          tracker.characterStyleId = mapping.characterStyleId ?? null;
+        } else if (tracker.signature !== signature) {
+          tracker.consistent = false;
+          roleStylesConsistent = false;
+        }
+      }
+    }
+
+    const roleSummaries: RoleStyleSummary[] = [];
+    for (const [role, tracker] of roleTracker.entries()) {
+      roleSummaries.push({
+        role,
+        paragraphStyleId: tracker.paragraphStyleId,
+        characterStyleId: tracker.characterStyleId,
+        blockCount: tracker.blockCount,
+        consistent: tracker.consistent,
+      });
+    }
+
+    const targetStoryId = storyIds.size === 1 ? [...storyIds][0] ?? '' : [...storyIds][0] ?? '';
+    const ready =
+      blocks.length > 0 &&
+      blockedCount === 0 &&
+      storyIds.size === 1 &&
+      unmappedCount === 0 &&
+      roleStylesConsistent;
+
+    return {
+      article,
+      blocks,
+      mappingByBlockId,
+      roleSummaries,
+      targetStoryId,
+      storyCount: storyIds.size,
+      ready,
+      blockedCount,
+      unmappedCount,
+      roleStylesConsistent,
+    };
+  });
+}
+
+export interface SeedMappingsFromPlanParams {
+  plan: VersionedIssuePlan;
+  articles: StructuredArticle[];
+  activeEditableStories: IdmlStoryRecord[];
+  existingMappings?: ComposerMapping[];
+}
+
+/**
+ * Seeds per-block `storyId` mappings from `plan.articles[].targetStoryId`.
+ * Only seeds Stories that are active, safe-editable (zero unsupported constructs),
+ * and non-conflicting across planned articles and existing mappings.
+ */
+export function seedMappingsFromPlan({
+  plan,
+  articles,
+  activeEditableStories,
+  existingMappings = [],
+}: SeedMappingsFromPlanParams): ComposerMapping[] {
+  const editableStoryIds = new Set(activeEditableStories.map((story) => story.storyId));
+  const articlesById = new Map<string, StructuredArticle>();
+  for (const article of articles) {
+    if (!article.isSampleData) {
+      articlesById.set(article.articleId, article);
+    }
+  }
+
+  // Count planned Story claims across real planned articles to reject conflicting targets.
+  const plannedStoryClaims = new Map<string, number>();
+  for (const item of plan.articles) {
+    const storyId = item.targetStoryId?.trim() ?? '';
+    if (!storyId || !editableStoryIds.has(storyId) || !articlesById.has(item.articleId)) {
+      continue;
+    }
+    plannedStoryClaims.set(storyId, (plannedStoryClaims.get(storyId) ?? 0) + 1);
+  }
+
+  const nextByKey = indexMappingsByArticleAndBlock(existingMappings);
+
+  // Track Stories already explicitly claimed by other articles in existingMappings.
+  const existingStoryOwner = new Map<string, Set<string>>();
+  for (const mapping of existingMappings) {
+    if (!mapping.storyId) continue;
+    let owners = existingStoryOwner.get(mapping.storyId);
+    if (!owners) {
+      owners = new Set<string>();
+      existingStoryOwner.set(mapping.storyId, owners);
+    }
+    owners.add(mapping.articleId);
+  }
+
+  for (const item of plan.articles) {
+    const storyId = item.targetStoryId?.trim() ?? '';
+    if (!storyId || !editableStoryIds.has(storyId)) continue;
+    if ((plannedStoryClaims.get(storyId) ?? 0) !== 1) continue;
+
+    const article = articlesById.get(item.articleId);
+    if (!article) continue;
+
+    const owners = existingStoryOwner.get(storyId);
+    if (owners && [...owners].some((ownerId) => ownerId !== article.articleId)) {
+      continue;
+    }
+
+    for (const block of article.segments) {
+      const key = makeMappingKey(article.articleId, block.sourceBlockId);
+      const current = nextByKey.get(key);
+      if (current?.storyId) continue;
+      nextByKey.set(key, {
+        articleId: article.articleId,
+        sourceBlockId: block.sourceBlockId,
+        storyId,
+        styleId: current?.styleId ?? null,
+        characterStyleId: current?.characterStyleId ?? null,
+      });
+    }
+  }
+
+  return [...nextByKey.values()];
+}
+
+export function applyBulkStoryToArticle(
+  mappings: ComposerMapping[],
+  article: StructuredArticle,
+  storyId: string
+): ComposerMapping[] {
+  const nextByKey = indexMappingsByArticleAndBlock(mappings);
+  for (const block of article.segments) {
+    const key = makeMappingKey(article.articleId, block.sourceBlockId);
+    const current = nextByKey.get(key);
+    nextByKey.set(key, {
+      articleId: article.articleId,
+      sourceBlockId: block.sourceBlockId,
+      storyId,
+      styleId: current?.styleId ?? null,
+      characterStyleId: current?.characterStyleId ?? null,
+    });
+  }
+  return [...nextByKey.values()];
+}
+
+export function applyBulkRoleStyleToArticle(
+  mappings: ComposerMapping[],
+  article: StructuredArticle,
+  role: string,
+  styleId: string | null,
+  characterStyleId: string | null
+): ComposerMapping[] {
+  const nextByKey = indexMappingsByArticleAndBlock(mappings);
+  const normalizedStyleId = styleId || null;
+  const normalizedCharStyleId = characterStyleId || null;
+  for (const block of article.segments) {
+    if (block.role !== role) continue;
+    const key = makeMappingKey(article.articleId, block.sourceBlockId);
+    const current = nextByKey.get(key);
+    nextByKey.set(key, {
+      articleId: article.articleId,
+      sourceBlockId: block.sourceBlockId,
+      storyId: current?.storyId ?? '',
+      styleId: normalizedStyleId,
+      characterStyleId: normalizedCharStyleId,
+    });
+  }
+  return [...nextByKey.values()];
+}
+
+export function extractArticleRoleStyles(
+  mappingsByArticleAndBlock: Map<string, ComposerMapping>,
+  article: StructuredArticle
+): Map<string, { styleId: string; characterStyleId: string | null }> {
+  const roleStyles = new Map<string, { styleId: string; characterStyleId: string | null }>();
+  for (const block of article.segments) {
+    if (roleStyles.has(block.role)) continue;
+    const mapping = mappingsByArticleAndBlock.get(
+      makeMappingKey(article.articleId, block.sourceBlockId)
+    );
+    if (mapping?.styleId) {
+      roleStyles.set(block.role, {
+        styleId: mapping.styleId,
+        characterStyleId: mapping.characterStyleId ?? null,
+      });
+    }
+  }
+  return roleStyles;
+}
+
+export function copyRoleStylesFromArticle(
+  mappings: ComposerMapping[],
+  sourceArticle: StructuredArticle,
+  targetArticle: StructuredArticle
+): ComposerMapping[] {
+  const nextByKey = indexMappingsByArticleAndBlock(mappings);
+  const sourceRoleStyles = extractArticleRoleStyles(nextByKey, sourceArticle);
+  if (sourceRoleStyles.size === 0) return mappings;
+
+  for (const block of targetArticle.segments) {
+    const inherited = sourceRoleStyles.get(block.role);
+    if (!inherited) continue;
+    const key = makeMappingKey(targetArticle.articleId, block.sourceBlockId);
+    const current = nextByKey.get(key);
+    nextByKey.set(key, {
+      articleId: targetArticle.articleId,
+      sourceBlockId: block.sourceBlockId,
+      storyId: current?.storyId ?? '',
+      styleId: inherited.styleId,
+      characterStyleId: inherited.characterStyleId,
+    });
+  }
+  return [...nextByKey.values()];
+}
+
+export function updateMappingWithSync(
+  mappings: ComposerMapping[],
+  article: StructuredArticle,
+  block: ContentSegment,
+  field: 'storyId' | 'styleId' | 'characterStyleId',
+  value: string,
+  autoSync: boolean
+): ComposerMapping[] {
+  const nextByKey = indexMappingsByArticleAndBlock(mappings);
+  const normalizedValue = field === 'storyId' ? value : value || null;
+
+  const targetBlocks = autoSync
+    ? field === 'storyId'
+      ? article.segments
+      : article.segments.filter((candidate) => candidate.role === block.role)
+    : [block];
+
+  for (const candidate of targetBlocks) {
+    const key = makeMappingKey(article.articleId, candidate.sourceBlockId);
+    const current = nextByKey.get(key);
+    nextByKey.set(key, {
+      articleId: article.articleId,
+      sourceBlockId: candidate.sourceBlockId,
+      storyId: field === 'storyId' ? (normalizedValue as string) : current?.storyId ?? '',
+      styleId: field === 'styleId' ? normalizedValue : current?.styleId ?? null,
+      characterStyleId:
+        field === 'characterStyleId' ? normalizedValue : current?.characterStyleId ?? null,
+    });
+  }
+
+  return [...nextByKey.values()];
+}
+
+export function filterComposerBlocks(
+  blocks: ContentSegment[],
+  mappingByBlockId: Map<string, ComposerMapping>,
+  filters: ComposerBlockFilterState
+): ContentSegment[] {
+  const query = filters.search.trim().toLocaleLowerCase('tr-TR');
+  return blocks.filter((block) => {
+    if (filters.role !== 'all' && block.role !== filters.role) {
+      return false;
+    }
+
+    const blocked = blockIsBlocked(block);
+    const mapped = isBlockMapped(block, mappingByBlockId.get(block.sourceBlockId));
+
+    if (filters.status === 'blocked' && !blocked) return false;
+    if (filters.status === 'unmapped' && (blocked || mapped)) return false;
+    if (filters.status === 'mapped' && (blocked || !mapped)) return false;
+
+    if (query) {
+      const idMatch = block.sourceBlockId.toLocaleLowerCase('tr-TR').includes(query);
+      const textMatch = block.text.toLocaleLowerCase('tr-TR').includes(query);
+      const roleMatch = block.role.toLocaleLowerCase('tr-TR').includes(query);
+      if (!idMatch && !textMatch && !roleMatch) return false;
+    }
+
+    return true;
+  });
+}
+
+export function paginateItems<T>(
+  items: T[],
+  requestedPage: number,
+  pageSize: number
+): PaginationSlice<T> {
+  const safePageSize = Math.max(1, pageSize);
+  const totalItems = items.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / safePageSize));
+  const page = Math.min(Math.max(1, requestedPage), totalPages);
+  const startIndex = (page - 1) * safePageSize;
+  const endIndex = Math.min(startIndex + safePageSize, totalItems);
+  return {
+    items: items.slice(startIndex, endIndex),
+    page,
+    pageSize: safePageSize,
+    totalItems,
+    totalPages,
+    startIndex,
+    endIndex,
+  };
+}
+
+export interface BuildProposalParams {
+  projectId: string;
+  plan: VersionedIssuePlan;
+  sourceIdml: UploadedFileRecord;
+  mode: 'single' | 'issue';
+  articleReadiness: ArticleReadinessItem[];
+  idempotencyKey?: string;
+}
+
+export async function buildIssueCompositionProposal({
+  projectId,
+  plan,
+  sourceIdml,
+  mode,
+  articleReadiness,
+  idempotencyKey,
+}: BuildProposalParams): Promise<{ digest: string; request: IssueCompositionRequest }> {
+  const resolvedIdempotencyKey =
+    idempotencyKey ??
+    globalThis.crypto?.randomUUID?.() ??
+    `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+  const proposal = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId,
+    idmlSourceFileId: sourceIdml.fileId,
+    idmlSourceSha256: sourceIdml.sha256,
+    planId: plan.planId,
+    planVersion: plan.version,
+    mode,
+    articles: articleReadiness.map(({ article, blocks, mappingByBlockId, targetStoryId }) => {
+      const roleMappings = new Map<
+        string,
+        { role: string; paragraphStyleId: string; characterStyleId?: string }
+      >();
+      for (const block of blocks) {
+        const mapping = mappingByBlockId.get(block.sourceBlockId);
+        if (!mapping?.styleId) continue;
+        roleMappings.set(block.role, {
+          role: block.role,
+          paragraphStyleId: mapping.styleId,
+          ...(mapping.characterStyleId ? { characterStyleId: mapping.characterStyleId } : {}),
+        });
+      }
+      return {
+        articleId: article.articleId,
+        docxFileId: article.sourceFileId,
+        docxSha256: article.sourceSha256,
+        targetStoryId,
+        roleStyleMappings: [...roleMappings.values()],
+        blocks: blocks.map((block) => ({
+          sourceBlockId: block.sourceBlockId,
+          orderIndex: block.orderIndex,
+          role: block.role,
+          preservationStatus: block.preservationStatus,
+        })),
+      };
+    }),
+    idempotencyKey: resolvedIdempotencyKey,
+  };
+
+  const digest = await digestIssueCompositionProposal(proposal);
+  const request = IssueCompositionRequestSchema.parse({
+    ...proposal,
+    proposalDigest: digest,
+  }) as IssueCompositionRequest;
+
+  return { digest, request };
+}

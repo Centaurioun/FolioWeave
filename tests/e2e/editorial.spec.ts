@@ -1,5 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
+import JSZip from 'jszip';
 import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
@@ -1095,3 +1096,196 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
   await expect(page.getByRole('heading', { name: projectAName, exact: true })).toBeVisible();
 });
+
+async function buildManyBlockSyntheticDocx(title: string, bodyCount: number): Promise<Buffer> {
+  const zip = new JSZip();
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+  );
+  const paragraphs: string[] = [
+    `<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>${title}</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Bölüm 1: Giriş ve Arşiv</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Bölüm 2: İstanbul Yapıları</w:t></w:r></w:p>`,
+  ];
+  for (let i = 1; i <= bodyCount; i++) {
+    paragraphs.push(
+      `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Sentetik gövde paragrafı ${i}: mimarlık ve tipografi belleği.</w:t></w:r></w:p>`
+    );
+  }
+  zip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>${paragraphs.join('\n')}</w:body>
+</w:document>`
+  );
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+test('bulk-maps 100+ blocks across multiple articles with pagination, unmapped/blocked filters, and submits issue composition', async ({ page }) => {
+  const suffix = Date.now();
+  const projectName = `[Composer Bulk 100+ E2E] ${suffix}`;
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+  await page.getByLabel('Proje Çalışma Adı *').fill(projectName);
+  await page.getByLabel('Dergi / Yayın Adı *').fill('Composer Bulk Press');
+  await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+  await expect(page.getByRole('heading', { name: projectName })).toBeVisible();
+
+  const upload = async (name: string, buffer: Buffer) => {
+    const chooserPromise = page.waitForEvent('filechooser');
+    await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+    const chooser = await chooserPromise;
+    await chooser.setFiles({ name, mimeType: 'application/octet-stream', buffer });
+    await expect(page.getByRole('status')).toContainText(name);
+  };
+
+  // Upload multi-story IDML + 2 large clean articles (60 + 55 = 115 blocks) + 1 article with blocked blocks
+  await upload('three-stories-bulk.idml', await buildSyntheticIdmlBuffer('three-active-stories'));
+  await openSection(page, /Kontrol Merkezi/);
+  await upload('kapak-dosyasi-60.docx', await buildManyBlockSyntheticDocx('Kapak Dosyası: Anadolu Modernizmi', 57));
+  await openSection(page, /Kontrol Merkezi/);
+  await upload('kent-bellegi-55.docx', await buildManyBlockSyntheticDocx('Mimarlık ve Kent Belleği', 52));
+  await openSection(page, /Kontrol Merkezi/);
+  await upload('revizyonlu-engelli.docx', await buildSyntheticDocxBuffer('revisions-and-formatting'));
+
+  // Add all 3 articles to the issue plan and save
+  await openSection(page, /Sayı Planlayıcı/);
+  const addButtons = page.getByRole('button', { name: 'Plana Ekle' });
+  await expect(addButtons).toHaveCount(3);
+  for (let i = 0; i < 3; i++) {
+    await addButtons.first().click();
+  }
+  await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'olarak kaydedildi' })).toBeVisible();
+
+  // Confirm targetIssueFileId + targetStoryId bindings on the plan (required by server composition guard
+  // and exercises automatic initial plan seeding in EditableIssueComposerPanel)
+  const projectsList = (await (await page.request.get('/api/projects')).json()).projects as Array<{ projectId: string; name: string }>;
+  const createdProject = projectsList.find((p) => p.name === projectName);
+  expect(createdProject).toBeTruthy();
+  const snapshot = await (await page.request.get(`/api/projects/${createdProject!.projectId}`)).json();
+  const idmlRecord = (snapshot.files as Array<{ fileId: string; kind: string }>).find((f) => f.kind === 'idml');
+  const currentPlan = snapshot.issuePlans[0];
+  const articlesList = snapshot.articles as Array<{ articleId: string; title: string }>;
+  const art1 = articlesList.find((a) => a.title.includes('Kapak Dosyası'))!;
+  const art2 = articlesList.find((a) => a.title.includes('Mimarlık ve Kent Belleği'))!;
+  const art3 = articlesList.find((a) => a.title.includes('Dizgi ve Revizyon'))!;
+  expect(idmlRecord && currentPlan && art1 && art2 && art3).toBeTruthy();
+
+  const patchResp = await page.request.patch(`/api/issue-plans/${currentPlan.planId}`, {
+    data: {
+      expectedVersion: currentPlan.version,
+      articles: currentPlan.articles.map((item: Record<string, unknown>) => ({
+        ...item,
+        targetIssueFileId: idmlRecord!.fileId,
+        targetStoryId:
+          item.articleId === art1.articleId
+            ? 'batch_a'
+            : item.articleId === art2.articleId
+            ? 'batch_b'
+            : 'batch_c',
+        bindingStatus: 'confirmed',
+        reviewRequired: false,
+      })),
+    },
+  });
+  expect(patchResp.ok()).toBeTruthy();
+
+  // Reload so client picks up the confirmed plan bindings and open Layout Workspace
+  await page.reload();
+  await page.getByLabel(projectSelect).selectOption(createdProject!.projectId);
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  const composer = page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' });
+  await expect(composer).toBeVisible();
+
+  // Verify pagination on the 60-block article (25/page -> 3 pages; 50/page -> 2 pages)
+  const activeArticleSelect = composer.locator('#composer-current-article');
+  const article1Option = art1.articleId;
+  const article2Option = art2.articleId;
+  const article3Option = art3.articleId;
+
+  await activeArticleSelect.selectOption(article1Option);
+  await expect(composer.getByText('25 / 60 gösteriliyor')).toBeVisible();
+  await expect(composer.getByText('60 blok · Sayfa 1 / 3')).toBeVisible();
+
+  await composer.locator('#composer-page-size').selectOption('50');
+  await expect(composer.getByText('50 / 60 gösteriliyor')).toBeVisible();
+  await expect(composer.getByText('60 blok · Sayfa 1 / 2')).toBeVisible();
+
+  // Verify unmapped filter shows all 60 blocks initially (Story seeded from plan, styles not yet mapped)
+  await composer.getByRole('button', { name: 'Eşlenmemiş', exact: true }).click();
+  await expect(composer.getByText('50 / 60 gösteriliyor')).toBeVisible();
+  await composer.getByRole('button', { name: 'Tümü', exact: true }).click();
+
+  // Verify blocked filter on Article 3 (revisions-and-formatting)
+  await activeArticleSelect.selectOption(article3Option);
+  await composer.getByRole('button', { name: 'Engelli', exact: true }).click();
+  await expect(composer.getByText(/Bu blok desteklenmiyor veya editoryal inceleme bekliyor/).first()).toBeVisible();
+  await composer.getByRole('button', { name: 'Tümü', exact: true }).click();
+
+  // Uncheck Article 3 so we compose the 2 clean articles (115 blocks total)
+  await composer.getByRole('checkbox', { name: /Dizgi ve Revizyon/ }).uncheck();
+  await activeArticleSelect.selectOption(article1Option);
+
+  // Bulk-apply Story batch_a to all 60 blocks of Article 1
+  const bulkStorySelect = composer.locator('#bulk-story-select');
+  await bulkStorySelect.selectOption('batch_a');
+  await composer.getByRole('button', { name: 'Story uygula' }).click();
+
+  // Bulk-apply paragraph styles for every role in Article 1
+  const bulkRoleSelect = composer.locator('#bulk-role-select');
+  const bulkParaStyleSelect = composer.locator('#bulk-paragraph-style-select');
+  const firstStyleValue = await bulkParaStyleSelect.locator('option').nth(1).getAttribute('value');
+  expect(firstStyleValue).toBeTruthy();
+  const roleOptionValues = await bulkRoleSelect.locator('option').evaluateAll((opts) =>
+    opts.map((opt) => (opt as HTMLOptionElement).value)
+  );
+  for (const roleVal of roleOptionValues) {
+    await bulkRoleSelect.selectOption(roleVal);
+    await bulkParaStyleSelect.selectOption(firstStyleValue!);
+    await composer.getByRole('button', { name: 'Rol bazlı toplu stil uygula' }).click();
+  }
+
+  // Verify unmapped filter is now empty for Article 1
+  await composer.getByRole('button', { name: 'Eşlenmemiş', exact: true }).click();
+  await expect(composer.getByText('0 / 0 gösteriliyor')).toBeVisible();
+  await composer.getByRole('button', { name: 'Tümü', exact: true }).click();
+
+  // Switch to Article 2, verify batch_b Story seeded / apply in bulk, and copy role styles from Article 1
+  await activeArticleSelect.selectOption(article2Option);
+  await bulkStorySelect.selectOption('batch_b');
+  await composer.getByRole('button', { name: 'Story uygula' }).click();
+
+  await composer.locator('#bulk-copy-source-article').selectOption(article1Option);
+  await composer.getByRole('button', { name: 'Başka makaleden rol stillerini kopyala' }).click();
+
+  // Both articles (115 blocks) should now be ready in Column 3
+  await expect(composer.getByText('2 makale · 115 blok')).toBeVisible();
+  await expect(composer.getByText('Eşleme hazır')).toHaveCount(2);
+
+  // Confirm full proposal and verify SHA-256 digest
+  await composer.getByRole('checkbox', { name: /tam teklifi onaylıyorum/ }).check();
+  await expect(composer.getByText(/Onaylanan teklif SHA-256:/)).toBeVisible();
+
+  // Capture verification screenshot of the populated composer
+  await composer.scrollIntoViewIfNeeded();
+  await composer.screenshot({ path: '/tmp/composer-bulk-actions.png' });
+
+  // Submit composition and assert success
+  const composeResponse = page.waitForResponse(
+    (res) => res.url().includes('/compose-idml') && res.request().method() === 'POST'
+  );
+  await composer.getByRole('button', { name: 'Tek sayı çıktısı oluştur' }).click();
+  expect((await composeResponse).ok()).toBeTruthy();
+  await expect(composer.getByText(/Sayı düzeyinde yapısal taslak ve QC tamamlandı/)).toBeVisible();
+  await expect(composer.getByRole('link', { name: 'Tek IDML çıktısını indir' })).toBeVisible();
+});
+
