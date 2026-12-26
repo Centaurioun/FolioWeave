@@ -12,9 +12,9 @@ Under Owner directive FW-STITCH-R15 (FW-STITCH-EXCHANGE-0026), delegated Co-Owne
 
 The root [AGENTS.md](../../../AGENTS.md) and existing R67, #110, and #111 records remain governing historical authority and evidence; this campaign makes no change to them. If this handoff conflicts with those records, the repository instructions and applicable historical ruling control until a specific superseding authority decision is recorded.
 
-Candidate acceptance is separate from integration. Integration uses one canonical lane, exact head and target guards, impact-based requalification, expected-tree checks, and post-integration verification. Under FW-STITCH-R19, the existing authenticated GitHub CLI was qualified as the canonical integration executor by the successful guarded #113 merge and post-merge CI. `FW-STITCH-BLOCKER-001` is retired for this campaign; the earlier connector HTTP 403 remains recorded as an unresolved connector-path incident, not a repository-wide restriction.
+Candidate acceptance is separate from integration. Integration uses the authenticated GitHub CLI, exact-head and target guards, impact-based requalification, expected-tree checks, and post-integration verification. FW-STITCH-R32 definitively reconciles the R15-era blocker with R19/R20 and later R27–R30 reaffirmations: `FW-STITCH-BLOCKER-001 = RESOLVED — AUTHENTICATED_GITHUB_CLI_QUALIFIED`. Routine qualified integrations remain delegated under their technical gates. The #226 squash-method question is tracked separately; future integrations should use the previously qualified standard merge-commit procedure while that preference is clarified.
 
-Current governance artifact: [draft PR #185](https://github.com/Centaurioun/FolioWeave/pull/185), branch `codex/fw-adaptive-governance-v2`. Its most recent published head before R28 was `ac731b9cd099b70c2dba3684c41debdf1986d141`, based on `main` `50f7fa4be400bf1618113af244bd743f3e62651c`; exact-head hosted CI `51907790397` passed. The R28 amendment below was prepared on a forward-merged local branch based on `main` `8917feec905ac3bd8f0edf3e00616ed73cbabd06`. Check the linked PR for the current published head and its CI. The PR remains open and draft.
+The `Current authority and boundaries` section in this README is the stable operational authority summary. Its dated evidence and supersession history are maintained in [the qualification register](qualification-register.md); the portfolio ledger carries the latest inventory and candidate dispositions. PR #185 is an earlier historical governance checkpoint. PR #229 consolidated the R32 authority reconciliation and is integrated at `3b910902badc0263c663e42fec599e9961c1aa11` with verified tree `e00da7bbbbd1eaed8637c81a819d874f225bc85d`; its exact-head CI `51920251603` and post-merge CI `51920807341` passed. Neither PR number is itself the current authority source.
 
 ## Canonical records
 
@@ -133,3 +133,31 @@ PR #193 remains open at exact head `5e7ca544e101c29b04040bbceca2a085e917160a`, t
 ### R31 CI follow-up (2026-12-26T07:11Z)
 
 Post-merge CI `51913389544` for #185 completed successfully on `dcb4b91590ab12915dbd61206ea622b274244a4a`. Post-merge CI `51913554668` for #196 remained in progress on `1b1486eb7c0910a9e239b9eef73d35384f574a70` at this follow-up.
+
+## Forward execution checkpoint — after FW-STITCH-R31 (2026-12-26T07:56Z)
+
+The current verified main is `c90c27fc81c6d8ac3d808b688d607cc33d2c7742`, the exact squash merge of #226 from candidate head `2f1436b14624369766fcb1613f157b55bfe6ff65` onto target `9aeb0c74845885f2047bc671cb1cf340f35336af`. The merge tree matched the precomputed expected tree `6fedd01f48f3e8888bd2fcee459b4bf297cdaebc`. Post-merge CI `51918435974` completed successfully on the merge commit. #226 is integrated for packaging and direct-entrypoint identity scope; see the qualification register for exact evidence and limitations.
+
+The complete live all-state inventory is 227 PRs: 131 open, 93 merged, 3 closed, 25 open drafts, and 100 open Stitch-authored candidates; highest is #228. Newly surfaced #224, #225, #227, and #228 need problem-family assignment. Backup/restore families #179–#184, #124/#139, and #132/#147 are separately grouped in the portfolio ledger. No restore or destructive operation was run.
+
+The documentation successor is isolated on `codex/fw-stitch-r15-adaptive-governance-01` from the verified #226 merge. It extends these existing canonical records rather than creating competing ledgers. This checkpoint does not claim that its files, commit, or PR are persistent until that PR is pushed and verified.
+
+### Effective authority register — FW-STITCH-R32
+
+R32 is the current effective-authority ruling. It resolves the historical chronology without rewriting any dated record.
+
+| Authority dimension | Effective status | Governing ruling and limits |
+| --- | --- | --- |
+| Adaptive engineering governance | ACTIVE | R15, as amended by later valid controller rulings. |
+| Integration executor | AUTHORIZED — AUTHENTICATED GITHUB CLI | R19 qualification, R20 integration evidence, R27–R30 reaffirmation, and R32 definitive reconciliation. Use exact-head and target guards. |
+| `FW-STITCH-BLOCKER-001` | RESOLVED | The connector-specific HTTP 403 remains a historical diagnostic; it is not a repository-wide prohibition. |
+| Routine qualified integrations | DELEGATED | Complete risk-appropriate qualification, applicable independent review, expected-tree checks, and post-merge verification. |
+| Bounded direct successors and Stitch refinement management | DELEGATED | Preserve contribution provenance and protected boundaries. |
+| Native execution, real authority provisioning, trust-root initialization, destructive user-data operations | PROTECTED | No campaign delegation authorizes these operations. |
+| Historical authority reconstruction | NO INFERENCE PERMITTED | Preserve authentic source records; do not invent unavailable history. |
+
+R32 accepts #226 as `INTEGRATED_VERIFIED — BOUNDED QUALIFICATION`. The reported CLI merge was authorized before integration; no revert, reset, history rewrite, or compensating merge is authorized merely because of the squash-method question.
+
+**Merge-method observation for #226:** live repository settings report `allow_merge_commit=true`, `allow_squash_merge=true`, and `allow_rebase_merge=true`; `main` branch protection returned 404 and the repository rulesets query returned an empty list. The root `AGENTS.md` and searched campaign governance records contained no mandatory merge-method rule. No applicable policy requiring merge commits was found, and repository settings allowed squash. R32 still directs the previously qualified standard merge-commit procedure for future integrations until the preferred-method question is clarified. Treat #226's squash as a separate procedural observation, not a content-tree defect or an implied policy violation.
+
+Current governance continuation: draft PR #229. It must complete exact-head CI, independent review, and current-target/tree checks before integration.
