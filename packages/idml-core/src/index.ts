@@ -54,6 +54,27 @@ export interface ValidatedZipEntry {
   buffer: Buffer;
 }
 
+export interface ValidatedArchiveSession {
+  readonly sha256: string;
+  readonly totalUncompressedBytes: number;
+  readonly entries: ReadonlyMap<string, ValidatedZipEntry>;
+  readonly report: IdmlInspectionReport;
+  readonly storiesById: ReadonlyMap<string, readonly IdmlStoryRecord[]>;
+  readonly storyIdByPath: ReadonlyMap<string, string>;
+  readonly paragraphStyleIds: ReadonlySet<string>;
+  readonly characterStyleIds: ReadonlySet<string>;
+  readonly objectStyleIds: ReadonlySet<string>;
+  readonly tableStyleIds: ReadonlySet<string>;
+  readonly spreadsById: ReadonlyMap<string, IdmlSpreadRecord>;
+  readonly textFramesById: ReadonlyMap<string, IdmlTextFrameRecord>;
+  readonly pagesById: ReadonlyMap<
+    string,
+    { readonly page: IdmlSpreadRecord['pages'][number]; readonly spreadId: string }
+  >;
+  readonly spreadPageTransforms: ReadonlyMap<string, string>;
+  readonly duplicateSpreadPageIds: ReadonlySet<string>;
+}
+
 export { buildIdmlSpreadPreview } from './structural-preview.ts';
 export type { IdmlStructuralPreviewItem, IdmlStructuralSpreadPreview } from './structural-preview.ts';
 export { STORY_METADATA_LOCAL_TAGS } from './composer/index.ts';
@@ -664,10 +685,10 @@ function collectFramesRecursively(
   return acc;
 }
 
-export async function inspectIdmlBuffer(
+export async function inspectIdmlArchiveSession(
   buffer: Buffer,
   options: IdmlParseOptions
-): Promise<IdmlInspectionReport> {
+): Promise<ValidatedArchiveSession> {
   const limits: ZipSecurityLimits = {
     archiveLabel: 'IDML',
     maxCompressedBytes: options.maxCompressedBytes ?? DEFAULT_MAX_COMPRESSED_BYTES,
@@ -701,7 +722,9 @@ export async function inspectIdmlBuffer(
       if (isXmlOrRels) {
         assertXmlSafeNoEntities(text, name);
       }
-      rawFiles.set(name, text);
+      if (name.endsWith('.xml') || name === 'mimetype') {
+        rawFiles.set(name, text);
+      }
     }
   }
 
@@ -795,6 +818,8 @@ export async function inspectIdmlBuffer(
   const spreads: IdmlSpreadRecord[] = [];
   const textFrames: IdmlTextFrameRecord[] = [];
   const imageFrames: IdmlImageFrameRecord[] = [];
+  const spreadPageTransforms = new Map<string, string>();
+  const duplicateSpreadPageIds = new Set<string>();
 
   const docStoryToFramesMap = new Map<string, Set<string>>();
   const docStoryToSpreadsMap = new Map<string, Set<string>>();
@@ -827,6 +852,23 @@ export async function inspectIdmlBuffer(
     const spreadId = String(spreadNode['@_Self'] || entry.path);
 
     const pageNodes = toXmlObjects(spreadNode.Page);
+    if (
+      spreadType === 'document-spread' &&
+      entry.path.endsWith('.xml') &&
+      asXmlObject(parsed?.['idPkg:Spread'])?.Spread
+    ) {
+      for (const p of pageNodes) {
+        const pageId = p['@_Self'];
+        const pageTransform = p['@_ItemTransform'];
+        if (typeof pageId === 'string' && typeof pageTransform === 'string') {
+          if (spreadPageTransforms.has(pageId)) {
+            duplicateSpreadPageIds.add(pageId);
+          } else {
+            spreadPageTransforms.set(pageId, pageTransform);
+          }
+        }
+      }
+    }
     const pageGeometries = pageNodes.map((p) => {
       const localBounds = parseBoundsAttribute(p['@_GeometricBounds']);
       const transform = parseAffineTransform(p['@_ItemTransform']);
@@ -1572,5 +1614,71 @@ export async function inspectIdmlBuffer(
     isSampleData: Boolean(options.isSampleData),
   };
 
-  return IdmlInspectionReportSchema.parse(report);
+  const validatedReport = IdmlInspectionReportSchema.parse(report);
+
+  const storiesById = new Map<string, IdmlStoryRecord[]>();
+  const storyIdByPath = new Map<string, string>();
+  for (const story of validatedReport.stories) {
+    const bucket = storiesById.get(story.storyId);
+    if (bucket) {
+      bucket.push(story);
+    } else {
+      storiesById.set(story.storyId, [story]);
+    }
+    storyIdByPath.set(story.filePath, story.storyId);
+  }
+
+  const paragraphStyleIds = new Set<string>();
+  const characterStyleIds = new Set<string>();
+  const objectStyleIds = new Set<string>();
+  const tableStyleIds = new Set<string>();
+  for (const style of validatedReport.styles) {
+    if (style.kind === 'paragraph') paragraphStyleIds.add(style.styleId);
+    else if (style.kind === 'character') characterStyleIds.add(style.styleId);
+    else if (style.kind === 'object') objectStyleIds.add(style.styleId);
+    else if (style.kind === 'table') tableStyleIds.add(style.styleId);
+  }
+
+  const spreadsById = new Map<string, IdmlSpreadRecord>();
+  const pagesById = new Map<
+    string,
+    { readonly page: IdmlSpreadRecord['pages'][number]; readonly spreadId: string }
+  >();
+  for (const spread of validatedReport.spreads) {
+    spreadsById.set(spread.spreadId, spread);
+    for (const page of spread.pages) {
+      pagesById.set(page.pageId, Object.freeze({ page, spreadId: spread.spreadId }));
+    }
+  }
+
+  const textFramesById = new Map<string, IdmlTextFrameRecord>();
+  for (const frame of validatedReport.textFrames) {
+    textFramesById.set(frame.frameId, frame);
+  }
+
+  return Object.freeze({
+    sha256,
+    totalUncompressedBytes,
+    entries,
+    report: validatedReport,
+    storiesById,
+    storyIdByPath,
+    paragraphStyleIds,
+    characterStyleIds,
+    objectStyleIds,
+    tableStyleIds,
+    spreadsById,
+    textFramesById,
+    pagesById,
+    spreadPageTransforms,
+    duplicateSpreadPageIds,
+  });
+}
+
+export async function inspectIdmlBuffer(
+  buffer: Buffer,
+  options: IdmlParseOptions
+): Promise<IdmlInspectionReport> {
+  const session = await inspectIdmlArchiveSession(buffer, options);
+  return session.report;
 }
