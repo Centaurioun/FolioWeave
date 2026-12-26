@@ -16,6 +16,7 @@ import {
 } from '@folioweave/renderer-contracts';
 import { normalizeNativeInspectorReport } from '@folioweave/renderer-contracts';
 import type { DurableHostLockHandle } from './durable-host-lock.ts';
+import { buildScrubbedChildEnv } from './child-env.ts';
 import { resolveNativeTarget, type TrustedTargetEvidence } from './target-resolver.ts';
 
 const PACKAGE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -567,7 +568,7 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
               shell: false,
               stdio: ['ignore', 'pipe', 'pipe'],
               windowsHide: true,
-              env: { PATH: '/usr/bin:/bin' },
+              env: buildScrubbedChildEnv(),
             });
           } catch (error) {
             rejectClose(error);

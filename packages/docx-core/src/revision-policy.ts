@@ -7,6 +7,7 @@ import {
   type ZipSecurityLimits,
 } from '@folioweave/idml-core';
 import type { DocxContentLedger } from './content-ledger.ts';
+import { decodeXmlEntities } from './xml-entities.ts';
 
 export const RevisionEditorialPolicySchema = z.enum([
   'preserve-original',
@@ -123,7 +124,7 @@ function getChildren(node: XmlNode): XmlNode[] {
 function getAttr(node: XmlNode, localName: string): string | null {
   for (const [key, value] of Object.entries(node[':@'] ?? {})) {
     if (key === `@_${localName}` || key.endsWith(`:${localName}`)) {
-      return String(value);
+      return decodeXmlEntities(String(value));
     }
   }
   return null;
@@ -137,7 +138,7 @@ function collectText(nodes: XmlNode[]): string {
     const local = getLocalName(name);
     if (local === 't') {
       for (const child of getChildren(node)) {
-        if ('#text' in child) out += String(child['#text'] ?? '');
+        if ('#text' in child) out += decodeXmlEntities(String(child['#text'] ?? ''));
       }
     } else if (local === 'tab') {
       out += '\t';

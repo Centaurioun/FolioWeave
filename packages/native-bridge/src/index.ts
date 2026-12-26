@@ -1,4 +1,5 @@
 export * from './appleevent-runner.ts';
+export * from './child-env.ts';
 export * from './cleanup.ts';
 export * from './composed-idml-verification.ts';
 export * from './durable-host-lock.ts';
