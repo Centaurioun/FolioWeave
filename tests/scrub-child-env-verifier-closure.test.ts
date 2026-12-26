@@ -804,6 +804,7 @@ test('programmatic createAppServer({ approvalHmacKey }) verifies native approval
   // Compose IDML via API
   const compiledRes = await fetch(
     `${baseUrl}/api/projects/${encodeURIComponent(project.projectId)}/articles/${encodeURIComponent(importedDocx.article.articleId)}/compiled-manuscript`,
+    { headers: { 'X-FolioWeave-Local-Token': localApiToken } },
   );
   assert.equal(compiledRes.status, 200, await compiledRes.clone().text());
   const { lossReportDigest } = await compiledRes.json() as { lossReportDigest: string };
