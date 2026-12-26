@@ -158,3 +158,28 @@ test('prepares valid horizontal merge spans and refuses an orphan continuation',
   assert.equal(orphan.classification, 'unsupported');
   assert.ok(orphan.unsupportedConstructs.includes('invalid-horizontal-merge-continuation:r0c0'));
 });
+
+test('decodes predefined XML entities and numeric character references in table cells matching the content ledger', async () => {
+  const source = await buildSyntheticDocxBuffer('complex-article');
+  const ledger = await buildDocxContentLedger(source);
+  const tableBlock = ledger.blocks.find((block) => block.table)!;
+  const zip = await JSZip.loadAsync(source);
+  const documentXml = await zip.file('word/document.xml')!.async('string');
+  const tableXml = documentXml.match(/<w:tbl>[\s\S]*?<\/w:tbl>/)?.[0];
+  assert.ok(tableXml);
+
+  const plan = prepareDocxTablePlacement(tableXml!, tableBlock.table!);
+  assert.equal(plan.classification, 'review-required', JSON.stringify(plan));
+  assert.deepEqual(plan.unsupportedConstructs, []);
+  assert.equal(plan.rows[1].cells[1].text, 'Linotype & Tipo');
+  assert.equal(plan.rows[2].cells[1].text, 'InDesign & Ofset');
+
+  const customLedger = ledgerTable([
+    { sourceOrder: 0, cells: [cell('A & B < C > "D" \'E\' & & 📖 &lt; &#x110000;')] },
+  ]);
+  const customXml = '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>A &amp; B &lt; C &gt; &quot;D&quot; &apos;E&apos; &#38; &#x26; &#x1F4D6; &amp;lt; &#x110000;</w:t></w:r></w:p></w:tc></w:tr></w:tbl>';
+  const customPlan = prepareDocxTablePlacement(customXml, customLedger);
+  assert.equal(customPlan.classification, 'review-required', JSON.stringify(customPlan));
+  assert.deepEqual(customPlan.unsupportedConstructs, []);
+  assert.equal(customPlan.rows[0].cells[0].text, 'A & B < C > "D" \'E\' & & 📖 &lt; &#x110000;');
+});

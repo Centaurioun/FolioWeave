@@ -5,6 +5,8 @@
     --font-display: 'Fraunces', Georgia, serif;
     --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
     --font-mono: 'IBM Plex Mono', monospace;
+    --color-warning-text: #92400E;
+    --color-warning-accent: #9A3412;
   }
 
   body {
