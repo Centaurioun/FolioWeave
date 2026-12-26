@@ -15,14 +15,19 @@ function readPackageJson(): PackageManifest {
   return JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as PackageManifest;
 }
 
-test('package.json runs scripts.start in production mode with tsx in dependencies and Vite packages in devDependencies', () => {
+test('production entrypoints use built bundles while source tooling stays in devDependencies', () => {
   const pkg = readPackageJson();
 
-  assert.equal(pkg.scripts?.start, 'NODE_ENV=production node --import tsx server.ts');
+  assert.equal(pkg.scripts?.start, 'NODE_ENV=production node dist-server/server.js');
+  assert.equal(pkg.scripts?.['mcp:stdio'], 'node dist-server/mcp-stdio.js');
+  assert.equal(pkg.scripts?.['backup:local'], 'node dist-server/local-backup.js');
+  assert.equal(pkg.scripts?.['authority:provision'], 'node dist-server/provision-execution-authority.js');
+  assert.equal(pkg.scripts?.['native:recover'], 'node dist-server/run-coordinated-recovery.js');
+  assert.equal(pkg.scripts?.['native:approval-key:init'], 'node dist-server/init-native-approval-key.js');
   assert.equal(pkg.scripts?.dev, 'tsx server.ts');
 
-  assert.ok(pkg.dependencies?.tsx, 'tsx must be in dependencies for stripped production installs');
-  assert.equal(pkg.devDependencies?.tsx, undefined, 'tsx must not remain in devDependencies');
+  assert.equal(pkg.dependencies?.tsx, undefined, 'production entrypoints must not require the source loader');
+  assert.ok(pkg.devDependencies?.tsx, 'tsx remains available for source-only developer commands');
 
   for (const buildPkg of ['vite', '@vitejs/plugin-react', '@tailwindcss/vite']) {
     assert.equal(
