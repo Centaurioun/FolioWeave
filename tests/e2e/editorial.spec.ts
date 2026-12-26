@@ -54,6 +54,18 @@ async function createSectionConstraintProject(page: Page, name: string) {
   await openSection(page, /Sayı Planlayıcı/);
 }
 
+async function getLocalApiHeaders(page: Page): Promise<Record<string, string>> {
+  let token = await page.evaluate(
+    () => document.querySelector<HTMLMetaElement>('meta[name="folioweave-local-token"]')?.content ?? ''
+  );
+  if (!token) {
+    const html = await (await page.request.get('/')).text();
+    token = html.match(/<meta\s+name="folioweave-local-token"\s+content="([^"]+)"/i)?.[1] ?? '';
+  }
+  expect(token.length).toBeGreaterThan(0);
+  return { 'X-FolioWeave-Local-Token': token };
+}
+
 async function openSection(page: Page, name: RegExp) {
   await page.getByRole('navigation', { name: sections }).getByRole('button', { name }).click();
 }
@@ -89,11 +101,12 @@ test('edits persisted section constraints accessibly and blocks navigation while
   const sectionName = page.getByLabel('Bölüm adı');
   await sectionName.fill('Dosya');
 
-  const projectsResponse = await page.request.get('/api/projects');
+  const apiHeaders = await getLocalApiHeaders(page);
+  const projectsResponse = await page.request.get('/api/projects', { headers: apiHeaders });
   const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
   const project = projects.find((candidate) => candidate.name === projectName);
   expect(project).toBeTruthy();
-  const initialSnapshot = await (await page.request.get(`/api/projects/${project!.projectId}`)).json();
+  const initialSnapshot = await (await page.request.get(`/api/projects/${project!.projectId}`, { headers: apiHeaders })).json();
   const currentPlan = initialSnapshot.issuePlans[0];
   expect(currentPlan).toBeTruthy();
 
@@ -110,7 +123,7 @@ test('edits persisted section constraints accessibly and blocks navigation while
   expect((await saveRenameResponse).status()).toBe(200);
   await expect(page.getByRole('status').filter({ hasText: /v\d+ olarak kaydedildi/ })).toBeVisible();
 
-  const savedPlanResponse = await page.request.get(`/api/issue-plans/${currentPlan.planId}`);
+  const savedPlanResponse = await page.request.get(`/api/issue-plans/${currentPlan.planId}`, { headers: apiHeaders });
   const savedPlan = (await savedPlanResponse.json()).plan;
   expect(savedPlan.sectionConstraints[0].sectionId).toBe(sectionId);
   expect(savedPlan.articles[0].sectionId).toBe(sectionId);
@@ -152,18 +165,19 @@ test('clears saved optional numeric section constraints without losing other sec
   for (const [label] of optionalFields) await expect(page.getByLabel(label)).toBeDisabled();
   await page.getByRole('checkbox', { name: /bölümünü kilitle/i }).uncheck();
 
-  const projectsResponse = await page.request.get('/api/projects');
+  const apiHeaders = await getLocalApiHeaders(page);
+  const projectsResponse = await page.request.get('/api/projects', { headers: apiHeaders });
   const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
   const project = projects.find((candidate) => candidate.name === projectName);
   expect(project).toBeTruthy();
-  const snapshot = await (await page.request.get(`/api/projects/${project!.projectId}`)).json();
+  const snapshot = await (await page.request.get(`/api/projects/${project!.projectId}`, { headers: apiHeaders })).json();
   const plan = snapshot.issuePlans[0];
   const sourceIdentity = snapshot.files.map((file: { fileId: string; sha256: string }) => [file.fileId, file.sha256]);
   const initialSave = page.waitForResponse((response) => response.url().endsWith(`/api/issue-plans/${plan.planId}`) && response.request().method() === 'PATCH');
   await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
   expect((await initialSave).status()).toBe(200);
 
-  const persisted = (await (await page.request.get(`/api/issue-plans/${plan.planId}`)).json()).plan;
+  const persisted = (await (await page.request.get(`/api/issue-plans/${plan.planId}`, { headers: apiHeaders })).json()).plan;
   const persistedVersion = persisted.version;
   expect(persisted.sectionConstraints[0]).toMatchObject({ sectionId, locked: false, lockedStartPage: 17, fixedPageCount: 4, minPageBudget: 2, maxPageBudget: 6 });
 
@@ -188,9 +202,9 @@ test('clears saved optional numeric section constraints without losing other sec
   const clearSave = page.waitForResponse((response) => response.url().endsWith(`/api/issue-plans/${plan.planId}`) && response.request().method() === 'PATCH');
   await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
   expect((await clearSave).status()).toBe(200);
-  const removedResponse = await page.request.get(`/api/issue-plans/${plan.planId}`);
+  const removedResponse = await page.request.get(`/api/issue-plans/${plan.planId}`, { headers: apiHeaders });
   const removedPlan = (await removedResponse.json()).plan;
-  const exportResponse = await page.request.get(`/api/issue-plans/${plan.planId}/export`);
+  const exportResponse = await page.request.get(`/api/issue-plans/${plan.planId}/export`, { headers: apiHeaders });
   const exportedPlan = (await exportResponse.json()).issuePlan;
   expect(removedPlan.version).toBe(persistedVersion + 1);
   expect(removedPlan.sectionConstraints[0]).toEqual({ sectionId, sectionLabel: 'Yeni bölüm', orderIndex: 0, locked: false, startPageParity: 'any' });
@@ -198,9 +212,10 @@ test('clears saved optional numeric section constraints without losing other sec
   expect(removedPlan.articles[0].sectionId).toBe(sectionId);
   expect(removedPlan.articles[0].targetIssueFileId).toBe(persisted.articles[0].targetIssueFileId);
   expect(removedPlan.articles[0].targetStoryId).toBe(persisted.articles[0].targetStoryId);
-  const afterSnapshot = await (await page.request.get(`/api/projects/${project!.projectId}`)).json();
+  const afterSnapshot = await (await page.request.get(`/api/projects/${project!.projectId}`, { headers: apiHeaders })).json();
   expect(afterSnapshot.files.map((file: { fileId: string; sha256: string }) => [file.fileId, file.sha256])).toEqual(sourceIdentity);
   const stalePatch = await page.request.patch(`/api/issue-plans/${plan.planId}`, {
+    headers: apiHeaders,
     data: { expectedVersion: persistedVersion, issueTitle: 'Stale edit' },
   });
   expect(stalePatch.status()).toBe(409);
@@ -217,7 +232,13 @@ test('same-origin browser status GET allows omitted Origin only behind pairing a
   expect((await pairPromise).status()).toBe(200);
   await page.goto('/');
   const requestPromise = page.waitForRequest((request) => request.url().includes('/api/native-discovery/sessions/browser-header-probe'));
-  const statusPromise = page.evaluate(async () => (await fetch('/api/native-discovery/sessions/browser-header-probe', { cache: 'no-store' })).status);
+  const statusPromise = page.evaluate(async () => {
+    const token = document.querySelector<HTMLMetaElement>('meta[name="folioweave-local-token"]')?.content ?? '';
+    return (await fetch('/api/native-discovery/sessions/browser-header-probe', {
+      cache: 'no-store',
+      headers: { 'X-FolioWeave-Local-Token': token },
+    })).status;
+  });
   const [request, status] = await Promise.all([requestPromise, statusPromise]);
   const headers = await request.allHeaders();
   expect(status).toBe(404);
@@ -293,7 +314,7 @@ test('selects frames and Stories, toggles real geometry layers, and rejects orph
 
 test('keeps ambiguous and legacy geometry visibly unresolved', async ({ page }) => {
   await page.goto('/');
-  const projectsResponse = await page.request.get('/api/projects');
+  const projectsResponse = await page.request.get('/api/projects', { headers: await getLocalApiHeaders(page) });
   const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
   const legacy = projects.find((project) => project.name === '[G2 SYNTHETIC TEST] Legacy and ambiguous geometry');
   expect(legacy).toBeTruthy();
@@ -403,7 +424,7 @@ test('composes a synthetic output, reports its status, and reopens the completed
   await expect(storyFlow.getByRole('button', { name: 'Devam önerilerini hesapla' })).toBeEnabled();
   const projectId = await page.getByLabel(projectSelect).inputValue();
   const readOnlySnapshot = async () => {
-    const response = await page.request.get(`/api/projects/${encodeURIComponent(projectId)}`);
+    const response = await page.request.get(`/api/projects/${encodeURIComponent(projectId)}`, { headers: await getLocalApiHeaders(page) });
     expect(response.ok()).toBeTruthy();
     const snapshot = await response.json();
     return JSON.stringify({
@@ -611,11 +632,12 @@ test('switches between user-created two-project layouts with isolated spread, St
     await openSection(page, /Kontrol Merkezi/);
     await upload(pdfName, buildSampleSourceProofPdfBuffer());
 
-    const projectsResponse = await page.request.get('/api/projects');
+    const apiHeaders = await getLocalApiHeaders(page);
+    const projectsResponse = await page.request.get('/api/projects', { headers: apiHeaders });
     const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
     const created = projects.find((candidate) => candidate.name === name);
     expect(created).toBeTruthy();
-    const snapshot = await (await page.request.get(`/api/projects/${created!.projectId}`)).json();
+    const snapshot = await (await page.request.get(`/api/projects/${created!.projectId}`, { headers: apiHeaders })).json();
     const idmlFile = snapshot.files.find((file: { kind: string }) => file.kind === 'idml') as { fileId: string; originalName: string };
     const pdfFile = snapshot.files.find((file: { kind: string }) => file.kind === 'pdf') as { fileId: string; originalName: string };
     const report = snapshot.idmlReports[idmlFile.fileId] as { spreads: Array<{ spreadId: string }>; stories: Array<{ storyId: string }> };
@@ -681,7 +703,7 @@ test('hides the previous project snapshot while the newly selected project is lo
   await page.getByLabel('Dergi / Yayın Adı *').fill('Snapshot Ownership Press');
   await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
   await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
-  const projectsResponse = await page.request.get('/api/projects');
+  const projectsResponse = await page.request.get('/api/projects', { headers: await getLocalApiHeaders(page) });
   const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
   const projectB = projects.find((project) => project.name === projectBName);
   expect(projectB).toBeTruthy();
@@ -741,8 +763,10 @@ test('isolates delayed upload and fixture continuations across A -> B and A -> B
   const projectAName = `[Async Isolation A] ${suffix}`;
   const projectBName = `[Async Isolation B] ${suffix}`;
 
+  const apiHeaders = await getLocalApiHeaders(page);
   const createCleanProject = async (name: string) => {
     const response = await page.request.post('/api/projects', {
+      headers: apiHeaders,
       data: { name, publicationTitle: 'Async Isolation Press' },
     });
     expect(response.ok()).toBeTruthy();
@@ -969,8 +993,10 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   const projectAName = `[Snapshot Race A] ${suffix}`;
   const projectBName = `[Snapshot Race B] ${suffix}`;
 
+  const apiHeaders = await getLocalApiHeaders(page);
   const createProject = async (name: string) => {
     const response = await page.request.post('/api/projects', {
+      headers: apiHeaders,
       data: { name, publicationTitle: 'Snapshot Race Press' },
     });
     expect(response.ok()).toBeTruthy();
@@ -987,25 +1013,33 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   // 1. Delayed A snapshot SUCCESS released after switching A -> B
   const snapSuccessCaptured = createDeferred<void>();
   const releaseSnapSuccess = createDeferred<void>();
+  const snapSuccessHandlerFinished = createDeferred<void>();
   await page.route(`**/api/projects/${projectA.projectId}`, async (route) => {
-    const response = await route.fetch();
-    snapSuccessCaptured.resolve();
-    await releaseSnapSuccess.promise;
-    await route.fulfill({ response });
+    try {
+      const response = await route.fetch();
+      snapSuccessCaptured.resolve();
+      await releaseSnapSuccess.promise;
+      await route.fulfill({ response });
+    } catch {
+      // Project switching intentionally aborts this client-owned read.
+    } finally {
+      snapSuccessHandlerFinished.resolve();
+    }
   });
 
   await page.getByLabel(projectSelect).selectOption(projectA.projectId);
   await snapSuccessCaptured.promise;
 
   // Switch back to B while A's snapshot is still held
+  const snapSuccessAborted = page.waitForEvent(
+    'requestfailed',
+    (request) => request.url().endsWith(`/api/projects/${projectA.projectId}`)
+  );
   await page.getByLabel(projectSelect).selectOption(projectB.projectId);
   await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
-
-  const snapSuccessResponse = page.waitForResponse(
-    (res) => res.url().endsWith(`/api/projects/${projectA.projectId}`) && res.status() === 200
-  );
+  await snapSuccessAborted;
   releaseSnapSuccess.resolve();
-  await snapSuccessResponse;
+  await snapSuccessHandlerFinished.promise;
   await page.unroute(`**/api/projects/${projectA.projectId}`);
   await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
   await expect(page.getByLabel(projectSelect)).toHaveValue(projectB.projectId);
@@ -1014,27 +1048,35 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   // 2. Delayed A snapshot FAILURE released after switching A -> B
   const snapFailCaptured = createDeferred<void>();
   const releaseSnapFail = createDeferred<void>();
+  const snapFailHandlerFinished = createDeferred<void>();
   await page.route(`**/api/projects/${projectA.projectId}`, async (route) => {
-    snapFailCaptured.resolve();
-    await releaseSnapFail.promise;
-    await route.fulfill({
-      status: 500,
-      contentType: 'application/json',
-      body: JSON.stringify({ error: 'Synthetic delayed snapshot failure for A' }),
-    });
+    try {
+      snapFailCaptured.resolve();
+      await releaseSnapFail.promise;
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Synthetic delayed snapshot failure for A' }),
+      });
+    } catch {
+      // Project switching intentionally aborts this client-owned read.
+    } finally {
+      snapFailHandlerFinished.resolve();
+    }
   });
 
   await page.getByLabel(projectSelect).selectOption(projectA.projectId);
   await snapFailCaptured.promise;
 
+  const snapFailAborted = page.waitForEvent(
+    'requestfailed',
+    (request) => request.url().endsWith(`/api/projects/${projectA.projectId}`)
+  );
   await page.getByLabel(projectSelect).selectOption(projectB.projectId);
   await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
-
-  const snapFailResponse = page.waitForResponse(
-    (res) => res.url().endsWith(`/api/projects/${projectA.projectId}`) && res.status() === 500
-  );
+  await snapFailAborted;
   releaseSnapFail.resolve();
-  await snapFailResponse;
+  await snapFailHandlerFinished.promise;
   await page.unroute(`**/api/projects/${projectA.projectId}`);
   await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
   await expect(page.getByLabel(projectSelect)).toHaveValue(projectB.projectId);
@@ -1044,16 +1086,23 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   // 3. Obsolete first-session A snapshot released after A -> B -> A
   const firstSnapCaptured = createDeferred<void>();
   const releaseFirstSnap = createDeferred<void>();
+  const firstSnapHandlerFinished = createDeferred<void>();
   let snapCalls = 0;
   await page.route(`**/api/projects/${projectA.projectId}`, async (route) => {
     snapCalls += 1;
     if (snapCalls === 1) {
-      const response = await route.fetch();
-      const body = await response.json();
-      body.project.name = `${projectAName} [STALE-FIRST-SESSION]`;
-      firstSnapCaptured.resolve();
-      await releaseFirstSnap.promise;
-      await route.fulfill({ response, json: body });
+      try {
+        const response = await route.fetch();
+        const body = await response.json();
+        body.project.name = `${projectAName} [STALE-FIRST-SESSION]`;
+        firstSnapCaptured.resolve();
+        await releaseFirstSnap.promise;
+        await route.fulfill({ response, json: body });
+      } catch {
+        // The first A session is cancelled; only the later A session may publish.
+      } finally {
+        firstSnapHandlerFinished.resolve();
+      }
       return;
     }
     await route.continue();
@@ -1062,17 +1111,19 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   await page.getByLabel(projectSelect).selectOption(projectA.projectId);
   await firstSnapCaptured.promise;
 
+  const firstSnapAborted = page.waitForEvent(
+    'requestfailed',
+    (request) => request.url().endsWith(`/api/projects/${projectA.projectId}`)
+  );
   await page.getByLabel(projectSelect).selectOption(projectB.projectId);
   await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  await firstSnapAborted;
 
   await page.getByLabel(projectSelect).selectOption(projectA.projectId);
   await expect(page.getByRole('heading', { name: projectAName, exact: true })).toBeVisible();
 
-  const staleFirstSnapResponse = page.waitForResponse(
-    (res) => res.url().endsWith(`/api/projects/${projectA.projectId}`) && res.status() === 200
-  );
   releaseFirstSnap.resolve();
-  await staleFirstSnapResponse;
+  await firstSnapHandlerFinished.promise;
   await page.unroute(`**/api/projects/${projectA.projectId}`);
   await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
   await expect(page.getByRole('heading', { name: projectAName, exact: true })).toBeVisible();

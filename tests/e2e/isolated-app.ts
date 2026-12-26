@@ -2,8 +2,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import express from 'express';
-import { createAppServer } from '../../server.ts';
+import { attachSpaFrontend, createAppServer } from '../../server.ts';
 import { LocalApprovalStore } from '../../src/server/approval-store.ts';
 import { ProjectRepository } from '../../src/server/repository.ts';
 import {
@@ -65,6 +64,7 @@ export async function startIsolatedAppServer(options: IsolatedAppServerOptions =
     const app = await createAppServer({
       projectRepository: repository,
       dataRoot,
+      port,
       nativeDiscoveryEndpointOrigin: baseURL,
       pairingSecret: 'e2e-only-synthetic-local-pairing-secret-123456',
       nativeDiscoveryEnabled: true,
@@ -88,10 +88,7 @@ export async function startIsolatedAppServer(options: IsolatedAppServerOptions =
     });
     await repository.ingestBuffer(legacyProject.projectId, 'G2-synthetic-legacy-layout.idml', await buildSyntheticIdmlBuffer('nested-groups-and-master'), false);
 
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(indexHtmlPath);
-    });
+    const spa = await attachSpaFrontend(app, { mode: 'static', distPath });
 
     server.on('request', app);
 
@@ -105,10 +102,12 @@ export async function startIsolatedAppServer(options: IsolatedAppServerOptions =
         }
         server.close(() => resolve());
         server.closeAllConnections?.();
-      }).finally(() => {
-        process.off('exit', cleanupDataRoot);
-        cleanupDataRoot();
-      });
+      })
+        .then(() => spa.close())
+        .finally(() => {
+          process.off('exit', cleanupDataRoot);
+          cleanupDataRoot();
+        });
       return stopPromise;
     };
 

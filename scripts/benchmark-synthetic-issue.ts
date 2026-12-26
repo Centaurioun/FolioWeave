@@ -1,11 +1,25 @@
 import { performance } from 'node:perf_hooks';
+import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import JSZip from 'jszip';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { composeIdmlStory } from '../packages/idml-core/src/composer/index.ts';
 import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import { extractPublicationLayoutFeatures } from '../packages/design-dna/src/index.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import {
+  DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+  analyzeStoryFlows,
+  solveOverflowLayout,
+  type EditorialFlowBlock,
+  type LayoutFrameGeometry,
+  type OccupiedFrame,
+  type OverflowExpansionPolicy,
+  type ReservedRegion,
+} from '../packages/story-flow/src/index.ts';
+import { ProjectRepository } from '../src/server/repository.ts';
 
 interface SummaryStats {
   minMs: number;
@@ -360,10 +374,402 @@ async function benchmarkPageCount(pageCount: number): Promise<IssueBenchmarkResu
   };
 }
 
+interface StoryFlowScenarioConfig {
+  storyCount: number;
+  spreadCount: number;
+  wordCount: number;
+  obstacleCount: number;
+}
+
+interface StoryFlowBenchmarkResult {
+  storyCount: number;
+  spreadCount: number;
+  pageCount: number;
+  wordCount: number;
+  obstacleCount: number;
+  warmRuns: number;
+  fixtureBuildMs: number;
+  analyzedStoryCount: number;
+  overflowStatus: string;
+  generatedFrameCount: number;
+  generatedPageCount: number;
+  cold: {
+    analyzeStoryFlowsMs: number;
+    solveOverflowLayoutMs: number;
+    rssBytes: number;
+    heapUsedBytes: number;
+  };
+  warm: {
+    analyzeStoryFlows: SummaryStats;
+    solveOverflowLayout: SummaryStats;
+    peakRssBytes: number;
+    peakHeapUsedBytes: number;
+  };
+}
+
+const STORY_FLOW_SCENARIOS: readonly StoryFlowScenarioConfig[] = [
+  { storyCount: 20, spreadCount: 10, wordCount: 1000, obstacleCount: 10 },
+  { storyCount: 50, spreadCount: 25, wordCount: 2500, obstacleCount: 25 },
+  { storyCount: 100, spreadCount: 50, wordCount: 5000, obstacleCount: 40 },
+];
+
+function buildTurkishManuscriptBlocks(wordCount: number): EditorialFlowBlock[] {
+  const sentences = [
+    'İstanbul’un eski matbaalarında çağdaş tipografi arayışları şğüöçı İ harflerinin dengesini özenle korur.',
+    'Cağaloğlu’ndaki atölyelerde i\u0307nce işçilik ve I\u0307stanbul baskı geleneği birlikte değerlendirilir.',
+    'Çoklu çerçeve akışında uzun paragraflar hiçbir karakter kaybı olmadan devam sayfalarına taşınır.',
+    'Okur\u00A0deneyimi için noktalama işaretleri — tırnaklar, tireler ve yumuşak\u00ADtireler — eksiksiz korunur.',
+  ];
+  const pullQuoteText =
+    '“Doğru satır aralığı ve ölçülü sayfa düzeni, düşüncenin basılı sayfada nefes almasını sağlar.”';
+
+  const blocks: EditorialFlowBlock[] = [
+    {
+      sourceBlockId: 'bench-headline',
+      orderIndex: 0,
+      role: 'headline',
+      text: 'I\u0307stanbul ve Anadolu Matbaacılığında Ölçülü Çoklu Çerçeve Akışı',
+      styleName: 'Baslik_Ana',
+      headingLevel: 1,
+    },
+    {
+      sourceBlockId: 'bench-byline',
+      orderIndex: 1,
+      role: 'byline',
+      text: 'Hazırlayan: Çağla Şahin — Özel Dosya İncelemesi',
+      styleName: 'Spot_Giris',
+      headingLevel: null,
+    },
+  ];
+
+  let wordsSoFar = 16;
+  let orderIndex = 2;
+  let paragraphIndex = 1;
+
+  while (wordsSoFar < wordCount) {
+    if (paragraphIndex % 6 === 0) {
+      blocks.push({
+        sourceBlockId: `bench-heading-${paragraphIndex}`,
+        orderIndex: orderIndex++,
+        role: 'heading',
+        text: `Bölüm ${paragraphIndex / 6}: Tipografi ve Sayfa Mimarisi`,
+        styleName: 'Baslik_Ana',
+        headingLevel: 2,
+      });
+      wordsSoFar += 6;
+    }
+    if (paragraphIndex % 8 === 0) {
+      blocks.push({
+        sourceBlockId: `bench-quote-${paragraphIndex}`,
+        orderIndex: orderIndex++,
+        role: 'pullQuote',
+        text: pullQuoteText,
+        styleName: 'Spot_Giris',
+        headingLevel: null,
+      });
+      wordsSoFar += 14;
+    }
+
+    const parts: string[] = [];
+    for (let s = 0; s < 4 && wordsSoFar < wordCount; s++) {
+      const sentence = sentences[(paragraphIndex + s) % sentences.length]!;
+      parts.push(sentence);
+      wordsSoFar += sentence.split(/\s+/).length;
+    }
+    blocks.push({
+      sourceBlockId: `bench-body-${paragraphIndex}`,
+      orderIndex: orderIndex++,
+      role: 'body',
+      text: parts.join(' '),
+      styleName: 'Govde_Metin',
+      headingLevel: null,
+    });
+    paragraphIndex += 1;
+  }
+
+  return blocks;
+}
+
+function buildPageObstacles(obstacleCount: number): {
+  occupiedFrames: OccupiedFrame[];
+  reservedRegions: ReservedRegion[];
+} {
+  const occupiedFrames: OccupiedFrame[] = [];
+  const reservedRegions: ReservedRegion[] = [];
+  const cols = 4;
+  const cellW = 70;
+  const cellH = 38;
+  const gap = 10;
+
+  for (let i = 0; i < obstacleCount; i++) {
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    const left = 50 + col * (cellW + gap);
+    const top = 60 + row * (cellH + gap);
+    const boundsPt = {
+      top,
+      left,
+      bottom: top + cellH,
+      right: left + cellW,
+    };
+    if (i % 2 === 0) {
+      occupiedFrames.push({
+        frameId: `bench-occ-${i}`,
+        pageIndex: 0,
+        boundsPt,
+      });
+    } else {
+      reservedRegions.push({
+        id: `bench-res-${i}`,
+        pageIndex: 0,
+        boundsPt,
+        reason: 'synthetic-obstacle',
+      });
+    }
+  }
+
+  return { occupiedFrames, reservedRegions };
+}
+
+async function benchmarkStoryFlowScenario(
+  config: StoryFlowScenarioConfig
+): Promise<StoryFlowBenchmarkResult> {
+  const pageCount = config.spreadCount * 2;
+  const tBuildStart = performance.now();
+  const idmlBuffer = await buildScaledSyntheticIdml(pageCount);
+  const report = await inspectIdmlBuffer(idmlBuffer, {
+    fileId: `bench-storyflow-${config.storyCount}`,
+    fileName: `synthetic-storyflow-${config.storyCount}.idml`,
+    isSampleData: true,
+  });
+  const blocks = buildTurkishManuscriptBlocks(config.wordCount);
+  const { occupiedFrames, reservedRegions } = buildPageObstacles(config.obstacleCount);
+  const initialFrames: LayoutFrameGeometry[] = [
+    {
+      frameId: 'bench-frame-0',
+      pageIndex: 0,
+      pageId: 'u_pg_1',
+      spreadId: 'u_sp_1',
+      widthPt: 180,
+      heightPt: 180,
+      columnCount: 1,
+      columnGutterPt: 12,
+      topPt: 60,
+      leftPt: 380,
+      pageBoundsPt: { top: 0, left: 0, bottom: 842, right: 595 },
+    },
+  ];
+  const policy: OverflowExpansionPolicy = {
+    allowFrameExpansion: true,
+    allowPageExpansion: true,
+    maxContinuationFrames: 160,
+    maxContinuationPages: 60,
+    targetPageBudget: 80,
+    templatePageGeometry: {
+      pageWidthPt: 595,
+      pageHeightPt: 842,
+      frameWidthPt: 180,
+      frameHeightPt: 180,
+      columnCount: 1,
+      columnGutterPt: 12,
+    },
+  };
+  const fixtureBuildMs = round2(performance.now() - tBuildStart);
+
+  const runOnce = () => {
+    const t0 = performance.now();
+    const flows = analyzeStoryFlows(report);
+    const t1 = performance.now();
+    const overflow = solveOverflowLayout({
+      storyId: 'story_p1',
+      blocks,
+      initialFrames,
+      typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+      policy,
+      existingTotalPageCount: 1,
+      occupiedFrames,
+      reservedRegions,
+    });
+    const t2 = performance.now();
+    const mem = process.memoryUsage();
+    return {
+      analyzeStoryFlowsMs: t1 - t0,
+      solveOverflowLayoutMs: t2 - t1,
+      rssBytes: mem.rss,
+      heapUsedBytes: mem.heapUsed,
+      analyzedStoryCount: flows.length,
+      overflowStatus: overflow.status,
+      generatedFrameCount: overflow.generatedFrames.length,
+      generatedPageCount: overflow.generatedPages.length,
+    };
+  };
+
+  const cold = runOnce();
+  const graphSamples: number[] = [];
+  const solverSamples: number[] = [];
+  let peakRssBytes = cold.rssBytes;
+  let peakHeapUsedBytes = cold.heapUsedBytes;
+
+  for (let i = 0; i < WARM_RUNS; i++) {
+    const sample = runOnce();
+    graphSamples.push(sample.analyzeStoryFlowsMs);
+    solverSamples.push(sample.solveOverflowLayoutMs);
+    if (sample.rssBytes > peakRssBytes) peakRssBytes = sample.rssBytes;
+    if (sample.heapUsedBytes > peakHeapUsedBytes) peakHeapUsedBytes = sample.heapUsedBytes;
+  }
+
+  return {
+    storyCount: config.storyCount,
+    spreadCount: config.spreadCount,
+    pageCount,
+    wordCount: config.wordCount,
+    obstacleCount: config.obstacleCount,
+    warmRuns: WARM_RUNS,
+    fixtureBuildMs,
+    analyzedStoryCount: cold.analyzedStoryCount,
+    overflowStatus: cold.overflowStatus,
+    generatedFrameCount: cold.generatedFrameCount,
+    generatedPageCount: cold.generatedPageCount,
+    cold: {
+      analyzeStoryFlowsMs: round2(cold.analyzeStoryFlowsMs),
+      solveOverflowLayoutMs: round2(cold.solveOverflowLayoutMs),
+      rssBytes: cold.rssBytes,
+      heapUsedBytes: cold.heapUsedBytes,
+    },
+    warm: {
+      analyzeStoryFlows: summarize(graphSamples),
+      solveOverflowLayout: summarize(solverSamples),
+      peakRssBytes,
+      peakHeapUsedBytes,
+    },
+  };
+}
+
+interface WorkspaceSnapshotBenchmarkResult {
+  idmlCount: number;
+  spreadsPerIdml: number;
+  articleCount: number;
+  paragraphsPerArticle: number;
+  archetypeCount: number;
+  coldSnapshotMs: number;
+  warmSnapshot: SummaryStats;
+  rawJsonBytes: number;
+  gzipBytes: number;
+  gzipReductionPct: number;
+  gzipCompressMs: number;
+  meetsGzipReductionTarget: boolean;
+}
+
+async function buildSyntheticFortyParagraphDocx(articleIndex: number): Promise<Buffer> {
+  const zip = new JSZip();
+  const pinnedDate = new Date('2000-01-01T00:00:00.000Z');
+  const put = (filePath: string, content: string) => {
+    zip.file(filePath, content, { date: pinnedDate, compression: 'DEFLATE' });
+  };
+  put(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+  );
+  put(
+    '_rels/.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`
+  );
+  const paragraphs: string[] = [
+    `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Makale ${articleIndex}: Çağdaş Dergi Tipografisi ve Mizanpaj İncelemesi</w:t></w:r></w:p>`,
+  ];
+  for (let p = 2; p <= 40; p++) {
+    paragraphs.push(
+      `<w:p><w:r><w:t>Paragraf ${p} (Makale ${articleIndex}): İstanbul ve Iğdır hattındaki dergi üretim süreçlerinde şğüöçı İ harfleri ile ölçülmüş gövde metni, sütun dengesi ve editöryal akış korunarak sentetik karşılaştırma verisi oluşturulur.</w:t></w:r></w:p>`
+    );
+  }
+  put(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    ${paragraphs.join('\n    ')}
+  </w:body>
+</w:document>`
+  );
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+async function benchmarkWorkspaceSnapshot(): Promise<WorkspaceSnapshotBenchmarkResult> {
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-snapshot-bench-'));
+  try {
+    const repo = new ProjectRepository(tempRoot);
+    await repo.ensureInitialized();
+    const project = repo.createProject({
+      name: 'Sentetik 1-Sayı Anlık Görüntü Ölçümü',
+      publicationTitle: 'FolioWeave Benchmark Dergisi',
+    });
+
+    const idmlBuffer = await buildScaledSyntheticIdml(96); // 48 spreads
+    for (let i = 1; i <= 2; i++) {
+      await repo.ingestBuffer(project.projectId, `synthetic-issue-forma-${i}.idml`, idmlBuffer, true);
+    }
+    for (let i = 1; i <= 20; i++) {
+      const docxBuffer = await buildSyntheticFortyParagraphDocx(i);
+      await repo.ingestBuffer(project.projectId, `synthetic-article-${i}.docx`, docxBuffer, true);
+    }
+
+    const tCold0 = performance.now();
+    const coldSnapshot = repo.getWorkspaceSnapshot(project.projectId);
+    const coldSnapshotMs = round2(performance.now() - tCold0);
+    if (!coldSnapshot) {
+      throw new Error('Failed to build workspace snapshot for benchmark project');
+    }
+
+    const warmSamples: number[] = [];
+    for (let i = 0; i < WARM_RUNS; i++) {
+      const t0 = performance.now();
+      repo.getWorkspaceSnapshot(project.projectId);
+      warmSamples.push(performance.now() - t0);
+    }
+
+    const rawJson = Buffer.from(JSON.stringify(coldSnapshot), 'utf8');
+    const tGzip0 = performance.now();
+    const gzipped = gzipSync(rawJson);
+    const gzipCompressMs = round2(performance.now() - tGzip0);
+    const gzipReductionPct = round2((1 - gzipped.byteLength / rawJson.byteLength) * 100);
+
+    return {
+      idmlCount: 2,
+      spreadsPerIdml: 48,
+      articleCount: 20,
+      paragraphsPerArticle: 40,
+      archetypeCount: coldSnapshot.archetypes.length,
+      coldSnapshotMs,
+      warmSnapshot: summarize(warmSamples),
+      rawJsonBytes: rawJson.byteLength,
+      gzipBytes: gzipped.byteLength,
+      gzipReductionPct,
+      gzipCompressMs,
+      meetsGzipReductionTarget: gzipReductionPct >= 90,
+    };
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const results: IssueBenchmarkResult[] = [];
   for (const pageCount of [48, 96]) {
     results.push(await benchmarkPageCount(pageCount));
+  }
+  const workspaceSnapshot = await benchmarkWorkspaceSnapshot();
+
+  const storyFlowBenchmarks: StoryFlowBenchmarkResult[] = [];
+  for (const scenario of STORY_FLOW_SCENARIOS) {
+    storyFlowBenchmarks.push(await benchmarkStoryFlowScenario(scenario));
   }
 
   const payload = {
@@ -383,6 +789,8 @@ async function main() {
       nativePdfProofExport: 'NOT_MEASURED — awaiting Owner-authorized FW-1.6.1/FW-6.4.2',
     },
     results,
+    workspaceSnapshot,
+    storyFlowBenchmarks,
   };
 
   console.log(JSON.stringify(payload, null, 2));
