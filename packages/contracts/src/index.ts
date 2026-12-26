@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+export { normalizeStyleName, collapseStyleName } from './style-normalization.ts';
+
 export const SCHEMA_VERSION = '1.0.0' as const;
 
 export const PROJECT_NAME_MAX_LENGTH = 256;

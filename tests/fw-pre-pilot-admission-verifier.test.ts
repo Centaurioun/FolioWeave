@@ -709,6 +709,7 @@ test('Integrated HTTP admit (IDML) + distinct DOCX + durable verifier + lifecycl
       headers: {
         'Content-Type': 'application/json',
         Origin: baseUrl,
+        'X-FolioWeave-Local-Token': String(app.locals.localApiToken),
         ...(cookie ? { Cookie: cookie } : {}),
       },
       body: JSON.stringify(body),
