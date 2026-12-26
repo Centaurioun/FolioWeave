@@ -980,25 +980,33 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   // 1. Delayed A snapshot SUCCESS released after switching A -> B
   const snapSuccessCaptured = createDeferred<void>();
   const releaseSnapSuccess = createDeferred<void>();
+  const snapSuccessHandlerFinished = createDeferred<void>();
   await page.route(`**/api/projects/${projectA.projectId}`, async (route) => {
-    const response = await route.fetch();
-    snapSuccessCaptured.resolve();
-    await releaseSnapSuccess.promise;
-    await route.fulfill({ response });
+    try {
+      const response = await route.fetch();
+      snapSuccessCaptured.resolve();
+      await releaseSnapSuccess.promise;
+      await route.fulfill({ response });
+    } catch {
+      // Project switching intentionally aborts this client-owned read.
+    } finally {
+      snapSuccessHandlerFinished.resolve();
+    }
   });
 
   await page.getByLabel(projectSelect).selectOption(projectA.projectId);
   await snapSuccessCaptured.promise;
 
   // Switch back to B while A's snapshot is still held
+  const snapSuccessAborted = page.waitForEvent(
+    'requestfailed',
+    (request) => request.url().endsWith(`/api/projects/${projectA.projectId}`)
+  );
   await page.getByLabel(projectSelect).selectOption(projectB.projectId);
   await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
-
-  const snapSuccessResponse = page.waitForResponse(
-    (res) => res.url().endsWith(`/api/projects/${projectA.projectId}`) && res.status() === 200
-  );
+  await snapSuccessAborted;
   releaseSnapSuccess.resolve();
-  await snapSuccessResponse;
+  await snapSuccessHandlerFinished.promise;
   await page.unroute(`**/api/projects/${projectA.projectId}`);
   await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
   await expect(page.getByLabel(projectSelect)).toHaveValue(projectB.projectId);
@@ -1007,27 +1015,35 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   // 2. Delayed A snapshot FAILURE released after switching A -> B
   const snapFailCaptured = createDeferred<void>();
   const releaseSnapFail = createDeferred<void>();
+  const snapFailHandlerFinished = createDeferred<void>();
   await page.route(`**/api/projects/${projectA.projectId}`, async (route) => {
-    snapFailCaptured.resolve();
-    await releaseSnapFail.promise;
-    await route.fulfill({
-      status: 500,
-      contentType: 'application/json',
-      body: JSON.stringify({ error: 'Synthetic delayed snapshot failure for A' }),
-    });
+    try {
+      snapFailCaptured.resolve();
+      await releaseSnapFail.promise;
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Synthetic delayed snapshot failure for A' }),
+      });
+    } catch {
+      // Project switching intentionally aborts this client-owned read.
+    } finally {
+      snapFailHandlerFinished.resolve();
+    }
   });
 
   await page.getByLabel(projectSelect).selectOption(projectA.projectId);
   await snapFailCaptured.promise;
 
+  const snapFailAborted = page.waitForEvent(
+    'requestfailed',
+    (request) => request.url().endsWith(`/api/projects/${projectA.projectId}`)
+  );
   await page.getByLabel(projectSelect).selectOption(projectB.projectId);
   await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
-
-  const snapFailResponse = page.waitForResponse(
-    (res) => res.url().endsWith(`/api/projects/${projectA.projectId}`) && res.status() === 500
-  );
+  await snapFailAborted;
   releaseSnapFail.resolve();
-  await snapFailResponse;
+  await snapFailHandlerFinished.promise;
   await page.unroute(`**/api/projects/${projectA.projectId}`);
   await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
   await expect(page.getByLabel(projectSelect)).toHaveValue(projectB.projectId);
@@ -1037,16 +1053,23 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   // 3. Obsolete first-session A snapshot released after A -> B -> A
   const firstSnapCaptured = createDeferred<void>();
   const releaseFirstSnap = createDeferred<void>();
+  const firstSnapHandlerFinished = createDeferred<void>();
   let snapCalls = 0;
   await page.route(`**/api/projects/${projectA.projectId}`, async (route) => {
     snapCalls += 1;
     if (snapCalls === 1) {
-      const response = await route.fetch();
-      const body = await response.json();
-      body.project.name = `${projectAName} [STALE-FIRST-SESSION]`;
-      firstSnapCaptured.resolve();
-      await releaseFirstSnap.promise;
-      await route.fulfill({ response, json: body });
+      try {
+        const response = await route.fetch();
+        const body = await response.json();
+        body.project.name = `${projectAName} [STALE-FIRST-SESSION]`;
+        firstSnapCaptured.resolve();
+        await releaseFirstSnap.promise;
+        await route.fulfill({ response, json: body });
+      } catch {
+        // The first A session is cancelled; only the later A session may publish.
+      } finally {
+        firstSnapHandlerFinished.resolve();
+      }
       return;
     }
     await route.continue();
@@ -1055,17 +1078,19 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   await page.getByLabel(projectSelect).selectOption(projectA.projectId);
   await firstSnapCaptured.promise;
 
+  const firstSnapAborted = page.waitForEvent(
+    'requestfailed',
+    (request) => request.url().endsWith(`/api/projects/${projectA.projectId}`)
+  );
   await page.getByLabel(projectSelect).selectOption(projectB.projectId);
   await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
+  await firstSnapAborted;
 
   await page.getByLabel(projectSelect).selectOption(projectA.projectId);
   await expect(page.getByRole('heading', { name: projectAName, exact: true })).toBeVisible();
 
-  const staleFirstSnapResponse = page.waitForResponse(
-    (res) => res.url().endsWith(`/api/projects/${projectA.projectId}`) && res.status() === 200
-  );
   releaseFirstSnap.resolve();
-  await staleFirstSnapResponse;
+  await firstSnapHandlerFinished.promise;
   await page.unroute(`**/api/projects/${projectA.projectId}`);
   await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
   await expect(page.getByRole('heading', { name: projectAName, exact: true })).toBeVisible();
