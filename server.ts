@@ -4,7 +4,6 @@ import os from 'node:os';
 import { lstatSync, readFileSync } from 'node:fs';
 import express from 'express';
 import multer from 'multer';
-import { createServer as createViteServer } from 'vite';
 import {
   AdobeInDesignUxpRendererAdapter,
   DryRunStructuralRendererAdapter,
@@ -364,6 +363,7 @@ async function startServer() {
     const port = Number(process.env.PORT) || 3000;
 
     if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
         server: { middlewareMode: true },
         appType: 'spa',
