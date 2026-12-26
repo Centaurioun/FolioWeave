@@ -152,3 +152,7 @@ Before repository work, compare identity tuples for every candidate: repository,
 For backup, recovery, persistence, and execution-authority work, prefer synthetic isolated fixtures and read-only source analysis. Never run restore against user data as a qualification shortcut. Keep archive rollback, corpus memory scaling, authority-state semantics, and artifact audit/remediation as separate but intersecting problem families. A passing workflow or Stitch self-report does not close a family-level finding.
 
 Refresh full paginated all-state PR inventory at each consolidated checkpoint. Report snapshot counts and the query time; the original #112–#178 cohort is not a complete current portfolio. Carry high-risk unresolved findings forward while other independent work proceeds. Close a campaign blocker only after the exact supported executor path and its required evidence are observed.
+
+### R15 integration authority reconciliation
+
+The current Owner directive states that `FW-STITCH-BLOCKER-001` is active and no alternate executor is established. This conflicts with the historical R19 CLI qualification and R22 connector merge record. Preserve all dated evidence, report the observed route and its result, and do not use a successful call as implicit authority. Do no further merges until the Co-Owner explicitly reconciles which executor is authorized under R15 and whether any additional Owner action is required. Keep qualification, review, and draft-PR work moving when independent of integration.
