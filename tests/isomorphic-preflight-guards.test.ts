@@ -24,6 +24,10 @@ import {
 } from '../packages/issue-planner/src/index.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import {
+  acquireProjectWriterLease,
+  bindProjectRepository,
+} from '../src/server/writer-authority.ts';
 import { createAppServer } from '../server.ts';
 import { QualityControlView } from '../src/components/DesignDnaAndQualityViews.tsx';
 
@@ -32,8 +36,19 @@ const nodeSha256Hex = (utf8Text: string): string =>
 
 async function makeApiContext(t: test.TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-isomorphic-guards-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  let cleanupLease: Awaited<ReturnType<typeof acquireProjectWriterLease>> | undefined;
+  let cleanupServer: Server | undefined;
+  t.after(async () => {
+    if (cleanupServer?.listening) {
+      await new Promise<void>((resolve, reject) => cleanupServer!.close((error) => (error ? reject(error) : resolve())));
+    }
+    if (cleanupLease) await cleanupLease.release();
+    await rm(root, { recursive: true, force: true });
+  });
+  const lease = await acquireProjectWriterLease(root, { createRoot: false, adjustRootPermissions: false });
+  cleanupLease = lease;
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
   await repository.ensureInitialized();
   const project = repository.createProject({
     name: 'Synthetic Preflight Project',
@@ -55,10 +70,10 @@ async function makeApiContext(t: test.TestContext) {
   const app = await createAppServer({ projectRepository: repository, dataRoot: path.join(root, 'runtime') });
   const localApiToken = typeof app.locals.localApiToken === 'string' ? app.locals.localApiToken : '';
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
+  cleanupServer = server;
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  t.after(async () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))));
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
     localApiToken,
