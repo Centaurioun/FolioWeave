@@ -118,10 +118,20 @@ export const ApplicationManifestSchema = z.object({
   files: z.array(BackupFileSchema).min(1).max(DEFAULT_MAX_FILES),
 }).strict();
 
+export type RestoreFaultPoint =
+  | 'before-acquire-lease'
+  | 'after-acquire-lease-before-stage'
+  | 'before-publish-chmod'
+  | 'before-publish-staged-sync'
+  | 'before-publish-rename'
+  | 'after-publish-rename-before-parent-sync';
+
 export interface LocalBackupOptions {
   maxBytes?: number;
   maxFiles?: number;
   now?: () => Date;
+  /** Deterministic fault points used by focused recovery/atomicity tests. */
+  fault?: (point: RestoreFaultPoint) => void | Promise<void>;
 }
 
 export interface LocalBackupResult {
@@ -159,6 +169,24 @@ export class LocalDataLeaseConflictError extends Error {
     );
     this.name = 'LocalDataLeaseConflictError';
     this.diagnostics = diagnostics;
+  }
+}
+
+export class RestorePostPublishSyncError extends Error {
+  readonly published = true as const;
+  readonly target: string;
+  readonly parent: string;
+
+  constructor(target: string, parent: string, cause: unknown) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(
+      `Restore published at ${target}, but syncing parent directory ${parent} failed (${detail}); ` +
+      'the restored destination is already in place and was not rolled back',
+      { cause },
+    );
+    this.name = 'RestorePostPublishSyncError';
+    this.target = target;
+    this.parent = parent;
   }
 }
 
@@ -429,8 +457,10 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
   if (directoryEntries.length !== expectedSourcePaths.size || directoryEntries.some(name => !expectedSourcePaths.has(`${SOURCES}/${name}`))) throw new Error('Backup source directory is incomplete or contains unexpected files');
 
   const staged = join(parent, `.${target.split(sep).at(-1)}.restore-${randomUUID()}`);
-  await mkdir(staged, { mode: 0o700 });
+  let stagedCreated = false;
   try {
+    await mkdir(staged, { mode: 0o700 });
+    stagedCreated = true;
     await mkdir(join(staged, SOURCES), { mode: 0o700 });
     for (const item of manifest.files) {
       const sourcePath = item.path === WORKSPACE ? join(backup, WORKSPACE) : join(backup, SOURCES, item.path.slice(SOURCES.length + 1));
@@ -442,16 +472,12 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
     await syncDirectory(join(staged, SOURCES));
     await syncDirectory(staged);
     await new ProjectRepository(staged).ensureInitialized();
-    const finalParent = await realpath(parent);
-    if (finalParent !== parent || await exists(target)) throw new Error('Restore destination changed or already exists');
-    const reservation = await reserveNewDirectory(target);
-    try { await rename(staged, target); }
-    catch (error) { await removeOwnedEmptyDirectory(target, reservation).catch(() => undefined); throw error; }
-    await chmod(target, 0o700);
-    await syncDirectory(parent);
+    await publishStagedRestore(parent, staged, target, options);
     return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes: manifest.totalBytes, manifestPath: join(backup, BACKUP_MANIFEST) };
   } catch (error) {
-    await rm(staged, { recursive: true, force: true }).catch(() => undefined);
+    if (stagedCreated && !(error instanceof RestorePostPublishSyncError)) {
+      await rm(staged, { recursive: true, force: true }).catch(() => undefined);
+    }
     throw error;
   }
 }
@@ -464,6 +490,7 @@ export async function restoreLocalBackup(backupRoot: string, destination: string
   const configuredDataRoot = resolve(process.env.FOLIOWEAVE_DATA_DIR || join(homedir(), '.local', 'share', 'folioweave'));
   const isConfiguredProjectsStore = basename(target) === 'projects-v1' && dirname(target) === configuredDataRoot;
   const leaseRoot = isConfiguredProjectsStore ? configuredDataRoot : dirname(target);
+  await options.fault?.('before-acquire-lease');
   const lease = await acquireLocalDataLease(leaseRoot, { adjustRootPermissions: false });
   try { return await restoreLocalBackupUnlocked(backupRoot, destination, options); }
   finally { await lease.release(); }
@@ -573,10 +600,15 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
       throw new Error(`Application backup payload integrity check failed: ${file.path}`);
     }
   }
-  const lease = await acquireLocalDataLease(target);
+  await options.fault?.('before-acquire-lease');
+  const lease = await acquireLocalDataLease(target, { adjustRootPermissions: false });
   const staged = join(parent, `.${basename(target)}.restore-${randomUUID()}`);
+  let stagedCreated = false;
   try {
+    await options.fault?.('after-acquire-lease-before-stage');
+    if (await exists(target)) throw new Error('Restore destination already exists');
     await mkdir(staged, { mode: 0o700 });
+    stagedCreated = true;
     for (const storeRoot of APP_PAYLOAD_ROOTS) await mkdir(join(staged, storeRoot), { mode: 0o700 });
     for (const file of actualFiles) {
       const destinationPath = join(staged, ...file.path.split('/'));
@@ -599,14 +631,12 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
       backupId: manifest.backupId,
     })));
     await syncTreeDirectories(staged);
-    const reservation = await reserveNewDirectory(target);
-    try { await rename(staged, target); }
-    catch (error) { await removeOwnedEmptyDirectory(target, reservation).catch(() => undefined); throw error; }
-    await chmod(target, 0o700);
-    await syncDirectory(parent);
+    await publishStagedRestore(parent, staged, target, options);
     return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes, manifestPath };
   } catch (error) {
-    await rm(staged, { recursive: true, force: true }).catch(() => undefined);
+    if (stagedCreated && !(error instanceof RestorePostPublishSyncError)) {
+      await rm(staged, { recursive: true, force: true }).catch(() => undefined);
+    }
     throw error;
   } finally { await lease.release(); }
 }
@@ -957,16 +987,28 @@ async function syncTreeDirectories(root: string): Promise<void> {
   await syncDirectory(root);
 }
 
-async function reserveNewDirectory(target: string): Promise<{ dev: number; ino: number }> {
-  await mkdir(target, { mode: 0o700 });
-  const stat = await lstat(target);
-  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Restore destination reservation is unsafe');
-  return { dev: stat.dev, ino: stat.ino };
-}
-
-async function removeOwnedEmptyDirectory(target: string, identity: { dev: number; ino: number }): Promise<void> {
-  const current = await lstat(target);
-  if (current.isDirectory() && !current.isSymbolicLink() && current.dev === identity.dev && current.ino === identity.ino && (await readdir(target)).length === 0) await rm(target);
+async function publishStagedRestore(
+  parent: string,
+  staged: string,
+  target: string,
+  options: LocalBackupOptions = {},
+): Promise<void> {
+  const finalParent = await realpath(parent);
+  if (finalParent !== parent || await exists(target)) {
+    throw new Error('Restore destination changed or already exists');
+  }
+  await options.fault?.('before-publish-chmod');
+  await chmod(staged, 0o700);
+  await options.fault?.('before-publish-staged-sync');
+  await syncDirectory(staged);
+  await options.fault?.('before-publish-rename');
+  await rename(staged, target);
+  try {
+    await options.fault?.('after-publish-rename-before-parent-sync');
+    await syncDirectory(parent);
+  } catch (error) {
+    throw new RestorePostPublishSyncError(target, parent, error);
+  }
 }
 
 function validateApplicationFilePath(value: string): void {
