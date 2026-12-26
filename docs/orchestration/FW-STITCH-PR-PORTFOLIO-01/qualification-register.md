@@ -61,9 +61,7 @@ Changed-file intersections against the common `c6e644f7d07546173fe8bef4109679505
 | #163 + #152 | `packages/idml-core/src/index.ts`, `tests/fw-local-security-hardening.test.ts` | Archive adversarial suite plus DOCX parser matrix; check changed security contracts and fixture behavior together. |
 | #163 + #131 | None in observed changed paths | Full interaction qualification still needed because #131's E2E exercises upload and workspace switching. |
 | #152 + #131 | None in observed changed paths | Run DOCX import plus project-switch/export lifecycle cases on combined target. |
-| #131 + #123 | `src/App.tsx`, `src/components/LayoutWorkspaceView.tsx`, `src/hooks/useFolioWeaveWorkbench.ts`, `tests/e2e/editorial.spec.ts` | Temporary merge-tree assessment found conflicts in the latter three paths; `src/App.tsx` auto-merged. #131 already resets project-sensitive workspace state and protects asynchronous transitions. The key remount is not established as necessary. No combined tests were run because the candidates conflict in state ownership. |
-| #152 + #123 / #163 + #123 | None in observed changed paths | Check combined project behavior and shared test fixture effects. |
-| All #163/#152/#131 plus #123 | No broad package dependency additions observed in candidate changes | Verify dependency manifests at exact heads and run combined target-specific suites after the synthetic tree is assembled. |
+| #131 + #123 | `src/App.tsx`, `src/components/LayoutWorkspaceView.tsx`, `src/hooks/useFolioWeaveWorkbench.ts`, `tests/e2e/editorial.spec.ts` | Merge-tree conflicts plus focused E2E showed #131 fixes the stale project switch while preserving PDF preview mode; #123's key remount resets that view preference. #123 closed as redundant (comment 8082882638); no combined candidate required. |
 
 This is a path-intersection inventory, not semantic compatibility proof. No combined branch has been published and no merge is authorized by this record.
 

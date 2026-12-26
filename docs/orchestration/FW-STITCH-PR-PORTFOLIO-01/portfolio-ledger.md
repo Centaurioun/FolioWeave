@@ -6,19 +6,17 @@ As observed 2026-12-26. This ledger records exact known family identities and an
 
 | Population | Count | Evidence boundary |
 | --- | ---: | --- |
-| All PRs returned by `gh pr list --state all --limit 500` | 183 | Complete response under the 500-result limit; before governance PR #185 was created |
-| Open | 104 | State before governance PR #185 was created |
+| All PRs returned by `gh pr list --state all --limit 500` | 184 | Complete response under the 500-result limit, after creating #185 and closing #123 |
+| Open | 104 | Current state at query time |
 | Merged | 77 | Current state at query time |
-| Closed | 2 | Current state at query time |
-| Open Stitch-authored | 73 | Author login matches Stitch app |
-| Other open | 31 | Non-Stitch open PRs, before governance PR #185 was created |
-| Open drafts | 25 | Across authors, before governance PR #185 was created |
+| Closed | 3 | Current state at query time |
+| Open Stitch-authored | 72 | Author login matches Stitch app |
+| Other open | 32 | Non-Stitch open PRs |
+| Open drafts | 26 | Across authors |
 | Original Stitch cohort #112–#178 | 67 | Historical campaign cohort |
 | Newly discovered Stitch PRs #179–#184 | 6 | Includes backup/restore families |
 
-The response has 183 PRs through #184. The apparent missing #46 is not a PR: shared GitHub issue/PR numbering assigns it to an open issue, “Goal I #59 — Native publishing app integration and live-host acceptance.” The inventory is reconciled for this query. New PRs continue to arrive; rerun discovery at each material portfolio checkpoint.
-
-The governance branch's draft PR #185 was created after this snapshot. The live portfolio therefore has one additional open non-Stitch draft beyond the counts above.
+The response has 184 PRs through #185, with #46 the only apparent gap through #185. #46 is not a PR: shared GitHub issue/PR numbering assigns it to an open issue, “Goal I #59 — Native publishing app integration and live-host acceptance.” The inventory is reconciled for this query. New PRs continue to arrive; rerun discovery at each material portfolio checkpoint.
 
 ## Dispositions
 
@@ -31,7 +29,7 @@ The governance branch's draft PR #185 was created after this snapshot. The live 
 | HMAC isolation #126 / #129 | #126 `ef1d86169e5533724b6525d041cecaa50ca865ff`; #129 `2de56f870ee3cf7b0596cffea367af6a37b259c7` | `c6e644f7d07546173fe8bef410967950529b704a` | Comparative qualification | Prefer broad child-path coverage only if every relevant launch is accounted for and the key remains parent-only. No live native execution. |
 | Approval canonicalization #121 / #154 | #121 `9fa567c4b691868fd52fc1091e838184a33ff738`; #154 `46cab8a046c041d80ebc2db204b9deb9a004b135` | `c6e644f7d07546173fe8bef410967950529b704a` | Comparative qualification | Synthetic inputs only; compare raw duplicate rejection, NFC/number semantics, digest parity, and route/store coverage. No real approval operations. |
 | Storage writer authority #119 | `9c7b2d0958314933c1163b0cdcdeb8113b9b316c` (R2 return) | `c6e644f7d07546173fe8bef410967950529b704a` | PARTIALLY_QUALIFIED; ARCHITECTURAL_HOLD | Bounded STDIO MCP read-only behavior is qualified; whole-PR integration readiness is not accepted. Identical synthetic stale two-writer probes on base and candidate both accepted two 4 MiB writes under a 6 MiB quota, stored 8,401,426 bytes, and omitted one accepted record from the final manifest. This reproduced path appears inherited, with no observed aggravation, but leaves a serious consistency risk. No cross-instance writer exclusion or physical quota guarantee is established. |
-| Layout workspace #123 | `5e85c661af0465477b9b82f05e5031ba7b780d49` | `c6e644f7d07546173fe8bef410967950529b704a` | COMPLEMENTARY_CANDIDATE; contribution qualification required | Assess remount/state-loss tradeoff and narrower fallback/deep-link contribution against #131. |
+| Layout workspace #123 | `5e85c661af0465477b9b82f05e5031ba7b780d49` | `c6e644f7d07546173fe8bef410967950529b704a` | CLOSED as redundant after comparative qualification | Comment 8082882638. The baseline failed the project-switch test; #123 passed; #131 passed IDML/PDF selection checks when the invalid expectation that structural canvas must replace an active source-PDF preview was removed. #131's explicit project-selection reset covers the remaining contribution without remounting the component. Closed unmerged at 2026-12-26T02:52:38Z. |
 
 ## Newly discovered families
 
@@ -43,6 +41,6 @@ The governance branch's draft PR #185 was created after this snapshot. The live 
 
 PR #181 is in both problem clusters by title metadata; family membership is not a mutually exclusive bucket. Inspect exact changed files and lineage before disposition. #170/#171 (loopback Host/Origin security) and #122 (story-flow benchmark methodology) remain active review lanes. Other PRs remain undisposed until grouped and qualified.
 
-## #123 / #131 compatibility finding
+## #123 / #131 disposition
 
-The #123/#131 temporary merge-tree assessment found conflicts in `src/components/LayoutWorkspaceView.tsx`, `src/hooks/useFolioWeaveWorkbench.ts`, and `tests/e2e/editorial.spec.ts`; `src/App.tsx` auto-merged. #131 already supplies project-sensitive lifecycle resets, selected-file handling, and stale-request guards. #123's key remount is therefore not established as necessary, and adopting it wholesale would collide with #131's parent-owned state flow. Keep #123 classified as complementary pending integration-time or narrow contribution evidence. No combined candidate was published or tested.
+The temporary merge-tree assessment found conflicts in `src/components/LayoutWorkspaceView.tsx`, `src/hooks/useFolioWeaveWorkbench.ts`, and `tests/e2e/editorial.spec.ts`; `src/App.tsx` auto-merged. Focused synthetic E2E on base c6 failed after switching to Project B because a stale spread selection remained. #123 exact head passed its test 1/1. #131 exact accepted head passed 1/1 after removing only the expectation that the structural canvas must appear while the source-PDF preview mode remains selected. The remaining assertions confirmed Project B's IDML spread/story and the correct Project B PDF/link, plus multi-PDF selection. #131 preserves preview mode while resetting project-specific file and designer selections. Thus #123's remount is unnecessary for the observed fix, and its remaining fallbacks/selection clearing duplicate #131. PR #123 was closed unmerged after comment 8082882638. No combined candidate was published or tested.
