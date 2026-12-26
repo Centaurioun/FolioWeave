@@ -130,7 +130,7 @@ test('Gemini empty or invalid choices produce explicit no-match and never select
 test('GET /api/ai/disclosure returns Turkish copy and POST /api/ai/suggest-article maps known provider errors to typed non-502 responses', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-typed-errors-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(path.join(root, 'runtime'));
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Typed error fixture', publicationTitle: 'Typed error fixture' });
   const imported = await repository.ingestBuffer(project.projectId, 'synthetic.docx', await buildSyntheticDocxBuffer('simple-article'), false);
