@@ -42,6 +42,7 @@ export {
   diffTypographyLock,
   assertTypographyUnchanged,
   estimateFrameCapacity,
+  countGraphemeClusters,
   segmentGraphemeClusters,
   type WrappedLine,
   splitOversizedToken,
