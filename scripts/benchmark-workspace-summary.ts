@@ -6,6 +6,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import JSZip from 'jszip';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { acquireProjectWriterLease, bindProjectRepository } from '../src/server/writer-authority.ts';
 import { createAppServer } from '../server.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 
@@ -177,7 +178,8 @@ interface ScenarioConfig {
 async function fetchAllPaginated(
   baseUrl: string,
   basePath: string,
-  acceptEncoding: string
+  acceptEncoding: string,
+  extraHeaders: Record<string, string> = {}
 ): Promise<{
   pageCount: number;
   maxPageRawBytes: number;
@@ -196,7 +198,7 @@ async function fetchAllPaginated(
 
   do {
     const reqPath = cursor ? `${basePath}?cursor=${encodeURIComponent(cursor)}` : basePath;
-    const res = await rawHttpGet(baseUrl, reqPath, { 'Accept-Encoding': acceptEncoding });
+    const res = await rawHttpGet(baseUrl, reqPath, { 'Accept-Encoding': acceptEncoding, ...extraHeaders });
     if (res.statusCode !== 200) {
       throw new Error(`Expected 200 for ${reqPath}, got ${res.statusCode}`);
     }
@@ -226,7 +228,12 @@ async function fetchAllPaginated(
 
 async function runScenario(config: ScenarioConfig) {
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), `fw-summary-bench-${config.label}-`));
+  const lease = await acquireProjectWriterLease(tempRoot, {
+    createRoot: true,
+    adjustRootPermissions: false,
+  });
   const repository = new ProjectRepository(path.join(tempRoot, 'projects-v1'));
+  bindProjectRepository(lease, repository);
   await repository.ensureInitialized();
   const project = repository.createProject({
     name: `Benchmark ${config.label}`,
@@ -269,6 +276,7 @@ async function runScenario(config: ScenarioConfig) {
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Failed to bind benchmark server');
     const baseUrl = `http://127.0.0.1:${address.port}`;
+    const authHeaders = { 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) };
 
     try {
       // Warmup
@@ -289,13 +297,13 @@ async function runScenario(config: ScenarioConfig) {
       const legacySnapshotRes = await rawHttpGet(
         baseUrl,
         `/api/projects/${encodeURIComponent(project.projectId)}`,
-        { 'Accept-Encoding': 'identity' }
+        { 'Accept-Encoding': 'identity', ...authHeaders }
       );
       sampleMemory();
       const legacySnapshotGzipRes = await rawHttpGet(
         baseUrl,
         `/api/projects/${encodeURIComponent(project.projectId)}`,
-        { 'Accept-Encoding': 'gzip' }
+        { 'Accept-Encoding': 'gzip', ...authHeaders }
       );
       sampleMemory();
 
@@ -304,14 +312,16 @@ async function runScenario(config: ScenarioConfig) {
       let lastSummaryStats = await fetchAllPaginated(
         baseUrl,
         `/api/projects/${encodeURIComponent(project.projectId)}/summary`,
-        'gzip'
+        'gzip',
+        authHeaders
       );
       sampleMemory();
       for (let r = 0; r < 5; r++) {
         lastSummaryStats = await fetchAllPaginated(
           baseUrl,
           `/api/projects/${encodeURIComponent(project.projectId)}/summary`,
-          'gzip'
+          'gzip',
+          authHeaders
         );
         summaryLatenciesMs.push(lastSummaryStats.elapsedMs);
         sampleMemory();
@@ -321,7 +331,8 @@ async function runScenario(config: ScenarioConfig) {
       const articleDetailStats = await fetchAllPaginated(
         baseUrl,
         `/api/projects/${encodeURIComponent(project.projectId)}/articles/${encodeURIComponent(firstArticleId)}`,
-        'gzip'
+        'gzip',
+        authHeaders
       );
       sampleMemory();
 
@@ -329,7 +340,8 @@ async function runScenario(config: ScenarioConfig) {
       const idmlDetailStats = await fetchAllPaginated(
         baseUrl,
         `/api/projects/${encodeURIComponent(project.projectId)}/idml-reports/${encodeURIComponent(firstIdmlFileId)}`,
-        'gzip'
+        'gzip',
+        authHeaders
       );
       sampleMemory();
 
@@ -400,6 +412,7 @@ async function runScenario(config: ScenarioConfig) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   } finally {
+    await lease.release();
     await rm(tempRoot, { recursive: true, force: true });
   }
 }

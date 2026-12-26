@@ -13,7 +13,7 @@ import {
   WorkspaceSummarySchema,
 } from '../packages/contracts/src/index.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import {
   ARTICLE_DETAIL_MAX_RECORDS,
   DETAIL_MAX_BYTES,
@@ -120,7 +120,7 @@ test('RFC 9110 Accept-Encoding negotiation handles wildcards, q-values in [0,1],
 
   // Live HTTP verification
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'fw-negotiation-http-'));
-  const repository = new ProjectRepository(path.join(tempRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(tempRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Neg Proj', publicationTitle: 'Neg Pub' });
   const app = await createAppServer({ projectRepository: repository, dataRoot: tempRoot });
@@ -155,13 +155,14 @@ test('RFC 9110 Accept-Encoding negotiation handles wildcards, q-values in [0,1],
     assert.equal(JSON.parse(notAcceptable.body.toString('utf8')).error, 'NOT_ACCEPTABLE_ENCODING');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await releaseLeasedTestProjectRepository(repository);
     await rm(tempRoot, { recursive: true, force: true });
   }
 });
 
 test('Summary, article, and IDML pagination enforce exact record-count and UTF-8 byte ceilings and complete round-trip without omitting blocks', async () => {
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'fw-pagination-roundtrip-'));
-  const repository = new ProjectRepository(path.join(tempRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(tempRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Paginated Proj', publicationTitle: 'Paginated Pub' });
 
@@ -341,13 +342,14 @@ test('Summary, article, and IDML pagination enforce exact record-count and UTF-8
     assert.equal(clampIdml.pagination.maxBytes, DETAIL_MAX_BYTES);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await releaseLeasedTestProjectRepository(repository);
     await rm(tempRoot, { recursive: true, force: true });
   }
 });
 
 test('Stale cursors return 409 after project revision, malformed cursors return 400, and legacy snapshot enforces aggregate byte cap', async () => {
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'fw-stale-cursor-'));
-  const repository = new ProjectRepository(path.join(tempRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(tempRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Revision Proj', publicationTitle: 'Revision Pub' });
 
@@ -461,6 +463,7 @@ test('Stale cursors return 409 after project revision, malformed cursors return 
     assert.equal(JSON.parse(badLimitRes.body.toString('utf8')).error, 'INVALID_PAGINATION_LIMIT');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await releaseLeasedTestProjectRepository(repository);
     await rm(tempRoot, { recursive: true, force: true });
   }
 });

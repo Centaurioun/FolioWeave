@@ -16,7 +16,8 @@ import {
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { deriveArchetypesFromIdml, estimateHeuristicPageRange, recommendArchetypes } from '../packages/issue-planner/src/index.ts';
-import { ProjectRepository, summarizeStructuredArticle } from '../src/server/repository.ts';
+import { summarizeStructuredArticle } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createFolioWeaveMcpServer } from '../src/server/mcp/server.ts';
 import { createAppServer } from '../server.ts';
 
@@ -30,7 +31,7 @@ async function listen(app: Express) {
 
 test('GET /api/projects/:projectId/summary omits heavy arrays, emits archetypes once, and supports gzip', async () => {
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'fw-summary-http-'));
-  const repository = new ProjectRepository(path.join(tempRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(tempRoot);
   await repository.ensureInitialized();
   const projectA = repository.createProject({ name: 'Project A', publicationTitle: 'Pub A' });
   const projectB = repository.createProject({ name: 'Project B', publicationTitle: 'Pub B' });
@@ -223,13 +224,14 @@ test('GET /api/projects/:projectId/summary omits heavy arrays, emits archetypes 
     assert.equal(consentCrossProject.status, 404);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await releaseLeasedTestProjectRepository(repository);
     await rm(tempRoot, { recursive: true, force: true });
   }
 });
 
 test('deriveArchetypesFromIdml linear grouping, repository memoization, summary planner helpers, and MCP overview', async () => {
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'fw-summary-memo-'));
-  const repository = new ProjectRepository(path.join(tempRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(tempRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Memo Proj', publicationTitle: 'Memo Pub' });
 
@@ -282,6 +284,7 @@ test('deriveArchetypesFromIdml linear grouping, repository memoization, summary 
     assert.equal(overview.counts.compositions, 0);
     assert.ok(createFolioWeaveMcpServer(repository));
   } finally {
+    await releaseLeasedTestProjectRepository(repository);
     await rm(tempRoot, { recursive: true, force: true });
   }
 });
