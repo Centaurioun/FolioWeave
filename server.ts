@@ -1,7 +1,8 @@
 import 'dotenv/config';
 import path from 'node:path';
 import os from 'node:os';
-import { lstatSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, unlinkSync } from 'node:fs';
+import { readFile, writeFile } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
 import {
@@ -24,6 +25,17 @@ import { NativeDerivativeMaterializer } from './src/server/native-derivative-mat
 import { NativeHostChannelService } from './src/server/native-channel-service.ts';
 import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
 import { captureRawBodyText } from './src/server/strict-json-preflight.ts';
+import { isSafeLocalLoopbackRequest } from './src/server/request-origin.ts';
+import {
+  buildLocalApiTokenCookieHeader,
+  countRawHeaderOccurrences,
+  generateLocalApiToken,
+  injectLocalApiTokenIntoHtml,
+  isValidLocalApiToken,
+  isWellFormedLocalApiToken,
+  LOCAL_API_TOKEN_COOKIE,
+  LOCAL_API_TOKEN_HEADER_LOWER,
+} from './src/server/local-api-token.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants } from './src/server/ai-consent.ts';
@@ -39,7 +51,12 @@ import { registerLocalIdentityAndAiRoutes } from './src/server/routes/local-iden
 import { registerExecutionAuthorityWiring } from './src/server/routes/execution-authority-wiring.ts';
 import { registerOperationRoutes } from './src/server/routes/operations-routes.ts';
 import { registerRenderJobRoutes } from './src/server/routes/render-jobs-routes.ts';
-import { createLoopbackRequestGuards } from './src/server/routes/shared.ts';
+import {
+  createLoopbackRequestGuards,
+  getCookie,
+  isBearerNativeCallbackRoute,
+  isBrowserNavigableDownloadRoute,
+} from './src/server/routes/shared.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -67,7 +84,11 @@ export interface AppServerOptions {
   projectRepository?: ProjectRepository;
   now?: () => number;
   nativeDiscoveryEnabled?: boolean;
-  /** Canonical loopback origin (`http://127.0.0.1:<port>`) matching the active listening port; defaults to `http://127.0.0.1:3000` for discovery/status checks when omitted. */
+  /** Bound loopback port for host and discovery origin validation (defaults to 3000 in startServer). */
+  port?: number;
+  /** Optional explicit per-boot capability token (defaults to a random 256-bit token). */
+  localApiToken?: string;
+  /** Canonical loopback origin (`http://127.0.0.1:<port>`) matching the active listening port; defaults to `http://127.0.0.1:<port|3000>` when omitted. */
   nativeDiscoveryEndpointOrigin?: string;
   /** Test seam; never configured by production callers. */
   aiSuggestionProvider?: typeof suggestArticleArchetypeWithGemini;
@@ -226,16 +247,38 @@ export async function createAppServer(options: AppServerOptions = {}) {
     now: options.now ? () => new Date(options.now!()) : undefined,
   });
 
-  const guards = createLoopbackRequestGuards(options.nativeDiscoveryEndpointOrigin);
+  if (options.port !== undefined && (!Number.isInteger(options.port) || options.port < 1 || options.port > 65_535)) {
+    throw new Error('Server port must be an integer between 1 and 65535');
+  }
+  const localApiToken = options.localApiToken ?? generateLocalApiToken();
+  if (!isWellFormedLocalApiToken(localApiToken)) {
+    throw new Error('localApiToken must be a high-entropy URL-safe capability token');
+  }
+  const guards = createLoopbackRequestGuards(options.nativeDiscoveryEndpointOrigin, options.port);
   const executionAuthorityRoot = path.resolve(options.executionAuthorityRoot ?? path.join(dataRoot, 'execution-authority-v1'));
 
   const app = express();
+  app.locals.localApiToken = localApiToken;
+  app.locals.resolveExpectedOrigin = guards.resolveExpectedOrigin;
   app.use((req, res, next) => {
-    if (req.path === '/api' || req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
-    if ((req.path === '/api' || req.path.startsWith('/api/')) && !guards.isStandardLoopbackApiRequest(req)) {
+    if (req.path !== '/api' && !req.path.startsWith('/api/')) return next();
+    res.setHeader('Cache-Control', 'no-store');
+    if (!guards.isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
     }
-    next();
+    if (!isBearerNativeCallbackRoute(req)) {
+      if (countRawHeaderOccurrences(req.rawHeaders, LOCAL_API_TOKEN_HEADER_LOWER) > 1) {
+        return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+      }
+      const headerToken = req.headers[LOCAL_API_TOKEN_HEADER_LOWER];
+      const validHeaderToken = isValidLocalApiToken(headerToken, localApiToken);
+      const validDownloadCookieToken = !validHeaderToken && isBrowserNavigableDownloadRoute(req) &&
+        isValidLocalApiToken(getCookie(req, LOCAL_API_TOKEN_COOKIE), localApiToken);
+      if (!validHeaderToken && !validDownloadCookieToken) {
+        return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+      }
+    }
+    return next();
   });
 
   const nativeChannelDeps = {
@@ -330,6 +373,72 @@ export async function createAppServer(options: AppServerOptions = {}) {
   return app;
 }
 
+export async function attachSpaFrontend(
+  app: express.Express,
+  options: {
+    mode: 'vite' | 'static';
+    distPath?: string;
+    indexHtmlPath?: string;
+    hmr?: boolean;
+    createViteServer?: typeof import('vite').createServer;
+  },
+): Promise<{ close: () => Promise<void> }> {
+  const localApiToken = app.locals.localApiToken as string | undefined;
+  if (!isWellFormedLocalApiToken(localApiToken)) {
+    throw new Error('App server is missing a valid per-boot local API capability token');
+  }
+  const resolveExpectedOrigin = app.locals.resolveExpectedOrigin as ((req: express.Request) => string | undefined) | undefined;
+  const sendInjectedHtml = (req: express.Request, res: express.Response, html: string) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const expectedOrigin = resolveExpectedOrigin?.(req);
+    if (!isSafeLocalLoopbackRequest(req, {
+      policy: 'standard-api',
+      requireHost: true,
+      ...(expectedOrigin ? { expectedOrigin } : {}),
+    })) {
+      return res.status(403).type('text/plain').send('SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
+    }
+    res.setHeader('Set-Cookie', buildLocalApiTokenCookieHeader(localApiToken));
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(200).send(injectLocalApiTokenIntoHtml(html, localApiToken));
+  };
+
+  if (options.mode === 'vite') {
+    const createViteServer = options.createViteServer ?? (await import('vite')).createServer;
+    const vite = await createViteServer({
+      server: { middlewareMode: true, ...(options.hmr === false ? { hmr: false } : {}) },
+      appType: 'custom',
+    });
+    app.use(vite.middlewares);
+    const indexPath = path.resolve(options.indexHtmlPath ?? path.join(process.cwd(), 'index.html'));
+    app.get('*', async (req, res, next) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+      try {
+        const rawHtml = await readFile(indexPath, 'utf8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        return sendInjectedHtml(req, res, transformed);
+      } catch (error) {
+        return next(error);
+      }
+    });
+    return { close: () => vite.close() };
+  }
+
+  const distPath = path.resolve(options.distPath ?? path.join(process.cwd(), 'dist'));
+  const indexPath = path.join(distPath, 'index.html');
+  app.use(express.static(distPath, { index: false }));
+  app.get('*', async (req, res, next) => {
+    if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+    try {
+      const rawHtml = await readFile(indexPath, 'utf8');
+      return sendInjectedHtml(req, res, rawHtml);
+    } catch (error) {
+      return next(error);
+    }
+  });
+  return { close: async () => {} };
+}
+
 async function startServer() {
   const dataRoot = getDefaultDataRoot();
   const approvalKey = await loadNativeApprovalKey({ dataRoot });
@@ -337,47 +446,61 @@ async function startServer() {
     process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   }
   const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
+  const tokenFilePath = path.join(dataRoot, 'local-api-token');
+  const cleanupTokenFile = () => {
+    try { unlinkSync(tokenFilePath); } catch { /* ignore if already removed */ }
+  };
   try {
-    const parsedPort = Number(process.env.PORT);
-    const port = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65_535 ? parsedPort : 3000;
+    const port = process.env.PORT ? Number(process.env.PORT) : 3000;
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+      throw new Error(`Invalid PORT value: ${process.env.PORT}`);
+    }
     const app = await createAppServer({
       dataRoot,
-      nativeDiscoveryEndpointOrigin: `http://${LOCAL_SERVER_HOST}:${port}`,
+      port,
       ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
     });
+    const localApiToken = app.locals.localApiToken as string;
+    await writeFile(tokenFilePath, `${localApiToken}\n`, { mode: 0o600 });
 
+    let spa: { close: () => Promise<void> };
     if (process.env.NODE_ENV !== 'production') {
       const { createServer: createViteServer } = await import('vite');
-      const vite = await createViteServer({
-        server: { middlewareMode: true },
-        appType: 'spa',
+      spa = await attachSpaFrontend(app, {
+        mode: 'vite',
+        createViteServer,
       });
-      app.use(vite.middlewares);
     } else {
-      const distPath = path.resolve(process.cwd(), 'dist');
-      app.use(express.static(distPath));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distPath, 'index.html'));
+      spa = await attachSpaFrontend(app, {
+        mode: 'static',
+        distPath: path.resolve(process.cwd(), 'dist'),
       });
     }
 
     const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
+    const cleanup = () => {
+      cleanupTokenFile();
+      lease.releaseSync();
+    };
     const shutdown = (signal: NodeJS.Signals) => {
       listener.close(() => {
-        lease.releaseSync();
-        process.removeListener(signal, handleSignal);
-        process.kill(process.pid, signal);
+        void spa.close().finally(() => {
+          cleanup();
+          process.removeListener(signal, handleSignal);
+          process.kill(process.pid, signal);
+        });
       });
     };
     const handleSignal = () => shutdown('SIGTERM');
     const handleInterrupt = () => shutdown('SIGINT');
     process.once('SIGTERM', handleSignal);
     process.once('SIGINT', handleInterrupt);
-    listener.once('close', lease.releaseSync);
-    process.once('exit', lease.releaseSync);
+    listener.once('close', cleanup);
+    process.once('exit', cleanup);
   } catch (error) {
+    cleanupTokenFile();
     lease.releaseSync();
     throw error;
   }

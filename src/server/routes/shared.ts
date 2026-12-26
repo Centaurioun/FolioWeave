@@ -6,8 +6,11 @@ import { isSafeLocalLoopbackRequest, parseCanonicalLoopbackOrigin } from '../req
 
 export const DOWNLOAD_CSP_HEADER = "default-src 'none'; sandbox";
 
+const LOCAL_SERVER_HOST = '127.0.0.1' as const;
+
 export interface LoopbackRequestGuards {
   discoveryEndpointOrigin: string;
+  resolveExpectedOrigin: (req: express.Request) => string | undefined;
   isStandardLoopbackApiRequest: (req: express.Request) => boolean;
   isSameOriginLoopbackBrowserRequest: (req: express.Request) => boolean;
   isSupportedDownloadRequest: (req: express.Request) => boolean;
@@ -15,35 +18,74 @@ export interface LoopbackRequestGuards {
   isDiscoveryStatusReadRequest: (req: express.Request) => boolean;
 }
 
+export function isBearerNativeCallbackRoute(req: express.Request): boolean {
+  return (
+    (req.path === '/api/native-channel/report' && req.method === 'POST') ||
+    (req.path === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'))
+  );
+}
+
+export function isBrowserNavigableDownloadRoute(req: express.Request): boolean {
+  return (
+    req.method === 'GET' && (
+      /^\/api\/files\/[^/]+\/download$/.test(req.path) ||
+      /^\/api\/artifacts\/[^/]+\/download$/.test(req.path) ||
+      /^\/api\/issue-plans\/[^/]+\/export$/.test(req.path)
+    )
+  );
+}
+
 export function createLoopbackRequestGuards(
   nativeDiscoveryEndpointOrigin?: string,
+  port?: number,
 ): LoopbackRequestGuards {
+  if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65_535)) {
+    throw new Error('Server port must be an integer between 1 and 65535');
+  }
   const parsedConfiguredLoopbackOrigin = nativeDiscoveryEndpointOrigin !== undefined
     ? parseCanonicalLoopbackOrigin(nativeDiscoveryEndpointOrigin)
     : null;
   if (nativeDiscoveryEndpointOrigin !== undefined && !parsedConfiguredLoopbackOrigin) {
     throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
   }
-  const configuredLoopbackOrigin = parsedConfiguredLoopbackOrigin?.origin;
+  const explicitPortOrigin = port !== undefined ? `http://${LOCAL_SERVER_HOST}:${port}` : undefined;
+  const configuredLoopbackOrigin = parsedConfiguredLoopbackOrigin?.origin ?? explicitPortOrigin;
   const discoveryEndpointOrigin = configuredLoopbackOrigin ?? 'http://127.0.0.1:3000';
+  const resolveExpectedOrigin = (req: express.Request): string | undefined => {
+    if (configuredLoopbackOrigin) return configuredLoopbackOrigin;
+    if (req.path.startsWith('/api/native-discovery/') || req.path === '/api/local-identity/status') {
+      return discoveryEndpointOrigin;
+    }
+    const socketPort = req.socket?.localPort;
+    return typeof socketPort === 'number' && Number.isInteger(socketPort) && socketPort >= 1 && socketPort <= 65_535
+      ? `http://${LOCAL_SERVER_HOST}:${socketPort}`
+      : undefined;
+  };
   return {
     discoveryEndpointOrigin,
-    isStandardLoopbackApiRequest: (req: express.Request): boolean =>
-      isSafeLocalLoopbackRequest(req, {
+    resolveExpectedOrigin,
+    isStandardLoopbackApiRequest: (req: express.Request): boolean => {
+      const expectedOrigin = resolveExpectedOrigin(req);
+      return isSafeLocalLoopbackRequest(req, {
         policy: 'standard-api',
         requireHost: true,
-        ...(configuredLoopbackOrigin ? { expectedOrigin: configuredLoopbackOrigin } : {}),
-      }),
-    isSameOriginLoopbackBrowserRequest: (req: express.Request): boolean =>
-      isSafeLocalLoopbackRequest(req, {
+        ...(expectedOrigin ? { expectedOrigin } : {}),
+      });
+    },
+    isSameOriginLoopbackBrowserRequest: (req: express.Request): boolean => {
+      const expectedOrigin = resolveExpectedOrigin(req);
+      return isSafeLocalLoopbackRequest(req, {
         policy: 'same-origin-browser',
-        ...(configuredLoopbackOrigin ? { expectedOrigin: configuredLoopbackOrigin } : {}),
-      }),
-    isSupportedDownloadRequest: (req: express.Request): boolean =>
-      isSafeLocalLoopbackRequest(req, {
+        ...(expectedOrigin ? { expectedOrigin } : {}),
+      });
+    },
+    isSupportedDownloadRequest: (req: express.Request): boolean => {
+      const expectedOrigin = resolveExpectedOrigin(req);
+      return isSafeLocalLoopbackRequest(req, {
         policy: 'source-download',
-        ...(configuredLoopbackOrigin ? { expectedOrigin: configuredLoopbackOrigin } : {}),
-      }),
+        ...(expectedOrigin ? { expectedOrigin } : {}),
+      });
+    },
     isDiscoveryRequest: (req: express.Request): boolean =>
       isSafeLocalLoopbackRequest(req, {
         policy: 'discovery-mutation',
