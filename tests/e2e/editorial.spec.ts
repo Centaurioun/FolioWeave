@@ -1,5 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
+import JSZip from 'jszip';
 import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
@@ -1532,5 +1533,219 @@ test('configures multi-article issue composer matrix, inspects virtualized block
   expect((await composeResponse).ok()).toBeTruthy();
   await expect(composerRegion.getByRole('link', { name: 'Tek IDML çıktısını indir' })).toBeVisible();
   await expect(composerRegion.getByRole('link', { name: 'Tek QC raporunu indir' })).toBeVisible();
+});
+
+async function buildThousandBlockLongFirstParagraphDocxBuffer(): Promise<{
+  buffer: Buffer;
+  longFirstBlockText: string;
+}> {
+  const repeatedSegment =
+    'İstanbul ve İzmir kent belleği üzerine uzun Türkçe mimarlık ve tipografi incelemesi; satır kırılımları korunarak tam metin okunabilir olmalıdır. ';
+  const longFirstBlockText =
+    `BAŞLANGIÇ-İŞARETİ ${repeatedSegment.repeat(4)}ORTA-İŞARETİ ${repeatedSegment.repeat(4)}SON-İŞARETİ`;
+  expect(longFirstBlockText.length).toBeGreaterThan(600);
+
+  const paragraphs: string[] = [
+    `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t xml:space="preserve">${longFirstBlockText}</w:t></w:r></w:p>`,
+  ];
+  for (let i = 2; i <= 1000; i += 1) {
+    paragraphs.push(
+      `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Sentetik blok satırı #${i} — kaynak sırası doğrulaması.</w:t></w:r></w:p>`,
+    );
+  }
+
+  const zip = new JSZip();
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`,
+  );
+  zip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    ${paragraphs.join('\n    ')}
+  </w:body>
+</w:document>`,
+  );
+
+  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'STORE' });
+  return { buffer, longFirstBlockText };
+}
+
+test('virtualized block inspector drawer preserves fixed outer row geometry, scrollable long expanded text, and filter/article resets across 1,000 blocks', async ({ page }) => {
+  const projectName = `[Virtualized Drawer 1000-Block E2E] ${Date.now()}`;
+  const { buffer: thousandBlockDocx, longFirstBlockText } =
+    await buildThousandBlockLongFirstParagraphDocxBuffer();
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+  await page.getByLabel('Proje Çalışma Adı *').fill(projectName);
+  await page.getByLabel('Dergi / Yayın Adı *').fill('Synthetic Virtualizer Press');
+  await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+  await expect(page.getByRole('heading', { name: projectName })).toBeVisible();
+
+  const upload = async (file: { name: string; buffer: Buffer }) => {
+    const chooserPromise = page.waitForEvent('filechooser');
+    await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+    const chooser = await chooserPromise;
+    await chooser.setFiles({ name: file.name, mimeType: 'application/octet-stream', buffer: file.buffer });
+    await expect(page.getByRole('status')).toContainText(file.name);
+  };
+
+  await upload({ name: 'virtualizer-1000-layout.idml', buffer: await buildSyntheticIdmlBuffer('threaded-story') });
+  await openSection(page, /Kontrol Merkezi/);
+  await upload({ name: 'virtualizer-1000-blocks.docx', buffer: thousandBlockDocx });
+  await openSection(page, /Kontrol Merkezi/);
+  await upload({ name: 'virtualizer-short-article.docx', buffer: await buildSyntheticDocxBuffer('plain-article') });
+
+  await openSection(page, /Sayı Planlayıcı/);
+  const addButtons = page.getByRole('button', { name: 'Plana Ekle' });
+  await expect(addButtons).toHaveCount(2);
+  await addButtons.first().click();
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
+
+  const savePlanResponse = page.waitForResponse(
+    (res) => res.url().includes('/api/issue-plans/') && res.request().method() === 'PATCH',
+  );
+  await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
+  expect((await savePlanResponse).status()).toBe(200);
+
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  const composerRegion = page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' });
+  await expect(composerRegion).toBeVisible();
+  await expect(composerRegion.getByRole('heading', { name: 'Sayı Eşleme Matrisi' })).toBeVisible();
+
+  // Open virtualized Block Inspector drawer on the 1,000-block article
+  const inspectButtons = composerRegion.getByRole('button', { name: /^Blokları incele —/ });
+  await expect(inspectButtons).toHaveCount(2);
+  await inspectButtons.first().click();
+
+  const drawer = composerRegion.locator('#composer-block-inspector-drawer');
+  await expect(drawer).toBeVisible();
+  await expect(drawer.getByTestId('inspector-range-label')).toContainText('/ 1000');
+
+  const viewport = drawer.getByTestId('virtualized-block-viewport');
+  const initialRowCount = await drawer.getByTestId('virtualized-block-row').count();
+  expect(initialRowCount).toBeGreaterThan(0);
+  expect(initialRowCount).toBeLessThanOrEqual(15);
+
+  // Expand the long first block (600+ chars)
+  const row0 = drawer.locator('[data-testid="virtualized-block-row"][data-block-id="block-1"]');
+  const row1 = drawer.locator('[data-testid="virtualized-block-row"][data-block-id="block-2"]');
+  await expect(row0).toBeVisible();
+  await row0.getByRole('button', { name: 'Tamamını göster' }).click();
+  await expect(row0).toHaveAttribute('data-expanded', 'true');
+
+  // Verify fixed outer row geometry (220px) and exact following row start position
+  const rowGeometry = await page.evaluate(() => {
+    const r0 = document.querySelector('[data-testid="virtualized-block-row"][data-block-id="block-1"]');
+    const r1 = document.querySelector('[data-testid="virtualized-block-row"][data-block-id="block-2"]');
+    const inner = r0?.querySelector('[data-testid="expanded-block-text"]');
+    if (!r0 || !r1 || !inner) return null;
+    const r0Rect = r0.getBoundingClientRect();
+    const r1Rect = r1.getBoundingClientRect();
+    return {
+      r0Height: r0Rect.height,
+      r0Bottom: r0Rect.bottom,
+      r1Top: r1Rect.top,
+      deltaTop: r1Rect.top - r0Rect.top,
+      innerTabIndex: inner.getAttribute('tabindex'),
+      innerScrollHeight: inner.scrollHeight,
+      innerClientHeight: inner.clientHeight,
+      innerText: inner.textContent ?? '',
+    };
+  });
+  expect(rowGeometry).not.toBeNull();
+  expect(Math.abs(rowGeometry!.r0Height - 220)).toBeLessThanOrEqual(1);
+  expect(Math.abs(rowGeometry!.r1Top - rowGeometry!.r0Bottom)).toBeLessThanOrEqual(1);
+  expect(Math.abs(rowGeometry!.deltaTop - 220)).toBeLessThanOrEqual(1);
+  expect(rowGeometry!.innerTabIndex).toBe('0');
+  expect(rowGeometry!.innerScrollHeight).toBeGreaterThan(rowGeometry!.innerClientHeight);
+  expect(rowGeometry!.innerText).toContain('BAŞLANGIÇ-İŞARETİ');
+  expect(rowGeometry!.innerText).toContain('ORTA-İŞARETİ');
+  expect(rowGeometry!.innerText).toContain('SON-İŞARETİ');
+  expect(rowGeometry!.innerText.length).toBe(longFirstBlockText.length);
+
+  // Focus the inner scroll region and scroll through the full expanded text
+  const expandedTextRegion = row0.getByTestId('expanded-block-text');
+  await expandedTextRegion.focus();
+  await expect(expandedTextRegion).toBeFocused();
+  await page.keyboard.press('PageDown');
+  const innerScrollState = await expandedTextRegion.evaluate((el) => {
+    const afterPageDown = el.scrollTop;
+    el.scrollTop = el.scrollHeight;
+    return {
+      afterPageDown,
+      atEndScrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+    };
+  });
+  expect(innerScrollState.afterPageDown).toBeGreaterThan(0);
+  expect(innerScrollState.atEndScrollTop + innerScrollState.clientHeight).toBeGreaterThanOrEqual(
+    innerScrollState.scrollHeight - 2,
+  );
+  await expect(row0).toBeVisible();
+
+  // Accessibility check with the expanded scrollable inner region mounted
+  const expandedAudit = await new AxeBuilder({ page })
+    .include('#composer-block-inspector-drawer')
+    .analyze();
+  expect(expandedAudit.violations).toEqual([]);
+
+  // Scroll outer viewport within row 0's actual 220px extent: row 0 must remain visible
+  await viewport.evaluate((el) => {
+    el.scrollTop = 100;
+    el.dispatchEvent(new Event('scroll', { bubbles: true }));
+  });
+  await expect(row0).toBeVisible();
+  const visibleAt100 = await page.evaluate(() => {
+    const vp = document.querySelector('[data-testid="virtualized-block-viewport"]');
+    const r0 = document.querySelector('[data-testid="virtualized-block-row"][data-block-id="block-1"]');
+    if (!vp || !r0) return null;
+    const vpRect = vp.getBoundingClientRect();
+    const r0Rect = r0.getBoundingClientRect();
+    return { r0Bottom: r0Rect.bottom, vpTop: vpRect.top };
+  });
+  expect(visibleAt100).not.toBeNull();
+  expect(visibleAt100!.r0Bottom).toBeGreaterThan(visibleAt100!.vpTop + 100);
+
+  // Scroll outer viewport to 660 (past row 0's 220px actual end + overscan): row 0 unmounts cleanly
+  await viewport.evaluate((el) => {
+    el.scrollTop = 660;
+    el.dispatchEvent(new Event('scroll', { bubbles: true }));
+  });
+  await expect(row0).toHaveCount(0);
+  const scrolledRowCount = await drawer.getByTestId('virtualized-block-row').count();
+  expect(scrolledRowCount).toBeGreaterThan(0);
+  expect(scrolledRowCount).toBeLessThanOrEqual(15);
+
+  // Filtering resets scrollTop to 0 and rebinds virtual window without errors
+  const searchInput = drawer.getByLabel('Blok ara');
+  await searchInput.fill('block-995');
+  await expect(drawer.getByTestId('virtualized-block-row')).toHaveCount(1);
+  await expect(drawer.locator('[data-block-id="block-995"]')).toBeVisible();
+  expect(await viewport.evaluate((el) => el.scrollTop)).toBe(0);
+
+  // Clear filter, scroll down, then switch to the second article: resets scroll, filters, and expanded state
+  await searchInput.fill('');
+  await expect(drawer.getByTestId('inspector-range-label')).toContainText('/ 1000');
+  await viewport.evaluate((el) => {
+    el.scrollTop = 12000;
+    el.dispatchEvent(new Event('scroll', { bubbles: true }));
+  });
+  expect(await viewport.evaluate((el) => el.scrollTop)).toBeGreaterThan(10000);
+
+  await inspectButtons.nth(1).click();
+  await expect(drawer.getByTestId('inspector-range-label')).toContainText('/ 3');
+  expect(await viewport.evaluate((el) => el.scrollTop)).toBe(0);
+  await expect(drawer.locator('[data-expanded="true"]')).toHaveCount(0);
+  await expect(drawer.getByTestId('virtualized-block-row').first()).toBeVisible();
 });
 

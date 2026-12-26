@@ -105,6 +105,56 @@ test('computeVirtualWindow bounds mounted rows to O(viewport + overscan) for 1,0
   assert.equal(expandedWindow.totalHeight, 104_000 + 240);
   assert.equal(expandedWindow.rowHeights[0], 224);
   assert.equal(expandedWindow.rowHeights[2], 104);
+
+  // Row 0 expanded (220px total): remains in window until scrolled past its 220px end + overscan
+  const midExpandedRow0 = computeVirtualWindow({
+    itemCount: 1000,
+    scrollTop: 210,
+    viewportHeight: 480,
+    baseRowHeight: 104,
+    overscan: 4,
+    expandedIndices: new Set([0]),
+    expandedExtraHeight: 116,
+  });
+  assert.equal(midExpandedRow0.startIndex, 0);
+  assert.equal(midExpandedRow0.rowHeights[0], 220);
+
+  const pastExpandedRow0 = computeVirtualWindow({
+    itemCount: 1000,
+    scrollTop: 660,
+    viewportHeight: 480,
+    baseRowHeight: 104,
+    overscan: 4,
+    expandedIndices: new Set([0]),
+    expandedExtraHeight: 116,
+  });
+  assert.ok(pastExpandedRow0.startIndex > 0);
+  assert.ok(pastExpandedRow0.endIndex - pastExpandedRow0.startIndex <= 15);
+
+  // Stale large scrollTop when narrowing filter or switching to a short article must clamp safely
+  const clampedCollapsed = computeVirtualWindow({
+    itemCount: 5,
+    scrollTop: 50_000,
+    viewportHeight: 480,
+    baseRowHeight: 104,
+    overscan: 4,
+  });
+  assert.equal(clampedCollapsed.startIndex, 0);
+  assert.equal(clampedCollapsed.endIndex, 5);
+  assert.equal(clampedCollapsed.rowHeights.length, 5);
+
+  const clampedExpanded = computeVirtualWindow({
+    itemCount: 5,
+    scrollTop: 50_000,
+    viewportHeight: 480,
+    baseRowHeight: 104,
+    overscan: 4,
+    expandedIndices: new Set([0]),
+    expandedExtraHeight: 116,
+  });
+  assert.equal(clampedExpanded.startIndex, 0);
+  assert.equal(clampedExpanded.endIndex, 5);
+  assert.equal(clampedExpanded.rowHeights.length, 5);
 });
 
 test('filterInspectorBlocks filters accurately by Turkish-case search, role, and blocked-only status', () => {

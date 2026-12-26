@@ -46,19 +46,21 @@ export function computeVirtualWindow(params: VirtualWindowParams): VirtualWindow
     return { startIndex: 0, endIndex: 0, totalHeight: 0, offsetTop: 0, rowHeights: [] };
   }
 
-  const clampedScrollTop = Math.max(0, scrollTop);
   const hasExpanded = Boolean(expandedIndices && expandedIndices.size > 0);
 
   if (!hasExpanded) {
+    const totalHeight = itemCount * baseRowHeight;
+    const maxScrollTop = Math.max(0, totalHeight - viewportHeight);
+    const clampedScrollTop = Math.min(Math.max(0, scrollTop), maxScrollTop);
     const visibleStart = Math.floor(clampedScrollTop / baseRowHeight);
     const visibleEnd = Math.ceil((clampedScrollTop + viewportHeight) / baseRowHeight);
-    const startIndex = Math.max(0, visibleStart - overscan);
-    const endIndex = Math.min(itemCount, visibleEnd + overscan);
+    const startIndex = Math.max(0, Math.min(itemCount, visibleStart - overscan));
+    const endIndex = Math.min(itemCount, Math.max(startIndex, visibleEnd + overscan));
     const rowHeights = new Array<number>(endIndex - startIndex).fill(baseRowHeight);
     return {
       startIndex,
       endIndex,
-      totalHeight: itemCount * baseRowHeight,
+      totalHeight,
       offsetTop: startIndex * baseRowHeight,
       rowHeights,
     };
@@ -72,6 +74,8 @@ export function computeVirtualWindow(params: VirtualWindowParams): VirtualWindow
     offsets[i + 1] = offsets[i]! + height;
   }
   const totalHeight = offsets[itemCount]!;
+  const maxScrollTop = Math.max(0, totalHeight - viewportHeight);
+  const clampedScrollTop = Math.min(Math.max(0, scrollTop), maxScrollTop);
 
   // Binary search for first index whose bottom > clampedScrollTop
   let lo = 0;
@@ -382,15 +386,16 @@ export const VirtualizedBlockInspectorDrawer: React.FC<VirtualizedBlockInspector
                     data-testid="virtualized-block-row"
                     data-block-id={block.sourceBlockId}
                     data-blocked={blocked ? 'true' : 'false'}
+                    data-expanded={isExpanded ? 'true' : 'false'}
                     data-role={block.role}
-                    style={{ minHeight: `${rowHeight}px` }}
-                    className={`border-b border-[#E7E2D8] px-3.5 py-2.5 transition-colors ${
+                    style={{ height: `${rowHeight}px` }}
+                    className={`box-border flex flex-col overflow-hidden border-b border-[#E7E2D8] px-3.5 py-2.5 transition-colors ${
                       blocked
                         ? 'border-l-[3px] border-l-[#B45309] bg-[#FFFBEB] hover:bg-[#FEF3C7]/60'
                         : 'bg-white hover:bg-[#FBF9F5]'
                     }`}
                   >
-                    <div className="mb-1 flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="mb-1 flex shrink-0 flex-wrap items-center justify-between gap-1.5">
                       <div className="flex items-center gap-1.5">
                         <code className="font-mono-tabular text-[11px] font-medium text-[#57534E]">
                           #{block.orderIndex + 1} · {block.sourceBlockId}
@@ -406,15 +411,29 @@ export const VirtualizedBlockInspectorDrawer: React.FC<VirtualizedBlockInspector
                       </span>
                     </div>
 
-                    <p
-                      className={`text-xs leading-5 text-[#1C1917] [overflow-wrap:anywhere] ${
-                        isExpanded ? 'whitespace-pre-wrap' : 'line-clamp-2'
-                      }`}
-                    >
-                      {block.text || '(Boş kaynak bloğu)'}
-                    </p>
+                    {isExpanded ? (
+                      <div
+                        data-testid="expanded-block-text"
+                        tabIndex={0}
+                        role="region"
+                        aria-label={`${block.sourceBlockId} tam blok metni`}
+                        className="min-h-0 flex-1 overflow-y-auto rounded border border-[#E7E2D8] bg-[#FBF9F5]/60 px-2 py-1.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#9A3412]"
+                      >
+                        <p className="whitespace-pre-wrap text-xs leading-5 text-[#1C1917] [overflow-wrap:anywhere]">
+                          {block.text || '(Boş kaynak bloğu)'}
+                        </p>
+                      </div>
+                    ) : (
+                      <p
+                        className={`min-h-0 flex-1 overflow-hidden text-xs leading-5 text-[#1C1917] [overflow-wrap:anywhere] ${
+                          blocked ? 'line-clamp-1' : 'line-clamp-2'
+                        }`}
+                      >
+                        {block.text || '(Boş kaynak bloğu)'}
+                      </p>
+                    )}
 
-                    <div className="mt-1 flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-[#57534E]">
+                    <div className="mt-1 flex shrink-0 items-center justify-between gap-1.5 text-[11px] text-[#57534E]">
                       <span className="truncate">
                         Stil: <code className="font-mono-tabular">{paraStyleName}</code>
                         {needsChar ? (
@@ -446,7 +465,11 @@ export const VirtualizedBlockInspectorDrawer: React.FC<VirtualizedBlockInspector
                     </div>
 
                     {blocked && (
-                      <p className="mt-1 text-[11px] font-medium text-[#92400E] [overflow-wrap:anywhere]">
+                      <p
+                        className={`mt-1 shrink-0 text-[11px] font-medium text-[#92400E] ${
+                          isExpanded ? '[overflow-wrap:anywhere]' : 'truncate'
+                        }`}
+                      >
                         Bulgular: {block.unsupportedFormattingFlags.join(', ') || block.preservationStatus}
                         {block.revisions.length > 0 ? ` · değişiklik: ${block.revisions.length}` : ''}
                         {block.referencedFootnoteIds.length > 0 ? ` · dipnot: ${block.referencedFootnoteIds.length}` : ''}
