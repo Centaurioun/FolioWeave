@@ -67,6 +67,21 @@ interface PersistedWorkspace {
 const SOURCE_FILE_ID = /^file-[a-f0-9]{8}$/;
 const MAX_WORKSPACE_MANIFEST_BYTES = 64 * 1024 * 1024;
 
+export type ProjectRepositoryAccessMode = 'read-write' | 'read-only';
+
+export class WorkspaceNotInitializedError extends Error {
+  readonly code = 'WORKSPACE_NOT_INITIALIZED';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorkspaceNotInitializedError';
+  }
+}
+
+export interface ProjectRepositoryOptions {
+  accessMode?: ProjectRepositoryAccessMode;
+}
+
 export class ProjectRepository {
   private projects = new Map<string, ProjectRecord>();
   private files = new Map<string, UploadedFileRecord>();
@@ -84,13 +99,24 @@ export class ProjectRepository {
   private initializing = false;
   private initializationPromise: Promise<void> | null = null;
   private dataRoot: string;
+  private readonly accessModeValue: ProjectRepositoryAccessMode;
 
   constructor(
     dataRoot = path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1'),
     private readonly fault?: (stage: 'manifest-write' | 'manifest-rename' | 'manifest-directory-fsync') => void,
+    options: ProjectRepositoryOptions = {},
   ) {
     if (!path.isAbsolute(dataRoot)) throw new Error('Project data root must be absolute');
     this.dataRoot = path.resolve(dataRoot);
+    this.accessModeValue = options.accessMode ?? 'read-write';
+  }
+
+  get accessMode(): ProjectRepositoryAccessMode {
+    return this.accessModeValue;
+  }
+
+  get isReadOnly(): boolean {
+    return this.accessModeValue === 'read-only';
   }
 
   get isInitialized(): boolean {
@@ -110,25 +136,30 @@ export class ProjectRepository {
     if (this.initialized) return;
     if (this.initializationPromise) return this.initializationPromise;
     this.initializing = true;
-    this.initializationPromise = this.initializeWorkspace().finally(() => {
+    this.initializationPromise = this.initializeWorkspace(this.isReadOnly).finally(() => {
       this.initializing = false;
     });
     return this.initializationPromise;
   }
 
-  private async initializeWorkspace(): Promise<void> {
+  private async initializeWorkspace(readOnly = false): Promise<void> {
     if (this.initialized) return;
     this.derivedArchetypeCache.clear();
-    mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
-    const rootStat = lstatSync(this.dataRoot);
-    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
-    if ((rootStat.mode & 0o077) !== 0) chmodSync(this.dataRoot, 0o700);
     const blobsDir = path.join(this.dataRoot, 'source-bytes');
-    mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
-    const blobStat = lstatSync(blobsDir);
-    if (!blobStat.isDirectory() || blobStat.isSymbolicLink()) throw new Error('Unsafe project source storage directory');
-    if ((blobStat.mode & 0o077) !== 0) chmodSync(blobsDir, 0o700);
     const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
+    if (readOnly) {
+      this.requireExistingPrivateDirectory(this.dataRoot, 'project persistence root');
+      this.requireExistingPrivateDirectory(blobsDir, 'project source storage directory');
+    } else {
+      mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
+      const rootStat = lstatSync(this.dataRoot);
+      if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
+      if ((rootStat.mode & 0o077) !== 0) chmodSync(this.dataRoot, 0o700);
+      mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
+      const blobStat = lstatSync(blobsDir);
+      if (!blobStat.isDirectory() || blobStat.isSymbolicLink()) throw new Error('Unsafe project source storage directory');
+      if ((blobStat.mode & 0o077) !== 0) chmodSync(blobsDir, 0o700);
+    }
     try {
       const manifestStat = lstatSync(manifestPath);
       if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1 || (manifestStat.mode & 0o077) !== 0) {
@@ -207,7 +238,19 @@ export class ProjectRepository {
       this.rememberCommittedWorkspace(parsed);
       return;
     } catch (error) {
+      if (readOnly) {
+        this.resetUninitializedState();
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !existsSync(manifestPath)) {
+          throw new WorkspaceNotInitializedError('WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.');
+        }
+        throw error;
+      }
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || existsSync(manifestPath)) throw error;
+    }
+
+    if (readOnly) {
+      this.resetUninitializedState();
+      throw new WorkspaceNotInitializedError('WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.');
     }
 
     const demoProjectId = 'project-demo-mizan';
@@ -311,6 +354,43 @@ export class ProjectRepository {
     this.persist();
   }
 
+  private requireExistingPrivateDirectory(directory: string, label: string): void {
+    let metadata;
+    try {
+      metadata = lstatSync(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new WorkspaceNotInitializedError(`WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (${label} is missing); start the application once before launching MCP.`);
+      }
+      throw error;
+    }
+    if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
+      throw new Error(`Unsafe ${label}`);
+    }
+    if ((metadata.mode & 0o077) !== 0) {
+      throw new Error(`Unsafe ${label} permissions (read-only initialization will not repair permissions)`);
+    }
+  }
+
+  private resetUninitializedState(): void {
+    this.projects.clear();
+    this.files.clear();
+    this.fileBuffers.clear();
+    this.idmlReports.clear();
+    this.articles.clear();
+    this.issuePlans.clear();
+    this.designProfiles.clear();
+    this.issueCompositions.clear();
+    this.derivedArchetypeCache.clear();
+    this.committedWorkspace = null;
+    this.committedFileBuffers.clear();
+    this.initialized = false;
+  }
+
+  private assertWritable(): void {
+    if (this.isReadOnly) throw new Error('REPOSITORY_READ_ONLY');
+  }
+
   listProjects(): ProjectRecord[] {
     return Array.from(this.projects.values());
   }
@@ -401,6 +481,7 @@ export class ProjectRepository {
     publicationTitle: string;
     issnOrCode?: string;
   }): ProjectRecord {
+    this.assertWritable();
     const trimmedName = typeof input.name === 'string' ? input.name.trim() : '';
     if (!trimmedName) {
       throw new Error('Proje adı (name) zorunludur.');
@@ -525,6 +606,7 @@ export class ProjectRepository {
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
   }> {
+    this.assertWritable();
     if (!this.initialized && !this.initializing) await this.ensureInitialized();
     if (!this.projects.has(projectId)) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
@@ -776,6 +858,7 @@ export class ProjectRepository {
   }
 
   saveIssueComposition(record: IssueCompositionRecord): void {
+    this.assertWritable();
     const parsed = IssueCompositionRecordSchema.parse(record);
     const project = this.projects.get(parsed.projectId);
     if (!project || project.isSampleData) throw new Error('COMPOSITION_PROJECT_NOT_WRITABLE');
@@ -834,6 +917,7 @@ export class ProjectRepository {
   }
 
   saveIssuePlan(plan: VersionedIssuePlan): void {
+    this.assertWritable();
     // Validate the persisted contract before mutating repository state. In particular,
     // section identity and membership must survive both the in-memory and manifest paths.
     const parsed = VersionedIssuePlanSchema.parse(plan);
@@ -864,6 +948,7 @@ export class ProjectRepository {
   }
 
   private persist(): void {
+    this.assertWritable();
     if (!this.initialized) return;
     if (this.persistenceUncertain) {
       this.restoreCommittedWorkspace();
