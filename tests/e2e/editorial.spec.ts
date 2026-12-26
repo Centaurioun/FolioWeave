@@ -823,7 +823,10 @@ test('isolates delayed upload and fixture continuations across A -> B and A -> B
     await route.fulfill({ response });
   });
 
-  await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({
+  const uploadSuccessChooserPromise = page.waitForEvent('filechooser');
+  await page.getByRole('button', { name: /Gerçek Dosya Yükle/ }).click();
+  const uploadSuccessChooser = await uploadSuccessChooserPromise;
+  await uploadSuccessChooser.setFiles({
     name: 'delayed-upload-a.idml',
     mimeType: 'application/octet-stream',
     buffer: await buildSyntheticIdmlBuffer('two-stories-with-orphan'),
@@ -869,7 +872,10 @@ test('isolates delayed upload and fixture continuations across A -> B and A -> B
     await route.fulfill({ response });
   });
 
-  await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({
+  const uploadFailChooserPromise = page.waitForEvent('filechooser');
+  await page.getByRole('button', { name: /Gerçek Dosya Yükle/ }).click();
+  const uploadFailChooser = await uploadFailChooserPromise;
+  await uploadFailChooser.setFiles({
     name: 'delayed-invalid-a.idml',
     mimeType: 'application/octet-stream',
     buffer: Buffer.from('not a valid zip archive'),
@@ -907,7 +913,10 @@ test('isolates delayed upload and fixture continuations across A -> B and A -> B
     await route.fulfill({ response });
   });
 
-  await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({
+  const abaUploadChooserPromise = page.waitForEvent('filechooser');
+  await page.getByRole('button', { name: /Gerçek Dosya Yükle/ }).click();
+  const abaUploadChooser = await abaUploadChooserPromise;
+  await abaUploadChooser.setFiles({
     name: 'delayed-aba-a.pdf',
     mimeType: 'application/pdf',
     buffer: buildSampleSourceProofPdfBuffer(),
