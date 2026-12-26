@@ -297,7 +297,9 @@ test('FW-06-006: isSafeLocalMutationRequest rejects spoofed multi-headers, non-l
       'sec-fetch-site': 'same-origin',
     },
   }), true);
-  assert.equal(isSafeLocalMutationRequest({ method: 'HEAD', origin: 'https://attacker.example' }), true);
+  assert.equal(isSafeLocalMutationRequest({ method: 'HEAD', host: '127.0.0.1:3000' }), true);
+  assert.equal(isSafeLocalMutationRequest({ method: 'HEAD', host: '127.0.0.1:3000', origin: 'https://attacker.example' }), false);
+  assert.equal(isSafeLocalMutationRequest({ method: 'HEAD', origin: 'https://attacker.example' }), false);
 
   // Negative: multi-header arrays and comma-separated header spoofing
   assert.equal(isSafeLocalMutationRequest({
