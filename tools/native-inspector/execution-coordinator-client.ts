@@ -1,8 +1,9 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { request } from 'node:http';
-import { basename, resolve } from 'node:path';
+import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDirectEntrypoint } from '../../src/server/direct-entrypoint.js';
 
 export type CoordinatorAction = 'execute' | 'status' | 'retire' | 'recover-reservation' | 'revoke-approval' | 'expire-approval' | 'recovery-binding' | 'pre-intent-recovery';
 export type CoordinatorInput = {
@@ -161,8 +162,5 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   }
 }
 
-if (
-  process.argv[1] &&
-  basename(resolve(process.argv[1])) === 'execution-coordinator-client.ts' &&
-  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
-) void main();
+if (basename(fileURLToPath(import.meta.url)) === 'execution-coordinator-client.ts' &&
+    isDirectEntrypoint(process.argv[1], import.meta.url)) void main();

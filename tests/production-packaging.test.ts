@@ -27,6 +27,7 @@ test('package.json compiles all six production/operator bundles with esbuild, ex
   assert.equal(pkg.scripts['native:recover'], 'node dist-server/run-coordinated-recovery.js');
   assert.equal(pkg.scripts['native:approval-key:init'], 'node dist-server/init-native-approval-key.js');
   assert.match(pkg.scripts.build, /vite build/);
+  assert.match(pkg.scripts.build, /\b(?:npm|bun) run build:server\b/, 'build must invoke build:server');
 
   const expectedBundles: ReadonlyArray<readonly [string, string]> = [
     ['server.ts', 'dist-server/server.js'],
@@ -42,7 +43,6 @@ test('package.json compiles all six production/operator bundles with esbuild, ex
     const escapedOutfile = outfile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const pattern = new RegExp(`esbuild ${escapedEntry} .*--packages=external .*--outfile=${escapedOutfile}`);
     assert.match(pkg.scripts['build:server'], pattern, `build:server must compile ${entry} to ${outfile}`);
-    assert.match(pkg.scripts.build, pattern, `build must compile ${entry} to ${outfile}`);
   }
 
   // Every package.json script must be explicitly classified as either a compiled
@@ -96,8 +96,13 @@ test('bundled operator modules preserve asset path resolution and prevent spurio
   const coordinatorClient = readRepoFile('tools/native-inspector/execution-coordinator-client.ts');
   assert.match(
     coordinatorClient,
-    /basename\(resolve\(process\.argv\[1\]\)\)\s*===\s*['"]execution-coordinator-client\.ts['"]/,
+    /basename\(fileURLToPath\(import\.meta\.url\)\)\s*===\s*['"]execution-coordinator-client\.ts['"]/,
     'execution-coordinator-client.ts must guard its CLI main() by filename so bundling into run-coordinated-recovery.js does not trigger it',
+  );
+  assert.match(
+    coordinatorClient,
+    /isDirectEntrypoint\(process\.argv\[1\],\s*import\.meta\.url\)/,
+    'execution-coordinator-client.ts must use isDirectEntrypoint for symlink-safe direct execution detection',
   );
 
   const appleEventRunner = readRepoFile('packages/native-bridge/src/appleevent-runner.ts');

@@ -15,7 +15,7 @@ function readPackageJson(): PackageManifest {
   return JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as PackageManifest;
 }
 
-test('package.json runs scripts.start on compiled dist-server bundle with tsx and Vite packages in devDependencies', () => {
+test('production entrypoints use built bundles while source tooling stays in devDependencies', () => {
   const pkg = readPackageJson();
 
   assert.equal(pkg.scripts?.start, 'NODE_ENV=production node dist-server/server.js');
@@ -26,8 +26,8 @@ test('package.json runs scripts.start on compiled dist-server bundle with tsx an
   assert.equal(pkg.scripts?.['native:approval-key:init'], 'node dist-server/init-native-approval-key.js');
   assert.equal(pkg.scripts?.dev, 'tsx server.ts');
 
-  assert.equal(pkg.dependencies?.tsx, undefined, 'tsx must not be required in production dependencies when using compiled bundles');
-  assert.ok(pkg.devDependencies?.tsx, 'tsx must remain in devDependencies for development scripts');
+  assert.equal(pkg.dependencies?.tsx, undefined, 'production entrypoints must not require the source loader');
+  assert.ok(pkg.devDependencies?.tsx, 'tsx remains available for source-only developer commands');
 
   for (const buildPkg of ['vite', '@vitejs/plugin-react', '@tailwindcss/vite']) {
     assert.equal(

@@ -6,8 +6,7 @@
  */
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { constants, realpathSync } from 'node:fs';
+import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { z } from 'zod';
 import { releaseStoppedPreIntentHostLock } from '../../packages/native-bridge/src/durable-host-lock.js';
@@ -19,6 +18,7 @@ import { createCoordinatedRecoveryReceipts } from '../../src/server/coordinated-
 import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, preIntentBindingDigest, type RecoveryBinding } from '../../src/server/execution-authority-reconciliation.js';
 import { postCoordinatorRequest, readCoordinatorCookie, validateCoordinatorOrigin } from './execution-coordinator-client.js';
 import { reconcileCoordinatedExecution } from './reconcile-coordinated-execution.js';
+import { isDirectEntrypoint } from '../../src/server/direct-entrypoint.js';
 
 const bindingSchema = z.strictObject({
   generation: z.string().min(1), runId: z.string().min(1), actorId: z.string().min(1),
@@ -114,17 +114,7 @@ export async function runCoordinatedRecovery(args: string[]): Promise<unknown> {
   } finally { authority.close(); }
 }
 
-function isDirectExecution(): boolean {
-  const entry = process.argv[1];
-  if (!entry) return false;
-  try {
-    return realpathSync(path.resolve(entry)) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return pathToFileURL(path.resolve(entry)).href === import.meta.url;
-  }
-}
-
-if (isDirectExecution()) {
+if (isDirectEntrypoint(process.argv[1], import.meta.url)) {
   try {
     const result = await runCoordinatedRecovery(process.argv.slice(2));
     process.stdout.write(JSON.stringify(result) + '\n');

@@ -432,10 +432,10 @@ export function checkScriptTargets(repositoryRoot: string, manifest: PackageMani
   }
 
   const buildOutputs = new Set<string>();
-  for (const buildScript of [scripts['build'], scripts['build:server']]) {
+  for (const buildScript of [scripts.build, scripts['build:server']]) {
     if (typeof buildScript !== 'string') continue;
     for (const match of buildScript.matchAll(/--outfile=([^\s]+)/g)) {
-      buildOutputs.add(match[1].replace(/^['"]|['"]$/g, ''));
+      buildOutputs.add(match[1].replace(/^[\"']|[\"']$/g, ''));
     }
   }
 
@@ -450,9 +450,7 @@ export function checkScriptTargets(repositoryRoot: string, manifest: PackageMani
     }
 
     for (const target of extractScriptFileTargets(value)) {
-      if (buildOutputs.has(target)) {
-        continue;
-      }
+      if (buildOutputs.has(target)) continue;
       const targetPath = join(repositoryRoot, target);
       if (!existsSync(targetPath)) {
         issues.push({

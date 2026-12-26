@@ -87,3 +87,9 @@ The harness populated repository maps with clones to isolate response-shape stre
 8. Measure request bursts with controlled response backpressure and compression scheduling; state enforced queue/byte ceilings separately from empirical results.
 
 FW-SRA-01 remains open until these contract questions and the missing peak-memory/aggregate-access evidence are addressed. The baseline is a starting measurement, not qualification of the successor architecture.
+
+## R31 disposition — SRA-02 integrated (2026-12-26T07:10Z)
+
+SRA-02 is integrated as PR #196 at `1b1486eb7c0910a9e239b9eef73d35384f574a70`, exact candidate head `2f7b40b94fff962df3be5b6b5f6e6b1c1cf153a1`. It qualifies client project-lifecycle isolation through project-owned displayed snapshots, session-owned asynchronous commits, client GET cancellation with session guards, and release of obsolete project references. Its expected/actual integration tree is `54b95f69dd053596f093b8d827f4d30e714fa21f`; candidate CI and independent review passed. Post-merge CI `51913554668` remained pending at the R31 observation.
+
+The AI proposal map is cleared between project sessions, reducing cross-project retention. Its per-project accumulation remains unbounded and is accepted as a tracked residual for this bounded contribution; no automatic eviction was added because pending proposals may represent unsaved user decisions. No quantitative browser memory, heap or RSS ceiling is established. SRA-02 does not qualify bounded snapshot materialization, summary/detail APIs, oversized record continuation, revision-bound cursors or aggregate response concurrency. Those remain SRA-03/04 design and qualification work.

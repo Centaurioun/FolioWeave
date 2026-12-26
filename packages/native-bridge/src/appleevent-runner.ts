@@ -20,10 +20,9 @@ import { buildScrubbedChildEnv } from './child-env.ts';
 import { resolveNativeTarget, type TrustedTargetEvidence } from './target-resolver.ts';
 
 const PACKAGE_DIR = path.dirname(fileURLToPath(import.meta.url));
-export const DEFAULT_WORKSPACE_ROOT =
-  path.basename(PACKAGE_DIR) === 'dist-server'
-    ? path.resolve(PACKAGE_DIR, '..')
-    : path.resolve(PACKAGE_DIR, '../../..');
+export const DEFAULT_WORKSPACE_ROOT = path.basename(PACKAGE_DIR) === 'dist-server'
+  ? path.resolve(PACKAGE_DIR, '..')
+  : path.resolve(PACKAGE_DIR, '../../..');
 export const DEFAULT_HOST_RUNTIME_JSX_PATH = path.join(
   DEFAULT_WORKSPACE_ROOT,
   'tools',

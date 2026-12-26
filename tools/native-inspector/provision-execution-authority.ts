@@ -11,8 +11,8 @@
  */
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, unlinkSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import { openExecutionAuthority } from '../../src/server/execution-authority-store.js';
+import { isDirectEntrypoint } from '../../src/server/direct-entrypoint.js';
 
 const confirmation = '--confirm-initialize-execution-authority';
 const lockName = '.execution-authority-provisioning.lock';
@@ -51,17 +51,7 @@ export function provisionExecutionAuthority(args: string[]): void {
   }
 }
 
-function isDirectExecution(): boolean {
-  const entry = process.argv[1];
-  if (!entry) return false;
-  try {
-    return realpathSync(resolve(entry)) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return pathToFileURL(resolve(entry)).href === import.meta.url;
-  }
-}
-
-if (isDirectExecution()) {
+if (isDirectEntrypoint(process.argv[1], import.meta.url)) {
   try {
     provisionExecutionAuthority(process.argv.slice(2));
     process.stdout.write('Execution authority initialized. No consumers were activated.\n');
