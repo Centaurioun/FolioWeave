@@ -26,13 +26,19 @@ async function makeContext(t: test.TestContext) {
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   t.after(async () => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())));
-  return { baseUrl: `http://127.0.0.1:${address.port}`, project, repository, repositoryRoot: path.join(root, 'projects'), idml, article: docx.article };
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const localToken = String(app.locals.localApiToken);
+  tokensByBaseUrl.set(baseUrl, localToken);
+  t.after(() => tokensByBaseUrl.delete(baseUrl));
+  return { baseUrl, project, repository, repositoryRoot: path.join(root, 'projects'), idml, article: docx.article };
 }
+
+const tokensByBaseUrl = new Map<string, string>();
 
 async function request(baseUrl: string, method: 'POST' | 'PATCH' | 'GET', route: string, body?: unknown) {
   const response = await fetch(`${baseUrl}${route}`, {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': tokensByBaseUrl.get(baseUrl) ?? '' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   return { response, json: await response.json() as Record<string, any> };

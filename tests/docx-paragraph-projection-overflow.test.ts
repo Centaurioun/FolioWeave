@@ -598,6 +598,84 @@ test('composeOverflowSafeV1 refuses mismatched persisted article.segments text, 
   }
 });
 
+test('composeOverflowSafeV1 preserves distinct source identities for repeated identical paragraph text', async () => {
+  const sourceIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const repeatedText = 'Bu iki paragraf aynı metne sahiptir.';
+  const docxBytes = await buildWordDocxFromBodyXml([
+    p('Tekrarlı Paragraf Kimlik Testi', 'Heading1'),
+    p(repeatedText, 'Normal'),
+    p(repeatedText, 'Normal'),
+  ].join('\n'));
+
+  const article = await parseDocxBuffer(docxBytes, {
+    articleId: 'art-repeated-paragraph-identity',
+    sourceFileId: 'file-repeated-paragraph-identity',
+    fileName: 'repeated-paragraph-identity.docx',
+  });
+  assert.deepEqual(
+    article.segments.map((segment) => [segment.sourceBlockId, segment.text]),
+    [
+      ['block-1', 'Tekrarlı Paragraf Kimlik Testi'],
+      ['block-2', repeatedText],
+      ['block-3', repeatedText],
+    ]
+  );
+
+  const baseRequest = await buildOverflowRequestForArticle(article, sourceIdmlBytes);
+  const validResult = await composeOverflowSafeV1({
+    request: baseRequest,
+    sourceIdmlBytes,
+    article,
+    sourceDocxBytes: docxBytes,
+  });
+  assert.equal(validResult.structuralValidationReport.status, 'passed');
+  assert.equal(validResult.paragraphCount, 3);
+
+  // Change both persisted identities and the request consistently. Text, role and
+  // order remain identical, so only source-derived projection parity can reject it.
+  const swappedArticle: StructuredArticle = {
+    ...article,
+    segments: article.segments.map((segment, index) =>
+      index === 1
+        ? { ...segment, sourceBlockId: 'block-3' }
+        : index === 2
+          ? { ...segment, sourceBlockId: 'block-2' }
+          : segment
+    ),
+  };
+  const { proposalDigest: _originalDigest, ...unsignedRequest } = baseRequest;
+  const swappedUnsignedRequest: Omit<IssueCompositionRequest, 'proposalDigest'> = {
+    ...unsignedRequest,
+    articles: unsignedRequest.articles.map((item) => ({
+      ...item,
+      blocks: item.blocks.map((block, index) =>
+        index === 1
+          ? { ...block, sourceBlockId: 'block-3' }
+          : index === 2
+            ? { ...block, sourceBlockId: 'block-2' }
+            : block
+      ),
+    })),
+  };
+  const swappedRequest: IssueCompositionRequest = {
+    ...swappedUnsignedRequest,
+    proposalDigest: await digestIssueCompositionProposal(swappedUnsignedRequest),
+  };
+
+  await assert.rejects(
+    () =>
+      composeOverflowSafeV1({
+        request: swappedRequest,
+        sourceIdmlBytes,
+        article: swappedArticle,
+        sourceDocxBytes: docxBytes,
+      }),
+    (error: unknown) =>
+      error instanceof CompositionRefusalError &&
+      error.refusalCode === 'OVERFLOW_SOURCE_BLOCK_BINDING_MISMATCH'
+  );
+});
+
 test('composeOverflowSafeV1 fails closed with OVERFLOW_UNSUPPORTED_DOCX_CONTENT:endnote on linked and unlinked endnotes while preserving ingest loss accounting', async () => {
   const sourceIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
 

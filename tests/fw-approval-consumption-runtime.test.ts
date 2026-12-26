@@ -38,13 +38,17 @@ import { ProjectRepository } from '../src/server/repository.ts';
 
 const PAIRING_SECRET = 'locally-configured-pairing-secret-0123456789abcdef';
 
+const tokensByBaseUrl = new Map<string, string>();
+
 async function startTestServer(options: Parameters<typeof createAppServer>[0]) {
   const app = await createAppServer(options);
   const server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return { server, baseUrl: `http://127.0.0.1:${address.port}` };
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  tokensByBaseUrl.set(baseUrl, String(app.locals.localApiToken));
+  return { server, baseUrl };
 }
 
 async function stopTestServer(server: Server) {
@@ -57,6 +61,7 @@ async function postRawJson(baseUrl: string, route: string, rawJson: string, cook
     headers: {
       'Content-Type': 'application/json',
       Origin: baseUrl,
+      'X-FolioWeave-Local-Token': tokensByBaseUrl.get(baseUrl) ?? '',
       ...(cookie ? { Cookie: cookie } : {}),
     },
     body: rawJson,

@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import path from 'node:path';
+import { unlinkSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
 import {
@@ -21,7 +23,6 @@ import { NativeDerivativeMaterializer } from './src/server/native-derivative-mat
 import { NativeHostChannelService } from './src/server/native-channel-service.ts';
 import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
 import { captureRawBodyText } from './src/server/strict-json-preflight.ts';
-import { isSafeLocalLoopbackRequest, parseCanonicalLoopbackOrigin } from './src/server/request-origin.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants } from './src/server/ai-consent.ts';
@@ -33,6 +34,8 @@ import {
   type AppServerOptions,
   type ServerRuntimeContext,
 } from './src/server/services/server-context.ts';
+import { createLoopbackSecurityGuards, LOCAL_SERVER_HOST } from './src/server/services/loopback-security.ts';
+import { attachSpaFrontend } from './src/server/services/spa-frontend.ts';
 import { NativeReadinessService } from './src/server/services/native-readiness-service.ts';
 import { OperationAdmissionService } from './src/server/services/operation-admission-service.ts';
 import { ExecutionAuthorityFacade } from './src/server/services/execution-authority-facade.ts';
@@ -47,7 +50,7 @@ import { registerRenderJobRoutes } from './src/server/routes/render-job-routes.t
 import { registerAiRoutes } from './src/server/routes/ai-routes.ts';
 
 export type { AppServerOptions };
-export { resolveApprovalStorePath, initializeNativeApprovalKey };
+export { resolveApprovalStorePath, initializeNativeApprovalKey, attachSpaFrontend };
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -59,8 +62,6 @@ const upload = multer({
 
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
 const indesignAdapter = new AdobeInDesignUxpRendererAdapter();
-
-const LOCAL_SERVER_HOST = '127.0.0.1' as const;
 
 export function listenLocalOnly(app: express.Express, port: number, callback?: () => void) {
   return app.listen(port, LOCAL_SERVER_HOST, callback);
@@ -186,40 +187,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
     now: options.now ? () => new Date(options.now!()) : undefined,
   });
 
-  const parsedConfiguredLoopbackOrigin = options.nativeDiscoveryEndpointOrigin !== undefined
-    ? parseCanonicalLoopbackOrigin(options.nativeDiscoveryEndpointOrigin)
-    : null;
-  if (options.nativeDiscoveryEndpointOrigin !== undefined && !parsedConfiguredLoopbackOrigin) {
-    throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
-  }
-  const configuredLoopbackOrigin = parsedConfiguredLoopbackOrigin?.origin;
-  const discoveryEndpointOrigin = configuredLoopbackOrigin ?? 'http://127.0.0.1:3000';
-  const isStandardLoopbackApiRequest = (req: express.Request): boolean =>
-    isSafeLocalLoopbackRequest(req, {
-      policy: 'standard-api',
-      requireHost: true,
-      ...(configuredLoopbackOrigin ? { expectedOrigin: configuredLoopbackOrigin } : {}),
-    });
-  const isSameOriginLoopbackBrowserRequest = (req: express.Request): boolean =>
-    isSafeLocalLoopbackRequest(req, {
-      policy: 'same-origin-browser',
-      ...(configuredLoopbackOrigin ? { expectedOrigin: configuredLoopbackOrigin } : {}),
-    });
-  const isSupportedDownloadRequest = (req: express.Request): boolean =>
-    isSafeLocalLoopbackRequest(req, {
-      policy: 'source-download',
-      ...(configuredLoopbackOrigin ? { expectedOrigin: configuredLoopbackOrigin } : {}),
-    });
-  const isDiscoveryRequest = (req: express.Request): boolean =>
-    isSafeLocalLoopbackRequest(req, {
-      policy: 'discovery-mutation',
-      expectedOrigin: discoveryEndpointOrigin,
-    });
-  const isDiscoveryStatusReadRequest = (req: express.Request): boolean =>
-    isSafeLocalLoopbackRequest(req, {
-      policy: 'discovery-status-read',
-      expectedOrigin: discoveryEndpointOrigin,
-    });
+  const security = createLoopbackSecurityGuards({
+    port: options.port,
+    localApiToken: options.localApiToken,
+    nativeDiscoveryEndpointOrigin: options.nativeDiscoveryEndpointOrigin,
+  });
 
   const ctx: ServerRuntimeContext = {
     options,
@@ -241,12 +213,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
     dryRunAdapter,
     indesignAdapter,
     upload,
-    discoveryEndpointOrigin,
-    isStandardLoopbackApiRequest,
-    isSameOriginLoopbackBrowserRequest,
-    isSupportedDownloadRequest,
-    isDiscoveryRequest,
-    isDiscoveryStatusReadRequest,
+    discoveryEndpointOrigin: security.discoveryEndpointOrigin,
+    isStandardLoopbackApiRequest: security.isStandardLoopbackApiRequest,
+    isSameOriginLoopbackBrowserRequest: security.isSameOriginLoopbackBrowserRequest,
+    isSupportedDownloadRequest: security.isSupportedDownloadRequest,
+    isDiscoveryRequest: security.isDiscoveryRequest,
+    isDiscoveryStatusReadRequest: security.isDiscoveryStatusReadRequest,
   };
 
   const nativeReadiness = new NativeReadinessService(ctx);
@@ -255,13 +227,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const renderJobs = new RenderJobService(ctx);
 
   const app = express();
-  app.use((req, res, next) => {
-    if (req.path === '/api' || req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
-    if ((req.path === '/api' || req.path.startsWith('/api/')) && !isStandardLoopbackApiRequest(req)) {
-      return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
-    }
-    next();
-  });
+  app.locals.localApiToken = security.localApiToken;
+  app.locals.resolveExpectedOrigin = security.resolveExpectedOrigin;
+  app.use(security.apiSecurityMiddleware);
 
   registerPreJsonNativeRoutes(app, ctx);
 
@@ -297,47 +265,61 @@ async function startServer() {
     process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   }
   const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
+  const tokenFilePath = path.join(dataRoot, 'local-api-token');
+  const cleanupTokenFile = () => {
+    try { unlinkSync(tokenFilePath); } catch { /* ignore if already removed */ }
+  };
   try {
-    const parsedPort = Number(process.env.PORT);
-    const port = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65_535 ? parsedPort : 3000;
+    const port = process.env.PORT ? Number(process.env.PORT) : 3000;
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+      throw new Error(`Invalid PORT value: ${process.env.PORT}`);
+    }
     const app = await createAppServer({
       dataRoot,
-      nativeDiscoveryEndpointOrigin: `http://${LOCAL_SERVER_HOST}:${port}`,
+      port,
       ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
     });
+    const localApiToken = app.locals.localApiToken as string;
+    await writeFile(tokenFilePath, `${localApiToken}\n`, { mode: 0o600 });
 
+    let spa: { close: () => Promise<void> };
     if (process.env.NODE_ENV !== 'production') {
       const { createServer: createViteServer } = await import('vite');
-      const vite = await createViteServer({
-        server: { middlewareMode: true },
-        appType: 'spa',
+      spa = await attachSpaFrontend(app, {
+        mode: 'vite',
+        createViteServer,
       });
-      app.use(vite.middlewares);
     } else {
-      const distPath = path.resolve(process.cwd(), 'dist');
-      app.use(express.static(distPath));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distPath, 'index.html'));
+      spa = await attachSpaFrontend(app, {
+        mode: 'static',
+        distPath: path.resolve(process.cwd(), 'dist'),
       });
     }
 
     const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
+    const cleanup = () => {
+      cleanupTokenFile();
+      lease.releaseSync();
+    };
     const shutdown = (signal: NodeJS.Signals) => {
       listener.close(() => {
-        lease.releaseSync();
-        process.removeListener(signal, handleSignal);
-        process.kill(process.pid, signal);
+        void spa.close().finally(() => {
+          cleanup();
+          process.removeListener(signal, handleSignal);
+          process.kill(process.pid, signal);
+        });
       });
     };
     const handleSignal = () => shutdown('SIGTERM');
     const handleInterrupt = () => shutdown('SIGINT');
     process.once('SIGTERM', handleSignal);
     process.once('SIGINT', handleInterrupt);
-    listener.once('close', lease.releaseSync);
-    process.once('exit', lease.releaseSync);
+    listener.once('close', cleanup);
+    process.once('exit', cleanup);
   } catch (error) {
+    cleanupTokenFile();
     lease.releaseSync();
     throw error;
   }

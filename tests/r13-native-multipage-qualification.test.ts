@@ -423,6 +423,7 @@ async function setupR13QualificationHarness(
       headers: {
         'Content-Type': 'application/json',
         Origin: baseUrl,
+        'X-FolioWeave-Local-Token': String(app.locals.localApiToken),
         ...(cookie ? { Cookie: cookie } : {}),
       },
       body: JSON.stringify(body),
