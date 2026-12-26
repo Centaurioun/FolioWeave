@@ -106,8 +106,9 @@ export interface ExtractedStoryThreading {
   continuationType: 'single-page' | 'intra-spread' | 'cross-spread';
   hasCycle: boolean;
   isReciprocal: boolean;
-  estimatedWordCapacity: number;
-  estimatedCharacterCapacity: number;
+  estimatedWordCapacity: number | null;
+  estimatedCharacterCapacity: number | null;
+  spreadWordCapacity?: number | null;
 }
 
 export interface ExtractedSpreadFeatures {

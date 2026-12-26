@@ -5,7 +5,7 @@ import { extractWhitespaceMetrics } from './whitespace.ts';
 import { extractTypographyHierarchy } from './typography.ts';
 import { extractImageOccupancy } from './occupancy.ts';
 import { extractTitlePlacementZones } from './zones.ts';
-import { extractStoryThreading } from './threading.ts';
+import { estimateFrameCapacity, extractStoryThreading } from './threading.ts';
 import {
   ExtractedPublicationFeatures,
   ExtractedSpreadFeatures,
@@ -27,11 +27,13 @@ export function extractPublicationLayoutFeatures(
 
   // Filter spreads: only document-spreads for layout archetypes
   const docSpreads = report.spreads.filter((s) => s.spreadType === 'document-spread');
+  const publicationThreads = extractStoryThreading(report.stories, report.textFrames);
 
   for (let spreadIdx = 0; spreadIdx < docSpreads.length; spreadIdx++) {
     const spread = docSpreads[spreadIdx];
     const textFrames = report.textFrames.filter((f) => f.spreadId === spread.spreadId);
     const imageFrames = report.imageFrames.filter((f) => f.spreadId === spread.spreadId);
+    const spreadFrameIds = new Set(textFrames.map((f) => f.frameId));
 
     const pages = extractPageGeometries(spread, textFrames, imageFrames);
     const grid = extractGridStructure(textFrames, report.styles, pages);
@@ -39,7 +41,23 @@ export function extractPublicationLayoutFeatures(
     const typography = extractTypographyHierarchy(report.stories, report.styles, textFrames);
     const occupancy = extractImageOccupancy(imageFrames, pages);
     const titleZone = extractTitlePlacementZones(textFrames, pages);
-    const threads = extractStoryThreading(report.stories, textFrames);
+    const threads = publicationThreads
+      .filter((thread) => thread.frameIdsOrdered.some((frameId) => spreadFrameIds.has(frameId)))
+      .map((thread) => {
+        if (thread.continuationType !== 'cross-spread') {
+          return {
+            ...thread,
+            spreadWordCapacity: thread.estimatedWordCapacity,
+          };
+        }
+        const threadFrameIds = new Set(thread.frameIdsOrdered);
+        const spreadThreadFrames = textFrames.filter((f) => threadFrameIds.has(f.frameId));
+        const spreadCapacity = estimateFrameCapacity(spreadThreadFrames);
+        return {
+          ...thread,
+          spreadWordCapacity: spreadCapacity.wordCapacity,
+        };
+      });
 
     spreadFeaturesPush: spreadsFeatures.push({
       spreadId: spread.spreadId,

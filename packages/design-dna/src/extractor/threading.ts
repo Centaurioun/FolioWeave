@@ -1,6 +1,42 @@
 import { IdmlStoryRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
 import { ExtractedStoryThreading } from './types.ts';
 
+export function estimateFrameCapacity(
+  frames: IdmlTextFrameRecord[]
+): { wordCapacity: number | null; characterCapacity: number | null } {
+  let measuredAreaPt2 = 0;
+  for (const f of frames) {
+    if (f.bounds) {
+      const w = f.bounds.right - f.bounds.left;
+      const h = f.bounds.bottom - f.bounds.top;
+      if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+        measuredAreaPt2 += w * h;
+      }
+    }
+  }
+
+  if (measuredAreaPt2 <= 0) {
+    return {
+      wordCapacity: null,
+      characterCapacity: null,
+    };
+  }
+
+  // Heuristic capacity: ~0.0042 words per pt^2 for 10pt text on 14pt leading
+  const wordCapacity = Math.round(measuredAreaPt2 * 0.0042);
+  if (wordCapacity <= 0) {
+    return {
+      wordCapacity: null,
+      characterCapacity: null,
+    };
+  }
+
+  return {
+    wordCapacity,
+    characterCapacity: wordCapacity * 6,
+  };
+}
+
 export function extractStoryThreading(
   stories: IdmlStoryRecord[],
   textFrames: IdmlTextFrameRecord[]
@@ -82,18 +118,10 @@ export function extractStoryThreading(
     }
 
     // Compute estimated word and character capacity from frame geometry
-    let totalAreaPt2 = 0;
-    for (const f of orderedFrames) {
-      if (f.bounds) {
-        const w = Math.max(0, f.bounds.right - f.bounds.left);
-        const h = Math.max(0, f.bounds.bottom - f.bounds.top);
-        totalAreaPt2 += w * h;
-      }
-    }
-
-    // Heuristic capacity: ~0.0042 words per pt^2 for 10pt text on 14pt leading
-    const estimatedWordCapacity = Math.max(50, Math.round(totalAreaPt2 * 0.0042));
-    const estimatedCharacterCapacity = estimatedWordCapacity * 6;
+    const {
+      wordCapacity: estimatedWordCapacity,
+      characterCapacity: estimatedCharacterCapacity,
+    } = estimateFrameCapacity(orderedFrames);
 
     results.push({
       storyId: story.storyId,
