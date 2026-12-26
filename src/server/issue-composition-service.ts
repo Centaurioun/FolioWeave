@@ -6,6 +6,7 @@ import {
   SCHEMA_VERSION,
   canonicalizeIssueCompositionProposal,
   isIssueCompositionRecordComplete,
+  resolveIssueCompositionStyleMapping,
 } from '../../packages/contracts/src/index.ts';
 import type {
   CompositionProducerBinding,
@@ -433,15 +434,20 @@ export class IssueCompositionService {
             segment.revisions.length > 0 || segment.tableMetadata || segment.role === 'table' || segment.role === 'unsupported') {
           throw new Error(`COMPOSITION_DOCX_FORMAT_OR_REVISION_UNSUPPORTED:${requested.articleId}:${segment.sourceBlockId}`);
         }
+        const mapping = resolveIssueCompositionStyleMapping(requested.roleStyleMappings, segment);
+        if (!mapping?.paragraphStyleId) {
+          throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${requested.articleId}:${segment.role}`);
+        }
         const emphasis = JSON.stringify({ bold: formatting.hasBold || Boolean(paragraphFormatting?.hasParagraphDefaultBold),
           italic: formatting.hasItalic || Boolean(paragraphFormatting?.hasParagraphDefaultItalic), underline: formatting.hasUnderline });
-        const prior = roleFormatting.get(segment.role);
+        const formattingKey = mapping.sourceStyleName
+          ? `${mapping.role}\u0000${mapping.sourceStyleName}`
+          : mapping.role;
+        const prior = roleFormatting.get(formattingKey);
         if (prior !== undefined && prior !== emphasis) {
           throw new Error(`COMPOSITION_ROLE_FORMATTING_AMBIGUOUS:${requested.articleId}:${segment.role}`);
         }
-        roleFormatting.set(segment.role, emphasis);
-        const mapping = requested.roleStyleMappings.find((item) => item.role === segment.role);
-        if (!mapping?.paragraphStyleId) throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${requested.articleId}:${segment.role}`);
+        roleFormatting.set(formattingKey, emphasis);
         const needsCharacterStyle = formatting.hasBold || formatting.hasItalic || formatting.hasUnderline ||
           Boolean(paragraphFormatting?.hasParagraphDefaultBold || paragraphFormatting?.hasParagraphDefaultItalic);
         if (needsCharacterStyle && !mapping.characterStyleId) {
