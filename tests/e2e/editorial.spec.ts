@@ -54,6 +54,18 @@ async function createSectionConstraintProject(page: Page, name: string) {
   await openSection(page, /Sayı Planlayıcı/);
 }
 
+async function getLocalApiHeaders(page: Page): Promise<Record<string, string>> {
+  let token = await page.evaluate(
+    () => document.querySelector<HTMLMetaElement>('meta[name="folioweave-local-token"]')?.content ?? ''
+  );
+  if (!token) {
+    const html = await (await page.request.get('/')).text();
+    token = html.match(/<meta\s+name="folioweave-local-token"\s+content="([^"]+)"/i)?.[1] ?? '';
+  }
+  expect(token.length).toBeGreaterThan(0);
+  return { 'X-FolioWeave-Local-Token': token };
+}
+
 async function openSection(page: Page, name: RegExp) {
   await page.getByRole('navigation', { name: sections }).getByRole('button', { name }).click();
 }
@@ -89,11 +101,12 @@ test('edits persisted section constraints accessibly and blocks navigation while
   const sectionName = page.getByLabel('Bölüm adı');
   await sectionName.fill('Dosya');
 
-  const projectsResponse = await page.request.get('/api/projects');
+  const apiHeaders = await getLocalApiHeaders(page);
+  const projectsResponse = await page.request.get('/api/projects', { headers: apiHeaders });
   const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
   const project = projects.find((candidate) => candidate.name === projectName);
   expect(project).toBeTruthy();
-  const initialSnapshot = await (await page.request.get(`/api/projects/${project!.projectId}`)).json();
+  const initialSnapshot = await (await page.request.get(`/api/projects/${project!.projectId}`, { headers: apiHeaders })).json();
   const currentPlan = initialSnapshot.issuePlans[0];
   expect(currentPlan).toBeTruthy();
 
@@ -110,7 +123,7 @@ test('edits persisted section constraints accessibly and blocks navigation while
   expect((await saveRenameResponse).status()).toBe(200);
   await expect(page.getByRole('status').filter({ hasText: /v\d+ olarak kaydedildi/ })).toBeVisible();
 
-  const savedPlanResponse = await page.request.get(`/api/issue-plans/${currentPlan.planId}`);
+  const savedPlanResponse = await page.request.get(`/api/issue-plans/${currentPlan.planId}`, { headers: apiHeaders });
   const savedPlan = (await savedPlanResponse.json()).plan;
   expect(savedPlan.sectionConstraints[0].sectionId).toBe(sectionId);
   expect(savedPlan.articles[0].sectionId).toBe(sectionId);
@@ -152,18 +165,19 @@ test('clears saved optional numeric section constraints without losing other sec
   for (const [label] of optionalFields) await expect(page.getByLabel(label)).toBeDisabled();
   await page.getByRole('checkbox', { name: /bölümünü kilitle/i }).uncheck();
 
-  const projectsResponse = await page.request.get('/api/projects');
+  const apiHeaders = await getLocalApiHeaders(page);
+  const projectsResponse = await page.request.get('/api/projects', { headers: apiHeaders });
   const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
   const project = projects.find((candidate) => candidate.name === projectName);
   expect(project).toBeTruthy();
-  const snapshot = await (await page.request.get(`/api/projects/${project!.projectId}`)).json();
+  const snapshot = await (await page.request.get(`/api/projects/${project!.projectId}`, { headers: apiHeaders })).json();
   const plan = snapshot.issuePlans[0];
   const sourceIdentity = snapshot.files.map((file: { fileId: string; sha256: string }) => [file.fileId, file.sha256]);
   const initialSave = page.waitForResponse((response) => response.url().endsWith(`/api/issue-plans/${plan.planId}`) && response.request().method() === 'PATCH');
   await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
   expect((await initialSave).status()).toBe(200);
 
-  const persisted = (await (await page.request.get(`/api/issue-plans/${plan.planId}`)).json()).plan;
+  const persisted = (await (await page.request.get(`/api/issue-plans/${plan.planId}`, { headers: apiHeaders })).json()).plan;
   const persistedVersion = persisted.version;
   expect(persisted.sectionConstraints[0]).toMatchObject({ sectionId, locked: false, lockedStartPage: 17, fixedPageCount: 4, minPageBudget: 2, maxPageBudget: 6 });
 
@@ -188,9 +202,9 @@ test('clears saved optional numeric section constraints without losing other sec
   const clearSave = page.waitForResponse((response) => response.url().endsWith(`/api/issue-plans/${plan.planId}`) && response.request().method() === 'PATCH');
   await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
   expect((await clearSave).status()).toBe(200);
-  const removedResponse = await page.request.get(`/api/issue-plans/${plan.planId}`);
+  const removedResponse = await page.request.get(`/api/issue-plans/${plan.planId}`, { headers: apiHeaders });
   const removedPlan = (await removedResponse.json()).plan;
-  const exportResponse = await page.request.get(`/api/issue-plans/${plan.planId}/export`);
+  const exportResponse = await page.request.get(`/api/issue-plans/${plan.planId}/export`, { headers: apiHeaders });
   const exportedPlan = (await exportResponse.json()).issuePlan;
   expect(removedPlan.version).toBe(persistedVersion + 1);
   expect(removedPlan.sectionConstraints[0]).toEqual({ sectionId, sectionLabel: 'Yeni bölüm', orderIndex: 0, locked: false, startPageParity: 'any' });
@@ -198,9 +212,10 @@ test('clears saved optional numeric section constraints without losing other sec
   expect(removedPlan.articles[0].sectionId).toBe(sectionId);
   expect(removedPlan.articles[0].targetIssueFileId).toBe(persisted.articles[0].targetIssueFileId);
   expect(removedPlan.articles[0].targetStoryId).toBe(persisted.articles[0].targetStoryId);
-  const afterSnapshot = await (await page.request.get(`/api/projects/${project!.projectId}`)).json();
+  const afterSnapshot = await (await page.request.get(`/api/projects/${project!.projectId}`, { headers: apiHeaders })).json();
   expect(afterSnapshot.files.map((file: { fileId: string; sha256: string }) => [file.fileId, file.sha256])).toEqual(sourceIdentity);
   const stalePatch = await page.request.patch(`/api/issue-plans/${plan.planId}`, {
+    headers: apiHeaders,
     data: { expectedVersion: persistedVersion, issueTitle: 'Stale edit' },
   });
   expect(stalePatch.status()).toBe(409);
@@ -217,7 +232,13 @@ test('same-origin browser status GET allows omitted Origin only behind pairing a
   expect((await pairPromise).status()).toBe(200);
   await page.goto('/');
   const requestPromise = page.waitForRequest((request) => request.url().includes('/api/native-discovery/sessions/browser-header-probe'));
-  const statusPromise = page.evaluate(async () => (await fetch('/api/native-discovery/sessions/browser-header-probe', { cache: 'no-store' })).status);
+  const statusPromise = page.evaluate(async () => {
+    const token = document.querySelector<HTMLMetaElement>('meta[name="folioweave-local-token"]')?.content ?? '';
+    return (await fetch('/api/native-discovery/sessions/browser-header-probe', {
+      cache: 'no-store',
+      headers: { 'X-FolioWeave-Local-Token': token },
+    })).status;
+  });
   const [request, status] = await Promise.all([requestPromise, statusPromise]);
   const headers = await request.allHeaders();
   expect(status).toBe(404);
@@ -293,7 +314,7 @@ test('selects frames and Stories, toggles real geometry layers, and rejects orph
 
 test('keeps ambiguous and legacy geometry visibly unresolved', async ({ page }) => {
   await page.goto('/');
-  const projectsResponse = await page.request.get('/api/projects');
+  const projectsResponse = await page.request.get('/api/projects', { headers: await getLocalApiHeaders(page) });
   const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
   const legacy = projects.find((project) => project.name === '[G2 SYNTHETIC TEST] Legacy and ambiguous geometry');
   expect(legacy).toBeTruthy();
@@ -403,7 +424,7 @@ test('composes a synthetic output, reports its status, and reopens the completed
   await expect(storyFlow.getByRole('button', { name: 'Devam önerilerini hesapla' })).toBeEnabled();
   const projectId = await page.getByLabel(projectSelect).inputValue();
   const readOnlySnapshot = async () => {
-    const response = await page.request.get(`/api/projects/${encodeURIComponent(projectId)}`);
+    const response = await page.request.get(`/api/projects/${encodeURIComponent(projectId)}`, { headers: await getLocalApiHeaders(page) });
     expect(response.ok()).toBeTruthy();
     const snapshot = await response.json();
     return JSON.stringify({
@@ -495,11 +516,28 @@ test('keeps navigation, proof panes, filenames, and focus usable at required wid
 });
 
 test('announces upload errors and passes axe checks on empty and comparison states', async ({ page }) => {
-  const checkA11y = async () => {
+  test.setTimeout(60_000);
+  const checkA11y = async (contextLabel: string) => {
     await page.mouse.move(0, 0);
-    await page.waitForTimeout(200);
-    return new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
+    await page.waitForTimeout(150);
+    const results = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+      .analyze();
+    expect(results.violations, `${contextLabel}\n${JSON.stringify(results.violations, null, 2)}`).toEqual([]);
   };
+
+  const allSections: Array<{ label: string; pattern: RegExp }> = [
+    { label: '01 Kontrol Merkezi', pattern: /Kontrol Merkezi/ },
+    { label: '02 Dergi Arşivi', pattern: /Dergi Arşivi/ },
+    { label: '03 Tasarım DNA', pattern: /Tasarım DNA/ },
+    { label: '04 İçerik Kütüphanesi', pattern: /İçerik Kütüphanesi/ },
+    { label: '05 Sayı Planlayıcı', pattern: /Sayı Planlayıcı/ },
+    { label: '06 Mizanpaj Çalışma Alanı', pattern: /Mizanpaj Çalışma Alanı/ },
+    { label: '07 Kalite Kontrol', pattern: /Kalite Kontrol/ },
+    { label: '08 Dışa Aktarım', pattern: /Dışa Aktarım/ },
+    { label: '09 Ayarlar', pattern: /Ayarlar/ },
+  ];
+
   await page.goto('/');
   await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
   await page.getByLabel('Proje Çalışma Adı *').fill('G2 A11y Empty Project');
@@ -507,22 +545,250 @@ test('announces upload errors and passes axe checks on empty and comparison stat
   await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
   await expect(page.getByRole('heading', { name: 'G2 A11y Empty Project' })).toBeVisible();
   await page.getByRole('button', { name: 'Kapat' }).click();
-  let results = await checkA11y();
-  expect(results.violations, JSON.stringify(results.violations, null, 2)).toEqual([]);
+
+  for (const section of allSections) {
+    await openSection(page, section.pattern);
+    if (section.label === '07 Kalite Kontrol') {
+      await expect(page.getByText('Henüz DOCX yazması yok')).toBeVisible();
+      await expect(page.getByText(/Henüz gerçek IDML sayısı içe aktarılmadı/)).toBeVisible();
+      await expect(page.getByText('Tüm IDML paketleri hatasız doğrulandı.')).toHaveCount(0);
+    }
+    await checkA11y(`empty project :: ${section.label}`);
+  }
 
   await openSyntheticProject(page);
-  await openSection(page, /Mizanpaj Çalışma Alanı/);
-  await page.getByRole('button', { name: 'Yan Yana Karşılaştır' }).click();
-  results = await checkA11y();
-  expect(results.violations, JSON.stringify(results.violations, null, 2)).toEqual([]);
+  for (const section of allSections) {
+    await openSection(page, section.pattern);
+    if (section.label === '06 Mizanpaj Çalışma Alanı') {
+      await page.getByRole('button', { name: 'Yan Yana Karşılaştır' }).click();
+    }
+    await checkA11y(`populated project :: ${section.label}`);
+  }
 
-  await openSection(page, /Sayı Planlayıcı/);
-  results = await checkA11y();
-  expect(results.violations, JSON.stringify(results.violations, null, 2)).toEqual([]);
+  // Keep CDP file-chooser interception continuously enabled before keyboard activations
+  // so `updateSubscription('fileChooser')` never races with `page.keyboard.press(...)`.
+  const keepFileChooserIntercepted = () => {};
+  page.on('filechooser', keepFileChooserIntercepted);
+  try {
+    await openSection(page, /Kontrol Merkezi/);
+    const uploadButton = page.getByRole('button', { name: /Gerçek Dosya Yükle/ });
+    await expect(uploadButton).toBeVisible();
+    await uploadButton.focus();
+    await expect(uploadButton).toBeFocused();
+    const enterChooserPromise = page.waitForEvent('filechooser');
+    await page.keyboard.press('Enter');
+    const enterChooser = await enterChooserPromise;
+    await enterChooser.setFiles({
+      name: 'synthetic-invalid.idml',
+      mimeType: 'application/octet-stream',
+      buffer: Buffer.from('synthetic invalid archive'),
+    });
+    await expect(page.getByRole('alert')).toContainText('Dosya Reddedildi');
+    await expect(uploadButton).toHaveAttribute('aria-describedby', 'global-status-banner');
 
-  await openSection(page, /Kontrol Merkezi/);
-  await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({ name: 'synthetic-invalid.idml', mimeType: 'application/octet-stream', buffer: Buffer.from('synthetic invalid archive') });
-  await expect(page.getByRole('alert')).toContainText('Dosya Reddedildi');
+    await openSection(page, /İçerik Kütüphanesi/);
+    const docxUploadButton = page.getByRole('button', { name: 'DOCX Yazması Yükle' });
+    await docxUploadButton.focus();
+    await expect(docxUploadButton).toBeFocused();
+    const spaceChooserPromise = page.waitForEvent('filechooser');
+    await page.keyboard.press('Space');
+    const spaceChooser = await spaceChooserPromise;
+    expect(spaceChooser.isMultiple()).toBe(false);
+  } finally {
+    page.off('filechooser', keepFileChooserIntercepted);
+  }
+
+  await page.setViewportSize({ width: 375, height: 900 });
+  const fileInputDisplay = await page.locator('input[type="file"]').first().evaluate((el) => getComputedStyle(el).display);
+  expect(fileInputDisplay).toBe('none');
+});
+
+test('FileUploadButton preserves visible keyboard focus, single-chooser activation, disabled guard, and same-file reselection', async ({ page }) => {
+  // Attach one persistent filechooser listener before navigation so Playwright enables
+  // CDP Page.setInterceptFileChooserDialog once and never toggles it off/on in a race
+  // with `page.keyboard.press(...)`.
+  let recordedChoosers: Array<import('@playwright/test').FileChooser> = [];
+  const onFileChooser = (chooser: import('@playwright/test').FileChooser) => {
+    recordedChoosers.push(chooser);
+  };
+  page.on('filechooser', onFileChooser);
+
+  try {
+    await openSyntheticProject(page);
+
+    const tabToButton = async (buttonName: string) => {
+      const button = page.getByRole('button', { name: buttonName, exact: true });
+      await expect(button).toBeVisible();
+      await page.locator('#main-content').focus();
+      let reached = false;
+      for (let step = 0; step < 30; step += 1) {
+        await page.keyboard.press('Tab');
+        if (await button.evaluate((el) => el === document.activeElement)) {
+          reached = true;
+          break;
+        }
+      }
+      expect(reached, `Expected Tab navigation to reach upload button "${buttonName}"`).toBe(true);
+      await expect(button).toBeFocused();
+      return button;
+    };
+
+    const assertVisibleButtonFocusOutline = async (button: ReturnType<Page['getByRole']>, buttonName: string) => {
+      // FileUploadButton uses Tailwind `transition-colors` (150ms, which transitions outline-color in Tailwind v4),
+      // so assert the settled design-system `:focus-visible` rule via auto-retrying CSS assertions first.
+      await expect(button, `${buttonName} must render a solid outline`).toHaveCSS('outline-style', 'solid');
+      await expect(button, `${buttonName} outline width must match design-system rule`).toHaveCSS('outline-width', '2px');
+      await expect(button, `${buttonName} outline color must match #9A3412`).toHaveCSS('outline-color', 'rgb(154, 52, 18)');
+      await expect(button, `${buttonName} outline offset must match design-system rule`).toHaveCSS('outline-offset', '2px');
+
+      const focusMetrics = await button.evaluate((el) => {
+        const style = getComputedStyle(el);
+        const siblingInput = el.nextElementSibling;
+        const inputStyle = siblingInput ? getComputedStyle(siblingInput) : null;
+        return {
+          activeTag: document.activeElement?.tagName ?? null,
+          isButtonActive: document.activeElement === el,
+          matchesFocusVisible: el.matches(':focus-visible'),
+          outlineStyle: style.outlineStyle,
+          outlineWidthPx: Number.parseFloat(style.outlineWidth),
+          siblingInputTag: siblingInput?.tagName ?? null,
+          siblingInputType: siblingInput?.getAttribute('type') ?? null,
+          siblingInputTabIndex: siblingInput?.getAttribute('tabindex') ?? null,
+          siblingInputAriaHidden: siblingInput?.getAttribute('aria-hidden') ?? null,
+          siblingInputDisplay: inputStyle?.display ?? null,
+          siblingInputFocused: document.activeElement === siblingInput,
+        };
+      });
+
+      expect(focusMetrics.activeTag, `${buttonName} active element must be BUTTON`).toBe('BUTTON');
+      expect(focusMetrics.isButtonActive, `${buttonName} button must own focus`).toBe(true);
+      expect(focusMetrics.matchesFocusVisible, `${buttonName} must match :focus-visible after Tab`).toBe(true);
+      expect(focusMetrics.outlineStyle, `${buttonName} must render a visible outline`).not.toBe('none');
+      expect(focusMetrics.outlineWidthPx, `${buttonName} must have a nonzero outline width`).toBeGreaterThan(0);
+
+      expect(focusMetrics.siblingInputTag).toBe('INPUT');
+      expect(focusMetrics.siblingInputType).toBe('file');
+      expect(focusMetrics.siblingInputTabIndex).toBe('-1');
+      expect(focusMetrics.siblingInputAriaHidden).toBe('true');
+      expect(focusMetrics.siblingInputDisplay).toBe('none');
+      expect(focusMetrics.siblingInputFocused).toBe(false);
+    };
+
+    const activateAndAssertSingleChooser = async (key: 'Enter' | 'Space') => {
+      recordedChoosers = [];
+      const firstChooserPromise = page.waitForEvent('filechooser');
+      await page.keyboard.press(key);
+      const chooser = await firstChooserPromise;
+      await page.waitForTimeout(150);
+      expect(recordedChoosers, `${key} activation must open exactly one file chooser`).toHaveLength(1);
+      expect(chooser.isMultiple()).toBe(false);
+      return chooser;
+    };
+
+    // 1. Tab through all three upload buttons and assert visible :focus-visible outlines on the <button> (not hidden input)
+    // 2. Exercise Enter and Space on representative upload buttons and assert each opens exactly one file chooser
+    const uploadTargets: Array<{
+      section: RegExp;
+      buttonName: string;
+      activationKey: 'Enter' | 'Space';
+    }> = [
+      { section: /Kontrol Merkezi/, buttonName: 'Gerçek Dosya Yükle (.idml, .docx, .pdf)', activationKey: 'Enter' },
+      { section: /Dergi Arşivi/, buttonName: 'IDML veya Kaynak PDF Yükle', activationKey: 'Space' },
+      { section: /İçerik Kütüphanesi/, buttonName: 'DOCX Yazması Yükle', activationKey: 'Enter' },
+    ];
+
+    for (const target of uploadTargets) {
+      await openSection(page, target.section);
+      const button = await tabToButton(target.buttonName);
+      await assertVisibleButtonFocusOutline(button, target.buttonName);
+      await activateAndAssertSingleChooser(target.activationKey);
+    }
+
+    // 3. Deterministic coverage for disabled activation and same-file reselection
+    const projectName = `[FileUploadButton E2E] ${Date.now()}`;
+    await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+    await page.getByLabel('Proje Çalışma Adı *').fill(projectName);
+    await page.getByLabel('Dergi / Yayın Adı *').fill('Synthetic Upload Guard Press');
+    await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+    await expect(page.getByRole('heading', { name: projectName })).toBeVisible();
+
+    await openSection(page, /İçerik Kütüphanesi/);
+    const docxButton = await tabToButton('DOCX Yazması Yükle');
+    const hiddenFileInput = docxButton.locator('xpath=following-sibling::input[@type="file"][1]');
+
+    const sameDocxBuffer = await buildSyntheticDocxBuffer('plain-article');
+    const firstUploadCaptured = createDeferred<void>();
+    const releaseFirstUpload = createDeferred<void>();
+    let uploadRequestCount = 0;
+
+    await page.route('**/api/projects/*/files', async (route) => {
+      if (route.request().method() === 'POST') {
+        uploadRequestCount += 1;
+        if (uploadRequestCount === 1) {
+          firstUploadCaptured.resolve();
+          await releaseFirstUpload.promise;
+        }
+      }
+      await route.continue();
+    });
+
+    // First selection via Space: hold the POST request in flight so FileUploadButton is disabled
+    const firstResponsePromise = page.waitForResponse(
+      (response) => response.url().includes('/api/projects/') && response.url().endsWith('/files') && response.request().method() === 'POST'
+    );
+    const firstChooser = await activateAndAssertSingleChooser('Space');
+    await firstChooser.setFiles({
+      name: 'same-file-reselect.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      buffer: sameDocxBuffer,
+    });
+
+    await firstUploadCaptured.promise;
+    await expect(docxButton).toBeDisabled();
+    await expect(hiddenFileInput).toBeDisabled();
+
+    // Disabled control must not open a chooser via click, programmatic click, Enter, or Space
+    recordedChoosers = [];
+    await docxButton.click({ force: true });
+    await docxButton.evaluate((el) => (el as HTMLButtonElement).click());
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Space');
+    await page.waitForTimeout(150);
+    expect(recordedChoosers).toHaveLength(0);
+    expect(uploadRequestCount).toBe(1);
+
+    // Release the first upload and verify completion + native input clearing
+    releaseFirstUpload.resolve();
+    expect((await firstResponsePromise).status()).toBeLessThan(300);
+    await expect(docxButton).toBeEnabled();
+    await expect(page.getByRole('status')).toContainText('same-file-reselect.docx');
+    expect(await hiddenFileInput.evaluate((el) => (el as HTMLInputElement).value)).toBe('');
+
+    // Same-file reselection: selecting the exact same synthetic file again must invoke the upload handler a second time
+    await tabToButton('DOCX Yazması Yükle');
+    const secondResponsePromise = page.waitForResponse(
+      (response) => response.url().includes('/api/projects/') && response.url().endsWith('/files') && response.request().method() === 'POST'
+    );
+    const secondChooser = await activateAndAssertSingleChooser('Enter');
+    await secondChooser.setFiles({
+      name: 'same-file-reselect.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      buffer: sameDocxBuffer,
+    });
+
+    expect((await secondResponsePromise).status()).toBeLessThan(300);
+    expect(uploadRequestCount).toBe(2);
+    await expect(page.getByRole('status')).toContainText('same-file-reselect.docx');
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    expect(await hiddenFileInput.evaluate((el) => (el as HTMLInputElement).value)).toBe('');
+    await page.unroute('**/api/projects/*/files');
+
+    // Note on chooser cancellation: Playwright's FileChooser API only exposes setFiles(...) via CDP
+    // DOM.setFileInputFiles and does not represent native OS file picker cancellation reliably.
+    // Native OS chooser cancellation is therefore recorded as unverified rather than inventing a synthetic pass.
+  } finally {
+    page.off('filechooser', onFileChooser);
+  }
 });
 
 test('persists archive file selection into layout workspace and resets cleanly across project switches', async ({ page }) => {
@@ -604,11 +870,12 @@ test('switches between user-created two-project layouts with isolated spread, St
     await openSection(page, /Kontrol Merkezi/);
     await upload(pdfName, buildSampleSourceProofPdfBuffer());
 
-    const projectsResponse = await page.request.get('/api/projects');
+    const apiHeaders = await getLocalApiHeaders(page);
+    const projectsResponse = await page.request.get('/api/projects', { headers: apiHeaders });
     const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
     const created = projects.find((candidate) => candidate.name === name);
     expect(created).toBeTruthy();
-    const snapshot = await (await page.request.get(`/api/projects/${created!.projectId}`)).json();
+    const snapshot = await (await page.request.get(`/api/projects/${created!.projectId}`, { headers: apiHeaders })).json();
     const idmlFile = snapshot.files.find((file: { kind: string }) => file.kind === 'idml') as { fileId: string; originalName: string };
     const pdfFile = snapshot.files.find((file: { kind: string }) => file.kind === 'pdf') as { fileId: string; originalName: string };
     const report = snapshot.idmlReports[idmlFile.fileId] as { spreads: Array<{ spreadId: string }>; stories: Array<{ storyId: string }> };
@@ -674,7 +941,7 @@ test('hides the previous project snapshot while the newly selected project is lo
   await page.getByLabel('Dergi / Yayın Adı *').fill('Snapshot Ownership Press');
   await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
   await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
-  const projectsResponse = await page.request.get('/api/projects');
+  const projectsResponse = await page.request.get('/api/projects', { headers: await getLocalApiHeaders(page) });
   const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
   const projectB = projects.find((project) => project.name === projectBName);
   expect(projectB).toBeTruthy();
@@ -734,8 +1001,10 @@ test('isolates delayed upload and fixture continuations across A -> B and A -> B
   const projectAName = `[Async Isolation A] ${suffix}`;
   const projectBName = `[Async Isolation B] ${suffix}`;
 
+  const apiHeaders = await getLocalApiHeaders(page);
   const createCleanProject = async (name: string) => {
     const response = await page.request.post('/api/projects', {
+      headers: apiHeaders,
       data: { name, publicationTitle: 'Async Isolation Press' },
     });
     expect(response.ok()).toBeTruthy();
@@ -774,7 +1043,10 @@ test('isolates delayed upload and fixture continuations across A -> B and A -> B
     await route.fulfill({ response });
   });
 
-  await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({
+  const uploadSuccessChooserPromise = page.waitForEvent('filechooser');
+  await page.getByRole('button', { name: /Gerçek Dosya Yükle/ }).click();
+  const uploadSuccessChooser = await uploadSuccessChooserPromise;
+  await uploadSuccessChooser.setFiles({
     name: 'delayed-upload-a.idml',
     mimeType: 'application/octet-stream',
     buffer: await buildSyntheticIdmlBuffer('two-stories-with-orphan'),
@@ -820,7 +1092,10 @@ test('isolates delayed upload and fixture continuations across A -> B and A -> B
     await route.fulfill({ response });
   });
 
-  await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({
+  const uploadFailChooserPromise = page.waitForEvent('filechooser');
+  await page.getByRole('button', { name: /Gerçek Dosya Yükle/ }).click();
+  const uploadFailChooser = await uploadFailChooserPromise;
+  await uploadFailChooser.setFiles({
     name: 'delayed-invalid-a.idml',
     mimeType: 'application/octet-stream',
     buffer: Buffer.from('not a valid zip archive'),
@@ -858,7 +1133,10 @@ test('isolates delayed upload and fixture continuations across A -> B and A -> B
     await route.fulfill({ response });
   });
 
-  await page.getByLabel(/Gerçek Dosya Yükle/).setInputFiles({
+  const abaUploadChooserPromise = page.waitForEvent('filechooser');
+  await page.getByRole('button', { name: /Gerçek Dosya Yükle/ }).click();
+  const abaUploadChooser = await abaUploadChooserPromise;
+  await abaUploadChooser.setFiles({
     name: 'delayed-aba-a.pdf',
     mimeType: 'application/pdf',
     buffer: buildSampleSourceProofPdfBuffer(),
@@ -962,8 +1240,10 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   const projectAName = `[Snapshot Race A] ${suffix}`;
   const projectBName = `[Snapshot Race B] ${suffix}`;
 
+  const apiHeaders = await getLocalApiHeaders(page);
   const createProject = async (name: string) => {
     const response = await page.request.post('/api/projects', {
+      headers: apiHeaders,
       data: { name, publicationTitle: 'Snapshot Race Press' },
     });
     expect(response.ok()).toBeTruthy();
