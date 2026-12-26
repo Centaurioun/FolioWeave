@@ -8,6 +8,10 @@ import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
+import {
+  generateLocalApiToken,
+  LOCAL_API_TOKEN_HEADER,
+} from '../src/server/local-api-token.ts';
 import { createAppServer, listenLocalOnly } from '../server.ts';
 import {
   buildSyntheticDocxBuffer,
@@ -371,10 +375,12 @@ async function runWorkerBenchmark(
 
   // Boot real Express app server on ephemeral loopback port
   const approvalHmacKey = crypto.randomBytes(32).toString('hex');
+  const localApiToken = generateLocalApiToken();
   const app = await createAppServer({
     dataRoot,
     projectRepository: repo,
     approvalHmacKey,
+    localApiToken,
   });
 
   const server = await new Promise<ReturnType<typeof listenLocalOnly>>((resolve) => {
@@ -405,7 +411,11 @@ async function runWorkerBenchmark(
       while (pollingActive) {
         const t0 = performance.now();
         try {
-          const res = await fetch(`${baseUrl}/api/projects`);
+          const res = await fetch(`${baseUrl}/api/projects`, {
+            headers: {
+              [LOCAL_API_TOKEN_HEADER]: localApiToken,
+            },
+          });
           if (!res.ok) {
             pollingErrors++;
           } else {
@@ -476,6 +486,7 @@ async function runWorkerBenchmark(
         method: 'POST',
         headers: {
           Origin: baseUrl,
+          [LOCAL_API_TOKEN_HEADER]: localApiToken,
         },
         body: form,
       });
