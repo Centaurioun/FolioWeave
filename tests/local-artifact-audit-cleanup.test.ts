@@ -13,7 +13,7 @@ import {
   createApplicationBackup,
   restoreApplicationBackup,
 } from '../src/server/local-backup.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 
@@ -30,16 +30,20 @@ function runBackupCli(args: string[]) {
 async function seedApplicationRoot(root: string) {
   const dataRoot = path.join(root, 'data');
   await mkdir(dataRoot, { mode: 0o700 });
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
-  await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Synthetic Audit Issue', publicationTitle: 'Synthetic Review' });
-  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
-  await artifacts.load();
-  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
-  await jobs.load();
-  const sourceBytes = Buffer.from('immutable-source-bytes');
-  const source = await artifacts.putSource({ projectId: project.projectId, bytes: sourceBytes });
-  return { dataRoot, repository, project, artifacts, jobs, source, sourceBytes };
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  try {
+    await repository.ensureInitialized();
+    const project = repository.createProject({ name: 'Synthetic Audit Issue', publicationTitle: 'Synthetic Review' });
+    const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+    await artifacts.load();
+    const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+    await jobs.load();
+    const sourceBytes = Buffer.from('immutable-source-bytes');
+    const source = await artifacts.putSource({ projectId: project.projectId, bytes: sourceBytes });
+    return { dataRoot, repository, project, artifacts, jobs, source, sourceBytes };
+  } finally {
+    await releaseLeasedTestProjectRepository(repository);
+  }
 }
 
 test('audit-artifacts CLI outputs exact sorted orphan, missing, and corrupt artifact IDs as JSON', async (t) => {
