@@ -411,6 +411,19 @@ The R52 summary sentence above contained a material portfolio-state error. Live 
 #249 hosted run `52004424042` succeeded for exact head `49d490ac633952e5e6971e9a5cc2cfada4ac2a22`; the PR remains open/draft and is not integrated. Governance PR #251 remains open/draft at `eced976c403e3376aa028a93768b4fb2a816bf2a`.
 
 
+### FW-STITCH-R66 exact #141 integration and frontier refresh (2026-12-26)
+
+**#141 — MERGED, POST-MERGE CI PENDING.** Exact head `e3df763f7733ec3fac4f9ba427d70d7f2313042d`; candidate/expected tree `b017b95781fc8b76145433525cba596b414e024c`; target before merge `921e9edfc8961ad3266a6cc3816b95220028a365`; exact-head CI `52008782471` succeeded. The refreshed merge tree matched the candidate tree. Independent exact-candidate reviewer verified the arbitrary-leading-zero numeric-reference fix, malformed/illegal-reference failures and unchanged expansion limits; the reviewer did not run tests. Merge `cf6c42cc9f54814ff05b83ac21fb2832fc2971aa` has parents [target, candidate] and the expected tree. Await post-merge CI before recording `INTEGRATED_VERIFIED`.
+
+**Current portfolio observation.** Live main is `cf6c42cc9f54814ff05b83ac21fb2832fc2971aa`. Complete all-state inventory returned 250 PRs: 100 open, 134 merged, 16 closed-unmerged, 27 drafts, 68 open `app/google-labs-stitch`, and 32 other open. #251 remains included as a draft. This supersedes the prior count of 101 open / 133 merged / 33 other open.
+
+**#122 and #165 — exact CI running on the prior target.** Current heads at observation are #122 `bc5da62c115972e713e10c37fb26f1e8f169e542` and #165 `4e9c312c0cd75be7c89eab0d715f54303ef3eead`, both reconciled to `921e9edfc8961ad3266a6cc3816b95220028a365`. Their exact-head runs `52009406386` and `52009426167` were in progress. #141 has since advanced main to `cf6c42cc9f54814ff05b83ac21fb2832fc2971aa`; after those runs finish, reconcile each candidate to the new target, inspect target-relative scope and repeat affected gates before acceptance or integration.
+
+**#178 — unresolved conflict.** Exact returned head `8265f285c177719ea47fbdf03eeef2080a7203c7` contains the reviewed mixed-emphasis correction, but current mergeability is `CONFLICTING` in `server.ts` and `src/lib/api.ts`. Feedback comment `8103388419` requests a bounded latest-main merge and conflict resolution preserving the #159 optimization-preview behavior and existing guards. Stitch response/revision remains pending; no integration is claimed.
+
+**#249 / #251.** #249 is still open/draft at `49d490ac633952e5e6971e9a5cc2cfada4ac2a22`; its exact-head CI `52004424042` succeeded. The later reviewed E2E lifecycle correction remains unpublished, so final exact-candidate acceptance and integration stay withheld. #251 remains an open draft at `df64ea2e1c1ae5106c617884ec414ca533f0c6dc`; current-main advancement requires forward-only reconciliation of the documentation branch before further publication.
+
+
 ### FW-STITCH-R66 latest rolling state after #159 integration (2026-12-26)
 
 **Current observation.** GitHub `main` is `921e9edfc8961ad3266a6cc3816b95220028a365`. Complete current inventory: 250 PRs, 101 open, 133 merged, 16 closed-unmerged, 27 open drafts (including #251), 68 open Stitch-authored and 33 other open PRs. This supersedes the earlier R66 rolling count taken while #159 was still open.
