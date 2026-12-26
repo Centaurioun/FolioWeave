@@ -69,3 +69,18 @@ test('PDF selector change calls onSelectPdf with the chosen file ID', () => {
   selector.props.onChange({ target: { value: 'proof-b' } });
   assert.equal(selectedFileId, 'proof-b');
 });
+
+test('comparison banners emit valid closed Tailwind arbitrary color classes', () => {
+  const html = renderToStaticMarkup(React.createElement(EditorialComparisonView, {
+    mode: 'comparison',
+    files: [file('idml', 'layout'), file('pdf', 'proof')],
+    report: { fileId: 'layout', sha256: 'abc123' } as IdmlInspectionReport,
+    selectedPdfFileId: 'proof',
+    onSelectPdf: () => {},
+    children: React.createElement('div', null, 'IDML pane'),
+  }));
+  assert.match(html, /text-\[#1E3A8A\]/);
+  assert.match(html, /text-\[#92400E\]/);
+  assert.doesNotMatch(html, /text-\[#1E3A8A(?=["\s])/);
+  assert.doesNotMatch(html, /text-\[#92400E(?=["\s])/);
+});
