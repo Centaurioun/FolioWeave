@@ -17,7 +17,13 @@ import { LocalArtifactStore } from './artifact-store.ts';
 import { TrustedNativeCatalog, type CatalogCurrentState } from './trusted-native-catalog.ts';
 import { parseUniqueJsonObject } from './strict-json-object.ts';
 
-const CHANNEL_PLUGIN_PATH = new URL('../../tools/native-inspector/channel-candidate/main.js', import.meta.url);
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const CHANNEL_PLUGIN_PATH = new URL(
+  path.basename(MODULE_DIR) === 'dist-server'
+    ? '../tools/native-inspector/channel-candidate/main.js'
+    : '../../tools/native-inspector/channel-candidate/main.js',
+  import.meta.url,
+);
 const MAX_CHANNEL_REPORT_BYTES = 16 * 1024;
 
 export interface NativeChannelServiceOptions {
