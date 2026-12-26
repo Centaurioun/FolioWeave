@@ -5,6 +5,14 @@ const sourceFields = ['name','threadId','environmentId','status','durationMs','e
 type SourceField = typeof sourceFields[number] | 'envelope' | 'unknown' | 'lifecycle' | 'none';
 type ValueState = 'absent' | 'null' | 'valid' | 'invalid' | 'uncertain';
 type Shape = { classification:'SOURCE_SHAPE_VALID'|'SOURCE_SHAPE_INVALID'|'SOURCE_PRECISION_UNCERTAIN'; fields:Record<typeof sourceFields[number],ValueState>; field:SourceField; reason:'none'|'missing'|'type'|'nullability'|'enum'|'integer'|'minimum'|'uint64'|'precision'; additionalFieldCount:number };
+type DurationEvidence = {
+  sourceToken:'available'|'unavailable';
+  parsedRepresentation:'not_numeric'|'finite_safe_integer'|'finite_unsafe_integer'|'finite_non_integer'|'positive_infinity'|'negative_infinity';
+  sourceStructural:'not_applicable'|'valid'|'invalid'|'uncertain';
+  sourceStructuralReason:'none'|'integer'|'minimum'|'precision_uncertain';
+  customFormatAssertion:'unspecified';
+  localPolicy:'not_applicable'|'allow'|'deny';
+};
 export type R67StartupStatusContractDecision = {
   classification:'INVALID_PROTOCOL_SHAPE'|'VALID_PROTOCOL_POLICY_DENIED'|'VALID_PROTOCOL_POLICY_ALLOWED';
   field:SourceField;
@@ -12,6 +20,7 @@ export type R67StartupStatusContractDecision = {
   unknownFieldCount:number;
   sourceTypescript:Shape;
   sourceJsonSchema:Shape;
+  durationEvidence:DurationEvidence;
 };
 
 const startupStatuses = new Set(['starting','ready','failed','cancelled']);
@@ -65,7 +74,54 @@ export function projectMcpServerStartupStatusTypescript(value: unknown): Shape {
 }
 
 /** Independent projection of the exact pinned draft-07 JSON Schema. */
-export function projectMcpServerStartupStatusJsonSchema(value: unknown): Shape {
+function inspectDurationToken(token: string): {integer:boolean;negativeNonzero:boolean} | null {
+  // JSON.parse's reviver context supplies this exact JSON number token. Keep
+  // this bounded lexical check local to the numeric keyword facts (integer and
+  // minimum); it does not assert the schema's custom format:uint64 annotation.
+  const match = /^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(token);
+  if (!match) return null;
+  const fraction = match[3] ?? '';
+  const digits = `${match[2]}${fraction}`;
+  const nonzero = /[1-9]/.test(digits);
+  if (!nonzero) return {integer:true,negativeNonzero:false};
+  const exponentText = match[4] ?? '0';
+  const cap = token.length + 1;
+  const exponentNumber = Number(exponentText);
+  const exponent = Number.isFinite(exponentNumber)
+    ? Math.max(-cap,Math.min(cap,exponentNumber))
+    : exponentText.startsWith('-') ? -cap : cap;
+  const scale = exponent - fraction.length;
+  const trailingZeroes = /0*$/.exec(digits)?.[0].length ?? 0;
+  const integer = scale >= 0 || trailingZeroes >= -scale;
+  return {integer,negativeNonzero:match[1] === '-'};
+}
+
+function durationEvidence(value: unknown, sourceToken?: string): DurationEvidence {
+  if (value === undefined || value === null) return {sourceToken:sourceToken ? 'available' : 'unavailable',parsedRepresentation:'not_numeric',sourceStructural:'not_applicable',sourceStructuralReason:'none',customFormatAssertion:'unspecified',localPolicy:'not_applicable'};
+  if (typeof value !== 'number') return {sourceToken:sourceToken ? 'available' : 'unavailable',parsedRepresentation:'not_numeric',sourceStructural:'invalid',sourceStructuralReason:'precision_uncertain',customFormatAssertion:'unspecified',localPolicy:'deny'};
+  const parsedRepresentation = value === Infinity ? 'positive_infinity' : value === -Infinity ? 'negative_infinity' :
+    Number.isSafeInteger(value) ? 'finite_safe_integer' : Number.isInteger(value) ? 'finite_unsafe_integer' : 'finite_non_integer';
+  let sourceStructural:DurationEvidence['sourceStructural'] = 'uncertain';
+  let sourceStructuralReason:DurationEvidence['sourceStructuralReason'] = 'precision_uncertain';
+  if (sourceToken !== undefined) {
+    const token = inspectDurationToken(sourceToken);
+    if (token) {
+      if (token.negativeNonzero) { sourceStructural = 'invalid'; sourceStructuralReason = 'minimum'; }
+      else if (!token.integer) { sourceStructural = 'invalid'; sourceStructuralReason = 'integer'; }
+      else { sourceStructural = 'valid'; sourceStructuralReason = 'none'; }
+    }
+  } else if (value === -Infinity || value < 0) {
+    sourceStructural = 'invalid'; sourceStructuralReason = 'minimum';
+  } else if (Number.isFinite(value) && !Number.isInteger(value)) {
+    sourceStructural = 'invalid'; sourceStructuralReason = 'integer';
+  } else if (Number.isSafeInteger(value)) {
+    sourceStructural = 'valid'; sourceStructuralReason = 'none';
+  }
+  const localPolicy = sourceStructural === 'valid' && Number.isSafeInteger(value) && value >= 0 ? 'allow' : 'deny';
+  return {sourceToken:sourceToken ? 'available' : 'unavailable',parsedRepresentation,sourceStructural,sourceStructuralReason,customFormatAssertion:'unspecified',localPolicy};
+}
+
+export function projectMcpServerStartupStatusJsonSchema(value: unknown, durationMsSourceToken?: string): Shape {
   const states = emptyStates();
   const fail = (field: SourceField, reason: Shape['reason']): Shape => ({classification:'SOURCE_SHAPE_INVALID',fields:states,field,reason,additionalFieldCount:isRecord(value) ? countExtras(value) : 0});
   if (!isRecord(value)) return fail('envelope','type');
@@ -92,9 +148,15 @@ export function projectMcpServerStartupStatusJsonSchema(value: unknown): Shape {
   if (!Object.hasOwn(value,'durationMs')) states.durationMs='absent';
   else if (value.durationMs === null) states.durationMs='null';
   else if (typeof value.durationMs !== 'number') { states.durationMs='invalid'; issue('durationMs','type'); }
-  else if (value.durationMs === Infinity) { states.durationMs='invalid'; issue('durationMs','uint64'); }
+  else if (durationMsSourceToken !== undefined) {
+    const token = inspectDurationToken(durationMsSourceToken);
+    if (!token) { states.durationMs='uncertain'; return {classification:'SOURCE_PRECISION_UNCERTAIN',fields:states,field:'durationMs',reason:'precision',additionalFieldCount:countExtras(value)}; }
+    if (token.negativeNonzero) { states.durationMs='invalid'; issue('durationMs','minimum'); }
+    else if (!token.integer) { states.durationMs='invalid'; issue('durationMs','integer'); }
+    else states.durationMs='valid';
+  }
   else if (value.durationMs === -Infinity) { states.durationMs='invalid'; issue('durationMs','minimum'); }
-  else if (!Number.isFinite(value.durationMs)) { states.durationMs='invalid'; issue('durationMs','type'); }
+  else if (!Number.isFinite(value.durationMs)) { states.durationMs='uncertain'; return {classification:'SOURCE_PRECISION_UNCERTAIN',fields:states,field:'durationMs',reason:'precision',additionalFieldCount:countExtras(value)}; }
   else if (!Number.isInteger(value.durationMs)) { states.durationMs='invalid'; issue('durationMs','integer'); }
   else if (value.durationMs < 0) { states.durationMs='invalid'; issue('durationMs','minimum'); }
   else if (!Number.isSafeInteger(value.durationMs)) {
@@ -109,11 +171,12 @@ export function projectMcpServerStartupStatusJsonSchema(value: unknown): Shape {
   return {classification:'SOURCE_SHAPE_VALID',fields:states,field:'none',reason:'none',additionalFieldCount:countExtras(value)};
 }
 
-export function classifyMcpServerStartupStatus(value: unknown, identity: { expectedName: string; expectedThreadId: string }): R67StartupStatusContractDecision {
+export function classifyMcpServerStartupStatus(value: unknown, identity: { expectedName: string; expectedThreadId: string }, durationMsSourceToken?: string): R67StartupStatusContractDecision {
   const sourceTypescript = projectMcpServerStartupStatusTypescript(value);
-  const sourceJsonSchema = projectMcpServerStartupStatusJsonSchema(value);
+  const sourceJsonSchema = projectMcpServerStartupStatusJsonSchema(value,durationMsSourceToken);
+  const numeric = isRecord(value) ? durationEvidence(value.durationMs,durationMsSourceToken) : durationEvidence(undefined);
   const decision = (classification:R67StartupStatusContractDecision['classification'], field:SourceField, reason:R67StartupStatusContractDecision['reason']): R67StartupStatusContractDecision => ({
-    classification,field,reason,unknownFieldCount:sourceJsonSchema.additionalFieldCount,sourceTypescript,sourceJsonSchema,
+    classification,field,reason,unknownFieldCount:sourceJsonSchema.additionalFieldCount,sourceTypescript,sourceJsonSchema,durationEvidence:numeric,
   });
   if (sourceJsonSchema.classification === 'SOURCE_SHAPE_INVALID') {
     return decision('INVALID_PROTOCOL_SHAPE',sourceJsonSchema.field,
@@ -124,8 +187,8 @@ export function classifyMcpServerStartupStatus(value: unknown, identity: { expec
     // denied by the common local policy, never mislabeled JSON-invalid.
     return decision('VALID_PROTOCOL_POLICY_DENIED',sourceTypescript.field,'source_projection_mismatch');
   }
-  if (sourceJsonSchema.classification === 'SOURCE_PRECISION_UNCERTAIN') {
-    return decision('VALID_PROTOCOL_POLICY_DENIED','durationMs','precision_uncertain');
+  if (numeric.localPolicy === 'deny' && isRecord(value) && typeof value.durationMs === 'number') {
+    return decision('VALID_PROTOCOL_POLICY_DENIED','durationMs',numeric.sourceStructural === 'invalid' ? numeric.sourceStructuralReason : 'precision_uncertain');
   }
   if (!isRecord(value)) return decision('INVALID_PROTOCOL_SHAPE','envelope','type');
   if (sourceJsonSchema.additionalFieldCount > 0) return decision('VALID_PROTOCOL_POLICY_DENIED','unknown','unexpected_field');

@@ -150,6 +150,14 @@ export const R67DiagnosticSchema = z.object({
     field:z.enum(['name','threadId','environmentId','status','durationMs','error','failureReason','envelope','unknown','lifecycle','none']),
     reason:z.enum(['none','missing','type','nullability','enum','integer','minimum','uint64','precision_uncertain','source_projection_mismatch','unexpected_field','length','identity_mismatch','lifecycle','invalid_envelope']),
     unknownFieldCount:z.number().int().min(0).max(32),
+    durationEvidence:z.object({
+      sourceToken:z.enum(['available','unavailable']),
+      parsedRepresentation:z.enum(['not_numeric','finite_safe_integer','finite_unsafe_integer','finite_non_integer','positive_infinity','negative_infinity']),
+      sourceStructural:z.enum(['not_applicable','valid','invalid','uncertain']),
+      sourceStructuralReason:z.enum(['none','integer','minimum','precision_uncertain']),
+      customFormatAssertion:z.literal('unspecified'),
+      localPolicy:z.enum(['not_applicable','allow','deny']),
+    }).strict(),
     sourceTypescript:z.object({
       classification:z.enum(['SOURCE_SHAPE_VALID','SOURCE_SHAPE_INVALID']),
       fields:z.object({name:z.enum(['absent','null','valid','invalid']),threadId:z.enum(['absent','null','valid','invalid']),environmentId:z.enum(['absent','null','valid','invalid']),status:z.enum(['absent','null','valid','invalid']),durationMs:z.enum(['absent','null','valid','invalid']),error:z.enum(['absent','null','valid','invalid']),failureReason:z.enum(['absent','null','valid','invalid'])}).strict(),

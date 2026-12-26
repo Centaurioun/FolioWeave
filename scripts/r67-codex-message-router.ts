@@ -128,7 +128,7 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
     }
     return failure;
   };
-  function receive(message: unknown) {
+  function receive(message: unknown, durationMsSourceToken?: string) {
     if (failure) return;
     // Timers can run late when the event loop is blocked. A response that
     // arrives after its monotonic deadline must never win that race.
@@ -158,9 +158,9 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
         const expectedName = request?.params.serverName;
         const expectedThreadId = request?.params.threadId;
         if (typeof expectedName !== 'string' || typeof expectedThreadId !== 'string') {
-          activeStartupStatus = classifyMcpServerStartupStatus(params,{expectedName:'',expectedThreadId:''});
+          activeStartupStatus = classifyMcpServerStartupStatus(params,{expectedName:'',expectedThreadId:''},durationMsSourceToken);
         } else {
-          activeStartupStatus = classifyMcpServerStartupStatus(params,{expectedName,expectedThreadId});
+          activeStartupStatus = classifyMcpServerStartupStatus(params,{expectedName,expectedThreadId},durationMsSourceToken);
         }
         const topLevelKeys = Object.keys(message);
         const envelopeValid = topLevelKeys.every(key => key === 'method' || key === 'params' || key === 'jsonrpc') &&
@@ -280,9 +280,18 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
       frameLength = 0;
       frameFragments = 0;
       let parsed: unknown;
-      try { parsed = JSON.parse(decoded); } catch { fail('invalid_json'); return; }
+      const durationTokens = new WeakMap<object,string>();
+      try {
+        parsed = JSON.parse(decoded, function(this: unknown, key: string, value: unknown, context?: {source?:string}) {
+          if (key === 'durationMs' && typeof value === 'number' && object(this) && typeof context?.source === 'string') durationTokens.set(this,context.source);
+          return value;
+        } as Parameters<typeof JSON.parse>[1]);
+      } catch { fail('invalid_json'); return; }
       activeFrame = describeFrame(parsed, encodedBytes);
-      receive(parsed);
+      // Preserve the source token only for classification of this frame's
+      // startup-status params. The token itself is never placed in diagnostics.
+      const sourceToken = object(parsed) && object(parsed.params) ? durationTokens.get(parsed.params) : undefined;
+      receive(parsed,sourceToken);
       activeFrame = null;
       offset = end + 1;
     }

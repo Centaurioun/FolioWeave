@@ -167,6 +167,10 @@ test('startup duration separates source validity, numeric uncertainty, and local
   assert.equal(projectMcpServerStartupStatusTypescript({...startup,durationMs:-1}).classification,'SOURCE_SHAPE_VALID');
   assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:-1}).reason,'minimum');
   assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:1}).classification,'SOURCE_SHAPE_VALID');
+  assert.equal(projectMcpServerStartupStatusTypescript({...startup,durationMs:Infinity}).classification,'SOURCE_SHAPE_VALID');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:Infinity}).classification,'SOURCE_PRECISION_UNCERTAIN');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:Infinity},'1e309').classification,'SOURCE_SHAPE_VALID');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:-Infinity},'-1e309').reason,'minimum');
   assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:Number.MAX_SAFE_INTEGER}).classification,'SOURCE_SHAPE_VALID');
   assert.equal(projectMcpServerStartupStatusTypescript({...startup,durationMs:Number.MAX_SAFE_INTEGER + 1}).classification,'SOURCE_SHAPE_VALID');
   assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:Number.MAX_SAFE_INTEGER + 1}).classification,'SOURCE_PRECISION_UNCERTAIN');
@@ -180,32 +184,46 @@ test('startup duration separates source validity, numeric uncertainty, and local
 
 test('serialized startup durations retain source, precision, policy, and routing outcomes', async () => {
   const cases = [
-    {label:'omitted',field:'',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
-    {label:'null',field:',"durationMs":null',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
-    {label:'zero',field:',"durationMs":0',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
-    {label:'ordinary integer',field:',"durationMs":240',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
-    {label:'negative integer',field:',"durationMs":-1',shape:'SOURCE_SHAPE_INVALID',reason:'minimum',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
-    {label:'fraction',field:',"durationMs":1.5',shape:'SOURCE_SHAPE_INVALID',reason:'integer',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
-    {label:'MAX_SAFE_INTEGER',field:',"durationMs":9007199254740991',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
-    {label:'MAX_SAFE_INTEGER plus one',field:',"durationMs":9007199254740992',shape:'SOURCE_PRECISION_UNCERTAIN',reason:'precision',decision:'VALID_PROTOCOL_POLICY_DENIED',route:'rejected'},
-    {label:'rounded MAX_SAFE_INTEGER plus two',field:',"durationMs":9007199254740993',shape:'SOURCE_PRECISION_UNCERTAIN',reason:'precision',decision:'VALID_PROTOCOL_POLICY_DENIED',route:'rejected'},
-    {label:'uint64 maximum',field:',"durationMs":18446744073709551615',shape:'SOURCE_PRECISION_UNCERTAIN',reason:'precision',decision:'VALID_PROTOCOL_POLICY_DENIED',route:'rejected'},
-    {label:'uint64 maximum plus one',field:',"durationMs":18446744073709551616',shape:'SOURCE_PRECISION_UNCERTAIN',reason:'precision',decision:'VALID_PROTOCOL_POLICY_DENIED',route:'rejected'},
-    {label:'positive numeric overflow',field:',"durationMs":1e309',shape:'SOURCE_SHAPE_INVALID',reason:'uint64',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
-    {label:'negative numeric overflow',field:',"durationMs":-1e309',shape:'SOURCE_SHAPE_INVALID',reason:'minimum',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
-    {label:'nonnumeric string',field:',"durationMs":"1"',shape:'SOURCE_SHAPE_INVALID',reason:'type',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
+    {label:'omitted',field:'',token:undefined,parsed:'not_numeric',source:'not_applicable',sourceReason:'none',policy:'not_applicable',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
+    {label:'null',field:',"durationMs":null',token:undefined,parsed:'not_numeric',source:'not_applicable',sourceReason:'none',policy:'not_applicable',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
+    {label:'zero',field:',"durationMs":0',token:'0',parsed:'finite_safe_integer',source:'valid',sourceReason:'none',policy:'allow',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
+    {label:'ordinary integer',field:',"durationMs":240',token:'240',parsed:'finite_safe_integer',source:'valid',sourceReason:'none',policy:'allow',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
+    {label:'negative integer',field:',"durationMs":-1',token:'-1',parsed:'finite_safe_integer',source:'invalid',sourceReason:'minimum',policy:'deny',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_INVALID',reason:'minimum',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
+    {label:'fraction',field:',"durationMs":1.5',token:'1.5',parsed:'finite_non_integer',source:'invalid',sourceReason:'integer',policy:'deny',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_INVALID',reason:'integer',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
+    {label:'MAX_SAFE_INTEGER',field:',"durationMs":9007199254740991',token:'9007199254740991',parsed:'finite_safe_integer',source:'valid',sourceReason:'none',policy:'allow',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
+    {label:'MAX_SAFE_INTEGER plus one',field:',"durationMs":9007199254740992',token:'9007199254740992',parsed:'finite_unsafe_integer',source:'valid',sourceReason:'none',policy:'deny',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_DENIED',route:'rejected'},
+    {label:'rounded MAX_SAFE_INTEGER plus two',field:',"durationMs":9007199254740993',token:'9007199254740993',parsed:'finite_unsafe_integer',source:'valid',sourceReason:'none',policy:'deny',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_DENIED',route:'rejected'},
+    {label:'uint64 maximum',field:',"durationMs":18446744073709551615',token:'18446744073709551615',parsed:'finite_unsafe_integer',source:'valid',sourceReason:'none',policy:'deny',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_DENIED',route:'rejected'},
+    {label:'uint64 maximum plus one',field:',"durationMs":18446744073709551616',token:'18446744073709551616',parsed:'finite_unsafe_integer',source:'valid',sourceReason:'none',policy:'deny',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_DENIED',route:'rejected'},
+    {label:'positive numeric overflow',field:',"durationMs":1e309',token:'1e309',parsed:'positive_infinity',source:'valid',sourceReason:'none',policy:'deny',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_DENIED',route:'rejected'},
+    {label:'negative numeric overflow',field:',"durationMs":-1e309',token:'-1e309',parsed:'negative_infinity',source:'invalid',sourceReason:'minimum',policy:'deny',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_INVALID',reason:'minimum',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
+    {label:'positive large exponent',field:',"durationMs":1e308',token:'1e308',parsed:'finite_unsafe_integer',source:'valid',sourceReason:'none',policy:'deny',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_DENIED',route:'rejected'},
+    {label:'negative large exponent',field:',"durationMs":-1e308',token:'-1e308',parsed:'finite_unsafe_integer',source:'invalid',sourceReason:'minimum',policy:'deny',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_INVALID',reason:'minimum',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
+    {label:'positive underflow fraction',field:',"durationMs":1e-400',token:'1e-400',parsed:'finite_safe_integer',source:'invalid',sourceReason:'integer',policy:'deny',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_INVALID',reason:'integer',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
+    {label:'negative underflow',field:',"durationMs":-1e-400',token:'-1e-400',parsed:'finite_safe_integer',source:'invalid',sourceReason:'minimum',policy:'deny',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_INVALID',reason:'minimum',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
+    {label:'rounded fractional one',field:',"durationMs":1.0000000000000001',token:'1.0000000000000001',parsed:'finite_safe_integer',source:'invalid',sourceReason:'integer',policy:'deny',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_INVALID',reason:'integer',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
+    {label:'rounded fractional MAX_SAFE',field:',"durationMs":9007199254740991.1',token:'9007199254740991.1',parsed:'finite_safe_integer',source:'invalid',sourceReason:'integer',policy:'deny',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_INVALID',reason:'integer',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
+    {label:'exact exponent integer',field:',"durationMs":1e3',token:'1e3',parsed:'finite_safe_integer',source:'valid',sourceReason:'none',policy:'allow',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
+    {label:'negative zero',field:',"durationMs":-0',token:'-0',parsed:'finite_safe_integer',source:'valid',sourceReason:'none',policy:'allow',ts:'SOURCE_SHAPE_VALID',shape:'SOURCE_SHAPE_VALID',reason:'none',decision:'VALID_PROTOCOL_POLICY_ALLOWED',route:'accepted'},
+    {label:'nonnumeric string',field:',"durationMs":"1"',token:undefined,parsed:'not_numeric',source:'invalid',sourceReason:'precision_uncertain',policy:'deny',ts:'SOURCE_SHAPE_INVALID',shape:'SOURCE_SHAPE_INVALID',reason:'type',decision:'INVALID_PROTOCOL_SHAPE',route:'rejected'},
   ] as const;
 
   for (const item of cases) {
     const paramsJson = `{"name":"synthetic-server","threadId":"thread-1","environmentId":null,"status":"ready"${item.field},"error":null,"failureReason":null}`;
     const parsed = JSON.parse(paramsJson) as Record<string,unknown>;
+    if (item.label === 'negative zero') assert.equal(Object.is(parsed.durationMs,-0),true,item.label);
     const sourceTs = projectMcpServerStartupStatusTypescript(parsed);
-    const sourceJson = projectMcpServerStartupStatusJsonSchema(parsed);
-    const decision = classifyMcpServerStartupStatus(parsed,{expectedName:'synthetic-server',expectedThreadId:'thread-1'});
-    assert.equal(sourceTs.classification,item.label === 'nonnumeric string' ? 'SOURCE_SHAPE_INVALID' : 'SOURCE_SHAPE_VALID',item.label);
+    const sourceJson = projectMcpServerStartupStatusJsonSchema(parsed,item.token);
+    const decision = classifyMcpServerStartupStatus(parsed,{expectedName:'synthetic-server',expectedThreadId:'thread-1'},item.token);
+    assert.equal(sourceTs.classification,item.ts,item.label);
     assert.equal(sourceJson.classification,item.shape,item.label);
     assert.equal(sourceJson.reason,item.reason,item.label);
     assert.equal(decision.classification,item.decision,item.label);
+    assert.equal(decision.durationEvidence.parsedRepresentation,item.parsed,item.label);
+    assert.equal(decision.durationEvidence.sourceStructural,item.source,item.label);
+    assert.equal(decision.durationEvidence.sourceStructuralReason,item.sourceReason,item.label);
+    assert.equal(decision.durationEvidence.customFormatAssertion,'unspecified',item.label);
+    assert.equal(decision.durationEvidence.localPolicy,item.policy,item.label);
 
     const input = new PassThrough();
     const records: R67Diagnostic[] = [];
@@ -226,9 +244,20 @@ test('serialized startup durations retain source, precision, policy, and routing
       assert.equal(records[0].startupStatus?.classification,'VALID_PROTOCOL_POLICY_ALLOWED',item.label);
     } else {
       if (routed.ok) assert.fail(`${item.label}: routed outcome was accepted`);
-      assert.equal(records.some(record => record.category === 'startup_status_diagnostic'),false,item.label);
+      assert.equal(records.length,1,item.label);
+      assert.equal(records[0].startupStatus?.classification,item.decision,item.label);
+      assert.equal(records[0].startupStatus?.durationEvidence.customFormatAssertion,'unspecified',item.label);
+      assert.equal(records[0].startupStatus?.durationEvidence.localPolicy,item.policy,item.label);
       assert.doesNotMatch(JSON.stringify(records),/1844674407370955161|9007199254740993/);
     }
+    const receipt = records[0].startupStatus;
+    assert.ok(receipt,item.label);
+    assert.equal(receipt.durationEvidence.sourceToken,item.token ? 'available' : 'unavailable',item.label);
+    assert.equal(receipt.durationEvidence.parsedRepresentation,item.parsed,item.label);
+    assert.equal(receipt.durationEvidence.sourceStructural,item.source,item.label);
+    assert.equal(receipt.durationEvidence.sourceStructuralReason,item.sourceReason,item.label);
+    assert.equal(receipt.durationEvidence.customFormatAssertion,'unspecified',item.label);
+    assert.equal(receipt.durationEvidence.localPolicy,item.policy,item.label);
     input.end();
   }
 });
