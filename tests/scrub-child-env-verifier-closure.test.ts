@@ -1,15 +1,23 @@
 import assert from 'node:assert/strict';
+import type { SpawnOptions, spawn as nodeSpawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { EventEmitter } from 'node:events';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import {
   canonicalizeIssueCompositionProposal,
   SCHEMA_VERSION,
 } from '../packages/contracts/src/index.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import {
+  createOsascriptAppleEventRunner,
+  DEFAULT_INDESIGN_APP_NAME,
+  DEFAULT_OSASCRIPT_PATH,
+} from '../packages/native-bridge/src/appleevent-runner.ts';
 import {
   buildScrubbedChildEnv,
   DEFAULT_SCRUBBED_CHILD_PATH,
@@ -27,6 +35,7 @@ import {
   readBinaryPlistVersion,
   type BinaryPlistExecFile,
 } from '../packages/native-bridge/src/pilot-preflight.ts';
+import { runSyntheticReadinessWorker } from '../packages/native-bridge/src/synthetic-readiness-worker.ts';
 import { createAppServer } from '../server.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { ApprovalClaimJournal } from '../src/server/approval-claim-journal.ts';
@@ -255,6 +264,207 @@ test('pilot-preflight readBinaryPlistVersion passes scrubbed env without FOLIOWE
   assert.deepEqual(capturedEnv, { PATH: '/usr/bin:/bin' });
   assert.equal(capturedEnv ? Object.hasOwn(capturedEnv, 'FOLIOWEAVE_APPROVAL_HMAC_KEY') : true, false);
   assert.equal(capturedEnv ? Object.hasOwn(capturedEnv, 'FOLIOWEAVE_LOCAL_PAIRING_SECRET') : true, false);
+});
+
+test('appleevent-runner createOsascriptAppleEventRunner passes scrubbed env without FOLIOWEAVE_* secrets to osascript spawn', async (t) => {
+  const root = await withTempDir(t, 'fw-scrub-appleevent-');
+  withEnvOverride(t, {
+    FOLIOWEAVE_APPROVAL_HMAC_KEY: SYNTHETIC_HMAC_KEY,
+    FOLIOWEAVE_LOCAL_PAIRING_SECRET: SYNTHETIC_PAIRING_SECRET,
+  });
+
+  const runDir = path.join(root, 'run');
+  const scriptDir = path.join(root, 'scripts');
+  await mkdir(runDir, { mode: 0o700 });
+  await chmod(runDir, 0o700);
+  await mkdir(scriptDir, { mode: 0o700 });
+  await chmod(scriptDir, 0o700);
+
+  const scriptPath = path.join(scriptDir, 'stub-runtime.jsx');
+  await writeFile(scriptPath, '// synthetic stub runtime for scrubbed env test\n', { mode: 0o600 });
+
+  let capturedCommand = '';
+  let capturedArgs: readonly string[] = [];
+  let capturedOptions: SpawnOptions | undefined;
+
+  const fakeSpawn = ((command: string, args: readonly string[], options: SpawnOptions) => {
+    capturedCommand = command;
+    capturedArgs = [...args];
+    capturedOptions = options;
+    const child = new EventEmitter() as EventEmitter & {
+      stdout: PassThrough;
+      stderr: PassThrough;
+      pid: number;
+      exitCode: number | null;
+      signalCode: NodeJS.Signals | null;
+      kill: () => boolean;
+    };
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.pid = 52001;
+    child.exitCode = null;
+    child.signalCode = null;
+    child.kill = () => true;
+
+    setImmediate(async () => {
+      child.emit('spawn');
+      const resultPath = path.join(runDir, 'scrub-env-check-result.json');
+      await writeFile(resultPath, JSON.stringify({ ok: true, mode: 'synthetic-fake-spawn' }), { mode: 0o600 });
+      child.stdout.end('synthetic-osascript-ok\n');
+      child.stderr.end();
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    });
+    return child;
+  }) as unknown as typeof nodeSpawn;
+
+  const runner = createOsascriptAppleEventRunner({
+    hostRuntimeJsxPath: scriptPath,
+    allowedScriptRoot: scriptDir,
+    spawn: fakeSpawn,
+  });
+
+  const result = await runner({
+    runDir,
+    stepName: 'scrub-env-check',
+    params: { operation: 'preflight-host' },
+    timeoutMs: 2_500,
+  });
+
+  assert.equal(result.stdout, 'synthetic-osascript-ok');
+  assert.equal(result.parsedResult.ok, true);
+  assert.equal(capturedCommand, DEFAULT_OSASCRIPT_PATH);
+  assert.ok(capturedArgs.length >= 10 && capturedArgs.every((arg, index) => (index % 2 === 0 ? arg === '-e' : typeof arg === 'string')));
+  assert.ok(capturedArgs.some((arg) => arg.includes(`tell application ${JSON.stringify(DEFAULT_INDESIGN_APP_NAME)}`)));
+  assert.ok(capturedArgs.some((arg) => arg.includes(`do script POSIX file ${JSON.stringify(result.bootstrapPath)} language javascript`)));
+  assert.ok(capturedOptions);
+  assert.equal(capturedOptions.shell, false);
+  assert.equal(capturedOptions.windowsHide, true);
+  assert.deepEqual(capturedOptions.stdio, ['ignore', 'pipe', 'pipe']);
+  assert.deepEqual(capturedOptions.env, { PATH: DEFAULT_SCRUBBED_CHILD_PATH });
+  const childEnv = capturedOptions.env as Record<string, string>;
+  assert.equal(Object.hasOwn(childEnv, 'FOLIOWEAVE_APPROVAL_HMAC_KEY'), false);
+  assert.equal(Object.hasOwn(childEnv, 'FOLIOWEAVE_LOCAL_PAIRING_SECRET'), false);
+  assert.equal(Object.keys(childEnv).some((key) => key.toUpperCase().startsWith('FOLIOWEAVE_')), false);
+});
+
+test('synthetic-readiness-worker runSyntheticReadinessWorker passes scrubbed empty env without FOLIOWEAVE_* secrets to child spawn', async (t) => {
+  const root = await withTempDir(t, 'fw-scrub-synthetic-worker-');
+  await chmod(root, 0o700);
+  withEnvOverride(t, {
+    FOLIOWEAVE_APPROVAL_HMAC_KEY: SYNTHETIC_HMAC_KEY,
+    FOLIOWEAVE_LOCAL_PAIRING_SECRET: SYNTHETIC_PAIRING_SECRET,
+  });
+
+  const fileName = 'synthetic.idml';
+  const filePath = path.join(root, fileName);
+  const lockPath = path.join(root, 'worker.lock');
+  const fileBytes = Buffer.from('synthetic IDML bytes for scrubbed env verification');
+  await writeFile(filePath, fileBytes, { mode: 0o600 });
+  const fileStat = await stat(filePath);
+  const fileSha256 = createHash('sha256').update(fileBytes).digest('hex');
+
+  let capturedCommand = '';
+  let capturedArgs: readonly string[] = [];
+  let capturedOptions: SpawnOptions | undefined;
+
+  const fakeSpawn = ((command: string, args: readonly string[], options: SpawnOptions) => {
+    capturedCommand = command;
+    capturedArgs = [...args];
+    capturedOptions = options;
+    const child = new EventEmitter() as EventEmitter & {
+      stdin: PassThrough;
+      stdout: PassThrough;
+      pid: number;
+      exitCode: number | null;
+      signalCode: NodeJS.Signals | null;
+      kill: () => boolean;
+    };
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.pid = 52002;
+    child.exitCode = null;
+    child.signalCode = null;
+    child.kill = () => true;
+
+    setImmediate(() => child.emit('spawn'));
+    const chunks: Buffer[] = [];
+    child.stdin.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+    child.stdin.on('finish', () => {
+      const request = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+      const response = {
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        nonce: request.nonce,
+        requestDigest: request.requestDigest,
+        parentPid: request.parentPid,
+        capability: 'inspect-idml-bytes',
+        target: request.target,
+        receipt: {
+          kind: 'mock',
+          hostContacted: false,
+          sha256: fileSha256,
+          sizeBytes: fileBytes.length,
+          device: fileStat.dev,
+          inode: fileStat.ino,
+          linkCount: 1,
+        },
+      };
+      child.stdout.end(`${JSON.stringify(response)}\n`);
+      child.exitCode = 0;
+      setImmediate(() => child.emit('close', 0, null));
+    });
+    return child;
+  }) as unknown as typeof nodeSpawn;
+
+  const receipt = await runSyntheticReadinessWorker({
+    jobId: 'job-scrub-worker-1',
+    deadlineMs: 5_000,
+    scope: {
+      projectId: 'proj-scrub',
+      documentId: 'doc-scrub',
+      sourceArtifactId: 'src-scrub',
+      sourceSha256: 'a'.repeat(64),
+      derivativeArtifactId: 'deriv-scrub',
+      issuePlanId: 'plan-scrub',
+      issuePlanVersion: 1,
+      catalogRequestDigest: 'b'.repeat(64),
+    },
+    materialization: {
+      materializationId: 'mat-scrub-1',
+      fileName,
+      absolutePath: filePath,
+      workspaceRoot: root,
+      device: fileStat.dev,
+      inode: fileStat.ino,
+      linkCount: 1,
+      sizeBytes: fileStat.size,
+      sha256: fileSha256,
+    },
+  }, {
+    lockPath,
+    spawn: fakeSpawn,
+  });
+
+  assert.equal(receipt.kind, 'mock');
+  assert.equal(receipt.hostContacted, false);
+  assert.equal(receipt.requestId, 'job-scrub-worker-1');
+  assert.equal(receipt.sha256, fileSha256);
+  assert.equal(receipt.sizeBytes, fileBytes.length);
+  assert.equal(capturedCommand, process.execPath);
+  assert.equal(capturedArgs.length, 2);
+  assert.equal(capturedArgs[0], '-e');
+  assert.ok(typeof capturedArgs[1] === 'string' && capturedArgs[1].includes('inspect-idml-bytes'));
+  assert.ok(capturedOptions);
+  assert.equal(capturedOptions.shell, false);
+  assert.equal(capturedOptions.windowsHide, true);
+  assert.equal(capturedOptions.cwd, root);
+  assert.deepEqual(capturedOptions.stdio, ['pipe', 'pipe', 'ignore']);
+  assert.deepEqual(capturedOptions.env, {});
+  const childEnv = capturedOptions.env as Record<string, string>;
+  assert.equal(Object.hasOwn(childEnv, 'FOLIOWEAVE_APPROVAL_HMAC_KEY'), false);
+  assert.equal(Object.hasOwn(childEnv, 'FOLIOWEAVE_LOCAL_PAIRING_SECRET'), false);
+  assert.equal(Object.keys(childEnv).some((key) => key.toUpperCase().startsWith('FOLIOWEAVE_')), false);
 });
 
 test('verifyNativePublishingApprovalWithKey and closure-based coordinated verification succeed without process.env HMAC key and fail closed on tamper or wrong key', async (t) => {
