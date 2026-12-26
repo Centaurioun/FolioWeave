@@ -86,6 +86,7 @@ export default function App() {
     handleLoadFixture,
     handleCreateProject,
     handleSaveIssuePlan,
+    handlePreviewIssuePlanOptimization,
     handleComposeIssue,
     handleValidateOperation,
     openDesignerSelection,
@@ -607,6 +608,7 @@ export default function App() {
               stagedAIProposal={stagedAIProposal}
               onConsumeStagedAIProposal={clearStagedAIProposal}
               onSavePlan={handleSaveIssuePlan}
+              onPreviewOptimization={handlePreviewIssuePlanOptimization}
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}
               onOpenLayoutSelection={openDesignerSelection}
               isBusy={isBusy}

@@ -7,6 +7,7 @@ import test from 'node:test';
 import { buildSyntheticDocxBuffer, getSampleArchetypes } from '../packages/fixtures/src/index.ts';
 import { buildMinimizedAIPayload } from '../packages/ai-provider/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createLocalBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
 import { createAppServer } from '../server.ts';
 import type { PersistedAIProposalAuditRecord } from '../packages/contracts/src/index.ts';
@@ -31,7 +32,7 @@ async function startTestServer(app: Awaited<ReturnType<typeof createAppServer>>)
 test('AI disclosure is Turkish and payload preview matches minimized outbound payload without prose or identifiers', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-preview-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.listProjects()[0]!;
   const snap = repository.getWorkspaceSnapshot(project.projectId)!;
@@ -71,7 +72,7 @@ test('AI disclosure is Turkish and payload preview matches minimized outbound pa
 test('AI suggest-article maps known provider errors to typed non-502 outcomes and keeps 502 fallback for unknown errors', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-errors-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.listProjects()[0]!;
   const article = repository.getWorkspaceSnapshot(project.projectId)!.articles[0]!;
@@ -125,7 +126,7 @@ test('AI proposal audit records persist across restart, omit prose/tokens, enfor
   const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-persist-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
   const projectsRoot = path.join(root, 'projects-v1');
-  const repository = new ProjectRepository(projectsRoot);
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
 
   const project = repository.createProject({ name: 'Audit Test Dergi', publicationTitle: 'Audit Test Dergi' });
@@ -235,23 +236,24 @@ test('AI proposal audit records persist across restart, omit prose/tokens, enfor
   assert.ok(!auditSectionText.includes(rawGrantToken2), 'raw consent grant token #2 must never appear in workspace-v1.json');
   assert.ok(article.segments.every((seg) => !auditSectionText.includes(seg.text)), 'manuscript prose must never appear in AI audit log');
 
-  // 4. Reload repository from disk (simulating server restart)
-  const reloaded = new ProjectRepository(projectsRoot);
+  // 4. Release active writer lease before cold local backup & restore
+  await releaseLeasedTestProjectRepository(repository);
+  const backupDir = path.join(root, 'backup-out');
+  const restoreDir = path.join(root, 'restored-projects-v1');
+  await createLocalBackup(projectsRoot, backupDir);
+  await restoreLocalBackup(backupDir, restoreDir);
+  const restoredRepo = new ProjectRepository(restoreDir, undefined, { accessMode: 'read-only' });
+  await restoredRepo.ensureInitialized();
+  const restoredLog = restoredRepo.getWorkspaceSnapshot(project.projectId)!.aiProposalAuditLog;
+  assert.equal(restoredLog.length, 2);
+
+  // 5. Reload repository from disk (simulating server restart)
+  const reloaded = await createLeasedTestProjectRepository(root);
   await reloaded.ensureInitialized();
   const reloadedLog = reloaded.getWorkspaceSnapshot(project.projectId)!.aiProposalAuditLog;
   assert.equal(reloadedLog.length, 2);
   assert.ok(reloadedLog.some((r) => r.proposalId === pendingRecord1.proposalId && r.decisionStatus === 'accepted' && r.appliedArchetypeId === archetypeId));
   assert.ok(reloadedLog.some((r) => r.proposalId === pendingRecord2.proposalId && r.decisionStatus === 'dismissed' && r.appliedArchetypeId === null));
-
-  // 5. Cold local backup & restore preserves AI proposal audit log
-  const backupDir = path.join(root, 'backup-out');
-  const restoreDir = path.join(root, 'restored-projects-v1');
-  await createLocalBackup(projectsRoot, backupDir);
-  await restoreLocalBackup(backupDir, restoreDir);
-  const restoredRepo = new ProjectRepository(restoreDir);
-  await restoredRepo.ensureInitialized();
-  const restoredLog = restoredRepo.getWorkspaceSnapshot(project.projectId)!.aiProposalAuditLog;
-  assert.equal(restoredLog.length, 2);
 
   // 6. Stale proposal rejection when sourceDigest mismatches article.sourceSha256
   const staleRecord = reloaded.recordAIProposal({
@@ -273,13 +275,14 @@ test('AI proposal audit records persist across restart, omit prose/tokens, enfor
   );
 
   // 7. Backward compatibility: legacy manifest without aiProposalAuditLog loads cleanly with []
+  await releaseLeasedTestProjectRepository(reloaded);
   const legacyDir = path.join(root, 'legacy-projects-v1');
   await restoreLocalBackup(backupDir, legacyDir);
   const legacyManifestPath = path.join(legacyDir, 'workspace-v1.json');
   const legacyJson = JSON.parse(await readFile(legacyManifestPath, 'utf8')) as Record<string, unknown>;
   delete legacyJson.aiProposalAuditLog;
   await writeFile(legacyManifestPath, JSON.stringify(legacyJson), { mode: 0o600 });
-  const legacyRepo = new ProjectRepository(legacyDir);
+  const legacyRepo = new ProjectRepository(legacyDir, undefined, { accessMode: 'read-only' });
   await legacyRepo.ensureInitialized();
   assert.deepEqual(legacyRepo.getWorkspaceSnapshot(project.projectId)!.aiProposalAuditLog, []);
 });
