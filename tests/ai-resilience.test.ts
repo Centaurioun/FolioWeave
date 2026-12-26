@@ -298,7 +298,11 @@ test('server guards /api/ai/consent and /api/ai/suggest-article with 503 when of
       new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
   );
 
-  const headers = { Origin: base, 'Content-Type': 'application/json' };
+  const headers = {
+    Origin: base,
+    'Content-Type': 'application/json',
+    'X-FolioWeave-Local-Token': String(app.locals.localApiToken),
+  };
 
   // 1. /api/ai/consent returns 503 AI_PROVIDER_UNAVAILABLE without issuing a grant
   const consentRes = await fetch(`${base}/api/ai/consent`, {
