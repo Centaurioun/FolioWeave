@@ -9,6 +9,7 @@ import express from 'express';
 import { createAppServer } from '../server.js';
 import { LocalPairing } from '../src/server/local-pairing.js';
 import { registerExecutionAuthorityRoutes } from '../src/server/execution-authority-routes.js';
+import { captureRawBodyText } from '../src/server/strict-json-preflight.js';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.js';
 import { ExecutionCoordinator } from '../src/server/execution-coordinator.js';
 import { provisionExecutionAuthority } from '../tools/native-inspector/provision-execution-authority.js';
@@ -20,18 +21,30 @@ function temporaryRoot(t: test.TestContext) {
   return root;
 }
 
+const tokensByBase = new Map<string, string>();
+
 async function serve(t: test.TestContext, app: express.Express) {
   const server = createServer(app);
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return `http://127.0.0.1:${address.port}`;
+  const base = `http://127.0.0.1:${address.port}`;
+  if (typeof app.locals.localApiToken === 'string') {
+    tokensByBase.set(base, app.locals.localApiToken);
+    t.after(() => tokensByBase.delete(base));
+  }
+  return base;
+}
+
+function tokenHeaders(base: string): Record<string, string> {
+  const token = tokensByBase.get(base);
+  return token ? { 'X-FolioWeave-Local-Token': token } : {};
 }
 
 function post(base: string, route: string, body: unknown, cookie?: string) {
   return fetch(`${base}/api/operations/execution-authority/${route}`, {
-    method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) },
+    method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json', ...tokenHeaders(base), ...(cookie ? { Cookie: cookie } : {}) },
     body: JSON.stringify(body),
   });
 }
@@ -44,7 +57,7 @@ test('supported application reports unprovisioned authority only to an authentic
   const base = await serve(t, app);
   assert.equal((await post(base, 'status', { runId: 'synthetic-run' })).status, 401);
   const pairing = await fetch(`${base}/api/local-identity/pair`, {
-    method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json' }, body: JSON.stringify({ pairingSecret: secret }),
+    method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json', ...tokenHeaders(base) }, body: JSON.stringify({ pairingSecret: secret }),
   });
   assert.equal(pairing.status, 200);
   const cookie = pairing.headers.get('set-cookie')!.split(';', 1)[0]!;
@@ -56,20 +69,20 @@ test('supported application reports unprovisioned authority only to an authentic
   assert.match(body.action, /provision-execution-authority\.ts/);
   assert.equal(existsSync(authorityRoot), false);
   const legacy = await fetch(`${base}/api/operations/admit`, {
-    method: 'POST', headers: { Origin: base, Cookie: cookie, 'Content-Type': 'application/json' },
+    method: 'POST', headers: { Origin: base, Cookie: cookie, 'Content-Type': 'application/json', ...tokenHeaders(base) },
     body: JSON.stringify({ nativePublish: true }),
   });
   assert.equal(legacy.status, 409);
   assert.equal((await legacy.json() as { error: string }).error, 'EXECUTION_AUTHORITY_REQUIRED');
   const project = await fetch(`${base}/api/projects`, {
-    method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json' },
+    method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json', ...tokenHeaders(base) },
     body: JSON.stringify({ name: 'Synthetic entrypoint', publicationTitle: 'Synthetic review' }),
   });
   assert.equal(project.status, 201);
   const { project: { projectId } } = await project.json() as { project: { projectId: string } };
   for (const fixtureKey of ['minimal-valid.idml', 'plain-article.docx']) {
     const imported = await fetch(`${base}/api/projects/${projectId}/fixtures`, {
-      method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json' }, body: JSON.stringify({ fixtureKey }),
+      method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json', ...tokenHeaders(base) }, body: JSON.stringify({ fixtureKey }),
     });
     assert.equal(imported.status, 201, await imported.clone().text());
   }
@@ -113,7 +126,7 @@ test('provisioned authenticated routes complete a synthetic coordinated lifecycl
   const cookie = `folio_local_session=${encodeURIComponent(paired.sessionToken)}`;
   let calls = 0;
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ verify: captureRawBodyText }));
   registerExecutionAuthorityRoutes(app, {
     authenticate: req => pairing.authenticate(req.get('cookie')?.split('=', 2)[1] ?? '')?.actorId ?? null,
     resolveScope: async input => {

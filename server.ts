@@ -4,8 +4,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { gzipSync } from 'node:zlib';
 import { types as nodeTypes } from 'node:util';
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { mkdir, lstat, readFile } from 'node:fs/promises';
+import { lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { mkdir, lstat, readFile, writeFile } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
 import { z } from 'zod';
@@ -29,6 +29,8 @@ import {
   IssueCompositionRequestSchema,
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
+  SAFE_ISSUE_PLAN_ID_PATTERN,
+  SafeIssuePlanIdSchema,
   SCHEMA_VERSION,
   type StructuredArticle,
   validateStoryTarget,
@@ -62,7 +64,7 @@ import {
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
 } from './packages/fixtures/src/index.ts';
-import { ProjectRepository, projectRepository } from './src/server/repository.ts';
+import { ProjectRepository, projectRepository, sanitizeFilename } from './src/server/repository.ts';
 import { CompositionRefusalError, composeOverflowSafeV1, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
 import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
 import {
@@ -83,12 +85,22 @@ import { runSyntheticReadinessWorker } from './packages/native-bridge/src/synthe
 import { NativeHostChannelService, MAX_CHANNEL_REPORT_BYTES } from './src/server/native-channel-service.ts';
 import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
 import { UxpRuntimeVersionSchema } from './packages/native-bridge/src/host-discovery-protocol.ts';
-import { isLoopbackHostAndOrigin } from './src/server/strict-json-object.ts';
-import { isSafeLocalMutationRequest } from './src/server/request-origin.ts';
+import { captureRawBodyText, strictJsonPreflightMiddleware } from './src/server/strict-json-preflight.ts';
+import { isSafeLocalLoopbackRequest, parseCanonicalLoopbackOrigin } from './src/server/request-origin.ts';
+import {
+  buildLocalApiTokenCookieHeader,
+  countRawHeaderOccurrences,
+  generateLocalApiToken,
+  injectLocalApiTokenIntoHtml,
+  isValidLocalApiToken,
+  isWellFormedLocalApiToken,
+  LOCAL_API_TOKEN_COOKIE,
+  LOCAL_API_TOKEN_HEADER_LOWER,
+} from './src/server/local-api-token.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
 import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
-import { composeIdmlStories } from './packages/idml-core/src/composer/index.ts';
+import { composeIdmlStoriesWithSessions } from './packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants, AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE } from './src/server/ai-consent.ts';
 import { StoryFlowReviewService, StoryFlowServiceError } from './src/server/story-flow-service.ts';
@@ -112,9 +124,19 @@ const upload = multer({
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
 const indesignAdapter = new AdobeInDesignUxpRendererAdapter();
 
+const DOWNLOAD_CSP_HEADER = "default-src 'none'; sandbox";
+
+function sanitizeExportPlanIdToken(planId: string): string {
+  const sanitized = planId.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '_').slice(0, 80);
+  return sanitized || 'plan';
+}
+
 const IssuePlanCreateRequestSchema = z.object({
   projectId: z.string().min(1),
-  planId: z.string().optional(),
+  planId: z.preprocess(
+    (value) => (typeof value === 'string' ? value.trim() : value),
+    z.union([z.literal(''), SafeIssuePlanIdSchema]).optional(),
+  ),
   publicationId: z.string().optional(),
   issueTitle: z.string().optional(),
   issueNumber: z.string().optional(),
@@ -134,6 +156,30 @@ const IssuePlanPatchRequestSchema = z.object({
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
+}).strict();
+
+const DesignDnaExtractRequestSchema = z.object({
+  eraId: z.string().trim().min(1).max(80).optional(),
+  eraLabel: z.string().trim().min(1).max(120).optional(),
+}).strict();
+
+const DesignDnaReviewRequestSchema = z.object({
+  decision: z.enum(['approved', 'rejected']),
+  actorId: z.string().trim().min(1).max(120),
+  reason: z.string().trim().min(1).max(500),
+  expectedEraId: z.string().trim().min(1).max(80).optional(),
+  expectedStateVersion: z.number().int().positive(),
+}).strict();
+
+const DesignDnaOverrideRequestSchema = z.object({
+  articleId: z.string().trim().min(1).max(120).optional(),
+  targetDesignEraId: z.string().trim().min(1).max(80),
+  selectedDesignEraId: z.string().trim().min(1).max(80),
+  selectedArchetypeId: z.string().trim().min(1).max(160),
+  actorId: z.string().trim().min(1).max(120),
+  reason: z.string().trim().min(1).max(500),
+  overrideKind: z.enum(['re-rank-selection', 'manual-replacement', 'reject-recommendation']).optional(),
+  expectedStateVersion: z.number().int().positive(),
 }).strict();
 
 function acceptsGzip(acceptEncoding: string | undefined): boolean {
@@ -166,7 +212,11 @@ export interface AppServerOptions {
   projectRepository?: ProjectRepository;
   now?: () => number;
   nativeDiscoveryEnabled?: boolean;
-  /** Test-only origin override; production discovery remains fixed to 127.0.0.1:3000. */
+  /** Bound loopback port for host and discovery origin validation (defaults to 3000 in startServer). */
+  port?: number;
+  /** Optional explicit per-boot capability token (defaults to a random 256-bit token). */
+  localApiToken?: string;
+  /** Canonical loopback origin (`http://127.0.0.1:<port>`) matching the active listening port; defaults to `http://127.0.0.1:<port|3000>` when omitted. */
   nativeDiscoveryEndpointOrigin?: string;
   /** Test seam; never configured by production callers. */
   aiSuggestionProvider?: typeof suggestArticleArchetypeWithGemini;
@@ -257,19 +307,15 @@ function getCookie(req: express.Request, name: string): string | undefined {
   return undefined;
 }
 
-function hasSameOriginLoopbackRequest(req: express.Request): boolean {
-  const origin = req.get('origin');
-  const host = req.get('host');
-  if (!origin || !host) return false;
-  try {
-    const url = new URL(origin);
-    const isLoopback = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]';
-    return url.protocol === 'http:' && isLoopback && url.host.toLowerCase() === host.toLowerCase();
-  } catch {
-    return false;
+function expectedSourceMimeType(kind: string): string | undefined {
+  switch (kind) {
+    case 'pdf': return 'application/pdf';
+    case 'image': return undefined;
+    case 'docx': return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    case 'idml': return 'application/vnd.adobe.indesign-idml-package';
+    default: return undefined;
   }
 }
-
 const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
 
 export function resolveApprovalStorePath(dataRoot: string, configuredPath?: string): string {
@@ -401,8 +447,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
         });
         return { storyId: requested.targetStoryId, paragraphs };
       });
-      const result = await composeIdmlStories({ source: sourceIdmlBytes, replacements });
-      const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements);
+      const { result, sourceSession, outputSession } = await composeIdmlStoriesWithSessions({ source: sourceIdmlBytes, replacements });
+      const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements, { sourceSession, outputSession });
       return {
         bytes: result.buffer, warnings: result.warnings, overset: result.overset,
         nativeLayoutVerified: result.nativeLayoutVerified, classification: qc.status === 'passed' ? 'structurally-composed' : 'composition-incomplete',
@@ -412,23 +458,103 @@ export async function createAppServer(options: AppServerOptions = {}) {
     now: options.now ? () => new Date(options.now!()) : undefined,
   });
 
+  if (options.port !== undefined && (!Number.isInteger(options.port) || options.port < 1 || options.port > 65_535)) {
+    throw new Error('Server port must be an integer between 1 and 65535');
+  }
+  const localApiToken = options.localApiToken ?? generateLocalApiToken();
+  if (!isWellFormedLocalApiToken(localApiToken)) {
+    throw new Error('localApiToken must be a high-entropy URL-safe capability token');
+  }
+  const discoveryDisabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false } as const;
+  const parsedConfiguredLoopbackOrigin = options.nativeDiscoveryEndpointOrigin !== undefined
+    ? parseCanonicalLoopbackOrigin(options.nativeDiscoveryEndpointOrigin)
+    : null;
+  if (options.nativeDiscoveryEndpointOrigin !== undefined && !parsedConfiguredLoopbackOrigin) {
+    throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
+  }
+  const explicitPortOrigin = options.port !== undefined ? `http://${LOCAL_SERVER_HOST}:${options.port}` : undefined;
+  const configuredLoopbackOrigin = parsedConfiguredLoopbackOrigin?.origin ?? explicitPortOrigin;
+  const discoveryEndpointOrigin = configuredLoopbackOrigin ?? 'http://127.0.0.1:3000';
+  const resolveExpectedOrigin = (req: express.Request): string | undefined => {
+    if (configuredLoopbackOrigin) return configuredLoopbackOrigin;
+    if (req.path.startsWith('/api/native-discovery/') || req.path === '/api/local-identity/status') {
+      return discoveryEndpointOrigin;
+    }
+    const socketPort = req.socket?.localPort;
+    return typeof socketPort === 'number' && Number.isInteger(socketPort) && socketPort >= 1 && socketPort <= 65_535
+      ? `http://${LOCAL_SERVER_HOST}:${socketPort}`
+      : undefined;
+  };
+  const isBearerNativeCallbackRoute = (req: express.Request): boolean =>
+    (req.path.toLowerCase() === '/api/native-channel/report' && req.method === 'POST') ||
+    (req.path.toLowerCase() === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'));
+  const isBrowserNavigableDownloadRoute = (req: express.Request): boolean =>
+    req.method === 'GET' && (
+      /^\/api\/files\/[^/]+\/download$/i.test(req.path) ||
+      /^\/api\/artifacts\/[^/]+\/download$/i.test(req.path) ||
+      /^\/api\/issue-plans\/[^/]+\/export$/i.test(req.path)
+    );
+  const isStandardLoopbackApiRequest = (req: express.Request): boolean => {
+    const expectedOrigin = resolveExpectedOrigin(req);
+    return isSafeLocalLoopbackRequest(req, {
+      policy: 'standard-api',
+      requireHost: true,
+      ...(expectedOrigin ? { expectedOrigin } : {}),
+    });
+  };
+  const isSameOriginLoopbackBrowserRequest = (req: express.Request): boolean => {
+    const expectedOrigin = resolveExpectedOrigin(req);
+    return isSafeLocalLoopbackRequest(req, {
+      policy: 'same-origin-browser',
+      ...(expectedOrigin ? { expectedOrigin } : {}),
+    });
+  };
+  const isSupportedDownloadRequest = (req: express.Request): boolean => {
+    const expectedOrigin = resolveExpectedOrigin(req);
+    return isSafeLocalLoopbackRequest(req, {
+      policy: 'source-download',
+      ...(expectedOrigin ? { expectedOrigin } : {}),
+    });
+  };
+  const isDiscoveryRequest = (req: express.Request): boolean =>
+    isSafeLocalLoopbackRequest(req, {
+      policy: 'discovery-mutation',
+      expectedOrigin: discoveryEndpointOrigin,
+    });
+  const isDiscoveryStatusReadRequest = (req: express.Request): boolean =>
+    isSafeLocalLoopbackRequest(req, {
+      policy: 'discovery-status-read',
+      expectedOrigin: discoveryEndpointOrigin,
+    });
+
   const app = express();
+  app.locals.localApiToken = localApiToken;
+  app.locals.resolveExpectedOrigin = resolveExpectedOrigin;
   app.use((req, res, next) => {
-    if (req.path === '/api' || req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
-    if ((req.path === '/api' || req.path.startsWith('/api/')) && !isSafeLocalMutationRequest({
-      method: req.method,
-      host: req.get('host'),
-      origin: req.get('origin'),
-      fetchSite: req.get('sec-fetch-site'),
-    })) {
+    const normalizedPath = req.path.toLowerCase();
+    if (normalizedPath !== '/api' && !normalizedPath.startsWith('/api/')) return next();
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
     }
-    next();
+    if (!isBearerNativeCallbackRoute(req)) {
+      if (countRawHeaderOccurrences(req.rawHeaders, LOCAL_API_TOKEN_HEADER_LOWER) > 1) {
+        return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+      }
+      const headerToken = req.headers[LOCAL_API_TOKEN_HEADER_LOWER];
+      const validHeaderToken = isValidLocalApiToken(headerToken, localApiToken);
+      const validDownloadCookieToken = !validHeaderToken && isBrowserNavigableDownloadRoute(req) &&
+        isValidLocalApiToken(getCookie(req, LOCAL_API_TOKEN_COOKIE), localApiToken);
+      if (!validHeaderToken && !validDownloadCookieToken) {
+        return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+      }
+    }
+    return next();
   });
   app.post('/api/native-channel/report', express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }), async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false, nativeCommandDispatches: 0 as const };
-    if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_HOST_ORIGIN_REQUIRED', ...disabled });
+    if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_HOST_ORIGIN_REQUIRED', ...disabled });
     if (!req.is('application/json')) return res.status(415).json({ error: 'NATIVE_CHANNEL_JSON_REQUIRED', ...disabled });
     const authorization = req.get('authorization');
     const bearer = authorization && /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authorization)?.[1];
@@ -441,20 +567,6 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return res.status(409).json({ error: 'NATIVE_CHANNEL_REPORT_REFUSED', reason: 'channel-session-unavailable', ...disabled });
     }
   });
-  const discoveryDisabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false } as const;
-  const discoveryEndpointOrigin = options.nativeDiscoveryEndpointOrigin ?? 'http://127.0.0.1:3000';
-  const discoveryEndpoint = new URL(discoveryEndpointOrigin);
-  if (discoveryEndpoint.protocol !== 'http:' || discoveryEndpoint.hostname !== '127.0.0.1' ||
-      discoveryEndpoint.username || discoveryEndpoint.password || discoveryEndpoint.pathname !== '/' ||
-      discoveryEndpoint.search || discoveryEndpoint.hash || !discoveryEndpoint.port) {
-    throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
-  }
-  const discoveryHost = discoveryEndpoint.host;
-  const isDiscoveryRequest = (req: express.Request): boolean => req.get('host') === discoveryHost &&
-    req.get('origin') === discoveryEndpointOrigin && req.get('sec-fetch-site') === 'same-origin';
-  const isDiscoveryStatusReadRequest = (req: express.Request): boolean => req.get('host') === discoveryHost &&
-    req.get('sec-fetch-site') === 'same-origin' &&
-    (req.get('origin') === undefined || req.get('origin') === discoveryEndpointOrigin);
   const operatorCapabilities = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false } as const;
   app.get('/api/native-discovery/operator-status', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -514,16 +626,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
   app.use(express.json({
     limit: '5mb',
-    verify: (req, _res, buf, encoding) => {
-      const normalizedEncoding = (encoding || 'utf-8').toLowerCase();
-      if (normalizedEncoding !== 'utf-8' && normalizedEncoding !== 'utf8') {
-        throw new Error('INVALID_UTF8_ENCODING');
-      }
-      (req as express.Request & { rawBodyText?: string }).rawBodyText = new TextDecoder('utf-8', {
-        fatal: true,
-        ignoreBOM: true,
-      }).decode(buf);
-    },
+    verify: captureRawBodyText,
   }));
   app.get('/api/ai/disclosure', (_req, res) => res.json({ provider: 'Google Gemini API', purpose: AI_CONSENT_PURPOSE, scope: AI_CONSENT_SCOPE, retention: AI_CONSENT_RETENTION, disclosureVersion: 'gemini-minimized-v1' }));
   app.post('/api/native-discovery/activation', async (req, res) => {
@@ -582,7 +685,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.post('/api/native-channel/pilot-activation', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
-    if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
+    if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
     const allowedKeys = ['jobId', 'expectedHostVersion', 'expectedUxpVersion', 'confirmReadOnly'];
@@ -610,7 +713,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.post('/api/native-channel/sessions/:sessionId/revoke', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
-    if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
+    if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
     const jobId = req.body?.jobId;
@@ -625,7 +728,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.get('/api/native-channel/sessions/:jobId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
-    if (!isLoopbackHostAndOrigin(req.get('host'), req.get('origin'))) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
+    if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
     const status = await nativeChannel.status(req.params.jobId);
@@ -637,7 +740,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   // requires a paired same-origin loopback session, and never enables native inspection or mutation.
   app.post('/api/native-readiness', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) return res.status(403).json({ error: 'LOCAL_READINESS_ORIGIN_REQUIRED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
+    if (!isSameOriginLoopbackBrowserRequest(req)) return res.status(403).json({ error: 'LOCAL_READINESS_ORIGIN_REQUIRED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
     let readinessJobResult: Awaited<ReturnType<NativeJobStore['get']>> = null;
@@ -844,7 +947,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.
   app.post('/api/projects/:projectId/story-flow/analysis', async (req, res) => {
-    if (!isSafeLocalMutationRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
+    if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
     res.setHeader('Cache-Control', 'no-store');
     try {
       const result = await storyFlowReviewService.analyze(req.params.projectId, req.body);
@@ -860,7 +963,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   // Continuation evaluation is read-only and never creates an approval, job, artifact, or native operation.
   app.post('/api/projects/:projectId/story-flow/continuation', async (req, res) => {
-    if (!isSafeLocalMutationRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
+    if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
     res.setHeader('Cache-Control', 'no-store');
     try {
       const result = await storyFlowReviewService.continuation(req.params.projectId, req.body);
@@ -873,6 +976,212 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return res.status(422).json({ error: 'STORY_FLOW_CONTINUATION_FAILED' });
     }
   });
+
+  // Design DNA extraction, review lifecycle, era-drift, and editorial override trace endpoints
+  app.get('/api/projects/:projectId/design-dna', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
+    if (!snap) {
+      return res.status(404).json({ error: 'Proje bulunamadı.' });
+    }
+    const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
+      ? req.query.eraId.trim()
+      : undefined;
+    const designDna = repository.getDesignDnaSummary(req.params.projectId, eraId);
+    return res.json({
+      designProfile: snap.designProfile,
+      designDna,
+    });
+  });
+
+  // Read-only validated constraint-bundle export (preserves #151 contract without mutating state)
+  app.get('/api/projects/:projectId/design-dna/bundle', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
+      ? req.query.eraId.trim()
+      : undefined;
+    try {
+      const bundle = repository.buildProjectDesignDnaBundle(req.params.projectId, eraId);
+      if (!bundle) {
+        return res.status(404).json({
+          error: 'Bu proje için doğrulanabilir Tasarım DNA kısıt paketi bulunamadı.',
+        });
+      }
+      return res.json(bundle);
+    } catch (err) {
+      return res.status(422).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/extract', (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaExtractRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.extractDesignDna(req.params.projectId, parsed.data);
+      return res.json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      const status = message.startsWith('PROJE_BULUNAMADI') ? 404 : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/rules/:ruleId/review', (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaReviewRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.reviewDesignDnaRule(req.params.projectId, req.params.ruleId, parsed.data);
+      return res.json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
+        return res.status(409).json({
+          error: message,
+          currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
+        });
+      }
+      const status =
+        message.startsWith('PROJE_BULUNAMADI') || message.startsWith('DESIGN_DNA_RULE_NOT_FOUND')
+          ? 404
+          : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/archetypes/:archetypeId/review', (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaReviewRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.reviewDesignDnaArchetype(
+        req.params.projectId,
+        req.params.archetypeId,
+        parsed.data
+      );
+      return res.json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
+        return res.status(409).json({
+          error: message,
+          currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
+        });
+      }
+      const status =
+        message.startsWith('PROJE_BULUNAMADI') || message.startsWith('DESIGN_DNA_ARCHETYPE_NOT_FOUND')
+          ? 404
+          : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/overrides', (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaOverrideRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.recordDesignDnaOverride(req.params.projectId, parsed.data);
+      return res.status(201).json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
+        return res.status(409).json({
+          error: message,
+          currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
+        });
+      }
+      const status =
+        message.startsWith('PROJE_BULUNAMADI') ||
+        message.startsWith('MAKALE_BULUNAMADI') ||
+        message.startsWith('DESIGN_DNA_ARCHETYPE_NOT_FOUND')
+          ? 404
+          : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  const persistCommittedSourceArtifact = async (
+    projectId: string,
+    file: NonNullable<ReturnType<typeof repository.getFile>>,
+    bytes: Buffer
+  ): Promise<{
+    artifact: Awaited<ReturnType<typeof artifactStore.putSource>> | null;
+    artifactStorage:
+      | { status: 'stored'; artifactId: string; alreadyPresent?: boolean }
+      | { status: 'failed'; retryable: boolean; error: string };
+  }> => {
+    try {
+      const existing = (await artifactStore.list()).find(
+        (item) =>
+          item.kind === 'source' &&
+          item.projectId === projectId &&
+          item.sha256 === file.sha256 &&
+          item.sizeBytes === file.sizeBytes
+      );
+      if (existing) {
+        return {
+          artifact: existing,
+          artifactStorage: {
+            status: 'stored',
+            artifactId: existing.artifactId,
+            alreadyPresent: true,
+          },
+        };
+      }
+      const artifact = await artifactStore.putSource({ projectId, bytes });
+      if (artifact.sha256 !== file.sha256 || artifact.sizeBytes !== file.sizeBytes) {
+        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
+      }
+      return {
+        artifact,
+        artifactStorage: {
+          status: 'stored',
+          artifactId: artifact.artifactId,
+          alreadyPresent: false,
+        },
+      };
+    } catch (err) {
+      const message = (err as Error).message;
+      return {
+        artifact: null,
+        artifactStorage: {
+          status: 'failed',
+          retryable: !/poisoned/i.test(message),
+          error: message,
+        },
+      };
+    }
+  };
 
   // 5. POST /api/projects/:projectId/files (Multipart upload)
   app.post('/api/projects/:projectId/files', upload.single('file'), async (req, res) => {
@@ -888,16 +1197,53 @@ export async function createAppServer(options: AppServerOptions = {}) {
         req.file.buffer,
         false
       );
-      const artifact = await artifactStore.putSource({ projectId, bytes: req.file.buffer });
-      if (artifact.sha256 !== result.file.sha256 || artifact.sizeBytes !== result.file.sizeBytes) {
-        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
-      }
-      return res.status(201).json({ ...result, artifact });
+      const { artifact, artifactStorage } = await persistCommittedSourceArtifact(
+        projectId,
+        result.file,
+        req.file.buffer
+      );
+      return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
       return res.status(422).json({
         error: (err as Error).message,
       });
     }
+  });
+
+  // 5b. POST /api/projects/:projectId/files/:fileId/artifact-sync (Idempotent recovery for post-commit artifact-store failures)
+  app.post('/api/projects/:projectId/files/:fileId/artifact-sync', async (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'ARTIFACT_SYNC_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const { projectId, fileId } = req.params;
+    const file = repository.getFile(fileId);
+    if (!file || file.projectId !== projectId) {
+      return res.status(404).json({ error: 'DOSYA_BULUNAMADI: İstenen dosya bu projede bulunamadı.' });
+    }
+    if (file.status === 'rejected' || file.status === 'unsupported') {
+      return res.status(422).json({
+        error: 'DOSYA_KABUL_EDILMEDI: Reddedilen veya desteklenmeyen dosya için artifakt senkronizasyonu yapılamaz.',
+      });
+    }
+    const bytes = repository.getFileBuffer(fileId);
+    if (!bytes) {
+      return res.status(404).json({ error: 'KAYNAK_BAYT_BULUNAMADI: Dosyanın kalıcı baytları bulunamadı.' });
+    }
+    const actualSha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    if (actualSha256 !== file.sha256 || bytes.byteLength !== file.sizeBytes) {
+      return res.status(422).json({ error: 'PERSISTED_SOURCE_INTEGRITY_MISMATCH' });
+    }
+    const { artifact, artifactStorage } = await persistCommittedSourceArtifact(projectId, file, bytes);
+    if (artifactStorage.status === 'failed' || !artifact) {
+      return res.status(503).json({
+        file,
+        artifact: null,
+        artifactStorage,
+        error: artifactStorage.status === 'failed' ? artifactStorage.error : 'ARTIFACT_SYNC_FAILED',
+      });
+    }
+    return res.status(200).json({ file, artifact, artifactStorage });
   });
 
   // 6. POST /api/projects/:projectId/fixtures (Generate & ingest a synthetic redistributable fixture)
@@ -971,11 +1317,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
         buffer,
         true // marked as synthetic sample/test fixture
       );
-      const artifact = await artifactStore.putSource({ projectId, bytes: buffer });
-      if (artifact.sha256 !== result.file.sha256 || artifact.sizeBytes !== result.file.sizeBytes) {
-        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
-      }
-      return res.status(201).json({ ...result, artifact });
+      const { artifact, artifactStorage } = await persistCommittedSourceArtifact(
+        projectId,
+        result.file,
+        buffer
+      );
+      return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
       return res.status(422).json({
         error: (err as Error).message,
@@ -1003,17 +1350,48 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   // 9. GET /api/files/:fileId/download
   app.get('/api/files/:fileId/download', (req, res) => {
+    if (!isSupportedDownloadRequest(req)) {
+      return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
+    }
     const file = repository.getFile(req.params.fileId);
-    const buf = repository.getFileBuffer(req.params.fileId);
-    if (!file || !buf) {
+    if (!file) {
       return res.status(404).json({ error: 'Dosya bulunamadı.' });
     }
-    const inline = req.query.inline === '1';
-    res.setHeader('Content-Type', file.mimeType || 'application/octet-stream');
+    if (file.status === 'rejected') {
+      return res.status(403).json({ error: 'Reddedilen dosyalar indirilemez.' });
+    }
+    const buf = repository.getFileBuffer(req.params.fileId);
+    if (!buf) {
+      return res.status(404).json({ error: 'Dosya bulunamadı.' });
+    }
+    const pdfSignature = Buffer.from('%PDF-', 'ascii');
+    const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const imageMimeMatches = file.kind === 'image' && (file.mimeType === 'image/png' || file.mimeType === 'image/jpeg');
+    const fileMimeMatchesKind = file.kind === 'image'
+      ? imageMimeMatches
+      : expectedSourceMimeType(file.kind) === file.mimeType;
+    const contentSignatureMatches = file.kind === 'pdf'
+      ? buf.subarray(0, pdfSignature.length).equals(pdfSignature)
+      : file.kind === 'image' && (
+          (file.mimeType === 'image/png' && buf.subarray(0, pngSignature.length).equals(pngSignature)) ||
+          (file.mimeType === 'image/jpeg' && buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff && buf[buf.length - 2] === 0xff && buf[buf.length - 1] === 0xd9)
+        );
+    const supportedStatus = file.status === 'parsed' || file.status === 'partially-parsed';
+    const trustedAttachmentMetadata = supportedStatus && fileMimeMatchesKind &&
+      (file.kind !== 'pdf' && file.kind !== 'image' || contentSignatureMatches);
+    const allowInline =
+      req.query.inline === '1' &&
+      file.status === 'parsed' &&
+      (file.kind === 'pdf' || file.kind === 'image') &&
+      fileMimeMatchesKind && contentSignatureMatches;
+    const safeFilename = sanitizeFilename(file.sanitizedName);
+    res.setHeader('Content-Type', trustedAttachmentMetadata ? file.mimeType : 'application/octet-stream');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', DOWNLOAD_CSP_HEADER);
     res.setHeader('X-Source-SHA256', file.sha256);
     res.setHeader(
       'Content-Disposition',
-      `${inline ? 'inline' : 'attachment'}; filename="${file.sanitizedName}"`
+      `${allowInline ? 'inline' : 'attachment'}; filename="${safeFilename}"`
     );
     return res.send(buf);
   });
@@ -1034,6 +1412,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const isJson = !isZip && /^[\s\uFEFF]*[\[{]/.test(bytes.subarray(0, 128).toString('utf8'));
       const extension = isIdml ? 'idml' : isZip ? 'zip' : isJson ? 'json' : 'bin';
       res.setHeader('Content-Type', isIdml ? 'application/vnd.adobe.indesign-idml-package' : isZip ? 'application/zip' : isJson ? 'application/json; charset=utf-8' : 'application/octet-stream');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', DOWNLOAD_CSP_HEADER);
       res.setHeader('X-Artifact-SHA256', metadata.sha256);
       res.setHeader('X-Validation-Status', metadata.validationStatus);
       const fileName = metadata.kind === 'report' ? `folio-${metadata.artifactId}-qc.${extension}` : `folio-${metadata.artifactId}.${extension}`;
@@ -1109,6 +1489,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const projectId = payload.projectId;
       const context = repository.getValidationContextForProject(projectId);
       const requestedPlanId = typeof payload?.planId === 'string' ? payload.planId.trim() : '';
+      if (requestedPlanId && !SAFE_ISSUE_PLAN_ID_PATTERN.test(requestedPlanId)) {
+        return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_ID' });
+      }
       const planId = requestedPlanId || `plan-${crypto.randomUUID().slice(0, 8)}`;
       if (repository.getIssuePlan(planId)) return res.status(409).json({ error: 'ISSUE_PLAN_ID_ALREADY_EXISTS' });
 
@@ -1208,9 +1591,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
     };
     const jsonBytes = Buffer.from(JSON.stringify(exportPayload, null, 2), 'utf8');
     const exportHash = crypto.createHash('sha256').update(jsonBytes).digest('hex').slice(0, 10);
-    const filename = `issue-plan-${plan.planId}-v${plan.version}-${exportHash}.json`;
+    const safePlanId = sanitizeExportPlanIdToken(plan.planId);
+    const filename = `issue-plan-${safePlanId}-v${plan.version}-${exportHash}.json`;
 
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', DOWNLOAD_CSP_HEADER);
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     return res.send(jsonBytes);
   });
@@ -1293,8 +1679,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   // Local pairing authenticates possession of a configured workstation secret, not an OS account.
   app.get('/api/local-identity/status', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (req.get('host') !== discoveryHost || req.get('sec-fetch-site') !== 'same-origin' ||
-        (req.get('origin') !== undefined && req.get('origin') !== discoveryEndpointOrigin)) {
+    if (!isDiscoveryStatusReadRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
     }
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
@@ -1302,7 +1687,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
   app.post('/api/local-identity/pair', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
     }
     if (!localPairing.enabled) {
@@ -1324,7 +1709,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   app.post('/api/local-identity/unpair', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
     }
     const sessionToken = getCookie(req, 'folio_local_session');
@@ -1584,7 +1969,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       descriptor: resolved.descriptor, approvalScope: resolved.scope };
   }
   registerExecutionAuthorityRoutes(app, {
-    authenticate: (req) => hasSameOriginLoopbackRequest(req)
+    authenticate: (req) => isSameOriginLoopbackBrowserRequest(req)
       ? localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId ?? null : null,
     resolveScope: async (value) => executionProjection(await resolveExecutionDescriptor(value)),
     openAuthority: () => {
@@ -1760,9 +2145,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
     ...(options.now ? { now: options.now } : {}),
   });
 
-  app.post('/api/operations/approvals', async (req, res) => {
+  app.post('/api/operations/approvals', strictJsonPreflightMiddleware, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED', nativeMutationEnabled: false });
     }
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
@@ -1858,7 +2243,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   app.post('/api/operations/approvals/:approvalId/revoke', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED' });
     }
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
@@ -1958,7 +2343,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.post('/api/operations/admit', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeMutationEnabled: false, nativeCommandDispatches: 0 as const };
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_ADMISSION_ORIGIN_REQUIRED', ...disabled });
     }
     const body = req.body;
@@ -2446,6 +2831,72 @@ export async function createAppServer(options: AppServerOptions = {}) {
   return app;
 }
 
+export async function attachSpaFrontend(
+  app: express.Express,
+  options: {
+    mode: 'vite' | 'static';
+    distPath?: string;
+    indexHtmlPath?: string;
+    hmr?: boolean;
+    createViteServer?: typeof import('vite').createServer;
+  },
+): Promise<{ close: () => Promise<void> }> {
+  const localApiToken = app.locals.localApiToken as string | undefined;
+  if (!isWellFormedLocalApiToken(localApiToken)) {
+    throw new Error('App server is missing a valid per-boot local API capability token');
+  }
+  const resolveExpectedOrigin = app.locals.resolveExpectedOrigin as ((req: express.Request) => string | undefined) | undefined;
+  const sendInjectedHtml = (req: express.Request, res: express.Response, html: string) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const expectedOrigin = resolveExpectedOrigin?.(req);
+    if (!isSafeLocalLoopbackRequest(req, {
+      policy: 'standard-api',
+      requireHost: true,
+      ...(expectedOrigin ? { expectedOrigin } : {}),
+    })) {
+      return res.status(403).type('text/plain').send('SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
+    }
+    res.setHeader('Set-Cookie', buildLocalApiTokenCookieHeader(localApiToken));
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(200).send(injectLocalApiTokenIntoHtml(html, localApiToken));
+  };
+
+  if (options.mode === 'vite') {
+    const createViteServer = options.createViteServer ?? (await import('vite')).createServer;
+    const vite = await createViteServer({
+      server: { middlewareMode: true, ...(options.hmr === false ? { hmr: false } : {}) },
+      appType: 'custom',
+    });
+    app.use(vite.middlewares);
+    const indexPath = path.resolve(options.indexHtmlPath ?? path.join(process.cwd(), 'index.html'));
+    app.get('*', async (req, res, next) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+      try {
+        const rawHtml = await readFile(indexPath, 'utf8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        return sendInjectedHtml(req, res, transformed);
+      } catch (error) {
+        return next(error);
+      }
+    });
+    return { close: () => vite.close() };
+  }
+
+  const distPath = path.resolve(options.distPath ?? path.join(process.cwd(), 'dist'));
+  const indexPath = path.join(distPath, 'index.html');
+  app.use(express.static(distPath, { index: false }));
+  app.get('*', async (req, res, next) => {
+    if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+    try {
+      const rawHtml = await readFile(indexPath, 'utf8');
+      return sendInjectedHtml(req, res, rawHtml);
+    } catch (error) {
+      return next(error);
+    }
+  });
+  return { close: async () => {} };
+}
+
 async function startServer() {
   const dataRoot = getDefaultDataRoot();
   const approvalKey = await loadNativeApprovalKey({ dataRoot });
@@ -2453,45 +2904,61 @@ async function startServer() {
     process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   }
   const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
+  const tokenFilePath = path.join(dataRoot, 'local-api-token');
+  const cleanupTokenFile = () => {
+    try { unlinkSync(tokenFilePath); } catch { /* ignore if already removed */ }
+  };
   try {
+    const port = process.env.PORT ? Number(process.env.PORT) : 3000;
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+      throw new Error(`Invalid PORT value: ${process.env.PORT}`);
+    }
     const app = await createAppServer({
       dataRoot,
+      port,
       ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
     });
-    const port = Number(process.env.PORT) || 3000;
+    const localApiToken = app.locals.localApiToken as string;
+    await writeFile(tokenFilePath, `${localApiToken}\n`, { mode: 0o600 });
 
+    let spa: { close: () => Promise<void> };
     if (process.env.NODE_ENV !== 'production') {
       const { createServer: createViteServer } = await import('vite');
-      const vite = await createViteServer({
-        server: { middlewareMode: true },
-        appType: 'spa',
+      spa = await attachSpaFrontend(app, {
+        mode: 'vite',
+        createViteServer,
       });
-      app.use(vite.middlewares);
     } else {
-      const distPath = path.resolve(process.cwd(), 'dist');
-      app.use(express.static(distPath));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distPath, 'index.html'));
+      spa = await attachSpaFrontend(app, {
+        mode: 'static',
+        distPath: path.resolve(process.cwd(), 'dist'),
       });
     }
 
     const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
+    const cleanup = () => {
+      cleanupTokenFile();
+      lease.releaseSync();
+    };
     const shutdown = (signal: NodeJS.Signals) => {
       listener.close(() => {
-        lease.releaseSync();
-        process.removeListener(signal, handleSignal);
-        process.kill(process.pid, signal);
+        void spa.close().finally(() => {
+          cleanup();
+          process.removeListener(signal, handleSignal);
+          process.kill(process.pid, signal);
+        });
       });
     };
     const handleSignal = () => shutdown('SIGTERM');
     const handleInterrupt = () => shutdown('SIGINT');
     process.once('SIGTERM', handleSignal);
     process.once('SIGINT', handleInterrupt);
-    listener.once('close', lease.releaseSync);
-    process.once('exit', lease.releaseSync);
+    listener.once('close', cleanup);
+    process.once('exit', cleanup);
   } catch (error) {
+    cleanupTokenFile();
     lease.releaseSync();
     throw error;
   }
