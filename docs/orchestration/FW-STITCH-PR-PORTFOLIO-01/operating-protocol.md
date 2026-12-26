@@ -33,7 +33,7 @@ Use isolated worktrees and dependency directories for qualification. Preserve th
 
 ## Integration executor and historical blocker
 
-`FW-STITCH-BLOCKER-001` records the earlier GitHub connector merge HTTP 403. FW-STITCH-R19 historically qualified the authenticated GitHub CLI through the exact-head #113 merge and successful post-merge CI. The current R15 directive says the blocker remains active and no alternate executor has been established. Treat the current state as `AUTHORITY_RECONCILIATION_REQUIRED — INTEGRATIONS PAUSED` until the Co-Owner reconciles the executor conflict. Preserve R19 and the connector error as dated historical evidence. If the hold is lifted, use exact-head guards, target and expected-tree checks, normal repository permissions, and post-merge verification. Never use alternate accounts, unauthorized credentials, admin bypass, force-push, or weakened protections.
+`FW-STITCH-BLOCKER-001` records the earlier GitHub connector merge HTTP 403. The R15-era pause was superseded by R19/R20 and reaffirmed by R32/R38: the authenticated GitHub CLI is the canonical, qualified integration executor. #146 was integrated through that lane at `62c131c738e5f9d39917b06ed365877385ff0659` and its post-merge CI passed. There is no current global integration hold. Preserve the connector error and temporary pause as dated historical evidence. For each integration, use exact-head guards, current-target and expected-tree checks, normal repository permissions, and post-merge verification. If the canonical CLI encounters a new permission failure, record it as a new operational blocker with exact evidence. Never use alternate accounts, unauthorized credentials, admin bypass, force-push, or weakened protections.
 
 ## Governance incident control
 
