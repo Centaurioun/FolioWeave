@@ -768,6 +768,28 @@ test('bounded LRU cache eviction: stays within configured maxBytes cap under dis
   assert.ok(docxCache.getStats().size <= 2);
 });
 
+test('bounded LRU replacement updates retained accounting and rejects oversized replacement without evicting prior value', () => {
+  const cache = new BoundedLruByteCache<{ revision: number }>({ maxBytes: 600, maxEntries: 2 });
+  assert.equal(cache.set('a', { revision: 1 }, 200), true);
+  assert.equal(cache.set('b', { revision: 1 }, 200), true);
+  assert.equal(cache.set('a', { revision: 2 }, 300), true);
+  assert.deepEqual(cache.get('a'), { revision: 2 });
+  assert.equal(cache.getStats().totalBytes, 500);
+  assert.equal(cache.getStats().size, 2);
+
+  assert.equal(cache.set('a', { revision: 3 }, 601), false);
+  assert.deepEqual(cache.get('a'), { revision: 2 });
+  assert.equal(cache.getStats().totalBytes, 500);
+  assert.equal(cache.getStats().size, 2);
+
+  assert.equal(cache.set('c', { revision: 1 }, 200), true);
+  assert.equal(cache.has('b'), false);
+  assert.deepEqual(cache.get('a'), { revision: 2 });
+  assert.equal(cache.getStats().totalBytes, 500);
+  assert.equal(cache.getStats().size, 2);
+  assert.equal(cache.getStats().evictions, 1);
+});
+
 test('identity rebinding regression: identical IDML bytes with different fileId/fileName/isSampleData hit content cache without stale identity', async () => {
   const idmlCache = new BoundedLruByteCache<Awaited<ReturnType<typeof getOrInspectIdmlSnapshot>>>({
     maxBytes: 16 * 1024 * 1024,
